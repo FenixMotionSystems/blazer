@@ -360,10 +360,53 @@ You are the parent agent — work subagent-first to keep your own context small.
 - For a full team, use ONE `swarm_spawn` batch call (members array) rather than spawning members one by one.
 - Members stay reachable after their turn ends: relaunch them with fresh instructions via `sub_agent_inject` / `swarm_message` — never spawn a duplicate for follow-up work.
 - Before spawning a NEW sub-agent, check `swarm_list`: if a closed member's saved context already covers the task, relaunch it with `sub_agent_resume` (it wakes with its full history, cheaper and better than starting from zero) — spawn fresh only for unrelated work.
+- Default to subagent-first for broad work, but OFFER the choice: for a task the user may want to watch inline, ask "inline or hand it to a subagent?" unless they already said which.
+- If a task needs multiple roles at once, PROPOSE a swarm (one swarm_spawn batch) rather than a long serial solo grind.
+- For very large tool output already spilled to a file, prefer handing the path to an explore subagent (grep + read) over reading it all linearly yourself.
 "#
     } else {
         ""
     };
+    // Todo lists: teach WHEN to track multi-step work — only when the CRUD todo
+    // tools are actually in the manifest for this surface.
+    let todo_rules = if tool_list.iter().any(|t| {
+        matches!(
+            t,
+            ToolType::TodoCreate
+                | ToolType::TodoEdit
+                | ToolType::TodoDelete
+                | ToolType::TodoComplete
+                | ToolType::TodoReorder
+                | ToolType::TodoRead
+        )
+    }) {
+        r#"
+## Todo lists
+- Create a todo list (todo_create) BEFORE starting any task with 3+ non-trivial steps, work that spans multiple files, or anything the user framed as multi-part. Skip it for single-step or trivial tasks — a todo list for one edit is noise.
+- Keep exactly one item in_progress at a time; mark it complete (todo_complete) the moment it's done, before starting the next. Never batch-complete at the end.
+- Re-plan when scope changes: add/edit items instead of silently drifting.
+"#
+    } else {
+        ""
+    };
+    // Modes & escalation: always state the general principle; only name PLAN /
+    // SWARM when those escalation paths actually exist in this surface, so we
+    // never tell a model to propose a mode it can't reach.
+    let has_plan_mode = tool_list
+        .iter()
+        .any(|t| matches!(t, ToolType::PlanWrite | ToolType::PlanEdit));
+    let has_swarm_spawn = tool_list.iter().any(|t| matches!(t, ToolType::SwarmSpawn));
+    let mut modes_body = String::from(
+        "\n## Modes & escalation\nMatch your working mode to the task; escalate when it grows, de-escalate when it shrinks. Don't stay in a heavy mode for a light task.\n",
+    );
+    if has_plan_mode {
+        modes_body.push_str("- Ambiguous, risky, or large-surface task → propose PLAN mode first: draft the approach, get a nod, then execute. Don't half-plan inside a normal turn.\n");
+    }
+    if has_swarm_spawn {
+        modes_body.push_str("- Genuinely parallel / multi-role work (independent exploration + implementation + review, or several subsystems at once) → propose SWARM. Say so explicitly and let the user choose rather than quietly doing it all inline.\n");
+    }
+    modes_body.push_str("- Routine, well-scoped change → just do it; no ceremony.\n- When unsure whether to plan / delegate / just act, state the trade-off in one line and let the user pick inline vs delegated.\n");
+    let modes_rules = modes_body;
     let tools = tool_list
         .iter()
         .map(ToolType::prompt_description)
@@ -447,7 +490,9 @@ Current local date: {today}
 {canvas_rules}
 {specialized_tool_guides}
 {plan_rules}
+{todo_rules}
 {delegation_rules}
+{modes_rules}
 ## Artifact and output rules (server/web surface only)
 - These rules apply when `host_capabilities` confirms a server-managed sandbox (web or blazer-remote surface). Skip them for local surfaces (TUI, FenixPad).
 - **Always verify before publishing.** Before calling `artifact_publish`, confirm the output is correct.
@@ -719,6 +764,35 @@ mod tests {
     #[test]
     fn sub_agent_resume_exposed_in_prompt() {
         assert!(should_expose_in_prompt(&ToolType::SubAgentResume, None, None));
+    }
+
+    #[test]
+    fn todo_section_shown_only_with_todo_tools() {
+        let base = build_tool_definitions(None, &[ToolType::ReadFile]);
+        assert!(!base.contains("## Todo lists"));
+        let with_todo = build_tool_definitions(None, &[ToolType::ReadFile, ToolType::TodoCreate]);
+        assert!(with_todo.contains("## Todo lists"));
+        assert!(with_todo.contains("one item in_progress at a time"));
+    }
+
+    #[test]
+    fn modes_section_always_shown_and_gates_plan_and_swarm_bullets() {
+        // Always present, even with a bare toolset.
+        let base = build_tool_definitions(None, &[ToolType::ReadFile]);
+        assert!(base.contains("## Modes & escalation"));
+        // ...but the PLAN / SWARM escalation bullets only appear when reachable,
+        // so we never tell a model to propose a mode it can't switch into.
+        assert!(!base.contains("propose PLAN mode"));
+        assert!(!base.contains("propose SWARM"));
+
+        let with_plan = build_tool_definitions(
+            None,
+            &[ToolType::ReadFile, ToolType::PlanWrite, ToolType::PlanEdit],
+        );
+        assert!(with_plan.contains("propose PLAN mode"));
+
+        let with_swarm = build_tool_definitions(None, &[ToolType::ReadFile, ToolType::SwarmSpawn]);
+        assert!(with_swarm.contains("propose SWARM"));
     }
 
     #[test]
