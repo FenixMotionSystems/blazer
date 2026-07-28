@@ -880,43 +880,55 @@ impl App {
     }
 
     async fn handle_submit(&mut self) {
-        // In swarm mode, input to a sub-agent panel goes via sub_agent_inject on the coordinator.
-        if self.swarm_mode {
-            let active_id = match &self.active_session_id {
-                Some(id) => id.clone(),
-                None => return,
-            };
-            if let Some(ref coordinator_id) = self.swarm_coordinator_id.clone() {
-                if active_id != *coordinator_id {
-                    let input = self
-                        .active_session()
-                        .map(|s| s.input.trim().to_string())
-                        .unwrap_or_default();
-                    if !input.is_empty() {
-                        if let Some(s) = self.active_session_mut() {
-                            s.input_history.push(input.clone());
-                            s.input_history_index = None;
-                            s.input_draft.clear();
-                            s.input.clear();
-                            s.input_cursor = 0;
-                        }
-                        if let Some(coord_state) = self.sessions.get(coordinator_id) {
-                            if let Some(tx) = &coord_state.agent_host_tx {
-                                let inject_msg = format!(
-                                    "[User wrote directly to sub-agent {}]: {}",
-                                    &active_id[..active_id.len().min(8)],
-                                    input
-                                );
-                                let _ = tx.send(HostMessage::UserInput {
-                                    content: inject_msg,
-                                    context: vec![],
-                                });
-                            }
-                        }
+        // A message typed into a sub-agent / swarm-member panel is a note to that
+        // child — routed to its PARENT via inject — not a new turn on a top-level
+        // session. Gating this on swarm_mode meant a plain (non-swarm) sub-agent
+        // messaged by the user fell through to normal submit, which ran a real
+        // turn and PROMOTED the child into a standalone session that then showed
+        // up in the session picker ("no debería promover esa sesión al modal de
+        // selección"). Both swarm members and plain sub-agents carry is_subagent +
+        // parent_session_id, so gate on that instead. Only route while the parent
+        // is a live agent that can receive the inject; otherwise fall through.
+        let subagent_parent = self.active_session_id.clone().and_then(|active_id| {
+            let child = self.sessions.get(&active_id)?;
+            if !child.is_subagent {
+                return None;
+            }
+            let parent_id = child.parent_session_id.clone()?;
+            let parent_live = self
+                .sessions
+                .get(&parent_id)
+                .is_some_and(|p| p.agent_host_tx.is_some());
+            parent_live.then_some((active_id, parent_id))
+        });
+        if let Some((active_id, parent_id)) = subagent_parent {
+            let input = self
+                .active_session()
+                .map(|s| s.input.trim().to_string())
+                .unwrap_or_default();
+            if !input.is_empty() {
+                if let Some(s) = self.active_session_mut() {
+                    s.input_history.push(input.clone());
+                    s.input_history_index = None;
+                    s.input_draft.clear();
+                    s.input.clear();
+                    s.input_cursor = 0;
+                }
+                if let Some(parent_state) = self.sessions.get(&parent_id) {
+                    if let Some(tx) = &parent_state.agent_host_tx {
+                        let inject_msg = format!(
+                            "[User wrote directly to sub-agent {}]: {}",
+                            &active_id[..active_id.len().min(8)],
+                            input
+                        );
+                        let _ = tx.send(HostMessage::UserInput {
+                            content: inject_msg,
+                            context: vec![],
+                        });
                     }
-                    return;
                 }
             }
+            return;
         }
 
         // Detect !reminder / !steer prefix and route accordingly
