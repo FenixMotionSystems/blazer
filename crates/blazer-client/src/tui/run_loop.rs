@@ -721,6 +721,30 @@ where
                                             if let Some(s) = app.active_session_mut() {
                                                 s.pending_images.pop(); // LIFO
                                             }
+                                        } else if app
+                                            .active_session()
+                                            .map_or(false, |s| s.input.is_empty())
+                                            && app.active_session_id.as_deref().map_or(
+                                                false,
+                                                blazer_core::swarm_registry::session_has_running_members,
+                                            )
+                                        {
+                                            // "ESC on an already-idle coordinator": the parent turn
+                                            // is done and the input is empty, but this session still
+                                            // has live swarm members. ESC now tears the swarm down
+                                            // (cancels every member) instead of being a no-op — the
+                                            // fix for "el coordinador CREE que se paran y hay que
+                                            // cerrar Blazer entero". With a draft in the box, the
+                                            // branch above clears that first, so stopping the members
+                                            // takes a second ESC (the double-ESC gesture).
+                                            let sid =
+                                                app.active_session_id.clone().unwrap_or_default();
+                                            let n = blazer_core::swarm_registry::close_session_members(
+                                                &sid,
+                                            );
+                                            app.push_system_message(format!(
+                                                "⏹ Swarm detenido — {n} miembro(s) parado(s)."
+                                            ));
                                         } else {
                                             if let Some(s) = app.active_session_mut() {
                                                 s.input.clear();

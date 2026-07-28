@@ -371,6 +371,33 @@ pub fn close_all_sessions() -> usize {
     registries.values().map(|registry| registry.close_all()).sum()
 }
 
+/// Read-only peek: does this coordinator session currently have any RUNNING
+/// member? Unlike [`registry_for_session`] this never creates a map entry, so a
+/// session that never spawned anything stays absent.
+pub fn session_has_running_members(session_id: &str) -> bool {
+    SESSION_REGISTRIES
+        .get()
+        .map(|lock| {
+            let map = lock.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(session_id).is_some_and(|reg| reg.has_running())
+        })
+        .unwrap_or(false)
+}
+
+/// Hard-stop every member of ONE coordinator session (cancel tokens + empty its
+/// map), returning how many were closed (0 if the session has no registry).
+/// Powers the TUI's "ESC on an already-idle coordinator" gesture: tear this one
+/// swarm down without touching other sessions or killing the app.
+pub fn close_session_members(session_id: &str) -> usize {
+    SESSION_REGISTRIES
+        .get()
+        .map(|lock| {
+            let map = lock.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(session_id).map_or(0, |reg| reg.close_all())
+        })
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -432,6 +459,38 @@ mod tests {
         reg.close("hs1");
         assert!(token.is_cancelled(), "close must hard-cancel the member");
         assert!(!reg.is_reachable("hs1"));
+    }
+
+    #[test]
+    fn session_helpers_peek_and_close_by_coordinator_id() {
+        let coord = "esc-gesture-coord-1";
+        // No registry yet → peek is false and close is a no-op (never creates one).
+        assert!(!session_has_running_members(coord));
+        assert_eq!(close_session_members(coord), 0);
+
+        // Register a live member under this coordinator id.
+        let reg = registry_for_session(coord);
+        let token = CancellationToken::new();
+        reg.insert(MemberHandle::new_swarm(
+            "esc-m1",
+            "execute",
+            "task",
+            dummy_tx(),
+            token.clone(),
+            None,
+        ));
+        assert!(
+            session_has_running_members(coord),
+            "a running member must be visible to the peek"
+        );
+        // A member id is never a top-level coordinator key, so the ESC gesture
+        // can't fire from a member panel.
+        assert!(!session_has_running_members("esc-m1"));
+
+        // The gesture closes every member: count returned, token cancelled, peek false.
+        assert_eq!(close_session_members(coord), 1);
+        assert!(token.is_cancelled(), "closing the session must cancel its members");
+        assert!(!session_has_running_members(coord));
     }
 
     #[test]
