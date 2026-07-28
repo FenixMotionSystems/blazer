@@ -260,7 +260,9 @@ mod tests {
         // Exceeds → preview + pointer to a real file that holds the FULL text.
         let big = "Z".repeat(5000);
         let out = render_or_spill(big.clone(), 100, "snapshot");
-        assert!(out.contains("read the rest with read_file"), "got: {out}");
+        assert!(out.contains("read_file"), "got: {out}");
+        // Huge-file path: point the model at a subagent to grep it, not a linear read.
+        assert!(out.contains("sub_agent"), "should suggest delegating huge files: {out}");
         assert!(out.contains("5000 chars"), "should report the true total");
         // Extract the spill path and confirm it holds the whole output.
         let path = out
@@ -710,7 +712,7 @@ fn render_or_spill(text: String, max_chars: usize, label: &str) -> String {
     if std::fs::write(&path, text.as_bytes()).is_ok() {
         let head = super::web::truncate_chars(text, max_chars);
         format!(
-            "{head}\n\n[Output truncated to {max_chars} of {total} chars. FULL output saved to {} — read the rest with read_file (offset/limit).]",
+            "{head}\n\n[Output truncated to {max_chars} of {total} chars. FULL output saved to {} — read a window with read_file (offset/limit), or for a very large file hand the path to a sub_agent (type=explore) to grep/extract just what you need instead of reading it all yourself.]",
             path.display()
         )
     } else {
