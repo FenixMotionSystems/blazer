@@ -523,8 +523,20 @@ impl SnapshotDiff {
     }
 }
 
+/// A current-format snapshot (len+mtime only) is at most ~1 MB even for the
+/// 8000-file cap. Older builds stored full file excerpts, ballooning it to tens
+/// of MB (860 MB observed). Anything above this is a stale pre-fix giant.
+const STALE_SNAPSHOT_MAX_BYTES: u64 = 4 * 1024 * 1024;
+
 fn load_snapshot(path: &Path) -> Result<Option<WorkspaceSnapshot>> {
     if !path.exists() {
+        return Ok(None);
+    }
+    // Auto-heal pre-fix giants: drop them (freeing the disk they hogged) and
+    // start from a fresh baseline instead of parsing — and re-persisting — a
+    // multi-MB excerpt blob. Self-cleans the server and other machines on resume.
+    if fs::metadata(path).map(|meta| meta.len()).unwrap_or(0) > STALE_SNAPSHOT_MAX_BYTES {
+        let _ = fs::remove_file(path);
         return Ok(None);
     }
     let content = fs::read_to_string(path)?;
@@ -626,6 +638,19 @@ mod tests {
             "reload must not flag unchanged files, got modified={:?}",
             diff.modified
         );
+    }
+
+    #[test]
+    fn load_snapshot_auto_heals_pre_fix_giants() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace_snapshot.json");
+        // A stale pre-fix giant (would be tens of MB in the wild).
+        std::fs::write(&path, vec![b' '; (STALE_SNAPSHOT_MAX_BYTES + 1) as usize]).unwrap();
+        assert!(
+            load_snapshot(&path).unwrap().is_none(),
+            "an oversized stale snapshot must be ignored"
+        );
+        assert!(!path.exists(), "and deleted to reclaim its disk");
     }
 
     #[test]
