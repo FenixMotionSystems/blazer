@@ -226,6 +226,37 @@ fn normalize_path(path: &Path) -> anyhow::Result<PathBuf> {
     Ok(normalized)
 }
 
+/// Resolve symlinks as far as the path exists on disk, then re-append any tail
+/// that doesn't exist yet. Unlike [`normalize_path`] (purely lexical), this
+/// defeats a symlink planted INSIDE the workspace that points outside it: the
+/// existing symlink component is resolved to its real target before the
+/// containment check. For a path whose final components don't exist yet (writing
+/// a new file), the deepest existing ancestor is canonicalized and the tail
+/// re-joined. On any failure it falls back to the lexical path so the caller's
+/// containment check never *loosens*.
+fn resolve_symlinks_best_effort(path: &Path) -> PathBuf {
+    let mut ancestor = path.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(real) = std::fs::canonicalize(&ancestor) {
+            let mut result = real;
+            for comp in tail.iter().rev() {
+                result.push(comp);
+            }
+            return result;
+        }
+        match ancestor.file_name().map(|n| n.to_os_string()) {
+            Some(name) => {
+                if !ancestor.pop() {
+                    return path.to_path_buf();
+                }
+                tail.push(name);
+            }
+            None => return path.to_path_buf(),
+        }
+    }
+}
+
 fn resolve_policy_path(raw: &str, policy: &HostPathPolicy) -> anyhow::Result<PathBuf> {
     let raw_path = PathBuf::from(raw);
     let path = if raw_path.is_absolute() {
@@ -247,12 +278,26 @@ fn ensure_policy_path(
 ) -> anyhow::Result<PathBuf> {
     let path = resolve_policy_path(raw, policy)?;
     let normalized_path = normalize_path(&path)?;
-    if allowed_roots.iter().any(|root| match normalize_path(root) {
+    // Gate 1 (lexical): rejects absolute-outside and `..` traversal.
+    let lexically_contained = allowed_roots.iter().any(|root| match normalize_path(root) {
         Ok(normalized_root) => {
             normalized_path.starts_with(&normalized_root) || normalized_root == normalized_path
         }
         Err(_) => false,
-    }) {
+    });
+    // Gate 2 (symlink-safe): `normalize_path` is purely lexical, so a symlink
+    // planted inside the workspace (e.g. via workspace_exec) pointing outside it
+    // passes gate 1 and is then followed by the OS at open time — reading/writing
+    // host files beyond the jail. Resolve symlinks in the existing portion and
+    // confirm the REAL target is still within a root. Roots are canonicalized too
+    // so a workspace mounted under a symlinked prefix compares consistently.
+    let real_path = resolve_symlinks_best_effort(&path);
+    let really_contained = allowed_roots.iter().any(|root| {
+        let real_root = std::fs::canonicalize(root)
+            .unwrap_or_else(|_| normalize_path(root).unwrap_or_else(|_| root.clone()));
+        real_path.starts_with(&real_root) || real_root == real_path
+    });
+    if lexically_contained && really_contained {
         Ok(path)
     } else {
         let dirs_list = allowed_roots
@@ -261,7 +306,7 @@ fn ensure_policy_path(
             .collect::<Vec<_>>()
             .join("\n  ");
         Err(anyhow::anyhow!(
-            "Path '{}' is outside the allowed workspace directories. Valid roots for this operation:\n  {}\nUse absolute paths or paths relative to the workspace root.",
+            "Path '{}' is outside the allowed workspace directories (or resolves outside them through a symlink). Valid roots for this operation:\n  {}\nUse absolute paths or paths relative to the workspace root.",
             raw,
             dirs_list
         ))
@@ -1310,6 +1355,63 @@ impl ToolExecutor {
                 files_affected: vec![],
             },
         })
+    }
+}
+
+#[cfg(test)]
+mod path_policy_symlink_tests {
+    use super::*;
+
+    fn web_policy(root: &std::path::Path) -> HostPathPolicy {
+        HostPathPolicy {
+            surface: Some("web".to_string()),
+            workspace_root: Some(root.to_path_buf()),
+            repo_dir: None,
+            attachments_dir: None,
+            artifacts_dir: None,
+            scratch_dir: None,
+            logs_dir: None,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ensure_policy_path_rejects_symlink_escape() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.txt"), "top secret").unwrap();
+        // Plant a symlink inside the workspace pointing outside it (what a
+        // compromised workspace_exec could do).
+        let link = root.path().join("escape");
+        symlink(outside.path(), &link).unwrap();
+
+        let policy = web_policy(root.path());
+        let roots = vec![root.path().to_path_buf()];
+
+        // A legit file inside the workspace is still allowed.
+        std::fs::write(root.path().join("ok.txt"), "fine").unwrap();
+        assert!(
+            ensure_policy_path(&root.path().join("ok.txt").display().to_string(), &roots, &policy)
+                .is_ok(),
+            "a real in-workspace path must still pass"
+        );
+
+        // Reading an EXISTING file through the symlink is rejected, even though it
+        // is lexically under the root.
+        let escaped = link.join("secret.txt");
+        assert!(
+            ensure_policy_path(&escaped.display().to_string(), &roots, &policy).is_err(),
+            "following a workspace symlink to an outside file must be rejected"
+        );
+
+        // Writing a NEW file through the symlink (target doesn't exist yet) is
+        // rejected too — the symlinked ANCESTOR is resolved.
+        let escaped_new = link.join("planted.txt");
+        assert!(
+            ensure_policy_path(&escaped_new.display().to_string(), &roots, &policy).is_err(),
+            "writing through a workspace symlink must be rejected even for a new file"
+        );
     }
 }
 
