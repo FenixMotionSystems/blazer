@@ -313,13 +313,28 @@ fn should_skip_path(root: &Path, path: &Path) -> bool {
     })
 }
 
+/// Detect a real content change. A size or mtime difference is decisive. When
+/// both match, we only trust an excerpt difference if BOTH fingerprints carry one
+/// — a baseline loaded from disk has no excerpt (they are no longer persisted),
+/// so comparing against it must fall back to len+mtime and never false-positive
+/// every file on the first turn after a resume.
+fn fingerprint_changed(previous: &FileFingerprint, current: &FileFingerprint) -> bool {
+    if previous.len != current.len || previous.modified_ms != current.modified_ms {
+        return true;
+    }
+    match (previous.text_excerpt.as_deref(), current.text_excerpt.as_deref()) {
+        (Some(a), Some(b)) => a != b,
+        _ => false,
+    }
+}
+
 fn diff_snapshots(previous: &WorkspaceSnapshot, current: &WorkspaceSnapshot) -> SnapshotDiff {
     let mut diff = SnapshotDiff::default();
 
     for (path, fingerprint) in &current.files {
         match previous.files.get(path) {
             None => diff.added.push(path.clone()),
-            Some(previous_fp) if previous_fp != fingerprint => {
+            Some(previous_fp) if fingerprint_changed(previous_fp, fingerprint) => {
                 diff.modified.push(path.clone());
                 if diff.diff_hints.len() < MAX_DIFF_HINTS {
                     if let Some(hint) = build_diff_hint(path, previous_fp, fingerprint) {
@@ -521,7 +536,30 @@ fn persist_snapshot(path: &Path, snapshot: &WorkspaceSnapshot) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(path, serde_json::to_string_pretty(snapshot)?)?;
+    // Persist ONLY the change-detection fingerprint (len + mtime). Text excerpts
+    // are kept in memory for in-session diff hints but NEVER written to disk: they
+    // ballooned each snapshot to ~24 MB (multi-GB across sessions) and stored file
+    // contents — including secrets like API keys — in plaintext. On reload the
+    // baseline carries no excerpt, so detection falls back to len+mtime
+    // (see `fingerprint_changed`).
+    let stripped = WorkspaceSnapshot {
+        files: snapshot
+            .files
+            .iter()
+            .map(|(path, fp)| {
+                (
+                    path.clone(),
+                    FileFingerprint {
+                        len: fp.len,
+                        modified_ms: fp.modified_ms,
+                        text_excerpt: None,
+                        excerpt_complete: false,
+                    },
+                )
+            })
+            .collect(),
+    };
+    fs::write(path, serde_json::to_string_pretty(&stripped)?)?;
     Ok(())
 }
 
@@ -560,6 +598,34 @@ mod tests {
         assert!(reminder.contains("src/main.rs: +1 / -1 líneas"));
         assert!(reminder.contains("-    println!(\"old\");"));
         assert!(reminder.contains("+    println!(\"new\");"));
+    }
+
+    #[test]
+    fn persisted_snapshot_drops_excerpts_and_survives_reload_without_false_positives() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("workspace_snapshot.json");
+        let snap = WorkspaceSnapshot {
+            files: BTreeMap::from([("app/.env".into(), fp("SECRET_KEY=super-secret\n", true))]),
+        };
+        persist_snapshot(&path, &snap).unwrap();
+
+        // Secrets (and excerpts at large) must never reach disk.
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !raw.contains("SECRET_KEY=super-secret"),
+            "file contents must not be persisted: {raw}"
+        );
+        assert!(raw.contains("\"len\""), "the len/mtime fingerprint is kept");
+
+        // Reload → baseline has no excerpt. Diffing the SAME live snapshot against
+        // it must report NO changes (no false-positive storm on session resume).
+        let reloaded = load_snapshot(&path).unwrap().unwrap();
+        let diff = diff_snapshots(&reloaded, &snap);
+        assert!(
+            diff.is_empty(),
+            "reload must not flag unchanged files, got modified={:?}",
+            diff.modified
+        );
     }
 
     #[test]
