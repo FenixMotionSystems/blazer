@@ -67,6 +67,12 @@ pub enum ToolType {
     /// text as Markdown. Read-only.
     Ocr,
 
+    /// Render a page range of an uploaded PDF attachment to PNG images (via the
+    /// runner's poppler `pdftoppm`) so a vision-capable model can *see* the
+    /// figures/scans on those pages. Returns the workspace-relative PNG paths.
+    /// Read-only.
+    RenderPdfPages,
+
     /// Manage which runner workspace the session is attached to: list attachable
     /// workspaces (templates + promoted ones, with status), attach to a new
     /// template-based workspace or an existing promoted one, or reset back to the
@@ -344,6 +350,7 @@ impl ToolType {
             Self::WorkspacePersist => "workspace_persist",
             Self::WorkspacePutAttachment => "workspace_put_attachment",
             Self::Ocr => "ocr",
+            Self::RenderPdfPages => "render_pdf_pages",
             Self::WorkspaceManage => "workspace_manage",
             Self::ArtifactList => "artifact_list",
             Self::ArtifactRead => "artifact_read",
@@ -442,6 +449,9 @@ impl ToolType {
                 Some(Self::WorkspacePutAttachment)
             }
             "ocr" | "Ocr" | "ocr_pdf" => Some(Self::Ocr),
+            "render_pdf_pages" | "RenderPdfPages" | "render_pages" | "pdf_to_images" => {
+                Some(Self::RenderPdfPages)
+            }
             "workspace_exec" | "WorkspaceExec" | "workspace" | "sandbox_exec" => {
                 Some(Self::WorkspaceExec)
             }
@@ -553,6 +563,9 @@ impl ToolType {
             }
             Self::Ocr => {
                 "Runs OCR (glmocr) on an uploaded attachment (PDF) and returns its text as Markdown. Use for scanned/image-only PDFs that have no extractable text layer, or when the user explicitly asks for an OCR of a document. Argument: attachment_id (from the available_attachments catalog)."
+            }
+            Self::RenderPdfPages => {
+                "Renders specific pages of an uploaded PDF attachment to PNG images (poppler pdftoppm at 150 DPI, in the runner) so you can SEE their figures, diagrams, charts or scanned layout. Use when the text layer is not enough and you need to look at the pages. Then view each produced PNG with image_analysis (or, if the chat model has native vision, they are delivered directly). Arguments: attachment_id (from the available_attachments catalog) and pages like \"6-10,13\" (max 20 pages per call)."
             }
             Self::WorkspaceManage => {
                 "Manage the session's runner workspace. action=\"list\": show attachable workspaces (cooked templates + promoted ones, with status: idle / in use by another session / executing). action=\"attach\" with template=\"<id>\" creates a fresh workspace from that template and switches to it (for something more involved); with workspace_id=\"<id>\" attaches to an existing promoted one. action=\"reset\" goes back to the session's basic workspace. Takes effect from the next turn. Use workspace_persist to promote the current one so other sessions can see/attach it."
@@ -668,6 +681,7 @@ impl ToolType {
             Self::WorkspacePersist => "📌",
             Self::WorkspacePutAttachment => "📎",
             Self::Ocr => "🔤",
+            Self::RenderPdfPages => "🖼",
             Self::WorkspaceManage => "🗃",
             Self::ArtifactList => "🗂",
             Self::ArtifactRead => "📖",
@@ -786,6 +800,7 @@ impl ToolType {
                 | Self::BrowserNetwork
                 | Self::SwarmList
                 | Self::Ocr
+                | Self::RenderPdfPages
         )
     }
 
@@ -885,6 +900,7 @@ impl ToolType {
             Self::WorkspacePersist,
             Self::WorkspacePutAttachment,
             Self::Ocr,
+            Self::RenderPdfPages,
             Self::WorkspaceManage,
             Self::ArtifactList,
             Self::ArtifactRead,
@@ -1171,6 +1187,21 @@ impl ToolType {
                     }
                 },
                 "required": ["attachment_id"]
+            }),
+
+            Self::RenderPdfPages => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "attachment_id": {
+                        "type": "string",
+                        "description": "The id of the PDF attachment to render, from the available_attachments catalog."
+                    },
+                    "pages": {
+                        "type": "string",
+                        "description": "Which pages to render, 1-based, as a comma list of singletons and ranges, e.g. \"6-10,13\". Max 20 pages total per call."
+                    }
+                },
+                "required": ["attachment_id", "pages"]
             }),
 
             Self::WorkspaceManage => serde_json::json!({
@@ -2817,6 +2848,7 @@ impl ToolType {
             Self::WorkspacePersist => "name?: str",
             Self::WorkspacePutAttachment => "attachment_id: str",
             Self::Ocr => "attachment_id: str",
+            Self::RenderPdfPages => "attachment_id: str, pages: str",
             Self::WorkspaceManage => "action: list|attach|reset, template?: str, workspace_id?: str, name?: str",
             Self::ArtifactList => "path_prefix?: str, kind?: str",
             Self::ArtifactRead => "path: str, offset?: int, limit?: int",
@@ -2913,6 +2945,7 @@ impl ToolType {
             Self::WorkspacePersist => "name?: str",
             Self::WorkspacePutAttachment => "attachment_id: str",
             Self::Ocr => "attachment_id: str",
+            Self::RenderPdfPages => "attachment_id: str, pages: str (e.g. \"6-10,13\", max 20 pages)",
             Self::WorkspaceManage => "action: list|attach|reset, template?: str, workspace_id?: str, name?: str",
             Self::ArtifactList => "path_prefix?: str, kind?: str, limit?: int",
             Self::ArtifactRead => "path: str, offset?: int, limit?: int",
@@ -2994,6 +3027,95 @@ impl ToolType {
         };
         format!("{}({}) — {}", self.name(), params, self.description())
     }
+}
+
+/// Default cap on how many PDF pages a single `render_pdf_pages` call may render,
+/// so a request can't dump a 100-page PDF as images.
+pub const MAX_RENDER_PDF_PAGES: usize = 20;
+
+/// Parse a page spec like `"6-10,13"` into an ordered, de-duplicated list of
+/// 1-based page numbers (e.g. `[6,7,8,9,10,13]`).
+///
+/// Pure, no I/O. Rejects: empty/whitespace input, empty segments, non-numeric
+/// tokens, page 0, reversed ranges (`10-6`), and any spec whose total expanded
+/// page count exceeds `max_pages`.
+pub fn parse_page_spec(spec: &str, max_pages: usize) -> Result<Vec<u32>, String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        return Err("pages is empty — give something like \"6-10,13\"".to_string());
+    }
+
+    let mut pages: Vec<u32> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    for raw_segment in trimmed.split(',') {
+        let segment = raw_segment.trim();
+        if segment.is_empty() {
+            return Err(format!("empty page segment in \"{spec}\""));
+        }
+
+        if let Some((lo_raw, hi_raw)) = segment.split_once('-') {
+            let lo = parse_page_number(lo_raw.trim(), spec)?;
+            let hi = parse_page_number(hi_raw.trim(), spec)?;
+            if lo > hi {
+                return Err(format!("reversed page range \"{segment}\" (start > end)"));
+            }
+            for page in lo..=hi {
+                if seen.insert(page) {
+                    pages.push(page);
+                }
+                if pages.len() > max_pages {
+                    return Err(format!(
+                        "too many pages requested (cap is {max_pages} per call)"
+                    ));
+                }
+            }
+        } else {
+            let page = parse_page_number(segment, spec)?;
+            if seen.insert(page) {
+                pages.push(page);
+            }
+            if pages.len() > max_pages {
+                return Err(format!(
+                    "too many pages requested (cap is {max_pages} per call)"
+                ));
+            }
+        }
+    }
+
+    if pages.is_empty() {
+        return Err(format!("no pages parsed from \"{spec}\""));
+    }
+    Ok(pages)
+}
+
+fn parse_page_number(token: &str, spec: &str) -> Result<u32, String> {
+    let n: u32 = token
+        .parse()
+        .map_err(|_| format!("invalid page number \"{token}\" in \"{spec}\""))?;
+    if n == 0 {
+        return Err(format!("page numbers are 1-based; 0 is invalid in \"{spec}\""));
+    }
+    Ok(n)
+}
+
+/// Group an ordered list of page numbers into contiguous inclusive `(first,last)`
+/// runs, so a spec with gaps (`6-8,13`) renders as separate `pdftoppm -f/-l`
+/// ranges (`[(6,8),(13,13)]`) instead of one range that would also rasterise the
+/// unwanted pages in the gap.
+pub fn contiguous_page_ranges(pages: &[u32]) -> Vec<(u32, u32)> {
+    let mut sorted: Vec<u32> = pages.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    for &page in &sorted {
+        match ranges.last_mut() {
+            Some(last) if page == last.1 + 1 => last.1 = page,
+            _ => ranges.push((page, page)),
+        }
+    }
+    ranges
 }
 
 /// One member of a `swarm_spawn` batch (or the single member of `swarm_add`).
@@ -3154,6 +3276,59 @@ mod tests {
         assert_eq!(ToolType::from_name("ocr"), Some(ToolType::Ocr));
         assert_eq!(ToolType::Ocr.name(), "ocr");
         assert!(ToolType::Ocr.is_read_only());
+    }
+
+    #[test]
+    fn render_pdf_pages_tool_roundtrip() {
+        assert_eq!(
+            ToolType::from_name("render_pdf_pages"),
+            Some(ToolType::RenderPdfPages)
+        );
+        assert_eq!(ToolType::RenderPdfPages.name(), "render_pdf_pages");
+        assert!(ToolType::RenderPdfPages.is_read_only());
+        assert!(ToolType::all().contains(&ToolType::RenderPdfPages));
+        // Schema advertises both required args.
+        let schema = ToolType::RenderPdfPages.parameters_schema();
+        let required = schema["required"].as_array().unwrap();
+        assert!(required.iter().any(|v| v == "attachment_id"));
+        assert!(required.iter().any(|v| v == "pages"));
+    }
+
+    #[test]
+    fn parses_ranges_and_singletons() {
+        assert_eq!(
+            parse_page_spec("6-8,13", 20).unwrap(),
+            vec![6, 7, 8, 13]
+        );
+        assert_eq!(parse_page_spec("6-10,13", 20).unwrap(), vec![6, 7, 8, 9, 10, 13]);
+        assert_eq!(parse_page_spec(" 3 ", 20).unwrap(), vec![3]);
+        // De-duplicates overlapping requests, preserving first-seen order.
+        assert_eq!(parse_page_spec("1-3,2,3,5", 20).unwrap(), vec![1, 2, 3, 5]);
+
+        assert!(parse_page_spec("10-6", 20).is_err()); // reversed
+        assert!(parse_page_spec("", 20).is_err()); // empty
+        assert!(parse_page_spec("   ", 20).is_err()); // whitespace only
+        assert!(parse_page_spec("6,,7", 20).is_err()); // empty segment
+        assert!(parse_page_spec("abc", 20).is_err()); // non-numeric
+        assert!(parse_page_spec("0", 20).is_err()); // 1-based, 0 invalid
+        assert!(parse_page_spec("0-3", 20).is_err()); // 0 in range
+        assert!(parse_page_spec("1-100", 20).is_err()); // over cap
+        assert!(parse_page_spec("1,2,3", 2).is_err()); // singletons over cap
+    }
+
+    #[test]
+    fn contiguous_ranges_split_on_gaps() {
+        assert_eq!(
+            contiguous_page_ranges(&[6, 7, 8, 13]),
+            vec![(6, 8), (13, 13)]
+        );
+        assert_eq!(contiguous_page_ranges(&[6, 7, 8, 9, 10]), vec![(6, 10)]);
+        // Handles unsorted / duplicate input defensively.
+        assert_eq!(
+            contiguous_page_ranges(&[13, 6, 8, 7, 6]),
+            vec![(6, 8), (13, 13)]
+        );
+        assert_eq!(contiguous_page_ranges(&[]), Vec::<(u32, u32)>::new());
     }
 
     #[test]
