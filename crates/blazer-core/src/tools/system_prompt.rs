@@ -102,6 +102,7 @@ fn should_expose_in_prompt(
                 | ToolType::KnowledgeSearch
                 | ToolType::KnowledgeRead
                 | ToolType::Ocr
+                | ToolType::RenderPdfPages
         );
     }
 
@@ -175,6 +176,7 @@ fn should_expose_in_prompt(
             | ToolType::CanvasEdit
             | ToolType::UpdateAgentDraft
             | ToolType::ActivateGoal
+            | ToolType::RenderPdfPages
     ) && workload != Some(PromptWorkload::Autonomous)
         && !(surface == Some("web")
             && matches!(
@@ -652,6 +654,17 @@ mod tests {
     fn web_chat_tools_include_ocr() {
         assert!(should_expose_in_prompt(
             &ToolType::Ocr,
+            Some("web"),
+            Some(PromptWorkload::Chat)
+        ));
+    }
+
+    #[test]
+    fn web_chat_tools_include_render_pdf_pages() {
+        // The prompt filter must mirror the web-chat manifest (host_capabilities
+        // `restrict_web_chat`) or the parser allowlist silently drops the call.
+        assert!(should_expose_in_prompt(
+            &ToolType::RenderPdfPages,
             Some("web"),
             Some(PromptWorkload::Chat)
         ));

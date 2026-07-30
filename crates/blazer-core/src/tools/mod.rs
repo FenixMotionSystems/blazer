@@ -858,6 +858,9 @@ impl ToolExecutor {
             ToolType::Ocr => {
                 workspace::ocr(&args, self.host_capabilities_manifest.as_deref()).await
             }
+            ToolType::RenderPdfPages => {
+                workspace::render_pdf_pages(&args, self.host_capabilities_manifest.as_deref()).await
+            }
             ToolType::WorkspaceManage => {
                 workspace::manage(&args, self.host_capabilities_manifest.as_deref()).await
             }
