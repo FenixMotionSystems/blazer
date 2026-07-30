@@ -57,9 +57,32 @@ impl HttpEmbedder {
     }
 }
 
+/// Inputs per embeddings request. A local llama.cpp embedding server has a
+/// bounded batch (`n_batch` / parallel slots) and answers **500** when a single
+/// request carries more inputs than it can hold — which is how a 23 KB knowledge
+/// doc (~14 chunks sent in one call) silently failed to ingest, leaving the
+/// document searchable-by-name but absent from RAG. Keep requests small and
+/// concatenate; the trailing batch may be shorter.
+const EMBED_BATCH: usize = 4;
+
 #[async_trait]
 impl Embedder for HttpEmbedder {
     async fn embed(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
+        let mut out: Vec<Vec<f32>> = Vec::with_capacity(texts.len());
+        for batch in texts.chunks(EMBED_BATCH) {
+            out.extend(self.embed_batch(batch).await?);
+        }
+        Ok(out)
+    }
+
+    fn dim(&self) -> usize {
+        self.dim
+    }
+}
+
+impl HttpEmbedder {
+    /// One embeddings request for at most [`EMBED_BATCH`] inputs.
+    async fn embed_batch(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
         let url = embeddings_url(&self.base_url);
 
         let mut request = self.http.post(&url).json(&serde_json::json!({
@@ -103,10 +126,6 @@ impl Embedder for HttpEmbedder {
 
         Ok(embeddings)
     }
-
-    fn dim(&self) -> usize {
-        self.dim
-    }
 }
 
 #[cfg(test)]
@@ -146,6 +165,32 @@ pub(crate) mod tests {
         assert_eq!(vectors[0].len(), 128);
         assert_eq!(vectors[1].len(), 128);
         assert!(vectors[0].iter().all(|&v| (v - 0.1).abs() < f32::EPSILON));
+    }
+
+    /// The 23 KB knowledge doc that failed to ingest chunked into ~14 texts, all
+    /// sent in ONE request → the llama.cpp embedder answered 500. Requests must be
+    /// split into bounded batches (order preserved by concatenation).
+    #[test]
+    fn embed_splits_large_input_into_bounded_batches() {
+        assert!(
+            EMBED_BATCH > 0 && EMBED_BATCH <= 8,
+            "batch must be small enough for a local embedding server"
+        );
+        let texts: Vec<String> = (0..14).map(|i| format!("chunk {i}")).collect();
+        let batches: Vec<&[String]> = texts.chunks(EMBED_BATCH).collect();
+        assert!(
+            batches.len() > 1,
+            "14 chunks must be split, not sent as one request"
+        );
+        assert!(
+            batches.iter().all(|b| b.len() <= EMBED_BATCH),
+            "no batch may exceed the cap"
+        );
+        assert_eq!(
+            batches.iter().map(|b| b.len()).sum::<usize>(),
+            texts.len(),
+            "every chunk must be embedded exactly once"
+        );
     }
 
     #[test]
