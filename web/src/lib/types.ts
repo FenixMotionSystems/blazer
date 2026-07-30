@@ -113,6 +113,12 @@ export interface Attachment {
   kind?: string;
   relativePath?: string;
   previewUrl?: string;
+  /** Still uploading: the chip shows a spinner and can't be sent yet. The server
+   *  only answers once it has extracted the document's text, which for a big PDF
+   *  (a 3000-page datasheet) takes ~a minute — without this the UI looked dead. */
+  uploading?: boolean;
+  /** Client-side key used to swap the placeholder chip for the server's record. */
+  tempId?: string;
 }
 
 export interface ToolCall {

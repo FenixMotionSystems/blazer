@@ -1,14 +1,15 @@
 <script lang="ts">
   import { fly } from 'svelte/transition';
-  import type { AttachType, Attachment } from '$lib/types';
   import { copyFor } from '$lib/i18n';
-  import { app, ensureActiveChatSessionId, updateActiveChatSession } from '$lib/stores/app.svelte';
-  import { conn, serverFetch, effectiveServerUrl } from '$lib/stores/connection.svelte';
+  import { app } from '$lib/stores/app.svelte';
+  import { conn } from '$lib/stores/connection.svelte';
 
   interface Props {
-    onAttach: (att: Attachment) => void;
+    /** Hand the picked files to the parent, which owns the upload (and shows a
+     *  pending chip with a spinner while the server extracts the text). */
+    onFiles: (files: File[]) => void;
   }
-  let { onAttach }: Props = $props();
+  let { onFiles }: Props = $props();
 
   let open = $state(false);
 
@@ -60,71 +61,18 @@
 
   const copy = $derived(copyFor(app.locale));
 
-  function formatBytes(bytes: number) {
-    if (bytes === 0) return '0 B';
-    const k = 1024, sizes = ['B', 'KB', 'MB', 'GB'], i = Math.floor(Math.log(bytes) / Math.log(k));
-    return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
-  }
-
   function pick(item: typeof items[0]) {
     open = false;
     const input = document.createElement('input');
     input.type = 'file';
     input.multiple = true;
     input.accept = item.accept;
-    input.onchange = async (e) => {
+    input.onchange = (e) => {
       const files = (e.target as HTMLInputElement).files;
       if (!files || files.length === 0) return;
-
-      if (!app.activeChatId) updateActiveChatSession();
-      const sessionId = app.activeChatId ?? ensureActiveChatSessionId();
-      if (!sessionId) return;
-
-      const formData = new FormData();
-      for (let i = 0; i < files.length; i++) {
-        formData.append('file', files[i]);
-      }
-
-      try {
-        const res = await serverFetch(`${effectiveServerUrl()}/api/files/upload/${sessionId}`, {
-          method: 'POST',
-          body: formData
-        });
-        if (!res.ok) throw new Error('Upload failed');
-        const data = await res.json();
-        for (const f of data.files) {
-          const id = f.id;
-          onAttach({
-            id,
-            type: classifyToAttachType(f.kind),
-            name: f.originalName ?? f.original_name ?? 'upload',
-            size: formatBytes(f.sizeBytes ?? f.size_bytes ?? 0),
-            mimeType: f.mimeType ?? f.mime_type,
-            kind: f.kind,
-            relativePath: f.relativePath ?? f.relative_path,
-            previewUrl: id ? `${effectiveServerUrl()}/api/files/download/${sessionId}/${id}` : undefined,
-          });
-        }
-      } catch (err) {
-        console.error('File upload err:', err);
-      }
+      onFiles(Array.from(files));
     };
     input.click();
-  }
-
-  function classifyToAttachType(backendKind: string): AttachType {
-    const k = (backendKind || '').toLowerCase();
-    switch (k) {
-      case 'image': return 'img';
-      case 'audio': return 'aud';
-      case 'pdf': return 'pdf';
-      case 'docx': return 'doc';
-      case 'spreadsheet': return 'xls';
-      case 'presentation': return 'ppt';
-      case 'markdown': return 'md';
-      case 'code': return 'code';
-      default: return 'code';
-    }
   }
 
   function toggle(e: MouseEvent) {

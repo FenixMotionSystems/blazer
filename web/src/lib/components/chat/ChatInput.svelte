@@ -26,6 +26,9 @@
   let text = $state('');
   let pending: Attachment[] = $state([]);
   let taEl = $state<HTMLTextAreaElement | null>(null);
+  let uploadError = $state<string | null>(null);
+  /** An attachment without a server id yet can't be sent. */
+  const uploadInFlight = $derived(pending.some((att) => att.uploading));
 
   // "Type anywhere" — when a printable key is pressed while no input/textarea/
   // contenteditable has focus, redirect focus to the chat input.
@@ -96,6 +99,23 @@
       formData.append('file', file);
     }
 
+    // Show a chip per file straight away. The server only answers once it has
+    // extracted the document's text — ~a minute for a 3000-page datasheet — so
+    // without this the UI stayed empty and the upload looked like it had failed
+    // (users re-picked the same file over and over).
+    const batchId = `up-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const placeholders: Attachment[] = filesToUpload.map((file, i) => ({
+      tempId: `${batchId}-${i}`,
+      type: file.type.includes('pdf') ? 'pdf' : 'doc',
+      name: file.name,
+      size: formatBytes(file.size),
+      uploading: true,
+    }));
+    pending = [...pending, ...placeholders];
+    const dropPlaceholders = () => {
+      pending = pending.filter((att) => !att.tempId?.startsWith(batchId));
+    };
+
     try {
       const res = await serverFetch(`${effectiveServerUrl()}/api/files/upload/${sessionId}`, {
         method: 'POST',
@@ -103,6 +123,7 @@
       });
       if (!res.ok) throw new Error('Upload failed');
       const data = await res.json();
+      dropPlaceholders();
       for (const f of data.files) {
         const id = f.id;
         addAttachment({
@@ -117,6 +138,12 @@
         });
       }
     } catch (err) {
+      // Drop the spinners rather than leaving them stuck forever, and say so.
+      dropPlaceholders();
+      uploadError = filesToUpload.length === 1
+        ? `No se pudo subir ${filesToUpload[0].name}`
+        : `No se pudieron subir ${filesToUpload.length} archivos`;
+      setTimeout(() => { uploadError = null; }, 6000);
       console.error('File upload err:', err);
     }
   }
@@ -199,6 +226,9 @@
 
   function send() {
     if (!text.trim() && !pending.length) return;
+    // Don't send a chip the server hasn't registered yet — it would arrive with
+    // no id and the agent would never see the document.
+    if (uploadInFlight) return;
     // Slash commands
     if (text.trim() === '/canvas') {
       const canvas = ensureCanvasState();
@@ -256,7 +286,7 @@
     <!-- Toolbar -->
     <div class="toolbar">
       {#if showAttachments}
-        <AttachPopover onAttach={addAttachment} />
+        <AttachPopover onFiles={uploadFiles} />
       {/if}
       <button
         type="button"
@@ -295,10 +325,18 @@
           <button
             type="button"
             class="att-chip {CHIP_COLOR[att.type] ?? 'chip-accent'}"
-            onclick={() => previewAtt(att)}
-            title={att.type === 'img' || att.type === 'pdf' || att.type === 'aud' ? att.name : undefined}
+            class:uploading={att.uploading}
+            onclick={() => { if (!att.uploading) previewAtt(att); }}
+            title={att.uploading
+              ? `${att.name} — extrayendo texto…`
+              : (att.type === 'img' || att.type === 'pdf' || att.type === 'aud' ? att.name : undefined)}
           >
-            {CHIP_ICON[att.type] ?? '📎'} {att.name}
+            {#if att.uploading}
+              <span class="chip-spinner" aria-label="Subiendo"></span>
+            {:else}
+              {CHIP_ICON[att.type] ?? '📎'}
+            {/if}
+            {att.name}
             <span
               class="chip-rm"
               role="button"
@@ -315,6 +353,10 @@
           </button>
         {/each}
       </div>
+    {/if}
+
+    {#if uploadError}
+      <div class="upload-error">{uploadError}</div>
     {/if}
 
     <!-- Text + send -->
@@ -449,6 +491,19 @@
   transition: opacity 0.15s;
 }
 .chip-rm:hover { opacity: 1; }
+
+/* Upload in flight: the server answers only after extracting the text, which for
+   a very large PDF takes ~a minute. Spin so the wait reads as progress. */
+.att-chip.uploading { opacity: .75; cursor: default; }
+.chip-spinner {
+  width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0;
+  border: 1.5px solid currentColor; border-top-color: transparent;
+  animation: chip-spin 0.7s linear infinite;
+}
+@keyframes chip-spin { to { transform: rotate(360deg); } }
+.upload-error {
+  margin-top: 6px; font-size: 11.5px; color: var(--red, #f87171);
+}
 
 .chip-green  { background: rgba(74,222,128,0.08);  border-color: rgba(74,222,128,0.25);  color: var(--green);  }
 .chip-yellow { background: rgba(251,191,36,0.08);  border-color: rgba(251,191,36,0.25);  color: var(--yellow); }
