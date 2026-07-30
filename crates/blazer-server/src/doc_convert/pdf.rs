@@ -1,25 +1,41 @@
 use crate::doc_convert::ConvertOutcome;
 
+/// Extract a PDF's text layer, page by page.
+///
+/// Uses `pdf_oxide` (pure Rust, MIT/Apache). It replaced `pdf-extract`, which
+/// PANICKED with "missing unicode map and encoding" on any PDF whose fonts use a
+/// custom encoding without a ToUnicode map — i.e. essentially every LaTeX /
+/// xdvipdfmx document, including the ESP32-P4 datasheet that surfaced this. That
+/// panic made a perfectly digital 102-page PDF look scanned, so it was misrouted
+/// to OCR (which then timed out) and the agent got nothing.
+///
+/// A PDF with no text layer (a real scan) still yields `NeedsOcr` — that is the
+/// legitimate OCR path.
 pub fn pdf_to_text(bytes: &[u8]) -> ConvertOutcome {
-    // pdf-extract doesn't just return Err on bad input — it PANICS on a fair
-    // number of malformed / edge-case PDFs (unsupported encodings, broken content
-    // streams, …). A plain match would let that unwind out of the upload handler
-    // (500) instead of degrading gracefully. Catch the unwind and fall back to OCR.
-    let extracted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        pdf_extract::extract_text_from_mem(bytes)
-    }));
+    // Defence in depth: a third-party parser fed untrusted input must never be
+    // able to unwind into the upload handler, whatever crate is underneath.
+    let extracted =
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| extract_text_layer(bytes)));
     match extracted {
-        Ok(Ok(text)) => {
-            let trimmed = text.trim();
-            if trimmed.is_empty() {
-                ConvertOutcome::NeedsOcr
-            } else {
-                ConvertOutcome::Text(trimmed.to_string())
-            }
-        }
-        // Err(_) = pdf-extract returned an error; Outer Err = it panicked.
-        Ok(Err(_)) | Err(_) => ConvertOutcome::NeedsOcr,
+        Ok(Some(text)) if !text.trim().is_empty() => ConvertOutcome::Text(text.trim().to_string()),
+        // No text layer, a parse error, or a panic → let OCR try.
+        _ => ConvertOutcome::NeedsOcr,
     }
+}
+
+/// Concatenate every page's text. A page that fails to extract is skipped rather
+/// than failing the whole document — one broken page shouldn't lose the other 101.
+fn extract_text_layer(bytes: &[u8]) -> Option<String> {
+    let doc = pdf_oxide::PdfDocument::from_bytes(bytes.to_vec()).ok()?;
+    let pages = doc.page_count().ok()?;
+    let mut out = String::new();
+    for page in 0..pages {
+        if let Ok(text) = doc.extract_text(page) {
+            out.push_str(&text);
+            out.push('\n');
+        }
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -62,5 +78,26 @@ startxref
             ConvertOutcome::NeedsOcr,
             "invalid PDF should be NeedsOcr"
         );
+    }
+
+    /// Regression for the ESP32-P4 datasheet class of failure: a LaTeX-produced
+    /// PDF whose fonts carry no ToUnicode map. `pdf-extract` PANICKED on these, so
+    /// a digital 102-page document was misrouted to OCR; the text layer must come
+    /// out instead. Runs only when the sample is present (multi-MB, not in-repo).
+    #[test]
+    fn latex_pdf_without_tounicode_yields_text_not_ocr() {
+        let sample = std::path::Path::new("/home/user/Descargas/esp32-p4_datasheet_en.pdf");
+        let Ok(bytes) = std::fs::read(sample) else {
+            eprintln!("skipping: sample PDF not present at {}", sample.display());
+            return;
+        };
+        match pdf_to_text(&bytes) {
+            ConvertOutcome::Text(text) => assert!(
+                text.len() > 100_000,
+                "expected the full text layer (~190k chars), got {}",
+                text.len()
+            ),
+            other => panic!("expected Text for a digital PDF, got {other:?}"),
+        }
     }
 }

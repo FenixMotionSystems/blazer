@@ -1017,18 +1017,14 @@ fn extract_preview(
             Err(_) => (None, "docx_parse_failed".to_string()),
         },
         SessionFileKind::Pdf => {
-            // pdf-extract PANICS (not just returns Err) on many malformed /
-            // edge-case PDFs — unsupported encodings, broken content streams,
-            // huge dense datasheets. A plain match lets that unwind out of the
-            // upload handler, so the request dies with an EMPTY response: the
-            // instant "Failed to fetch" the user hit attaching ESP32 datasheets.
-            // Catch the unwind and degrade gracefully, exactly like
-            // doc_convert::pdf::pdf_to_text already does for the knowledge path.
-            let extracted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                pdf_extract::extract_text_from_mem(bytes)
-            }));
-            match extracted {
-                Ok(Ok(text)) if !text.trim().is_empty() => {
+            // Delegate to the one PDF extractor (doc_convert::pdf) so the preview
+            // and the full-text injection can never disagree about whether a PDF
+            // has a text layer. It is panic-guarded there: a parser fed untrusted
+            // input must not unwind out of the upload handler, which is what
+            // killed the request with an empty response ("Failed to fetch") when
+            // attaching ESP32 datasheets.
+            match crate::doc_convert::pdf::pdf_to_text(bytes) {
+                crate::doc_convert::ConvertOutcome::Text(text) => {
                     (Some(truncate_preview(&text)), "parsed_pdf".to_string())
                 }
                 _ => (

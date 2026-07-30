@@ -51,7 +51,12 @@ roxmltree = "0.21"
 # Archive (session export/import)
 tar = "0.4"
 zstd = "0.13.3"
-pdf-extract = "0.12"
+# PDF text extraction. Replaced pdf-extract, which PANICS with "missing unicode
+# map and encoding" on PDFs whose fonts use a custom encoding without a ToUnicode
+# map (every LaTeX/xdvipdfmx doc — e.g. the ESP32-P4 datasheet). pdf_oxide is pure
+# Rust (no native lib to ship, memory-safe parsing of untrusted input) and
+# MIT/Apache licensed.
+pdf_oxide = "0.3"
 dirs = "6.0.0"
 csv = "1"
 calamine = "0.35"
