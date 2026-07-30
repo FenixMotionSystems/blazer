@@ -377,7 +377,13 @@
           </svg>
         </button>
       {:else}
-        <button class="send-btn" aria-label="Send" onclick={send} disabled={!text.trim() && !pending.length}>
+        <button
+          class="send-btn"
+          aria-label="Send"
+          onclick={send}
+          title={uploadInFlight ? 'Esperando a que termine de subirse el archivo…' : undefined}
+          disabled={(!text.trim() && !pending.length) || uploadInFlight}
+        >
           {#if sendLabel}
             {sendLabel}
           {:else}

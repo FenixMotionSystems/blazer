@@ -67,6 +67,12 @@ pub struct SessionFileRecord {
     pub created_at: String,
     pub text_preview: Option<String>,
     pub parse_status: String,
+    /// SHA-256 of the file's bytes, used to recognise a re-upload of the same
+    /// content within a session and reuse the existing record instead of storing
+    /// (and re-extracting) a duplicate. Absent on records written before this
+    /// existed — those simply never dedupe.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -288,6 +294,7 @@ async fn save_base64_item(
         created_at: Utc::now().to_rfc3339(),
         text_preview,
         parse_status,
+        content_sha256: Some(sha256_hex(&bytes)),
     };
 
     let meta_path = attachments_dir.join(format!("{}.json", file_id));
@@ -884,6 +891,51 @@ async fn build_artifact_record(
     })
 }
 
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
+}
+
+/// Find an attachment this session already holds with identical content.
+///
+/// Extraction is the expensive half of an upload (~a minute for a 3000-page PDF),
+/// so a user who re-picks the same file — which is exactly what happens when the
+/// wait makes an upload look stuck — should get the existing record back rather
+/// than a second copy on disk and a second extraction. Scoped to the session on
+/// purpose: sharing one file across sessions would need reference counting before
+/// anything could ever be deleted safely.
+async fn find_duplicate(
+    attachments_dir: &Path,
+    session_id: &str,
+    sha256: &str,
+    size_bytes: u64,
+) -> Option<SessionFileRecord> {
+    let mut entries = fs::read_dir(attachments_dir).await.ok()?;
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&path).await else {
+            continue;
+        };
+        let Ok(record) = serde_json::from_str::<SessionFileRecord>(&text) else {
+            continue;
+        };
+        if record.session_id == session_id
+            && record.size_bytes == size_bytes
+            && record.content_sha256.as_deref() == Some(sha256)
+            // Don't hand back a record whose bytes were removed underneath us.
+            && fs::metadata(&record.absolute_path).await.is_ok()
+        {
+            return Some(record);
+        }
+    }
+    None
+}
+
 async fn save_field(
     attachments_dir: &Path,
     session_id: &str,
@@ -899,6 +951,17 @@ async fn save_field(
         .unwrap_or_else(|| guess_mime_type(&original_name).to_string());
     let kind = classify_file_kind(&original_name, &mime_type);
     let bytes = field.bytes().await?;
+    let sha256 = sha256_hex(&bytes);
+    if let Some(existing) =
+        find_duplicate(attachments_dir, session_id, &sha256, bytes.len() as u64).await
+    {
+        tracing::debug!(
+            file = %existing.original_name,
+            id = %existing.id,
+            "attachment already in this session; reusing it instead of re-extracting"
+        );
+        return Ok(existing);
+    }
     let file_id = Uuid::new_v4().to_string();
     let stored_name = format!("{}-{}", file_id, sanitize_filename(&original_name));
     let file_path = attachments_dir.join(&stored_name);
@@ -928,6 +991,7 @@ async fn save_field(
         created_at: Utc::now().to_rfc3339(),
         text_preview,
         parse_status,
+        content_sha256: Some(sha256),
     };
 
     let meta_path = attachments_dir.join(format!("{}.json", file_id));
@@ -1124,6 +1188,64 @@ fn truncate_preview(text: &str) -> String {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    fn record_for(session: &str, sha: &str, path: &Path) -> SessionFileRecord {
+        SessionFileRecord {
+            id: "rec-1".into(),
+            session_id: session.into(),
+            original_name: "doc.pdf".into(),
+            stored_name: "rec-1-doc.pdf".into(),
+            relative_path: "workspaces/x/assets/rec-1-doc.pdf".into(),
+            absolute_path: path.display().to_string(),
+            mime_type: "application/pdf".into(),
+            kind: "pdf".into(),
+            size_bytes: 3,
+            created_at: "2026-07-30T00:00:00Z".into(),
+            text_preview: Some("hi".into()),
+            parse_status: "parsed_pdf".into(),
+            content_sha256: Some(sha.into()),
+        }
+    }
+
+    /// Re-picking the same file (what users did while a slow upload looked stuck,
+    /// leaving 10 copies of one 22 MB PDF on disk) must reuse the stored record —
+    /// but only within the same session, and only while its bytes still exist.
+    #[tokio::test]
+    async fn find_duplicate_matches_same_content_in_same_session_only() {
+        let dir = tempdir().unwrap();
+        let blob = dir.path().join("rec-1-doc.pdf");
+        std::fs::write(&blob, b"abc").unwrap();
+        let sha = sha256_hex(b"abc");
+        let record = record_for("sess-a", &sha, &blob);
+        std::fs::write(
+            dir.path().join("rec-1.json"),
+            serde_json::to_string(&record).unwrap(),
+        )
+        .unwrap();
+
+        assert!(
+            find_duplicate(dir.path(), "sess-a", &sha, 3).await.is_some(),
+            "identical content in the same session must be reused"
+        );
+        assert!(
+            find_duplicate(dir.path(), "sess-b", &sha, 3).await.is_none(),
+            "another session must not adopt this session's file"
+        );
+        assert!(
+            find_duplicate(dir.path(), "sess-a", &sha256_hex(b"zzz"), 3)
+                .await
+                .is_none(),
+            "different content must not match"
+        );
+
+        // Bytes deleted underneath the record → no reuse (we'd hand back a path
+        // that no longer resolves).
+        std::fs::remove_file(&blob).unwrap();
+        assert!(
+            find_duplicate(dir.path(), "sess-a", &sha, 3).await.is_none(),
+            "a record whose file is gone must not be reused"
+        );
+    }
 
     #[test]
     fn extract_preview_on_malformed_pdf_does_not_panic() {
