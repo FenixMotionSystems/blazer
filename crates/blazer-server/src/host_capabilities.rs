@@ -191,6 +191,7 @@ fn available_host_tools_json(
             ToolType::KnowledgeSearch,
             ToolType::KnowledgeRead,
             ToolType::Ocr,
+            ToolType::RenderPdfPages,
         ]
     } else {
         let is_tui_or_fenixpad = matches!(surface, ClientSurface::Tui | ClientSurface::FenixPad);
@@ -224,6 +225,7 @@ fn available_host_tools_json(
             ToolType::SkillRefine,
             ToolType::KnowledgeSearch,
             ToolType::KnowledgeRead,
+            ToolType::RenderPdfPages,
         ];
         // Artifact tools only make sense for web surface (they require an artifact panel to display)
         if !is_tui_or_fenixpad {
@@ -251,6 +253,10 @@ fn available_host_tools_json(
         .filter(|tool| match tool {
             ToolType::WebFetch | ToolType::WebSearch => allow_outbound_api,
             ToolType::ImageAnalysis => vision_supported,
+            // Rendering PDF pages to images is only useful if the pages can then
+            // be *seen*: gate it on the same vision signal as image_analysis.
+            // Without a vision route the manifest steers the model to `ocr`.
+            ToolType::RenderPdfPages => vision_supported,
             ToolType::OracleCall => has_oracle,
             ToolType::McpCall => has_mcp,
             _ => true,
@@ -660,7 +666,12 @@ pub fn build_host_capabilities_manifest(
             },
             "notes": [
                 "Uploaded files are listed in the workspace's available_attachments catalog; pull one into the active workspace with workspace_put_attachment, then read it from attachments/<name> (a relative path).",
-                "When a message references uploaded attachments, the host injects attachment context automatically."
+                "When a message references uploaded attachments, the host injects attachment context automatically.",
+                if vision_backend.config.vision_supported_for_active_model() {
+                    "PDF workflow: (1) the extracted text layer is available inline — prefer it. (2) For figures, diagrams, charts or scanned/image-only pages, call render_pdf_pages(attachment_id, pages=\"6-10,13\") to rasterise those pages, then view each produced PNG with image_analysis. (3) If the PDF has no useful text layer and you only need the text, use ocr."
+                } else {
+                    "PDF workflow: the extracted text layer is available inline — prefer it. No vision route is configured, so figures/scans cannot be seen; for scanned/image-only PDFs use ocr to recover the text."
+                }
             ]
         },
         "multimodal": {
@@ -1114,6 +1125,52 @@ mod tests {
                 .iter()
                 .any(|t| t.get("id").and_then(|v| v.as_str()) == Some("knowledge_search")),
             "knowledge_search missing from web chat host capabilities manifest"
+        );
+    }
+
+    // Phase 4 vision: render_pdf_pages must be gated on a vision path. With no
+    // vision route it is hidden (and the model falls back to `ocr`); with one it
+    // is exposed. Mirrors the image_analysis gate.
+    #[test]
+    fn render_pdf_pages_gated_on_vision_route() {
+        let has = |tools: &[Value], id: &str| {
+            tools
+                .iter()
+                .any(|t| t.get("id").and_then(|v| v.as_str()) == Some(id))
+        };
+
+        // No vision route → render_pdf_pages hidden, ocr still there as fallback.
+        let no_vision = available_host_tools_json(
+            ClientSurface::Web,
+            PromptWorkload::Chat,
+            true,  // allow_outbound_api
+            false, // vision_supported
+            false, // has_mcp
+            false, // has_oracle
+            &[],
+        );
+        assert!(
+            !has(&no_vision, "render_pdf_pages"),
+            "render_pdf_pages must be hidden when no vision route is configured"
+        );
+        assert!(
+            has(&no_vision, "ocr"),
+            "ocr must remain available as the text fallback"
+        );
+
+        // Vision route present → render_pdf_pages is exposed.
+        let with_vision = available_host_tools_json(
+            ClientSurface::Web,
+            PromptWorkload::Chat,
+            true, // allow_outbound_api
+            true, // vision_supported
+            false,
+            false,
+            &[],
+        );
+        assert!(
+            has(&with_vision, "render_pdf_pages"),
+            "render_pdf_pages must be exposed when a vision route exists"
         );
     }
 

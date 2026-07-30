@@ -390,6 +390,233 @@ pub(crate) async fn handle_ocr_tool(
     }
 }
 
+/// Sanitise an attachment's original file name into a shell- and
+/// filesystem-safe basename (keep `[A-Za-z0-9._-]`, collapse everything else to
+/// `_`). We pass this exact name to the runner's put-file endpoint AND reuse it
+/// verbatim in the `pdftoppm` command, so the two always agree — and no user
+/// input reaches the jailed shell unescaped.
+fn safe_pdf_name(original: &str, fallback_id: &str) -> String {
+    let base = std::path::Path::new(original)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim_matches('.').to_string();
+    let name = if cleaned.is_empty() {
+        let id: String = fallback_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+            .collect();
+        format!("render-src-{}.pdf", if id.is_empty() { "attachment" } else { &id })
+    } else {
+        cleaned
+    };
+    if name.to_ascii_lowercase().ends_with(".pdf") {
+        name
+    } else {
+        format!("{name}.pdf")
+    }
+}
+
+/// Render a page range of a PDF attachment to PNGs, IN THE RUNNER. poppler
+/// (`pdftoppm`) lives in the runner image, never on the server, so this: (1)
+/// pulls the session PDF into the runner workspace's `attachments/`, (2) runs
+/// `pdftoppm -png -r 150 -f <first> -l <last>` per contiguous page run inside the
+/// jail, and (3) enumerates the produced PNGs. Returns their workspace-relative
+/// paths so the model can view them with `image_analysis` (Tier B) — or, for a
+/// natively vision-capable chat model, next-turn (Tier A).
+pub(crate) async fn handle_render_pdf_pages_tool(
+    state: &AppState,
+    request: &RemoteToolExecuteRequest,
+) -> (StatusCode, axum::Json<RemoteToolExecuteResponse>) {
+    fn fail(
+        status: StatusCode,
+        msg: impl Into<String>,
+    ) -> (StatusCode, axum::Json<RemoteToolExecuteResponse>) {
+        (
+            status,
+            axum::Json(RemoteToolExecuteResponse {
+                success: false,
+                output: String::new(),
+                error: Some(msg.into()),
+            }),
+        )
+    }
+
+    let args = &request.args;
+    let session_id = args.get("session_id").and_then(|v| v.as_str()).unwrap_or("");
+    let attachment_id = args
+        .get("attachment_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let pages_spec = args.get("pages").and_then(|v| v.as_str()).unwrap_or("");
+    let runner_base_url = args
+        .get("runner_base_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let runner_workspace_id = args
+        .get("runner_workspace_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+
+    if session_id.is_empty() || attachment_id.is_empty() || pages_spec.is_empty() {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "render_pdf_pages needs session_id, attachment_id and pages",
+        );
+    }
+    if runner_base_url.is_empty() || runner_workspace_id.is_empty() {
+        return fail(
+            StatusCode::BAD_REQUEST,
+            "render_pdf_pages needs a runner-backed workspace (runner_base_url + runner_workspace_id)",
+        );
+    }
+
+    let pages = match blazer_common::tools::parse_page_spec(
+        pages_spec,
+        blazer_common::tools::MAX_RENDER_PDF_PAGES,
+    ) {
+        Ok(p) => p,
+        Err(e) => return fail(StatusCode::BAD_REQUEST, format!("invalid pages: {e}")),
+    };
+
+    let worktrees_dir = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
+    let record =
+        match crate::files::load_session_file(&worktrees_dir, session_id, attachment_id).await {
+            Ok(r) => r,
+            Err(e) => {
+                return fail(StatusCode::NOT_FOUND, format!("attachment not found: {e}"))
+            }
+        };
+
+    let looks_pdf = record.original_name.to_ascii_lowercase().ends_with(".pdf")
+        || record.mime_type.to_ascii_lowercase().contains("pdf")
+        || record.kind.eq_ignore_ascii_case("pdf");
+    if !looks_pdf {
+        return fail(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!(
+                "attachment '{}' is not a PDF (render_pdf_pages only renders PDFs)",
+                record.original_name
+            ),
+        );
+    }
+
+    let safe_name = safe_pdf_name(&record.original_name, &record.id);
+    let ws = crate::runner::RunnerWorkspace {
+        base_url: runner_base_url.to_string(),
+        workspace_id: runner_workspace_id.to_string(),
+    };
+
+    // 1) Push the PDF into the runner workspace (lands at attachments/<safe_name>).
+    if let Err(e) = crate::runner::put_attachment(
+        &ws,
+        std::path::Path::new(&record.absolute_path),
+        &safe_name,
+    )
+    .await
+    {
+        return fail(
+            StatusCode::BAD_GATEWAY,
+            format!("could not stage the PDF in the workspace: {e}"),
+        );
+    }
+
+    // 2) Render each contiguous page run with pdftoppm, then list the PNGs.
+    //    A unique dash-free prefix isolates this call's output from any prior
+    //    render, and lets us recover each page number from the file's suffix.
+    let prefix_id = uuid::Uuid::new_v4().simple().to_string();
+    let prefix = format!("scratch/render-{prefix_id}");
+    let pdf_path = format!("attachments/{safe_name}");
+    let mut cmds: Vec<String> = vec!["mkdir -p scratch".to_string()];
+    for (first, last) in blazer_common::tools::contiguous_page_ranges(&pages) {
+        cmds.push(format!(
+            "pdftoppm -png -r 150 -f {first} -l {last} '{pdf_path}' '{prefix}'"
+        ));
+    }
+    // The glob must stay OUTSIDE quotes; the prefix is dash-free/ascii so safe.
+    cmds.push(format!("ls -1 {prefix}-*.png"));
+    let command = cmds.join(" && ");
+
+    let stdout = match crate::runner::exec_in_workspace(
+        runner_base_url,
+        runner_workspace_id,
+        "docs",
+        &command,
+    )
+    .await
+    {
+        Ok(out) => out,
+        Err(e) => {
+            return fail(
+                StatusCode::BAD_GATEWAY,
+                format!("rendering failed in the runner: {e}"),
+            )
+        }
+    };
+
+    // 3) Parse the produced paths (each `.../render-<id>-NN.png`), recovering the
+    //    page number from the trailing suffix for a clearer result.
+    let mut produced: Vec<(u32, String)> = Vec::new();
+    for line in stdout.lines() {
+        let path = line.trim();
+        if path.is_empty() || !path.ends_with(".png") {
+            continue;
+        }
+        let page = path
+            .strip_suffix(".png")
+            .and_then(|stem| stem.rsplit('-').next())
+            .and_then(|n| n.parse::<u32>().ok())
+            .unwrap_or(0);
+        produced.push((page, path.to_string()));
+    }
+    produced.sort_by_key(|(page, _)| *page);
+
+    if produced.is_empty() {
+        return fail(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "pdftoppm produced no images (are the requested pages within the PDF?)",
+        );
+    }
+
+    let mut output = String::new();
+    output.push_str(&format!(
+        "Rendered {} page(s) of '{}' to PNG at 150 DPI in the workspace:\n",
+        produced.len(),
+        record.original_name
+    ));
+    for (page, path) in &produced {
+        if *page > 0 {
+            output.push_str(&format!("  page {page}: {path}\n"));
+        } else {
+            output.push_str(&format!("  {path}\n"));
+        }
+    }
+    output.push_str(
+        "\nTo read the figures/diagrams/scans on these pages, view each PNG with \
+         image_analysis(image_path=<path>, prompt=\"…what you want to know…\"). \
+         If this chat model has native vision, the pages are also delivered directly on the next turn.",
+    );
+
+    (
+        StatusCode::OK,
+        axum::Json(RemoteToolExecuteResponse {
+            success: true,
+            output,
+            error: None,
+        }),
+    )
+}
+
 pub(crate) async fn handle_runner_artifact_tool(
     state: &AppState,
     tool_type: super::ToolType,
@@ -739,6 +966,10 @@ pub(crate) async fn remote_tool_execute_handler(
 
     if tool_type == ToolType::Ocr {
         return handle_ocr_tool(&state, &request).await;
+    }
+
+    if tool_type == ToolType::RenderPdfPages {
+        return handle_render_pdf_pages_tool(&state, &request).await;
     }
 
     if tool_type == ToolType::KnowledgeSearch {

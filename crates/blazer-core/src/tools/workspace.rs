@@ -402,6 +402,88 @@ pub async fn ocr(args: &Value, manifest: Option<&str>) -> Result<String> {
     Ok(payload.get("output").and_then(|v| v.as_str()).unwrap_or("done").to_string())
 }
 
+/// Render a page range of a PDF attachment to PNGs so a vision model can *see*
+/// them. Unlike `ocr`, the rasteriser (poppler `pdftoppm`) lives in the runner,
+/// not the server — so this REQUIRES a runner-backed workspace. The heavy lifting
+/// (pull the PDF into the workspace, run pdftoppm in the jail, enumerate the
+/// PNGs) happens on the server, which owns the runner client and the session
+/// file store; this function only validates the request early and forwards it.
+pub async fn render_pdf_pages(args: &Value, manifest: Option<&str>) -> Result<String> {
+    let Some(runner) = parse_runner(manifest) else {
+        bail!("render_pdf_pages requires a runner-backed workspace (poppler lives in the runner)");
+    };
+    let attachment_id = args
+        .get("attachment_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("render_pdf_pages requires an attachment_id"))?;
+    let pages = args
+        .get("pages")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("render_pdf_pages requires a pages spec, e.g. \"6-10,13\""))?;
+
+    // Validate the spec (and the page cap) up front so a bad request fails fast
+    // without pulling the PDF or hitting the runner. The server re-validates.
+    blazer_common::tools::parse_page_spec(pages, blazer_common::tools::MAX_RENDER_PDF_PAGES)
+        .map_err(|e| anyhow::anyhow!("invalid pages spec: {e}"))?;
+
+    let value: Value = serde_json::from_str(manifest.unwrap_or("{}"))?;
+    let session_id = value
+        .get("workspace")
+        .and_then(|w| w.get("sessionId"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| anyhow::anyhow!("render_pdf_pages: sessionId not found in manifest"))?;
+
+    let server_base = std::env::var("BLAZER_SERVER_URL")
+        .ok()
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| {
+            anyhow::anyhow!("BLAZER_SERVER_URL not set — cannot reach server for render_pdf_pages")
+        })?;
+
+    let client = reqwest::Client::new();
+    let body = serde_json::json!({
+        "tool_name": "render_pdf_pages",
+        "args": {
+            "session_id": session_id,
+            "attachment_id": attachment_id,
+            "pages": pages,
+            "runner_base_url": runner.base_url,
+            "runner_workspace_id": runner.workspace_id,
+        }
+    });
+    let mut request = client
+        .post(format!("{server_base}/api/tools/execute"))
+        .timeout(Duration::from_secs(300))
+        .json(&body);
+    if let Some(token) = crate::tools::internal_server_token() {
+        request = request.bearer_auth(token);
+    }
+    let resp = request
+        .send()
+        .await
+        .context("failed to reach server for render_pdf_pages")?;
+    let status = resp.status();
+    let payload: Value = resp.json().await.context("server returned non-JSON")?;
+    if !status.is_success() {
+        let err = payload
+            .get("error")
+            .and_then(|e| e.as_str())
+            .unwrap_or("unknown server error");
+        bail!("render_pdf_pages failed: {err}");
+    }
+    Ok(payload
+        .get("output")
+        .and_then(|v| v.as_str())
+        .unwrap_or("done")
+        .to_string())
+}
+
 /// Manage the session's runner workspace (list / attach / reset). Like
 /// `put_attachment`, this is server-coordinated: the active-workspace binding and
 /// the cross-session status live on the server, so the tool forwards to it. Only

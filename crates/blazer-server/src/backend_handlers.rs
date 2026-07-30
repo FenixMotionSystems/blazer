@@ -487,10 +487,15 @@ pub(crate) async fn available_server_tools(state: &AppState) -> Vec<ToolType> {
         ToolType::McpCall,
         ToolType::KnowledgeSearch,
         ToolType::Ocr,
+        ToolType::RenderPdfPages,
     ]
     .iter()
     .filter(|tool| match *tool {
         ToolType::ImageAnalysis => image_analysis_available,
+        // Rendering pages to images only helps if they can then be seen — expose
+        // it when a vision path exists (dedicated route or a native-vision chat
+        // model). Otherwise the model is steered to `ocr`.
+        ToolType::RenderPdfPages => vision_supported || agent_has_native_vision,
         ToolType::WebFetch | ToolType::WebSearch => allow_outbound_api,
         ToolType::McpCall => has_mcp,
         _ => true,
