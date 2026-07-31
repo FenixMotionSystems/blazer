@@ -12,8 +12,8 @@ use serde_json::{json, Value};
 use crate::backend::BackendRouteHandles;
 use crate::config::Config;
 use crate::files::{
-    artifacts_dir, attachments_dir, current_workspace_id, global_memory_dir, logs_dir,
-    platform_memory_dir, repo_worktree_dir, scratch_dir, session_workspace_dir,
+    artifacts_dir, current_workspace_id, global_memory_dir, logs_dir, platform_memory_dir,
+    project_assets_dir, repo_worktree_dir, scratch_dir, session_workspace_dir,
     workspace_memory_dir, workspace_root_dir,
 };
 use crate::mcp_config;
@@ -442,7 +442,14 @@ pub fn build_host_capabilities_manifest(
                 } else {
                     Value::String(repo_worktree_dir(&storage_root, sid).display().to_string())
                 },
-                "attachmentsDir": attachments_dir(&storage_root, sid).display().to_string(),
+                // Where uploads ACTUALLY land (project_assets_dir). This used to
+                // advertise the per-session attachments dir, which uploads stopped
+                // writing to long ago: the directory was empty, and because this
+                // value also seeds the file-tool path jail, the agent was denied
+                // read_file on the very attachment the user had just given it.
+                // One source of truth — the upload path and this must never
+                // diverge again.
+                "attachmentsDir": project_assets_dir(&storage_root).display().to_string(),
                 "artifactsDir": artifacts_dir(&storage_root, sid).display().to_string(),
                 "scratchDir": scratch_dir(&storage_root, sid).display().to_string(),
                 "logsDir": logs_dir(&storage_root, sid).display().to_string(),

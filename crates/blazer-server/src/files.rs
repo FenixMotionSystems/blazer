@@ -898,17 +898,17 @@ fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-/// Find an attachment this session already holds with identical content.
+/// Find any stored attachment with identical content, from any session.
 ///
-/// Extraction is the expensive half of an upload (~a minute for a 3000-page PDF),
-/// so a user who re-picks the same file — which is exactly what happens when the
-/// wait makes an upload look stuck — should get the existing record back rather
-/// than a second copy on disk and a second extraction. Scoped to the session on
-/// purpose: sharing one file across sessions would need reference counting before
-/// anything could ever be deleted safely.
-async fn find_duplicate(
+/// The store is one shared pile, so the same document uploaded from three
+/// sessions should be ONE blob with three references — not three 22 MB copies.
+/// A caller in the same session reuses the record outright; a caller in another
+/// session gets a fresh record pointing at the same bytes (see `save_field`).
+/// Deleting a blob therefore has to consider who still references it — that is
+/// the file manager's job, and the reason references are explicit rather than
+/// implied.
+async fn find_by_content(
     attachments_dir: &Path,
-    session_id: &str,
     sha256: &str,
     size_bytes: u64,
 ) -> Option<SessionFileRecord> {
@@ -924,8 +924,7 @@ async fn find_duplicate(
         let Ok(record) = serde_json::from_str::<SessionFileRecord>(&text) else {
             continue;
         };
-        if record.session_id == session_id
-            && record.size_bytes == size_bytes
+        if record.size_bytes == size_bytes
             && record.content_sha256.as_deref() == Some(sha256)
             // Don't hand back a record whose bytes were removed underneath us.
             && fs::metadata(&record.absolute_path).await.is_ok()
@@ -952,15 +951,33 @@ async fn save_field(
     let kind = classify_file_kind(&original_name, &mime_type);
     let bytes = field.bytes().await?;
     let sha256 = sha256_hex(&bytes);
-    if let Some(existing) =
-        find_duplicate(attachments_dir, session_id, &sha256, bytes.len() as u64).await
-    {
+    if let Some(existing) = find_by_content(attachments_dir, &sha256, bytes.len() as u64).await {
+        if existing.session_id == session_id {
+            tracing::debug!(
+                file = %existing.original_name,
+                id = %existing.id,
+                "attachment already in this session; reusing it"
+            );
+            return Ok(existing);
+        }
+        // Same bytes, different session: store a reference, not a second copy.
+        // The blob, its extracted text and its OCR sidecar are all reused, so
+        // this costs nothing beyond a small record — and the manager can show
+        // every session that points at the blob.
+        let record = SessionFileRecord {
+            id: Uuid::new_v4().to_string(),
+            session_id: session_id.to_string(),
+            created_at: Utc::now().to_rfc3339(),
+            ..existing
+        };
+        let meta_path = attachments_dir.join(format!("{}.json", record.id));
+        fs::write(&meta_path, serde_json::to_string_pretty(&record)?).await?;
         tracing::debug!(
-            file = %existing.original_name,
-            id = %existing.id,
-            "attachment already in this session; reusing it instead of re-extracting"
+            file = %record.original_name,
+            id = %record.id,
+            "identical attachment already stored; linked it into this session"
         );
-        return Ok(existing);
+        return Ok(record);
     }
     let file_id = Uuid::new_v4().to_string();
     let stored_name = format!("{}-{}", file_id, sanitize_filename(&original_name));
@@ -1207,11 +1224,12 @@ mod tests {
         }
     }
 
-    /// Re-picking the same file (what users did while a slow upload looked stuck,
-    /// leaving 10 copies of one 22 MB PDF on disk) must reuse the stored record —
-    /// but only within the same session, and only while its bytes still exist.
+    /// The store is one shared pile: the same bytes must resolve to the same blob
+    /// whoever uploaded them (a 22 MB datasheet re-picked from another session
+    /// becomes a reference, not a tenth copy). Content must match exactly, and a
+    /// record whose bytes vanished must never be handed back.
     #[tokio::test]
-    async fn find_duplicate_matches_same_content_in_same_session_only() {
+    async fn find_by_content_matches_across_sessions_but_not_stale_or_different_bytes() {
         let dir = tempdir().unwrap();
         let blob = dir.path().join("rec-1-doc.pdf");
         std::fs::write(&blob, b"abc").unwrap();
@@ -1223,26 +1241,32 @@ mod tests {
         )
         .unwrap();
 
+        let found = find_by_content(dir.path(), &sha, 3).await;
         assert!(
-            find_duplicate(dir.path(), "sess-a", &sha, 3).await.is_some(),
-            "identical content in the same session must be reused"
+            found.is_some(),
+            "identical content must be found regardless of which session stored it"
+        );
+        assert_eq!(
+            found.unwrap().session_id,
+            "sess-a",
+            "the match carries the owning session so the caller can link or reuse"
         );
         assert!(
-            find_duplicate(dir.path(), "sess-b", &sha, 3).await.is_none(),
-            "another session must not adopt this session's file"
-        );
-        assert!(
-            find_duplicate(dir.path(), "sess-a", &sha256_hex(b"zzz"), 3)
+            find_by_content(dir.path(), &sha256_hex(b"zzz"), 3)
                 .await
                 .is_none(),
             "different content must not match"
+        );
+        assert!(
+            find_by_content(dir.path(), &sha, 999).await.is_none(),
+            "same hash but a different size is not the same file"
         );
 
         // Bytes deleted underneath the record → no reuse (we'd hand back a path
         // that no longer resolves).
         std::fs::remove_file(&blob).unwrap();
         assert!(
-            find_duplicate(dir.path(), "sess-a", &sha, 3).await.is_none(),
+            find_by_content(dir.path(), &sha, 3).await.is_none(),
             "a record whose file is gone must not be reused"
         );
     }

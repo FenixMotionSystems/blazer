@@ -68,6 +68,10 @@ pub fn resolve_project_memory_dir(state: &crate::AppState, slug: &str) -> std::i
 /// deliberately preserved: another project may be bound to it via its own
 /// `.bound-to` marker (see `resolve_project_memory_dir`), so deleting it here
 /// would silently break that other project's memory access.
+/// A project that kept nothing worth preserving leaves an empty husk behind
+/// otherwise: `is_listable_project_dir` hides it from every list (no `.blazer/`),
+/// but the directory lingers on disk forever. Remove it when deletion left it
+/// empty — a project with real memory still keeps its directory.
 pub fn delete_project_dir_contents(dir: &Path) -> std::io::Result<()> {
     let blazer_dir = dir.join(".blazer");
     if blazer_dir.exists() {
@@ -77,7 +81,18 @@ pub fn delete_project_dir_contents(dir: &Path) -> std::io::Result<()> {
     if assets_dir.exists() {
         std::fs::remove_dir_all(&assets_dir)?;
     }
+    if dir_is_empty(dir) {
+        let _ = std::fs::remove_dir(dir);
+    }
     Ok(())
+}
+
+/// True when `dir` holds no entries at all (an empty `memory/` still counts as an
+/// entry, so a project keeping memory is never removed).
+fn dir_is_empty(dir: &Path) -> bool {
+    std::fs::read_dir(dir)
+        .map(|mut entries| entries.next().is_none())
+        .unwrap_or(false)
 }
 
 /// Whether a directory under `projects_root` should be treated as a real,
@@ -1956,6 +1971,25 @@ mod tests {
         assert!(!assets_dir.exists(), "assets must be removed");
         assert!(memory_dir.exists(), "memory must survive");
         assert!(memory_dir.join("note.md").exists(), "memory contents must survive");
+        assert!(dir.exists(), "a project keeping memory keeps its directory");
+    }
+
+    /// A project with nothing to preserve used to leave an empty husk on disk
+    /// forever — invisible in every list (no `.blazer/`) but never cleaned up.
+    #[tokio::test]
+    async fn delete_project_removes_the_directory_when_nothing_is_preserved() {
+        let tmp = tempdir().unwrap();
+        let dir = tmp.path().join("throwaway");
+        let blazer_dir = dir.join(".blazer");
+        std::fs::create_dir_all(&blazer_dir).unwrap();
+        std::fs::write(blazer_dir.join("agent.md"), "gone").unwrap();
+
+        delete_project_dir_contents(&dir).unwrap();
+
+        assert!(
+            !dir.exists(),
+            "an empty leftover project directory must be removed, not left as a husk"
+        );
     }
 
     #[test]
