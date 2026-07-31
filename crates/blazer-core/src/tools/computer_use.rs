@@ -1,6 +1,6 @@
 use serde::Deserialize;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 static COMPUTER_USE_ENABLED: AtomicBool = AtomicBool::new(false);
 

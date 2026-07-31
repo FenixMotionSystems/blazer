@@ -199,17 +199,39 @@ impl Agent {
                 let mut parser = ThinkingParser::new();
                 // Take host_rx so we can poll it for Cancel during streaming.
                 let mut host_rx = self.host_rx.take();
+                // Set when the host channel closes mid-stream, consumed at the top of the
+                // loop — that is the one place `host_rx` is not borrowed by the select below.
+                let mut host_closed = false;
                 loop {
+                    if host_closed {
+                        host_rx = None;
+                        host_closed = false;
+                    }
                     let event = if let Some(ref mut hrx) = host_rx {
                         tokio::select! {
                             biased;
                             host_msg = hrx.recv() => {
                                 match host_msg {
-                                    Some(HostMessage::Cancel) | None => {
+                                    Some(HostMessage::Cancel) => {
                                         self.cancel.cancel();
                                         // Drain remaining stream tokens (provider will stop quickly)
                                         while rx.recv().await.is_some() {}
                                         break;
+                                    }
+                                    None => {
+                                        // The channel closed because its sender was dropped —
+                                        // a websocket reconnect, or a session handle replaced
+                                        // in the manager. Nobody is listening any more, which
+                                        // is NOT the user asking us to stop: treating it as a
+                                        // cancel silently destroyed whole turns mid-answer.
+                                        // Drop the dead channel and finish the generation so
+                                        // the work still gets persisted.
+                                        tracing::warn!(
+                                            target: "blazer::agent",
+                                            "host channel closed mid-generation; finishing the turn without it"
+                                        );
+                                        host_closed = true;
+                                        continue;
                                     }
                                     Some(HostMessage::Reminder { text }) => {
                                         self.pending_system_reminders.push(format!(
