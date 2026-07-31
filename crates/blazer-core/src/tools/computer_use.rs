@@ -252,8 +252,15 @@ pub async fn take_screenshot(args: serde_json::Value) -> anyhow::Result<String> 
             .to_string();
 
         // Delegate capture to mk so computer_use shares the same desktop-control
-        // stack as the standalone mk CLI.
-        mk::vision::capture_screen(&capture_path)?;
+        // stack as the standalone mk CLI. Raw = full-resolution PNG: we downscale
+        // to the vision budget ourselves just below, so mk must not pre-compress
+        // (the quality argument only applies to its JPEG path).
+        //
+        // Deliberately NOT mk's capture_screen_with_cursor: off Windows it shells
+        // out to `xdotool getcursor`, which cannot see the pointer under Wayland.
+        // We draw the crosshair ourselves from the position we commanded, which
+        // works on every backend — see draw_crosshair below.
+        mk::vision::capture_screen(&capture_path, mk::vision::ScreenshotFormat::Raw, 100)?;
 
         // Cap to the vision pixel budget so we don't ship megapixels the model just
         // downsamples away. Decode with our `image` crate, downscale, overwrite.
