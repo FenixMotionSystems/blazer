@@ -1189,7 +1189,14 @@ impl OpenAiCompatClient {
 
     /// URL of the llama.cpp `/props` endpoint (server root, NOT under `/v1`).
     fn props_url(&self) -> String {
-        format!("{}/props", self.config.base_url.trim_end_matches('/'))
+        let base = self.config.base_url.trim_end_matches('/');
+        // Providers are configured with the OpenAI-compatible base
+        // (`http://host:port/v1`), so appending `/props` to it probed
+        // `/v1/props` and always 404'd. The caps then came back empty and
+        // reasoning control silently did nothing: picking "none" on a local
+        // model left `enable_thinking` unsent and it kept thinking.
+        let root = base.strip_suffix("/v1").unwrap_or(base);
+        format!("{}/props", root.trim_end_matches('/'))
     }
 
     fn reasoning_effort_for_model(&self, model: &str) -> Option<String> {
@@ -1883,6 +1890,30 @@ pub fn valid_efforts_for_provider<'a>(provider_id: &str, model: &str) -> (&'a [&
 #[cfg(test)]
 mod openai_compat_tests {
     use super::*;
+
+    #[test]
+    fn props_url_drops_the_openai_compat_v1_suffix() {
+        // Providers are configured with the `/v1` base, but `/props` is served
+        // from the server root. Probing `/v1/props` 404s, which left the caps
+        // empty and made reasoning control a no-op on local models.
+        for base in [
+            "http://192.0.2.10:11434/v1",
+            "http://192.0.2.10:11434/v1/",
+        ] {
+            let client = OpenAiCompatClient::new(ProviderConfig {
+                base_url: base.into(),
+                ..ProviderConfig::default()
+            });
+            assert_eq!(client.props_url(), "http://192.0.2.10:11434/props");
+        }
+
+        // A base that is already the server root keeps working.
+        let client = OpenAiCompatClient::new(ProviderConfig {
+            base_url: "http://192.0.2.10:11434".into(),
+            ..ProviderConfig::default()
+        });
+        assert_eq!(client.props_url(), "http://192.0.2.10:11434/props");
+    }
 
     #[test]
     fn deepseek_v4_gets_default_reasoning_effort() {
