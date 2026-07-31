@@ -1880,7 +1880,25 @@ pub fn valid_efforts_for_provider<'a>(provider_id: &str, model: &str) -> (&'a [&
             "Anthropic",
         );
     }
-    // Generic OpenAI-compatible (OpenCode Go relay and others)
+    // OpenAI GPT-5 family: accepted tiers depend on the minor version. 5.1
+    // replaced GPT-5's `minimal` with `none`; 5.2 and newer additionally accept
+    // `xhigh`, which is the real ceiling there — exposing only up to `high`
+    // hid a tier on current models.
+    if crate::reasoning::is_gpt5_family(&mid) {
+        return match crate::reasoning::gpt5_version(&mid) {
+            Some(1) => (&["none", "low", "medium", "high"], "OpenAI GPT-5.1"),
+            Some(_) => (
+                &["none", "low", "medium", "high", "xhigh"],
+                "OpenAI GPT-5.2+",
+            ),
+            None => (
+                &["none", "minimal", "low", "medium", "high"],
+                "OpenAI GPT-5",
+            ),
+        };
+    }
+    // Generic OpenAI-compatible (OpenCode Go relay and others). `max` stays as
+    // the abstract "as far as this model goes" and is resolved on the wire.
     (
         &["none", "low", "medium", "high", "max"],
         "OpenAI-compatible",
@@ -1890,6 +1908,30 @@ pub fn valid_efforts_for_provider<'a>(provider_id: &str, model: &str) -> (&'a [&
 #[cfg(test)]
 mod openai_compat_tests {
     use super::*;
+
+    #[test]
+    fn gpt5_efforts_track_the_minor_version() {
+        // 5.1 dropped `minimal` for `none` and tops out at high.
+        assert_eq!(
+            valid_efforts_for_provider("openai", "gpt-5.1").0,
+            &["none", "low", "medium", "high"]
+        );
+        // 5.2+ gained xhigh — the tier that was invisible before.
+        for model in ["gpt-5.2", "gpt-5.6", "openai/gpt-5.4-codex"] {
+            assert!(
+                valid_efforts_for_provider("openai", model).0.contains(&"xhigh"),
+                "{model} should expose xhigh"
+            );
+        }
+        // Unversioned gpt-5 keeps `minimal` and never offered xhigh.
+        let (plain, _) = valid_efforts_for_provider("openai", "gpt-5");
+        assert!(plain.contains(&"minimal") && !plain.contains(&"xhigh"));
+        // Not a family member: falls through to the generic set.
+        assert_eq!(
+            valid_efforts_for_provider("opencode-go", "glm-5.2").1,
+            "OpenAI-compatible"
+        );
+    }
 
     #[test]
     fn props_url_drops_the_openai_compat_v1_suffix() {

@@ -9,6 +9,50 @@ pub const WIDELY_SUPPORTED_EFFORTS: &[&str] = &["low", "medium", "high"];
 /// Full OpenAI vocabulary. opencode `OPENAI_EFFORTS`.
 pub const OPENAI_EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh"];
 
+/// Minor version of a GPT-5 family id: `gpt-5.6` → 6, `openai/gpt-5.2-codex` → 2.
+/// `None` for unversioned ids (`gpt-5`, `gpt-5-codex`) and non-members. Anchored to
+/// the last path segment so `gpt-50` and `gpt-5o` don't false-match. Mirrors
+/// opencode `GPT5_VERSION_RE`.
+pub fn gpt5_version(model: &str) -> Option<u32> {
+    let id = model.to_ascii_lowercase();
+    let seg = id.rsplit('/').next()?;
+    let rest = seg.strip_prefix("gpt-5")?;
+    let rest = rest.strip_prefix('.').or_else(|| rest.strip_prefix('-'))?;
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    let after = &rest[digits.len()..];
+    if after.is_empty() || after.starts_with(['.', '-']) {
+        digits.parse().ok()
+    } else {
+        None
+    }
+}
+
+/// True when `model` belongs to the GPT-5 family at all, versioned or not.
+pub fn is_gpt5_family(model: &str) -> bool {
+    let id = model.to_ascii_lowercase();
+    let Some(seg) = id.rsplit('/').next() else {
+        return false;
+    };
+    let Some(rest) = seg.strip_prefix("gpt-5") else {
+        return false;
+    };
+    rest.is_empty() || rest.starts_with(['.', '-'])
+}
+
+/// The strongest reasoning tier an OpenAI model actually accepts. GPT-5.2 added
+/// `xhigh`; anything older tops out at `high`. Used to land the abstract `max`
+/// level on the real ceiling instead of always collapsing it to `high`.
+pub fn openai_top_effort(model: &str) -> &'static str {
+    if gpt5_version(model).is_some_and(|v| v >= 2) {
+        "xhigh"
+    } else {
+        "high"
+    }
+}
+
 /// opencode legacy Anthropic budget anchors.
 pub const ANTHROPIC_BUDGET_HIGH: u32 = 16_000;
 pub const ANTHROPIC_BUDGET_MAX: u32 = 31_999;
@@ -72,6 +116,14 @@ pub fn apply_reasoning(
             body["chat_template_kwargs"]["enable_thinking"] = json!(enable);
         }
         ReasoningStyle::OpenAi => {
+            // Resolve the ceiling before mutating `body`: `max` is an abstract
+            // level, and collapsing it to "high" silently threw away a tier on
+            // models that accept "xhigh" (GPT-5.2 and newer).
+            let top = body
+                .get("model")
+                .and_then(Value::as_str)
+                .map(openai_top_effort)
+                .unwrap_or("high");
             let level = match effort.map(str::trim) {
                 // "none" always means "disable reasoning" via an omitted
                 // field, never a literal wire value — some OpenAI-compatible
@@ -83,10 +135,9 @@ pub fn apply_reasoning(
                     }
                     return;
                 }
-                Some("max") => "high",
+                Some("max") => top,
                 Some(other) => other,
             };
-            // OpenAI tops out at "high"; "max" maps down.
             body["reasoning_effort"] = json!(level);
         }
         ReasoningStyle::Anthropic => {
