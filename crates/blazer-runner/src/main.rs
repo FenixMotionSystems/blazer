@@ -135,7 +135,12 @@ mod build_app_tests {
     }
 }
 
-const DEFAULT_EPHEMERAL_TTL_SECS: i64 = 24 * 3600;
+/// One week. An ephemeral workspace holds the only copy of what the agent built
+/// — sources, binaries, intermediate artifacts — and 24 hours turned out to be
+/// far too short to come back to a session and inspect what actually ran.
+/// Persistent workspaces are never reaped regardless; `BLAZER_RUNNER_MAX_WORKSPACE_MB`
+/// still caps disk independently of age.
+const DEFAULT_EPHEMERAL_TTL_SECS: i64 = 7 * 24 * 3600;
 const REAPER_INTERVAL_SECS: u64 = 30 * 60;
 
 /// Read a positive i64 from env, falling back to `default` on unset/invalid.
