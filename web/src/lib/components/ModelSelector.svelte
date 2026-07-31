@@ -177,12 +177,18 @@
   }
 
   function effortOptions() {
+    // Every level any provider can expose, weakest to strongest. The list is
+    // filtered down per model below — but a level missing from here can never
+    // be picked at all, which is how `xhigh` stayed invisible on GPT-5.2+.
     const all = [
       { value: '', label: copy.reasoningEffortAuto },
       { value: 'none', label: copy.reasoningEffortOff },
+      { value: 'minimal', label: copy.reasoningEffortMinimal },
       { value: 'low', label: copy.reasoningEffortLow },
       { value: 'medium', label: copy.reasoningEffortMedium },
       { value: 'high', label: copy.reasoningEffortHigh },
+      { value: 'xhigh', label: copy.reasoningEffortXhigh },
+      { value: 'max', label: copy.reasoningEffortMax },
     ];
     const allowed = validEfforts;
     if (allowed === null) return all;
@@ -282,9 +288,12 @@
       await updateModelReasoningEffort(providerId, model, value || undefined);
       const levelLabels: Record<string, string> = {
         none: copy.reasoningEffortOff,
+        minimal: copy.reasoningEffortMinimal,
         low: copy.reasoningEffortLow,
         medium: copy.reasoningEffortMedium,
         high: copy.reasoningEffortHigh,
+        xhigh: copy.reasoningEffortXhigh,
+        max: copy.reasoningEffortMax,
       };
       note = `${copy.reasoningEffort}: ${levelLabels[value] ?? copy.reasoningEffortAuto}`;
       noteKind = 'ok';
