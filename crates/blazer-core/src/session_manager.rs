@@ -38,9 +38,18 @@ impl SessionManager {
         }
     }
 
-    pub async fn insert(&self, handle: AgentHandle) {
+    /// Register `handle`, returning the one it displaced, if any.
+    ///
+    /// Displacing a handle drops its `host_tx`, and an agent still streaming on
+    /// the other end reads that closed channel as "no host left". Handing the
+    /// old handle back keeps that consequence in the caller's hands instead of
+    /// letting a re-registration quietly disturb its own live generation.
+    pub async fn insert(&self, handle: AgentHandle) -> Option<Arc<AgentHandle>> {
         let id = handle.session_id.clone();
-        self.sessions.lock().await.insert(id, Arc::new(handle));
+        self.sessions
+            .lock()
+            .await
+            .insert(id, Arc::new(handle))
     }
 
     pub async fn get(&self, session_id: &str) -> Option<Arc<AgentHandle>> {

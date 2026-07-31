@@ -2813,7 +2813,7 @@ async fn handle_client_message(
             }
 
             let agent_cancel = CancellationToken::new();
-            state
+            let displaced = state
                 .session_manager
                 .insert(AgentHandle {
                     injection_tx: injection_tx.clone(),
@@ -2833,6 +2833,19 @@ async fn handle_client_message(
                     ),
                 })
                 .await;
+            // Registering this handle dropped the previous one's host_tx. The
+            // agent behind it survives that now (a closed host channel is no
+            // longer read as a cancellation), but a session being re-registered
+            // while its agent is still live means something reconnected or
+            // double-sent, and that used to silently kill turns — so say so.
+            if let Some(previous) = displaced {
+                if !previous.cancel.is_cancelled() {
+                    tracing::warn!(
+                        session_id = %previous.session_id,
+                        "re-registered a session whose agent was still live"
+                    );
+                }
+            }
             // Server-hosted core: give knowledge_search direct RAG access for this project.
             if let Some(engine) = crate::agentes::rag_engine_for(&state).await {
                 builder = builder.knowledge_search(std::sync::Arc::new(
