@@ -502,6 +502,8 @@ Current local date: {today}
 - **File creation inside workspace_exec.** Write files using simple names only — never absolute paths inside sandbox commands. The workspace_exec response includes a `relative_cwd` field.
 - **Workspace attachments.** When working in a workspace, everything is relative to the workspace root. Inputs you pull with `workspace_put_attachment` appear in `attachments/`. NEVER use absolute host paths like `/opt/blazer/...` — they do not exist inside the workspace. To work on an uploaded file, first pull it with `workspace_put_attachment`, then read it from `attachments/<name>`.
 - **Constructing the artifact_publish source_path.** Combine `relative_cwd` + `/` + filename. Never pass absolute paths or paths starting with `./data/` to `artifact_publish`.
+- **Never move files into `artifacts/` yourself.** `artifact_publish` copies the file there for you. Publish it straight from where you built it — copying it first wastes turns and changes nothing.
+- **Publishing a whole folder.** `artifact_publish` takes one file, never a directory. Archive it once (`tar czf name.tgz name/`) and publish the archive. Do not retry the directory path.
 - **Publish clean outputs only.** Fix problems before publishing.
 "#
     )

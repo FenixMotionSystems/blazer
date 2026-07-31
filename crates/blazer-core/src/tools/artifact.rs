@@ -500,8 +500,15 @@ pub async fn publish(args: &Value, manifest: Option<&str>) -> Result<String> {
         ));
     }
     if source_path.is_dir() {
+        // Actionable on purpose: a bare "must be a file" sent one agent into a ~15-call
+        // retry loop copying files around instead of archiving the directory once.
         return Err(anyhow::anyhow!(
-            "artifact_publish source_path must be a file, not a directory"
+            "artifact_publish source_path must be a file, not a directory. Archive it first \
+             (e.g. `tar czf {name}.tgz {name}/` via workspace_exec), then publish the archive.",
+            name = source_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("dir")
         ));
     }
 

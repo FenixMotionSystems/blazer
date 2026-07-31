@@ -580,7 +580,10 @@ impl ToolType {
                 "Read the content of a published artifact by filename or relative path"
             }
             Self::ArtifactPublish => {
-                "Promote or register a file as a downloadable artifact in the current session workspace"
+                "Publish ONE file as a downloadable artifact. `source_path` is relative to the \
+                 workspace root (e.g. `scratch/build/report.pdf`) — the file is copied into \
+                 `artifacts/` for you, so never move or copy it there yourself first. \
+                 Directories are rejected: archive them (`tar czf out.tgz dir/`) and publish the archive."
             }
             Self::WebFetch => "Fetch content from a URL. Uses Exa for clean extraction when available, falls back to direct HTTP. Returns page text.",
             Self::WebSearch => "Search the web using Exa. Returns titles, URLs, and relevant highlights.",
