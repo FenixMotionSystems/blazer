@@ -8,6 +8,10 @@ use tokio_util::sync::CancellationToken;
 
 use super::helpers::{extract_xml_tag, skill_truncate};
 
+/// Upper bound on the post-turn reflection call. It no longer rides the turn's
+/// cancellation token, so this is the only thing that reclaims a stuck one.
+const REFLECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+
 /// For each skill loaded this turn, decide success: explicitly UNHELPFUL → false,
 /// otherwise true (HELPFUL or unmentioned). Robust to a missing/garbled block.
 pub(super) fn skill_used_verdict(
@@ -139,14 +143,32 @@ pub(crate) async fn run_skill_reflection(input: SkillReflectionInput) {
         },
         input.cancel.clone(),
     );
-    let mut out = String::new();
-    while let Some(ev) = rx.recv().await {
-        match ev {
-            StreamEvent::Token { content } => out.push_str(&content),
-            _ => break,
+    // The reflection owns its cancellation token so an ordinary turn cancel can't
+    // kill it (see the spawn site), which leaves nothing to stop a wedged provider
+    // call. This bound is that stop: a reflection is one short, low-temperature
+    // completion, so anything past it is stuck rather than slow.
+    let collect = async {
+        let mut out = String::new();
+        while let Some(ev) = rx.recv().await {
+            match ev {
+                StreamEvent::Token { content } => out.push_str(&content),
+                _ => break,
+            }
         }
-    }
-    let out = out.trim().to_string();
+        out
+    };
+    let out = match tokio::time::timeout(REFLECTION_TIMEOUT, collect).await {
+        Ok(out) => out.trim().to_string(),
+        Err(_) => {
+            input.cancel.cancel();
+            tracing::warn!(
+                target: "blazer::skills",
+                "skill reflection timed out after {}s; dropping it",
+                REFLECTION_TIMEOUT.as_secs()
+            );
+            return;
+        }
+    };
 
     if !input.used_now.is_empty() {
         for (name, ok) in skill_used_verdict(&out, &input.used_now) {

@@ -664,7 +664,14 @@ impl Agent {
                             manifest: self.host_capabilities_manifest.clone(),
                             provider: std::sync::Arc::clone(&self.main_provider),
                             event_tx: self.event_tx.clone(),
-                            cancel: self.cancel.clone(),
+                            // Deliberately a fresh token, NOT self.cancel. This runs
+                            // after the turn has already closed, so sharing the turn's
+                            // token meant anything that cancelled it — the user pressing
+                            // stop, the next turn starting, a replaced session handle —
+                            // also killed the reflection mid-call. That is why skill
+                            // proposals silently stopped appearing. Bounded instead by
+                            // the timeout inside run_skill_reflection.
+                            cancel: tokio_util::sync::CancellationToken::new(),
                         };
                         tokio::spawn(run_skill_reflection(input));
                     }
