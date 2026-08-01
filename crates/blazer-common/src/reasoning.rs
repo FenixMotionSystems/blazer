@@ -9,6 +9,49 @@ pub const WIDELY_SUPPORTED_EFFORTS: &[&str] = &["low", "medium", "high"];
 /// Full OpenAI vocabulary. opencode `OPENAI_EFFORTS`.
 pub const OPENAI_EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh"];
 
+/// Claude family version from a model id: `claude-opus-4-8` → (4, 8),
+/// `claude-opus-5` → (5, 0), `claude-4.7-opus` → (4, 7). Minors are capped at
+/// two digits so a release date (`claude-opus-4-20250514`) isn't read as one.
+fn claude_version(model: &str) -> Option<(u32, u32)> {
+    let id = model.to_ascii_lowercase();
+    let rest = id.split_once("claude-")?.1;
+    // Family-first ids carry the tier before the version ("opus-4-8"); the
+    // version-first shape ("4.7-opus") has no such segment to skip.
+    let after_family = match rest.split_once('-') {
+        Some((word, tail)) if !word.is_empty() && word.chars().all(|c| c.is_ascii_alphabetic()) => {
+            tail
+        }
+        _ => rest,
+    };
+    let major_digits: String = after_family
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    let major: u32 = major_digits.parse().ok()?;
+    let tail = &after_family[major_digits.len()..];
+    let minor = tail
+        .strip_prefix('.')
+        .or_else(|| tail.strip_prefix('-'))
+        .map(|t| t.chars().take_while(char::is_ascii_digit).collect::<String>())
+        .filter(|digits| !digits.is_empty() && digits.len() <= 2)
+        .and_then(|digits| digits.parse().ok())
+        .unwrap_or(0);
+    Some((major, minor))
+}
+
+/// Whether `model` takes the modern `thinking: {type: "adaptive"}` shape.
+///
+/// `budget_tokens` is deprecated from Claude 4.6 and **rejected with a 400**
+/// from 4.7 on — which is every current model — so sending the legacy shape
+/// doesn't degrade, it fails the request outright.
+pub fn anthropic_uses_adaptive_thinking(model: &str) -> bool {
+    match claude_version(model) {
+        Some((major, minor)) => major > 4 || (major == 4 && minor >= 6),
+        // A Claude id we can't parse is far likelier to be newer than older.
+        None => model.to_ascii_lowercase().contains("claude-"),
+    }
+}
+
 /// The llama.cpp `/props` URL for an OpenAI-compatible base.
 ///
 /// `/props` is served from the server root, but providers are configured with
@@ -153,10 +196,26 @@ pub fn apply_reasoning(
             body["reasoning_effort"] = json!(level);
         }
         ReasoningStyle::Anthropic => {
+            let model = body
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
             if is_disabled(effort) {
+                // Omit rather than send `{type: "disabled"}`: Fable 5 rejects the
+                // explicit form with a 400, and Opus 5 only accepts it at effort
+                // "high" or lower. Omitting is accepted everywhere.
                 if let Some(obj) = body.as_object_mut() {
                     obj.remove("thinking");
                 }
+                return;
+            }
+            if anthropic_uses_adaptive_thinking(&model) {
+                // `display` is opt-in and defaults to omitted on the 5 family, so
+                // without it the thinking text arrives EMPTY — which reads as a
+                // bug on our side. The raw chain is never returned regardless;
+                // "summarized" is the most we can get.
+                body["thinking"] = json!({"type": "adaptive", "display": "summarized"});
                 return;
             }
             let level = effort.map(str::trim).unwrap_or("");
@@ -445,6 +504,74 @@ mod tests {
         let mut body = json!({"model": "gpt"});
         apply_reasoning(&mut body, style, Some("high"), &caps, Some(4096));
         assert_eq!(body["reasoning_effort"], json!("high"));
+    }
+
+    #[test]
+    fn claude_version_ignores_release_dates_and_reads_both_id_shapes() {
+        assert_eq!(claude_version("claude-opus-5"), Some((5, 0)));
+        assert_eq!(claude_version("claude-opus-4-8"), Some((4, 8)));
+        assert_eq!(claude_version("claude-sonnet-4-6"), Some((4, 6)));
+        assert_eq!(claude_version("claude-haiku-4-5"), Some((4, 5)));
+        // Version-first ids.
+        assert_eq!(claude_version("claude-4.7-opus"), Some((4, 7)));
+        // A release date is not a minor version.
+        assert_eq!(claude_version("claude-opus-4-20250514"), Some((4, 0)));
+        assert_eq!(claude_version("gpt-5.6"), None);
+    }
+
+    #[test]
+    fn modern_claude_gets_adaptive_thinking_not_a_token_budget() {
+        // budget_tokens is rejected with a 400 from 4.7 on, so the legacy shape
+        // doesn't degrade — it fails the whole request.
+        for model in [
+            "claude-opus-5",
+            "claude-fable-5",
+            "claude-opus-4-8",
+            "claude-sonnet-4-6",
+        ] {
+            let mut body = json!({"model": model, "max_tokens": 64000});
+            apply_reasoning(
+                &mut body,
+                ReasoningStyle::Anthropic,
+                Some("high"),
+                &ReasoningCaps::default(),
+                Some(64000),
+            );
+            assert_eq!(body["thinking"]["type"], json!("adaptive"), "{model}");
+            // Without display the thinking text comes back empty on the 5 family.
+            assert_eq!(body["thinking"]["display"], json!("summarized"), "{model}");
+            assert!(
+                body["thinking"].get("budget_tokens").is_none(),
+                "{model} must not carry budget_tokens"
+            );
+        }
+
+        // Pre-4.6 keeps the budget shape it accepts.
+        let mut older = json!({"model": "claude-haiku-4-5", "max_tokens": 64000});
+        apply_reasoning(
+            &mut older,
+            ReasoningStyle::Anthropic,
+            Some("high"),
+            &ReasoningCaps::default(),
+            Some(64000),
+        );
+        assert_eq!(older["thinking"]["type"], json!("enabled"));
+        assert_eq!(older["thinking"]["budget_tokens"], json!(16000));
+    }
+
+    #[test]
+    fn anthropic_disable_omits_thinking_instead_of_sending_disabled() {
+        // Fable 5 400s on an explicit {type:"disabled"}, and Opus 5 only accepts
+        // it at effort "high" or lower. Omitting is accepted everywhere.
+        let mut body = json!({"model": "claude-opus-5", "thinking": {"type": "adaptive"}});
+        apply_reasoning(
+            &mut body,
+            ReasoningStyle::Anthropic,
+            Some("none"),
+            &ReasoningCaps::default(),
+            Some(64000),
+        );
+        assert!(body.get("thinking").is_none());
     }
 
     #[test]
