@@ -514,18 +514,21 @@ impl App {
 mod effort_picker_filter_tests {
     use super::*;
 
-    // Regression: MiniMax is Anthropic-compatible wire-wise but only
-    // documents "none" as a valid reasoning_effort — showing the full
-    // 7-option list let users pick e.g. "high" and hit a live 400/silently
-    // wrong request. DeepSeek only supports {none, high, max} (low/medium
-    // silently collapse upstream); Anthropic proper supports the full set.
+    // Regression: showing the full 7-option list let users pick a level the
+    // provider rejects (a live 400) or silently ignores. DeepSeek only supports
+    // {none, high, max} — low/medium collapse upstream.
+    //
+    // MiniMax exposes no reasoning knob at all: the m2 line is thinking-only, so
+    // it cannot be turned off and has no tiers to choose between. It used to be
+    // listed as supporting exactly "none", which was backwards — that advertised
+    // the one setting the model cannot honour. Only "Default" survives now.
     #[test]
     fn filters_options_down_to_what_the_provider_actually_supports() {
         let all = App::all_effort_picker_options();
 
         let minimax = App::filter_effort_options_for_provider(all.clone(), "minimax", "minimax-m2");
         let minimax_values: Vec<Option<String>> = minimax.iter().map(|o| o.value.clone()).collect();
-        assert_eq!(minimax_values, vec![None, Some("none".into())]);
+        assert_eq!(minimax_values, vec![None]);
 
         let deepseek = App::filter_effort_options_for_provider(
             all.clone(),

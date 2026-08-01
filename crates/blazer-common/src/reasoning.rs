@@ -61,8 +61,11 @@ fn anthropic_effort_level(effort: Option<&str>) -> Option<&'static str> {
 pub fn anthropic_uses_adaptive_thinking(model: &str) -> bool {
     match claude_version(model) {
         Some((major, minor)) => major > 4 || (major == 4 && minor >= 6),
-        // A Claude id we can't parse is far likelier to be newer than older.
-        None => model.to_ascii_lowercase().contains("claude-"),
+        // A Claude id we can't version is far likelier to be newer than older.
+        // Matched without the hyphen so a bare "claude" counts: requiring
+        // "claude-" meant the most generic id of all fell through to the legacy
+        // token-budget shape, which is the one modern models reject with a 400.
+        None => model.to_ascii_lowercase().contains("claude"),
     }
 }
 
