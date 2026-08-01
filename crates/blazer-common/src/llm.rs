@@ -1898,12 +1898,20 @@ pub fn valid_efforts_for_provider<'a>(provider_id: &str, model: &str) -> (&'a [&
     if pid == "minimax" || mid.contains("minimax") {
         return (&[], "MiniMax");
     }
-    // Anthropic
-    if pid.contains("anthropic") {
-        return (
-            &["none", "low", "medium", "high", "max", "xhigh"],
-            "Anthropic",
-        );
+    // Anthropic. Adaptive models decide *whether* to think on their own, so the
+    // ladder only sets how hard — and `xhigh` only exists from 4.7. The authoritative
+    // answer is per-model: GET /v1/models/{id} reports `capabilities.effort.<level>`
+    // and `capabilities.thinking.types`, which is what should eventually replace
+    // this (claude-opus-4-8 already reports `thinking.types.enabled: false`).
+    if pid.contains("anthropic") || mid.contains("claude-") {
+        if crate::reasoning::anthropic_uses_adaptive_thinking(&mid) {
+            return (
+                &["none", "low", "medium", "high", "xhigh", "max"],
+                "Anthropic (adaptive)",
+            );
+        }
+        // 4.6 took adaptive but never had xhigh; older models use token budgets.
+        return (&["none", "low", "medium", "high", "max"], "Anthropic");
     }
     // OpenAI GPT-5 family: accepted tiers depend on the minor version. 5.1
     // replaced GPT-5's `minimal` with `none`; 5.2 and newer additionally accept

@@ -39,6 +39,20 @@ fn claude_version(model: &str) -> Option<(u32, u32)> {
     Some((major, minor))
 }
 
+/// Map an abstract effort onto Anthropic's ladder (`low|medium|high|xhigh|max`).
+/// `None` for levels that aren't a request to think harder.
+fn anthropic_effort_level(effort: Option<&str>) -> Option<&'static str> {
+    match effort.map(str::trim) {
+        // Anthropic has no "minimal"; the nearest real rung is "low".
+        Some("minimal") | Some("low") => Some("low"),
+        Some("medium") => Some("medium"),
+        Some("high") => Some("high"),
+        Some("xhigh") => Some("xhigh"),
+        Some("max") => Some("max"),
+        _ => None,
+    }
+}
+
 /// Whether `model` takes the modern `thinking: {type: "adaptive"}` shape.
 ///
 /// `budget_tokens` is deprecated from Claude 4.6 and **rejected with a 400**
@@ -202,11 +216,23 @@ pub fn apply_reasoning(
                 .unwrap_or_default()
                 .to_string();
             if is_disabled(effort) {
-                // Omit rather than send `{type: "disabled"}`: Fable 5 rejects the
-                // explicit form with a 400, and Opus 5 only accepts it at effort
-                // "high" or lower. Omitting is accepted everywhere.
                 if let Some(obj) = body.as_object_mut() {
                     obj.remove("thinking");
+                    // An effort level left behind would contradict the request.
+                    if let Some(cfg) = obj.get_mut("output_config").and_then(Value::as_object_mut)
+                    {
+                        cfg.remove("effort");
+                    }
+                }
+                // On adaptive models omitting `thinking` does NOT disable it —
+                // it runs adaptive, the on-by-default. Turning it off has to be
+                // explicit. Fable 5 is the exception: it always thinks and 400s
+                // on the explicit form, so there the omission IS the answer.
+                if anthropic_uses_adaptive_thinking(&model) && !model.contains("fable") {
+                    // Sent without an effort level on purpose: `disabled` is only
+                    // accepted at "high" or lower, so pairing it with xhigh/max
+                    // would 400.
+                    body["thinking"] = json!({"type": "disabled"});
                 }
                 return;
             }
@@ -216,6 +242,15 @@ pub fn apply_reasoning(
                 // bug on our side. The raw chain is never returned regardless;
                 // "summarized" is the most we can get.
                 body["thinking"] = json!({"type": "adaptive", "display": "summarized"});
+                // Adaptive decides *whether* to think; the level is a separate
+                // knob, and dropping it made every level behave identically.
+                // On the Messages API it rides in `output_config`, not top-level.
+                if let Some(level) = anthropic_effort_level(effort) {
+                    if !body["output_config"].is_object() {
+                        body["output_config"] = json!({});
+                    }
+                    body["output_config"]["effort"] = json!(level);
+                }
                 return;
             }
             let level = effort.map(str::trim).unwrap_or("");
@@ -560,18 +595,77 @@ mod tests {
     }
 
     #[test]
-    fn anthropic_disable_omits_thinking_instead_of_sending_disabled() {
-        // Fable 5 400s on an explicit {type:"disabled"}, and Opus 5 only accepts
-        // it at effort "high" or lower. Omitting is accepted everywhere.
-        let mut body = json!({"model": "claude-opus-5", "thinking": {"type": "adaptive"}});
+    fn anthropic_disable_is_explicit_on_adaptive_models() {
+        // Omitting `thinking` on an adaptive model does NOT disable it — that is
+        // the on-by-default. Turning it off has to be said out loud, and without
+        // an effort level, since `disabled` only holds at "high" or lower.
+        let mut opus = json!({
+            "model": "claude-opus-5",
+            "thinking": {"type": "adaptive"},
+            "output_config": {"effort": "max"},
+        });
         apply_reasoning(
-            &mut body,
+            &mut opus,
             ReasoningStyle::Anthropic,
             Some("none"),
             &ReasoningCaps::default(),
             Some(64000),
         );
-        assert!(body.get("thinking").is_none());
+        assert_eq!(opus["thinking"], json!({"type": "disabled"}));
+        assert!(
+            opus["output_config"].get("effort").is_none(),
+            "a stale max effort would contradict disabled and 400"
+        );
+
+        // Fable 5 always thinks and rejects the explicit form, so there the
+        // omission is the whole answer.
+        let mut fable = json!({"model": "claude-fable-5", "thinking": {"type": "adaptive"}});
+        apply_reasoning(
+            &mut fable,
+            ReasoningStyle::Anthropic,
+            Some("none"),
+            &ReasoningCaps::default(),
+            Some(64000),
+        );
+        assert!(fable.get("thinking").is_none());
+
+        // Pre-adaptive models keep the old meaning: absence is off.
+        let mut older = json!({"model": "claude-sonnet-4", "thinking": {"type": "enabled"}});
+        apply_reasoning(
+            &mut older,
+            ReasoningStyle::Anthropic,
+            Some("none"),
+            &ReasoningCaps::default(),
+            Some(64000),
+        );
+        assert!(older.get("thinking").is_none());
+    }
+
+    #[test]
+    fn anthropic_adaptive_carries_the_effort_level() {
+        // Adaptive decides *whether* to think; the level says how hard. Dropping
+        // it made "low" and "max" behave identically.
+        let mut body = json!({"model": "claude-opus-5", "max_tokens": 64000});
+        apply_reasoning(
+            &mut body,
+            ReasoningStyle::Anthropic,
+            Some("max"),
+            &ReasoningCaps::default(),
+            Some(64000),
+        );
+        assert_eq!(body["thinking"]["type"], json!("adaptive"));
+        assert_eq!(body["output_config"]["effort"], json!("max"));
+
+        // Anthropic has no "minimal" rung; it lands on the nearest real one.
+        let mut minimal = json!({"model": "claude-opus-5"});
+        apply_reasoning(
+            &mut minimal,
+            ReasoningStyle::Anthropic,
+            Some("minimal"),
+            &ReasoningCaps::default(),
+            Some(64000),
+        );
+        assert_eq!(minimal["output_config"]["effort"], json!("low"));
     }
 
     #[test]
