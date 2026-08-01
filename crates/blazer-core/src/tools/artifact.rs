@@ -594,17 +594,21 @@ fn build_artifact_filename(_artifact_id: &str, source_path: &Path, label: Option
         .file_name()
         .and_then(|value| value.to_str())
         .unwrap_or("artifact.bin");
-    let original_ext = source_path
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or_default();
+    let original_ext = preserved_extension(original_name).unwrap_or_default();
     let mut base = label
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .map(sanitize_filename)
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| sanitize_filename(original_name));
-    if !original_ext.is_empty() && !base.contains('.') {
+    // Append the extension unless the name already carries it. The old guard was
+    // `!base.contains('.')`, which silently dropped it from any label holding a
+    // dot of its own: "informe v1.2" of a PDF published as `informe_v1.2`, and
+    // the browser then had no idea what to open.
+    let already_suffixed = base
+        .to_ascii_lowercase()
+        .ends_with(&format!(".{}", original_ext.to_ascii_lowercase()));
+    if !original_ext.is_empty() && !already_suffixed {
         base.push('.');
         base.push_str(original_ext);
     }
@@ -626,12 +630,15 @@ fn build_artifact_filename_unique(
     // Collision: insert short UUID prefix before the extension (char-safe: a
     // short or non-ASCII id must not panic).
     let short_id = crate::char_safe_prefix(artifact_id, 8);
-    let path = Path::new(&name);
-    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(&name);
-    let ext = path.extension().and_then(|e| e.to_str());
-    match ext {
-        Some(e) => format!("{}-{}.{}", stem, short_id, e),
-        None => format!("{}-{}", stem, short_id),
+    // Split on the same extension the name was built with. `Path::file_stem`
+    // would cut `backup.tar.gz` into `backup.tar` + `gz` and produce
+    // `backup.tar-a1b2c3d4.gz`, which no longer reads as a tarball.
+    match preserved_extension(&name) {
+        Some(ext) => {
+            let stem = &name[..name.len() - ext.len() - 1];
+            format!("{stem}-{short_id}.{ext}")
+        }
+        None => format!("{name}-{short_id}"),
     }
 }
 
@@ -699,17 +706,61 @@ async fn build_artifact_record(
 }
 
 fn sanitize_filename(name: &str) -> String {
+    // Still a whitelist — nothing unexpected reaches the filesystem. It just
+    // stops being an ASCII-only one: `is_alphanumeric` covers Unicode letters
+    // and digits, so "librería" survives instead of arriving as "librer_a".
+    // Restricting to A-Z mangled every language that isn't English for no
+    // safety benefit, since path separators and control characters are excluded
+    // either way.
     let mut sanitized = name
         .chars()
-        .map(|ch| match ch {
-            'a'..='z' | 'A'..='Z' | '0'..='9' | '.' | '_' | '-' => ch,
-            _ => '_',
+        .map(|ch| {
+            if ch.is_alphanumeric() || matches!(ch, '.' | '_' | '-') {
+                ch
+            } else {
+                '_'
+            }
         })
         .collect::<String>();
-    if sanitized.is_empty() {
+    // Dots survive the whitelist because real extensions need them, which means
+    // ".." survives it too — and `artifacts_dir.join("..")` is the parent
+    // directory, not a file. Anything that is only dots and underscores carries
+    // no name, so treat it the same as an empty one.
+    if sanitized
+        .trim_matches(|ch| ch == '_' || ch == '.')
+        .is_empty()
+    {
         sanitized = "artifact.bin".to_string();
     }
     sanitized
+}
+
+/// Compound extensions kept whole. `Path::extension` returns only the segment
+/// after the last dot, so a `.tar.gz` was published as `.gz` — which hides that
+/// it is a tarball and makes the download open with the wrong tool.
+const COMPOUND_EXTENSIONS: &[&str] = &[
+    ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tar.lz4", ".user.js", ".d.ts",
+];
+
+/// Extension to preserve for `name`, compound ones included, without the dot.
+///
+/// Borrowed from `name` rather than built from the table, so the caller's own
+/// casing survives: `Backup.TAR.GZ` keeps `TAR.GZ` instead of being rewritten
+/// to lowercase. The index arithmetic is safe because every entry in
+/// [`COMPOUND_EXTENSIONS`] is ASCII, so lowercasing cannot change byte length.
+fn preserved_extension(name: &str) -> Option<&str> {
+    let lower = name.to_ascii_lowercase();
+    if let Some(compound) = COMPOUND_EXTENSIONS
+        .iter()
+        .find(|ext| lower.ends_with(*ext) && lower.len() > ext.len())
+    {
+        // `+ 1` drops the leading dot, matching `Path::extension`.
+        return Some(&name[name.len() - compound.len() + 1..]);
+    }
+    Path::new(name)
+        .extension()
+        .and_then(|value| value.to_str())
+        .filter(|value| !value.is_empty())
 }
 
 fn guess_mime_type(name: &str) -> &'static str {
@@ -919,5 +970,112 @@ mod tests {
         let msg = err.to_string();
         assert!(msg.contains("502"), "status missing: {msg}");
         assert!(msg.contains("empty"), "expected 'empty' hint: {msg}");
+    }
+
+    #[test]
+    fn sanitize_keeps_non_ascii_letters() {
+        // The reason the whitelist was widened: an ASCII-only one renamed every
+        // accented or non-Latin file, which is most of what this user publishes.
+        assert_eq!(sanitize_filename("librería.pdf"), "librería.pdf");
+        assert_eq!(sanitize_filename("año-2026.csv"), "año-2026.csv");
+        assert_eq!(sanitize_filename("説明書.md"), "説明書.md");
+    }
+
+    #[test]
+    fn sanitize_still_excludes_path_and_control_characters() {
+        assert_eq!(sanitize_filename("../../etc/passwd"), ".._.._etc_passwd");
+        assert_eq!(sanitize_filename("a\\b"), "a_b");
+        assert_eq!(sanitize_filename("a\0b"), "a_b");
+        assert_eq!(sanitize_filename("a b"), "a_b");
+        // Not alphanumeric under Unicode either, so no separator sneaks back in
+        // through a lookalike codepoint.
+        assert_eq!(sanitize_filename("a\u{2215}b"), "a_b");
+        assert_eq!(sanitize_filename("a\u{202E}b"), "a_b");
+    }
+
+    #[test]
+    fn sanitize_rejects_names_that_are_only_dots() {
+        // `artifacts_dir.join("..")` is a directory, not a file — a name with no
+        // actual characters must not survive as one.
+        for name in ["", "..", ".", "...", "._.", "/"] {
+            assert_eq!(
+                sanitize_filename(name),
+                "artifact.bin",
+                "{name:?} should have no usable name"
+            );
+        }
+    }
+
+    #[test]
+    fn filename_keeps_compound_extensions() {
+        // `Path::extension` sees only `gz`, which published a tarball as if it
+        // were a plain gzip stream.
+        let name = build_artifact_filename("id", Path::new("/tmp/backup.tar.gz"), None);
+        assert_eq!(name, "backup.tar.gz");
+
+        // ...and a label must not lose it either.
+        let labelled =
+            build_artifact_filename("id", Path::new("/tmp/backup.tar.gz"), Some("copia"));
+        assert_eq!(labelled, "copia.tar.gz");
+
+        // Casing is the caller's, not the table's.
+        let upper = build_artifact_filename("id", Path::new("/tmp/Backup.TAR.GZ"), Some("copia"));
+        assert_eq!(upper, "copia.TAR.GZ");
+    }
+
+    #[test]
+    fn filename_keeps_extension_when_the_label_holds_a_dot() {
+        // The regression the `!base.contains('.')` guard caused: a version number
+        // in the label ate the extension.
+        let name =
+            build_artifact_filename("id", Path::new("/tmp/report.pdf"), Some("informe v1.2"));
+        assert_eq!(name, "informe_v1.2.pdf");
+    }
+
+    #[test]
+    fn filename_does_not_double_the_extension() {
+        // A label that already ends in the extension must be left alone.
+        let name = build_artifact_filename("id", Path::new("/tmp/report.pdf"), Some("informe.pdf"));
+        assert_eq!(name, "informe.pdf");
+        let compound =
+            build_artifact_filename("id", Path::new("/tmp/b.tar.gz"), Some("copia.tar.gz"));
+        assert_eq!(compound, "copia.tar.gz");
+    }
+
+    #[test]
+    fn extensionless_source_stays_extensionless() {
+        let name = build_artifact_filename("id", Path::new("/tmp/README"), None);
+        assert_eq!(name, "README");
+        // A leading dot is a hidden file, not an extension.
+        let hidden = build_artifact_filename("id", Path::new("/tmp/.gitignore"), None);
+        assert_eq!(hidden, ".gitignore");
+    }
+
+    #[test]
+    fn collision_suffix_goes_before_the_whole_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("backup.tar.gz"), b"x").unwrap();
+
+        let name = build_artifact_filename_unique(
+            "a1b2c3d4-e5f6",
+            Path::new("/tmp/backup.tar.gz"),
+            None,
+            dir.path(),
+        );
+        // Not `backup.tar-a1b2c3d4.gz`, which would read as a gzip of a file
+        // called `backup.tar-a1b2c3d4`.
+        assert_eq!(name, "backup-a1b2c3d4.tar.gz");
+    }
+
+    #[test]
+    fn no_collision_keeps_the_clean_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let name = build_artifact_filename_unique(
+            "a1b2c3d4",
+            Path::new("/tmp/report.pdf"),
+            None,
+            dir.path(),
+        );
+        assert_eq!(name, "report.pdf");
     }
 }
