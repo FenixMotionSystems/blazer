@@ -2447,6 +2447,47 @@ async fn handle_client_message(
             let Some(session_id) = agent_session_id else {
                 return Err(anyhow::anyhow!("internal: agent session id was not resolved").into());
             };
+
+            // A turn arriving for a session that already has a live agent is a
+            // steer, not a second conversation. The web already decides this
+            // client-side and sends `inject_user_message` instead — but that
+            // decision rests on `isGenerating`, which a reload, a second tab or
+            // a dropped socket resets while the agent keeps running on the
+            // server. Trusting it meant two agents on one session, both
+            // appending to the same JSONL and streaming to the same socket.
+            //
+            // Deciding here instead of at the client makes the outcome a
+            // property of the session rather than of one browser's state.
+            // The handle is removed when a turn ends (see the forwarding task),
+            // so its presence with an uncancelled token means a turn is actually
+            // in flight right now.
+            if let Some(live) = state.session_manager.get(&session_id).await {
+                if blazer_core::session_manager::is_agent_live(&live) {
+                    match live.injection_tx.send(content.clone()) {
+                        Ok(()) => {
+                            info!(
+                                session_id = %session_id,
+                                "message for a session with a live agent: injected as a steer"
+                            );
+                            let _ = tx.send(WsMessage::Text(
+                                serde_json::to_string(&ServerMessage::UserMessageInjected {
+                                    session_id,
+                                    content,
+                                })?
+                                .into(),
+                            ));
+                            return Ok(());
+                        }
+                        // The turn ended between the check and the send. Drop the
+                        // stale handle and start a fresh agent below rather than
+                        // losing the message.
+                        Err(_) => {
+                            state.session_manager.remove(&session_id).await;
+                        }
+                    }
+                }
+            }
+
             let mut store = SessionStore::new_in_dir(&session_store_dir, &session_id)?;
             if ephemeral {
                 let _ = store.append_ephemeral_metadata(true);

@@ -27,6 +27,21 @@ pub fn should_rebuild_agent(current: (&str, &str, usize), requested: (&str, &str
     current != requested
 }
 
+/// Whether this handle belongs to a turn that is still running.
+///
+/// The handle is removed once a turn's event loop reaches a terminal state, so
+/// a handle that is still registered and not cancelled means work is in flight.
+/// A message arriving for such a session is a steer, not a second conversation:
+/// starting another agent would leave two of them appending to the same
+/// transcript and streaming to the same socket.
+///
+/// Deliberately server-side. The web makes the same call from `isGenerating`,
+/// but that resets on a reload, a second tab or a dropped socket while the
+/// agent keeps running — so it cannot be the thing the invariant rests on.
+pub fn is_agent_live(handle: &AgentHandle) -> bool {
+    !handle.cancel.is_cancelled() && !handle.injection_tx.is_closed()
+}
+
 pub struct SessionManager {
     sessions: Arc<Mutex<std::collections::HashMap<String, Arc<AgentHandle>>>>,
 }
@@ -110,6 +125,47 @@ mod tests {
             forward_tool_tx: None,
             built_with: (String::new(), String::new(), 0),
         }
+    }
+
+    /// Like `test_handle`, but hands back the injection receiver so the caller
+    /// decides when the agent "goes away" — `test_handle` drops it immediately,
+    /// which closes the channel.
+    fn live_handle(session_id: &str) -> (AgentHandle, mpsc::UnboundedReceiver<String>) {
+        let (injection_tx, rx) = mpsc::unbounded_channel();
+        (
+            AgentHandle {
+                injection_tx,
+                cancel: CancellationToken::new(),
+                session_id: session_id.to_string(),
+                host_tx: None,
+                client_executes_tools: false,
+                forward_tool_tx: None,
+                built_with: (String::new(), String::new(), 0),
+            },
+            rx,
+        )
+    }
+
+    // Regression: a turn arriving for a session that already had a running agent
+    // built a SECOND agent instead of steering the first, leaving both appending
+    // to the same transcript and streaming to the same socket. The web avoids it
+    // client-side via `isGenerating`, but that resets on a reload or a second
+    // tab while the agent keeps running, so the decision has to be made here.
+    #[test]
+    fn a_running_turn_is_recognised_so_a_message_steers_instead_of_forking() {
+        let (handle, _rx) = live_handle("sess-live");
+        assert!(super::is_agent_live(&handle));
+
+        // Stopped by the user: the next message legitimately starts a new turn.
+        let (cancelled, _rx2) = live_handle("sess-cancelled");
+        cancelled.cancel.cancel();
+        assert!(!super::is_agent_live(&cancelled));
+
+        // Finished on its own — the receiver is gone, so there is nobody to
+        // steer and injecting would silently swallow the user's message.
+        let (finished, rx3) = live_handle("sess-finished");
+        drop(rx3);
+        assert!(!super::is_agent_live(&finished));
     }
 
     // Regression: deleting a session mid-generation left its agent loop
