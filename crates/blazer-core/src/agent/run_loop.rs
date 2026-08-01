@@ -400,8 +400,13 @@ impl Agent {
                     // Persist the partial turn so the user sees what was generated before cancel.
                     if !full_response.trim().is_empty() || !full_thinking.trim().is_empty() {
                         let ts = now_ts();
+                        // `full_response` is the raw stream, thinking markup included
+                        // — and on cancel that markup is unterminated, so appending
+                        // the marker to it buried the marker inside the still-open
+                        // thinking block instead of leaving it after the answer.
+                        let visible = strip_model_internal_blocks(&full_response);
                         let cancelled_content =
-                            format!("{}\n\n_[generación cancelada]_", full_response);
+                            format!("{}\n\n_[generación cancelada]_", visible.trim_end());
                         let thinking_opt = if full_thinking.trim().is_empty() {
                             None
                         } else {
