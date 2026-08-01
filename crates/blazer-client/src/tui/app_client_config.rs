@@ -31,6 +31,18 @@ These extras are additive. Prefer local tools for all file and workspace operati
         Ok(cwd.join("blazer-client.toml"))
     }
 
+    /// `[ui].claude_code_skills_enabled` from blazer-client.toml (default
+    /// true). Gates the read-only Claude Code skills/memory import for the
+    /// in-process agent; a missing/unparseable config keeps the default.
+    pub(super) fn claude_code_skills_enabled() -> bool {
+        find_client_config_path()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|content| toml::from_str::<BlazerClientToml>(&content).ok())
+            .and_then(|config| config.ui)
+            .and_then(|ui| ui.claude_code_skills_enabled)
+            .unwrap_or(true)
+    }
+
     pub(super) fn load_client_toml_for_write(
     ) -> std::result::Result<(std::path::PathBuf, BlazerClientToml), String> {
         let path = Self::client_config_path_for_write()?;

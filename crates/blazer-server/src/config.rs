@@ -189,6 +189,13 @@ pub struct LlmConfig {
     /// catalog (`tool_call` flag). Only consulted when the mode is "auto".
     #[serde(default)]
     pub model_tool_call: BTreeMap<String, bool>,
+    /// Raw LLM options, provider channel (apiKey, baseURL, organization, headers, body…).
+    /// Lowered per dialect by blazer_common::provider_options::ConfigProviderOptionsV1.
+    #[serde(default)]
+    pub provider_options: BTreeMap<String, toml::Value>,
+    /// Raw per-request LLM params (request channel). Same lowering.
+    #[serde(default)]
+    pub request_options: BTreeMap<String, toml::Value>,
 }
 
 impl LlmConfig {
@@ -388,10 +395,22 @@ impl LlmConfig {
     }
 
     pub fn to_provider_config_for(&self, provider_id: &str) -> blazer_common::llm::ProviderConfig {
+        // Provider-channel lowering of the raw `provider_options` table. Only
+        // the fields ProviderConfig can carry are wired here — the rest of the
+        // lowering has no client-layer support yet.
+        // TODO(follow-up): wire extra headers/body once the client layer supports them.
+        let lowered = blazer_common::provider_options::ConfigProviderOptionsV1::get(&self.provider)
+            .provider(&toml_options_to_json(&self.provider_options));
+        let base_url = lowered.url.unwrap_or_else(|| self.base_url.clone());
+        // An explicit api_key/api_key_env always wins; the lowered auth header
+        // (Authorization: Bearer / x-api-key) only fills the gap.
+        let api_key = self
+            .resolved_api_key()
+            .or_else(|| auth_key_from_lowered_headers(&lowered.headers));
         blazer_common::llm::ProviderConfig {
             provider: blazer_common::llm::ProviderKind::from_str(&self.provider),
-            base_url: self.base_url.clone(),
-            api_key: self.resolved_api_key(),
+            base_url,
+            api_key,
             model_name: self.api_model_name(provider_id),
             temperature: self.temperature,
             max_tokens: self.max_output_tokens_for_active_model(),
@@ -536,6 +555,43 @@ impl LlmConfig {
     }
 }
 
+/// Convert a raw options table (`provider_options` / `request_options`) to the
+/// JSON map the lowerer speaks. Values that have no JSON representation
+/// (TOML datetimes) are skipped with a warning rather than failing the load.
+pub(crate) fn toml_options_to_json(
+    options: &BTreeMap<String, toml::Value>,
+) -> blazer_common::provider_options::JsonMap {
+    let mut out = blazer_common::provider_options::JsonMap::new();
+    for (key, value) in options {
+        match serde_json::to_value(value) {
+            Ok(value) => {
+                out.insert(key.clone(), value);
+            }
+            Err(error) => {
+                tracing::warn!("skipping option '{key}': TOML→JSON conversion failed: {error}");
+            }
+        }
+    }
+    out
+}
+
+/// Extract a usable API key from lowered provider-channel headers:
+/// `Authorization: Bearer <key>` (OpenAI dialect) or `x-api-key: <key>`
+/// (Anthropic dialect). Header lookup is case-insensitive per HTTP semantics.
+fn auth_key_from_lowered_headers(headers: &BTreeMap<String, String>) -> Option<String> {
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("authorization") {
+            if let Some(key) = value.strip_prefix("Bearer ") {
+                return Some(key.trim().to_string()).filter(|key| !key.is_empty());
+            }
+        }
+        if name.eq_ignore_ascii_case("x-api-key") {
+            return Some(value.trim().to_string()).filter(|key| !key.is_empty());
+        }
+    }
+    None
+}
+
 /// Parse a TOML tool-mode value ("text" | "native" | "auto"). Unknown values
 /// degrade to `None` with a warning so a typo never breaks the config load.
 fn parse_tool_mode(value: &str) -> Option<blazer_common::llm::ToolMode> {
@@ -587,6 +643,8 @@ impl Default for LlmConfig {
             tool_mode: None,
             model_tool_modes: BTreeMap::new(),
             model_tool_call: BTreeMap::new(),
+            provider_options: BTreeMap::new(),
+            request_options: BTreeMap::new(),
         }
     }
 }
@@ -780,6 +838,13 @@ pub struct AgentConfig {
     #[serde(default = "AgentConfig::default_true")]
     pub skills_enabled: bool,
 
+    /// When true (default), blazer also imports Claude Code's user-level
+    /// content READ-ONLY: skills from `~/.claude/skills` (discovery +
+    /// `skill_read` fallback) and memory from `~/.claude/CLAUDE.md`. Set false
+    /// to keep the two tools fully isolated.
+    #[serde(default = "AgentConfig::default_true")]
+    pub claude_code_skills_enabled: bool,
+
     /// Interval in hours between periodic skill audit runs. 0 = disabled (default).
     #[serde(default)]
     pub skills_audit_interval_hours: u64,
@@ -805,6 +870,7 @@ impl Default for AgentConfig {
             fim_system_prompt: None,
             oracle_escalation_threshold: 3,
             skills_enabled: true,
+            claude_code_skills_enabled: true,
             skills_audit_interval_hours: 0,
             generation: UserAgentGenerationConfig::default(),
         }
@@ -834,6 +900,7 @@ impl Config {
             .with_context(|| format!("reading config {:?}", path.as_ref()))?;
         let mut config: Self = toml::from_str(&text).context("parsing config TOML")?;
         config.config_dir = path.as_ref().parent().map(Path::to_path_buf);
+        config.merge_cascade_provider_options(path.as_ref());
         config.resolve_env_placeholders();
         Ok(config)
     }
@@ -841,28 +908,93 @@ impl Config {
     /// Search for `blazer-server.toml` in CWD → every ancestor → `~/.blazer/config.toml`.
     /// Returns the first path found, or `None` if no config exists anywhere.
     pub fn find_config_file() -> Option<std::path::PathBuf> {
+        Self::find_config_files().into_iter().next()
+    }
+
+    /// The full config cascade, nearest first: every `blazer-server.toml` from
+    /// CWD upward, then `~/.blazer/config.toml`. Unlike `find_config_file`
+    /// this does not stop at the first hit — the farther files still
+    /// contribute `provider_options`/`request_options` (see
+    /// `merge_cascade_provider_options`).
+    pub fn find_config_files() -> Vec<std::path::PathBuf> {
+        let mut files = Vec::new();
         // Walk CWD upward
-        let cwd = std::env::current_dir().ok()?;
-        let mut dir: &Path = &cwd;
-        loop {
-            let candidate = dir.join("blazer-server.toml");
-            if candidate.exists() {
-                return Some(candidate);
-            }
-            match dir.parent() {
-                Some(p) => dir = p,
-                None => break,
+        if let Ok(cwd) = std::env::current_dir() {
+            let mut dir: &Path = &cwd;
+            loop {
+                let candidate = dir.join("blazer-server.toml");
+                if candidate.exists() {
+                    files.push(candidate);
+                }
+                match dir.parent() {
+                    Some(p) => dir = p,
+                    None => break,
+                }
             }
         }
         // Fallback: ~/.blazer/config.toml
-        let home = std::env::var_os("HOME")
+        if let Some(home) = std::env::var_os("HOME")
             .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(std::path::PathBuf::from)?;
-        let global = home.join(".blazer").join("config.toml");
-        if global.exists() {
-            Some(global)
-        } else {
-            None
+            .map(std::path::PathBuf::from)
+        {
+            let global = home.join(".blazer").join("config.toml");
+            if global.exists() {
+                files.push(global);
+            }
+        }
+        files
+    }
+
+    /// Merge `providers.<id>.provider_options` / `request_options` from every
+    /// cascade file farther away than the loaded one. This is a key-level
+    /// merge, not a map replacement, and on key collision the NEARER file
+    /// wins. Options for providers that exist only in a farther file are
+    /// ignored — providers themselves are never created by the cascade, so a
+    /// stray global config cannot inject endpoints the project never declared.
+    fn merge_cascade_provider_options(&mut self, loaded_path: &Path) {
+        for path in Self::find_config_files() {
+            if path == loaded_path {
+                continue;
+            }
+            let text = match std::fs::read_to_string(&path) {
+                Ok(text) => text,
+                Err(error) => {
+                    tracing::warn!("cascade: skipping unreadable config {}: {error}", path.display());
+                    continue;
+                }
+            };
+            let layer: Config = match toml::from_str(&text) {
+                Ok(layer) => layer,
+                Err(error) => {
+                    tracing::warn!("cascade: skipping unparseable config {}: {error}", path.display());
+                    continue;
+                }
+            };
+            Self::merge_provider_options_layer(self, &layer);
+        }
+    }
+
+    /// One cascade layer: merge each provider's option maps key-by-key,
+    /// keeping the keys already present (nearer files win). Split out from
+    /// `merge_cascade_provider_options` so tests can drive it without the
+    /// filesystem walk.
+    fn merge_provider_options_layer(config: &mut Config, layer: &Config) {
+        for (id, layer_provider) in &layer.providers {
+            let Some(provider) = config.providers.get_mut(id) else {
+                continue; // providers are never created from farther files
+            };
+            for (key, value) in &layer_provider.provider_options {
+                provider
+                    .provider_options
+                    .entry(key.clone())
+                    .or_insert_with(|| value.clone());
+            }
+            for (key, value) in &layer_provider.request_options {
+                provider
+                    .request_options
+                    .entry(key.clone())
+                    .or_insert_with(|| value.clone());
+            }
         }
     }
 
@@ -1352,6 +1484,32 @@ base = "execute"
     }
 
     #[test]
+    fn claude_code_skills_enabled_defaults_true_and_parses_from_toml() {
+        let base = r#"
+[llm]
+base_url = "http://localhost:8081"
+context_size = 16384
+temperature = 0.2
+max_tokens = 8192
+top_p = 0.95
+stop_sequences = []
+
+[agent]
+max_iterations = 50
+tool_timeout_seconds = 30
+auto_approve_read_only = true
+"#;
+        // Absent → default true (import Claude skills/memory read-only).
+        let config: Config = toml::from_str(base).unwrap();
+        assert!(config.agent.claude_code_skills_enabled);
+
+        // Explicit false parses (full isolation from ~/.claude).
+        let config: Config =
+            toml::from_str(&format!("{base}\nclaude_code_skills_enabled = false\n")).unwrap();
+        assert!(!config.agent.claude_code_skills_enabled);
+    }
+
+    #[test]
     fn backend_config_model_fields_default_none_and_roundtrip() {
         // Legacy toml with only providers → models default to None (back-compat).
         let legacy: BackendConfig = toml::from_str(r#"vision_provider = "p1""#).unwrap();
@@ -1434,5 +1592,191 @@ tool_mode = "native"
         assert_eq!(auto.tool_mode_for_active_model(), ToolMode::Native);
         auto.model_tool_call.insert("m-auto".into(), false);
         assert_eq!(auto.tool_mode_for_active_model(), ToolMode::Text);
+    }
+
+    /// Minimal valid provider table the option-table tests can extend.
+    const PROVIDER_TOML: &str = r#"
+base_url = "http://localhost:8081"
+context_size = 8192
+temperature = 0.2
+top_p = 0.95
+stop_sequences = []
+"#;
+
+    #[test]
+    fn provider_and_request_options_parse_from_toml() {
+        let cfg: LlmConfig = toml::from_str(&format!(
+            r#"
+{PROVIDER_TOML}
+provider = "openai"
+
+[provider_options]
+apiKey = "sk-raw"
+baseURL = "https://api.openai.com/v1"
+organization = "org-1"
+
+[provider_options.headers]
+X-Custom = "yes"
+
+[request_options]
+reasoningEffort = "high"
+maxTokens = 1024
+
+[request_options.metadata]
+traceId = "t-1"
+"#,
+        ))
+        .unwrap();
+
+        // Raw tables arrive verbatim — lowering happens later, per dialect.
+        assert_eq!(
+            cfg.provider_options.get("apiKey"),
+            Some(&toml::Value::String("sk-raw".into()))
+        );
+        assert_eq!(
+            cfg.request_options.get("reasoningEffort"),
+            Some(&toml::Value::String("high".into()))
+        );
+        assert_eq!(
+            cfg.request_options["metadata"]["traceId"],
+            toml::Value::String("t-1".into())
+        );
+
+        // And the TOML→JSON bridge keeps the nesting intact.
+        let json = toml_options_to_json(&cfg.request_options);
+        assert_eq!(json["maxTokens"], serde_json::json!(1024));
+        assert_eq!(json["metadata"]["traceId"], serde_json::json!("t-1"));
+    }
+
+    #[test]
+    fn cascade_merge_joins_keys_nearer_wins_and_never_creates_providers() {
+        // Two real files stand in for the nearer/farther cascade layers; the
+        // merge itself is filesystem-independent (find_config_files is walked
+        // only by Config::load, which tests cannot drive hermetically).
+        let dir = tempfile::tempdir().unwrap();
+        let near_path = dir.path().join("blazer-server.toml");
+        let far_path = dir.path().join("config.toml");
+
+        let near_text = format!(
+            r#"
+[providers.main]
+{PROVIDER_TOML}
+
+[providers.main.provider_options]
+apiKey = "near-key"
+organization = "near-org"
+
+[providers.main.request_options]
+reasoningEffort = "high"
+"#
+        );
+        let far_text = format!(
+            r#"
+[providers.main]
+{PROVIDER_TOML}
+
+[providers.main.provider_options]
+apiKey = "far-key"
+project = "far-project"
+
+[providers.main.request_options]
+reasoningEffort = "low"
+maxTokens = 2048
+
+[providers.far-only]
+{PROVIDER_TOML}
+
+[providers.far-only.provider_options]
+apiKey = "should-never-appear"
+"#
+        );
+        std::fs::write(&near_path, &near_text).unwrap();
+        std::fs::write(&far_path, &far_text).unwrap();
+
+        let mut config: Config =
+            toml::from_str(&std::fs::read_to_string(&near_path).unwrap()).unwrap();
+        let layer: Config =
+            toml::from_str(&std::fs::read_to_string(&far_path).unwrap()).unwrap();
+        Config::merge_provider_options_layer(&mut config, &layer);
+
+        let main = &config.providers["main"];
+        // Distinct keys from both layers join.
+        assert_eq!(
+            main.provider_options.get("project"),
+            Some(&toml::Value::String("far-project".into()))
+        );
+        assert_eq!(
+            main.request_options.get("maxTokens"),
+            Some(&toml::Value::Integer(2048))
+        );
+        // Same key → the nearer file wins.
+        assert_eq!(
+            main.provider_options.get("apiKey"),
+            Some(&toml::Value::String("near-key".into()))
+        );
+        assert_eq!(
+            main.request_options.get("reasoningEffort"),
+            Some(&toml::Value::String("high".into()))
+        );
+        // A provider present ONLY in the farther file is not created.
+        assert!(!config.providers.contains_key("far-only"));
+    }
+
+    #[test]
+    fn to_provider_config_for_applies_provider_channel_base_url_and_api_key() {
+        // OpenAI dialect: baseURL overrides base_url, apiKey fills the key
+        // when neither api_key nor api_key_env resolves one.
+        let cfg: LlmConfig = toml::from_str(&format!(
+            r#"
+{PROVIDER_TOML}
+provider = "openai"
+
+[provider_options]
+apiKey = "sk-from-options"
+baseURL = "https://override.example/v1"
+"#
+        ))
+        .unwrap();
+        let resolved = cfg.to_provider_config_for("main");
+        assert_eq!(resolved.base_url, "https://override.example/v1");
+        assert_eq!(resolved.api_key.as_deref(), Some("sk-from-options"));
+
+        // Anthropic dialect: the lowered x-api-key header also fills api_key.
+        let cfg: LlmConfig = toml::from_str(&format!(
+            r#"
+{PROVIDER_TOML}
+provider = "anthropic"
+
+[provider_options]
+apiKey = "sk-ant-options"
+"#
+        ))
+        .unwrap();
+        assert_eq!(
+            cfg.to_provider_config_for("main").api_key.as_deref(),
+            Some("sk-ant-options")
+        );
+
+        // An explicit api_key always beats the lowered header.
+        let cfg: LlmConfig = toml::from_str(&format!(
+            r#"
+{PROVIDER_TOML}
+provider = "openai"
+api_key = "sk-explicit"
+
+[provider_options]
+apiKey = "sk-from-options"
+"#
+        ))
+        .unwrap();
+        assert_eq!(
+            cfg.to_provider_config_for("main").api_key.as_deref(),
+            Some("sk-explicit")
+        );
+
+        // Without provider_options nothing changes (legacy behavior).
+        let cfg: LlmConfig = toml::from_str(PROVIDER_TOML).unwrap();
+        let resolved = cfg.to_provider_config_for("main");
+        assert_eq!(resolved.base_url, "http://localhost:8081");
     }
 }

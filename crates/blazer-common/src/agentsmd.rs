@@ -59,7 +59,19 @@ pub fn build_memory_prompt_with_roots(
     extra_roots: &[MemoryRoot],
     remote_entries: &[RemoteMemoryEntry],
 ) -> String {
-    let files = load_all_memory_files_with_roots(anchor, extra_roots);
+    build_memory_prompt_with_options(anchor, extra_roots, remote_entries, true)
+}
+
+/// `build_memory_prompt_with_roots` with the Claude memory switch explicit:
+/// when `claude_memory` is on, `~/.claude/CLAUDE.md` (Claude Code's user
+/// memory) is indexed too — read-only, like every other candidate.
+pub fn build_memory_prompt_with_options(
+    anchor: Option<&Path>,
+    extra_roots: &[MemoryRoot],
+    remote_entries: &[RemoteMemoryEntry],
+    claude_memory: bool,
+) -> String {
+    let files = load_all_memory_files_with_options(anchor, extra_roots, claude_memory);
     if files.is_empty() && remote_entries.is_empty() {
         return String::new();
     }
@@ -98,13 +110,24 @@ pub fn load_all_memory_files_with_roots(
     anchor: Option<&Path>,
     extra_roots: &[MemoryRoot],
 ) -> Vec<MemoryFileInfo> {
-    load_all_memory_files_from(anchor, home_dir().as_deref(), extra_roots)
+    load_all_memory_files_with_options(anchor, extra_roots, true)
+}
+
+/// `load_all_memory_files_with_roots` with the Claude memory switch explicit
+/// (see `build_memory_prompt_with_options`).
+pub fn load_all_memory_files_with_options(
+    anchor: Option<&Path>,
+    extra_roots: &[MemoryRoot],
+    claude_memory: bool,
+) -> Vec<MemoryFileInfo> {
+    load_all_memory_files_from(anchor, home_dir().as_deref(), extra_roots, claude_memory)
 }
 
 fn load_all_memory_files_from(
     anchor: Option<&Path>,
     home: Option<&Path>,
     extra_roots: &[MemoryRoot],
+    claude_memory: bool,
 ) -> Vec<MemoryFileInfo> {
     let project_root = find_project_root(anchor).or_else(|| anchor.map(Path::to_path_buf));
     let mut files = Vec::new();
@@ -119,6 +142,18 @@ fn load_all_memory_files_from(
             home.join(".blazer").join("CLAUDE.md"),
         ] {
             push_memory_file(&mut files, &mut seen, &candidate, MemoryScope::User);
+        }
+
+        // Claude Code's user memory, read-only like every other candidate.
+        // Same User scope: it is the same kind of user-level guidance, just
+        // authored for a different tool.
+        if claude_memory {
+            push_memory_file(
+                &mut files,
+                &mut seen,
+                &home.join(".claude").join("CLAUDE.md"),
+                MemoryScope::User,
+            );
         }
     }
 
@@ -409,13 +444,37 @@ mod tests {
         std::fs::write(project.join("CLAUDE.md"), "project").unwrap();
         std::fs::write(project.join(".blazer").join("AGENTS.md"), "local").unwrap();
 
-        let files = load_all_memory_files_from(Some(&project), Some(&home), &[]);
+        let files = load_all_memory_files_from(Some(&project), Some(&home), &[], true);
         let combined = files
             .iter()
             .map(|file| file.content.trim().to_string())
             .collect::<Vec<_>>();
 
         assert_eq!(combined, vec!["managed", "user", "project", "local"]);
+    }
+
+    #[test]
+    fn claude_user_memory_loads_only_when_the_flag_is_on() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        std::fs::write(home.join(".claude").join("CLAUDE.md"), "claude-user-memory").unwrap();
+
+        let paths = |claude_memory: bool| {
+            load_all_memory_files_from(Some(&project), Some(&home), &[], claude_memory)
+                .iter()
+                .map(|file| (file.path.clone(), file.scope))
+                .collect::<Vec<_>>()
+        };
+
+        let on = paths(true);
+        assert_eq!(
+            on,
+            vec![(home.join(".claude").join("CLAUDE.md"), MemoryScope::User)]
+        );
+        assert!(paths(false).is_empty());
     }
 
     #[test]

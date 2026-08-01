@@ -19,7 +19,7 @@ use blazer_common::llm::{
     create_provider, ChatInput, ChatMessage as LlmChatMessage, ImageAttachment, StreamEvent,
 };
 use blazer_common::{
-    build_memory_prompt_with_roots, build_system_prompt_with_options, ClientContext, ClientMessage,
+    build_memory_prompt_with_options, build_system_prompt_with_options, ClientContext, ClientMessage,
     ClientSurface, MemoryRoot, MemoryScope, PromptExecutionMode,
     PromptProfile, PromptWorkload, ServerMessage, ToolType,
 };
@@ -1377,8 +1377,12 @@ fn prompt_for(
     for root in &extra_memory_roots {
         let _ = std::fs::create_dir_all(&root.path);
     }
-    let memory_prompt =
-        build_memory_prompt_with_roots(workspace_root.or(cwd.as_deref()), &extra_memory_roots, &[]);
+    let memory_prompt = build_memory_prompt_with_options(
+        workspace_root.or(cwd.as_deref()),
+        &extra_memory_roots,
+        &[],
+        config.agent.claude_code_skills_enabled,
+    );
     if memory_prompt.trim().is_empty() {
         prompt
     } else {
@@ -2779,6 +2783,10 @@ async fn handle_client_message(
             } else {
                 state.config.agent.skills_enabled
             });
+            // Independent of skills_enabled (and NOT forced off in builder
+            // mode): this only gates the read-only Claude Code source.
+            builder = builder
+                .claude_code_skills_enabled(state.config.agent.claude_code_skills_enabled);
 
             if let Some(workspace_dir) = workspace_dir {
                 let lsp_hook_dir = workspace_dir.clone();

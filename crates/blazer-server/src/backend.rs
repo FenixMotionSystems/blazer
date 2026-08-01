@@ -1262,6 +1262,8 @@ impl BackendManager {
                 tool_mode: None,
                 model_tool_modes: BTreeMap::new(),
                 model_tool_call: BTreeMap::new(),
+                provider_options: BTreeMap::new(),
+                request_options: BTreeMap::new(),
             };
 
             if config.api_key.is_some() {
@@ -1298,6 +1300,8 @@ impl BackendManager {
                 tool_mode: None,
                 model_tool_modes: BTreeMap::new(),
                 model_tool_call: BTreeMap::new(),
+                provider_options: BTreeMap::new(),
+                request_options: BTreeMap::new(),
             }
         };
 

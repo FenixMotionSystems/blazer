@@ -63,6 +63,10 @@ pub struct AgentConfig {
     /// 0 = never escalate automatically.
     pub oracle_escalation_threshold: u32,
     pub skills_enabled: bool,
+    /// Read-only import of Claude Code skills (`~/.claude/skills`) and user
+    /// memory (`~/.claude/CLAUDE.md`). Independent of `skills_enabled` — that
+    /// one gates the whole skills subsystem, this one only the Claude source.
+    pub claude_code_skills_enabled: bool,
 }
 
 impl Default for AgentConfig {
@@ -79,6 +83,7 @@ impl Default for AgentConfig {
             permission_mode: PermissionMode::Default,
             oracle_escalation_threshold: 3,
             skills_enabled: true,
+            claude_code_skills_enabled: true,
         }
     }
 }

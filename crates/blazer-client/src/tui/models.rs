@@ -91,6 +91,9 @@ pub struct BlazerClientToml {
 pub struct BlazerClientTomlUi {
     pub lang: Option<String>,
     pub theme: Option<String>,
+    /// Read-only import of Claude Code skills (`~/.claude/skills`) and user
+    /// memory (`~/.claude/CLAUDE.md`). Absent = true; set false to isolate.
+    pub claude_code_skills_enabled: Option<bool>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, toml::Value>,
 }
@@ -611,5 +614,22 @@ max_context_tokens = 262144
 "#;
         let parsed: super::BlazerClientToml = toml::from_str(toml).expect("legacy config must load");
         assert!(parsed.connection.is_some());
+    }
+
+    #[test]
+    fn ui_claude_code_skills_enabled_parses_and_defaults_to_none() {
+        // Explicit false parses into the named field, unknown keys still land
+        // in `extra` (re-saving must not drop them).
+        let parsed: super::BlazerClientToml = toml::from_str(
+            "[ui]\nclaude_code_skills_enabled = false\nmouse = true\n",
+        )
+        .unwrap();
+        let ui = parsed.ui.unwrap();
+        assert_eq!(ui.claude_code_skills_enabled, Some(false));
+        assert!(ui.extra.contains_key("mouse"));
+
+        // Absent → None; the resolution helper defaults that to true.
+        let parsed: super::BlazerClientToml = toml::from_str("[ui]\nlang = \"en\"\n").unwrap();
+        assert_eq!(parsed.ui.unwrap().claude_code_skills_enabled, None);
     }
 }

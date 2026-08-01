@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use dirs;
 
 use blazer_common::{
-    load_all_memory_files_with_roots, ClientSurface, MemoryRoot, MemoryScope, PromptWorkload,
+    load_all_memory_files_with_options, ClientSurface, MemoryRoot, MemoryScope, PromptWorkload,
     ToolType,
 };
 use blazer_core::{find_project_root, run_git};
@@ -482,13 +482,14 @@ pub fn build_host_capabilities_manifest(
         }))
     };
 
-    let memory_files = load_all_memory_files_with_roots(
+    let memory_files = load_all_memory_files_with_options(
         project_root.as_deref().or(cwd.as_deref()),
         &[
             MemoryRoot::new(workspace_memory.clone(), MemoryScope::Workspace),
             MemoryRoot::new(platform_memory.clone(), MemoryScope::Platform),
             MemoryRoot::new(global_memory.clone(), MemoryScope::Global),
         ],
+        config.agent.claude_code_skills_enabled,
     )
     .into_iter()
     .map(|file| {

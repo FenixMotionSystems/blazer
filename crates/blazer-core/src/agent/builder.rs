@@ -247,6 +247,11 @@ impl AgentBuilder {
         self
     }
 
+    pub fn claude_code_skills_enabled(mut self, enabled: bool) -> Self {
+        self.config.claude_code_skills_enabled = enabled;
+        self
+    }
+
     pub fn exa_api_key(mut self, key: Option<String>) -> Self {
         self.exa_api_key = key;
         self
@@ -566,7 +571,12 @@ impl AgentBuilder {
 
         let system_prompt = if config.skills_enabled {
             if let Some(skills_prompt) =
-                crate::tools::skills::build_skills_prompt(host_capabilities_manifest.as_deref())
+                crate::tools::skills::build_skills_prompt_with_options(
+                    host_capabilities_manifest.as_deref(),
+                    &crate::tools::skills::SkillDiscoveryOptions {
+                        claude_code_skills: config.claude_code_skills_enabled,
+                    },
+                )
             {
                 format!("{}\n\n{}", system_prompt, skills_prompt)
             } else {
@@ -632,6 +642,9 @@ impl AgentBuilder {
             }
         };
         let agent_mcp_tools = mcp_tools.clone();
+        // Captured before `config` moves into the Agent — the tool executor
+        // needs it to gate the Claude fallback inside skill_read.
+        let claude_code_skills_enabled = config.claude_code_skills_enabled;
 
         Ok(Agent {
             config,
@@ -649,6 +662,7 @@ impl AgentBuilder {
                 );
                 te.injection_tx = Some(tool_tx);
                 te.set_exa_api_key(exa_api_key);
+                te.set_claude_code_skills(claude_code_skills_enabled);
                 te.set_server_tool_base_url(server_tool_base_url);
                 te.set_knowledge_search(knowledge_search);
                 te.set_project_slug(project_slug);

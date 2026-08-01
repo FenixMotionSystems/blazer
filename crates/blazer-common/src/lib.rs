@@ -7,6 +7,7 @@ pub mod models_dev;
 pub mod prompting;
 pub mod protocol;
 pub mod provider_error;
+pub mod provider_options;
 pub mod providers_store;
 pub mod reasoning;
 pub mod retry;

@@ -38,6 +38,25 @@ pub(crate) struct OpenAiChatRequest {
     /// Absent/true keeps the historical SSE streaming behavior.
     #[serde(default)]
     stream: Option<bool>,
+    // Sampling overrides the TUI already sends but the relay used to drop.
+    // Forwarded into ChatInput, where clients resolve them as
+    // `input.X.unwrap_or(provider default)` — so the request (the TUI, the
+    // last writer) wins over the server's provider defaults. The relay only
+    // routes; it never decides sampling itself.
+    #[serde(default)]
+    temperature: Option<f32>,
+    #[serde(default)]
+    top_p: Option<f32>,
+    #[serde(default)]
+    top_k: Option<u32>,
+    #[serde(default)]
+    presence_penalty: Option<f32>,
+    #[serde(default)]
+    min_p: Option<f32>,
+    #[serde(default)]
+    max_tokens: Option<u32>,
+    #[serde(default)]
+    chat_template_kwargs: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -81,24 +100,36 @@ pub async fn relay_chat_completions(
         return (StatusCode::BAD_REQUEST, "no messages").into_response();
     }
 
-    let provider = match resolve_relay_provider(&state, request.model.as_deref()).await {
-        Ok(client) => client,
-        Err(error) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("backend unavailable: {error}"),
-            )
-                .into_response();
-        }
-    };
+    let (provider, request_options) =
+        match resolve_relay_provider(&state, request.model.as_deref()).await {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("backend unavailable: {error}"),
+                )
+                    .into_response();
+            }
+        };
 
-    let input = ChatInput {
+    let mut input = ChatInput {
         system,
         messages,
         tools,
         tool_choice,
+        temperature: request.temperature,
+        top_p: request.top_p,
+        top_k: request.top_k,
+        presence_penalty: request.presence_penalty,
+        min_p: request.min_p,
+        max_tokens: request.max_tokens,
+        chat_template_kwargs: request.chat_template_kwargs,
         ..Default::default()
     };
+    // TOML `request_options` form the BASE layer under the request params:
+    // only fields the request left unset are filled, so the explicit request
+    // (TUI, last writer) still wins over the file.
+    apply_request_options_to_chat_input(&mut input, &request_options);
     let rx = stream_with_retry(provider, input).await;
 
     if aggregate {
@@ -149,10 +180,20 @@ pub async fn relay_chat_completions(
 /// "provider_id/model-name" (which also rebuilds the client with the
 /// requested model) — without changing the global active provider. Anything
 /// else falls back to the active provider (previous behavior).
+///
+/// Also returns the resolved provider's lowered TOML `request_options`, so
+/// the caller can lay them UNDER the request's explicit params (precedence:
+/// ProviderConfig defaults < TOML request_options < explicit request params).
 async fn resolve_relay_provider(
     state: &AppState,
     model: Option<&str>,
-) -> Result<Arc<dyn blazer_common::llm::LlmProvider>, String> {
+) -> Result<
+    (
+        Arc<dyn blazer_common::llm::LlmProvider>,
+        blazer_common::provider_options::JsonMap,
+    ),
+    String,
+> {
     if let Some(model) = model.map(str::trim).filter(|m| !m.is_empty()) {
         let (provider_id, model_override) = match model.split_once('/') {
             Some((pid, rest)) if !rest.is_empty() => (pid, Some(rest)),
@@ -163,21 +204,23 @@ async fn resolve_relay_provider(
             .provider_handle_for(provider_id, model_override)
             .await
         {
+            let request_options = lowered_request_options(&handle.config);
             if model_override.is_some() {
                 // The shared client carries the provider's active model;
                 // rebuild one carrying the requested model.
                 let config = handle.config.to_provider_config_for(provider_id);
-                return Ok(blazer_common::llm::create_provider(config));
+                return Ok((blazer_common::llm::create_provider(config), request_options));
             }
-            return Ok(handle.client);
+            return Ok((handle.client, request_options));
         }
         // Not a provider id: surfaces usually send BARE model names (and model
         // ids can themselves contain '/'), so resolve against the providers'
         // model lists before giving up. Without this, every such request fell
         // back to the active provider — one GPU serving an entire swarm.
         if let Ok(handle) = state.backend.provider_handle_for_model(model).await {
+            let request_options = lowered_request_options(&handle.config);
             let config = handle.config.to_provider_config_for(&handle.id);
-            return Ok(blazer_common::llm::create_provider(config));
+            return Ok((blazer_common::llm::create_provider(config), request_options));
         }
         warn!("relay: model '{model}' did not resolve to a provider; using the active provider");
     }
@@ -185,8 +228,67 @@ async fn resolve_relay_provider(
         .backend
         .active_provider_handle()
         .await
-        .map(|handle| handle.client)
+        .map(|handle| (handle.client, lowered_request_options(&handle.config)))
         .map_err(|error| error.to_string())
+}
+
+/// Lower a provider's raw TOML `request_options` through the dialect of its
+/// `provider` kind (see blazer_common::provider_options::ConfigProviderOptionsV1).
+fn lowered_request_options(
+    config: &crate::config::LlmConfig,
+) -> blazer_common::provider_options::JsonMap {
+    blazer_common::provider_options::ConfigProviderOptionsV1::get(&config.provider)
+        .request(&crate::config::toml_options_to_json(&config.request_options))
+}
+
+/// Lay lowered TOML `request_options` under a ChatInput: only the keys
+/// ChatInput can carry are read, and only into fields still `None`, so
+/// explicit request params always win over the file. Keys ChatInput does not
+/// support (vendor-specific extras) are dropped here — they wait on
+/// extra-body support in the client layer (llm.rs).
+fn apply_request_options_to_chat_input(
+    input: &mut ChatInput,
+    opts: &blazer_common::provider_options::JsonMap,
+) {
+    if input.temperature.is_none() {
+        input.temperature = opts
+            .get("temperature")
+            .and_then(serde_json::Value::as_f64)
+            .map(|value| value as f32);
+    }
+    if input.top_p.is_none() {
+        input.top_p = opts
+            .get("top_p")
+            .and_then(serde_json::Value::as_f64)
+            .map(|value| value as f32);
+    }
+    if input.top_k.is_none() {
+        input.top_k = opts
+            .get("top_k")
+            .and_then(serde_json::Value::as_u64)
+            .map(|value| value as u32);
+    }
+    if input.presence_penalty.is_none() {
+        input.presence_penalty = opts
+            .get("presence_penalty")
+            .and_then(serde_json::Value::as_f64)
+            .map(|value| value as f32);
+    }
+    if input.min_p.is_none() {
+        input.min_p = opts
+            .get("min_p")
+            .and_then(serde_json::Value::as_f64)
+            .map(|value| value as f32);
+    }
+    if input.max_tokens.is_none() {
+        input.max_tokens = opts
+            .get("max_tokens")
+            .and_then(serde_json::Value::as_u64)
+            .map(|value| value as u32);
+    }
+    if input.chat_template_kwargs.is_none() {
+        input.chat_template_kwargs = opts.get("chat_template_kwargs").cloned();
+    }
 }
 
 /// Convert OpenAI-shaped tool definitions into provider-agnostic native defs.
@@ -697,5 +799,92 @@ mod tests {
             SsePayload::Terminal(c) => assert_eq!(c, "data: [DONE]\n\n"),
             SsePayload::Chunk(_) => panic!("closed stream must be terminal"),
         }
+    }
+
+    #[test]
+    fn relay_request_parses_sampling_overrides() {
+        // Fields the relay used to drop now deserialize into the request…
+        let request: OpenAiChatRequest = serde_json::from_value(serde_json::json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "temperature": 0.7,
+            "top_p": 0.9,
+            "top_k": 40,
+            "presence_penalty": 0.5,
+            "min_p": 0.05,
+            "max_tokens": 512,
+            "chat_template_kwargs": {"enable_thinking": false}
+        }))
+        .unwrap();
+        assert_eq!(request.temperature, Some(0.7));
+        assert_eq!(request.top_p, Some(0.9));
+        assert_eq!(request.top_k, Some(40));
+        assert_eq!(request.presence_penalty, Some(0.5));
+        assert_eq!(request.min_p, Some(0.05));
+        assert_eq!(request.max_tokens, Some(512));
+        assert_eq!(
+            request.chat_template_kwargs,
+            Some(serde_json::json!({"enable_thinking": false}))
+        );
+
+        // …and stay absent (not zeroed) when the client omits them.
+        let bare: OpenAiChatRequest = serde_json::from_value(serde_json::json!({
+            "messages": [{"role": "user", "content": "hi"}]
+        }))
+        .unwrap();
+        assert_eq!(bare.temperature, None);
+        assert_eq!(bare.max_tokens, None);
+        assert_eq!(bare.chat_template_kwargs, None);
+    }
+
+    #[test]
+    fn apply_request_options_fills_only_supported_unset_fields() {
+        let mut input = ChatInput::default();
+        let opts = serde_json::json!({
+            "temperature": 0.3,
+            "top_p": 0.8,
+            "top_k": 20,
+            "presence_penalty": 0.1,
+            "min_p": 0.02,
+            "max_tokens": 256,
+            "chat_template_kwargs": {"enable_thinking": true},
+            // Unsupported keys are dropped, not carried anywhere.
+            "reasoning": {"effort": "high"},
+            "someVendorExtra": true
+        });
+        let opts = opts.as_object().unwrap().clone();
+        apply_request_options_to_chat_input(&mut input, &opts);
+
+        assert_eq!(input.temperature, Some(0.3));
+        assert_eq!(input.top_p, Some(0.8));
+        assert_eq!(input.top_k, Some(20));
+        assert_eq!(input.presence_penalty, Some(0.1));
+        assert_eq!(input.min_p, Some(0.02));
+        assert_eq!(input.max_tokens, Some(256));
+        assert_eq!(
+            input.chat_template_kwargs,
+            Some(serde_json::json!({"enable_thinking": true}))
+        );
+    }
+
+    #[test]
+    fn apply_request_options_never_overrides_explicit_request_params() {
+        // Last-wins chain: the TOML layer fills gaps, the request (TUI, last
+        // writer) keeps what it set.
+        let mut input = ChatInput {
+            temperature: Some(0.9),
+            max_tokens: Some(64),
+            ..Default::default()
+        };
+        let opts = serde_json::json!({
+            "temperature": 0.3,
+            "max_tokens": 256,
+            "top_p": 0.8
+        });
+        let opts = opts.as_object().unwrap().clone();
+        apply_request_options_to_chat_input(&mut input, &opts);
+
+        assert_eq!(input.temperature, Some(0.9)); // request wins over TOML
+        assert_eq!(input.max_tokens, Some(64)); // request wins over TOML
+        assert_eq!(input.top_p, Some(0.8)); // TOML fills the gap
     }
 }

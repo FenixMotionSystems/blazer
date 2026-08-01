@@ -75,7 +75,7 @@ use blazer_common::{
     store_provider_api_key,
 };
 use blazer_common::{
-    build_memory_prompt_with_roots, build_system_prompt_with_workspace, ChatMessage, ClientMessage,
+    build_memory_prompt_with_options, build_system_prompt_with_workspace, ChatMessage, ClientMessage,
     MemoryRoot, MemoryScope, MessageRole, PromptExecutionMode, PromptProfile, PromptWorkload,
     Session, ToolExecution, ToolExecutionResult, ToolMetadata, ToolPermissions, ToolStatus,
     ToolType,
@@ -1184,7 +1184,8 @@ impl App {
         );
 
         // Build memory prompt from all memory roots
-        let memory_prompt = build_memory_prompt_with_roots(
+        let claude_code_skills = Self::claude_code_skills_enabled();
+        let memory_prompt = build_memory_prompt_with_options(
             Some(workspace_dir.as_path()),
             &[
                 MemoryRoot::new(workspace_memory_dir.clone(), MemoryScope::Workspace),
@@ -1195,6 +1196,7 @@ impl App {
                 MemoryRoot::new(global_memory_dir.clone(), MemoryScope::Global),
             ],
             &self.memory_entries,
+            claude_code_skills,
         );
         let system_prompt = if memory_prompt.is_empty() {
             base_system_prompt
@@ -1255,6 +1257,7 @@ impl App {
             .host_message_receiver(host_rx)
             .with_auto_approve_read_only(self.is_chat_mode())
             .permission_mode(permission_mode)
+            .claude_code_skills_enabled(claude_code_skills)
             .user_generation({
                 let config_path = if connection_mode == "server" {
                     find_server_config_path()

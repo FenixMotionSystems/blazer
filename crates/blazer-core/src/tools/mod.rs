@@ -108,6 +108,10 @@ pub struct ToolExecutor {
     timeout_seconds: u64,
     host_capabilities_manifest: Option<String>,
     image_analysis_runtime: Option<image::ImageAnalysisRuntime>,
+    /// Gates the read-only Claude Code fallback inside skill_read
+    /// (`~/.claude/skills/<name>`). Default true; the agent builder sets it
+    /// from `AgentConfig::claude_code_skills_enabled`.
+    claude_code_skills: bool,
     pub injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     #[allow(dead_code)]
     persistent_shell: Mutex<Option<PersistentShell>>,
@@ -485,6 +489,7 @@ impl ToolExecutor {
             timeout_seconds,
             host_capabilities_manifest: None,
             image_analysis_runtime: None,
+            claude_code_skills: true,
             injection_tx: None,
             persistent_shell: Mutex::new(None),
             exa_api_key: std::sync::Mutex::new(None),
@@ -505,6 +510,7 @@ impl ToolExecutor {
             timeout_seconds,
             host_capabilities_manifest,
             image_analysis_runtime,
+            claude_code_skills: true,
             injection_tx: None,
             persistent_shell: Mutex::new(None),
             exa_api_key: std::sync::Mutex::new(None),
@@ -534,6 +540,10 @@ impl ToolExecutor {
 
     pub fn set_exa_api_key(&self, key: Option<String>) {
         *self.exa_api_key.lock().unwrap() = key;
+    }
+
+    pub fn set_claude_code_skills(&mut self, enabled: bool) {
+        self.claude_code_skills = enabled;
     }
 
     pub fn is_web_surface(&self) -> bool {
@@ -1007,7 +1017,12 @@ impl ToolExecutor {
                 skills::skill_index(&args, self.host_capabilities_manifest.as_deref()).await
             }
             ToolType::SkillRead => {
-                skills::skill_read(&args, self.host_capabilities_manifest.as_deref()).await
+                skills::skill_read_with_options(
+                    &args,
+                    self.host_capabilities_manifest.as_deref(),
+                    self.claude_code_skills,
+                )
+                .await
             }
             ToolType::SkillWrite => {
                 skills::skill_write(&args, self.host_capabilities_manifest.as_deref()).await

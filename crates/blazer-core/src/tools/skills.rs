@@ -25,6 +25,33 @@ fn global_skills_base() -> PathBuf {
     crate::session::blazer_dir()
 }
 
+/// Base dir of Claude Code's user config (`~/.claude`, or `$CLAUDE_CONFIG_DIR`
+/// when set — Claude Code itself honors that override). `None` when there is
+/// no home or the dir does not exist. Everything under this dir is treated as
+/// READ-ONLY: blazer imports Claude skills/memory but never writes here.
+fn claude_skills_base() -> Option<PathBuf> {
+    let base = std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .or_else(|| std::env::var_os("USERPROFILE"))
+                .map(|home| PathBuf::from(home).join(".claude"))
+        })?;
+    base.is_dir().then_some(base)
+}
+
+/// Find an existing Claude skill dir by name (`<base>/skills/<name>/` —
+/// Claude has no category level). Same traversal guard as `find_skill_dir`:
+/// `name` can come straight from LLM tool-call args.
+fn find_claude_skill_dir(claude_base: &Path, name: &str) -> Option<PathBuf> {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+        return None;
+    }
+    let candidate = claude_base.join("skills").join(name);
+    candidate.join("SKILL.md").is_file().then_some(candidate)
+}
+
 /// Resolve the base dir whose `skills/` subtree backs `scope`: "global" is
 /// machine-canonical (see `global_skills_base`); every other scope still comes
 /// from the host capabilities manifest memory dirs.
@@ -192,6 +219,19 @@ pub async fn skill_index(args: &Value, manifest: Option<&str>) -> Result<String>
 }
 
 pub async fn skill_read(args: &Value, manifest: Option<&str>) -> Result<String> {
+    skill_read_with_options(args, manifest, true).await
+}
+
+/// `skill_read` with the Claude Code fallback switch explicit. When the skill
+/// is not in the workspace nor the global blazer tree and `claude_code_skills`
+/// is on, it is looked up READ-ONLY under `~/.claude/skills/<name>` — same
+/// `{skill, body, files}` JSON shape. Nothing is ever written to the Claude
+/// tree (no SKILLS.md index, no stats.json).
+pub async fn skill_read_with_options(
+    args: &Value,
+    manifest: Option<&str>,
+    claude_code_skills: bool,
+) -> Result<String> {
     let name = args
         .get("name")
         .and_then(|v| v.as_str())
@@ -208,8 +248,15 @@ pub async fn skill_read(args: &Value, manifest: Option<&str>) -> Result<String> 
         }
     };
 
-    let dir =
-        find_skill_dir(&base, name).ok_or_else(|| anyhow::anyhow!("skill '{name}' not found"))?;
+    let dir = find_skill_dir(&base, name)
+        .or_else(|| {
+            if claude_code_skills {
+                claude_skills_base().and_then(|base| find_claude_skill_dir(&base, name))
+            } else {
+                None
+            }
+        })
+        .ok_or_else(|| anyhow::anyhow!("skill '{name}' not found"))?;
     let body = std::fs::read_to_string(dir.join("SKILL.md"))?;
     let mut files: Vec<String> = std::fs::read_dir(&dir)
         .into_iter()
@@ -389,12 +436,58 @@ pub fn list_skills_in(base: &Path) -> Vec<SkillInfo> {
     results
 }
 
+/// Enumerate Claude Code skills under `<base>/skills/<name>/SKILL.md`.
+///
+/// Claude has no category level (flat `<name>/` dirs), so every skill is
+/// reported under the synthetic category `"claude"`. Pure read-only walk with
+/// the same frontmatter parser as blazer skills — never writes anything
+/// (no `SKILLS.md` index, no stats) into the Claude tree.
+pub fn list_claude_skills_in(base: &Path) -> Vec<SkillInfo> {
+    let skills_root = base.join("skills");
+    let mut results = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&skills_root) {
+        for entry in entries.flatten() {
+            if !entry.path().is_dir() {
+                continue;
+            }
+            let md = entry.path().join("SKILL.md");
+            if let Ok(content) = std::fs::read_to_string(&md) {
+                let (name, desc) = parse_frontmatter(&content);
+                if let (Some(name), Some(description)) = (name, desc) {
+                    results.push(SkillInfo {
+                        name,
+                        description,
+                        category: "claude".to_string(),
+                    });
+                }
+            }
+        }
+    }
+    results
+}
+
 /// Helper to read all skills from a scope directory without parsing the full index file.
 fn read_skills_from_dir(base: &Path) -> Result<Vec<(String, String)>> {
     Ok(list_skills_in(base)
         .into_iter()
         .map(|s| (s.name, s.description))
         .collect())
+}
+
+/// Discovery switches for [`build_skills_prompt_with_options`].
+pub struct SkillDiscoveryOptions {
+    /// Also import Claude Code skills (`~/.claude/skills`), read-only. Default
+    /// true: opting IN to a new source is the friendly default, and the user
+    /// can turn it off via `claude_code_skills_enabled = false`.
+    pub claude_code_skills: bool,
+}
+
+impl Default for SkillDiscoveryOptions {
+    fn default() -> Self {
+        Self {
+            claude_code_skills: true,
+        }
+    }
 }
 
 /// Builds the unified skills prompt by reading and merging skills from both the global
@@ -404,11 +497,30 @@ fn read_skills_from_dir(base: &Path) -> Result<Vec<(String, String)>> {
 /// from the manifest; the workspace tree still comes from the manifest's workspace
 /// memory scope. Without a manifest there is no host context at all → no prompt.
 pub fn build_skills_prompt(manifest: Option<&str>) -> Option<String> {
+    build_skills_prompt_with_options(manifest, &SkillDiscoveryOptions::default())
+}
+
+/// `build_skills_prompt` with explicit discovery switches. Claude Code skills
+/// (`~/.claude/skills`, read-only) are inserted FIRST so that on a name
+/// collision the user's own blazer skills (global, then workspace) always win
+/// — import, never shadow.
+pub fn build_skills_prompt_with_options(
+    manifest: Option<&str>,
+    opts: &SkillDiscoveryOptions,
+) -> Option<String> {
     manifest?;
     let global_dir = global_skills_base();
     let workspace_dir = resolve_scope_dir("workspace", manifest).ok();
 
     let mut skills_map = std::collections::BTreeMap::new();
+
+    if opts.claude_code_skills {
+        if let Some(claude_base) = claude_skills_base() {
+            for skill in list_claude_skills_in(&claude_base) {
+                skills_map.insert(skill.name, skill.description);
+            }
+        }
+    }
 
     let _ = regenerate_index(&global_dir);
     if let Ok(skills) = read_skills_from_dir(&global_dir) {
@@ -961,5 +1073,138 @@ mod tests {
         ensure_seed_skill_installed(dir.path()).unwrap();
         let body = agent_builder_skill_body(dir.path()).unwrap();
         assert!(body.contains("modified body"));
+    }
+
+    // =========================================================================
+    // Claude Code skills (read-only import)
+    // =========================================================================
+
+    /// Write a Claude-layout skill: `<base>/skills/<name>/SKILL.md` (no
+    /// category level, unlike blazer skills).
+    fn write_claude_skill(base: &Path, name: &str, description: &str, body: &str) {
+        let dir = base.join("skills").join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {description}\n---\n\n{body}\n"),
+        )
+        .unwrap();
+    }
+
+    /// Point `claude_skills_base()` at a fake dir via CLAUDE_CONFIG_DIR and
+    /// return the previous value for restoration. Callers MUST hold
+    /// `blazer_home_guard()` so env-mutating tests stay serialized crate-wide.
+    fn set_claude_config_dir(dir: &Path) -> Option<std::ffi::OsString> {
+        let prev = std::env::var_os("CLAUDE_CONFIG_DIR");
+        std::env::set_var("CLAUDE_CONFIG_DIR", dir);
+        prev
+    }
+
+    fn restore_claude_config_dir(prev: Option<std::ffi::OsString>) {
+        match prev {
+            Some(value) => std::env::set_var("CLAUDE_CONFIG_DIR", value),
+            None => std::env::remove_var("CLAUDE_CONFIG_DIR"),
+        }
+    }
+
+    #[test]
+    fn list_claude_skills_in_reads_the_flat_layout_under_a_claude_category() {
+        let claude = tempdir().unwrap();
+        write_claude_skill(claude.path(), "pdf", "Extract PDF text.", "body");
+        let skills = list_claude_skills_in(claude.path());
+        assert_eq!(skills.len(), 1);
+        assert_eq!(skills[0].name, "pdf");
+        assert_eq!(skills[0].description, "Extract PDF text.");
+        assert_eq!(skills[0].category, "claude");
+        // No skills dir → empty, never an error.
+        assert!(list_claude_skills_in(tempdir().unwrap().path()).is_empty());
+    }
+
+    #[test]
+    fn build_skills_prompt_includes_claude_skills_only_when_enabled() {
+        let _home = blazer_home_guard(); // empty blazer tree + env serialization
+        let claude = tempdir().unwrap();
+        write_claude_skill(claude.path(), "claude-only", "Claude skill.", "body");
+        let prev = set_claude_config_dir(claude.path());
+        let manifest = serde_json::json!({ "memory": {} }).to_string();
+
+        let on = build_skills_prompt_with_options(
+            Some(&manifest),
+            &SkillDiscoveryOptions {
+                claude_code_skills: true,
+            },
+        );
+        let off = build_skills_prompt_with_options(
+            Some(&manifest),
+            &SkillDiscoveryOptions {
+                claude_code_skills: false,
+            },
+        );
+        restore_claude_config_dir(prev);
+
+        assert!(
+            on.unwrap().contains("- claude-only — Claude skill."),
+            "claude skill must be discoverable when the toggle is on"
+        );
+        assert!(
+            off.is_none(),
+            "toggle off → no claude skills (and the guarded blazer tree is empty)"
+        );
+    }
+
+    #[test]
+    fn build_skills_prompt_blazer_skill_shadows_claude_on_name_collision() {
+        let home = blazer_home_guard();
+        let claude = tempdir().unwrap();
+        write_claude_skill(claude.path(), "shared", "Claude version.", "body");
+        write_skill_at(home.path(), "general", "shared", "Blazer version.", "body").unwrap();
+        let prev = set_claude_config_dir(claude.path());
+        let manifest = serde_json::json!({ "memory": {} }).to_string();
+
+        let prompt = build_skills_prompt(Some(&manifest)).unwrap();
+        restore_claude_config_dir(prev);
+
+        // Import, never shadow: the user's own blazer skill wins the name.
+        assert!(prompt.contains("- shared — Blazer version."));
+        assert!(!prompt.contains("Claude version."));
+    }
+
+    #[tokio::test]
+    async fn skill_read_falls_back_to_claude_skills_and_never_writes_there() {
+        let _home = blazer_home_guard(); // empty blazer tree + env serialization
+        let claude = tempdir().unwrap();
+        write_claude_skill(claude.path(), "claude-skill", "From claude.", "CLAUDE BODY");
+        std::fs::write(claude.path().join("skills/claude-skill/extra.txt"), "aux").unwrap();
+        let prev = set_claude_config_dir(claude.path());
+        let manifest = serde_json::json!({ "memory": {} }).to_string();
+        let args = serde_json::json!({"name": "claude-skill"});
+
+        let out = skill_read(&args, Some(&manifest)).await.unwrap();
+        restore_claude_config_dir(prev);
+
+        let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(json["skill"], "claude-skill");
+        assert!(json["body"].as_str().unwrap().contains("CLAUDE BODY"));
+        assert_eq!(json["files"], serde_json::json!(["extra.txt"]));
+
+        // READ-ONLY guarantee: reading a Claude skill must not create blazer
+        // artifacts (SKILLS.md index, stats.json) inside the Claude tree.
+        assert!(!claude.path().join("SKILLS.md").exists());
+        assert!(!claude.path().join("skills/claude-skill/stats.json").exists());
+    }
+
+    #[tokio::test]
+    async fn skill_read_skips_the_claude_fallback_when_disabled() {
+        let _home = blazer_home_guard();
+        let claude = tempdir().unwrap();
+        write_claude_skill(claude.path(), "claude-skill", "From claude.", "CLAUDE BODY");
+        let prev = set_claude_config_dir(claude.path());
+        let manifest = serde_json::json!({ "memory": {} }).to_string();
+        let args = serde_json::json!({"name": "claude-skill"});
+
+        let result = skill_read_with_options(&args, Some(&manifest), false).await;
+        restore_claude_config_dir(prev);
+
+        assert!(result.is_err(), "toggle off → claude skill must not resolve");
     }
 }
