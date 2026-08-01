@@ -378,7 +378,8 @@ async fn run_coder_job_pipeline(
         branch = sq(&agent_branch),
         tok = sq(&token),
     );
-    crate::runner::exec_in_workspace(&base_url, &ws_id, "git_lab", &setup_cmd)
+    // No cwd: the command cds to an absolute repo path of its own.
+    crate::runner::exec_in_workspace(&base_url, &ws_id, "git_lab", &setup_cmd, None)
         .await
         .context("failed to set up auth/branch in the runner workspace")?;
 
@@ -621,6 +622,7 @@ async fn run_coder_job_pipeline(
             "cd {} && gh pr view --json url --jq .url 2>/dev/null || true",
             sq(&repo_dir.to_string_lossy())
         ),
+        None,
     )
     .await
     .ok()
@@ -642,6 +644,7 @@ async fn run_coder_job_pipeline(
                 sq(&repo_dir.to_string_lossy()),
                 sq(&base_branch)
             ),
+            None,
         )
         .await
         .ok()

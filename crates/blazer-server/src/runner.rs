@@ -477,17 +477,29 @@ pub async fn clone_repo_into_workspace(
 /// Run a single command in a runner workspace via `POST /exec` and return stdout.
 /// Bails (with stderr) on a non-2xx response or a non-zero exit code. Used by the
 /// coder pipeline for in-jail setup steps (auth, branch) that the server drives.
+///
+/// `cwd` is workspace-root-relative and **must** be passed by any caller whose
+/// command uses workspace-root-relative paths: the runner defaults a missing cwd
+/// to `scratch/`, not to the root, so `attachments/x.pdf` would resolve to
+/// `scratch/attachments/x.pdf` and simply not exist. `None` keeps the runner's
+/// `scratch/` default for callers that want it.
 pub async fn exec_in_workspace(
     base_url: &str,
     ws_id: &str,
     profile: &str,
     command: &str,
+    cwd: Option<&str>,
 ) -> Result<String> {
     let client = reqwest::Client::new();
     let mut req = client
         .post(format!("{base_url}/exec"))
         .timeout(Duration::from_secs(180))
-        .json(&json!({ "workspace_id": ws_id, "command": command, "profile": profile }));
+        .json(&json!({
+            "workspace_id": ws_id,
+            "command": command,
+            "profile": profile,
+            "cwd": cwd,
+        }));
     if let Some(tok) = runner_token() {
         req = req.bearer_auth(tok);
     }

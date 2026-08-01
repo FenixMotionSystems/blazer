@@ -477,6 +477,26 @@ fn safe_pdf_name(original: &str, fallback_id: &str) -> String {
     }
 }
 
+/// Build the shell line that rasterises `pages` of `pdf_path` to `prefix-NN.png`.
+///
+/// Every path here is relative to the **workspace root**, which is why the caller
+/// must run it with `cwd = "."`: the runner defaults an absent cwd to `scratch/`,
+/// where `attachments/` does not exist.
+///
+/// Split out from the handler so the shape of the command is testable without a
+/// runner — it is the part that silently produced no images when wrong.
+fn build_render_command(pdf_path: &str, prefix: &str, pages: &[u32]) -> String {
+    let mut cmds: Vec<String> = vec!["mkdir -p scratch".to_string()];
+    for (first, last) in blazer_common::tools::contiguous_page_ranges(pages) {
+        cmds.push(format!(
+            "pdftoppm -png -r 150 -f {first} -l {last} '{pdf_path}' '{prefix}'"
+        ));
+    }
+    // The glob must stay OUTSIDE quotes; the id is dash-free/ascii so it is safe.
+    cmds.push(format!("ls -1 {prefix}-*.png"));
+    cmds.join(" && ")
+}
+
 /// Render a page range of a PDF attachment to PNGs, IN THE RUNNER. poppler
 /// (`pdftoppm`) lives in the runner image, never on the server, so this: (1)
 /// pulls the session PDF into the runner workspace's `attachments/`, (2) runs
@@ -580,26 +600,24 @@ pub(crate) async fn handle_render_pdf_pages_tool(
     }
 
     // 2) Render each contiguous page run with pdftoppm, then list the PNGs.
-    //    A unique dash-free prefix isolates this call's output from any prior
-    //    render, and lets us recover each page number from the file's suffix.
+    //    A unique dash-free id isolates this call's output from any prior render,
+    //    and lets us recover each page number from the file's suffix.
     let prefix_id = uuid::Uuid::new_v4().simple().to_string();
     let prefix = format!("scratch/render-{prefix_id}");
     let pdf_path = format!("attachments/{safe_name}");
-    let mut cmds: Vec<String> = vec!["mkdir -p scratch".to_string()];
-    for (first, last) in blazer_common::tools::contiguous_page_ranges(&pages) {
-        cmds.push(format!(
-            "pdftoppm -png -r 150 -f {first} -l {last} '{pdf_path}' '{prefix}'"
-        ));
-    }
-    // The glob must stay OUTSIDE quotes; the prefix is dash-free/ascii so safe.
-    cmds.push(format!("ls -1 {prefix}-*.png"));
-    let command = cmds.join(" && ");
+    let command = build_render_command(&pdf_path, &prefix, &pages);
 
     let stdout = match crate::runner::exec_in_workspace(
         runner_base_url,
         runner_workspace_id,
-        "docs",
+        // The exec profile, not the workspace profile id: `docs` is the template,
+        // `docs_lab` is what the jail is told it is running as.
+        "docs_lab",
         &command,
+        // Workspace ROOT, not the runner's `scratch/` default — every path in
+        // the command above is root-relative, so without this `pdftoppm` looks
+        // for `scratch/attachments/...` and the whole tool fails with a 502.
+        Some("."),
     )
     .await
     {
@@ -1268,3 +1286,64 @@ pub(crate) async fn fim_handler(
 }
 
 const OCR_USER_PROMPT: &str = "Transcribe all text in this image exactly as it appears, preserving reading order and layout. Output only the transcribed text — no commentary, no markdown fences.";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_command_paths_are_workspace_root_relative() {
+        let cmd = build_render_command("attachments/doc.pdf", "scratch/render-abc", &[6, 7, 8]);
+
+        // The bug this guards: these paths only resolve from the workspace root,
+        // so the call site must pass `cwd = "."`. From the runner's default
+        // `scratch/` they point at `scratch/attachments/...`, which never exists,
+        // and the tool fails with a 502 that says nothing about the cause.
+        assert!(
+            cmd.contains("'attachments/doc.pdf'"),
+            "PDF path must stay root-relative: {cmd}"
+        );
+        assert!(
+            cmd.contains("'scratch/render-abc'"),
+            "output prefix must stay root-relative: {cmd}"
+        );
+        assert!(cmd.starts_with("mkdir -p scratch &&"), "{cmd}");
+    }
+
+    #[test]
+    fn render_command_collapses_contiguous_pages_into_one_run() {
+        // 6,7,8 is one pdftoppm invocation, not three.
+        let cmd = build_render_command("a.pdf", "p", &[6, 7, 8]);
+        assert_eq!(cmd.matches("pdftoppm").count(), 1, "{cmd}");
+        assert!(cmd.contains("-f 6 -l 8"), "{cmd}");
+    }
+
+    #[test]
+    fn render_command_splits_page_gaps_into_separate_runs() {
+        let cmd = build_render_command("a.pdf", "p", &[1, 2, 9]);
+        assert_eq!(cmd.matches("pdftoppm").count(), 2, "{cmd}");
+        assert!(cmd.contains("-f 1 -l 2"), "{cmd}");
+        assert!(cmd.contains("-f 9 -l 9"), "{cmd}");
+    }
+
+    #[test]
+    fn render_command_leaves_the_glob_unquoted() {
+        // Quoting the glob would make `ls` look for a literal `*`, so the handler
+        // would report "produced no images" even on a successful render.
+        let cmd = build_render_command("a.pdf", "scratch/render-abc", &[1]);
+        assert!(cmd.ends_with("ls -1 scratch/render-abc-*.png"), "{cmd}");
+    }
+
+    #[test]
+    fn safe_pdf_name_forces_a_pdf_extension_and_strips_paths() {
+        assert_eq!(safe_pdf_name("report.pdf", "id1"), "report.pdf");
+        assert_eq!(safe_pdf_name("report", "id1"), "report.pdf");
+        // No separator may survive: the name is interpolated into a shell command
+        // and joined onto `attachments/`.
+        assert!(!safe_pdf_name("../../etc/passwd", "id1").contains('/'));
+        assert!(!safe_pdf_name("a b;rm -rf /", "id1").contains(';'));
+        // A name that sanitises away entirely still yields something usable.
+        assert_eq!(safe_pdf_name("...", "id1"), "render-src-id1.pdf");
+        assert_eq!(safe_pdf_name("", ""), "render-src-attachment.pdf");
+    }
+}
