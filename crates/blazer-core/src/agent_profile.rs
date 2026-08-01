@@ -34,6 +34,11 @@ pub struct GenerationConfig {
     pub presence_penalty: Option<f32>,
     pub min_p: Option<f32>,
     pub enable_thinking: Option<bool>,
+    /// Reasoning effort for this agent's turns. Sits here rather than on the
+    /// provider so a sub-agent or a compaction pass can think less than the
+    /// user's turn without changing the model's setting for every surface.
+    /// `None` falls back to the provider config.
+    pub reasoning_effort: Option<String>,
 }
 
 impl GenerationConfig {
@@ -46,6 +51,7 @@ impl GenerationConfig {
             presence_penalty: other.presence_penalty.or(self.presence_penalty),
             min_p: other.min_p.or(self.min_p),
             enable_thinking: other.enable_thinking.or(self.enable_thinking),
+            reasoning_effort: other.reasoning_effort.or(self.reasoning_effort),
         }
     }
 }

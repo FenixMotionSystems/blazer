@@ -371,11 +371,28 @@
         rows={1}
       ></textarea>
       {#if showStop || app.isGenerating}
-        <button class="send-btn stop" aria-label="Stop" onclick={() => { if (onstop) onstop(); else stopGeneration(); }}>
+        <!-- Enter steers while the agent runs, but the only button was Stop, so
+             the action existed with nothing to click and read as "typing here
+             does nothing". Show both while there is something to send: stopping
+             must stay reachable even with text in the box. -->
+        <button class="send-btn stop" aria-label={copy.stopGenerating} title={copy.stopGenerating} onclick={() => { if (onstop) onstop(); else stopGeneration(); }}>
           <svg viewBox="0 0 16 16" fill="white">
             <rect x="4" y="4" width="8" height="8" rx="1" />
           </svg>
         </button>
+        {#if text.trim() || pending.length}
+          <button
+            class="send-btn steer"
+            aria-label={copy.sendSteer}
+            title={copy.sendSteer}
+            onclick={send}
+            disabled={uploadInFlight}
+          >
+            <svg viewBox="0 0 16 16" fill="white">
+              <path d="M15.854.146a.5.5 0 0 1 .11.54l-5.819 14.547a.75.75 0 0 1-1.329.124l-3.178-4.995L.643 7.184a.75.75 0 0 1 .124-1.33L15.314.037a.5.5 0 0 1 .54.11"/>
+            </svg>
+          </button>
+        {/if}
       {:else}
         <button
           class="send-btn"
@@ -550,6 +567,9 @@ textarea::placeholder { color: var(--text-3); }
   background: var(--surface-2); border: 1px solid var(--border-2);
 }
 .send-btn.stop svg { fill: var(--text-2); }
+/* Shown beside Stop while generating. Stop keeps the muted surface and this one
+   keeps the accent, so the primary action reads as "send", not "cancel". */
+.send-btn.steer { margin-left: 6px; }
 .send-btn:not(:disabled):active {
   transform: translateY(0) scale(0.97);
 }

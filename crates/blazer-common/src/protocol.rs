@@ -117,6 +117,13 @@ pub enum ClientMessage {
         /// project's single/default agent (or no agent at all).
         #[serde(default)]
         agent_slug: Option<String>,
+        /// Reasoning effort for THIS turn. Effort has been a property of the
+        /// model shared by every surface and session, so changing it in the TUI
+        /// also changed it for the web and for every sub-agent. Sending it per
+        /// turn lets a surface decide how hard to think without reconfiguring
+        /// the model for everyone. None keeps the model-wide setting.
+        #[serde(default)]
+        reasoning_effort: Option<String>,
     },
 
     /// Inject a user message into an already-running agent session.

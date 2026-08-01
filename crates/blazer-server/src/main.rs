@@ -2304,6 +2304,7 @@ async fn handle_client_message(
             agent_draft,
             project,
             agent_slug,
+            reasoning_effort,
         } => {
             let resolved_surface = surface.unwrap_or(state.config.agent.default_surface);
             let resolved_workload = workload.unwrap_or(state.config.agent.default_workload);
@@ -2735,6 +2736,22 @@ async fn handle_client_message(
                     builder = builder.permission_mode(agent.permission_mode.clone());
                 }
                 builder = builder.profile_generation_override(agent.generation.clone());
+            }
+            // Applied after the agent profile so the turn wins: effort used to be
+            // a property of the model shared by every surface, which meant the
+            // web changing it also changed it for the TUI and for every
+            // sub-agent. `None` leaves the model-wide setting untouched.
+            if let Some(effort) = reasoning_effort
+                .as_deref()
+                .map(str::trim)
+                .filter(|effort| !effort.is_empty())
+            {
+                builder = builder.profile_generation_override(
+                    blazer_core::agent_profile::GenerationConfig {
+                        reasoning_effort: Some(effort.to_string()),
+                        ..Default::default()
+                    },
+                );
             }
             // Wire model/provider metadata for JSONL persistence
             if let Some(ref mn) = active_backend.config.model_name {

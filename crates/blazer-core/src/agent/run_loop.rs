@@ -168,6 +168,7 @@ impl Agent {
                         .generation
                         .enable_thinking
                         .map(|t| serde_json::json!({"enable_thinking": t})),
+                    reasoning_effort: self.generation.reasoning_effort.clone(),
                     tools: if native {
                         Some(
                             self.prompt_tools
