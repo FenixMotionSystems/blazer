@@ -112,6 +112,10 @@ pub struct ToolExecutor {
     /// (`~/.claude/skills/<name>`). Default true; the agent builder sets it
     /// from `AgentConfig::claude_code_skills_enabled`.
     claude_code_skills: bool,
+    /// Gates the built-in `customize-blazer` skill fallback inside
+    /// skill_read. Default false (TUI-level skill); the agent builder sets it
+    /// from `AgentConfig::builtin_customize_skill`.
+    builtin_customize_skill: bool,
     pub injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     #[allow(dead_code)]
     persistent_shell: Mutex<Option<PersistentShell>>,
@@ -490,6 +494,7 @@ impl ToolExecutor {
             host_capabilities_manifest: None,
             image_analysis_runtime: None,
             claude_code_skills: true,
+            builtin_customize_skill: false,
             injection_tx: None,
             persistent_shell: Mutex::new(None),
             exa_api_key: std::sync::Mutex::new(None),
@@ -511,6 +516,7 @@ impl ToolExecutor {
             host_capabilities_manifest,
             image_analysis_runtime,
             claude_code_skills: true,
+            builtin_customize_skill: false,
             injection_tx: None,
             persistent_shell: Mutex::new(None),
             exa_api_key: std::sync::Mutex::new(None),
@@ -544,6 +550,10 @@ impl ToolExecutor {
 
     pub fn set_claude_code_skills(&mut self, enabled: bool) {
         self.claude_code_skills = enabled;
+    }
+
+    pub fn set_builtin_customize_skill(&mut self, enabled: bool) {
+        self.builtin_customize_skill = enabled;
     }
 
     pub fn is_web_surface(&self) -> bool {
@@ -1020,7 +1030,10 @@ impl ToolExecutor {
                 skills::skill_read_with_options(
                     &args,
                     self.host_capabilities_manifest.as_deref(),
-                    self.claude_code_skills,
+                    &skills::SkillDiscoveryOptions {
+                        claude_code_skills: self.claude_code_skills,
+                        builtin_customize: self.builtin_customize_skill,
+                    },
                 )
                 .await
             }

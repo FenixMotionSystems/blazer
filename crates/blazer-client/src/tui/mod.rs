@@ -1258,6 +1258,10 @@ impl App {
             .with_auto_approve_read_only(self.is_chat_mode())
             .permission_mode(permission_mode)
             .claude_code_skills_enabled(claude_code_skills)
+            // TUI-only built-in skill (config-schema anti-hallucination
+            // vaccine); the server leaves it off. Always on here — no config
+            // toggle, it ships with the TUI.
+            .builtin_customize_skill(true)
             .user_generation({
                 let config_path = if connection_mode == "server" {
                     find_server_config_path()

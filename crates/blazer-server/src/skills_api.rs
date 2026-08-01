@@ -27,6 +27,8 @@ pub struct SkillEntry {
     pub description: String,
     pub category: String,
     pub scope: String,
+    /// Where the skill lives (on-disk `SKILL.md` path, or `"<built-in>"`).
+    pub location: String,
 }
 
 /// Pure enumeration: list every skill under `base`'s `skills/` tree, tagged
@@ -40,6 +42,7 @@ pub(crate) fn skills_for_scope(base: &Path, scope: &str) -> Vec<SkillEntry> {
             description: s.description,
             category: s.category,
             scope: scope.to_string(),
+            location: s.location,
         })
         .collect()
 }

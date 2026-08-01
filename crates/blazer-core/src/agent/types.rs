@@ -67,6 +67,10 @@ pub struct AgentConfig {
     /// memory (`~/.claude/CLAUDE.md`). Independent of `skills_enabled` — that
     /// one gates the whole skills subsystem, this one only the Claude source.
     pub claude_code_skills_enabled: bool,
+    /// Register the built-in `customize-blazer` skill (config-schema
+    /// anti-hallucination vaccine). TUI-level: the TUI turns it on, the
+    /// server leaves it off.
+    pub builtin_customize_skill: bool,
 }
 
 impl Default for AgentConfig {
@@ -84,6 +88,7 @@ impl Default for AgentConfig {
             oracle_escalation_threshold: 3,
             skills_enabled: true,
             claude_code_skills_enabled: true,
+            builtin_customize_skill: false,
         }
     }
 }

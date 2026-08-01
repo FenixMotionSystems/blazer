@@ -219,18 +219,20 @@ pub async fn skill_index(args: &Value, manifest: Option<&str>) -> Result<String>
 }
 
 pub async fn skill_read(args: &Value, manifest: Option<&str>) -> Result<String> {
-    skill_read_with_options(args, manifest, true).await
+    skill_read_with_options(args, manifest, &SkillDiscoveryOptions::default()).await
 }
 
-/// `skill_read` with the Claude Code fallback switch explicit. When the skill
-/// is not in the workspace nor the global blazer tree and `claude_code_skills`
-/// is on, it is looked up READ-ONLY under `~/.claude/skills/<name>` — same
-/// `{skill, body, files}` JSON shape. Nothing is ever written to the Claude
-/// tree (no SKILLS.md index, no stats.json).
+/// `skill_read` with explicit discovery switches. Resolution order:
+/// workspace → global → (when `opts.claude_code_skills`) the read-only Claude
+/// tree → (when `opts.builtin_customize`) the in-code built-in skills. A disk
+/// skill always beats the built-in of the same name — the built-in is a
+/// default, not a lock-in. Built-ins answer with
+/// `{skill, body, files: [], location: "<built-in>"}`; nothing is ever
+/// written to the Claude tree (no SKILLS.md index, no stats.json).
 pub async fn skill_read_with_options(
     args: &Value,
     manifest: Option<&str>,
-    claude_code_skills: bool,
+    opts: &SkillDiscoveryOptions,
 ) -> Result<String> {
     let name = args
         .get("name")
@@ -248,15 +250,28 @@ pub async fn skill_read_with_options(
         }
     };
 
-    let dir = find_skill_dir(&base, name)
-        .or_else(|| {
-            if claude_code_skills {
-                claude_skills_base().and_then(|base| find_claude_skill_dir(&base, name))
-            } else {
-                None
-            }
-        })
-        .ok_or_else(|| anyhow::anyhow!("skill '{name}' not found"))?;
+    let dir = find_skill_dir(&base, name).or_else(|| {
+        if opts.claude_code_skills {
+            claude_skills_base().and_then(|base| find_claude_skill_dir(&base, name))
+        } else {
+            None
+        }
+    });
+
+    // Built-in fallback: only when no disk skill (workspace/global/claude)
+    // claimed the name — a user skill with the same name always wins.
+    let Some(dir) = dir else {
+        if opts.builtin_customize && name == CUSTOMIZE_BLAZER_SKILL_NAME {
+            return Ok(serde_json::json!({
+                "skill": name,
+                "body": customize_blazer_skill_body(),
+                "files": Vec::<String>::new(),
+                "location": BUILTIN_SKILL_LOCATION,
+            })
+            .to_string());
+        }
+        anyhow::bail!("skill '{name}' not found");
+    };
     let body = std::fs::read_to_string(dir.join("SKILL.md"))?;
     let mut files: Vec<String> = std::fs::read_dir(&dir)
         .into_iter()
@@ -398,6 +413,10 @@ pub struct SkillInfo {
     pub name: String,
     pub description: String,
     pub category: String,
+    /// Where the skill lives: the on-disk `SKILL.md` path for disk skills,
+    /// or `"<built-in>"` for skills registered in code (see
+    /// `CUSTOMIZE_BLAZER_SKILL_NAME`).
+    pub location: String,
 }
 
 /// Enumerate all skills under `<base>/skills/<category>/<name>/SKILL.md`.
@@ -426,6 +445,7 @@ pub fn list_skills_in(base: &Path) -> Vec<SkillInfo> {
                                 name,
                                 description,
                                 category: category.clone(),
+                                location: md.display().to_string(),
                             });
                         }
                     }
@@ -458,6 +478,7 @@ pub fn list_claude_skills_in(base: &Path) -> Vec<SkillInfo> {
                         name,
                         description,
                         category: "claude".to_string(),
+                        location: md.display().to_string(),
                     });
                 }
             }
@@ -474,18 +495,51 @@ fn read_skills_from_dir(base: &Path) -> Result<Vec<(String, String)>> {
         .collect())
 }
 
+// =============================================================================
+// Built-in skills (registered in code, overridable from disk)
+// =============================================================================
+
+/// Name of the built-in `customize-blazer` skill: the anti-hallucination
+/// vaccine for blazer's own config schemas (the model invents
+/// blazer-server.toml fields otherwise). TUI-only by default — the server
+/// leaves `SkillDiscoveryOptions::builtin_customize` off.
+pub const CUSTOMIZE_BLAZER_SKILL_NAME: &str = "customize-blazer";
+
+/// Single source of truth for the built-in skill's description (the
+/// frontmatter in `prompts/skills/customize-blazer.md` mirrors this — keep
+/// them in sync). The negative scoping ("Do NOT use…") is deliberate: it
+/// keeps the skill out of general coding conversations.
+pub const CUSTOMIZE_BLAZER_SKILL_DESCRIPTION: &str = "Use ONLY when editing or creating blazer's own configuration: blazer-server.toml, blazer-client.toml, providers.json, or files under ~/.blazer/. Do NOT use for the user's own application code, for projects that merely run inside blazer, or for general Rust/LLM questions.";
+
+/// Location reported for skills that live in code instead of on disk.
+pub const BUILTIN_SKILL_LOCATION: &str = "<built-in>";
+
+/// Body of the built-in `customize-blazer` skill (frontmatter stripped, same
+/// pattern as `ensure_seed_skill_installed`).
+fn customize_blazer_skill_body() -> &'static str {
+    let doc = include_str!("../../../../prompts/skills/customize-blazer.md");
+    match doc.find("\n---\n") {
+        Some(idx) => &doc[idx + 5..],
+        None => doc,
+    }
+}
+
 /// Discovery switches for [`build_skills_prompt_with_options`].
 pub struct SkillDiscoveryOptions {
     /// Also import Claude Code skills (`~/.claude/skills`), read-only. Default
     /// true: opting IN to a new source is the friendly default, and the user
     /// can turn it off via `claude_code_skills_enabled = false`.
     pub claude_code_skills: bool,
+    /// Register the built-in `customize-blazer` skill. Default false: it is a
+    /// TUI-level skill, so the server (web) leaves it off.
+    pub builtin_customize: bool,
 }
 
 impl Default for SkillDiscoveryOptions {
     fn default() -> Self {
         Self {
             claude_code_skills: true,
+            builtin_customize: false,
         }
     }
 }
@@ -503,7 +557,8 @@ pub fn build_skills_prompt(manifest: Option<&str>) -> Option<String> {
 /// `build_skills_prompt` with explicit discovery switches. Claude Code skills
 /// (`~/.claude/skills`, read-only) are inserted FIRST so that on a name
 /// collision the user's own blazer skills (global, then workspace) always win
-/// — import, never shadow.
+/// — import, never shadow. Built-in (in-code) skills go in even earlier, so a
+/// disk skill with the same name overrides them without a recompile.
 pub fn build_skills_prompt_with_options(
     manifest: Option<&str>,
     opts: &SkillDiscoveryOptions,
@@ -513,6 +568,13 @@ pub fn build_skills_prompt_with_options(
     let workspace_dir = resolve_scope_dir("workspace", manifest).ok();
 
     let mut skills_map = std::collections::BTreeMap::new();
+
+    if opts.builtin_customize {
+        skills_map.insert(
+            CUSTOMIZE_BLAZER_SKILL_NAME.to_string(),
+            CUSTOMIZE_BLAZER_SKILL_DESCRIPTION.to_string(),
+        );
+    }
 
     if opts.claude_code_skills {
         if let Some(claude_base) = claude_skills_base() {
@@ -1132,12 +1194,14 @@ mod tests {
             Some(&manifest),
             &SkillDiscoveryOptions {
                 claude_code_skills: true,
+                ..Default::default()
             },
         );
         let off = build_skills_prompt_with_options(
             Some(&manifest),
             &SkillDiscoveryOptions {
                 claude_code_skills: false,
+                ..Default::default()
             },
         );
         restore_claude_config_dir(prev);
@@ -1202,9 +1266,117 @@ mod tests {
         let manifest = serde_json::json!({ "memory": {} }).to_string();
         let args = serde_json::json!({"name": "claude-skill"});
 
-        let result = skill_read_with_options(&args, Some(&manifest), false).await;
+        let result = skill_read_with_options(
+            &args,
+            Some(&manifest),
+            &SkillDiscoveryOptions {
+                claude_code_skills: false,
+                ..Default::default()
+            },
+        )
+        .await;
         restore_claude_config_dir(prev);
 
         assert!(result.is_err(), "toggle off → claude skill must not resolve");
+    }
+
+    // =========================================================================
+    // Built-in customize-blazer skill
+    // =========================================================================
+
+    fn builtin_opts(builtin_customize: bool) -> SkillDiscoveryOptions {
+        SkillDiscoveryOptions {
+            claude_code_skills: false,
+            builtin_customize,
+        }
+    }
+
+    #[test]
+    fn builtin_skill_description_has_explicit_negative_scoping() {
+        // The scoping is the vaccine: without an explicit "Do NOT use", the
+        // model pulls this skill into general coding conversations.
+        assert!(CUSTOMIZE_BLAZER_SKILL_DESCRIPTION.contains("Do NOT use"));
+        assert!(CUSTOMIZE_BLAZER_SKILL_DESCRIPTION.contains("Use ONLY"));
+    }
+
+    #[test]
+    fn build_skills_prompt_lists_the_builtin_only_when_enabled() {
+        let _home = blazer_home_guard(); // empty blazer tree
+        let manifest = serde_json::json!({ "memory": {} }).to_string();
+
+        let on = build_skills_prompt_with_options(Some(&manifest), &builtin_opts(true)).unwrap();
+        assert!(on.contains(&format!("- {CUSTOMIZE_BLAZER_SKILL_NAME} — ")));
+        assert!(on.contains("Do NOT use"));
+
+        let off = build_skills_prompt_with_options(Some(&manifest), &builtin_opts(false));
+        assert!(off.is_none(), "flag off → no built-in, no prompt");
+    }
+
+    #[test]
+    fn disk_skill_shadows_the_builtin_on_name_collision() {
+        let home = blazer_home_guard();
+        write_skill_at(
+            home.path(),
+            "general",
+            CUSTOMIZE_BLAZER_SKILL_NAME,
+            "User override.",
+            "user body",
+        )
+        .unwrap();
+        let manifest = serde_json::json!({ "memory": {} }).to_string();
+
+        // The built-in registers BEFORE disk discovery, so the user's own
+        // skill wins the name without a recompile.
+        let prompt = build_skills_prompt_with_options(Some(&manifest), &builtin_opts(true)).unwrap();
+        assert!(prompt.contains(&format!(
+            "- {CUSTOMIZE_BLAZER_SKILL_NAME} — User override."
+        )));
+        assert!(!prompt.contains("Do NOT use"));
+    }
+
+    #[tokio::test]
+    async fn skill_read_returns_the_builtin_body_with_builtin_location() {
+        let _home = blazer_home_guard(); // empty blazer tree
+        let manifest = serde_json::json!({ "memory": {} }).to_string();
+        let args = serde_json::json!({"name": CUSTOMIZE_BLAZER_SKILL_NAME});
+
+        let out = skill_read_with_options(&args, Some(&manifest), &builtin_opts(true))
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(json["skill"], CUSTOMIZE_BLAZER_SKILL_NAME);
+        assert_eq!(json["location"], BUILTIN_SKILL_LOCATION);
+        assert_eq!(json["files"], serde_json::json!([]));
+        let body = json["body"].as_str().unwrap();
+        // Frontmatter stripped, real content present.
+        assert!(!body.starts_with("---"));
+        assert!(body.contains("blazer-server.toml"));
+
+        // Flag off → the built-in does not resolve.
+        let missing = skill_read_with_options(&args, Some(&manifest), &builtin_opts(false)).await;
+        assert!(missing.is_err());
+    }
+
+    #[tokio::test]
+    async fn skill_read_prefers_a_disk_override_over_the_builtin() {
+        let home = blazer_home_guard();
+        write_skill_at(
+            home.path(),
+            "general",
+            CUSTOMIZE_BLAZER_SKILL_NAME,
+            "User override.",
+            "USER DISK BODY",
+        )
+        .unwrap();
+        let manifest = serde_json::json!({ "memory": {} }).to_string();
+        let args = serde_json::json!({"name": CUSTOMIZE_BLAZER_SKILL_NAME});
+
+        let out = skill_read_with_options(&args, Some(&manifest), &builtin_opts(true))
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert!(json["body"].as_str().unwrap().contains("USER DISK BODY"));
+        // Disk reads carry no built-in location marker.
+        assert!(json.get("location").is_none());
     }
 }

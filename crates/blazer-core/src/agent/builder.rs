@@ -252,6 +252,11 @@ impl AgentBuilder {
         self
     }
 
+    pub fn builtin_customize_skill(mut self, enabled: bool) -> Self {
+        self.config.builtin_customize_skill = enabled;
+        self
+    }
+
     pub fn exa_api_key(mut self, key: Option<String>) -> Self {
         self.exa_api_key = key;
         self
@@ -575,6 +580,7 @@ impl AgentBuilder {
                     host_capabilities_manifest.as_deref(),
                     &crate::tools::skills::SkillDiscoveryOptions {
                         claude_code_skills: config.claude_code_skills_enabled,
+                        builtin_customize: config.builtin_customize_skill,
                     },
                 )
             {
@@ -645,6 +651,7 @@ impl AgentBuilder {
         // Captured before `config` moves into the Agent — the tool executor
         // needs it to gate the Claude fallback inside skill_read.
         let claude_code_skills_enabled = config.claude_code_skills_enabled;
+        let builtin_customize_skill = config.builtin_customize_skill;
 
         Ok(Agent {
             config,
@@ -663,6 +670,7 @@ impl AgentBuilder {
                 te.injection_tx = Some(tool_tx);
                 te.set_exa_api_key(exa_api_key);
                 te.set_claude_code_skills(claude_code_skills_enabled);
+                te.set_builtin_customize_skill(builtin_customize_skill);
                 te.set_server_tool_base_url(server_tool_base_url);
                 te.set_knowledge_search(knowledge_search);
                 te.set_project_slug(project_slug);
