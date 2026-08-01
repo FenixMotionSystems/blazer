@@ -4,6 +4,10 @@ use crate::chunk::chunk_markdown;
 use crate::embed::Embedder;
 use crate::store::{StoredChunk, VectorStore};
 
+/// Upper bound on a single chunk, in characters. Sized so one chunk stays well
+/// inside the embedding server's 512-token physical batch — see `ingest`.
+const MAX_CHUNK_CHARS: usize = 1400;
+
 /// High-level RAG engine: chunk + embed + store + search.
 pub struct RagEngine {
     store: VectorStore,
@@ -17,14 +21,21 @@ impl RagEngine {
 
     /// Chunk + embed + upsert one converted markdown doc for a project.
     /// Returns the number of chunks ingested.
+    ///
+    /// The size bound is the embedding server's, not ours: it refuses any single
+    /// input past its physical batch (512 tokens on granite-embed) with a 500,
+    /// which surfaced as "knowledge backfill: ingest failed". At 2000 chars a
+    /// chunk reached ~590 tokens — roughly 3.4 chars per token — so this leaves
+    /// real headroom rather than sitting on the edge, since denser text (code,
+    /// accents, CJK) costs more tokens per character.
     pub async fn ingest(
         &self,
         project: &str,
         markdown: &str,
         source: &str,
     ) -> anyhow::Result<usize> {
-        let max_chars = 2000;
-        let overlap_chars = 200;
+        let max_chars = MAX_CHUNK_CHARS;
+        let overlap_chars = MAX_CHUNK_CHARS / 10;
 
         let chunks = chunk_markdown(markdown, source, max_chars, overlap_chars);
         if chunks.is_empty() {
