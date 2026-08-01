@@ -9,6 +9,18 @@ pub const WIDELY_SUPPORTED_EFFORTS: &[&str] = &["low", "medium", "high"];
 /// Full OpenAI vocabulary. opencode `OPENAI_EFFORTS`.
 pub const OPENAI_EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh"];
 
+/// The llama.cpp `/props` URL for an OpenAI-compatible base.
+///
+/// `/props` is served from the server root, but providers are configured with
+/// the `/v1` base — appending naively probed `/v1/props`, which 404s forever and
+/// leaves the caps empty. Shared so the two callers (the streaming client and
+/// the valid-efforts endpoint) can't drift back apart.
+pub fn props_url_for_base(base_url: &str) -> String {
+    let base = base_url.trim_end_matches('/');
+    let root = base.strip_suffix("/v1").unwrap_or(base);
+    format!("{}/props", root.trim_end_matches('/'))
+}
+
 /// Minor version of a GPT-5 family id: `gpt-5.6` → 6, `openai/gpt-5.2-codex` → 2.
 /// `None` for unversioned ids (`gpt-5`, `gpt-5-codex`) and non-members. Anchored to
 /// the last path segment so `gpt-50` and `gpt-5o` don't false-match. Mirrors

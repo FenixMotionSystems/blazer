@@ -1189,14 +1189,7 @@ impl OpenAiCompatClient {
 
     /// URL of the llama.cpp `/props` endpoint (server root, NOT under `/v1`).
     fn props_url(&self) -> String {
-        let base = self.config.base_url.trim_end_matches('/');
-        // Providers are configured with the OpenAI-compatible base
-        // (`http://host:port/v1`), so appending `/props` to it probed
-        // `/v1/props` and always 404'd. The caps then came back empty and
-        // reasoning control silently did nothing: picking "none" on a local
-        // model left `enable_thinking` unsent and it kept thinking.
-        let root = base.strip_suffix("/v1").unwrap_or(base);
-        format!("{}/props", root.trim_end_matches('/'))
+        crate::reasoning::props_url_for_base(&self.config.base_url)
     }
 
     fn reasoning_effort_for_model(&self, model: &str) -> Option<String> {
@@ -1852,6 +1845,33 @@ impl LlmProvider for OpenAiCompatClient {
 ///
 /// "none" always means "disable reasoning" (the field is omitted from the request)
 /// and is universally accepted by our stack regardless of what the upstream supports.
+/// Effort levels for a (provider, model), refined by what the endpoint said
+/// about itself.
+///
+/// The static table below can only know models someone wrote down; everything
+/// else falls to the generic OpenAI-compatible ladder and is offered five tiers
+/// nobody verified. A llama.cpp endpoint is the common case where that is simply
+/// wrong: its models are thinking on/off, so "low/medium/high" are settings it
+/// silently ignores. The `/props` probe already establishes this at runtime —
+/// this is where that answer beats the table.
+pub fn valid_efforts_with_caps<'a>(
+    provider_id: &str,
+    model: &str,
+    caps: &crate::reasoning::ReasoningCaps,
+) -> (&'a [&'a str], &'a str) {
+    if caps.is_llamacpp {
+        return if caps.supports_enable_thinking {
+            // Two real choices: "Auto" leaves the server/template default (thinking
+            // on, typically) and "none" turns it off. There is no tier in between.
+            (&["none"], "Local (thinking on/off)")
+        } else {
+            // The template has no toggle, so nothing we send changes anything.
+            (&[], "Local (no reasoning control)")
+        };
+    }
+    valid_efforts_for_provider(provider_id, model)
+}
+
 pub fn valid_efforts_for_provider<'a>(provider_id: &str, model: &str) -> (&'a [&'a str], &'a str) {
     let pid = provider_id.to_ascii_lowercase();
     let mid = model.to_ascii_lowercase();
@@ -1913,6 +1933,40 @@ pub fn valid_efforts_for_provider<'a>(provider_id: &str, model: &str) -> (&'a [&
 #[cfg(test)]
 mod openai_compat_tests {
     use super::*;
+
+    #[test]
+    fn endpoint_caps_beat_the_static_table() {
+        use crate::reasoning::ReasoningCaps;
+
+        // A local model nobody wrote into the table used to fall through to the
+        // generic five-tier ladder — settings a thinking on/off model ignores.
+        let (table_only, _) = valid_efforts_for_provider("local", "ornith-1.0-35b");
+        assert!(table_only.contains(&"medium"), "baseline: generic ladder");
+
+        let toggle = ReasoningCaps {
+            is_llamacpp: true,
+            supports_enable_thinking: true,
+        };
+        let (efforts, label) = valid_efforts_with_caps("local", "ornith-1.0-35b", &toggle);
+        assert_eq!(efforts, &["none"], "on/off, no tiers in between");
+        assert!(label.contains("on/off"));
+
+        // llama.cpp whose template has no toggle: nothing we send changes anything.
+        let no_toggle = ReasoningCaps {
+            is_llamacpp: true,
+            supports_enable_thinking: false,
+        };
+        assert!(valid_efforts_with_caps("local", "whatever", &no_toggle)
+            .0
+            .is_empty());
+
+        // Not a llama.cpp endpoint: the table still decides.
+        let unknown = ReasoningCaps::default();
+        assert_eq!(
+            valid_efforts_with_caps("openai", "gpt-5.6", &unknown).0,
+            valid_efforts_for_provider("openai", "gpt-5.6").0
+        );
+    }
 
     #[test]
     fn thinking_only_models_offer_no_effort_levels() {

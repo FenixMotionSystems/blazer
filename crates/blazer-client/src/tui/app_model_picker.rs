@@ -203,20 +203,30 @@ impl App {
         let message = self.set_model_for_current_connection(&model);
         self.push_system_message(message);
 
-        // Opencode-style follow-up: right after picking a model in server mode,
-        // immediately prompt for that model's reasoning effort instead of
-        // leaving it as a fully separate `/effort` command. Server-relay only:
-        // reasoning effort is resolved per (provider, model) on the server, so
-        // this only makes sense once the server has confirmed the new active
-        // model. Direct mode keeps its flat `[connection] reasoning_effort`
-        // override, set explicitly via `/effort` — a single static endpoint
-        // doesn't need the extra step every model switch.
-        let model_selection_confirmed = self
-            .server_backend_state
-            .as_ref()
-            .and_then(|state| state.active_model.as_deref())
-            .is_some_and(|active| active == model);
-        if Self::resolved_connection_mode() == "server" && model_selection_confirmed {
+        // Opencode-style follow-up: right after picking a model, prompt for that
+        // model's reasoning effort instead of leaving it as a separate `/effort`.
+        //
+        // This used to be server-mode only, on the grounds that a direct
+        // `[connection]` is "one static endpoint pointed at one model". That is
+        // not true: the direct provider catalog lists many models and resolves
+        // effort through the per-model `model_reasoning_efforts` map, falling
+        // back to the flat field only when unset. So switching models in direct
+        // mode silently carried the previous model's effort — and an effort the
+        // new model rejects is not cosmetic (DeepSeek 400s on an explicit
+        // "none"; MiniMax cannot disable thinking at all).
+        //
+        // Server mode still waits for the backend to confirm the switch, because
+        // there the effort is resolved server-side per (provider, model); direct
+        // mode resolves locally and has nothing to wait for.
+        let ready = if Self::resolved_connection_mode() == "server" {
+            self.server_backend_state
+                .as_ref()
+                .and_then(|state| state.active_model.as_deref())
+                .is_some_and(|active| active == model)
+        } else {
+            true
+        };
+        if ready {
             let hint = self.open_effort_picker();
             self.push_system_message(hint);
         }
