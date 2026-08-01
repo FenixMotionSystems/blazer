@@ -153,6 +153,10 @@ impl LlmProvider for OpenAiResponsesClient {
         let url = self.responses_url();
         let http = self.http.clone();
         let api_key = self.config.api_key.clone().unwrap_or_default();
+        // Raw passthrough layers (see llm::merge_extra_body).
+        let input_extra_body = input.extra_body.clone();
+        let config_extra_body = self.config.extra_body.clone();
+        let extra_headers = self.config.extra_headers.clone();
         let max_tokens = input.max_tokens.or(self.config.max_tokens);
         let temperature = input.temperature.unwrap_or(self.config.temperature);
         // Per-turn wins over the model-wide setting (see ChatInput).
@@ -200,11 +204,16 @@ impl LlmProvider for OpenAiResponsesClient {
                     body["temperature"] = json!(temperature);
                 }
             }
+            // Raw passthrough LAST: request-level wins over provider-level,
+            // both lose to anything managed above (llm::merge_extra_body).
+            crate::llm::merge_extra_body(&mut body, input_extra_body.as_ref());
+            crate::llm::merge_extra_body(&mut body, config_extra_body.as_ref());
 
             let mut request = http.post(&url).json(&body);
             if !api_key.trim().is_empty() {
                 request = request.bearer_auth(&api_key);
             }
+            request = crate::llm::apply_extra_headers(request, &extra_headers);
 
             let response = match request.send().await {
                 Ok(response) => response,

@@ -395,10 +395,11 @@ impl LlmConfig {
     }
 
     pub fn to_provider_config_for(&self, provider_id: &str) -> blazer_common::llm::ProviderConfig {
-        // Provider-channel lowering of the raw `provider_options` table. Only
-        // the fields ProviderConfig can carry are wired here — the rest of the
-        // lowering has no client-layer support yet.
-        // TODO(follow-up): wire extra headers/body once the client layer supports them.
+        // Provider-channel lowering of the raw `provider_options` table:
+        // url → base_url, the auth header → api_key, the remaining headers →
+        // extra_headers, and the provider-channel body → extra_body (merged
+        // guarded at the client, losing to managed keys). The `settings`
+        // remainder still has no consumer — kept for future client support.
         let lowered = blazer_common::provider_options::ConfigProviderOptionsV1::get(&self.provider)
             .provider(&toml_options_to_json(&self.provider_options));
         let base_url = lowered.url.unwrap_or_else(|| self.base_url.clone());
@@ -407,6 +408,16 @@ impl LlmConfig {
         let api_key = self
             .resolved_api_key()
             .or_else(|| auth_key_from_lowered_headers(&lowered.headers));
+        // The auth headers traveled via api_key — forwarding them again would
+        // double-send (and the client skips managed headers anyway).
+        let extra_headers = lowered
+            .headers
+            .into_iter()
+            .filter(|(name, _)| {
+                !name.eq_ignore_ascii_case("authorization") && !name.eq_ignore_ascii_case("x-api-key")
+            })
+            .collect();
+        let extra_body = lowered.body.map(serde_json::Value::Object);
         blazer_common::llm::ProviderConfig {
             provider: blazer_common::llm::ProviderKind::from_str(&self.provider),
             base_url,
@@ -419,6 +430,8 @@ impl LlmConfig {
             reasoning_effort: self.reasoning_effort_for_active_model(),
             vision_supported: self.vision_supported_for_active_model(),
             tool_mode: Some(self.tool_mode_for_active_model()),
+            extra_headers,
+            extra_body,
         }
     }
 
@@ -1778,5 +1791,50 @@ apiKey = "sk-from-options"
         let cfg: LlmConfig = toml::from_str(PROVIDER_TOML).unwrap();
         let resolved = cfg.to_provider_config_for("main");
         assert_eq!(resolved.base_url, "http://localhost:8081");
+    }
+
+    #[test]
+    fn to_provider_config_for_wires_extra_headers_and_body() {
+        let cfg: LlmConfig = toml::from_str(&format!(
+            r#"
+{PROVIDER_TOML}
+provider = "openai"
+
+[provider_options]
+apiKey = "sk-raw"
+organization = "org-1"
+
+[provider_options.headers]
+X-Custom = "yes"
+
+[provider_options.body.vendorField]
+nested = true
+"#
+        ))
+        .unwrap();
+        let resolved = cfg.to_provider_config_for("main");
+
+        // The auth header traveled via api_key — it must NOT be re-forwarded.
+        assert_eq!(resolved.api_key.as_deref(), Some("sk-raw"));
+        assert!(
+            !resolved
+                .extra_headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case("authorization")),
+            "extra_headers: {:?}",
+            resolved.extra_headers
+        );
+        // The remaining lowered headers are wired through.
+        assert!(resolved
+            .extra_headers
+            .contains(&("OpenAI-Organization".to_string(), "org-1".to_string())));
+        assert!(resolved
+            .extra_headers
+            .contains(&("X-Custom".to_string(), "yes".to_string())));
+        // Provider-channel body becomes the guarded extra_body layer.
+        assert_eq!(
+            resolved.extra_body,
+            Some(serde_json::json!({"vendorField": {"nested": true}}))
+        );
     }
 }

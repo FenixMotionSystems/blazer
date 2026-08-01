@@ -181,6 +181,7 @@ impl Agent {
                     },
                     tool_choice: None,
                     max_tokens: None,
+                    extra_body: None,
                 };
 
                 // 3. Stream completion. The provider gets a per-call CHILD

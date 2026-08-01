@@ -292,6 +292,11 @@ pub struct ChatInput {
     /// everywhere. `None` falls back to the provider config, keeping existing
     /// behaviour for callers that don't set it.
     pub reasoning_effort: Option<String>,
+    /// Opaque raw request-body params (provider `request_options` from TOML,
+    /// or raw keys forwarded by the relay). Merged into the body verbatim,
+    /// never interpreted. Anything Blazer manages wins over these (see
+    /// merge_extra_body).
+    pub extra_body: Option<serde_json::Value>,
 }
 
 /// Health status from a provider's health check.
@@ -406,6 +411,16 @@ pub struct ProviderConfig {
     /// Tool-calling mode for this provider. `None` behaves as `ToolMode::Text`
     /// (the current text protocol); native mode must be opted into.
     pub tool_mode: Option<ToolMode>,
+    /// Extra HTTP headers from the provider channel of `provider_options`
+    /// (everything the lowering produced except the auth header, which is
+    /// carried by `api_key`). Applied verbatim to every request; the headers
+    /// blazer manages (authorization / content-type / x-api-key) are skipped.
+    pub extra_headers: Vec<(String, String)>,
+    /// Extra request-body fields from the provider channel of
+    /// `provider_options`. Merged with the same guarded rule as
+    /// `ChatInput::extra_body`, AFTER it — the request-level passthrough wins
+    /// over the provider-level one, and both lose to managed keys.
+    pub extra_body: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -923,8 +938,76 @@ impl Default for ProviderConfig {
             reasoning_effort: None,
             vision_supported: true,
             tool_mode: None,
+            extra_headers: Vec::new(),
+            extra_body: None,
         }
     }
+}
+
+// =============================================================================
+// Raw passthrough (provider_options / request_options) merge guards
+// =============================================================================
+
+/// Body keys blazer manages itself (see reasoning.rs and the client body
+/// builders). Raw passthrough can NEVER set these — not even when the body
+/// does not have them yet — so a TOML typo can't silently rewire
+/// reasoning/thinking/cache behavior.
+const MANAGED_BODY_KEYS: [&str; 7] = [
+    "reasoning",
+    "reasoning_effort",
+    "thinking",
+    "output_config",
+    "generationConfig",
+    "cache_control",
+    "chat_template_kwargs",
+];
+
+/// Merge raw passthrough params into a request body, guarded so explicit
+/// blazer-managed values always win. Call AFTER the body is fully built.
+/// Per key of `extra`, in order:
+/// a) managed key (reasoning/thinking/cache_control/…) → dropped with a
+///    warning, even if absent from the body;
+/// b) key already present in the body (model, messages, temperature, tools…) →
+///    the explicit value wins, the raw one is skipped;
+/// c) anything else → inserted verbatim, nested values included.
+pub(crate) fn merge_extra_body(body: &mut serde_json::Value, extra: Option<&serde_json::Value>) {
+    let (Some(body_map), Some(extra_map)) =
+        (body.as_object_mut(), extra.and_then(|e| e.as_object()))
+    else {
+        return;
+    };
+    for (key, value) in extra_map {
+        if MANAGED_BODY_KEYS.contains(&key.as_str()) {
+            warn!("raw passthrough body key '{key}' dropped: managed by blazer");
+            continue;
+        }
+        if body_map.contains_key(key) {
+            debug!("raw passthrough body key '{key}' skipped: explicit value wins");
+            continue;
+        }
+        body_map.insert(key.clone(), value.clone());
+    }
+}
+
+/// Apply user-supplied extra headers onto a request, skipping the ones blazer
+/// manages (auth/content-type) — the apiKey already traveled its own path
+/// (lowering → `ProviderConfig::api_key`), so a raw `authorization` header
+/// must never override it.
+pub(crate) fn apply_extra_headers(
+    mut req: reqwest::RequestBuilder,
+    extra_headers: &[(String, String)],
+) -> reqwest::RequestBuilder {
+    for (name, value) in extra_headers {
+        if matches!(
+            name.to_ascii_lowercase().as_str(),
+            "authorization" | "content-type" | "x-api-key"
+        ) {
+            warn!("raw passthrough header '{name}' skipped: managed by blazer");
+            continue;
+        }
+        req = req.header(name, value);
+    }
+    req
 }
 
 /// Normalize a Blazer server URL into the OpenAI-compatible relay base
@@ -1467,6 +1550,12 @@ impl LlmProvider for OpenAiCompatClient {
         let caps_cell = Arc::clone(&self.reasoning_caps);
         let caps_http = self.http.clone();
         let caps_props_url = self.props_url();
+        // Raw passthrough layers (TOML provider_options/request_options, or
+        // raw relay keys). The request-level one merges first so it wins over
+        // the provider-level one; both lose to managed keys (merge_extra_body).
+        let input_extra_body = input.extra_body.clone();
+        let config_extra_body = self.config.extra_body.clone();
+        let extra_headers = self.config.extra_headers.clone();
 
         tokio::spawn(async move {
             let start = Instant::now();
@@ -1572,6 +1661,11 @@ impl LlmProvider for OpenAiCompatClient {
                             }
                         }
                     }
+                    // Raw passthrough LAST: everything managed is already in
+                    // the body, so rule (b) protects it; request-level wins
+                    // over provider-level on raw-key collisions.
+                    merge_extra_body(&mut body, input_extra_body.as_ref());
+                    merge_extra_body(&mut body, config_extra_body.as_ref());
                     Ok(body)
                 };
 
@@ -1596,6 +1690,7 @@ impl LlmProvider for OpenAiCompatClient {
                         if !api_key.trim().is_empty() {
                             req = req.bearer_auth(&api_key);
                         }
+                        req = apply_extra_headers(req, &extra_headers);
 
                         match req.send().await {
                             Ok(resp) if resp.status().is_success() => break resp,
@@ -2362,6 +2457,10 @@ impl LlmProvider for AnthropicCompatClient {
         let max_tokens = input.max_tokens.or(self.config.max_tokens);
         let api_key = self.config.api_key.clone().unwrap_or_default();
         let http = self.http.clone();
+        // Raw passthrough layers (see merge_extra_body).
+        let input_extra_body = input.extra_body.clone();
+        let config_extra_body = self.config.extra_body.clone();
+        let extra_headers = self.config.extra_headers.clone();
         // Per-turn wins over the model-wide setting (see ChatInput).
         let reasoning_effort = input
             .reasoning_effort
@@ -2428,6 +2527,9 @@ impl LlmProvider for AnthropicCompatClient {
                     .collect::<Vec<_>>());
             }
             crate::reasoning::apply_anthropic_cache_control(&mut body);
+            // Raw passthrough LAST (see the OpenAI client for the rules).
+            merge_extra_body(&mut body, input_extra_body.as_ref());
+            merge_extra_body(&mut body, config_extra_body.as_ref());
 
             let res: Result<(), String> = async {
                 let mut req = http
@@ -2440,6 +2542,7 @@ impl LlmProvider for AnthropicCompatClient {
                         .header("x-api-key", &api_key)
                         .bearer_auth(&api_key);
                 }
+                req = apply_extra_headers(req, &extra_headers);
 
                 let resp = req
                     .json(&body)
@@ -2672,15 +2775,25 @@ mod native_tool_tests {
     /// receives with the given SSE fixture. Returns the base URL and a handle
     /// resolving to the captured POST body.
     async fn spawn_sse_server(sse: &'static str) -> (String, tokio::task::JoinHandle<String>) {
+        let (base_url, full) = spawn_sse_server_full(sse).await;
+        let handle = tokio::spawn(async move { full.await.expect("server task panicked").1 });
+        (base_url, handle)
+    }
+
+    /// Same as `spawn_sse_server` but the handle resolves to (head, body), so
+    /// tests can also assert on the request headers.
+    async fn spawn_sse_server_full(
+        sse: &'static str,
+    ) -> (String, tokio::task::JoinHandle<(String, String)>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = tokio::spawn(async move {
-            let mut captured = String::new();
+            let mut captured = (String::new(), String::new());
             for _ in 0..4 {
                 let (mut socket, _) = listener.accept().await.unwrap();
                 let (head, body) = read_http_request(&mut socket).await;
                 if head.starts_with("POST") {
-                    captured = body;
+                    captured = (head, body);
                     let response = format!(
                         "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{sse}"
                     );
@@ -3464,6 +3577,152 @@ mod native_tool_tests {
         assert!(
             body.get("max_tokens").is_none(),
             "max_tokens key must be omitted when nothing declares it: {body}"
+        );
+    }
+
+    // ── Raw passthrough (extra_body / extra_headers) ─────────────────────────
+
+    #[test]
+    fn merge_extra_body_inserts_unmanaged_keys_verbatim() {
+        let mut body = serde_json::json!({"model": "m", "temperature": 0.2});
+        merge_extra_body(
+            &mut body,
+            Some(&serde_json::json!({
+                "seed": 42,
+                "nested": {"camelKey": [1, {"deep": true}]},
+            })),
+        );
+        assert_eq!(body["seed"], serde_json::json!(42));
+        assert_eq!(
+            body["nested"],
+            serde_json::json!({"camelKey": [1, {"deep": true}]}),
+            "nested values pass through untouched"
+        );
+    }
+
+    #[test]
+    fn merge_extra_body_drops_managed_keys_even_when_absent_from_the_body() {
+        // FIXES the invariant: raw passthrough can NEVER rewire
+        // reasoning/thinking/cache behavior, not even when the managed key
+        // is not in the body yet.
+        let mut body = serde_json::json!({"model": "m"});
+        merge_extra_body(
+            &mut body,
+            Some(&serde_json::json!({
+                "reasoning": {"effort": "low"},
+                "reasoning_effort": "low",
+                "thinking": {"type": "enabled"},
+                "output_config": {"effort": "low"},
+                "generationConfig": {"thinkingConfig": {}},
+                "cache_control": {"type": "ephemeral"},
+                "chat_template_kwargs": {"enable_thinking": false},
+                "unrelated": "kept",
+            })),
+        );
+        for key in [
+            "reasoning",
+            "reasoning_effort",
+            "thinking",
+            "output_config",
+            "generationConfig",
+            "cache_control",
+            "chat_template_kwargs",
+        ] {
+            assert!(body.get(key).is_none(), "managed key '{key}' must be dropped");
+        }
+        assert_eq!(body["unrelated"], "kept");
+    }
+
+    #[test]
+    fn merge_extra_body_explicit_body_values_win() {
+        let mut body = serde_json::json!({"model": "m", "temperature": 0.2});
+        merge_extra_body(
+            &mut body,
+            Some(&serde_json::json!({"temperature": 0.99, "model": "other"})),
+        );
+        assert_eq!(body["temperature"], serde_json::json!(0.2));
+        assert_eq!(body["model"], "m");
+    }
+
+    #[test]
+    fn apply_extra_headers_skips_managed_headers_and_applies_the_rest() {
+        let built = apply_extra_headers(
+            reqwest::Client::new().post("http://localhost/"),
+            &[
+                ("authorization".into(), "Bearer raw-override".into()),
+                ("content-type".into(), "text/plain".into()),
+                ("x-api-key".into(), "raw-key".into()),
+                ("OpenAI-Organization".into(), "org-1".into()),
+            ],
+        )
+        .build()
+        .unwrap();
+        // Managed headers are NOT applied from the raw layer…
+        assert!(built.headers().get("authorization").is_none());
+        assert!(built.headers().get("content-type").is_none());
+        assert!(built.headers().get("x-api-key").is_none());
+        // …everything else is.
+        assert_eq!(
+            built.headers().get("openai-organization").unwrap(),
+            "org-1"
+        );
+    }
+
+    #[tokio::test]
+    async fn passthrough_extra_body_and_headers_reach_the_wire_guarded() {
+        let (base_url, server) = spawn_sse_server_full(OPENAI_PLAIN_SSE).await;
+        let input = ChatInput {
+            messages: vec![ChatMessage::text("user", "hi")],
+            extra_body: Some(serde_json::json!({
+                "seed": 42,
+                "collision": "request",       // request-level beats provider-level
+                "temperature": 0.99,          // explicit body value beats both
+                "reasoning": {"effort": "low"} // managed → dropped
+            })),
+            ..Default::default()
+        };
+        let client = OpenAiCompatClient::new(ProviderConfig {
+            extra_headers: vec![
+                ("X-Custom".into(), "yes".into()),
+                ("authorization".into(), "Bearer raw-override".into()),
+            ],
+            extra_body: Some(serde_json::json!({
+                "provider_level": true,
+                "collision": "provider",
+            })),
+            ..test_config(base_url)
+        });
+
+        let events =
+            collect_events(client.stream_completion(input, CancellationToken::new())).await;
+        assert!(matches!(events.last(), Some(StreamEvent::Done { .. })));
+
+        let (head, raw) = tokio::time::timeout(Duration::from_secs(10), server)
+            .await
+            .expect("server timed out")
+            .expect("server task panicked");
+        let body: serde_json::Value = serde_json::from_str(&raw).unwrap();
+
+        // extra_body reaches the wire, guarded:
+        assert_eq!(body["seed"], serde_json::json!(42));
+        assert_eq!(body["provider_level"], serde_json::json!(true));
+        assert_eq!(body["collision"], "request");
+        let temperature = body["temperature"].as_f64().unwrap();
+        assert!(
+            (temperature - 0.7).abs() < 1e-6,
+            "the explicit (config default) temperature wins over the raw layer: {temperature}"
+        );
+        assert!(
+            body.get("reasoning").is_none(),
+            "managed keys are dropped even when absent from the body"
+        );
+
+        // extra_headers reach the wire, guarded:
+        let head = head.to_ascii_lowercase();
+        assert!(head.contains("x-custom: yes"), "head: {head}");
+        assert!(
+            !head.contains("bearer raw-override"),
+            "raw authorization must never be applied: {head}"
         );
     }
 }

@@ -73,9 +73,12 @@ baseURL = "https://..." # overrides base_url when the dialect supports it
 organization = "org-..." # openai/azure only → OpenAI-Organization header
 [providers.local.request_options]    # per-request channel, base layer under TUI/request params
 reasoningEffort = "high"  # openai dialect → reasoning: {effort: ...}
-maxTokens = 4096          # snake_cased per dialect; only ChatInput-supported
-                          # keys (temperature, top_p, top_k, presence_penalty,
-                          # min_p, max_tokens, chat_template_kwargs) reach the wire today
+maxTokens = 4096          # snake_cased per dialect, merged guarded into the
+                          # request body: keys blazer manages (reasoning,
+                          # thinking, cache_control, chat_template_kwargs,
+                          # output_config, generationConfig, reasoning_effort)
+                          # are ALWAYS dropped; keys the body already carries
+                          # lose to the explicit value; the rest go verbatim
 ```
 
 Valid `provider` values and their dialect: `"openai"`/`"openai_compat"` →

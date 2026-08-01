@@ -57,6 +57,13 @@ pub(crate) struct OpenAiChatRequest {
     max_tokens: Option<u32>,
     #[serde(default)]
     chat_template_kwargs: Option<serde_json::Value>,
+    /// Raw keys the relay does not declare (vendor-specific params the TUI
+    /// sends verbatim, e.g. `frequency_penalty`, `seed`, reasoning knobs).
+    /// Flatten captures ONLY undeclared keys — the typed fields above keep
+    /// their own path. Superimposed over the provider's TOML request_options
+    /// into `ChatInput::extra_body` (the request wins key by key).
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -130,6 +137,11 @@ pub async fn relay_chat_completions(
     // only fields the request left unset are filled, so the explicit request
     // (TUI, last writer) still wins over the file.
     apply_request_options_to_chat_input(&mut input, &request_options);
+    // The FULL raw map also travels in extra_body so keys ChatInput cannot
+    // type (vendor-specific params) reach the wire. The request's own raw
+    // keys are superimposed over the provider's TOML layer — the TUI wins
+    // key by key. Managed keys are filtered downstream (merge_extra_body).
+    input.extra_body = compose_extra_body(&request_options, request.extra);
     let rx = stream_with_retry(provider, input).await;
 
     if aggregate {
@@ -241,11 +253,28 @@ fn lowered_request_options(
         .request(&crate::config::toml_options_to_json(&config.request_options))
 }
 
+/// Compose the `ChatInput::extra_body` passthrough layer: the provider's
+/// lowered TOML `request_options` as the base, the request's own undeclared
+/// (flatten-captured) keys superimposed — the TUI wins key by key. `None`
+/// when both layers are empty, so a plain request produces the exact same
+/// body as before passthrough existed. Keys that collide with blazer-managed
+/// fields are filtered downstream (merge_extra_body), never here.
+fn compose_extra_body(
+    request_options: &blazer_common::provider_options::JsonMap,
+    request_extra: serde_json::Map<String, serde_json::Value>,
+) -> Option<serde_json::Value> {
+    let mut extra = request_options.clone();
+    for (key, value) in request_extra {
+        extra.insert(key, value);
+    }
+    (!extra.is_empty()).then_some(serde_json::Value::Object(extra))
+}
+
 /// Lay lowered TOML `request_options` under a ChatInput: only the keys
 /// ChatInput can carry are read, and only into fields still `None`, so
 /// explicit request params always win over the file. Keys ChatInput does not
-/// support (vendor-specific extras) are dropped here — they wait on
-/// extra-body support in the client layer (llm.rs).
+/// type ALSO reach the wire — the whole lowered map travels in
+/// `ChatInput::extra_body` (see compose_extra_body).
 fn apply_request_options_to_chat_input(
     input: &mut ChatInput,
     opts: &blazer_common::provider_options::JsonMap,
@@ -886,5 +915,70 @@ mod tests {
         assert_eq!(input.temperature, Some(0.9)); // request wins over TOML
         assert_eq!(input.max_tokens, Some(64)); // request wins over TOML
         assert_eq!(input.top_p, Some(0.8)); // TOML fills the gap
+    }
+
+    #[test]
+    fn relay_request_flatten_captures_only_undeclared_keys() {
+        let request: OpenAiChatRequest = serde_json::from_value(serde_json::json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": false,
+            "tools": [],
+            "temperature": 0.7,
+            "chat_template_kwargs": {"enable_thinking": false},
+            // Undeclared → raw passthrough:
+            "seed": 42,
+            "frequency_penalty": 0.1,
+            "vendor": {"nested": true}
+        }))
+        .unwrap();
+
+        // Declared keys keep their typed path and are NOT in extra.
+        assert_eq!(request.temperature, Some(0.7));
+        assert_eq!(request.stream, Some(false));
+        for declared in [
+            "messages",
+            "model",
+            "tools",
+            "tool_choice",
+            "stream",
+            "temperature",
+            "top_p",
+            "top_k",
+            "presence_penalty",
+            "min_p",
+            "max_tokens",
+            "chat_template_kwargs",
+        ] {
+            assert!(
+                !request.extra.contains_key(declared),
+                "'{declared}' must not leak into extra"
+            );
+        }
+        assert_eq!(request.extra.get("seed"), Some(&serde_json::json!(42)));
+        assert_eq!(
+            request.extra.get("frequency_penalty"),
+            Some(&serde_json::json!(0.1))
+        );
+        assert_eq!(
+            request.extra.get("vendor"),
+            Some(&serde_json::json!({"nested": true}))
+        );
+    }
+
+    #[test]
+    fn compose_extra_body_layers_request_keys_over_toml_options() {
+        let opts = serde_json::json!({"temperature": 0.3, "seed": 1, "max_tokens": 256});
+        let opts = opts.as_object().unwrap().clone();
+        let mut request_extra = serde_json::Map::new();
+        request_extra.insert("seed".into(), serde_json::json!(99));
+
+        let composed = compose_extra_body(&opts, request_extra).unwrap();
+        assert_eq!(composed["temperature"], serde_json::json!(0.3)); // TOML base kept
+        assert_eq!(composed["seed"], serde_json::json!(99)); // request wins
+        assert_eq!(composed["max_tokens"], serde_json::json!(256));
+
+        // Both layers empty → None: a plain request produces the exact same
+        // body as before passthrough existed.
+        assert!(compose_extra_body(&serde_json::Map::new(), serde_json::Map::new()).is_none());
     }
 }
