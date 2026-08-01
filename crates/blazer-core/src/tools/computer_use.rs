@@ -1,6 +1,10 @@
 use serde::Deserialize;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
+// Only the cursor trackers below need this, and they are feature-gated — so the
+// import has to carry the same gate or it is either unused or missing.
+#[cfg(feature = "computer-use")]
+use std::sync::atomic::AtomicI32;
 
 static COMPUTER_USE_ENABLED: AtomicBool = AtomicBool::new(false);
 
