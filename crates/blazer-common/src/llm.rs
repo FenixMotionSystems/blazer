@@ -44,7 +44,7 @@ use tracing::{debug, warn};
 /// trailing multi-byte character in `carry` for the next call. Prevents streaming
 /// corruption: a raw `from_utf8_lossy` on each network chunk turns a multi-byte char
 /// split across a chunk boundary (á, ñ, ¿, emoji…) into `�`.
-fn push_utf8_streaming(carry: &mut Vec<u8>, chunk: &[u8], out: &mut String) {
+pub(crate) fn push_utf8_streaming(carry: &mut Vec<u8>, chunk: &[u8], out: &mut String) {
     carry.extend_from_slice(chunk);
     loop {
         match std::str::from_utf8(carry) {
@@ -285,6 +285,13 @@ pub struct ChatInput {
     /// Per-request max output tokens override. `None` uses the provider config;
     /// when both are None the request omits `max_tokens` entirely.
     pub max_tokens: Option<u32>,
+    /// Per-request reasoning effort. Effort used to live only on the provider
+    /// config, which made it a property of the *model* shared by every surface
+    /// and every session — so a sub-agent, a compaction pass and the user's turn
+    /// all had to think equally hard, and changing it anywhere changed it
+    /// everywhere. `None` falls back to the provider config, keeping existing
+    /// behaviour for callers that don't set it.
+    pub reasoning_effort: Option<String>,
 }
 
 /// Health status from a provider's health check.
@@ -326,6 +333,11 @@ pub enum StreamEvent {
 pub enum ProviderKind {
     OpenAiCompat,
     AnthropicCompat,
+    /// OpenAI's `/responses`. A third wire format, not a flavour of the second:
+    /// turns go in `input`, reasoning is a nested object, and the stream is
+    /// typed rather than a sequence of `delta` objects. Chat Completions is not
+    /// deprecated, so this is an addition, never a migration.
+    OpenAiResponses,
 }
 
 impl ProviderKind {
@@ -335,6 +347,10 @@ impl ProviderKind {
     pub fn from_str(s: &str) -> Self {
         match s.to_lowercase().replace('-', "_").as_str() {
             "anthropic_compat" | "anthropic" => Self::AnthropicCompat,
+            "responses" | "openai_responses" | "codex" => Self::OpenAiResponses,
+            // Chat Completions stays the default: OpenAI still supports it and
+            // it is the only format every local runtime speaks (llama.cpp,
+            // vLLM, SGLang and every OpenAI-compatible relay).
             _ => Self::OpenAiCompat,
         }
     }
@@ -1069,6 +1085,9 @@ pub fn create_provider(config: ProviderConfig) -> Arc<dyn LlmProvider> {
     match config.provider {
         ProviderKind::AnthropicCompat => Arc::new(AnthropicCompatClient::new(config)),
         ProviderKind::OpenAiCompat => Arc::new(OpenAiCompatClient::new(config)),
+        ProviderKind::OpenAiResponses => {
+            Arc::new(crate::responses::OpenAiResponsesClient::new(config))
+        }
     }
 }
 
@@ -1437,7 +1456,14 @@ impl LlmProvider for OpenAiCompatClient {
         let url = self.chat_completions_url();
         let http = self.http.clone();
         let api_key = self.config.api_key.clone().unwrap_or_default();
-        let reasoning_effort = self.reasoning_effort_for_model(&model);
+        // Per-turn wins over the model-wide setting, so a sub-agent or a
+        // compaction pass can think less than the user's turn without changing
+        // the model's configuration for everyone.
+        let reasoning_effort = input
+            .reasoning_effort
+            .clone()
+            .filter(|effort| !effort.trim().is_empty())
+            .or_else(|| self.reasoning_effort_for_model(&model));
         let caps_cell = Arc::clone(&self.reasoning_caps);
         let caps_http = self.http.clone();
         let caps_props_url = self.props_url();
@@ -2326,7 +2352,12 @@ impl LlmProvider for AnthropicCompatClient {
         let max_tokens = input.max_tokens.or(self.config.max_tokens);
         let api_key = self.config.api_key.clone().unwrap_or_default();
         let http = self.http.clone();
-        let reasoning_effort = self.config.reasoning_effort.clone();
+        // Per-turn wins over the model-wide setting (see ChatInput).
+        let reasoning_effort = input
+            .reasoning_effort
+            .clone()
+            .filter(|effort| !effort.trim().is_empty())
+            .or_else(|| self.config.reasoning_effort.clone());
 
         tokio::spawn(async move {
             let start = Instant::now();

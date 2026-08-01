@@ -1,0 +1,412 @@
+//! OpenAI Responses API (`POST /responses`) client.
+//!
+//! A third wire format, not a flavour of Chat Completions. The differences that
+//! matter here:
+//!
+//! - Turns go in `input`, the system prompt in `instructions`.
+//! - Reasoning is a nested object (`reasoning: {effort, summary}`) rather than
+//!   the flat `reasoning_effort` string.
+//! - The stream is **typed**: every frame carries a `type`, so there is no
+//!   `[DONE]` sentinel to wait for — `response.completed` ends it. Deltas for
+//!   text, reasoning summaries and tool arguments arrive on separate event
+//!   types instead of being fields of one `delta` object.
+//!
+//! Chat Completions is not deprecated and remains the only format every local
+//! runtime speaks, so this exists alongside it, never replacing it.
+
+use crate::llm::{
+    push_utf8_streaming, ChatInput, LlmHealth, LlmProvider, NativeToolCall, ProviderConfig,
+    StreamEvent,
+};
+use anyhow::Result;
+use futures::StreamExt;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::time::Instant;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+use tracing::debug;
+
+#[cfg(test)]
+mod tests;
+
+pub struct OpenAiResponsesClient {
+    config: ProviderConfig,
+    http: reqwest::Client,
+}
+
+/// A `function_call` output item being assembled across frames. The name and
+/// call id arrive with `response.output_item.added`; the arguments stream in
+/// afterwards as deltas keyed by the item's output index.
+#[derive(Default)]
+struct PendingCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+impl OpenAiResponsesClient {
+    pub fn new(config: ProviderConfig) -> Self {
+        Self {
+            config,
+            http: reqwest::Client::new(),
+        }
+    }
+
+    fn model(&self) -> String {
+        self.config.model_name.clone().unwrap_or_default()
+    }
+
+    fn responses_url(&self) -> String {
+        let base = self.config.base_url.trim_end_matches('/');
+        // Accept a base already pointing at the endpoint so a hand-written
+        // config (the ChatGPT backend path, for instance) is not mangled.
+        if base.ends_with("/responses") {
+            return base.to_string();
+        }
+        format!("{base}/responses")
+    }
+
+    /// Conversation turns as Responses input items. Assistant turns use
+    /// `output_text`, everything else `input_text` — the API rejects the wrong
+    /// one for the role.
+    fn build_input(input: &ChatInput) -> Vec<Value> {
+        input
+            .messages
+            .iter()
+            .map(|message| {
+                let content_type = if message.role == "assistant" {
+                    "output_text"
+                } else {
+                    "input_text"
+                };
+                json!({
+                    "role": message.role,
+                    "content": [{"type": content_type, "text": message.content}],
+                })
+            })
+            .collect()
+    }
+
+    /// Tools in the Responses shape: flat, not wrapped in `{type: "function",
+    /// function: {...}}` the way Chat Completions nests them.
+    fn build_tools(input: &ChatInput) -> Option<Vec<Value>> {
+        let tools = input.tools.as_ref()?;
+        if tools.is_empty() {
+            return None;
+        }
+        Some(
+            tools
+                .iter()
+                .map(|tool| {
+                    json!({
+                        "type": "function",
+                        "name": tool.name,
+                        "description": tool.description,
+                        "parameters": tool.parameters,
+                    })
+                })
+                .collect(),
+        )
+    }
+}
+
+impl LlmProvider for OpenAiResponsesClient {
+    fn health(&self) -> Pin<Box<dyn Future<Output = Result<LlmHealth>> + Send + '_>> {
+        Box::pin(async move {
+            // `/responses` has no GET probe, so ask the models list on the same
+            // host instead of POSTing a real (billable) request.
+            let base = self.config.base_url.trim_end_matches('/');
+            let url = format!("{}/models", base.trim_end_matches("/responses"));
+            let mut request = self.http.get(&url);
+            if let Some(key) = self
+                .config
+                .api_key
+                .as_deref()
+                .filter(|value| !value.trim().is_empty())
+            {
+                request = request.bearer_auth(key);
+            }
+            let status = match request.send().await {
+                Ok(response) if response.status().is_success() => "ok".to_string(),
+                Ok(response) => format!("http_{}", response.status().as_u16()),
+                Err(e) => return Err(anyhow::anyhow!("responses health failed: {e}")),
+            };
+            Ok(LlmHealth {
+                status,
+                slots_idle: None,
+                slots_processing: None,
+            })
+        })
+    }
+
+    fn stream_completion(
+        &self,
+        input: ChatInput,
+        cancel: CancellationToken,
+    ) -> mpsc::Receiver<StreamEvent> {
+        let (tx, rx) = mpsc::channel(64);
+
+        let model = self.model();
+        let url = self.responses_url();
+        let http = self.http.clone();
+        let api_key = self.config.api_key.clone().unwrap_or_default();
+        let max_tokens = input.max_tokens.or(self.config.max_tokens);
+        let temperature = input.temperature.unwrap_or(self.config.temperature);
+        // Per-turn wins over the model-wide setting (see ChatInput).
+        let effort = input
+            .reasoning_effort
+            .clone()
+            .filter(|effort| !effort.trim().is_empty())
+            .or_else(|| self.config.reasoning_effort.clone());
+
+        tokio::spawn(async move {
+            let start = Instant::now();
+            let mut body = json!({
+                "model": model,
+                "input": Self::build_input(&input),
+                "stream": true,
+                // Blazer keeps the transcript itself; letting the server also
+                // retain it would fork the source of truth and leave data behind
+                // on someone else's account.
+                "store": false,
+            });
+            if !input.system.trim().is_empty() {
+                body["instructions"] = json!(input.system);
+            }
+            if let Some(max) = max_tokens {
+                body["max_output_tokens"] = json!(max);
+            }
+            if let Some(tools) = Self::build_tools(&input) {
+                body["tools"] = json!(tools);
+                if let Some(choice) = input.tool_choice.clone() {
+                    body["tool_choice"] = choice;
+                }
+            }
+            // Reasoning models reject `temperature`; only send it when the
+            // request isn't a reasoning one.
+            match effort.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
+                Some(level) if level != "none" => {
+                    body["reasoning"] = json!({
+                        // Without a summary the reasoning is billed and never
+                        // shown — the same trap as Anthropic's `display`.
+                        "effort": level,
+                        "summary": "auto",
+                    });
+                }
+                _ => {
+                    body["temperature"] = json!(temperature);
+                }
+            }
+
+            let mut request = http.post(&url).json(&body);
+            if !api_key.trim().is_empty() {
+                request = request.bearer_auth(&api_key);
+            }
+
+            let response = match request.send().await {
+                Ok(response) => response,
+                Err(e) => {
+                    let _ = tx
+                        .send(StreamEvent::Error {
+                            message: format!("responses request failed: {e}"),
+                        })
+                        .await;
+                    return;
+                }
+            };
+            if !response.status().is_success() {
+                let status = response.status().as_u16();
+                let detail = response.text().await.unwrap_or_default();
+                let _ = tx
+                    .send(StreamEvent::Error {
+                        message: format!(
+                            "responses http {status}: {}",
+                            detail.chars().take(500).collect::<String>()
+                        ),
+                    })
+                    .await;
+                return;
+            }
+
+            let mut stream = response.bytes_stream();
+            let mut buf = String::new();
+            let mut byte_carry: Vec<u8> = Vec::new();
+            let mut reasoning_open = false;
+            let mut calls: BTreeMap<u64, PendingCall> = BTreeMap::new();
+            let mut tok_pred = 0usize;
+            let mut tok_eval = 0usize;
+            let mut finish_reason: Option<String> = None;
+            let mut done = false;
+
+            'outer: loop {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        debug!("responses: cancelled");
+                        break;
+                    }
+                    item = stream.next() => match item {
+                        Some(Ok(bytes)) => {
+                            push_utf8_streaming(&mut byte_carry, &bytes, &mut buf);
+                            while let Some(nl) = buf.find('\n') {
+                                let line = buf[..nl].trim_end_matches('\r').to_string();
+                                buf = buf[nl + 1..].to_string();
+                                if !line.starts_with("data:") {
+                                    continue;
+                                }
+                                let data = line["data:".len()..].trim();
+                                if data.is_empty() || data == "[DONE]" {
+                                    continue;
+                                }
+                                let Ok(event) = serde_json::from_str::<Value>(data) else {
+                                    continue;
+                                };
+                                let Some(kind) = event.get("type").and_then(Value::as_str) else {
+                                    continue;
+                                };
+                                match kind {
+                                    "response.output_text.delta" => {
+                                        if reasoning_open {
+                                            let _ = tx.send(StreamEvent::Token { content: "</think>".into() }).await;
+                                            reasoning_open = false;
+                                        }
+                                        if let Some(delta) = event.get("delta").and_then(Value::as_str) {
+                                            if tx.send(StreamEvent::Token { content: delta.to_string() }).await.is_err() {
+                                                break 'outer;
+                                            }
+                                        }
+                                    }
+                                    // Only the summary is ever returned; the raw
+                                    // chain of thought stays server-side.
+                                    "response.reasoning_summary_text.delta" => {
+                                        if let Some(delta) = event.get("delta").and_then(Value::as_str) {
+                                            if !reasoning_open {
+                                                let _ = tx.send(StreamEvent::Token { content: "<think>".into() }).await;
+                                                reasoning_open = true;
+                                            }
+                                            let _ = tx.send(StreamEvent::Token { content: delta.to_string() }).await;
+                                        }
+                                    }
+                                    "response.output_item.added" => {
+                                        let item = event.get("item");
+                                        let is_call = item
+                                            .and_then(|i| i.get("type"))
+                                            .and_then(Value::as_str)
+                                            == Some("function_call");
+                                        if is_call {
+                                            let index = event
+                                                .get("output_index")
+                                                .and_then(Value::as_u64)
+                                                .unwrap_or(0);
+                                            let entry = calls.entry(index).or_default();
+                                            if let Some(item) = item {
+                                                if let Some(id) = item.get("call_id").and_then(Value::as_str) {
+                                                    entry.id = id.to_string();
+                                                }
+                                                if let Some(name) = item.get("name").and_then(Value::as_str) {
+                                                    entry.name = name.to_string();
+                                                }
+                                            }
+                                        }
+                                    }
+                                    "response.function_call_arguments.delta" => {
+                                        let index = event
+                                            .get("output_index")
+                                            .and_then(Value::as_u64)
+                                            .unwrap_or(0);
+                                        if let Some(delta) = event.get("delta").and_then(Value::as_str) {
+                                            calls.entry(index).or_default().arguments.push_str(delta);
+                                        }
+                                    }
+                                    "response.completed" | "response.incomplete" => {
+                                        if let Some(usage) = event
+                                            .get("response")
+                                            .and_then(|r| r.get("usage"))
+                                        {
+                                            if let Some(input_tokens) = usage.get("input_tokens").and_then(Value::as_u64) {
+                                                tok_eval = input_tokens as usize;
+                                            }
+                                            if let Some(output_tokens) = usage.get("output_tokens").and_then(Value::as_u64) {
+                                                tok_pred = output_tokens as usize;
+                                            }
+                                        }
+                                        if kind == "response.incomplete" {
+                                            finish_reason = event
+                                                .get("response")
+                                                .and_then(|r| r.get("incomplete_details"))
+                                                .and_then(|d| d.get("reason"))
+                                                .and_then(Value::as_str)
+                                                .map(str::to_string)
+                                                .or(Some("incomplete".into()));
+                                        }
+                                        done = true;
+                                        break;
+                                    }
+                                    "response.failed" | "error" => {
+                                        let message = event
+                                            .get("response")
+                                            .and_then(|r| r.get("error"))
+                                            .and_then(|e| e.get("message"))
+                                            .or_else(|| event.get("message"))
+                                            .and_then(Value::as_str)
+                                            .unwrap_or("responses stream failed");
+                                        let _ = tx.send(StreamEvent::Error { message: message.to_string() }).await;
+                                        return;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if done {
+                                break;
+                            }
+                        }
+                        Some(Err(e)) => {
+                            let _ = tx.send(StreamEvent::Error { message: format!("responses stream error: {e}") }).await;
+                            return;
+                        }
+                        None => break,
+                    }
+                }
+            }
+
+            if reasoning_open {
+                let _ = tx
+                    .send(StreamEvent::Token {
+                        content: "</think>".into(),
+                    })
+                    .await;
+            }
+
+            let tool_calls: Vec<NativeToolCall> = calls
+                .into_values()
+                .filter(|call| !call.name.is_empty())
+                .map(|call| NativeToolCall {
+                    id: call.id,
+                    name: call.name,
+                    // Keep malformed arguments as a string rather than dropping
+                    // the call: the agent surfaces the error instead of silently
+                    // losing a step.
+                    arguments: serde_json::from_str(&call.arguments)
+                        .unwrap_or(Value::String(call.arguments.clone())),
+                })
+                .collect();
+            if !tool_calls.is_empty() {
+                let _ = tx.send(StreamEvent::ToolCalls(tool_calls)).await;
+            }
+
+            let _ = tx
+                .send(StreamEvent::Done {
+                    tokens_predicted: tok_pred,
+                    tokens_evaluated: tok_eval,
+                    duration_ms: start.elapsed().as_millis() as u64,
+                    finish_reason,
+                })
+                .await;
+        });
+
+        rx
+    }
+}

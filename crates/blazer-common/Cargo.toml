@@ -22,6 +22,7 @@ dotenvy.workspace = true
 argon2.workspace = true
 jsonwebtoken.workspace = true
 sha2.workspace = true
+urlencoding = "2"
 rand.workspace = true
 # argon2 0.5 (via password-hash 0.5) needs an rng implementing rand_core
 # 0.6's traits specifically — unrelated to the workspace's own `rand`
