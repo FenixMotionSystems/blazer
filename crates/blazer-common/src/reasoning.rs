@@ -189,7 +189,7 @@ pub enum ReasoningStyle {
     Anthropic,
     /// OpenAI-compatible `reasoning_effort` string.
     OpenAi,
-    /// Google Gemini `thinkingConfig`. Deferred.
+    /// Google Gemini `thinkingConfig`.
     Gemini,
 }
 
@@ -318,7 +318,105 @@ pub fn apply_reasoning(
                 }
             }
         }
-        ReasoningStyle::Gemini => {}
+        ReasoningStyle::Gemini => {
+            let model = body
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let config = body
+                .get_mut("generationConfig")
+                .filter(|value| value.is_object());
+            let config = match config {
+                Some(config) => config,
+                None => {
+                    body["generationConfig"] = json!({});
+                    &mut body["generationConfig"]
+                }
+            };
+            if is_disabled(effort) {
+                if let Some(obj) = config.as_object_mut() {
+                    obj.remove("thinkingConfig");
+                }
+                return;
+            }
+            let Some(level) = effort.map(str::trim).filter(|level| !level.is_empty()) else {
+                return;
+            };
+            // `includeThoughts` is the same trap as Anthropic's `display` and
+            // OpenAI's `summary`: without it the thinking is billed and never
+            // returned. Google only ever sends summaries either way.
+            let mut thinking = json!({"includeThoughts": true});
+            if gemini_uses_thinking_level(&model) {
+                thinking["thinkingLevel"] = json!(gemini_thinking_level(&model, level));
+            } else {
+                thinking["thinkingBudget"] = json!(gemini_thinking_budget(&model, level));
+            }
+            config["thinkingConfig"] = thinking;
+        }
+    }
+}
+
+/// Gemini 3 replaced the token budget with named levels. Older generations
+/// still take `thinkingBudget`, so the two cannot be sent interchangeably.
+fn gemini_uses_thinking_level(model: &str) -> bool {
+    model.to_ascii_lowercase().contains("gemini-3")
+}
+
+/// Levels a Gemini 3 variant accepts, weakest first. The variants differ:
+/// flash goes down to `minimal`, pro starts at `low`, and the image models are
+/// narrower still.
+pub fn gemini_thinking_levels(model: &str) -> &'static [&'static str] {
+    let id = model.to_ascii_lowercase();
+    if !id.contains("gemini-3") {
+        return &["low", "high"];
+    }
+    if id.contains("flash-image") {
+        return &["minimal", "high"];
+    }
+    if id.contains("pro-image") {
+        return &["high"];
+    }
+    if id.contains("flash") {
+        return &["minimal", "low", "medium", "high"];
+    }
+    &["low", "medium", "high"]
+}
+
+/// Land an abstract effort on a level the variant actually accepts, clamping
+/// rather than sending one it would reject.
+fn gemini_thinking_level(model: &str, effort: &str) -> &'static str {
+    let levels = gemini_thinking_levels(model);
+    let wanted = match effort {
+        "minimal" => "minimal",
+        "low" => "low",
+        "medium" => "medium",
+        // Gemini has no rung above `high`.
+        "high" | "xhigh" | "max" => "high",
+        _ => "medium",
+    };
+    if let Some(exact) = levels.iter().find(|level| **level == wanted) {
+        return exact;
+    }
+    // Not offered by this variant: fall back to its strongest rung, since the
+    // caller asked to think more rather than less.
+    levels.last().copied().unwrap_or("high")
+}
+
+/// Token budget for pre-Gemini-3 models. 2.5-pro allows a larger ceiling than
+/// the rest, and exceeding a model's maximum is rejected.
+fn gemini_thinking_budget(model: &str, effort: &str) -> u32 {
+    let id = model.to_ascii_lowercase();
+    let max = if id.contains("2.5") && id.contains("pro") && !id.contains("flash") {
+        32_768
+    } else {
+        24_576
+    };
+    match effort {
+        "minimal" => max / 8,
+        "low" => max / 4,
+        "medium" => max / 2,
+        _ => max,
     }
 }
 
@@ -592,6 +690,95 @@ mod tests {
         let mut body = json!({"model": "gpt"});
         apply_reasoning(&mut body, style, Some("high"), &caps, Some(4096));
         assert_eq!(body["reasoning_effort"], json!("high"));
+    }
+
+    #[test]
+    fn gemini_3_uses_named_levels_and_older_models_a_token_budget() {
+        // Gemini 3 replaced the budget with levels; sending the wrong one for
+        // the generation is rejected, so they are not interchangeable.
+        let mut g3 = json!({"model": "gemini-3-pro"});
+        apply_reasoning(
+            &mut g3,
+            ReasoningStyle::Gemini,
+            Some("high"),
+            &ReasoningCaps::default(),
+            None,
+        );
+        let thinking = &g3["generationConfig"]["thinkingConfig"];
+        assert_eq!(thinking["thinkingLevel"], json!("high"));
+        assert!(thinking.get("thinkingBudget").is_none());
+        // Same trap as Anthropic's `display`: without this the thinking is
+        // billed and never returned.
+        assert_eq!(thinking["includeThoughts"], json!(true));
+
+        let mut g25 = json!({"model": "gemini-2.5-pro"});
+        apply_reasoning(
+            &mut g25,
+            ReasoningStyle::Gemini,
+            Some("max"),
+            &ReasoningCaps::default(),
+            None,
+        );
+        let older = &g25["generationConfig"]["thinkingConfig"];
+        // 2.5-pro allows a higher ceiling than the rest; exceeding a model's
+        // maximum is rejected.
+        assert_eq!(older["thinkingBudget"], json!(32_768));
+        assert!(older.get("thinkingLevel").is_none());
+    }
+
+    #[test]
+    fn gemini_levels_clamp_to_what_the_variant_accepts() {
+        // pro-image only accepts "high", so a request for "minimal" must land on
+        // something valid rather than being sent as-is and rejected.
+        assert_eq!(gemini_thinking_levels("gemini-3-pro-image"), &["high"]);
+        let mut image = json!({"model": "gemini-3-pro-image"});
+        apply_reasoning(
+            &mut image,
+            ReasoningStyle::Gemini,
+            Some("minimal"),
+            &ReasoningCaps::default(),
+            None,
+        );
+        assert_eq!(
+            image["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            json!("high")
+        );
+
+        // flash is the only variant with a "minimal" rung.
+        assert!(gemini_thinking_levels("gemini-3-flash").contains(&"minimal"));
+        assert!(!gemini_thinking_levels("gemini-3-pro").contains(&"minimal"));
+
+        // Gemini has no rung above "high": xhigh and max land there.
+        let mut pro = json!({"model": "gemini-3-pro"});
+        apply_reasoning(
+            &mut pro,
+            ReasoningStyle::Gemini,
+            Some("xhigh"),
+            &ReasoningCaps::default(),
+            None,
+        );
+        assert_eq!(
+            pro["generationConfig"]["thinkingConfig"]["thinkingLevel"],
+            json!("high")
+        );
+    }
+
+    #[test]
+    fn gemini_none_removes_thinking_and_keeps_other_generation_config() {
+        let mut body = json!({
+            "model": "gemini-3-pro",
+            "generationConfig": {"temperature": 0.4, "thinkingConfig": {"thinkingLevel": "high"}},
+        });
+        apply_reasoning(
+            &mut body,
+            ReasoningStyle::Gemini,
+            Some("none"),
+            &ReasoningCaps::default(),
+            None,
+        );
+        assert!(body["generationConfig"].get("thinkingConfig").is_none());
+        // Disabling thinking must not take the rest of the config with it.
+        assert_eq!(body["generationConfig"]["temperature"], json!(0.4));
     }
 
     #[test]
