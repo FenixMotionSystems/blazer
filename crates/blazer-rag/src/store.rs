@@ -296,7 +296,10 @@ mod tests {
 
         let evil_source = "a.md' OR '1'='1";
         let items = vec![
-            (make_chunk("alpha", evil_source, 0), vec![1.0, 0.0, 0.0, 0.0]),
+            (
+                make_chunk("alpha", evil_source, 0),
+                vec![1.0, 0.0, 0.0, 0.0],
+            ),
             (make_chunk("beta", "safe.md", 0), vec![0.0, 1.0, 0.0, 0.0]),
         ];
         store.upsert("proj", &items, 4).await.unwrap();
