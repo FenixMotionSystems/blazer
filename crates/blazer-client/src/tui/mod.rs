@@ -1861,6 +1861,24 @@ mod is_agent_busy_tests {
             "steer must preempt the queue (Interrupt priority), not wait behind it"
         );
     }
+
+    /// Characterization: the global command queue stores only a command
+    /// payload. A wake queued while another session is focused carries no
+    /// target session id, so a later consumer must infer where it belongs.
+    #[test]
+    fn queued_command_is_not_session_addressed() {
+        let app = App::default();
+        let focused_session = app.active_session_id.clone();
+        let queued = QueuedCommand::UserMessage("member completion wake".into());
+
+        app.command_queue.push(queued.clone(), CommandPriority::Normal);
+
+        assert_eq!(app.command_queue.pop(), Some(queued));
+        assert!(
+            focused_session.is_some(),
+            "the app has a focused session, but the queued command did not retain it"
+        );
+    }
 }
 
 #[cfg(test)]

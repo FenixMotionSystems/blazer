@@ -865,6 +865,32 @@ mod tests {
         assert_eq!(bare.chat_template_kwargs, None);
     }
 
+    /// Characterization: `reasoning_effort` is currently captured by the
+    /// flatten map and put in opaque extra_body, but never reaches the typed
+    /// ChatInput field. The common provider layer treats that managed key as
+    /// non-passthrough, so this path does not reliably forward effort.
+    #[test]
+    fn relay_request_does_not_forward_effort() {
+        let request: OpenAiChatRequest = serde_json::from_value(serde_json::json!({
+            "messages": [{"role": "user", "content": "hard problem"}],
+            "reasoning_effort": "max"
+        }))
+        .unwrap();
+
+        assert_eq!(request.extra["reasoning_effort"], serde_json::json!("max"));
+
+        let mut input = ChatInput::default();
+        input.extra_body = compose_extra_body(
+            &blazer_common::provider_options::JsonMap::new(),
+            request.extra,
+        );
+        assert_eq!(input.reasoning_effort, None);
+        assert_eq!(
+            input.extra_body.as_ref().unwrap()["reasoning_effort"],
+            serde_json::json!("max")
+        );
+    }
+
     #[test]
     fn apply_request_options_fills_only_supported_unset_fields() {
         let mut input = ChatInput::default();

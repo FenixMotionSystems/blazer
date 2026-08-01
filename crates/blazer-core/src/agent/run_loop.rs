@@ -1710,6 +1710,95 @@ mod native_loop_tests {
     /// (`test_support::blazer_home_guard`) — one lock for every module, so
     /// parallel tests can't race the process-global env var.
     use crate::test_support::blazer_home_guard;
+    use crate::test_support::RecordingProvider;
+
+    /// Characterization: building a fresh Agent for the same coordinator
+    /// session reuses the process-global member registry, but the active swarm
+    /// context is only held on the old Rust object and is reset to `None`.
+    #[test]
+    fn new_agent_object_reuses_registry_but_not_swarm_context() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(RecordingProvider::new("coordinator"));
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let mut first = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("characterization-coordinator".into())
+            .build(event_tx)
+            .expect("first agent builds");
+
+        first.swarm_context = Some(crate::swarm::SwarmContext {
+            coordinator_session_id: "characterization-coordinator".into(),
+            members: Vec::new(),
+        });
+        let first_registry = Arc::clone(&first.running_subagents);
+
+        let (next_event_tx, _next_event_rx) = mpsc::channel(8);
+        let second = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("characterization-coordinator".into())
+            .build(next_event_tx)
+            .expect("fresh agent builds");
+
+        assert!(Arc::ptr_eq(&first_registry, &second.running_subagents));
+        assert!(first.swarm_context.is_some());
+        assert!(
+            second.swarm_context.is_none(),
+            "swarm context is not reconstructed by AgentBuilder"
+        );
+    }
+
+    /// Characterization: the current wake path appends a textual wake to the
+    /// JSONL as a User entry and projects it into model history as role=user.
+    #[test]
+    fn textual_wake_is_projected_as_user_content() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(RecordingProvider::new("wake"));
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("characterization-wake".into())
+            .build(event_tx)
+            .expect("agent builds");
+
+        agent.append_injected_message("member completion wake".into());
+
+        let projected = agent.history.last().expect("wake reaches history");
+        assert_eq!(projected.role, "user");
+        assert_eq!(projected.content, "[Injected mid-session] member completion wake");
+
+        let entries = agent.session.load().expect("session loads");
+        assert!(entries.iter().any(|entry| matches!(
+            entry,
+            crate::session::SessionEntry::User { content, .. }
+                if content == "[Injected] member completion wake"
+        )));
+    }
+
+    /// The shared fake is deliberately exercised here so later routing tests
+    /// can rely on both halves of its contract: complete ChatInput capture and
+    /// provider-instance attribution, without an HTTP server.
+    #[tokio::test]
+    async fn recording_provider_captures_input_and_instance() {
+        let provider = RecordingProvider::new("gpt-5.6-luna-max").with_response("captured");
+        let mut stream = provider.stream_completion(
+            ChatInput {
+                messages: vec![ChatMessage::text("user", "route this")],
+                reasoning_effort: Some("max".into()),
+                ..Default::default()
+            },
+            CancellationToken::new(),
+        );
+        while stream.recv().await.is_some() {}
+
+        let calls = provider.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].provider_instance_id, "gpt-5.6-luna-max");
+        assert_eq!(calls[0].input.reasoning_effort.as_deref(), Some("max"));
+        assert_eq!(calls[0].input.messages[0].content, "route this");
+    }
 
     /// Native mode end-to-end: the model answers with a native tool call, the
     /// agent runs it through the regular pipeline (ToolRequest/ToolCompleted),

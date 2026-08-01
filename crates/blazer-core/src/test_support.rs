@@ -6,7 +6,13 @@
 //! the env var instead of racing it (each module having its own static lock was
 //! the `skills`/`run_loop` flake — the locks never mutually excluded).
 
-use std::sync::{Mutex, MutexGuard};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use blazer_common::llm::{ChatInput, LlmHealth, LlmProvider, StreamEvent};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 static BLAZER_HOME_LOCK: Mutex<()> = Mutex::new(());
 
@@ -50,4 +56,82 @@ impl Drop for BlazerHomeGuard {
 /// The single entry point every `BLAZER_HOME`-mutating test must use.
 pub(crate) fn blazer_home_guard() -> BlazerHomeGuard {
     BlazerHomeGuard::new()
+}
+
+/// One request captured by [`RecordingProvider`].  Keeping the provider
+/// instance id beside the input makes routing tests able to distinguish
+/// "the right request shape" from "the right provider object".
+#[derive(Clone, Debug)]
+pub(crate) struct RecordedProviderCall {
+    pub(crate) provider_instance_id: String,
+    pub(crate) input: ChatInput,
+}
+
+/// Network-free provider double for request-routing tests.
+///
+/// The provider records the complete `ChatInput` synchronously when a stream
+/// starts, then emits one deterministic token and `Done`.  It intentionally
+/// has no model/config resolution logic: callers choose the instance id and
+/// inspect the captured input, which keeps later routing tests focused on the
+/// runtime's selection rather than on an HTTP fixture.
+pub(crate) struct RecordingProvider {
+    pub(crate) instance_id: String,
+    pub(crate) calls: Arc<Mutex<Vec<RecordedProviderCall>>>,
+    response: String,
+}
+
+impl RecordingProvider {
+    pub(crate) fn new(instance_id: impl Into<String>) -> Self {
+        Self {
+            instance_id: instance_id.into(),
+            calls: Arc::new(Mutex::new(Vec::new())),
+            response: "recorded response".to_string(),
+        }
+    }
+
+    pub(crate) fn with_response(mut self, response: impl Into<String>) -> Self {
+        self.response = response.into();
+        self
+    }
+}
+
+impl LlmProvider for RecordingProvider {
+    fn health(&self) -> Pin<Box<dyn Future<Output = anyhow::Result<LlmHealth>> + Send + '_>> {
+        Box::pin(async {
+            Ok(LlmHealth {
+                status: "ok".to_string(),
+                slots_idle: None,
+                slots_processing: None,
+            })
+        })
+    }
+
+    fn stream_completion(
+        &self,
+        input: ChatInput,
+        _cancel: CancellationToken,
+    ) -> mpsc::Receiver<StreamEvent> {
+        self.calls
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(RecordedProviderCall {
+                provider_instance_id: self.instance_id.clone(),
+                input,
+            });
+
+        let response = self.response.clone();
+        let (tx, rx) = mpsc::channel(4);
+        tokio::spawn(async move {
+            let _ = tx.send(StreamEvent::Token { content: response }).await;
+            let _ = tx
+                .send(StreamEvent::Done {
+                    tokens_predicted: 0,
+                    tokens_evaluated: 0,
+                    duration_ms: 0,
+                    finish_reason: None,
+                })
+                .await;
+        });
+        rx
+    }
 }

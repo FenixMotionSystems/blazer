@@ -568,6 +568,25 @@ mod tests {
         assert!(reg.drain_pending_wakes().is_empty(), "drain leaves it empty");
     }
 
+    /// Characterization: pending wakes live only in the in-memory registry.
+    /// Recreating the registry (as a new process would) loses the wake because
+    /// there is no durable mailbox or startup recovery path yet.
+    #[test]
+    fn pending_wake_is_process_local() {
+        let first_process_registry = SwarmRegistry::new();
+        first_process_registry.push_pending_wake("completion-from-member".to_string());
+
+        let new_process_registry = SwarmRegistry::new();
+        assert!(
+            new_process_registry.drain_pending_wakes().is_empty(),
+            "a recreated process has no durable copy of the pending wake"
+        );
+        assert_eq!(
+            first_process_registry.drain_pending_wakes(),
+            vec!["completion-from-member"]
+        );
+    }
+
     #[test]
     fn close_all_sessions_cancels_members_across_registries() {
         // App-shutdown cleanup: every member of every session must be cancelled
