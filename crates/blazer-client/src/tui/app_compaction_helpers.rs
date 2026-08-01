@@ -172,6 +172,14 @@ impl App {
                     compacted_messages += 1;
                     rendered.push_str(&format!("ASSISTANT [{}]\n{}\n\n", ts, content));
                 }
+                SessionEntry::AgentEvent { event, ts } => {
+                    compacted_messages += 1;
+                    rendered.push_str(&format!(
+                        "AGENT_EVENT [{}]\n{}\n\n",
+                        ts,
+                        event.project_for_model()
+                    ));
+                }
                 SessionEntry::ToolCall {
                     name,
                     args,
@@ -260,6 +268,9 @@ impl App {
                     }
                     SessionEntry::Assistant { content, .. } => {
                         Some(("assistant".to_string(), content.clone()))
+                    }
+                    SessionEntry::AgentEvent { event, .. } => {
+                        Some(("user".to_string(), event.project_for_model()))
                     }
                     SessionEntry::Compaction { summary, .. } => Some((
                         "user".to_string(),

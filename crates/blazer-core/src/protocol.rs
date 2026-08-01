@@ -1,3 +1,4 @@
+use crate::swarm_event::{AgentEventEnvelope, AgentLifecycleStatus};
 use serde::{Deserialize, Serialize};
 
 /// Messages sent from host to agent
@@ -131,6 +132,14 @@ pub enum AgentMessage {
         sender_id: String,
         target_session_id: String,
         description: String,
+    },
+
+    /// Typed swarm/runtime activity for UI consumers. The envelope carries
+    /// semantic event identity and sender metadata; status is never inferred
+    /// from display text.
+    SwarmEvent {
+        event: AgentEventEnvelope,
+        status: AgentLifecycleStatus,
     },
 
     /// Automatic in-session compaction has STARTED. Surfaces show a transient
@@ -315,5 +324,43 @@ mod tests {
             }
             other => panic!("unexpected variant: {:?}", other),
         }
+    }
+
+    #[test]
+    fn typed_swarm_event_protocol_roundtrips_envelope_and_status() {
+        let event = AgentEventEnvelope {
+            version: 1,
+            event_id: crate::AgentEventId::new(),
+            swarm_id: Some(crate::SwarmId::new()),
+            from: crate::AgentEndpoint {
+                kind: crate::EndpointKind::Agent,
+                session_id: Some(crate::AgentSessionId::new()),
+                display_name: Some("member".into()),
+                role: Some("research".into()),
+            },
+            to_session_id: crate::AgentSessionId::new(),
+            kind: crate::AgentEventKind::Completion,
+            body: "done".into(),
+            description: Some("finished work".into()),
+            correlation_id: Some("corr-1".into()),
+            reason: None,
+            wake_policy: crate::WakePolicy::IfIdleStartTurn,
+            created_at: chrono::Utc::now(),
+            sequence: 3,
+        };
+        let message = AgentMessage::SwarmEvent {
+            event: event.clone(),
+            status: AgentLifecycleStatus::Idle,
+        };
+        let encoded = serde_json::to_value(&message).unwrap();
+        assert_eq!(encoded["type"], "swarm_event");
+        assert_eq!(encoded["event"]["kind"], "completion");
+        assert_eq!(encoded["status"], "idle");
+        let decoded: AgentMessage = serde_json::from_value(encoded).unwrap();
+        assert!(matches!(
+            decoded,
+            AgentMessage::SwarmEvent { event: decoded_event, status: AgentLifecycleStatus::Idle }
+                if decoded_event == event
+        ));
     }
 }

@@ -1,7 +1,10 @@
 use anyhow::Result;
+use crate::swarm_event::{AgentEventEnvelope, AgentEventId};
+use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use blazer_common::{
     ChatAttachment as ProtocolChatAttachment, ChatMessage as ProtocolChatMessage, MessageRole,
@@ -30,6 +33,13 @@ pub enum SessionEntry {
     },
     User {
         content: String,
+        ts: String,
+    },
+    /// Canonical persisted representation of swarm/runtime activity. This is
+    /// intentionally distinct from a user message even when model transport
+    /// later projects it through a user-role message.
+    AgentEvent {
+        event: AgentEventEnvelope,
         ts: String,
     },
     Assistant {
@@ -118,6 +128,7 @@ pub struct SessionStore {
     session_id: String,
     writer: Option<BufWriter<File>>,
     project_dir_hint: Option<String>,
+    recorded_event_ids: Mutex<HashSet<AgentEventId>>,
 }
 
 impl SessionStore {
@@ -157,6 +168,7 @@ impl SessionStore {
             session_id: session_id.to_string(),
             writer: None,
             project_dir_hint: project_dir.map(|p| p.to_string_lossy().to_string()),
+            recorded_event_ids: Mutex::new(HashSet::new()),
         })
     }
 
@@ -261,11 +273,21 @@ impl SessionStore {
     /// Append one entry to the session file (flushed immediately).
     /// Creates directories and session file on first call.
     pub fn append(&mut self, entry: &SessionEntry) -> anyhow::Result<()> {
+        let event_id = match entry {
+            SessionEntry::AgentEvent { event, .. } => Some(event.event_id.clone()),
+            _ => None,
+        };
         self.ensure_open()?;
         let w = self.writer.as_mut().unwrap();
         let line = serde_json::to_string(entry)?;
         writeln!(w, "{}", line)?;
         w.flush()?;
+        if let Some(event_id) = event_id {
+            self.recorded_event_ids
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .insert(event_id);
+        }
         Ok(())
     }
 
@@ -277,6 +299,7 @@ impl SessionStore {
     /// Load all entries from the session file (for resuming a session).
     pub fn load(&self) -> anyhow::Result<Vec<SessionEntry>> {
         if !self.path.exists() {
+            self.replace_recorded_event_ids(&[]);
             return Ok(Vec::new());
         }
         let reader = BufReader::new(File::open(&self.path)?);
@@ -290,7 +313,40 @@ impl SessionStore {
                 entries.push(e);
             }
         }
+        self.replace_recorded_event_ids(&entries);
         Ok(entries)
+    }
+
+    /// Returns whether the session has already incorporated this event. The
+    /// live index is rebuilt once at load and updated after durable append,
+    /// making replay checks O(1) without rescanning JSONL history.
+    pub fn contains_event_id(&self, event_id: &AgentEventId) -> bool {
+        self.recorded_event_ids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(event_id)
+    }
+
+    /// Snapshot the live event index for diagnostics and recovery code.
+    pub fn recorded_event_ids(&self) -> HashSet<AgentEventId> {
+        self.recorded_event_ids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn replace_recorded_event_ids(&self, entries: &[SessionEntry]) {
+        let ids = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                SessionEntry::AgentEvent { event, .. } => Some(event.event_id.clone()),
+                _ => None,
+            })
+            .collect();
+        *self
+            .recorded_event_ids
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = ids;
     }
 
     pub fn path(&self) -> &PathBuf {
@@ -361,6 +417,7 @@ impl SessionStore {
             w.flush()?;
         }
         std::fs::rename(&tmp, &self.path)?;
+        self.replace_recorded_event_ids(&kept);
         Ok(dropped)
     }
 
@@ -1507,6 +1564,126 @@ mod truncate_tests {
     }
 }
 
+#[cfg(test)]
+mod swarm_event_session_tests {
+    use super::*;
+    use crate::swarm_event::{AgentEndpoint, AgentEventKind, EndpointKind, WakePolicy};
+
+    fn event() -> AgentEventEnvelope {
+        AgentEventEnvelope {
+            version: 1,
+            event_id: AgentEventId::new(),
+            swarm_id: None,
+            from: AgentEndpoint {
+                kind: EndpointKind::Agent,
+                session_id: Some(crate::AgentSessionId::new()),
+                display_name: Some("member".into()),
+                role: Some("worker".into()),
+            },
+            to_session_id: crate::AgentSessionId::new(),
+            kind: AgentEventKind::Completion,
+            body: "finished".into(),
+            description: None,
+            correlation_id: None,
+            reason: None,
+            wake_policy: WakePolicy::IfIdleStartTurn,
+            created_at: chrono::Utc::now(),
+            sequence: 1,
+        }
+    }
+
+    #[test]
+    fn agent_event_is_a_distinct_jsonl_entry_and_old_entries_still_load() {
+        let event = event();
+        let entry = SessionEntry::AgentEvent {
+            event: event.clone(),
+            ts: "2026-08-02T00:00:00Z".into(),
+        };
+        let encoded = serde_json::to_value(&entry).unwrap();
+        assert_eq!(encoded["type"], "agent_event");
+        assert!(matches!(
+            serde_json::from_value::<SessionEntry>(encoded).unwrap(),
+            SessionEntry::AgentEvent { event: loaded, .. } if loaded == event
+        ));
+
+        let old: SessionEntry = serde_json::from_str(
+            r#"{"type":"user","content":"legacy","ts":"2026-08-02T00:00:00Z"}"#,
+        )
+        .unwrap();
+        assert!(matches!(old, SessionEntry::User { content, .. } if content == "legacy"));
+    }
+
+    #[test]
+    fn loading_a_session_builds_an_o1_agent_event_index() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let session_id = "typed-event-index";
+        let event = event();
+        let event_id = event.event_id.clone();
+
+        let mut writer = SessionStore::new_in_dir(dir.path(), session_id).unwrap();
+        writer
+            .append(&SessionEntry::AgentEvent {
+                event,
+                ts: "2026-08-02T00:00:00Z".into(),
+            })
+            .unwrap();
+        assert!(writer.contains_event_id(&event_id));
+
+        let loaded = SessionStore::new_in_dir(dir.path(), session_id).unwrap();
+        let entries = loaded.load().unwrap();
+        assert!(entries.iter().any(|entry| matches!(entry, SessionEntry::AgentEvent { .. })));
+        assert!(loaded.contains_event_id(&event_id));
+        assert_eq!(loaded.recorded_event_ids().len(), 1);
+    }
+
+    #[test]
+    fn completion_event_cannot_deserialize_as_a_generic_user_message() {
+        let entry = SessionEntry::AgentEvent {
+            event: event(),
+            ts: "2026-08-02T00:00:00Z".into(),
+        };
+        let json = serde_json::to_string(&entry).unwrap();
+        let parsed: SessionEntry = serde_json::from_str(&json).unwrap();
+        assert!(matches!(
+            parsed,
+            SessionEntry::AgentEvent {
+                event: AgentEventEnvelope {
+                    kind: AgentEventKind::Completion,
+                    ..
+                },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn protocol_projection_preserves_stable_event_ids() {
+        let first_event = event();
+        let second_event = event();
+        let first_id = first_event.event_id.to_string();
+        let second_id = second_event.event_id.to_string();
+        let entries = vec![
+            SessionEntry::AgentEvent {
+                event: first_event,
+                ts: "2026-08-02T00:00:00Z".into(),
+            },
+            SessionEntry::AgentEvent {
+                event: second_event,
+                ts: "2026-08-02T00:00:01Z".into(),
+            },
+        ];
+
+        let (_, first_messages) = protocol_session_from_entries("s1", entries.clone());
+        let (_, second_messages) = protocol_session_from_entries("s1", entries);
+
+        assert_eq!(first_messages[0].id, first_id);
+        assert_eq!(second_messages[0].id, first_id);
+        assert_eq!(first_messages[1].id, second_id);
+        assert_eq!(second_messages[1].id, second_id);
+        assert_ne!(first_id, second_id);
+    }
+}
+
 fn protocol_session_from_entries(
     session_id: &str,
     entries: Vec<SessionEntry>,
@@ -1718,6 +1895,24 @@ fn protocol_session_from_entries(
                         size_bytes: Some(size_bytes),
                     });
                 }
+            }
+            SessionEntry::AgentEvent { event, ts } => {
+                updated_at = parse_rfc3339_ts(&ts);
+                let role = match &event.from.kind {
+                    crate::swarm_event::EndpointKind::User => MessageRole::User,
+                    crate::swarm_event::EndpointKind::Runtime => MessageRole::System,
+                    crate::swarm_event::EndpointKind::Agent
+                    | crate::swarm_event::EndpointKind::Unknown(_) => MessageRole::Assistant,
+                };
+                messages.push(ProtocolChatMessage {
+                    id: event.event_id.to_string(),
+                    role,
+                    content: event.project_for_model(),
+                    thinking: None,
+                    tools: Vec::new(),
+                    attachments: std::mem::take(&mut pending_attachments),
+                    timestamp: updated_at,
+                });
             }
             SessionEntry::Compaction { .. } | SessionEntry::CompactionLink { .. } => {}
         }

@@ -19,6 +19,8 @@ pub mod snapshot;
 pub mod subagent;
 pub mod swarm;
 pub use swarm::*;
+pub mod swarm_event;
+pub use swarm_event::*;
 pub mod swarm_registry;
 pub use swarm_registry::{classify_message_type, MessageType};
 pub mod todo;

@@ -34,6 +34,9 @@ pub fn session_entries_to_context_pairs(entries: &[SessionEntry]) -> Vec<(String
             SessionEntry::Assistant { content, .. } => {
                 vec![("assistant".to_string(), content.clone())]
             }
+            SessionEntry::AgentEvent { event, .. } => {
+                vec![("user".to_string(), event.project_for_model())]
+            }
             SessionEntry::Compaction { summary, .. } => vec![(
                 "user".to_string(),
                 format!("[Session summary]\n{}", summary),

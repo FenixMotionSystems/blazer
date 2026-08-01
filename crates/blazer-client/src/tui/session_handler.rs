@@ -671,6 +671,27 @@ impl App {
                 }
                 self.pin_session_to_bottom_unless_reading(session_id);
             }
+            AgentMessage::SwarmEvent { event, status } => {
+                let role = match &event.from.kind {
+                    blazer_core::EndpointKind::User => MessageRole::User,
+                    blazer_core::EndpointKind::Runtime => MessageRole::System,
+                    blazer_core::EndpointKind::Agent | blazer_core::EndpointKind::Unknown(_) => {
+                        MessageRole::Assistant
+                    }
+                };
+                if let Some(s) = self.sessions.get_mut(session_id) {
+                    s.messages.push(ChatMessage {
+                        id: event.event_id.to_string(),
+                        role,
+                        content: format!("[{}]\n{}", status, event.project_for_model()),
+                        thinking: None,
+                        tools: vec![],
+                        attachments: vec![],
+                        timestamp: event.created_at.into(),
+                    });
+                }
+                self.pin_session_to_bottom_unless_reading(session_id);
+            }
             AgentMessage::AskUserQuestion {
                 question,
                 options,

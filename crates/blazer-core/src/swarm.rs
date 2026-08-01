@@ -1,6 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
+use crate::swarm_event::AgentLifecycleStatus;
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum SwarmMemberStatus {
@@ -8,6 +10,20 @@ pub enum SwarmMemberStatus {
     Done,
     Blocked,
     Crashed,
+}
+
+impl SwarmMemberStatus {
+    /// Compatibility projection for the pre-redesign in-memory status. The
+    /// operational state machine is intentionally unchanged in Task 1; new
+    /// protocol and persistence code uses the typed lifecycle vocabulary.
+    pub fn as_lifecycle_status(&self) -> AgentLifecycleStatus {
+        match self {
+            Self::Running => AgentLifecycleStatus::Running,
+            Self::Done => AgentLifecycleStatus::Idle,
+            Self::Blocked => AgentLifecycleStatus::WaitingCoordinator,
+            Self::Crashed => AgentLifecycleStatus::Crashed,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -46,5 +62,17 @@ mod tests {
         assert_eq!(back.coordinator_session_id, "coord-123");
         assert_eq!(back.members[0].session_id, "sub-456");
         assert_eq!(back.members[0].status, SwarmMemberStatus::Running);
+    }
+
+    #[test]
+    fn legacy_member_status_projects_to_typed_lifecycle_status() {
+        assert_eq!(
+            SwarmMemberStatus::Done.as_lifecycle_status(),
+            AgentLifecycleStatus::Idle
+        );
+        assert_eq!(
+            SwarmMemberStatus::Blocked.as_lifecycle_status(),
+            AgentLifecycleStatus::WaitingCoordinator
+        );
     }
 }

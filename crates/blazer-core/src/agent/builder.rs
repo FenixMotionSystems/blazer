@@ -452,6 +452,9 @@ impl AgentBuilder {
                 SessionEntry::Assistant { content, .. } => {
                     history.push(ChatMessage::text("assistant", content.clone()));
                 }
+                SessionEntry::AgentEvent { event, .. } => {
+                    history.push(ChatMessage::text("user", event.project_for_model()));
+                }
                 SessionEntry::ToolCall { name, result, .. } => {
                     history.push(ChatMessage::text(
                         "user",
