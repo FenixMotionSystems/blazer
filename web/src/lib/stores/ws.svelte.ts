@@ -415,6 +415,39 @@ interface WireChatMessage {
   timestamp: string;
 }
 
+/// Artifacts published during the turn in flight, waiting to be moved onto the
+/// turn's final assistant message when it closes.
+let _pendingArtifacts: Attachment[] = [];
+
+/// Build an attachment from an `artifact_publish` tool result. The tool returns
+/// the catalog record itself, so the UI needs nothing the server isn't already
+/// sending — which matters because the only other delivery path is the session
+/// reload, and an ephemeral chat never reloads.
+function parsePublishedArtifact(output: string | undefined): Attachment | null {
+  if (!output) return null;
+  try {
+    const record = JSON.parse(output) as Record<string, unknown>;
+    const id = record.id as string | undefined;
+    const name = record.originalName as string | undefined;
+    const relativePath = record.relativePath as string | undefined;
+    if (!id || !name) return null;
+    const mimeType = record.mimeType as string | undefined;
+    const kind = record.kind as string | undefined;
+    const sizeBytes = record.sizeBytes as number | undefined;
+    return {
+      id,
+      name,
+      type: mapWireAttachmentKind(kind ?? null, mimeType ?? null),
+      mimeType,
+      kind,
+      relativePath,
+      size: sizeBytes ? `${sizeBytes} B` : undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
 function formatClock(timestamp: string): string {
   if (!timestamp || timestamp.includes('Invalid')) return now();
   const date = new Date(timestamp);
@@ -1160,6 +1193,16 @@ function handleMessage(msg: Record<string, unknown>): void {
         tc.status = msg.error ? 'error' : 'done';
         if (msg.output) tc.output = msg.output as string;
       }
+      // Land the artifact on the message carrying the artifact_publish call
+      // right away, so cutting the turn still leaves the download reachable,
+      // and remember it so `done` can move it to the turn's final message.
+      if (tc?.name === 'artifact_publish' && !msg.error && targetMessage) {
+        const artifact = parsePublishedArtifact(msg.output as string | undefined);
+        if (artifact) {
+          targetMessage.attachments = [...(targetMessage.attachments ?? []), artifact];
+          _pendingArtifacts.push(artifact);
+        }
+      }
       break;
     }
 
@@ -1180,6 +1223,24 @@ function handleMessage(msg: Record<string, unknown>): void {
       } else {
         const last = app.messages.at(-1);
         if (last?.role === 'assistant') last.done = true;
+        // The turn closed cleanly, so its artifacts belong on the final answer
+        // rather than on the tool call that produced them. Only move them when
+        // that final message is a different one — on a cut turn there is no
+        // later message and they stay where they landed.
+        if (_pendingArtifacts.length && last?.role === 'assistant') {
+          const ids = new Set(_pendingArtifacts.map((a) => a.id));
+          for (const message of app.messages) {
+            if (message !== last && message.attachments?.length) {
+              message.attachments = message.attachments.filter((a) => !ids.has(a.id));
+            }
+          }
+          const already = new Set((last.attachments ?? []).map((a) => a.id));
+          last.attachments = [
+            ...(last.attachments ?? []),
+            ..._pendingArtifacts.filter((a) => !already.has(a.id)),
+          ];
+        }
+        _pendingArtifacts = [];
         app.isGenerating = false;
         // Auto-render: switch a non-code canvas to its rendered preview as soon as
         // generation finishes, rather than waiting for the session-naming reload

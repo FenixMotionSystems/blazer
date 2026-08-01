@@ -107,7 +107,13 @@
   // (activeProvider.activeModel), not the localized "Select a model" fallback
   // `currentModel` can show — a provider like OpenRouter hosts many models
   // with wildly different effort support, so this is looked up per model.
-  const reasoningEffortModel = $derived(isServerMode ? (activeProvider?.activeModel ?? '') : '');
+  // Follow the model the user is picking in this modal, not the one currently
+  // loaded: clicking a model and reaching for its effort otherwise showed (and
+  // saved) the ACTIVE model's effort, so you had to apply, reopen the modal and
+  // only then choose. Falls back to the active model before anything is picked.
+  const reasoningEffortModel = $derived(
+    isServerMode ? (manualModel.trim() || activeProvider?.activeModel || '') : '',
+  );
   const reasoningEffortValue = $derived(
     reasoningEffortModel ? (activeProvider?.modelReasoningEfforts?.[reasoningEffortModel] ?? '') : ''
   );

@@ -1869,9 +1869,14 @@ pub fn valid_efforts_for_provider<'a>(provider_id: &str, model: &str) -> (&'a [&
     if pid == "openrouter" {
         return (&["none", "low", "medium", "high"], "OpenRouter");
     }
-    // MiniMax — reasoning effort not documented
+    // MiniMax exposes no reasoning knob at all: the m2 line is thinking-only, so
+    // it cannot be turned off and has no tiers to pick between. Offering "none"
+    // here was backwards — it advertised the one setting the model can't honour.
+    // Empty means the UI keeps only "Auto" (use the provider's own default),
+    // which is the truth. Matches opencode `transform.ts`, which returns no
+    // reasoning options for minimax.
     if pid == "minimax" || mid.contains("minimax") {
-        return (&["none"], "MiniMax");
+        return (&[], "MiniMax");
     }
     // Anthropic
     if pid.contains("anthropic") {
@@ -1908,6 +1913,17 @@ pub fn valid_efforts_for_provider<'a>(provider_id: &str, model: &str) -> (&'a [&
 #[cfg(test)]
 mod openai_compat_tests {
     use super::*;
+
+    #[test]
+    fn thinking_only_models_offer_no_effort_levels() {
+        // MiniMax m2.x always thinks. Advertising "none" invited the user to pick
+        // a setting the model cannot honour; an empty set leaves only "Auto".
+        for model in ["minimax-m2.5", "minimax-m2.7", "opencode-go/minimax-m3"] {
+            let (efforts, label) = valid_efforts_for_provider("opencode-go", model);
+            assert!(efforts.is_empty(), "{model} should expose no effort levels");
+            assert_eq!(label, "MiniMax");
+        }
+    }
 
     #[test]
     fn gpt5_efforts_track_the_minor_version() {
