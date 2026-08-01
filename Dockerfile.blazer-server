@@ -50,6 +50,14 @@ RUN sed -i '/"desktop\/src-tauri",/d' Cargo.toml && cargo fetch
 
 COPY crates/ crates/
 COPY prompts/ prompts/
+
+# The release profile links blazer-server with fat LTO and codegen-units=1. That
+# link is single-threaded and needs roughly 10 GB free, so on a smaller box (or a
+# busy one) it gets SIGKILLed by the OOM killer with no useful error. Default
+# stays fat LTO; pass `--build-arg CARGO_PROFILE_RELEASE_LTO=thin` to trade a
+# little optimisation for a link that fits.
+ARG CARGO_PROFILE_RELEASE_LTO=true
+ENV CARGO_PROFILE_RELEASE_LTO=${CARGO_PROFILE_RELEASE_LTO}
 RUN cargo build --release -p blazer-server
 
 # ------- Web build stage -----------------------------------------------------
@@ -86,8 +94,12 @@ WORKDIR /opt/blazer
 COPY --from=builder /build/target/release/blazer-server ./bin/blazer-server
 COPY --from=web-builder /web/build ./web/build
 
-# Default config
-COPY blazer-server.toml ./config/blazer-server.toml
+# Default config. Deliberately the tracked placeholder, not the repo-root
+# `blazer-server.toml` — that one is gitignored and only exists on a machine
+# where someone ran `just setup`, so building from a clean checkout died here.
+# Production bind-mounts the real config over /opt/blazer/config read-only, so
+# what gets baked in is only the fallback.
+COPY deploy/server/blazer-server.toml ./config/blazer-server.toml
 
 # Data directories
 RUN mkdir -p \
