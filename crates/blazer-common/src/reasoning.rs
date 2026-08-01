@@ -69,6 +69,56 @@ pub fn anthropic_uses_adaptive_thinking(model: &str) -> bool {
     }
 }
 
+/// Mark the stable prefix of an Anthropic request as cacheable.
+///
+/// Anthropic caches by exact prefix in render order — tools, then system, then
+/// messages — and a breakpoint caches everything *before* it. Tools and the
+/// system prompt are what stay identical across a session's turns, so one
+/// breakpoint at the end of each covers the whole stable head while leaving the
+/// conversation itself free to grow.
+///
+/// Only two of the four allowed breakpoints are used, deliberately: the
+/// remaining two stay available for callers that want to cache further into the
+/// message history. A cache read costs about a tenth of a fresh read, so on a
+/// long session this is most of the input bill.
+///
+/// Blocks that already carry `cache_control` are left alone, and the request is
+/// unchanged when there is nothing stable to cache.
+pub fn apply_anthropic_cache_control(body: &mut Value) {
+    let ephemeral = json!({"type": "ephemeral"});
+
+    // Tools render first, so the breakpoint goes on the last one.
+    if let Some(tools) = body.get_mut("tools").and_then(Value::as_array_mut) {
+        if let Some(last) = tools.last_mut() {
+            if last.get("cache_control").is_none() {
+                last["cache_control"] = ephemeral.clone();
+            }
+        }
+    }
+
+    // `system` accepts a bare string, which has nowhere to hang a breakpoint —
+    // promote it to the block form that does.
+    match body.get("system") {
+        Some(Value::String(text)) if !text.trim().is_empty() => {
+            body["system"] = json!([{
+                "type": "text",
+                "text": text,
+                "cache_control": ephemeral,
+            }]);
+        }
+        Some(Value::Array(_)) => {
+            if let Some(blocks) = body.get_mut("system").and_then(Value::as_array_mut) {
+                if let Some(last) = blocks.last_mut() {
+                    if last.get("cache_control").is_none() {
+                        last["cache_control"] = ephemeral;
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// The llama.cpp `/props` URL for an OpenAI-compatible base.
 ///
 /// `/props` is served from the server root, but providers are configured with
@@ -542,6 +592,53 @@ mod tests {
         let mut body = json!({"model": "gpt"});
         apply_reasoning(&mut body, style, Some("high"), &caps, Some(4096));
         assert_eq!(body["reasoning_effort"], json!("high"));
+    }
+
+    #[test]
+    fn cache_control_marks_the_stable_prefix_only() {
+        // Anthropic caches by exact prefix in render order (tools, system,
+        // messages), so a breakpoint at the end of tools and of system covers
+        // everything that stays identical between turns.
+        let mut body = json!({
+            "model": "claude-opus-5",
+            "system": "you are terse",
+            "tools": [{"name": "a"}, {"name": "b"}],
+            "messages": [{"role": "user", "content": "hi"}],
+        });
+        apply_anthropic_cache_control(&mut body);
+
+        // Only the LAST tool carries it: a breakpoint caches everything before it.
+        assert!(body["tools"][0].get("cache_control").is_none());
+        assert_eq!(body["tools"][1]["cache_control"]["type"], "ephemeral");
+
+        // A bare string has nowhere to hang a breakpoint, so it is promoted.
+        assert_eq!(body["system"][0]["type"], "text");
+        assert_eq!(body["system"][0]["text"], "you are terse");
+        assert_eq!(body["system"][0]["cache_control"]["type"], "ephemeral");
+
+        // The conversation must stay uncached — it changes every turn, and a
+        // breakpoint there would pay the write cost for nothing.
+        assert!(body["messages"][0].get("cache_control").is_none());
+    }
+
+    #[test]
+    fn cache_control_leaves_existing_breakpoints_and_empty_requests_alone() {
+        // A caller that placed its own breakpoint keeps it: silently moving it
+        // would change what gets cached without saying so.
+        let mut explicit = json!({
+            "system": [{"type": "text", "text": "a", "cache_control": {"type": "ephemeral"}}],
+            "tools": [{"name": "t", "cache_control": {"type": "ephemeral"}}],
+        });
+        let before = explicit.clone();
+        apply_anthropic_cache_control(&mut explicit);
+        assert_eq!(explicit, before);
+
+        // Nothing stable to cache: the request must come out untouched rather
+        // than gaining an empty system block.
+        let mut bare = json!({"model": "claude-opus-5", "messages": []});
+        let untouched = bare.clone();
+        apply_anthropic_cache_control(&mut bare);
+        assert_eq!(bare, untouched);
     }
 
     #[test]

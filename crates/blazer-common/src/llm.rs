@@ -2241,6 +2241,16 @@ struct AnthropicUsageInfo {
     output_tokens: Option<u64>,
     #[allow(dead_code)]
     input_tokens: Option<u64>,
+    /// Prefix served from cache. Billed at roughly a tenth of a fresh read, and
+    /// reported separately from `input_tokens` — so without reading it there is
+    /// no way to tell a working cache from a silently broken one.
+    #[serde(default)]
+    cache_read_input_tokens: Option<u64>,
+    /// Prefix written into the cache this request. Costs more than a fresh read
+    /// (1.25x for the 5-minute TTL), which is what makes a cache that never gets
+    /// read a net loss rather than merely useless.
+    #[serde(default)]
+    cache_creation_input_tokens: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -2417,6 +2427,7 @@ impl LlmProvider for AnthropicCompatClient {
                     })
                     .collect::<Vec<_>>());
             }
+            crate::reasoning::apply_anthropic_cache_control(&mut body);
 
             let res: Result<(), String> = async {
                 let mut req = http
@@ -2495,7 +2506,27 @@ impl LlmProvider for AnthropicCompatClient {
                                     "message_start" => {
                                         if let Some(msg) = event.message {
                                             if let Some(u) = msg.usage {
-                                                tok_in = u.input_tokens.unwrap_or(0);
+                                                // Cached prefix is reported apart
+                                                // from input_tokens, so counting
+                                                // only the latter understates the
+                                                // context by everything the cache
+                                                // served — which on a long session
+                                                // is most of it.
+                                                let cache_read =
+                                                    u.cache_read_input_tokens.unwrap_or(0);
+                                                let cache_written =
+                                                    u.cache_creation_input_tokens.unwrap_or(0);
+                                                tok_in = u.input_tokens.unwrap_or(0)
+                                                    + cache_read
+                                                    + cache_written;
+                                                if cache_read > 0 || cache_written > 0 {
+                                                    debug!(
+                                                        cache_read,
+                                                        cache_written,
+                                                        fresh = u.input_tokens.unwrap_or(0),
+                                                        "anthropic prompt cache"
+                                                    );
+                                                }
                                             }
                                         }
                                     }
