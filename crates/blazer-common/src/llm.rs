@@ -952,7 +952,16 @@ impl Default for ProviderConfig {
 /// builders). Raw passthrough can NEVER set these — not even when the body
 /// does not have them yet — so a TOML typo can't silently rewire
 /// reasoning/thinking/cache behavior.
-const MANAGED_BODY_KEYS: [&str; 7] = [
+///
+/// `temperature` is here because **a deliberate omission is as managed as a
+/// value set**. The Responses client drops `temperature` from reasoning
+/// requests on purpose, since reasoning models reject it; without this entry,
+/// rule (c) below saw an absent key and helpfully put a raw one back, turning
+/// every reasoning turn into a 400 for anyone with `temperature` in their TOML.
+/// Nothing is lost by managing it: blazer has a first-class temperature
+/// (`ProviderConfig`/`ChatInput`), so every other client already sets the key
+/// and rule (b) was skipping the raw one regardless.
+const MANAGED_BODY_KEYS: [&str; 8] = [
     "reasoning",
     "reasoning_effort",
     "thinking",
@@ -960,6 +969,7 @@ const MANAGED_BODY_KEYS: [&str; 7] = [
     "generationConfig",
     "cache_control",
     "chat_template_kwargs",
+    "temperature",
 ];
 
 /// Merge raw passthrough params into a request body, guarded so explicit
@@ -3642,6 +3652,28 @@ mod native_tool_tests {
         );
         assert_eq!(body["temperature"], serde_json::json!(0.2));
         assert_eq!(body["model"], "m");
+    }
+
+    #[test]
+    fn merge_extra_body_respects_a_deliberate_temperature_omission() {
+        // The Responses client leaves `temperature` out of a reasoning request
+        // on purpose — the model rejects it. Raw passthrough must not undo that
+        // decision just because the key looks absent; otherwise a `temperature`
+        // in provider_options turns every reasoning turn into a 400.
+        let mut body = serde_json::json!({
+            "model": "gpt-5",
+            "reasoning": {"effort": "high", "summary": "auto"},
+        });
+        merge_extra_body(
+            &mut body,
+            Some(&serde_json::json!({"temperature": 0.7, "seed": 42})),
+        );
+        assert!(
+            body.get("temperature").is_none(),
+            "a deliberate omission must survive passthrough: {body}"
+        );
+        // Unmanaged keys still pass through in the same call.
+        assert_eq!(body["seed"], serde_json::json!(42));
     }
 
     #[test]
