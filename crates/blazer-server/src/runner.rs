@@ -11,11 +11,13 @@
 //! into the manifest, so it is never exposed to the model.
 
 use std::collections::HashMap;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
+use blazer_common::ClientSurface;
 use serde_json::{json, Value};
 
 /// A runner-backed workspace handle for the current session.
@@ -66,6 +68,75 @@ pub struct SessionBinding {
 
 fn bindings_file(dir: &Path) -> PathBuf {
     dir.join("runner-session-bindings.json")
+}
+
+/// Resolve the durable project scope of a server-side session. The runner
+/// client owns this lookup because workspace authorization is server-side; the
+/// runner itself only receives the resulting opaque token.
+pub fn project_scope_for_session(
+    config: &crate::config::Config,
+    session_id: &str,
+) -> Option<String> {
+    if session_id.trim().is_empty() {
+        return None;
+    }
+    let sessions_dir =
+        PathBuf::from(&config.storage.sessions_dir).join(ClientSurface::Web.as_str());
+    blazer_core::load_session_index_in_dir(sessions_dir)
+        .ok()?
+        .into_iter()
+        .find(|entry| entry.id == session_id)
+        .and_then(|entry| entry.project_dir)
+        .filter(|slug| crate::sync::is_safe_slug(slug))
+}
+
+/// Only persistent workspaces with an explicit scope are attachable. Legacy
+/// persistent entries without one remain on disk but are intentionally treated
+/// as unavailable rather than exposed across contexts.
+pub fn workspace_visible_to_scope(meta: &Value, owner_scope: Option<&str>) -> bool {
+    let Some(owner_scope) = owner_scope.filter(|scope| !scope.trim().is_empty()) else {
+        return false;
+    };
+    meta.get("kind").and_then(Value::as_str) == Some("persistent")
+        && meta.get("owner_scope").and_then(Value::as_str) == Some(owner_scope)
+}
+
+static ACCESS_AUDIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Append an authorization decision for a workspace operation. Audit failures
+/// are warnings: the access decision itself must not be changed by a full disk
+/// or an unavailable audit file.
+pub fn record_workspace_access(
+    worktrees_dir: &Path,
+    session_id: &str,
+    owner_scope: Option<&str>,
+    workspace_id: &str,
+    action: &str,
+    allowed: bool,
+) {
+    let _guard = ACCESS_AUDIT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let path = worktrees_dir.join("runner-workspace-access.jsonl");
+    let record = json!({
+        "ts": chrono::Utc::now().to_rfc3339(),
+        "session_id": session_id,
+        "owner_scope": owner_scope,
+        "workspace_id": workspace_id,
+        "action": action,
+        "allowed": allowed,
+    });
+    let result = (|| -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)?;
+        writeln!(file, "{record}")
+    })();
+    if let Err(error) = result {
+        tracing::warn!(path = %path.display(), %error, "failed to record runner workspace access");
+    }
 }
 
 /// Serialise access to the bindings file (read-modify-write must not interleave).
@@ -311,13 +382,19 @@ pub async fn ensure_workspace_for_session(
 
 // --- Runner client helpers for workspace_manage ------------------------------
 
-/// Create a workspace from a named template/profile and return its id.
-pub async fn create_workspace_with_profile(
+/// Create a workspace carrying an opaque scope token. The runner does not
+/// interpret this field; the server uses it later to authorize promotion and
+/// attachment.
+pub async fn create_workspace_with_profile_in_scope(
     base_url: &str,
     name: &str,
     profile: &str,
+    owner_scope: Option<&str>,
 ) -> Result<String> {
-    let body = json!({ "kind": "ephemeral", "name": name, "profile": profile });
+    let mut body = json!({ "kind": "ephemeral", "name": name, "profile": profile });
+    if let Some(owner_scope) = owner_scope {
+        body["owner_scope"] = Value::String(owner_scope.to_string());
+    }
     let client = reqwest::Client::new();
     let mut req = client
         .post(format!("{base_url}/workspaces"))
@@ -758,5 +835,38 @@ mod tests {
         // No branch → key omitted.
         let (_, b2) = super::clone_request_parts("u", "w", "r", "t", None);
         assert!(b2.get("branch").is_none());
+    }
+
+    #[test]
+    fn persistent_workspace_is_visible_and_attachable_only_in_its_scope() {
+        let workspace_a = serde_json::json!({
+            "id": "workspace-a",
+            "kind": "persistent",
+            "owner_scope": "project-a"
+        });
+        let workspace_b = serde_json::json!({
+            "id": "workspace-b",
+            "kind": "persistent",
+            "owner_scope": "project-b"
+        });
+        let legacy = serde_json::json!({
+            "id": "legacy",
+            "kind": "persistent",
+            "owner_scope": null
+        });
+
+        let visible_to_a = [workspace_a.clone(), workspace_b.clone(), legacy]
+            .into_iter()
+            .filter(|meta| workspace_visible_to_scope(meta, Some("project-a")))
+            .collect::<Vec<_>>();
+        assert_eq!(visible_to_a.len(), 1);
+        assert_eq!(visible_to_a[0]["id"], "workspace-a");
+
+        assert!(workspace_visible_to_scope(&workspace_a, Some("project-a")));
+        assert!(!workspace_visible_to_scope(&workspace_a, Some("project-b")));
+        assert!(!workspace_visible_to_scope(&workspace_a, None));
+        // The same predicate is used by attach-by-id, so project B is denied
+        // even when it knows project A's workspace id.
+        assert!(!workspace_visible_to_scope(&workspace_a, Some("project-b")));
     }
 }

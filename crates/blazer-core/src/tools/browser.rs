@@ -124,7 +124,98 @@ pub fn resolve_viewport(args: &BrowserResizeArgs) -> (u32, u32) {
     (w, h)
 }
 
-// ─── Chromium detection ───────────────────────────────────────────────────────
+// ─── Browser and driver detection ────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BrowserProtocol {
+    Cdp,
+    Bidi,
+}
+
+#[derive(Debug, Clone)]
+pub struct DetectedBrowser {
+    pub id: &'static str,
+    pub display_name: &'static str,
+    pub protocol: BrowserProtocol,
+    pub executable: Option<std::path::PathBuf>,
+    pub driver: Option<std::path::PathBuf>,
+}
+
+impl DetectedBrowser {
+    pub fn usable(&self) -> bool {
+        self.executable.is_some()
+            && (self.protocol == BrowserProtocol::Cdp || self.driver.is_some())
+    }
+}
+
+fn find_binary(env_vars: &[&str], names: &[&str]) -> Option<std::path::PathBuf> {
+    for var in env_vars {
+        if let Ok(path) = std::env::var(var) {
+            let path = std::path::PathBuf::from(path);
+            if path.is_file() {
+                return Some(path);
+            }
+        }
+    }
+    names.iter().find_map(|name| which::which(name).ok())
+}
+
+fn find_firefox_binary() -> Option<std::path::PathBuf> {
+    let found = find_binary(&["FIREFOX_PATH"], &["firefox", "firefox-esr"]);
+    if found.is_some() {
+        return found;
+    }
+    #[cfg(target_os = "linux")]
+    for path in [
+        "/usr/bin/firefox",
+        "/usr/bin/firefox-esr",
+        "/snap/bin/firefox",
+    ] {
+        let path = std::path::PathBuf::from(path);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let path = std::path::PathBuf::from("/Applications/Firefox.app/Contents/MacOS/firefox");
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn find_edge_binary() -> Option<std::path::PathBuf> {
+    let found = find_binary(
+        &["EDGE_PATH", "MSEDGE_PATH"],
+        &["microsoft-edge", "microsoft-edge-stable", "msedge"],
+    );
+    if found.is_some() {
+        return found;
+    }
+    #[cfg(target_os = "linux")]
+    for path in ["/usr/bin/microsoft-edge", "/usr/bin/microsoft-edge-stable"] {
+        let path = std::path::PathBuf::from(path);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let path = std::path::PathBuf::from(
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        );
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn find_driver(env_vars: &[&str], names: &[&str]) -> Option<std::path::PathBuf> {
+    find_binary(env_vars, names)
+}
 
 pub fn find_chromium_binary() -> Option<std::path::PathBuf> {
     // 1. Environment variables
@@ -143,12 +234,6 @@ pub fn find_chromium_binary() -> Option<std::path::PathBuf> {
         "chromium-browser",
         "google-chrome",
         "google-chrome-stable",
-        "brave-browser",
-        "microsoft-edge",
-        "opera",
-        "opera-stable",
-        "vivaldi",
-        "vivaldi-stable",
     ];
     for name in &names {
         if let Ok(p) = which::which(name) {
@@ -166,9 +251,6 @@ pub fn find_chromium_binary() -> Option<std::path::PathBuf> {
             "/usr/bin/google-chrome-stable",
             "/usr/local/bin/chromium",
             "/snap/bin/chromium",
-            "/usr/bin/opera",
-            "/usr/bin/vivaldi",
-            "/usr/bin/vivaldi-stable",
         ];
         for c in &candidates {
             let p = std::path::PathBuf::from(c);
@@ -196,13 +278,9 @@ pub fn find_chromium_binary() -> Option<std::path::PathBuf> {
     {
         let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
         let pf = std::env::var("PROGRAMFILES").unwrap_or_default();
-        let pf86 = std::env::var("PROGRAMFILES(X86)").unwrap_or_default();
         let candidates = [
             format!(r"{}\Google\Chrome\Application\chrome.exe", local),
             format!(r"{}\Google\Chrome\Application\chrome.exe", pf),
-            format!(r"{}\Microsoft\Edge\Application\msedge.exe", pf86),
-            format!(r"{}\Programs\Opera\opera.exe", local),
-            format!(r"{}\Vivaldi\Application\vivaldi.exe", local),
         ];
         for c in &candidates {
             let p = std::path::PathBuf::from(c);
@@ -213,6 +291,158 @@ pub fn find_chromium_binary() -> Option<std::path::PathBuf> {
     }
 
     None
+}
+
+/// Detect installed browsers and the driver required by each protocol. This
+/// function performs no installation and is safe to call from error paths.
+pub fn detect_browsers() -> Vec<DetectedBrowser> {
+    let mut browsers = Vec::new();
+    if let Some(executable) = find_chromium_binary() {
+        browsers.push(DetectedBrowser {
+            id: "chromium",
+            display_name: "Chrome/Chromium",
+            protocol: BrowserProtocol::Cdp,
+            executable: Some(executable),
+            driver: None,
+        });
+    }
+
+    if let Some(executable) = find_firefox_binary() {
+        browsers.push(DetectedBrowser {
+            id: "firefox",
+            display_name: "Firefox",
+            protocol: BrowserProtocol::Bidi,
+            executable: Some(executable),
+            driver: find_driver(&["GECKODRIVER_PATH"], &["geckodriver"]),
+        });
+    }
+
+    if let Some(executable) = find_edge_binary() {
+        browsers.push(DetectedBrowser {
+            id: "edge",
+            display_name: "Microsoft Edge",
+            protocol: BrowserProtocol::Bidi,
+            executable: Some(executable),
+            driver: find_driver(&["MSEDGEDRIVER_PATH", "EDGEDRIVER_PATH"], &["msedgedriver"]),
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let safari = std::path::PathBuf::from("/Applications/Safari.app/Contents/MacOS/Safari");
+        if safari.is_file() {
+            browsers.push(DetectedBrowser {
+                id: "safari",
+                display_name: "Safari",
+                protocol: BrowserProtocol::Bidi,
+                executable: Some(safari),
+                driver: find_driver(&["SAFARIDRIVER_PATH"], &["safaridriver"]),
+            });
+        }
+    }
+
+    browsers
+}
+
+#[cfg(feature = "browser")]
+fn selected_browser_preference() -> Option<String> {
+    std::env::var("BLAZER_BROWSER")
+        .ok()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+}
+
+fn browser_driver_url(id: &str) -> &'static str {
+    match id {
+        "firefox" => "https://firefox-source-docs.mozilla.org/testing/geckodriver/",
+        "edge" => "https://learn.microsoft.com/microsoft-edge/webdriver/",
+        "safari" => "https://developer.apple.com/documentation/webkit/about_webdriver_for_safari",
+        _ => "https://developer.chrome.com/docs/chromedriver/",
+    }
+}
+
+fn browser_driver_name(id: &str) -> &'static str {
+    match id {
+        "firefox" => "geckodriver",
+        "edge" => "msedgedriver",
+        "safari" => "safaridriver",
+        _ => "ningún driver adicional (CDP)",
+    }
+}
+
+fn browser_install_hint(id: &str) -> &'static str {
+    match id {
+        "firefox" => "Instala geckodriver con tu gestor de paquetes o desde la documentación oficial y añade el binario a PATH.",
+        "edge" => "Instala msedgedriver desde la documentación oficial, usando una versión compatible con Edge, y añade el binario a PATH.",
+        "safari" => "Activa Allow Remote Automation en Safari > Develop y usa el safaridriver incluido en macOS.",
+        _ => "Instala Chrome o Chromium y deja su ejecutable disponible en PATH.",
+    }
+}
+
+pub fn missing_driver_message(browser: &DetectedBrowser) -> String {
+    format!(
+        "Se ha detectado {} en '{}', pero falta {}.\n\n{}\n\nGuía de Blazer: https://github.com/FenixMotionSystems/blazer/blob/main/docs/guides/power-users/browser-drivers.md\nDocumentación oficial: {}\n\nLa instalación no se ejecuta automáticamente: confírmala tú y vuelve a abrir el navegador.",
+        browser.display_name,
+        browser
+            .executable
+            .as_ref()
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "una ubicación desconocida".into()),
+        browser_driver_name(browser.id),
+        browser_install_hint(browser.id),
+        browser_driver_url(browser.id),
+    )
+}
+
+#[cfg(feature = "browser")]
+fn selection_error(browsers: &[DetectedBrowser]) -> anyhow::Error {
+    let options = browsers
+        .iter()
+        .map(|browser| {
+            format!(
+                "{} ({})",
+                browser.id,
+                if browser.usable() {
+                    "usable"
+                } else {
+                    "falta driver"
+                }
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    anyhow::anyhow!(
+        "Se detectaron varios navegadores: {options}. Elige explícitamente uno configurando BLAZER_BROWSER=chromium|firefox|edge|safari y vuelve a intentarlo. Blazer selecciona el protocolo correspondiente; el modelo no puede elegirlo."
+    )
+}
+
+#[cfg(feature = "browser")]
+fn select_browser() -> anyhow::Result<DetectedBrowser> {
+    let browsers = detect_browsers();
+    if let Some(preference) = selected_browser_preference() {
+        let Some(browser) = browsers.iter().find(|browser| browser.id == preference) else {
+            return Err(anyhow::anyhow!(
+                "BLAZER_BROWSER={preference} no coincide con ningún navegador detectado. Opciones detectadas: {}",
+                browsers.iter().map(|browser| browser.id).collect::<Vec<_>>().join(", ")
+            ));
+        };
+        if !browser.usable() {
+            return Err(anyhow::anyhow!(missing_driver_message(browser)));
+        }
+        return Ok(browser.clone());
+    }
+
+    match browsers.as_slice() {
+        [browser] if browser.usable() => Ok(browser.clone()),
+        [browser] => Err(anyhow::anyhow!(missing_driver_message(browser))),
+        [] => Err(anyhow::anyhow!(
+            "No se ha detectado Chrome/Chromium ni un navegador BiDi. Instala un navegador compatible y vuelve a intentarlo. Guía de Blazer: https://github.com/FenixMotionSystems/blazer/blob/main/docs/guides/power-users/browser-drivers.md"
+        )),
+        // Installed browsers are deliberately ambiguous even when one of them
+        // is missing its driver: the user must choose whether to use CDP or to
+        // install/fix the selected browser's BiDi driver.
+        _ => Err(selection_error(&browsers)),
+    }
 }
 
 // ─── Tests ────────────────────────────────────────────────────────────────────
@@ -249,6 +479,34 @@ mod tests {
         assert_eq!(args.url.as_deref(), Some("https://example.com"));
     }
 
+    #[test]
+    fn detected_bidi_browser_requires_its_driver() {
+        let browser = DetectedBrowser {
+            id: "firefox",
+            display_name: "Firefox",
+            protocol: BrowserProtocol::Bidi,
+            executable: Some("/usr/bin/firefox".into()),
+            driver: None,
+        };
+        assert!(!browser.usable());
+        let message = missing_driver_message(&browser);
+        assert!(message.contains("geckodriver"));
+        assert!(message.contains("docs/guides/power-users/browser-drivers.md"));
+        assert!(message.contains("no se ejecuta automáticamente"));
+    }
+
+    #[test]
+    fn cdp_does_not_require_a_webdriver_binary() {
+        let browser = DetectedBrowser {
+            id: "chromium",
+            display_name: "Chrome/Chromium",
+            protocol: BrowserProtocol::Cdp,
+            executable: Some("/usr/bin/chromium".into()),
+            driver: None,
+        };
+        assert!(browser.usable());
+    }
+
     #[cfg(feature = "browser")]
     #[test]
     fn render_or_spill_passes_short_and_spills_long() {
@@ -262,7 +520,10 @@ mod tests {
         let out = render_or_spill(big.clone(), 100, "snapshot");
         assert!(out.contains("read_file"), "got: {out}");
         // Huge-file path: point the model at a subagent to grep it, not a linear read.
-        assert!(out.contains("sub_agent"), "should suggest delegating huge files: {out}");
+        assert!(
+            out.contains("sub_agent"),
+            "should suggest delegating huge files: {out}"
+        );
         assert!(out.contains("5000 chars"), "should report the true total");
         // Extract the spill path and confirm it holds the whole output.
         let path = out
@@ -708,7 +969,11 @@ fn render_or_spill(text: String, max_chars: usize, label: &str) -> String {
     }
     let dir = super::bash::blazer_tmp_dir();
     let _ = std::fs::create_dir_all(&dir);
-    let path = dir.join(format!("blazer-browser-{}-{}.txt", label, uuid::Uuid::new_v4()));
+    let path = dir.join(format!(
+        "blazer-browser-{}-{}.txt",
+        label,
+        uuid::Uuid::new_v4()
+    ));
     if std::fs::write(&path, text.as_bytes()).is_ok() {
         let head = super::web::truncate_chars(text, max_chars);
         format!(
@@ -735,6 +1000,21 @@ pub async fn browser_open(
     let args: BrowserOpenArgs = serde_json::from_value(args)
         .map_err(|e| anyhow::anyhow!("Bad browser_open args: {}", e))?;
     drop(slot);
+
+    // `connect_url` is explicitly a Chrome/CDP URL supplied by the user. For a
+    // new browser, resolve the user's environment preference or autodetect a
+    // single usable browser before launching anything. The model never selects
+    // a protocol through tool arguments.
+    if args.connect_url.is_none() {
+        let selected = select_browser()?;
+        if selected.protocol == BrowserProtocol::Bidi {
+            return Err(anyhow::anyhow!(
+                "Se ha seleccionado {} con {} y su driver está disponible, pero esta sesión solo puede abrir actualmente navegadores CDP. La detección y la guía BiDi están activas; configura BLAZER_BROWSER=chromium o habilita el backend BiDi antes de reintentarlo.",
+                selected.display_name,
+                browser_driver_name(selected.id),
+            ));
+        }
+    }
 
     let sess = if let Some(ref connect_url) = args.connect_url {
         // Connect to an existing Chrome instance

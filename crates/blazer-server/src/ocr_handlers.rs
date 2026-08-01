@@ -348,45 +348,92 @@ pub(crate) async fn handle_ocr_tool(
     request: &RemoteToolExecuteRequest,
 ) -> (StatusCode, axum::Json<RemoteToolExecuteResponse>) {
     let args = &request.args;
-    let session_id = args.get("session_id").and_then(|v| v.as_str()).unwrap_or("");
-    let attachment_id = args.get("attachment_id").and_then(|v| v.as_str()).unwrap_or("");
+    let session_id = args
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let attachment_id = args
+        .get("attachment_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     if session_id.is_empty() || attachment_id.is_empty() {
-        return (StatusCode::BAD_REQUEST, axum::Json(RemoteToolExecuteResponse {
-            success: false, output: String::new(),
-            error: Some("ocr needs session_id and attachment_id".to_string()),
-        }));
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(RemoteToolExecuteResponse {
+                success: false,
+                output: String::new(),
+                error: Some("ocr needs session_id and attachment_id".to_string()),
+            }),
+        );
     }
     let worktrees_dir = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
-    let record = match crate::files::load_session_file(&worktrees_dir, session_id, attachment_id).await {
-        Ok(r) => r,
-        Err(e) => return (StatusCode::NOT_FOUND, axum::Json(RemoteToolExecuteResponse {
-            success: false, output: String::new(), error: Some(format!("attachment not found: {e}")),
-        })),
-    };
+    let record =
+        match crate::files::load_session_file(&worktrees_dir, session_id, attachment_id).await {
+            Ok(r) => r,
+            Err(e) => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    axum::Json(RemoteToolExecuteResponse {
+                        success: false,
+                        output: String::new(),
+                        error: Some(format!("attachment not found: {e}")),
+                    }),
+                )
+            }
+        };
     let bytes = match std::fs::read(&record.absolute_path) {
         Ok(b) => b,
-        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(RemoteToolExecuteResponse {
-            success: false, output: String::new(), error: Some(format!("cannot read attachment: {e}")),
-        })),
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(RemoteToolExecuteResponse {
+                    success: false,
+                    output: String::new(),
+                    error: Some(format!("cannot read attachment: {e}")),
+                }),
+            )
+        }
     };
     let (staged, url) = match crate::stage_pdf_for_glmocr(&bytes).await {
         Ok(pair) => pair,
-        Err(e) => return (StatusCode::BAD_GATEWAY, axum::Json(RemoteToolExecuteResponse {
-            success: false, output: String::new(), error: Some(format!("could not stage for OCR: {e}")),
-        })),
+        Err(e) => {
+            return (
+                StatusCode::BAD_GATEWAY,
+                axum::Json(RemoteToolExecuteResponse {
+                    success: false,
+                    output: String::new(),
+                    error: Some(format!("could not stage for OCR: {e}")),
+                }),
+            )
+        }
     };
     let result = crate::glmocr_parse(vec![url]).await;
     let _ = tokio::fs::remove_file(&staged).await;
     match result {
-        Ok(ocr) if !ocr.markdown_result.trim().is_empty() => (StatusCode::OK, axum::Json(RemoteToolExecuteResponse {
-            success: true, output: ocr.markdown_result.trim().to_string(), error: None,
-        })),
-        Ok(_) => (StatusCode::UNPROCESSABLE_ENTITY, axum::Json(RemoteToolExecuteResponse {
-            success: false, output: String::new(), error: Some("OCR returned an empty result".to_string()),
-        })),
-        Err(e) => (StatusCode::BAD_GATEWAY, axum::Json(RemoteToolExecuteResponse {
-            success: false, output: String::new(), error: Some(format!("OCR failed: {e}")),
-        })),
+        Ok(ocr) if !ocr.markdown_result.trim().is_empty() => (
+            StatusCode::OK,
+            axum::Json(RemoteToolExecuteResponse {
+                success: true,
+                output: ocr.markdown_result.trim().to_string(),
+                error: None,
+            }),
+        ),
+        Ok(_) => (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            axum::Json(RemoteToolExecuteResponse {
+                success: false,
+                output: String::new(),
+                error: Some("OCR returned an empty result".to_string()),
+            }),
+        ),
+        Err(e) => (
+            StatusCode::BAD_GATEWAY,
+            axum::Json(RemoteToolExecuteResponse {
+                success: false,
+                output: String::new(),
+                error: Some(format!("OCR failed: {e}")),
+            }),
+        ),
     }
 }
 
@@ -416,7 +463,10 @@ fn safe_pdf_name(original: &str, fallback_id: &str) -> String {
             .chars()
             .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
             .collect();
-        format!("render-src-{}.pdf", if id.is_empty() { "attachment" } else { &id })
+        format!(
+            "render-src-{}.pdf",
+            if id.is_empty() { "attachment" } else { &id }
+        )
     } else {
         cleaned
     };
@@ -453,7 +503,10 @@ pub(crate) async fn handle_render_pdf_pages_tool(
     }
 
     let args = &request.args;
-    let session_id = args.get("session_id").and_then(|v| v.as_str()).unwrap_or("");
+    let session_id = args
+        .get("session_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     let attachment_id = args
         .get("attachment_id")
         .and_then(|v| v.as_str())
@@ -493,9 +546,7 @@ pub(crate) async fn handle_render_pdf_pages_tool(
     let record =
         match crate::files::load_session_file(&worktrees_dir, session_id, attachment_id).await {
             Ok(r) => r,
-            Err(e) => {
-                return fail(StatusCode::NOT_FOUND, format!("attachment not found: {e}"))
-            }
+            Err(e) => return fail(StatusCode::NOT_FOUND, format!("attachment not found: {e}")),
         };
 
     let looks_pdf = record.original_name.to_ascii_lowercase().ends_with(".pdf")
@@ -518,12 +569,9 @@ pub(crate) async fn handle_render_pdf_pages_tool(
     };
 
     // 1) Push the PDF into the runner workspace (lands at attachments/<safe_name>).
-    if let Err(e) = crate::runner::put_attachment(
-        &ws,
-        std::path::Path::new(&record.absolute_path),
-        &safe_name,
-    )
-    .await
+    if let Err(e) =
+        crate::runner::put_attachment(&ws, std::path::Path::new(&record.absolute_path), &safe_name)
+            .await
     {
         return fail(
             StatusCode::BAD_GATEWAY,
@@ -798,6 +846,7 @@ pub(crate) async fn handle_workspace_manage_tool(
         );
     }
     let dir = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
+    let owner_scope = crate::runner::project_scope_for_session(&state.config, session_id);
 
     match action {
         "list" => {
@@ -810,7 +859,7 @@ pub(crate) async fn handle_workspace_manage_tool(
 
             let attachable: Vec<serde_json::Value> = workspaces
                 .iter()
-                .filter(|ws| ws.get("kind").and_then(|k| k.as_str()) == Some("persistent"))
+                .filter(|ws| crate::runner::workspace_visible_to_scope(ws, owner_scope.as_deref()))
                 .map(|ws| {
                     let id = ws.get("id").and_then(|v| v.as_str()).unwrap_or("");
                     let others: Vec<String> = users
@@ -870,9 +919,24 @@ pub(crate) async fn handle_workspace_manage_tool(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .unwrap_or(session_id);
-                match crate::runner::create_workspace_with_profile(base_url, name, template).await {
+                match crate::runner::create_workspace_with_profile_in_scope(
+                    base_url,
+                    name,
+                    template,
+                    owner_scope.as_deref(),
+                )
+                .await
+                {
                     Ok(new_id) => {
                         crate::runner::attach_session(&dir, session_id, &new_id);
+                        crate::runner::record_workspace_access(
+                            &dir,
+                            session_id,
+                            owner_scope.as_deref(),
+                            &new_id,
+                            "create_attach",
+                            true,
+                        );
                         ok(format!(
                             "Created a '{template}' workspace ({new_id}) and attached the session to it. It becomes active on your next turn. Promote it with workspace_persist if you want to keep/share it."
                         ))
@@ -883,10 +947,34 @@ pub(crate) async fn handle_workspace_manage_tool(
                     ),
                 }
             } else if let Some(workspace_id) = workspace_id {
-                if !crate::runner::workspace_is_live(base_url, workspace_id).await {
+                let (workspaces, _) = match crate::runner::list_runner_workspaces(base_url).await {
+                    Ok(pair) => pair,
+                    Err(e) => return fail(StatusCode::BAD_GATEWAY, e.to_string()),
+                };
+                let meta = workspaces
+                    .iter()
+                    .find(|ws| ws.get("id").and_then(|id| id.as_str()) == Some(workspace_id));
+                let allowed = meta
+                    .map(|ws| crate::runner::workspace_visible_to_scope(ws, owner_scope.as_deref()))
+                    .unwrap_or(false);
+                crate::runner::record_workspace_access(
+                    &dir,
+                    session_id,
+                    owner_scope.as_deref(),
+                    workspace_id,
+                    "attach",
+                    allowed,
+                );
+                if meta.is_none() {
                     return fail(
                         StatusCode::NOT_FOUND,
                         format!("workspace '{workspace_id}' was not found on the runner"),
+                    );
+                }
+                if !allowed {
+                    return fail(
+                        StatusCode::FORBIDDEN,
+                        format!("workspace '{workspace_id}' is not available from this project"),
                     );
                 }
                 let others: usize = crate::runner::active_users(&dir)
@@ -920,10 +1008,11 @@ pub(crate) async fn handle_workspace_manage_tool(
                         "Reset to the session's basic workspace ({home}); active next turn."
                     ))
                 }
-                _ => match crate::runner::create_workspace_with_profile(
+                _ => match crate::runner::create_workspace_with_profile_in_scope(
                     base_url,
                     session_id,
                     "repo_analysis",
+                    owner_scope.as_deref(),
                 )
                 .await
                 {

@@ -91,6 +91,18 @@ fn configured_mcp_servers() -> (Option<String>, Vec<String>) {
     (config_path, servers)
 }
 
+fn project_memory_dir(storage_root: &std::path::Path, slug: &str) -> PathBuf {
+    let own = storage_root.join("projects").join(slug).join("memory");
+    let marker = own.join(".bound-to");
+    if let Ok(target) = std::fs::read_to_string(marker) {
+        let target = target.trim();
+        if crate::sync::is_safe_slug(target) {
+            return storage_root.join("projects").join(target).join("memory");
+        }
+    }
+    own
+}
+
 fn mcp_autoconfig_doc_path(cwd: Option<&PathBuf>) -> Option<String> {
     let cwd = cwd?;
     ["docs/ops/MCP_AUTOCONFIG.md", "MCP_AUTOCONFIG.md"]
@@ -367,7 +379,6 @@ pub fn build_host_capabilities_manifest(
     let vision_backend = &routes.vision;
     let oracle_backend = &routes.oracle;
     let cwd = std::env::current_dir().ok();
-    let project_root = find_project_root(cwd.as_deref());
     let workspace_id = current_workspace_id();
     let (mcp_config_path, mcp_servers) = configured_mcp_servers();
     let has_mcp = !mcp_servers.is_empty();
@@ -380,15 +391,26 @@ pub fn build_host_capabilities_manifest(
             .unwrap_or_default()
             .join(&storage_root_raw)
     };
+    let is_local = is_local_client(surface);
+    let session_project_scope = if is_local {
+        None
+    } else {
+        session_id.and_then(|sid| crate::runner::project_scope_for_session(config, sid))
+    };
+    let project_root = session_project_scope
+        .as_deref()
+        .map(|slug| storage_root.join("projects").join(slug))
+        .or_else(|| find_project_root(cwd.as_deref()));
     let platform_memory = platform_memory_dir(&storage_root, surface.as_str());
     let global_memory = global_memory_dir(&storage_root);
     let bubblewrap_available = bubblewrap_available();
     let server_platform = std::env::consts::OS;
-    let is_local = is_local_client(surface);
     // For local clients (TUI/FenixPad) workspace memory is stored on the client
     // machine alongside sessions: ~/.blazer/workspaces/{id}/memory/.
     // Server-managed surfaces (web, blazer-remote) use server storage.
-    let workspace_memory = if is_local {
+    let workspace_memory = if let Some(slug) = session_project_scope.as_deref() {
+        project_memory_dir(&storage_root, slug)
+    } else if is_local {
         dirs::home_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join(".blazer")
@@ -422,7 +444,8 @@ pub fn build_host_capabilities_manifest(
             "surface": surface.as_str(),
             "workspaceId": workspace_id,
             "sessionId": session_id,
-            "projectRoot": project_root.as_ref().map(|p| p.display().to_string()),
+                "projectRoot": project_root.as_ref().map(|p| p.display().to_string()),
+                "projectScope": session_project_scope.clone(),
             "sessionStoredLocally": true,
             "localSessionDir": local_session_hint,
             "memoryDir": workspace_memory.display().to_string(),
@@ -435,6 +458,7 @@ pub fn build_host_capabilities_manifest(
                 "workspaceId": workspace_id,
                 "sessionId": sid,
                 "sessionBound": true,
+                "projectScope": session_project_scope.clone(),
                 "workspaceRoot": workspace_root_dir(&storage_root).display().to_string(),
                 "root": root.display().to_string(),
                 "repoDir": if restrict_web_chat {
@@ -756,11 +780,15 @@ pub fn build_host_capabilities_manifest(
                 "global": global_memory.display().to_string(),
                 "project_root": project_root.as_ref().map(|p| p.display().to_string()),
             },
-            "defaultWriteScope": match surface {
+            "defaultWriteScope": if session_project_scope.is_some() {
+                "workspace"
+            } else {
+                match surface {
                 ClientSurface::Web => "platform",
                 ClientSurface::Tauri => "platform",
                 ClientSurface::Tui | ClientSurface::FenixPad | ClientSurface::BlazerRemote => "workspace",
                 ClientSurface::Unknown => "workspace",
+                }
             },
             "availableWriteScopes": ["workspace", "platform", "global"],
             "files": memory_files,
@@ -830,6 +858,7 @@ pub fn build_host_capabilities_manifest(
             workspace.insert("runner".into(), json!({
                 "baseUrl": base_url,
                 "workspaceId": workspace_id,
+                "ownerScope": session_project_scope.clone(),
                 "isolation": "Each command runs in a bubblewrap jail that sees ONLY this workspace's dirs (repo/scratch/artifacts/logs) — never the host. Network IS available (clone, pip, npm, cargo).",
                 "layout": {
                     "repo": "git clones go here (read-write)",

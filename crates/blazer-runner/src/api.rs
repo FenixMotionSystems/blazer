@@ -19,6 +19,9 @@ pub struct CreateReq {
     pub kind: Kind,
     /// Optional workspace template id (see `GET /profiles`).
     pub profile: Option<String>,
+    /// Opaque scope token supplied by the server.
+    #[serde(default)]
+    pub owner_scope: Option<String>,
 }
 fn ephemeral() -> Kind {
     Kind::Ephemeral
@@ -56,7 +59,7 @@ pub async fn create_workspace(
             );
         }
     }
-    match store.create(req.name, req.kind, req.profile) {
+    match store.create_with_scope(req.name, req.kind, req.profile, req.owner_scope) {
         Ok(meta) => (StatusCode::OK, Json(json!(meta))),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -114,6 +117,10 @@ pub async fn get_workspace_doc(
 #[derive(Deserialize)]
 pub struct PersistReq {
     pub name: Option<String>,
+    /// Opaque scope supplied by the server. The runner stores it without
+    /// interpreting it.
+    #[serde(default)]
+    pub owner_scope: Option<String>,
 }
 
 /// Promote an ephemeral workspace to persistent (stops being garbage-collected).
@@ -122,7 +129,7 @@ pub async fn persist_workspace(
     Path(id): Path<String>,
     Json(req): Json<PersistReq>,
 ) -> impl axum::response::IntoResponse {
-    match store.promote(&id, req.name) {
+    match store.promote_with_scope(&id, req.name, req.owner_scope) {
         Ok(meta) => (StatusCode::OK, Json(json!(meta))),
         Err(e) => (StatusCode::NOT_FOUND, Json(json!({"error": e.to_string()}))),
     }

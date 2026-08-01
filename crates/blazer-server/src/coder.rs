@@ -27,6 +27,9 @@ use crate::AppState;
 pub struct CoderJob {
     pub id: String,
     pub session_id: String,
+    /// Project scope shared with the Coder job's memory and runner workspace.
+    #[serde(default)]
+    pub project_slug: Option<String>,
     pub repo: String,
     pub base_branch: String,
     pub agent_branch: String,
@@ -133,8 +136,13 @@ impl CoderManager {
             Some(j) => j,
             None => return Ok(false),
         };
-        if matches!(job.status, CoderJobStatus::Running | CoderJobStatus::Cloning) {
-            anyhow::bail!("Cannot delete a job that is currently running or cloning. Cancel it first.");
+        if matches!(
+            job.status,
+            CoderJobStatus::Running | CoderJobStatus::Cloning
+        ) {
+            anyhow::bail!(
+                "Cannot delete a job that is currently running or cloning. Cancel it first."
+            );
         }
         jobs.remove(id);
         drop(jobs);
@@ -195,6 +203,7 @@ pub async fn launch_coder_job(
     provider_override: Option<ProviderConfig>,
 ) -> Result<(String, broadcast::Receiver<String>)> {
     let job_id = uuid::Uuid::new_v4().to_string();
+    let project_slug = crate::runner::project_scope_for_session(&state.config, &session_id);
     let agent_branch = format!("blazer-auto-{}", job_id.chars().take(8).collect::<String>());
     let (progress_tx, progress_rx) = broadcast::channel::<String>(512);
 
@@ -207,6 +216,7 @@ pub async fn launch_coder_job(
     let job = CoderJob {
         id: job_id.clone(),
         session_id: session_id.clone(),
+        project_slug: project_slug.clone(),
         repo: repo.clone(),
         base_branch: base_branch.clone(),
         agent_branch: agent_branch.clone(),
@@ -232,6 +242,7 @@ pub async fn launch_coder_job(
     let state_c = Arc::clone(&state);
     let job_id_c = job_id.clone();
     let session_id_c = session_id;
+    let project_slug_c = project_slug;
     let repo_c = repo;
     let base_branch_c = base_branch;
     let agent_branch_c = agent_branch;
@@ -243,6 +254,7 @@ pub async fn launch_coder_job(
         if let Err(e) = run_coder_job_pipeline(
             state_c.clone(),
             session_id_c,
+            project_slug_c,
             job_id_c.clone(),
             repo_c,
             base_branch_c,
@@ -287,6 +299,7 @@ pub async fn launch_coder_job(
 async fn run_coder_job_pipeline(
     state: Arc<AppState>,
     session_id: String,
+    project_slug: Option<String>,
     job_id: String,
     repo: String,
     base_branch: String,
@@ -317,9 +330,14 @@ async fn run_coder_job_pipeline(
         .trim_end_matches(".git")
         .to_string();
 
-    let ws_id = crate::runner::create_workspace_with_profile(&base_url, &job_id, "repo_analysis")
-        .await
-        .context("failed to create the runner workspace")?;
+    let ws_id = crate::runner::create_workspace_with_profile_in_scope(
+        &base_url,
+        &job_id,
+        "repo_analysis",
+        project_slug.as_deref(),
+    )
+    .await
+    .context("failed to create the runner workspace")?;
 
     // Clone the base branch (auth injected in-jail, transient — see clone.rs).
     crate::runner::clone_repo_into_workspace(
@@ -454,6 +472,9 @@ async fn run_coder_job_pipeline(
             session_store_dir,
             session_id.clone(),
         )));
+    if let Some(slug) = project_slug {
+        builder = builder.project_slug(slug);
+    }
     if backend_routes
         .vision
         .config
@@ -694,6 +715,7 @@ mod tests {
         CoderJob {
             id: "job-1".into(),
             session_id: "sess-1".into(),
+            project_slug: None,
             repo: "owner/repo".into(),
             base_branch: "main".into(),
             agent_branch: "blazer-auto-x".into(),
@@ -831,7 +853,10 @@ mod tests {
         );
         let with_commits = no_pr_message(Some(3));
         assert!(with_commits.contains("3 commit(s)"), "{with_commits}");
-        assert!(!with_commits.contains("sin proponer cambios"), "{with_commits}");
+        assert!(
+            !with_commits.contains("sin proponer cambios"),
+            "{with_commits}"
+        );
     }
 
     #[test]

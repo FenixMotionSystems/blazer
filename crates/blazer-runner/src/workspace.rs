@@ -17,6 +17,10 @@ pub struct WorkspaceMeta {
     pub id: String,
     pub name: Option<String>,
     pub kind: Kind,
+    /// Opaque scope token. The runner stores and returns it without interpreting
+    /// its meaning; authorization belongs to the caller that owns the scope.
+    #[serde(default)]
+    pub owner_scope: Option<String>,
     /// Optional template this workspace was seeded from (see `profiles`).
     #[serde(default)]
     pub profile: Option<String>,
@@ -125,6 +129,17 @@ impl Store {
         kind: Kind,
         profile: Option<String>,
     ) -> Result<WorkspaceMeta> {
+        self.create_with_scope(name, kind, profile, None)
+    }
+
+    /// Create a workspace while carrying an opaque scope token.
+    pub fn create_with_scope(
+        &self,
+        name: Option<String>,
+        kind: Kind,
+        profile: Option<String>,
+        owner_scope: Option<String>,
+    ) -> Result<WorkspaceMeta> {
         let id = uuid::Uuid::new_v4().to_string();
         let base = self.ws_dir(&id);
         for sub in [
@@ -149,6 +164,7 @@ impl Store {
             id,
             name,
             kind,
+            owner_scope,
             profile,
             created_at: now.clone(),
             last_used_at: now,
@@ -261,6 +277,17 @@ impl Store {
     /// collected and (optionally) gets a friendly name. This is the mechanic
     /// behind "this throwaway workspace turned out useful — keep it".
     pub fn promote(&self, id: &str, name: Option<String>) -> Result<WorkspaceMeta> {
+        self.promote_with_scope(id, name, None)
+    }
+
+    /// Promote a workspace and optionally attach an opaque scope. The runner
+    /// deliberately does not validate or interpret this value.
+    pub fn promote_with_scope(
+        &self,
+        id: &str,
+        name: Option<String>,
+        owner_scope: Option<String>,
+    ) -> Result<WorkspaceMeta> {
         Self::ensure_valid_id(id)?;
         let mut metas = self.list()?;
         let m = metas
@@ -270,6 +297,9 @@ impl Store {
         m.kind = Kind::Persistent;
         if let Some(name) = name.map(|n| n.trim().to_string()).filter(|n| !n.is_empty()) {
             m.name = Some(name);
+        }
+        if owner_scope.is_some() {
+            m.owner_scope = owner_scope;
         }
         m.last_used_at = chrono::Utc::now().to_rfc3339();
         let updated = m.clone();
@@ -340,6 +370,33 @@ mod tests {
             .unwrap();
         assert_eq!(ws.profile.as_deref(), Some("docs"));
         assert!(dir.path().join(&ws.id).join("WORKSPACE.md").is_file());
+    }
+
+    #[test]
+    fn promotion_can_attach_an_opaque_scope_and_old_metadata_stays_legacy() {
+        let dir = tempdir().unwrap();
+        let store = Store::new(dir.path().to_path_buf());
+        let ws = store.create(None, Kind::Ephemeral, None).unwrap();
+
+        let promoted = store
+            .promote_with_scope(&ws.id, None, Some("opaque-scope-a".into()))
+            .unwrap();
+        assert_eq!(promoted.kind, Kind::Persistent);
+        assert_eq!(promoted.owner_scope.as_deref(), Some("opaque-scope-a"));
+
+        // Deserializing an index written before owner_scope existed is a
+        // backwards-compatible read; the old entry remains explicitly
+        // unscoped and therefore is not retroactively assigned.
+        let legacy: WorkspaceMeta = serde_json::from_value(serde_json::json!({
+            "id": ws.id,
+            "name": null,
+            "kind": "persistent",
+            "profile": null,
+            "created_at": "t",
+            "last_used_at": "t"
+        }))
+        .unwrap();
+        assert_eq!(legacy.owner_scope, None);
     }
 
     #[test]
@@ -443,6 +500,7 @@ mod tests {
             id: "a".into(),
             name: None,
             kind: Kind::Ephemeral,
+            owner_scope: None,
             profile: None,
             created_at: old.clone(),
             last_used_at: old.clone(),

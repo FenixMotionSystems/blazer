@@ -127,6 +127,8 @@ fn parse_workspace_manifest(manifest: Option<&str>) -> Result<WorkspaceManifest>
 pub(crate) struct RunnerRef {
     pub(crate) base_url: String,
     pub(crate) workspace_id: String,
+    /// Scope assigned by the server. It is never accepted from tool arguments.
+    pub(crate) owner_scope: Option<String>,
 }
 
 pub(crate) fn parse_runner(manifest: Option<&str>) -> Option<RunnerRef> {
@@ -145,6 +147,11 @@ pub(crate) fn parse_runner(manifest: Option<&str>) -> Option<RunnerRef> {
     Some(RunnerRef {
         base_url,
         workspace_id,
+        owner_scope: runner
+            .get("ownerScope")
+            .and_then(|v| v.as_str())
+            .map(str::to_string)
+            .filter(|s| !s.trim().is_empty()),
     })
 }
 
@@ -243,6 +250,9 @@ pub async fn persist(args: &Value, manifest: Option<&str>) -> Result<String> {
     let mut body = serde_json::json!({});
     if let Some(name) = name {
         body["name"] = Value::String(name.to_string());
+    }
+    if let Some(owner_scope) = &runner.owner_scope {
+        body["owner_scope"] = Value::String(owner_scope.clone());
     }
 
     let client = reqwest::Client::new();
@@ -378,7 +388,9 @@ pub async fn ocr(args: &Value, manifest: Option<&str>) -> Result<String> {
         .ok()
         .map(|v| v.trim().trim_end_matches('/').to_string())
         .filter(|v| !v.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("BLAZER_SERVER_URL not set — cannot reach server for ocr"))?;
+        .ok_or_else(|| {
+            anyhow::anyhow!("BLAZER_SERVER_URL not set — cannot reach server for ocr")
+        })?;
 
     let client = reqwest::Client::new();
     let body = serde_json::json!({
@@ -392,14 +404,24 @@ pub async fn ocr(args: &Value, manifest: Option<&str>) -> Result<String> {
     if let Some(token) = crate::tools::internal_server_token() {
         request = request.bearer_auth(token);
     }
-    let resp = request.send().await.context("failed to reach server for ocr")?;
+    let resp = request
+        .send()
+        .await
+        .context("failed to reach server for ocr")?;
     let status = resp.status();
     let payload: Value = resp.json().await.context("server returned non-JSON")?;
     if !status.is_success() {
-        let err = payload.get("error").and_then(|e| e.as_str()).unwrap_or("unknown server error");
+        let err = payload
+            .get("error")
+            .and_then(|e| e.as_str())
+            .unwrap_or("unknown server error");
         bail!("ocr failed: {err}");
     }
-    Ok(payload.get("output").and_then(|v| v.as_str()).unwrap_or("done").to_string())
+    Ok(payload
+        .get("output")
+        .and_then(|v| v.as_str())
+        .unwrap_or("done")
+        .to_string())
 }
 
 /// Render a page range of a PDF attachment to PNGs so a vision model can *see*
@@ -423,7 +445,9 @@ pub async fn render_pdf_pages(args: &Value, manifest: Option<&str>) -> Result<St
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("render_pdf_pages requires a pages spec, e.g. \"6-10,13\""))?;
+        .ok_or_else(|| {
+            anyhow::anyhow!("render_pdf_pages requires a pages spec, e.g. \"6-10,13\"")
+        })?;
 
     // Validate the spec (and the page cap) up front so a bad request fails fast
     // without pulling the PDF or hitting the runner. The server re-validates.

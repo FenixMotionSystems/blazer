@@ -130,7 +130,7 @@ pub static PROFILES: &[Profile] = &[
         id: "node",
         title: "Node / Bun (JS & TS)",
         description: "JavaScript and TypeScript work — run scripts, install packages, \
-                      build small projects. Prefers Bun, with Node available as a fallback.",
+                      build small codebases. Prefers Bun, with Node available as a fallback.",
         recommended_kind: "persistent",
         exec_profile: "general",
         toolchain: &["bun", "node", "npm"],
