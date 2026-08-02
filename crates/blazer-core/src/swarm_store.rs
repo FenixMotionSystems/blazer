@@ -1,14 +1,14 @@
 use crate::session::blazer_dir;
-use crate::{AgentLifecycleStatus, AgentSessionId, OwnershipGeneration, PermissionMode, SwarmId};
+use crate::{AgentLifecycleStatus, AgentSessionId, CoordinatorRequestId, OwnershipGeneration, PermissionMode, SwarmId};
 use blazer_common::llm::ToolMode;
 use chrono::{DateTime, Duration, Utc};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::fmt;
+use std::str::FromStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 pub const SWARM_STORE_SCHEMA_VERSION: u32 = 1;
@@ -16,6 +16,7 @@ pub const SWARM_RECORD_SCHEMA_VERSION: u32 = 1;
 pub const MEMBER_RECORD_SCHEMA_VERSION: u32 = 1;
 pub const AGENT_LAUNCH_SPEC_SCHEMA_VERSION: u32 = 1;
 pub const LEASE_SCHEMA_VERSION: u32 = 1;
+pub const ASK_RECORD_SCHEMA_VERSION: u32 = 1;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum SwarmStatus {
@@ -229,6 +230,60 @@ impl MemberRecord {
 }
 
 pub type PersistedMemberState = AgentLifecycleStatus;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AskStatus {
+    Open,
+    Answered,
+    Closed,
+}
+
+/// One durable child→coordinator question. Persisted so an unanswered ask
+/// survives either process restarting; the coordinator's `swarm_reply`
+/// resolves the exact request, and `swarm_close` closes the ones it owns.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PersistedAsk {
+    #[serde(default = "default_ask_schema_version")]
+    pub schema_version: u32,
+    pub request_id: CoordinatorRequestId,
+    pub child_session_id: AgentSessionId,
+    pub swarm_id: Option<SwarmId>,
+    pub coordinator_session_id: AgentSessionId,
+    pub question: String,
+    #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub allow_freeform: bool,
+    #[serde(default)]
+    pub context: Option<String>,
+    pub status: AskStatus,
+    pub created_at: DateTime<Utc>,
+    #[serde(default)]
+    pub answered_at: Option<DateTime<Utc>>,
+    #[serde(default)]
+    pub answer: Option<String>,
+    #[serde(default)]
+    pub closed_reason: Option<String>,
+}
+
+impl PersistedAsk {
+    pub fn is_open(&self) -> bool {
+        self.status == AskStatus::Open
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ResolveAskResult {
+    Resolved,
+    AlreadyResolved,
+    NotFound,
+    AlreadyClosed,
+}
+
+fn default_ask_schema_version() -> u32 {
+    ASK_RECORD_SCHEMA_VERSION
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -617,6 +672,10 @@ pub enum SwarmStoreError {
     },
     InvalidLeaseDuration,
     GenerationOverflow,
+    AskConflict {
+        request_id: String,
+        detail: String,
+    },
 }
 
 impl fmt::Display for SwarmStoreError {
@@ -656,6 +715,9 @@ impl fmt::Display for SwarmStoreError {
             Self::NotFound { kind, id } => write!(formatter, "{kind} {id} was not found"),
             Self::InvalidLeaseDuration => write!(formatter, "lease duration must be positive"),
             Self::GenerationOverflow => write!(formatter, "ownership generation overflowed"),
+            Self::AskConflict { request_id, detail } => {
+                write!(formatter, "ask {request_id}: {detail}")
+            }
         }
     }
 }
@@ -942,6 +1004,119 @@ impl SwarmStore {
         Ok(member)
     }
 
+    // ---------------------------------------------------------------------
+    // Durable child→coordinator questions
+    // ---------------------------------------------------------------------
+
+    pub fn save_ask(&self, record: &PersistedAsk) -> Result<(), SwarmStoreError> {
+        self.ensure_layout()?;
+        validate_request_id("request_id", &record.request_id)?;
+        validate_session_id("child_session_id", &record.child_session_id)?;
+        validate_session_id("coordinator_session_id", &record.coordinator_session_id)?;
+        let mut record = record.clone();
+        record.schema_version = ASK_RECORD_SCHEMA_VERSION;
+        let path = self
+            .asks_dir()
+            .join(format!("{}.json", record.request_id));
+        write_json_atomic(&path, &record)?;
+        Ok(())
+    }
+
+    pub fn get_ask(
+        &self,
+        request_id: &CoordinatorRequestId,
+    ) -> Result<Option<PersistedAsk>, SwarmStoreError> {
+        self.ensure_layout()?;
+        validate_request_id("request_id", request_id)?;
+        let path = self.asks_dir().join(format!("{request_id}.json"));
+        if !path_exists(&path)? {
+            return Ok(None);
+        }
+        let mut record: PersistedAsk =
+            self.read_record(&path, RecordKind::Asks, ASK_RECORD_SCHEMA_VERSION)?;
+        record.schema_version = ASK_RECORD_SCHEMA_VERSION;
+        Ok(Some(record))
+    }
+
+    /// Every ask a coordinator can still answer, newest first. A restarted
+    /// coordinator finds its open questions here even after the in-process
+    /// waiters are gone.
+    pub fn open_asks_for_coordinator(
+        &self,
+        coordinator_session_id: &AgentSessionId,
+    ) -> Result<Vec<PersistedAsk>, SwarmStoreError> {
+        self.ensure_layout()?;
+        let mut damaged = Vec::new();
+        let mut asks: Vec<PersistedAsk> = self.read_all(
+            RecordKind::Asks,
+            ASK_RECORD_SCHEMA_VERSION,
+            &mut damaged,
+        )?;
+        asks.retain(|ask| {
+            ask.is_open() && ask.coordinator_session_id == *coordinator_session_id
+        });
+        asks.sort_by(|left, right| right.created_at.cmp(&left.created_at));
+        Ok(asks)
+    }
+
+    /// Record the coordinator's answer for one open ask. Duplicate replies are
+    /// idempotent: the same answer re-applied is `AlreadyResolved` (not an
+    /// error); a different answer to a resolved ask is an error; a closed ask
+    /// rejects any answer.
+    pub fn resolve_ask(
+        &self,
+        request_id: &CoordinatorRequestId,
+        answer: &str,
+    ) -> Result<ResolveAskResult, SwarmStoreError> {
+        let Some(mut ask) = self.get_ask(request_id)? else {
+            return Ok(ResolveAskResult::NotFound);
+        };
+        match ask.status {
+            AskStatus::Answered => {
+                if ask.answer.as_deref() == Some(answer) {
+                    Ok(ResolveAskResult::AlreadyResolved)
+                } else {
+                    Err(SwarmStoreError::AskConflict {
+                        request_id: request_id.to_string(),
+                        detail: "ask already answered with a different answer".into(),
+                    })
+                }
+            }
+            AskStatus::Closed => Ok(ResolveAskResult::AlreadyClosed),
+            AskStatus::Open => {
+                ask.status = AskStatus::Answered;
+                ask.answer = Some(answer.to_string());
+                ask.answered_at = Some(self.clock.now());
+                self.save_ask(&ask)?;
+                Ok(ResolveAskResult::Resolved)
+            }
+        }
+    }
+
+    /// Close every open ask of one member (`swarm_close`). Returns the closed
+    /// ask records so the caller can notify their waiters and the member.
+    pub fn close_open_asks_for_child(
+        &self,
+        child_session_id: &AgentSessionId,
+        reason: &str,
+    ) -> Result<Vec<PersistedAsk>, SwarmStoreError> {
+        self.ensure_layout()?;
+        let mut damaged = Vec::new();
+        let mut asks: Vec<PersistedAsk> =
+            self.read_all(RecordKind::Asks, ASK_RECORD_SCHEMA_VERSION, &mut damaged)?;
+        let mut closed = Vec::new();
+        for ask in &mut asks {
+            if ask.child_session_id == *child_session_id && ask.is_open() {
+                ask.status = AskStatus::Closed;
+                ask.closed_reason = Some(reason.to_string());
+                ask.answered_at = Some(self.clock.now());
+                self.save_ask(ask)?;
+                closed.push(ask.clone());
+            }
+        }
+        Ok(closed)
+    }
+
     /// Take ownership of a member that nobody owns.
     ///
     /// Ownership ends when it is *released*, not when a clock runs out, so a
@@ -1173,12 +1348,13 @@ impl SwarmStore {
         let swarms = ensure_child_directory(&self.runtime_root, "swarms", &self.runtime_root)?;
         let members = ensure_child_directory(&self.runtime_root, "members", &self.runtime_root)?;
         let leases = ensure_child_directory(&self.runtime_root, "leases", &self.runtime_root)?;
+        let asks = ensure_child_directory(&self.runtime_root, "asks", &self.runtime_root)?;
         let quarantine =
             ensure_child_directory(&self.runtime_root, "quarantine", &self.runtime_root)?;
         ensure_child_directory(&quarantine, "swarms", &self.runtime_root)?;
         ensure_child_directory(&quarantine, "members", &self.runtime_root)?;
         ensure_child_directory(&quarantine, "leases", &self.runtime_root)?;
-        let _ = (swarms, members, leases);
+        let _ = (swarms, members, leases, asks);
         Ok(())
     }
 
@@ -1192,6 +1368,10 @@ impl SwarmStore {
 
     fn leases_dir(&self) -> PathBuf {
         self.runtime_root.join("leases")
+    }
+
+    fn asks_dir(&self) -> PathBuf {
+        self.runtime_root.join("asks")
     }
 
     fn quarantine_dir(&self) -> PathBuf {
@@ -1217,6 +1397,7 @@ impl SwarmStore {
             RecordKind::Swarms => self.swarms_dir(),
             RecordKind::Members => self.members_dir(),
             RecordKind::Leases => self.leases_dir(),
+            RecordKind::Asks => self.asks_dir(),
         }
     }
 
@@ -1442,6 +1623,7 @@ enum RecordKind {
     Swarms,
     Members,
     Leases,
+    Asks,
 }
 
 impl RecordKind {
@@ -1450,6 +1632,7 @@ impl RecordKind {
             Self::Swarms => "swarms",
             Self::Members => "members",
             Self::Leases => "leases",
+            Self::Asks => "asks",
         }
     }
 }
@@ -1555,6 +1738,24 @@ fn validate_member_record(record: &MemberRecord) -> Result<(), SwarmStoreError> 
 fn validate_swarm_id(field: &'static str, id: &SwarmId) -> Result<(), SwarmStoreError> {
     let parsed =
         SwarmId::from_str(id.as_str()).map_err(|_| SwarmStoreError::InvalidIdentifier {
+            field,
+            value: id.to_string(),
+        })?;
+    if parsed.as_str() != id.as_str() {
+        return Err(SwarmStoreError::InvalidIdentifier {
+            field,
+            value: id.to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_request_id(
+    field: &'static str,
+    id: &CoordinatorRequestId,
+) -> Result<(), SwarmStoreError> {
+    let parsed = CoordinatorRequestId::from_str(id.as_str())
+        .map_err(|_| SwarmStoreError::InvalidIdentifier {
             field,
             value: id.to_string(),
         })?;

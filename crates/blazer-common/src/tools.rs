@@ -128,6 +128,12 @@ pub enum ToolType {
     /// List live swarm members and their lifecycle status.
     /// Read-only; available to the swarm coordinator.
     SwarmList,
+    /// Ask the coordinator a question and block until it answers.
+    /// Only available to a member that has a coordinator.
+    SwarmAskCoordinator,
+    /// Answer one of the member coordinator questions.
+    /// Only available where the addressed request is visible.
+    SwarmReply,
     /// Agent-initiated mode transition (swarm / plan / accept_edits).
     /// Always requires user approval for swarm target.
     SwitchMode,
@@ -366,6 +372,8 @@ impl ToolType {
             Self::SwarmMessage => "swarm_message",
             Self::SwarmClose => "swarm_close",
             Self::SwarmList => "swarm_list",
+            Self::SwarmAskCoordinator => "swarm_ask_coordinator",
+            Self::SwarmReply => "swarm_reply",
             Self::SwitchMode => "switch_mode",
             Self::Lsp => "lsp",
             Self::AskUser => "ask_user",
@@ -474,6 +482,8 @@ impl ToolType {
             "swarm_message" | "SwarmMessage" => Some(Self::SwarmMessage),
             "swarm_close" | "SwarmClose" => Some(Self::SwarmClose),
             "swarm_list" | "SwarmList" => Some(Self::SwarmList),
+            "swarm_ask_coordinator" | "SwarmAskCoordinator" => Some(Self::SwarmAskCoordinator),
+            "swarm_reply" | "SwarmReply" => Some(Self::SwarmReply),
             "switch_mode" | "SwitchMode" => Some(Self::SwitchMode),
             "lsp" | "Lsp" => Some(Self::Lsp),
             "ask_user" | "AskUser" | "question" => Some(Self::AskUser),
@@ -599,6 +609,8 @@ impl ToolType {
             Self::SwarmAdd => "Add one more member to the running swarm; every living member is notified. After it returns, END YOUR TURN — you are woken when the new member reports",
             Self::SwarmMessage => "Send a message to another agent in the swarm: any teammate by their exact session id, or the COORDINATOR by its session id or just \"coordinator\"",
             Self::SwarmClose => "Close a swarm member agent, ending its session and removing it from the swarm",
+            Self::SwarmAskCoordinator => "Ask your coordinator a question and block until it answers. Use it when you need a decision, information, or permission only the coordinator has — you WAIT (without spending tokens) until it replies. Never use it to report completion; your final response is the delivery.",
+            Self::SwarmReply => "Answer one of your members' coordinator questions. The request must be an open question addressed to you; unknown, foreign, or already-closed requests are rejected. A duplicate answer to the same question is idempotent.",
             Self::SwarmList => "List the swarm's live members with their lifecycle status ([running]/[idle]/[crashed]) plus closed sub-agent sessions that can be relaunched with sub_agent_resume ([closed-resumable])",
             Self::SwitchMode => "Request a mode transition (swarm / plan / accept_edits)",
             Self::Lsp => "Query LSP for code intelligence (hover, definitions, references)",
@@ -700,6 +712,8 @@ impl ToolType {
             Self::SwarmMessage => "📡",
             Self::SwarmClose => "🛑",
             Self::SwarmList => "📋",
+            Self::SwarmAskCoordinator => "❓",
+            Self::SwarmReply => "💬",
             Self::SwitchMode => "⚙️",
             Self::Lsp => "💡",
             Self::AskUser => "💬",
@@ -877,6 +891,8 @@ impl ToolType {
                 | Self::SwarmMessage
                 | Self::SwarmClose
                 | Self::SwarmList
+                | Self::SwarmAskCoordinator
+                | Self::SwarmReply
                 | Self::SwitchMode
         )
     }
@@ -919,6 +935,8 @@ impl ToolType {
             Self::SwarmMessage,
             Self::SwarmClose,
             Self::SwarmList,
+            Self::SwarmAskCoordinator,
+            Self::SwarmReply,
             Self::SwitchMode,
             Self::Lsp,
             Self::AskUser,
@@ -1555,6 +1573,45 @@ impl ToolType {
                 "type": "object",
                 "properties": {},
                 "required": []
+            }),
+
+            Self::SwarmAskCoordinator => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "question": {
+                        "type": "string",
+                        "description": "The question only the coordinator can answer: a decision, information, or permission. The member blocks until it is answered."
+                    },
+                    "options": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "Optional suggested answers shown to the user when the coordinator escalates."
+                    },
+                    "allow_freeform": {
+                        "type": "boolean",
+                        "description": "Allow a free-form answer beyond the options (default true)."
+                    },
+                    "context": {
+                        "type": "string",
+                        "description": "Optional context that helps the coordinator answer without re-deriving it."
+                    }
+                },
+                "required": ["question"]
+            }),
+
+            Self::SwarmReply => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "request_id": {
+                        "type": "string",
+                        "description": "The coordinator_question request id from the member's ask."
+                    },
+                    "answer": {
+                        "type": "string",
+                        "description": "The answer for the member. Duplicate answers to the same request are idempotent."
+                    }
+                },
+                "required": ["request_id", "answer"]
             }),
 
             Self::SwitchMode => serde_json::json!({
@@ -2944,6 +3001,8 @@ impl ToolType {
             Self::SwarmMessage => "target_session_id: str, message: str, description: str, delivery?: message|reminder|steer, wake?: auto|never|if_idle|always",
             Self::SwarmClose => "session_id: str (or \"all\" to hard-stop the WHOLE swarm)",
             Self::SwarmList => "(no params)",
+            Self::SwarmAskCoordinator => "question: str, options?: [str], allow_freeform?: bool, context?: str",
+            Self::SwarmReply => "request_id: str, answer: str",
             Self::SwitchMode => "mode: str, reason: str",
         }
     }
@@ -3043,6 +3102,8 @@ impl ToolType {
             Self::SwarmMessage => "target_session_id: str, message: str, description: str, delivery?: message|reminder|steer, wake?: auto|never|if_idle|always",
             Self::SwarmClose => "session_id: str (or \"all\" to hard-stop the WHOLE swarm)",
             Self::SwarmList => "(no params)",
+            Self::SwarmAskCoordinator => "question: str, options?: [str], allow_freeform?: bool, context?: str — blocks until the coordinator answers",
+            Self::SwarmReply => "request_id: str, answer: str",
             Self::SwitchMode => "mode: plan|swarm|accept_edits, reason: str",
         };
         format!("{}({}) — {}", self.name(), params, self.description())

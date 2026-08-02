@@ -3738,6 +3738,14 @@ impl Agent {
         };
         // Hard-stop the WHOLE swarm in one call.
         if raw_id.trim().eq_ignore_ascii_case("all") {
+            // Resolve every open ask BEFORE the registry is emptied.
+            if let Some((hub, _)) = &self.durable_events {
+                if let Ok(store) = crate::swarm_store::SwarmStore::new(hub.runtime_root()) {
+                    for member in self.running_subagents.list() {
+                        self.resolve_pending_asks_for_close(&store, &member.session_id);
+                    }
+                }
+            }
             let closed = self.running_subagents.close_all();
             if let Some(ref mut ctx) = self.swarm_context {
                 for member in ctx.members.iter_mut() {
@@ -3750,6 +3758,11 @@ impl Agent {
             Ok(id) => id,
             Err(e) => return e,
         };
+        if let Some((hub, _)) = &self.durable_events {
+            if let Ok(store) = crate::swarm_store::SwarmStore::new(hub.runtime_root()) {
+                self.resolve_pending_asks_for_close(&store, &sid);
+            }
+        }
         // close() cancels the member's token (aborting any in-flight LLM
         // call/tool immediately) and removes it from the registry; dropping the
         // handle also drops the inject/host senders, so the live-idle loop ends.
@@ -3762,6 +3775,337 @@ impl Agent {
             }
         }
         format!("Closed member {sid} (in-flight work cancelled).")
+    }
+
+    /// Resolve every open ask of one member with a typed `Closed` resolution:
+    /// the store records it, the member's mailbox gets the `Closed` event, and
+    /// the member's blocked ask handler (same process) wakes immediately.
+    fn resolve_pending_asks_for_close(
+        &self,
+        store: &crate::swarm_store::SwarmStore,
+        member_session_id: &str,
+    ) {
+        let Ok(member_id) = member_session_id.parse::<crate::swarm_event::AgentSessionId>() else {
+            return;
+        };
+        let reason = "swarm_close";
+        let Ok(closed) = store.close_open_asks_for_child(&member_id, reason) else {
+            return;
+        };
+        for ask in closed {
+            if let Some((hub, _)) = &self.durable_events {
+                let event = crate::swarm_event::AgentEventEnvelope {
+                    version: 1,
+                    event_id: crate::swarm_event::AgentEventId::new(),
+                    swarm_id: ask.swarm_id.clone(),
+                    from: crate::swarm_event::AgentEndpoint {
+                        kind: crate::swarm_event::EndpointKind::Agent,
+                        session_id: Some(ask.coordinator_session_id.clone()),
+                        display_name: Some("coordinator".into()),
+                        role: Some("coordinate".into()),
+                    },
+                    to_session_id: member_id.clone(),
+                    kind: crate::swarm_event::AgentEventKind::Closed,
+                    body: "Your question was closed by the coordinator.".into(),
+                    description: Some(format!("reason: {reason}")),
+                    correlation_id: Some(ask.request_id.to_string()),
+                    reason: Some(crate::swarm_event::AgentStopReason {
+                        code: crate::swarm_event::AgentStopCode::SwarmClose,
+                        detail: Some("coordinator closed the member while it was waiting".into()),
+                        requested_by: crate::swarm_event::AgentEndpoint {
+                            kind: crate::swarm_event::EndpointKind::Agent,
+                            session_id: Some(ask.coordinator_session_id.clone()),
+                            display_name: None,
+                            role: None,
+                        },
+                    }),
+                    wake_policy: crate::swarm_event::WakePolicy::IfIdleStartTurn,
+                    created_at: chrono::Utc::now(),
+                    sequence: chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64,
+                };
+                let _ = hub.send_event(&event);
+            }
+            crate::swarm_runtime::AskWaiters::resolve(
+                &ask.request_id,
+                crate::swarm_runtime::AskResolution::Closed {
+                    reason: reason.to_string(),
+                },
+            );
+        }
+    }
+
+    /// `swarm_ask_coordinator`: persist a `CoordinatorQuestion`, wake the
+    /// coordinator, mark this member `WaitingCoordinator`, and block — without
+    /// spinning or spending tokens — until the coordinator replies or the
+    /// member is closed. The reply resolves the exact request.
+    async fn handle_swarm_ask_coordinator(&self, args: &serde_json::Value) -> String {
+        let Some(coordinator_id) = self.coordinator_session_id.as_deref() else {
+            return "swarm_ask_coordinator: this agent has no coordinator to ask".into();
+        };
+        let question = args
+            .get("question")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if question.is_empty() {
+            return "swarm_ask_coordinator: question is empty".into();
+        }
+        let Some((hub, _)) = &self.durable_events else {
+            return "swarm_ask_coordinator: the swarm runtime is not available (durable events are not enabled for this host)".into();
+        };
+        let store = match crate::swarm_store::SwarmStore::new(hub.runtime_root()) {
+            Ok(store) => store,
+            Err(error) => return format!("swarm_ask_coordinator: {error}"),
+        };
+        let request_id = crate::swarm_event::CoordinatorRequestId::new();
+        let member_id: crate::swarm_event::AgentSessionId =
+            match self.session.session_id().parse() {
+                Ok(id) => id,
+                Err(_) => {
+                    return "swarm_ask_coordinator: session id is not a UUID".into();
+                }
+            };
+        let coordinator_id: crate::swarm_event::AgentSessionId = match coordinator_id.parse() {
+            Ok(id) => id,
+            Err(_) => return "swarm_ask_coordinator: coordinator id is not a UUID".into(),
+        };
+        let options: Vec<String> = args
+            .get("options")
+            .and_then(|v| v.as_array())
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|item| item.as_str().map(str::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let allow_freeform = args
+            .get("allow_freeform")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let context = args
+            .get("context")
+            .and_then(|v| v.as_str())
+            .filter(|text| !text.trim().is_empty())
+            .map(str::to_string);
+
+        // Persist the ask BEFORE anything can observe the question: a crash
+        // after the mailbox event but before the record would strand a
+        // question the coordinator can still see but never resolve.
+        let ask = crate::swarm_store::PersistedAsk {
+            schema_version: crate::swarm_store::ASK_RECORD_SCHEMA_VERSION,
+            request_id: request_id.clone(),
+            child_session_id: member_id.clone(),
+            swarm_id: None,
+            coordinator_session_id: coordinator_id.clone(),
+            question: question.clone(),
+            options,
+            allow_freeform,
+            context,
+            status: crate::swarm_store::AskStatus::Open,
+            created_at: chrono::Utc::now(),
+            answered_at: None,
+            answer: None,
+            closed_reason: None,
+        };
+        if let Err(error) = store.save_ask(&ask) {
+            return format!("swarm_ask_coordinator: could not persist the question: {error}");
+        }
+
+        // The typed question wakes the coordinator even if it is idle.
+        let event = crate::swarm_event::AgentEventEnvelope {
+            version: 1,
+            event_id: crate::swarm_event::AgentEventId::new(),
+            swarm_id: None,
+            from: crate::swarm_event::AgentEndpoint {
+                kind: crate::swarm_event::EndpointKind::Agent,
+                session_id: Some(member_id.clone()),
+                display_name: Some(
+                    self.agent_definition
+                        .as_ref()
+                        .map(|definition| definition.name.clone())
+                        .unwrap_or_else(|| "member".to_string()),
+                ),
+                role: self
+                    .agent_definition
+                    .as_ref()
+                    .map(|definition| definition.name.clone()),
+            },
+            to_session_id: coordinator_id,
+            kind: crate::swarm_event::AgentEventKind::CoordinatorQuestion,
+            body: question,
+            description: Some(format!(
+                "options: {}; freeform: {allow_freeform}",
+                ask.options.join(" | ")
+            )),
+            correlation_id: Some(request_id.to_string()),
+            reason: None,
+            wake_policy: crate::swarm_event::WakePolicy::IfIdleStartTurn,
+            created_at: chrono::Utc::now(),
+            sequence: chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64,
+        };
+        if let Err(error) = hub.send_event(&event) {
+            return format!("swarm_ask_coordinator: could not deliver the question: {error}");
+        }
+
+        // Mark the member WaitingCoordinator: persisted, in the registry (via
+        // the shared peer registry), and in the legacy swarm context.
+        let _ = store.transition_member(
+            &member_id,
+            crate::swarm_event::AgentLifecycleStatus::WaitingCoordinator,
+            Some("asked the coordinator a question".into()),
+        );
+        if let Some(peer) = self.peer_registry.as_ref() {
+            peer.set_status(
+                self.session.session_id(),
+                crate::swarm_registry::MemberStatus::WaitingCoordinator,
+            );
+        }
+
+        // Wait without spinning. The resolution is in-process when the
+        // coordinator answers here; the durable reply event covers every other
+        // path (another process, a restarted coordinator).
+        let mut rx = crate::swarm_runtime::AskWaiters::register(&request_id);
+        let resolution = tokio::select! {
+            changed = rx.changed() => {
+                let _ = changed;
+                rx.borrow().clone().unwrap_or_else(|| {
+                    crate::swarm_runtime::AskResolution::Closed {
+                        reason: "the coordinator went away while the question was pending".into(),
+                    }
+                })
+            }
+            _ = self.cancel.cancelled() => crate::swarm_runtime::AskResolution::Closed {
+                reason: "the member was stopped while waiting".into(),
+            },
+        };
+
+        // Back to Running: the turn resumes (or the member is closing).
+        let _ = store.transition_member(
+            &member_id,
+            crate::swarm_event::AgentLifecycleStatus::Running,
+            Some("coordinator answered the question".into()),
+        );
+        if let Some(peer) = self.peer_registry.as_ref() {
+            peer.set_status(
+                self.session.session_id(),
+                crate::swarm_registry::MemberStatus::Running,
+            );
+        }
+
+        match resolution {
+            crate::swarm_runtime::AskResolution::Answer { answer } => serde_json::json!({
+                "status": "answered",
+                "request_id": request_id,
+                "answer": answer,
+            })
+            .to_string(),
+            crate::swarm_runtime::AskResolution::Closed { reason } => serde_json::json!({
+                "status": "closed",
+                "request_id": request_id,
+                "reason": reason,
+            })
+            .to_string(),
+        }
+    }
+
+    /// `swarm_reply`: answer one open coordinator question. Only the
+    /// coordinator named by the ask may answer it; unknown, foreign, and
+    /// already-closed requests are rejected; duplicate answers to the same
+    /// request are idempotent. The answer is durable in the child's mailbox
+    /// and wakes the child's blocked ask handler when it runs in this process.
+    async fn handle_swarm_reply(&self, args: &serde_json::Value) -> String {
+        let raw_id = match args.get("request_id").and_then(|v| v.as_str()) {
+            Some(id) if !id.trim().is_empty() => id.trim(),
+            _ => return "swarm_reply: missing request_id".to_string(),
+        };
+        let request_id: crate::swarm_event::CoordinatorRequestId = match raw_id.parse() {
+            Ok(id) => id,
+            Err(_) => return format!("swarm_reply: invalid request id {raw_id:?}"),
+        };
+        let answer = match args.get("answer").and_then(|v| v.as_str()) {
+            Some(a) if !a.trim().is_empty() => a.trim().to_string(),
+            _ => return "swarm_reply: answer is empty".to_string(),
+        };
+        let Some((hub, _)) = &self.durable_events else {
+            return "swarm_reply: the swarm runtime is not available (durable events are not enabled for this host)".into();
+        };
+        let store = match crate::swarm_store::SwarmStore::new(hub.runtime_root()) {
+            Ok(store) => store,
+            Err(error) => return format!("swarm_reply: {error}"),
+        };
+        let ask = match store.get_ask(&request_id) {
+            Ok(Some(ask)) => ask,
+            Ok(None) => return format!("swarm_reply: unknown request id {raw_id:?}"),
+            Err(error) => return format!("swarm_reply: {error}"),
+        };
+        // Visibility: only the coordinator the ask was addressed to may answer.
+        if ask.coordinator_session_id.to_string() != self.session.session_id() {
+            return format!("swarm_reply: request {raw_id} is not addressed to this coordinator");
+        }
+        match store.resolve_ask(&request_id, &answer) {
+            Ok(crate::swarm_store::ResolveAskResult::AlreadyResolved) => {
+                return "swarm_reply: duplicate answer (idempotent, nothing re-sent)".into();
+            }
+            Ok(crate::swarm_store::ResolveAskResult::AlreadyClosed) => {
+                return format!("swarm_reply: request {raw_id} was closed");
+            }
+            Ok(crate::swarm_store::ResolveAskResult::NotFound) => {
+                unreachable!("get_ask returned Some")
+            }
+            Ok(crate::swarm_store::ResolveAskResult::Resolved) => {}
+            Err(error) => return format!("swarm_reply: {error}"),
+        }
+
+        // Durable reply event into the child's mailbox, keyed by the request.
+        let event = crate::swarm_event::AgentEventEnvelope {
+            version: 1,
+            event_id: crate::swarm_event::AgentEventId::new(),
+            swarm_id: ask.swarm_id.clone(),
+            from: crate::swarm_event::AgentEndpoint {
+                kind: crate::swarm_event::EndpointKind::Agent,
+                session_id: Some(ask.coordinator_session_id.clone()),
+                display_name: Some("coordinator".into()),
+                role: Some("coordinate".into()),
+            },
+            to_session_id: ask.child_session_id.clone(),
+            kind: crate::swarm_event::AgentEventKind::CoordinatorReply,
+            body: answer.clone(),
+            description: Some("answer to your coordinator question".into()),
+            correlation_id: Some(request_id.to_string()),
+            reason: None,
+            wake_policy: crate::swarm_event::WakePolicy::IfIdleStartTurn,
+            created_at: chrono::Utc::now(),
+            sequence: chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64,
+        };
+        if let Err(error) = hub.send_event(&event) {
+            return format!("swarm_reply: could not deliver the answer: {error}");
+        }
+
+        // The child is no longer waiting.
+        let _ = store.transition_member(
+            &ask.child_session_id,
+            crate::swarm_event::AgentLifecycleStatus::Running,
+            Some("coordinator answered the question".into()),
+        );
+        self.running_subagents.set_status(
+            &ask.child_session_id.to_string(),
+            crate::swarm_registry::MemberStatus::Running,
+        );
+
+        // Wake the blocked ask handler, when it lives in this process.
+        crate::swarm_runtime::AskWaiters::resolve(
+            &request_id,
+            crate::swarm_runtime::AskResolution::Answer { answer },
+        );
+
+        serde_json::json!({
+            "status": "answered",
+            "request_id": request_id,
+            "answered": true,
+        })
+        .to_string()
     }
 
     async fn handle_swarm_list(&self, _args: &serde_json::Value) -> String {
@@ -3780,6 +4124,9 @@ impl Agent {
                     crate::swarm_registry::MemberStatus::Spawning => "[spawning]",
                     crate::swarm_registry::MemberStatus::Running => "[running]",
                     crate::swarm_registry::MemberStatus::Idle => "[idle]",
+                    crate::swarm_registry::MemberStatus::WaitingCoordinator => {
+                        "[waiting-coordinator]"
+                    }
                     crate::swarm_registry::MemberStatus::Closed => "[closed]",
                     crate::swarm_registry::MemberStatus::Crashed => "[crashed]",
                 };

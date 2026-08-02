@@ -12,7 +12,9 @@
 //! "go and look", never "work was lost".
 
 use crate::session::blazer_dir;
-use crate::swarm_event::{AgentEventEnvelope, AgentEventId, AgentSessionId, WakePolicy};
+use crate::swarm_event::{
+    AgentEventEnvelope, AgentEventId, AgentSessionId, CoordinatorRequestId, WakePolicy,
+};
 use crate::swarm_mailbox::{
     AckResult, EnqueueResult, MailboxClaim, MailboxError, MailboxState, RecoveryReport,
     SwarmMailbox,
@@ -345,6 +347,74 @@ impl MailboxHub {
             .entry(session_id.clone())
             .or_insert(mailbox)
             .clone())
+    }
+}
+
+
+/// How a child's pending `swarm_ask_coordinator` is resolved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AskResolution {
+    /// The coordinator answered through `swarm_reply`.
+    Answer { answer: String },
+    /// The swarm (or member) was closed while the question was open.
+    Closed { reason: String },
+}
+
+impl AskResolution {
+    pub fn answer(&self) -> Option<&str> {
+        match self {
+            Self::Answer { answer } => Some(answer),
+            Self::Closed { .. } => None,
+        }
+    }
+}
+
+/// Process-local waiters for in-flight coordinator questions. The durable
+/// state lives in the swarm store and the member's mailbox; this registry only
+/// lets a blocked child's tool call wake up the moment its coordinator answers
+/// in the SAME process. A reply for a child that is not waiting here is not
+/// lost — the `CoordinatorReply` event is already durable in the child's
+/// mailbox, and its next turn incorporates it.
+pub struct AskWaiters {
+    inner: Mutex<HashMap<CoordinatorRequestId, tokio::sync::watch::Sender<Option<AskResolution>>>>,
+}
+
+static ASK_WAITERS: OnceLock<AskWaiters> = OnceLock::new();
+
+impl AskWaiters {
+    fn shared() -> &'static Self {
+        ASK_WAITERS.get_or_init(|| Self {
+            inner: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Register a waiter for one request. Returns the receiver the blocked
+    /// ask handler awaits, and the request id (the caller must persist the ask
+    /// BEFORE registering, so a crash between the two can never strand a
+    /// reply the child can no longer account for).
+    pub fn register(
+        request_id: &CoordinatorRequestId,
+    ) -> tokio::sync::watch::Receiver<Option<AskResolution>> {
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        Self::shared()
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(request_id.clone(), tx);
+        rx
+    }
+
+    /// Resolve a pending ask. Idempotent and race-free: only the first
+    /// resolution is delivered; later ones are ignored (the reply event is
+    /// still durable, and duplicates are handled by the store).
+    pub fn resolve(request_id: &CoordinatorRequestId, resolution: AskResolution) {
+        let mut waiters = Self::shared()
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(tx) = waiters.remove(request_id) {
+            let _ = tx.send(Some(resolution));
+        }
     }
 }
 

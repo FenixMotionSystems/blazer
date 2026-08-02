@@ -575,6 +575,19 @@ impl AgentBuilder {
                         | ToolType::SwitchMode
                 )
             });
+            // A member may ask its coordinator only when it HAS one; it never
+            // answers questions (that is the coordinator's job).
+            if coordinator_session_id.is_none() {
+                prompt_tools.retain(|t| *t != ToolType::SwarmAskCoordinator);
+            }
+            prompt_tools.retain(|t| *t != ToolType::SwarmReply);
+        } else {
+            // Non-members never ask a coordinator; only a swarm coordinator
+            // may answer member questions.
+            prompt_tools.retain(|t| *t != ToolType::SwarmAskCoordinator);
+            if permission_mode != PermissionMode::Swarm {
+                prompt_tools.retain(|t| *t != ToolType::SwarmReply);
+            }
         }
         // Gate image_analysis: only expose when a vision binding is configured
         // AND the model lacks native vision (delegation scenario). When the model

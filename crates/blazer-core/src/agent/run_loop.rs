@@ -1194,6 +1194,10 @@ impl Agent {
                         self.handle_swarm_close(&call.arguments).await
                     } else if tool_type == ToolType::SwarmList {
                         self.handle_swarm_list(&call.arguments).await
+                    } else if tool_type == ToolType::SwarmAskCoordinator {
+                        self.handle_swarm_ask_coordinator(&call.arguments).await
+                    } else if tool_type == ToolType::SwarmReply {
+                        self.handle_swarm_reply(&call.arguments).await
                     } else if tool_type == ToolType::SwitchMode {
                         self.handle_switch_mode(&call.arguments).await
                     } else if tool_type == ToolType::ActivateGoal {
@@ -4316,4 +4320,561 @@ mod message_delivery_tests {
         agent.running_subagents.close(&sid_b);
     }
 
+}
+
+// =============================================================================
+// Task 7: durable child→coordinator questions. A member blocks without
+// spending tokens; the coordinator answers the exact request; close resolves
+// pending asks; everything survives restarts and duplicate replies are
+// idempotent.
+// =============================================================================
+#[cfg(test)]
+mod swarm_ask_tests {
+    use super::*;
+    use crate::agent::run_loop::native_loop_tests::{done, ScriptedProvider};
+    use crate::swarm_event::{
+        AgentEventKind, AgentSessionId, CoordinatorRequestId, EndpointKind, WakePolicy,
+    };
+    use crate::swarm_runtime::AskWaiters;
+    use crate::swarm_store::{AskStatus, PersistedAsk, SwarmStore};
+    use crate::test_support::blazer_home_guard;
+    use std::time::Duration;
+
+    fn coordinator(
+        sessions: &std::path::Path,
+        runtime: &std::path::Path,
+        provider: Arc<dyn LlmProvider>,
+    ) -> (Agent, Arc<MailboxHub>, AgentSessionId) {
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let coordinator_sid = uuid::Uuid::new_v4().to_string();
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(sessions.to_path_buf())
+            .session_id(coordinator_sid.clone())
+            .workspace_dir(sessions.to_path_buf())
+            .permission_mode(PermissionMode::Swarm)
+            .durable_event_root(runtime.to_path_buf())
+            .build(event_tx)
+            .expect("coordinator builds");
+        agent.swarm_context = Some(crate::swarm::SwarmContext {
+            coordinator_session_id: coordinator_sid.clone(),
+            members: Vec::new(),
+        });
+        let hub = MailboxHub::for_root(runtime).unwrap();
+        (
+            agent,
+            hub,
+            coordinator_sid.parse().expect("uuid coordinator id"),
+        )
+    }
+
+    async fn spawn_one(agent: &mut Agent, objective: &str) -> String {
+        let result = agent
+            .handle_swarm_spawn(&serde_json::json!({
+                "members": [
+                    {"objective": objective, "agent_type": "execute", "description": "A"}
+                ]
+            }))
+            .await;
+        serde_json::from_str::<serde_json::Value>(&result).expect("spawn returns json")
+            ["spawned"][0]["session_id"]
+            .as_str()
+            .expect("spawned session id")
+            .to_string()
+    }
+
+    async fn wait_for_pending(hub: &MailboxHub, session: &AgentSessionId, count: usize) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while hub.pending_for_session(session).unwrap() < count {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {count} pending events"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// A member's ask is persisted, wakes the coordinator with a typed
+    /// `CoordinatorQuestion`, and the member's turn blocks until the exact
+    /// request is answered with a typed `CoordinatorReply`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_ask_persists_and_blocks_until_the_coordinator_replies() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            // Member turn: ask, then (after the reply) deliver the report.
+            vec![
+                StreamEvent::Token {
+                    content: format!(
+                        "<tool_call>{}</tool_call>",
+                        serde_json::json!({
+                            "name": "swarm_ask_coordinator",
+                            "arguments": {
+                                "question": "which API should I use?",
+                                "context": "both look viable"
+                            }
+                        })
+                    ),
+                },
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "used the chosen API".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (mut agent, hub, coordinator_sid) =
+            coordinator(sessions.path(), runtime.path(), provider.clone());
+        let sid = spawn_one(&mut agent, "choose the API").await;
+        let member: AgentSessionId = sid.parse().unwrap();
+
+        // The typed question lands in the coordinator's mailbox.
+        wait_for_pending(&hub, &coordinator_sid, 1).await;
+        let question = hub.claim_next(&coordinator_sid).unwrap().unwrap();
+        assert_eq!(question.event().kind, AgentEventKind::CoordinatorQuestion);
+        assert_eq!(question.event().body, "which API should I use?");
+        assert_eq!(
+            question
+                .event()
+                .from
+                .session_id
+                .as_ref()
+                .expect("sender id")
+                .to_string(),
+            sid
+        );
+        assert_eq!(question.event().wake_policy, WakePolicy::IfIdleStartTurn);
+        let request_id = question
+            .event()
+            .correlation_id
+            .clone()
+            .expect("the question carries its request id");
+        hub.ack(&coordinator_sid, &question).unwrap();
+
+        // The ask record is durable and open; the member is waiting.
+        let store = SwarmStore::new(runtime.path()).unwrap();
+        let ask = store
+            .get_ask(&request_id.parse::<CoordinatorRequestId>().unwrap())
+            .unwrap()
+            .expect("persisted ask");
+        assert_eq!(ask.status, AskStatus::Open);
+        assert_eq!(ask.question, "which API should I use?");
+        assert_eq!(
+            agent.running_subagents.status(&sid),
+            Some(crate::swarm_registry::MemberStatus::WaitingCoordinator)
+        );
+
+        // The coordinator answers the exact request.
+        let result = agent
+            .handle_swarm_reply(&serde_json::json!({
+                "request_id": request_id,
+                "answer": "use the streaming API",
+            }))
+            .await;
+        assert!(result.contains("answered"), "reply succeeds: {result}");
+
+        // The reply is durable in the member's mailbox...
+        wait_for_pending(&hub, &member, 1).await;
+        let reply = hub.claim_next(&member).unwrap().unwrap();
+        assert_eq!(reply.event().kind, AgentEventKind::CoordinatorReply);
+        assert_eq!(reply.event().body, "use the streaming API");
+        assert_eq!(
+            reply.event().correlation_id.as_deref(),
+            Some(request_id.as_str())
+        );
+        hub.ack(&member, &reply).unwrap();
+
+        // ...the ask record is resolved... 
+        let ask = store
+            .get_ask(&request_id.parse::<CoordinatorRequestId>().unwrap())
+            .unwrap()
+            .expect("persisted ask");
+        assert_eq!(ask.status, AskStatus::Answered);
+        assert_eq!(ask.answer.as_deref(), Some("use the streaming API"));
+
+        // ...and the member's turn resumed and completed with its report.
+        let rx = agent
+            .tool_injection_rx
+            .as_mut()
+            .expect("tool injection channel");
+        let notif = tokio::time::timeout(Duration::from_secs(15), rx.recv())
+            .await
+            .expect("member completion notification arrives")
+            .expect("channel open");
+        assert!(notif.contains("used the chosen API"), "got: {notif}");
+        assert_eq!(provider.inputs.lock().unwrap().len(), 2);
+
+        agent.running_subagents.close(&sid);
+    }
+
+    /// Two members asking simultaneously produce two individual questions and
+    /// two individual answers; each ask resolves its own request.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_simultaneous_asks_get_two_individual_replies() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![]));
+        let (mut agent, hub, coordinator_sid) =
+            coordinator(sessions.path(), runtime.path(), provider.clone());
+
+        let ask_script = |question: &str| {
+            vec![
+                StreamEvent::Token {
+                    content: format!(
+                        "<tool_call>{}</tool_call>",
+                        serde_json::json!({
+                            "name": "swarm_ask_coordinator",
+                            "arguments": { "question": question }
+                        })
+                    ),
+                },
+                done(),
+            ]
+        };
+        let finish_script = |report: &str| {
+            vec![
+                StreamEvent::Token {
+                    content: report.into(),
+                },
+                done(),
+            ]
+        };
+
+        // Scripts are consumed in CALL order by a shared queue: every member's
+        // ask script first, then every member's finish script. The finish
+        // scripts may be popped in any order after both replies.
+        for (question, _report) in [("question one", "report one"), ("question two", "report two")]
+        {
+            provider.push_script(ask_script(question));
+        }
+        for (_question, report) in [("question one", "report one"), ("question two", "report two")]
+        {
+            provider.push_script(finish_script(report));
+        }
+        let mut sids = Vec::new();
+        for _ in 0..2 {
+            let sid = spawn_one(&mut agent, "ask and answer").await;
+            sids.push(sid);
+        }
+
+        wait_for_pending(&hub, &coordinator_sid, 2).await;
+        let mut requests = Vec::new();
+        while let Some(claim) = hub.claim_next(&coordinator_sid).unwrap() {
+            assert_eq!(claim.event().kind, AgentEventKind::CoordinatorQuestion);
+            requests.push((
+                claim.event().correlation_id.clone().expect("request id"),
+                claim.event().body.clone(),
+            ));
+            hub.ack(&coordinator_sid, &claim).unwrap();
+        }
+        assert_eq!(requests.len(), 2);
+        assert!(requests.iter().any(|(_, body)| body == "question one"));
+        assert!(requests.iter().any(|(_, body)| body == "question two"));
+
+        // Answer each request.
+        for (request_id, body) in &requests {
+            let result = agent
+                .handle_swarm_reply(&serde_json::json!({
+                    "request_id": request_id,
+                    "answer": format!("answer to {body}"),
+                }))
+                .await;
+            assert!(result.contains("answered"), "{result}");
+        }
+
+        // Both members resume and complete.
+        let rx = agent
+            .tool_injection_rx
+            .as_mut()
+            .expect("tool injection channel");
+        let mut reports = Vec::new();
+        for _ in 0..2 {
+            let notif = tokio::time::timeout(Duration::from_secs(15), rx.recv())
+                .await
+                .expect("member completion notification arrives")
+                .expect("channel open");
+            reports.push(notif);
+        }
+        assert!(reports.iter().any(|n| n.contains("report one")));
+        assert!(reports.iter().any(|n| n.contains("report two")));
+
+        let store = SwarmStore::new(runtime.path()).unwrap();
+        for (request_id, body) in &requests {
+            let ask = store
+                .get_ask(&request_id.parse::<CoordinatorRequestId>().unwrap())
+                .unwrap()
+                .expect("persisted ask");
+            assert_eq!(ask.status, AskStatus::Answered);
+            assert_eq!(
+                ask.answer.as_deref(),
+                Some(format!("answer to {body}").as_str())
+            );
+        }
+
+        for sid in sids {
+            agent.running_subagents.close(&sid);
+        }
+    }
+
+    /// An answer for another swarm/member, or an unknown request, is rejected;
+    /// duplicate replies are idempotent and re-send nothing.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn foreign_unknown_and_duplicate_replies_are_handled() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![]));
+        let (mut agent, hub, coordinator_sid) =
+            coordinator(sessions.path(), runtime.path(), provider.clone());
+
+        // One real ask from a member.
+        provider.push_script(vec![
+            StreamEvent::Token {
+                content: format!(
+                    "<tool_call>{}</tool_call>",
+                    serde_json::json!({
+                        "name": "swarm_ask_coordinator",
+                        "arguments": { "question": "real question" }
+                    })
+                ),
+            },
+            done(),
+        ]);
+        provider.push_script(vec![
+            StreamEvent::Token {
+                content: "done".into(),
+            },
+            done(),
+        ]);
+        let sid = spawn_one(&mut agent, "asker").await;
+        wait_for_pending(&hub, &coordinator_sid, 1).await;
+        let question = hub.claim_next(&coordinator_sid).unwrap().unwrap();
+        let request_id = question
+            .event()
+            .correlation_id
+            .clone()
+            .expect("request id");
+        hub.ack(&coordinator_sid, &question).unwrap();
+
+        // Unknown request.
+        let result = agent
+            .handle_swarm_reply(&serde_json::json!({
+                "request_id": uuid::Uuid::new_v4().to_string(),
+                "answer": "who dis?",
+            }))
+            .await;
+        assert!(result.contains("unknown"), "got: {result}");
+
+        // Foreign coordinator: a different session id cannot answer.
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let foreign = AgentBuilder::new()
+            .main_provider(Arc::new(ScriptedProvider::new(vec![])))
+            .session_store_dir(sessions.path().to_path_buf())
+            .session_id(uuid::Uuid::new_v4().to_string())
+            .workspace_dir(sessions.path().to_path_buf())
+            .permission_mode(PermissionMode::Swarm)
+            .durable_event_root(runtime.path().to_path_buf())
+            .build(event_tx)
+            .expect("foreign coordinator builds");
+        let result = foreign
+            .handle_swarm_reply(&serde_json::json!({
+                "request_id": request_id,
+                "answer": "not your question",
+            }))
+            .await;
+        assert!(
+            result.contains("not addressed"),
+            "a foreign coordinator must be rejected: {result}"
+        );
+
+        // First real answer resolves the ask.
+        let result = agent
+            .handle_swarm_reply(&serde_json::json!({
+                "request_id": request_id,
+                "answer": "the answer",
+            }))
+            .await;
+        assert!(result.contains("answered"));
+
+        // Duplicate with the SAME answer: idempotent, nothing re-sent.
+        let result = agent
+            .handle_swarm_reply(&serde_json::json!({
+                "request_id": request_id,
+                "answer": "the answer",
+            }))
+            .await;
+        assert!(result.contains("idempotent"), "got: {result}");
+        let store = SwarmStore::new(runtime.path()).unwrap();
+        let ask = store
+            .get_ask(&request_id.parse::<CoordinatorRequestId>().unwrap())
+            .unwrap()
+            .expect("persisted ask");
+        assert_eq!(ask.answer.as_deref(), Some("the answer"));
+
+        // A DIFFERENT answer to a resolved ask is an error.
+        let result = agent
+            .handle_swarm_reply(&serde_json::json!({
+                "request_id": request_id,
+                "answer": "changed my mind",
+            }))
+            .await;
+        assert!(result.contains("different"), "got: {result}");
+
+        // Only ONE reply event was ever delivered to the member.
+        let member: AgentSessionId = sid.parse().unwrap();
+        assert_eq!(hub.pending_for_session(&member).unwrap(), 1);
+
+        agent.running_subagents.close(&sid);
+    }
+
+    /// `swarm_close` resolves the member's pending ask with a typed `Closed`
+    /// resolution: the store, the member's mailbox, and the blocked handler.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn swarm_close_resolves_a_pending_ask_with_closed() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: format!(
+                    "<tool_call>{}</tool_call>",
+                    serde_json::json!({
+                        "name": "swarm_ask_coordinator",
+                        "arguments": { "question": "do I keep going?" }
+                    })
+                ),
+            },
+            done(),
+        ]]));
+        let (mut agent, hub, coordinator_sid) =
+            coordinator(sessions.path(), runtime.path(), provider.clone());
+        let sid = spawn_one(&mut agent, "ask and wait").await;
+        let member: AgentSessionId = sid.parse().unwrap();
+
+        wait_for_pending(&hub, &coordinator_sid, 1).await;
+        let question = hub.claim_next(&coordinator_sid).unwrap().unwrap();
+        let request_id = question
+            .event()
+            .correlation_id
+            .clone()
+            .expect("request id");
+        hub.ack(&coordinator_sid, &question).unwrap();
+        assert_eq!(
+            agent.running_subagents.status(&sid),
+            Some(crate::swarm_registry::MemberStatus::WaitingCoordinator)
+        );
+
+        // Close the member while it is blocked on the ask.
+        let result = agent
+            .handle_swarm_close(&serde_json::json!({"session_id": sid}))
+            .await;
+        assert!(result.contains("Closed"), "got: {result}");
+
+        // The store records the ask as Closed...
+        let store = SwarmStore::new(runtime.path()).unwrap();
+        let ask = store
+            .get_ask(&request_id.parse::<CoordinatorRequestId>().unwrap())
+            .unwrap()
+            .expect("persisted ask");
+        assert_eq!(ask.status, AskStatus::Closed);
+
+        // ...and the member's mailbox holds the typed Closed event.
+        wait_for_pending(&hub, &member, 1).await;
+        let closed = hub.claim_next(&member).unwrap().unwrap();
+        assert_eq!(closed.event().kind, AgentEventKind::Closed);
+        assert_eq!(
+            closed.event().correlation_id.as_deref(),
+            Some(request_id.as_str())
+        );
+        hub.ack(&member, &closed).unwrap();
+    }
+
+    /// The ask survives a coordinator restart: a fresh agent object for the
+    /// same coordinator session finds the open ask in the store and answers
+    /// it; the durable reply reaches the member even though no in-process
+    /// waiter exists (the answer-before-wait race and the cross-process path).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_unanswered_ask_survives_a_coordinator_restart() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![]));
+        let (mut agent, hub, coordinator_sid) =
+            coordinator(sessions.path(), runtime.path(), provider.clone());
+
+        // A member asks; the ask is persisted, but the coordinator goes away
+        // without answering (simulated: no waiter is ever registered — the
+        // answer-before-wait race, and the cross-process shape).
+        provider.push_script(vec![
+            StreamEvent::Token {
+                content: format!(
+                    "<tool_call>{}</tool_call>",
+                    serde_json::json!({
+                        "name": "swarm_ask_coordinator",
+                        "arguments": { "question": "survive me" }
+                    })
+                ),
+            },
+            done(),
+        ]);
+        let sid = spawn_one(&mut agent, "persistent asker").await;
+        let member: AgentSessionId = sid.parse().unwrap();
+        wait_for_pending(&hub, &coordinator_sid, 1).await;
+        let question = hub.claim_next(&coordinator_sid).unwrap().unwrap();
+        let request_id = question
+            .event()
+            .correlation_id
+            .clone()
+            .expect("request id");
+        hub.ack(&coordinator_sid, &question).unwrap();
+
+        // "Restart": a fresh coordinator agent for the SAME coordinator
+        // session — the session id never changes merely because a turn ended.
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let restarted = AgentBuilder::new()
+            .main_provider(Arc::new(ScriptedProvider::new(vec![])))
+            .session_store_dir(sessions.path().to_path_buf())
+            .session_id(coordinator_sid.to_string())
+            .workspace_dir(sessions.path().to_path_buf())
+            .permission_mode(PermissionMode::Swarm)
+            .durable_event_root(runtime.path().to_path_buf())
+            .build(event_tx)
+            .expect("restarted coordinator builds");
+        let result = restarted
+            .handle_swarm_reply(&serde_json::json!({
+                "request_id": request_id,
+                "answer": "survived answer",
+            }))
+            .await;
+        assert!(result.contains("answered"), "got: {result}");
+
+        // The durable reply is in the member's mailbox, waiting for its next
+        // turn — nothing depends on an in-process waiter.
+        wait_for_pending(&hub, &member, 1).await;
+        let reply = hub.claim_next(&member).unwrap().unwrap();
+        assert_eq!(reply.event().kind, AgentEventKind::CoordinatorReply);
+        assert_eq!(reply.event().body, "survived answer");
+        hub.ack(&member, &reply).unwrap();
+
+        let store = SwarmStore::new(runtime.path()).unwrap();
+        assert_eq!(
+            store
+                .get_ask(&request_id.parse::<CoordinatorRequestId>().unwrap())
+                .unwrap()
+                .unwrap()
+                .status,
+            AskStatus::Answered
+        );
+
+        agent.running_subagents.close(&sid);
+    }
 }

@@ -29,6 +29,9 @@ pub enum MemberStatus {
     Spawning,
     Running,
     Idle,
+    /// The member's turn is suspended on a `swarm_ask_coordinator` question;
+    /// it consumes no tokens until the coordinator answers or closes it.
+    WaitingCoordinator,
     Closed,
     Crashed,
 }
