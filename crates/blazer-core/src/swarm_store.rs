@@ -440,6 +440,155 @@ impl StoreClock for ManualClock {
     }
 }
 
+/// What a listing could read, plus what it could not.
+///
+/// One unreadable file must never hide its healthy siblings: at startup that
+/// leaves a coordinator blind to every team it owns because of a single
+/// unrelated record. Dropping it in silence is worse than the crash, though —
+/// an unreadable member record may still be a running process nobody can now
+/// see — so the damage travels with the result, and throwing it away has to be
+/// something the caller does on purpose.
+#[derive(Clone, Debug)]
+pub struct SwarmListing<T> {
+    records: Vec<T>,
+    damaged: Vec<DamagedRecord>,
+}
+
+impl<T> SwarmListing<T> {
+    fn new(records: Vec<T>, damaged: Vec<DamagedRecord>) -> Self {
+        Self { records, damaged }
+    }
+
+    pub fn records(&self) -> &[T] {
+        &self.records
+    }
+
+    /// Records that were skipped. Empty on a healthy store.
+    pub fn damaged(&self) -> &[DamagedRecord] {
+        &self.damaged
+    }
+
+    pub fn is_intact(&self) -> bool {
+        self.damaged.is_empty()
+    }
+
+    pub fn into_parts(self) -> (Vec<T>, Vec<DamagedRecord>) {
+        (self.records, self.damaged)
+    }
+
+    /// Keep the records and discard the damage report. Only for callers that
+    /// have somewhere else to surface it, or genuinely nothing to do with it.
+    pub fn into_records(self) -> Vec<T> {
+        self.records
+    }
+}
+
+impl<T> Default for SwarmListing<T> {
+    fn default() -> Self {
+        Self::new(Vec::new(), Vec::new())
+    }
+}
+
+/// A record a listing could not use, and what happened to it.
+#[derive(Clone, Debug)]
+pub struct DamagedRecord {
+    /// `"swarms"`, `"members"` or `"leases"`.
+    pub kind: &'static str,
+    /// Where the record was when the listing found it.
+    pub path: PathBuf,
+    /// Where it was moved for inspection — when it was moved at all.
+    pub quarantine_path: Option<PathBuf>,
+    pub reason: DamageReason,
+}
+
+impl DamagedRecord {
+    /// The id the file name carries: a swarm id or a member session id.
+    pub fn record_id(&self) -> Option<&str> {
+        self.path.file_stem().and_then(|stem| stem.to_str())
+    }
+}
+
+impl fmt::Display for DamagedRecord {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "{} record {} skipped: {}",
+            self.kind,
+            self.record_id().unwrap_or("<unnamed>"),
+            self.reason
+        )?;
+        if let Some(quarantine_path) = self.quarantine_path.as_ref() {
+            write!(formatter, " (moved to {})", quarantine_path.display())?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum DamageReason {
+    /// The file did not parse into a record. It has been quarantined.
+    Unreadable(String),
+    /// Written by a newer Blazer than this one, and therefore left untouched:
+    /// quarantining it would take a live team away from the process that owns
+    /// it.
+    NewerSchema { found: u32, supported: u32 },
+}
+
+impl fmt::Display for DamageReason {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unreadable(reason) => write!(formatter, "unreadable ({reason})"),
+            Self::NewerSchema { found, supported } => write!(
+                formatter,
+                "schema {found} is newer than the supported {supported}"
+            ),
+        }
+    }
+}
+
+/// How a single-record failure is handled while reading many records.
+enum ListingFailure {
+    /// Not damage. The file went away between listing the directory and
+    /// reading it, which two processes listing at once do to each other every
+    /// time one of them quarantines a bad record.
+    Vanished,
+    /// Damage: report it and keep reading the rest.
+    Skip {
+        quarantine_path: Option<PathBuf>,
+        reason: DamageReason,
+    },
+    /// Not about one record — the store itself is not trustworthy. Stop.
+    Fatal(SwarmStoreError),
+}
+
+fn classify_listing_failure(error: SwarmStoreError) -> ListingFailure {
+    match error {
+        SwarmStoreError::Io(error) if error.kind() == io::ErrorKind::NotFound => {
+            ListingFailure::Vanished
+        }
+        SwarmStoreError::CorruptRecord {
+            quarantine_path,
+            reason,
+            ..
+        } => ListingFailure::Skip {
+            quarantine_path: Some(quarantine_path),
+            reason: DamageReason::Unreadable(reason),
+        },
+        // Quarantining the file is what failed; the record is still unusable.
+        SwarmStoreError::Json(error) => ListingFailure::Skip {
+            quarantine_path: None,
+            reason: DamageReason::Unreadable(error.to_string()),
+        },
+        SwarmStoreError::UnsupportedSchema {
+            found, supported, ..
+        } => ListingFailure::Skip {
+            quarantine_path: None,
+            reason: DamageReason::NewerSchema { found, supported },
+        },
+        other => ListingFailure::Fatal(other),
+    }
+}
+
 #[derive(Debug)]
 pub enum SwarmStoreError {
     Io(io::Error),
@@ -625,26 +774,54 @@ impl SwarmStore {
         &self,
         scope: SwarmScope,
         filter: &SwarmFilter,
-    ) -> Result<Vec<SwarmRecord>, SwarmStoreError> {
+    ) -> Result<SwarmListing<SwarmRecord>, SwarmStoreError> {
         self.ensure_layout()?;
+        let mut damaged = Vec::new();
+        let candidates: Vec<SwarmRecord> = self.read_all(
+            RecordKind::Swarms,
+            SWARM_RECORD_SCHEMA_VERSION,
+            &mut damaged,
+        )?;
+
+        // Members are read at most once for the whole listing, and only if a
+        // swarm actually needs them. Reading them per swarm was
+        // O(swarms x members) file reads and reported the same broken member
+        // once per swarm; reading them up front made a coordinator listing its
+        // own teams — the common call — pay for every member on the host.
+        let mut members: Option<Vec<MemberRecord>> = None;
+
         let mut records = Vec::new();
-        for path in self.record_paths(RecordKind::Swarms)? {
-            let mut record: SwarmRecord =
-                self.read_record(&path, RecordKind::Swarms, SWARM_RECORD_SCHEMA_VERSION)?;
+        for mut record in candidates {
             record.schema_version = SWARM_RECORD_SCHEMA_VERSION;
-            if !scope_matches(&record, &scope, self)? || !filter.matches_swarm(&record) {
+            if !filter.matches_swarm(&record) {
                 continue;
             }
-            if filter.requires_member_match() {
-                let members = self.members_for_swarm(&record.swarm_id)?;
-                if !members.iter().any(|member| filter.matches_member(member)) {
-                    continue;
-                }
+            let in_scope_directly = scope_matches_directly(&record, &scope);
+            let consults_members = filter.requires_member_match()
+                || (!in_scope_directly && matches!(scope, SwarmScope::CurrentSession(_)));
+            if consults_members && members.is_none() {
+                let (loaded, member_damage) = self.list_members()?.into_parts();
+                damaged.extend(member_damage);
+                members = Some(loaded);
+            }
+            let known_members = members.as_deref().unwrap_or_default();
+
+            if !in_scope_directly && !scope_matches_through_members(&record, &scope, known_members)
+            {
+                continue;
+            }
+            if filter.requires_member_match()
+                && !known_members.iter().any(|member| {
+                    member.swarm_id.as_ref() == Some(&record.swarm_id)
+                        && filter.matches_member(member)
+                })
+            {
+                continue;
             }
             records.push(record);
         }
         records.sort_by(|left, right| left.swarm_id.cmp(&right.swarm_id));
-        Ok(records)
+        Ok(SwarmListing::new(records, damaged))
     }
 
     pub fn save_member(&self, record: &MemberRecord) -> Result<(), SwarmStoreError> {
@@ -687,46 +864,56 @@ impl SwarmStore {
         Ok(Some(record))
     }
 
-    pub fn list_members(&self) -> Result<Vec<MemberRecord>, SwarmStoreError> {
+    pub fn list_members(&self) -> Result<SwarmListing<MemberRecord>, SwarmStoreError> {
         self.ensure_layout()?;
-        let mut records = Vec::new();
-        for path in self.record_paths(RecordKind::Members)? {
-            let mut record: MemberRecord =
-                self.read_record(&path, RecordKind::Members, MEMBER_RECORD_SCHEMA_VERSION)?;
+        let mut damaged = Vec::new();
+        let mut records: Vec<MemberRecord> = self.read_all(
+            RecordKind::Members,
+            MEMBER_RECORD_SCHEMA_VERSION,
+            &mut damaged,
+        )?;
+        for record in &mut records {
             record.schema_version = MEMBER_RECORD_SCHEMA_VERSION;
             record.launch.schema_version = AGENT_LAUNCH_SPEC_SCHEMA_VERSION;
-            records.push(record);
         }
         records.sort_by(|left, right| left.session_id.cmp(&right.session_id));
-        Ok(records)
+        Ok(SwarmListing::new(records, damaged))
     }
 
+    /// Damage from members of *other* swarms is reported here too: an
+    /// unreadable record no longer says which swarm it belonged to.
     pub fn members_for_swarm(
         &self,
         swarm_id: &SwarmId,
-    ) -> Result<Vec<MemberRecord>, SwarmStoreError> {
+    ) -> Result<SwarmListing<MemberRecord>, SwarmStoreError> {
         validate_swarm_id("swarm_id", swarm_id)?;
-        Ok(self
-            .list_members()?
-            .into_iter()
-            .filter(|member| member.swarm_id.as_ref() == Some(swarm_id))
-            .collect())
+        let (members, damaged) = self.list_members()?.into_parts();
+        Ok(SwarmListing::new(
+            members
+                .into_iter()
+                .filter(|member| member.swarm_id.as_ref() == Some(swarm_id))
+                .collect(),
+            damaged,
+        ))
     }
 
     pub fn members_for_session(
         &self,
         session_id: &AgentSessionId,
-    ) -> Result<Vec<MemberRecord>, SwarmStoreError> {
+    ) -> Result<SwarmListing<MemberRecord>, SwarmStoreError> {
         validate_session_id("session_id", session_id)?;
-        Ok(self
-            .list_members()?
-            .into_iter()
-            .filter(|member| {
-                member.coordinator_session_id.as_ref() == Some(session_id)
-                    || member.original_coordinator_session_id.as_ref() == Some(session_id)
-                    || &member.session_id == session_id
-            })
-            .collect())
+        let (members, damaged) = self.list_members()?.into_parts();
+        Ok(SwarmListing::new(
+            members
+                .into_iter()
+                .filter(|member| {
+                    member.coordinator_session_id.as_ref() == Some(session_id)
+                        || member.original_coordinator_session_id.as_ref() == Some(session_id)
+                        || &member.session_id == session_id
+                })
+                .collect(),
+            damaged,
+        ))
     }
 
     pub fn transition_member(
@@ -1033,6 +1220,36 @@ impl SwarmStore {
         }
     }
 
+    /// Read every record of one kind. The single place that decides what a
+    /// bad neighbour costs the rest of the listing.
+    fn read_all<T: DeserializeOwned>(
+        &self,
+        kind: RecordKind,
+        supported_schema: u32,
+        damaged: &mut Vec<DamagedRecord>,
+    ) -> Result<Vec<T>, SwarmStoreError> {
+        let mut records = Vec::new();
+        for path in self.record_paths(kind)? {
+            match self.read_record(&path, kind, supported_schema) {
+                Ok(record) => records.push(record),
+                Err(error) => match classify_listing_failure(error) {
+                    ListingFailure::Vanished => {}
+                    ListingFailure::Skip {
+                        quarantine_path,
+                        reason,
+                    } => damaged.push(DamagedRecord {
+                        kind: kind.directory_name(),
+                        path,
+                        quarantine_path,
+                        reason,
+                    }),
+                    ListingFailure::Fatal(error) => return Err(error),
+                },
+            }
+        }
+        Ok(records)
+    }
+
     fn read_record<T: DeserializeOwned>(
         &self,
         path: &Path,
@@ -1190,6 +1407,11 @@ impl SwarmStore {
     }
 
     #[cfg(test)]
+    fn members_dir_for_test(&self) -> PathBuf {
+        self.members_dir()
+    }
+
+    #[cfg(test)]
     fn quarantine_dir_for_test(&self) -> PathBuf {
         self.quarantine_dir()
     }
@@ -1272,30 +1494,36 @@ impl SwarmFilter {
     }
 }
 
-fn scope_matches(
-    record: &SwarmRecord,
-    scope: &SwarmScope,
-    store: &SwarmStore,
-) -> Result<bool, SwarmStoreError> {
+/// Whether the scope is settled by the swarm record alone. Split from the
+/// member fallback so a listing can tell, before reading anything, whether it
+/// needs the member records at all.
+fn scope_matches_directly(record: &SwarmRecord, scope: &SwarmScope) -> bool {
     match scope {
-        SwarmScope::All => Ok(true),
-        SwarmScope::CurrentSwarm(swarm_id) => Ok(&record.swarm_id == swarm_id),
+        SwarmScope::All => true,
+        SwarmScope::CurrentSwarm(swarm_id) => &record.swarm_id == swarm_id,
         SwarmScope::CurrentSession(session_id) => {
-            if &record.coordinator_session_id == session_id
-                || record.member_ids.contains(session_id)
-            {
-                return Ok(true);
-            }
-            Ok(store
-                .members_for_swarm(&record.swarm_id)?
-                .into_iter()
-                .any(|member| {
-                    member.session_id == *session_id
-                        || member.coordinator_session_id.as_ref() == Some(session_id)
-                        || member.original_coordinator_session_id.as_ref() == Some(session_id)
-                }))
+            &record.coordinator_session_id == session_id || record.member_ids.contains(session_id)
         }
     }
+}
+
+/// The `CurrentSession` fallback: a swarm whose catalog entry does not name
+/// this session, but whose members point back at it — a team inherited from
+/// another coordinator, or one this session is a member of.
+fn scope_matches_through_members(
+    record: &SwarmRecord,
+    scope: &SwarmScope,
+    members: &[MemberRecord],
+) -> bool {
+    let SwarmScope::CurrentSession(session_id) = scope else {
+        return false;
+    };
+    members.iter().any(|member| {
+        member.swarm_id.as_ref() == Some(&record.swarm_id)
+            && (member.session_id == *session_id
+                || member.coordinator_session_id.as_ref() == Some(session_id)
+                || member.original_coordinator_session_id.as_ref() == Some(session_id))
+    })
 }
 
 fn validate_swarm_record(record: &SwarmRecord) -> Result<(), SwarmStoreError> {
@@ -1693,12 +1921,13 @@ mod tests {
                 &SwarmFilter::default(),
             )
             .unwrap();
-        assert_eq!(current.len(), 2);
+        assert_eq!(current.records().len(), 2);
+        assert!(current.is_intact());
 
         let all = store
             .list_swarms(SwarmScope::All, &SwarmFilter::default())
             .unwrap();
-        assert_eq!(all.len(), 2);
+        assert_eq!(all.records().len(), 2);
 
         let scoped = store
             .list_swarms(
@@ -1706,8 +1935,8 @@ mod tests {
                 &SwarmFilter::default(),
             )
             .unwrap();
-        assert_eq!(scoped.len(), 1);
-        assert_eq!(scoped[0].swarm_id, first);
+        assert_eq!(scoped.records().len(), 1);
+        assert_eq!(scoped.records()[0].swarm_id, first);
 
         let fresh_store = SwarmStore::new_in_dir(root.path()).unwrap();
         assert_eq!(
@@ -1717,6 +1946,7 @@ mod tests {
                     &SwarmFilter::default()
                 )
                 .unwrap()
+                .records()
                 .len(),
             2
         );
@@ -1786,26 +2016,207 @@ mod tests {
         assert!(running.should_reconstruct_as_crashed());
     }
 
+    /// Replaces an earlier test that asserted one corrupt file aborted the
+    /// whole listing. That contract was changed deliberately, not to make a
+    /// test pass: at startup it left a coordinator blind to every team it owns
+    /// because of one unrelated bad file.
     #[test]
-    fn corrupt_records_are_quarantined_and_reported() {
+    fn a_corrupt_swarm_does_not_hide_the_healthy_ones() {
+        let root = TempDir::new().unwrap();
+        let store = SwarmStore::new_in_dir(root.path()).unwrap();
+        let coordinator = AgentSessionId::new();
+        let healthy = SwarmId::new();
+        store
+            .save_swarm(&swarm_record(&coordinator, &healthy, timestamp(1_000)))
+            .unwrap();
+        let broken = SwarmId::new();
+        let broken_path = store.swarms_dir_for_test().join(format!("{broken}.json"));
+        std::fs::write(&broken_path, b"{not-json").unwrap();
+
+        let listing = store
+            .list_swarms(SwarmScope::All, &SwarmFilter::default())
+            .unwrap();
+
+        assert_eq!(listing.records().len(), 1);
+        assert_eq!(listing.records()[0].swarm_id, healthy);
+        assert_eq!(listing.damaged().len(), 1);
+        let damage = &listing.damaged()[0];
+        assert_eq!(damage.record_id(), Some(broken.to_string().as_str()));
+        assert!(matches!(damage.reason, DamageReason::Unreadable(_)));
+        assert!(damage.quarantine_path.is_some());
+        assert!(!broken_path.exists());
+    }
+
+    #[test]
+    fn a_corrupt_member_does_not_hide_the_healthy_ones() {
+        let root = TempDir::new().unwrap();
+        let store = SwarmStore::new_in_dir(root.path()).unwrap();
+        let coordinator = AgentSessionId::new();
+        let swarm_id = SwarmId::new();
+        let healthy = AgentSessionId::new();
+        store
+            .save_member(&member_record(
+                &coordinator,
+                &swarm_id,
+                &healthy,
+                AgentLifecycleStatus::Idle,
+            ))
+            .unwrap();
+        let broken = AgentSessionId::new();
+        let broken_path = store.members_dir_for_test().join(format!("{broken}.json"));
+        std::fs::write(&broken_path, b"{\"session_id\":").unwrap();
+
+        let listing = store.list_members().unwrap();
+
+        assert_eq!(listing.records().len(), 1);
+        assert_eq!(listing.records()[0].session_id, healthy);
+        assert_eq!(listing.damaged().len(), 1);
+        assert!(!broken_path.exists());
+    }
+
+    /// A record from a newer Blazer is not damage we may repair. Quarantining
+    /// it would take a live team away from the process that owns it, so it is
+    /// reported and left exactly where it is.
+    #[test]
+    fn a_record_written_by_a_newer_blazer_is_reported_but_left_alone() {
         let root = TempDir::new().unwrap();
         let store = SwarmStore::new_in_dir(root.path()).unwrap();
         let swarm_id = SwarmId::new();
         let path = store.swarms_dir_for_test().join(format!("{swarm_id}.json"));
-        std::fs::write(&path, b"{not-json").unwrap();
+        std::fs::write(&path, br#"{"schema_version":9999}"#).unwrap();
 
-        let error = store
+        let listing = store
             .list_swarms(SwarmScope::All, &SwarmFilter::default())
-            .unwrap_err();
-        assert!(matches!(error, SwarmStoreError::CorruptRecord { .. }));
-        assert!(!path.exists());
+            .unwrap();
+
+        assert!(listing.records().is_empty());
+        assert_eq!(listing.damaged().len(), 1);
+        assert!(matches!(
+            listing.damaged()[0].reason,
+            DamageReason::NewerSchema { found: 9999, .. }
+        ));
+        assert!(listing.damaged()[0].quarantine_path.is_none());
+        assert!(path.exists());
         assert!(store
             .quarantine_dir_for_test()
             .join("swarms")
             .read_dir()
             .unwrap()
             .next()
-            .is_some());
+            .is_none());
+    }
+
+    /// Listings degrade; point lookups must not. Answering "no existe" for a
+    /// record whose file is right there would be a lie, and callers act on it.
+    #[test]
+    fn a_direct_lookup_of_a_corrupt_record_still_fails() {
+        let root = TempDir::new().unwrap();
+        let store = SwarmStore::new_in_dir(root.path()).unwrap();
+        let swarm_id = SwarmId::new();
+        let path = store.swarms_dir_for_test().join(format!("{swarm_id}.json"));
+        std::fs::write(&path, b"{not-json").unwrap();
+
+        let error = store.get_swarm(&swarm_id).unwrap_err();
+
+        assert!(matches!(error, SwarmStoreError::CorruptRecord { .. }));
+        assert!(!path.exists());
+    }
+
+    /// Scope and filter matching both consult members. Reading them once per
+    /// swarm would report the same broken file once per swarm.
+    #[test]
+    fn one_unreadable_member_is_reported_once_not_once_per_swarm() {
+        let root = TempDir::new().unwrap();
+        let store = SwarmStore::new_in_dir(root.path()).unwrap();
+        let coordinator = AgentSessionId::new();
+        for index in 0..3 {
+            let swarm_id = SwarmId::new();
+            store
+                .save_swarm(&swarm_record(
+                    &coordinator,
+                    &swarm_id,
+                    timestamp(1_000 + index),
+                ))
+                .unwrap();
+            store
+                .save_member(&member_record(
+                    &coordinator,
+                    &swarm_id,
+                    &AgentSessionId::new(),
+                    AgentLifecycleStatus::Idle,
+                ))
+                .unwrap();
+        }
+        let broken = AgentSessionId::new();
+        let broken_path = store.members_dir_for_test().join(format!("{broken}.json"));
+        std::fs::write(&broken_path, b"{not-json").unwrap();
+
+        let listing = store
+            .list_swarms(
+                SwarmScope::All,
+                &SwarmFilter {
+                    model: Some("gpt-5.6-luna".into()),
+                    ..SwarmFilter::default()
+                },
+            )
+            .unwrap();
+
+        assert_eq!(listing.records().len(), 3);
+        assert_eq!(listing.damaged().len(), 1);
+    }
+
+    /// The other half of the previous test: a listing that never needed the
+    /// member records does not read them, so it reports no member damage. A
+    /// coordinator listing its own teams is the common call, and it must not
+    /// pay for every member file on the host.
+    #[test]
+    fn a_listing_that_needs_no_members_reads_none() {
+        let root = TempDir::new().unwrap();
+        let store = SwarmStore::new_in_dir(root.path()).unwrap();
+        let coordinator = AgentSessionId::new();
+        let swarm_id = SwarmId::new();
+        store
+            .save_swarm(&swarm_record(&coordinator, &swarm_id, timestamp(1_000)))
+            .unwrap();
+        let broken = AgentSessionId::new();
+        let broken_path = store.members_dir_for_test().join(format!("{broken}.json"));
+        std::fs::write(&broken_path, b"{not-json").unwrap();
+
+        let listing = store
+            .list_swarms(
+                SwarmScope::CurrentSession(coordinator),
+                &SwarmFilter::default(),
+            )
+            .unwrap();
+
+        assert_eq!(listing.records().len(), 1);
+        assert!(listing.is_intact());
+        assert!(broken_path.exists(), "an unread member is not quarantined");
+    }
+
+    /// A file that disappears between listing the directory and reading it is
+    /// not damage: two processes listing at once do exactly this whenever one
+    /// of them quarantines a bad record.
+    #[test]
+    fn a_record_that_vanished_mid_listing_is_not_damage() {
+        let vanished = classify_listing_failure(SwarmStoreError::Io(io::Error::new(
+            io::ErrorKind::NotFound,
+            "no such file",
+        )));
+        assert!(matches!(vanished, ListingFailure::Vanished));
+
+        let unreadable = classify_listing_failure(SwarmStoreError::CorruptRecord {
+            path: PathBuf::from("/swarms/a.json"),
+            quarantine_path: PathBuf::from("/quarantine/swarms/a.json.1"),
+            reason: "expected value".into(),
+        });
+        assert!(matches!(unreadable, ListingFailure::Skip { .. }));
+
+        let hostile = classify_listing_failure(unsafe_layout(
+            Path::new("/swarms/a.json"),
+            "record symlink is forbidden",
+        ));
+        assert!(matches!(hostile, ListingFailure::Fatal(_)));
     }
 
     #[test]

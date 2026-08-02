@@ -14,7 +14,7 @@
 
 use crate::protocol::HostMessage;
 use crate::swarm_store::{
-    MemberRecord, SwarmFilter, SwarmRecord, SwarmScope, SwarmStore, SwarmStoreError,
+    MemberRecord, SwarmFilter, SwarmListing, SwarmRecord, SwarmScope, SwarmStore, SwarmStoreError,
 };
 use crate::AgentSessionId;
 use std::collections::HashMap;
@@ -253,7 +253,7 @@ impl SwarmRegistry {
         store: &SwarmStore,
         scope: SwarmScope,
         filter: &SwarmFilter,
-    ) -> Result<Vec<SwarmRecord>, SwarmStoreError> {
+    ) -> Result<SwarmListing<SwarmRecord>, SwarmStoreError> {
         store.list_swarms(scope, filter)
     }
 
@@ -263,7 +263,7 @@ impl SwarmRegistry {
         &self,
         store: &SwarmStore,
         session_id: &AgentSessionId,
-    ) -> Result<Vec<MemberRecord>, SwarmStoreError> {
+    ) -> Result<SwarmListing<MemberRecord>, SwarmStoreError> {
         store.members_for_session(session_id)
     }
 
@@ -386,7 +386,7 @@ pub fn registry_for_session(session_id: &str) -> Arc<SwarmRegistry> {
 pub fn discover_persisted_swarms(
     store: &SwarmStore,
     session_id: &AgentSessionId,
-) -> Result<Vec<SwarmRecord>, SwarmStoreError> {
+) -> Result<SwarmListing<SwarmRecord>, SwarmStoreError> {
     store.list_swarms(
         SwarmScope::CurrentSession(session_id.clone()),
         &SwarmFilter::default(),
@@ -691,8 +691,8 @@ mod tests {
                 &SwarmFilter::default(),
             )
             .unwrap();
-        assert_eq!(discovered.len(), 1);
-        assert_eq!(discovered[0].swarm_id, swarm_id);
+        assert_eq!(discovered.records().len(), 1);
+        assert_eq!(discovered.records()[0].swarm_id, swarm_id);
         assert!(fresh_registry.list().is_empty());
     }
 
