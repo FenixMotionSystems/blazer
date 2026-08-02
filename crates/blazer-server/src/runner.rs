@@ -36,10 +36,12 @@ pub fn runner_base_url() -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+/// The shared secret for the runner, read through the one definition both
+/// sides use (`blazer_common::runner_auth`). They used to disagree on whether a
+/// whitespace-only value counted as configured, which turned a stray space in a
+/// compose file into a silent, total 401.
 fn runner_token() -> Option<String> {
-    std::env::var("BLAZER_RUNNER_TOKEN")
-        .ok()
-        .filter(|t| !t.trim().is_empty())
+    blazer_common::runner_auth::token_from_env()
 }
 
 /// session_id -> workspace_id, so a session reuses one workspace across messages.

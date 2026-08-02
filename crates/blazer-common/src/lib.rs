@@ -10,6 +10,7 @@ pub mod provider_error;
 pub mod provider_options;
 pub mod providers_store;
 pub mod reasoning;
+pub mod runner_auth;
 pub mod chatgpt_oauth;
 pub mod responses;
 pub mod retry;

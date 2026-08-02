@@ -16,9 +16,15 @@ mod recipes;
 mod workspace;
 
 /// If BLAZER_RUNNER_TOKEN is set, every non-health request must carry
-/// `Authorization: Bearer <token>`. Unset = open (back-compat until blazer-server
-/// is wired to send it). The runner runs untrusted code, so this is the only
-/// app-level boundary besides the docker network.
+/// `Authorization: Bearer <token>`. Unset = open, which is a deliberate but
+/// uncomfortable default: this process executes model-authored commands, so the
+/// token is the only application-level boundary in front of that besides the
+/// docker network. Set `BLAZER_RUNNER_REQUIRE_TOKEN=1` to refuse to start
+/// without one.
+///
+/// Comparison goes through `blazer_common::runner_auth` so the server and the
+/// runner cannot drift on what the secret *is* — see that module for the
+/// asymmetry that used to exist.
 async fn require_token(
     expected: Option<String>,
     req: Request,
@@ -29,8 +35,8 @@ async fn require_token(
             .headers()
             .get(axum::http::header::AUTHORIZATION)
             .and_then(|h| h.to_str().ok())
-            .and_then(|h| h.strip_prefix("Bearer "))
-            .map(|t| t == exp)
+            .and_then(blazer_common::runner_auth::bearer_from_header)
+            .map(|presented| blazer_common::runner_auth::tokens_match(&exp, presented))
             .unwrap_or(false);
         if !ok {
             return Err(StatusCode::UNAUTHORIZED);
@@ -52,11 +58,28 @@ async fn main() -> anyhow::Result<()> {
     // can't accumulate and fill the volume. Persistent workspaces are never reaped.
     spawn_reaper(state.clone());
 
-    let token = std::env::var("BLAZER_RUNNER_TOKEN")
-        .ok()
-        .filter(|t| !t.is_empty());
+    let token = blazer_common::runner_auth::token_from_env();
+    let require = std::env::var("BLAZER_RUNNER_REQUIRE_TOKEN")
+        .map(|v| matches!(v.trim(), "1" | "true" | "yes"))
+        .unwrap_or(false);
     if token.is_none() {
-        tracing::warn!("BLAZER_RUNNER_TOKEN unset — runner accepts unauthenticated requests");
+        if require {
+            // Refusing to start is the point: a runner that silently came up
+            // open would be indistinguishable from a working one.
+            anyhow::bail!(
+                "BLAZER_RUNNER_REQUIRE_TOKEN is set but BLAZER_RUNNER_TOKEN is empty or missing — \
+                 refusing to start an unauthenticated runner"
+            );
+        }
+        // `error`, not `warn`: this process executes model-authored commands,
+        // and an operator scanning for problems should not have to know that a
+        // warning here means "anything on this network can run code".
+        tracing::error!(
+            "BLAZER_RUNNER_TOKEN is empty or unset — every request is accepted without \
+             authentication. Anything able to reach this port can execute commands in a \
+             workspace. Set the token on the server and the runner, and set \
+             BLAZER_RUNNER_REQUIRE_TOKEN=1 to make this state fatal."
+        );
     }
     let app = build_app(state, token);
 
@@ -125,12 +148,99 @@ fn build_app(state: workspace::Store, token: Option<String>) -> Router {
 }
 
 #[cfg(test)]
+mod auth_tests {
+    use super::*;
+    use axum::body::Body;
+    use axum::http::Request as HttpRequest;
+    use tower::ServiceExt;
+
+    fn app_with(token: Option<&str>) -> Router {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = workspace::Store::new(dir.path().to_path_buf());
+        // The tempdir must outlive the router for the store to stay usable;
+        // leaking it is fine for a test process.
+        std::mem::forget(dir);
+        build_app(store, token.map(str::to_string))
+    }
+
+    async fn status_of(app: Router, path: &str, auth: Option<&str>) -> StatusCode {
+        let mut req = HttpRequest::builder().uri(path);
+        if let Some(value) = auth {
+            req = req.header(axum::http::header::AUTHORIZATION, value);
+        }
+        app.oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+            .status()
+    }
+
+    /// Container healthchecks must work without the secret, or the runner is
+    /// reported unhealthy the moment authentication is switched on.
+    #[tokio::test]
+    async fn health_is_reachable_without_a_token() {
+        let status = status_of(app_with(Some("s3cret")), "/health", None).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// The guarded surface is the one that executes commands and moves files.
+    #[tokio::test]
+    async fn protected_routes_reject_a_missing_or_wrong_token() {
+        for auth in [
+            None,
+            Some("Bearer wrong"),
+            Some("Basic s3cret"),
+            Some("s3cret"),
+        ] {
+            let status = status_of(app_with(Some("s3cret")), "/profiles", auth).await;
+            assert_eq!(
+                status,
+                StatusCode::UNAUTHORIZED,
+                "auth {auth:?} should not have been accepted"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn protected_routes_accept_the_right_token() {
+        let status = status_of(app_with(Some("s3cret")), "/profiles", Some("Bearer s3cret")).await;
+        assert_ne!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    /// A token that differs only by surrounding whitespace is the same token.
+    ///
+    /// Note where this can actually happen: a header value cannot contain a
+    /// newline (hyper rejects it outright), so the trailing-newline hazard from
+    /// compose files and docker secrets lives on the **configuration** side and
+    /// is handled by `runner_auth::token_from_env`. On the wire only spaces are
+    /// possible, and those are what this covers.
+    #[tokio::test]
+    async fn surrounding_whitespace_does_not_change_the_secret() {
+        let status = status_of(
+            app_with(Some("s3cret")),
+            "/profiles",
+            Some("Bearer s3cret "),
+        )
+        .await;
+        assert_ne!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    /// Documents the open default explicitly, so flipping it is a deliberate
+    /// change to this test rather than an accident.
+    #[tokio::test]
+    async fn no_token_configured_leaves_the_runner_open() {
+        let status = status_of(app_with(None), "/profiles", None).await;
+        assert_ne!(status, StatusCode::UNAUTHORIZED);
+    }
+}
+
+#[cfg(test)]
 mod build_app_tests {
     use super::*;
 
     #[test]
     fn build_app_registers_routes_without_panicking() {
-        let store = workspace::Store::new(std::env::temp_dir().join("blazer-runner-build-app-test"));
+        let store =
+            workspace::Store::new(std::env::temp_dir().join("blazer-runner-build-app-test"));
         let _app = build_app(store, None);
     }
 }

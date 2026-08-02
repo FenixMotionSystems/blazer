@@ -22,3 +22,5 @@ base64.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
+# Router-level auth tests need `ServiceExt::oneshot`.
+tower = { version = "0.5", features = ["util"] }
