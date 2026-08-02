@@ -27,6 +27,8 @@ codex-client.toml
 
 # Runtime data (sessions, memory, worktrees) — machine-local, never in git
 /data/
+# Agent worktrees: full checkouts, tens of GB. Never in git.
+/.claude/worktrees/
 
 # Runtime-generated provider cache
 blazer-providers.json
