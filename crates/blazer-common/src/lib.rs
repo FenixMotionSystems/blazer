@@ -20,6 +20,7 @@ pub mod sandbox;
 pub mod session_sync;
 pub mod tools;
 pub mod types;
+pub mod wire_log;
 pub mod workload;
 
 pub use agentsmd::*;

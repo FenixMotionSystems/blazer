@@ -1680,6 +1680,14 @@ impl LlmProvider for OpenAiCompatClient {
                 };
 
                 let mut body = build_body(vision_active)?;
+                if crate::wire_log::enabled() {
+                    crate::wire_log::record(
+                        crate::wire_log::Wire::Request,
+                        &url,
+                        &model,
+                        &serde_json::to_string(&body).unwrap_or_default(),
+                    );
+                }
 
                 let resp = {
                     let mut send_attempt: usize = 0;
@@ -1736,6 +1744,12 @@ impl LlmProvider for OpenAiCompatClient {
                                     continue;
                                 }
 
+                                crate::wire_log::record(
+                                    crate::wire_log::Wire::HttpError,
+                                    &url,
+                                    &model,
+                                    &format!("HTTP {status} {snippet}"),
+                                );
                                 return Err(Self::normalize_http_error(status, &snippet));
                             }
                             Err(error) => {
@@ -1799,6 +1813,14 @@ impl LlmProvider for OpenAiCompatClient {
                                         Ok(value) => {
                                             saw_data_frame = true;
                                             last_stream_detail = Some(data.chars().take(500).collect());
+                                            if crate::wire_log::enabled() {
+                                                crate::wire_log::record(
+                                                    crate::wire_log::Wire::Frame,
+                                                    &url,
+                                                    &model,
+                                                    data,
+                                                );
+                                            }
                                             value
                                         }
                                         Err(_) => continue,
@@ -1949,6 +1971,22 @@ impl LlmProvider for OpenAiCompatClient {
             .await;
 
             let dur = start.elapsed().as_millis() as u64;
+            if crate::wire_log::enabled() {
+                // The whole point of the capture: what the client concluded,
+                // right next to the frames it concluded it from.
+                crate::wire_log::record(
+                    crate::wire_log::Wire::StreamEnd,
+                    &url,
+                    &model,
+                    &match res.as_ref() {
+                        Ok(finish_reason) => format!(
+                            "ok finish_reason={} tokens_predicted={tok_pred} duration_ms={dur}",
+                            finish_reason.as_deref().unwrap_or("<none>")
+                        ),
+                        Err(message) => format!("error {message}"),
+                    },
+                );
+            }
             match res {
                 Ok(finish_reason) => {
                     let _ = tx
