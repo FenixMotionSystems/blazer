@@ -4573,6 +4573,44 @@ impl Agent {
         .to_string()
     }
 
+    /// What to tell a model that called a tool this build has but this agent
+    /// was not given — as opposed to a name that does not exist at all.
+    ///
+    /// The distinction matters most for a swarm member. Some tools are kept
+    /// from members on purpose: `oracle_call` spends money on an external
+    /// model, `ask_user` needs a human nobody is holding on its side, and
+    /// `sub_agent` lets a worker grow its own crew. A member that reaches for
+    /// one is not misbehaving — it is stuck, and its way out is upwards. The
+    /// coordinator is usually the stronger model, it can put the question to
+    /// the user, and it has the withheld tools itself.
+    ///
+    /// Returns `None` for a name this build does not know, where the generic
+    /// "no such tool" answer is the useful one.
+    fn withheld_tool_advice(&self, asked: &str) -> Option<String> {
+        let tool = blazer_common::tools::ToolType::from_name(asked)?;
+        if self.prompt_tools.contains(&tool) {
+            return None;
+        }
+        let name = tool.name();
+        if !self.is_subagent {
+            return Some(format!(
+                "Error: `{name}` exists but is not enabled for this session. \
+                 Continue with the tools listed in the system prompt."
+            ));
+        }
+        let escalation = if self.coordinator_session_id.is_some() {
+            " If you cannot finish your objective without it, do not work around it silently: \
+             use swarm_ask_coordinator to say what you are blocked on and why. Your coordinator \
+             can answer, put it to the user, or run that tool itself."
+        } else {
+            " If you cannot finish your objective without it, say so plainly in your final \
+             response rather than working around it silently."
+        };
+        Some(format!(
+            "Error: `{name}` is not available to a swarm member.{escalation}"
+        ))
+    }
+
     /// Give a member handle the runtime root, when this host has one, so that
     /// stopping the swarm by hand can be recorded durably. The registry is a
     /// process-global map of channels and has no other route to the store.

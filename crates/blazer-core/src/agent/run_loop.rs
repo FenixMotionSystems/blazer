@@ -875,17 +875,25 @@ impl Agent {
                             // difference between the model fixing itself and
                             // guessing: it already knows it wanted a tool, what
                             // it does not know is which name this turn accepts.
-                            let detail = call
+                            let asked = call
                                 .arguments
-                                .get("error")
+                                .get("tool")
                                 .and_then(|value| value.as_str())
-                                .map(|reason| format!("Error: {reason}"))
-                                .unwrap_or_else(|| {
-                                    format!(
-                                        "Error: `{}` is not a tool available in this turn.",
-                                        call.name
-                                    )
-                                });
+                                .unwrap_or(call.name.as_str());
+                            let detail = match self.withheld_tool_advice(asked) {
+                                Some(advice) => advice,
+                                None => call
+                                    .arguments
+                                    .get("error")
+                                    .and_then(|value| value.as_str())
+                                    .map(|reason| format!("Error: {reason}"))
+                                    .unwrap_or_else(|| {
+                                        format!(
+                                            "Error: `{}` is not a tool available in this turn.",
+                                            call.name
+                                        )
+                                    }),
+                            };
                             self.record_tool_outcome(
                                 &mut tool_results_block,
                                 &call.name,
@@ -3527,6 +3535,88 @@ mod swarm_completion_delivery_tests {
             .await
             .expect("member completion notification arrives")
             .expect("channel open");
+    }
+
+    /// A member is not offered `oracle_call`, `ask_user` or `sub_agent`: they
+    /// cost money, need a human nobody is holding on the member's side, or let
+    /// a worker grow its own crew. Naming one anyway does not run it — both
+    /// tool paths, text and native, are filtered against the tools this agent
+    /// was actually given.
+    ///
+    /// Refusing is only half an answer, though. A member reaching for the
+    /// oracle is not misbehaving, it is stuck, and a bare "no such tool" leaves
+    /// it to work around the problem quietly. Its way out is upwards: the
+    /// coordinator is usually the stronger model, it can put the question to
+    /// the user, and it holds the withheld tools itself.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_member_cannot_reach_a_tool_it_was_not_given() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let (mut agent, provider, _hub, _coordinator_sid) = coordinator(
+            sessions.path(),
+            runtime.path(),
+            vec![
+                vec![
+                    StreamEvent::Token {
+                        content: format!(
+                            "<tool_call>{}</tool_call>",
+                            serde_json::json!({
+                                "name": "oracle_call",
+                                "arguments": {
+                                    "stuck_on": "the migration",
+                                    "question": "which lock order is right?"
+                                }
+                            })
+                        ),
+                    },
+                    done(),
+                ],
+                vec![
+                    StreamEvent::Token {
+                        content: "asked the coordinator instead".into(),
+                    },
+                    done(),
+                ],
+            ],
+        );
+        let sid = spawn_one(&mut agent, "run the migration").await;
+
+        let rx = agent
+            .tool_injection_rx
+            .as_mut()
+            .expect("tool injection channel");
+        let _ = tokio::time::timeout(Duration::from_secs(15), rx.recv())
+            .await
+            .expect("the member finishes its turn")
+            .expect("channel open");
+
+        let inputs = provider.inputs.lock().unwrap();
+        let after_refusal = inputs
+            .last()
+            .expect("the member took a second turn after being refused");
+        let text: String = after_refusal
+            .messages
+            .iter()
+            .map(|message| message.content.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !text.contains("🔮") && !text.to_lowercase().contains("oracle says"),
+            "the oracle must not have run: {text}"
+        );
+        assert!(
+            text.contains("not available to a swarm member"),
+            "the member is told the tool is not its to call: {text}"
+        );
+        assert!(
+            text.contains("swarm_ask_coordinator"),
+            "and told how to get unstuck instead: {text}"
+        );
+        drop(inputs);
+
+        agent.running_subagents.close(&sid);
     }
 
     /// An individual completion is ONE typed `Completion` event addressed to
