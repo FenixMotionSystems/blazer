@@ -122,6 +122,17 @@ impl AgentBuilder {
         self
     }
 
+    /// Set the provider id only if the host could work one out. A host that
+    /// cannot name its own provider leaves it unset rather than inventing one:
+    /// a wrong id resolves to a real catalog entry and silently runs the wrong
+    /// model, while an absent one is reported.
+    pub fn provider_id_opt(self, id: Option<String>) -> Self {
+        match id {
+            Some(id) => self.provider_id(id),
+            None => self,
+        }
+    }
+
     pub fn native_vision_supported(mut self, supported: bool) -> Self {
         self.native_vision_supported = Some(supported);
         self

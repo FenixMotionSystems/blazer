@@ -302,6 +302,50 @@ impl App {
             }))
     }
 
+    /// Every direct provider this host has configured, as configs a child
+    /// agent can be built from — keyed by provider id.
+    ///
+    /// A direct host used to hand the agent nothing at all here, so the only
+    /// provider a child could run on was the one already built for the parent.
+    /// A profile naming any other configured provider failed with "provider
+    /// not found", and a profile naming only a model had no catalog entry to
+    /// apply it to. Credentials are resolved through this host's auth
+    /// namespaces, per provider.
+    pub(super) fn direct_provider_catalog(
+    ) -> std::collections::HashMap<String, blazer_common::llm::ProviderConfig> {
+        let namespace = Self::current_client_connection()
+            .ok()
+            .and_then(|connection| connection.auth_namespace)
+            .unwrap_or_else(|| "tui".to_string());
+        let namespaces = blazer_common::auth_lookup_namespaces(Some(namespace.as_str()));
+
+        // The catalog (presets + models.dev + project files) describes what
+        // COULD be configured; providers.json says what this user actually
+        // set up. Only the second is offered to a child.
+        let configured: std::collections::HashSet<String> =
+            blazer_common::llm::writable_providers_path()
+                .map(|path| {
+                    blazer_common::providers_store::load_at(&path)
+                        .into_iter()
+                        .map(|entry| entry.id)
+                        .collect()
+                })
+                .unwrap_or_default();
+        if configured.is_empty() {
+            return std::collections::HashMap::new();
+        }
+
+        let cwd = std::env::current_dir().ok();
+        let entries: Vec<_> = blazer_common::llm::load_direct_provider_catalog(cwd.as_deref())
+            .into_iter()
+            .filter(|entry| configured.contains(&entry.id))
+            .collect();
+
+        blazer_common::llm::direct_provider_catalog_configs(&entries, |id| {
+            blazer_common::resolve_provider_api_key(&namespaces, id)
+        })
+    }
+
     pub(super) fn current_client_model_and_context_map(
     ) -> (Option<String>, std::collections::BTreeMap<String, u32>) {
         match Self::load_client_toml_for_write() {

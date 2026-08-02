@@ -680,6 +680,115 @@ pub fn writable_providers_path() -> Option<PathBuf> {
 
 /// The path the route manager writes to: sits beside `providers.json` so both
 /// live in the same writable directory. `BLAZER_ROUTES_FILE` env override takes
+
+/// Build the `ProviderConfig` a direct host uses to talk to one configured
+/// provider, for one model.
+///
+/// Shared so that "which provider am I on" and "which providers could a child
+/// use" are answered the same way everywhere. Direct hosts used to derive this
+/// only for the one provider the user had selected, which is why a child agent
+/// pinned to any other configured provider had nothing to be built from.
+///
+/// The API key is passed in already resolved. Credential lookup is
+/// namespace-aware and belongs to the host — this crate does not know which
+/// namespace a given surface is authenticating under, and guessing is how a
+/// key from one context leaks into another. The entry's own `api_key` /
+/// `api_key_env` are used only as a fallback, because those are part of the
+/// provider's own configuration rather than a stored credential.
+pub fn provider_config_for_entry(
+    entry: &DirectProviderCatalogEntry,
+    model: Option<&str>,
+    api_key: Option<String>,
+) -> ProviderConfig {
+    let model = model
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            entry
+                .default_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|model| !model.is_empty())
+                .map(str::to_string)
+        })
+        .or_else(|| entry.models.first().cloned());
+
+    let per_model = |map: &std::collections::BTreeMap<String, u32>| {
+        model.as_deref().and_then(|name| map.get(name).copied())
+    };
+
+    let defaults = ProviderConfig::default();
+    ProviderConfig {
+        provider: entry
+            .provider
+            .as_deref()
+            .map(ProviderKind::from_str)
+            .unwrap_or(ProviderKind::OpenAiCompat),
+        base_url: entry.base_url.clone(),
+        api_key: api_key
+            .filter(|key| !key.trim().is_empty())
+            .or_else(|| {
+                entry
+                    .api_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|key| !key.is_empty())
+                    .map(str::to_string)
+            })
+            .or_else(|| {
+                entry
+                    .api_key_env
+                    .as_deref()
+                    .and_then(|var| std::env::var(var).ok())
+                    .map(|key| key.trim().to_string())
+                    .filter(|key| !key.is_empty())
+            }),
+        temperature: entry.temperature.unwrap_or(defaults.temperature),
+        top_p: entry.top_p.unwrap_or(defaults.top_p),
+        // Per-model beats the provider-wide cap, same precedence the pickers use.
+        max_tokens: per_model(&entry.model_output_tokens).or(entry.max_tokens),
+        stop_sequences: if entry.stop_sequences.is_empty() {
+            defaults.stop_sequences
+        } else {
+            entry.stop_sequences.clone()
+        },
+        reasoning_effort: model
+            .as_deref()
+            .and_then(|name| entry.model_reasoning_efforts.get(name).cloned()),
+        vision_supported: model
+            .as_deref()
+            .and_then(|name| entry.model_vision_support.get(name).copied())
+            .or(entry.vision_supported)
+            .unwrap_or(false),
+        tool_mode: model
+            .as_deref()
+            .and_then(|name| entry.model_tool_modes.get(name).copied()),
+        model_name: model,
+        ..ProviderConfig::default()
+    }
+}
+
+/// Every configured direct provider, as configs a child agent could be built
+/// from — not just the one the host happens to be talking to.
+///
+/// `resolve_key` is the host's namespace-aware credential lookup, called once
+/// per provider id.
+pub fn direct_provider_catalog_configs(
+    entries: &[DirectProviderCatalogEntry],
+    mut resolve_key: impl FnMut(&str) -> Option<String>,
+) -> std::collections::HashMap<String, ProviderConfig> {
+    entries
+        .iter()
+        .map(|entry| {
+            (
+                entry.id.clone(),
+                provider_config_for_entry(entry, None, resolve_key(&entry.id)),
+            )
+        })
+        .collect()
+}
+
 /// priority; otherwise derives from the providers path.
 pub fn writable_routes_path() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("BLAZER_ROUTES_FILE") {
@@ -3995,5 +4104,120 @@ mod native_tool_tests {
             !head.contains("bearer raw-override"),
             "raw authorization must never be applied: {head}"
         );
+    }
+}
+
+#[cfg(test)]
+mod direct_provider_config_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn entry(id: &str) -> DirectProviderCatalogEntry {
+        DirectProviderCatalogEntry {
+            id: id.to_string(),
+            label: Some(id.to_uppercase()),
+            base_url: format!("https://api.{id}.test"),
+            default_model: Some(format!("{id}-default")),
+            models: vec![format!("{id}-default"), format!("{id}-big")],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_provider_with_no_model_named_uses_its_default() {
+        let cfg = provider_config_for_entry(&entry("moonshot"), None, None);
+        assert_eq!(cfg.model_name.as_deref(), Some("moonshot-default"));
+        assert_eq!(cfg.base_url, "https://api.moonshot.test");
+    }
+
+    #[test]
+    fn a_named_model_wins_over_the_default() {
+        let cfg = provider_config_for_entry(&entry("moonshot"), Some("moonshot-big"), None);
+        assert_eq!(cfg.model_name.as_deref(), Some("moonshot-big"));
+    }
+
+    /// Per-model settings are why one provider can host models that behave
+    /// nothing alike: the effort, the output cap and the tool protocol all
+    /// belong to the model, not to the endpoint.
+    #[test]
+    fn per_model_settings_follow_the_model_not_the_provider() {
+        let mut source = entry("openrouter");
+        source.max_tokens = Some(4096);
+        source.model_output_tokens = BTreeMap::from([("openrouter-big".to_string(), 32_000u32)]);
+        source.model_reasoning_efforts =
+            BTreeMap::from([("openrouter-big".to_string(), "max".to_string())]);
+        source.model_tool_modes =
+            BTreeMap::from([("openrouter-big".to_string(), ToolMode::Native)]);
+
+        let big = provider_config_for_entry(&source, Some("openrouter-big"), None);
+        assert_eq!(big.max_tokens, Some(32_000));
+        assert_eq!(big.reasoning_effort.as_deref(), Some("max"));
+        assert_eq!(big.tool_mode, Some(ToolMode::Native));
+
+        let plain = provider_config_for_entry(&source, Some("openrouter-default"), None);
+        assert_eq!(
+            plain.max_tokens,
+            Some(4096),
+            "falls back to the provider cap"
+        );
+        assert_eq!(plain.reasoning_effort, None);
+        assert_eq!(plain.tool_mode, None);
+    }
+
+    #[test]
+    fn the_wire_format_comes_from_the_entry() {
+        let mut anthropic = entry("anthropic");
+        anthropic.provider = Some("anthropic".into());
+        assert_eq!(
+            provider_config_for_entry(&anthropic, None, None).provider,
+            ProviderKind::AnthropicCompat
+        );
+
+        let mut responses = entry("openai");
+        responses.provider = Some("openai-responses".into());
+        assert_eq!(
+            provider_config_for_entry(&responses, None, None).provider,
+            ProviderKind::OpenAiResponses
+        );
+    }
+
+    /// The host resolves credentials, because only the host knows which
+    /// namespace it is authenticating under.
+    #[test]
+    fn the_hosts_key_wins_over_the_entrys_own() {
+        let mut source = entry("moonshot");
+        source.api_key = Some("from-the-file".into());
+        let cfg = provider_config_for_entry(&source, None, Some("from-the-namespace".into()));
+        assert_eq!(cfg.api_key.as_deref(), Some("from-the-namespace"));
+    }
+
+    #[test]
+    fn a_blank_host_key_falls_back_rather_than_blanking_the_provider() {
+        let mut source = entry("moonshot");
+        source.api_key = Some("from-the-file".into());
+        let cfg = provider_config_for_entry(&source, None, Some("   ".into()));
+        assert_eq!(cfg.api_key.as_deref(), Some("from-the-file"));
+    }
+
+    /// The whole point: a child pinned to a provider the parent is not using
+    /// must still find something to be built from.
+    #[test]
+    fn the_catalog_carries_every_configured_provider_not_just_the_active_one() {
+        let entries = vec![entry("moonshot"), entry("openai"), entry("llamacpp")];
+        let catalog = direct_provider_catalog_configs(&entries, |id| {
+            (id == "moonshot").then(|| "sk-moonshot".to_string())
+        });
+
+        assert_eq!(catalog.len(), 3);
+        assert_eq!(
+            catalog["moonshot"].api_key.as_deref(),
+            Some("sk-moonshot"),
+            "each provider gets its own credential"
+        );
+        assert_eq!(
+            catalog["openai"].api_key, None,
+            "and a provider with no stored key is left keyless, not given another's"
+        );
+        assert_eq!(catalog["llamacpp"].base_url, "https://api.llamacpp.test");
     }
 }

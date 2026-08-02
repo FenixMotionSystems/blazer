@@ -6610,6 +6610,7 @@ mod swarm_scope_tests {
                 provider: blazer_common::llm::ProviderKind::OpenAiCompat,
                 base_url: "http://127.0.0.1:1".into(),
                 model_name: Some("kimi-k2.7-code".into()),
+                api_key: Some("sk-live-must-never-be-persisted".into()),
                 ..blazer_common::llm::ProviderConfig::default()
             },
         );
@@ -6682,6 +6683,18 @@ mod swarm_scope_tests {
             "the model the profile pinned, not the coordinator's"
         );
         assert_eq!(record.launch.profile_name.as_deref(), Some("cheap"));
+
+        // The launch spec is written to disk and read back by anything that
+        // lists or resumes this member. A credential that reached it would be
+        // sitting in plain text in the runtime directory, copied into every
+        // future relaunch.
+        let persisted =
+            std::fs::read_to_string(runtime.path().join("members").join(format!("{sid}.json")))
+                .expect("the member record is on disk");
+        assert!(
+            !persisted.contains("sk-live-must-never-be-persisted"),
+            "the provider key reached the member record"
+        );
 
         agent.running_subagents.close(&sid);
     }

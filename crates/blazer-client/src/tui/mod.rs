@@ -1249,6 +1249,24 @@ impl App {
             .session_id(session_id.clone())
             .exa_api_key(exa_api_key)
             .model_name(llm.model.clone())
+            // Direct mode: tell the agent which provider it is on, and give it
+            // every provider this host has configured. Without the first, a
+            // profile that pins only a model has nothing to inherit from;
+            // without the second, a profile naming another configured provider
+            // cannot be built at all. Server mode has set both for a while.
+            .provider_id_opt(if connection_mode == "server" {
+                None
+            } else {
+                Self::current_client_connection()
+                    .ok()
+                    .and_then(|connection| connection.provider)
+                    .filter(|id| !id.trim().is_empty())
+            })
+            .provider_catalog(if connection_mode == "server" {
+                Default::default()
+            } else {
+                Self::direct_provider_catalog()
+            })
             .native_vision_supported(native_vision_supported)
             .tool_mode(tool_mode)
             .session_store_dir(session_store_dir.clone())
