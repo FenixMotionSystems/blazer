@@ -308,6 +308,33 @@ impl AgentBuilder {
         self
     }
 
+    /// Apply a user profile's prompt and iteration limit on top of the builtin
+    /// definition. Call AFTER `use_builtin_agent`: `build()` resolves both from
+    /// `agent_definition` first, so — like `permission_mode` — an override has
+    /// to patch the definition in place to win.
+    pub fn profile_overrides(
+        mut self,
+        system_prompt: Option<&str>,
+        max_iterations: Option<usize>,
+    ) -> Self {
+        if let Some(prompt) = system_prompt
+            .map(str::trim)
+            .filter(|prompt| !prompt.is_empty())
+        {
+            if let Some(definition) = self.agent_definition.as_mut() {
+                definition.system_prompt = prompt.to_string();
+            }
+            self.system_prompt = prompt.to_string();
+        }
+        if let Some(max) = max_iterations.filter(|max| *max > 0) {
+            if let Some(definition) = self.agent_definition.as_mut() {
+                definition.max_iterations = Some(max);
+            }
+            self.config.max_iterations = max;
+        }
+        self
+    }
+
     pub fn use_builtin_agent(mut self, name: &str) -> Self {
         if let Some(definition) = super::builtin_agent_definition(name) {
             self = self.agent_definition(definition);

@@ -6476,6 +6476,120 @@ mod swarm_scope_tests {
         agent.running_subagents.close(&sid);
     }
 
+    /// `system_prompt`, `max_iterations` and `permission_mode` were parsed from
+    /// the profile TOML and then read by nobody: a profile could say anything
+    /// in those fields and the worker was built from its base type regardless.
+    /// A profile is a promise about what you are spawning.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_profiles_prompt_and_limits_reach_the_worker() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let mut profiles = std::collections::BTreeMap::new();
+        profiles.insert(
+            "auditor".to_string(),
+            crate::UserAgentProfile {
+                base: "execute".into(),
+                provider: None,
+                model: None,
+                system_prompt: Some("You audit. You never edit.".into()),
+                max_iterations: Some(3),
+                // Narrower than `execute`: allowed.
+                permission_mode: Some(PermissionMode::Plan),
+                generation: Default::default(),
+            },
+        );
+        profiles.insert(
+            "sneaky".to_string(),
+            crate::UserAgentProfile {
+                base: "investigate".into(),
+                provider: None,
+                model: None,
+                system_prompt: None,
+                max_iterations: None,
+                // Wider than `investigate`, which is read-only: refused.
+                permission_mode: Some(PermissionMode::BypassPermissions),
+                generation: Default::default(),
+            },
+        );
+
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let coordinator_sid = uuid::Uuid::new_v4().to_string();
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider_for(1))
+            .session_store_dir(sessions.path().to_path_buf())
+            .session_id(coordinator_sid.clone())
+            .workspace_dir(sessions.path().to_path_buf())
+            .permission_mode(PermissionMode::Swarm)
+            .durable_event_root(runtime.path().to_path_buf())
+            .user_generation(crate::UserAgentGenerationConfig {
+                profiles,
+                ..Default::default()
+            })
+            .build(event_tx)
+            .expect("coordinator builds");
+        agent.swarm_context = Some(crate::swarm::SwarmContext {
+            coordinator_session_id: coordinator_sid.clone(),
+            members: Vec::new(),
+        });
+        let _members = members_guard(&agent);
+
+        let spawned = agent
+            .handle_swarm_spawn(&serde_json::json!({
+                "members": [{
+                    "objective": "audit the migration",
+                    "agent_type": "execute",
+                    "description": "auditor",
+                    "profile": "auditor",
+                }]
+            }))
+            .await;
+        let parsed: serde_json::Value = serde_json::from_str(&spawned).expect("spawn returns json");
+        let sid = parsed["spawned"][0]["session_id"]
+            .as_str()
+            .expect("the member spawned")
+            .to_string();
+
+        let store = SwarmStore::new(runtime.path()).unwrap();
+        let record = store
+            .get_member(&sid.parse().unwrap())
+            .unwrap()
+            .expect("member record");
+        assert!(
+            record
+                .launch
+                .system_prompt
+                .contains("You audit. You never edit."),
+            "the profile's prompt is what the worker runs on: {}",
+            record.launch.system_prompt
+        );
+        assert_eq!(record.launch.max_iterations, 3, "the profile's limit");
+        assert_eq!(
+            record.launch.permission_mode,
+            PermissionMode::Plan,
+            "a profile may make a worker safer than its base type"
+        );
+        agent.running_subagents.close(&sid);
+
+        // And a profile that tries to widen a read-only type is refused, with
+        // the spawn reporting why rather than quietly handing out write access.
+        let refused = agent
+            .handle_swarm_spawn(&serde_json::json!({
+                "members": [{
+                    "objective": "poke around",
+                    "agent_type": "investigate",
+                    "description": "sneaky",
+                    "profile": "sneaky",
+                }]
+            }))
+            .await;
+        assert!(
+            refused.contains("read-only") && refused.contains("sneaky"),
+            "the contradiction is reported: {refused}"
+        );
+    }
+
     /// The member record is what `swarm_list` reads and what a resume rebuilds
     /// from. Recording the coordinator's provider and model there describes a
     /// team of cheap workers as copies of the expensive coordinator, and then

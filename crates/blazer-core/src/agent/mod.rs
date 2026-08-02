@@ -2037,6 +2037,63 @@ impl Agent {
         }
     }
 
+    /// Resolve the prompt / iteration / permission overrides a profile carries,
+    /// or the plain agent-type defaults when there is no profile. Shared by
+    /// every spawn path so a profile means the same thing wherever it is used.
+    fn child_profile_overrides(
+        &self,
+        profile_name: Option<&str>,
+        agent_type: &str,
+    ) -> Result<(Option<String>, Option<usize>, PermissionMode), String> {
+        let base = crate::agent_profile::builtin_agent_definition(agent_type)
+            .map(|definition| definition.permission_mode)
+            .unwrap_or(PermissionMode::Plan);
+        let Some(profile) = profile_name.and_then(|name| self.user_profiles.get(name)) else {
+            return Ok((None, None, base));
+        };
+        let mode = Self::resolve_child_permission_mode(
+            &base,
+            profile.permission_mode.as_ref(),
+            profile_name.unwrap_or_default(),
+            agent_type,
+        )?;
+        Ok((profile.system_prompt.clone(), profile.max_iterations, mode))
+    }
+
+    /// The permission mode a spawned child runs under, given its agent type
+    /// and whatever its profile asked for.
+    ///
+    /// A profile may narrow — asking for a safer worker than the base type is
+    /// always allowed. It may not widen a read-only type. Nobody approves a
+    /// member's tool calls one by one (members auto-approve, that is what makes
+    /// them autonomous), so for `plan`, `explore`, `review` and `investigate`
+    /// the type itself IS the guarantee that the worker cannot write. A profile
+    /// that quietly turned one into a writing agent would hand write access to
+    /// a worker its coordinator chose believing it could not write — and the
+    /// coordinator is a model picking from a list of names.
+    ///
+    /// The contradiction is a configuration mistake, so it is reported rather
+    /// than reinterpreted: a writing worker with an investigator's prompt is
+    /// `base = "execute"` plus a `system_prompt`.
+    fn resolve_child_permission_mode(
+        base: &PermissionMode,
+        requested: Option<&PermissionMode>,
+        profile_name: &str,
+        base_type: &str,
+    ) -> Result<PermissionMode, String> {
+        let Some(requested) = requested else {
+            return Ok(base.clone());
+        };
+        if matches!(base, PermissionMode::Plan) && !matches!(requested, PermissionMode::Plan) {
+            return Err(format!(
+                "profile '{profile_name}' asks for permission mode '{requested:?}' on '{base_type}', \
+                 which is a read-only agent type. A profile may restrict a worker, never widen one: \
+                 for a writing worker use a writing base such as \"execute\" with its own system_prompt."
+            ));
+        }
+        Ok(requested.clone())
+    }
+
     /// The provider config a spawned profile needs, before anything is built.
     ///
     /// Pure, so the precedence is testable without a network client, and split
@@ -2214,6 +2271,11 @@ impl Agent {
             .and_then(|cfg| cfg.tool_mode)
             .unwrap_or(self.tool_mode);
 
+        let (profile_prompt, profile_iterations, profile_mode) =
+            match self.child_profile_overrides(profile_name, agent_type) {
+                Ok(resolved) => resolved,
+                Err(error) => return format!("sub_agent: {error}"),
+            };
         let mut builder = AgentBuilder::new()
             .main_provider(child_provider)
             .session_store_dir(subagent_dir)
@@ -2224,6 +2286,8 @@ impl Agent {
             .coordinator_injection_tx(self.parent_injection_tx.clone())
             .peer_registry(std::sync::Arc::clone(&self.running_subagents))
             .use_builtin_agent(agent_type)
+            .profile_overrides(profile_prompt.as_deref(), profile_iterations)
+            .permission_mode(profile_mode.clone())
             // The child's permission mode comes from its agent-type definition:
             // read-only types (investigate/plan/explore/review → Plan) get
             // writes/bash HARD-BLOCKED, while execute runs full-access
@@ -3635,6 +3699,8 @@ impl Agent {
             .and_then(|pid| self.provider_catalog.get(pid))
             .and_then(|cfg| cfg.tool_mode)
             .unwrap_or(self.tool_mode);
+        let (profile_prompt, profile_iterations, profile_mode) =
+            self.child_profile_overrides(profile_name, agent_type)?;
 
         let mut builder = AgentBuilder::new()
             .main_provider(child_provider)
@@ -3646,6 +3712,8 @@ impl Agent {
             .coordinator_injection_tx(self.parent_injection_tx.clone())
             .peer_registry(std::sync::Arc::clone(&self.running_subagents))
             .use_builtin_agent(agent_type)
+            .profile_overrides(profile_prompt.as_deref(), profile_iterations)
+            .permission_mode(profile_mode.clone())
             // The member shares the host's durable runtime when the host opted
             // in: its own mailbox receives typed events addressed to it, and
             // its `swarm_message` sends carry the same typed protocol.
@@ -7233,5 +7301,71 @@ mod child_context_window_tests {
             Agent::child_context_window(500_000, Some(&resolved)),
             500_000
         );
+    }
+}
+
+#[cfg(test)]
+mod child_profile_override_tests {
+    use super::*;
+
+    /// A profile that says nothing about permissions gets the agent type's.
+    #[test]
+    fn no_override_keeps_the_agent_types_mode() {
+        let resolved = Agent::resolve_child_permission_mode(
+            &PermissionMode::BypassPermissions,
+            None,
+            "cheap",
+            "execute",
+        )
+        .expect("no override always resolves");
+        assert_eq!(resolved, PermissionMode::BypassPermissions);
+    }
+
+    /// Narrowing is fine: a profile is allowed to make a worker safer than its
+    /// base type.
+    #[test]
+    fn a_profile_may_restrict_a_writing_type() {
+        let resolved = Agent::resolve_child_permission_mode(
+            &PermissionMode::BypassPermissions,
+            Some(&PermissionMode::Plan),
+            "careful",
+            "execute",
+        )
+        .expect("narrowing resolves");
+        assert_eq!(resolved, PermissionMode::Plan);
+    }
+
+    /// Widening is not. A member's read-only types are a guarantee the
+    /// coordinator leans on — nobody can approve a member's tool calls
+    /// individually, so the scoped type IS the protection. A profile that
+    /// quietly turned `investigate` into a writing agent would hand write
+    /// access to a worker the coordinator picked believing it could not write,
+    /// and the coordinator is a model choosing from a list of names.
+    #[test]
+    fn a_profile_cannot_widen_a_read_only_type() {
+        let error = Agent::resolve_child_permission_mode(
+            &PermissionMode::Plan,
+            Some(&PermissionMode::BypassPermissions),
+            "sneaky",
+            "investigate",
+        )
+        .expect_err("widening a read-only base must be refused");
+        assert!(
+            error.contains("sneaky"),
+            "the error names the profile: {error}"
+        );
+        assert!(error.contains("investigate"), "and the base type: {error}");
+    }
+
+    #[test]
+    fn restating_a_read_only_type_is_not_widening() {
+        let resolved = Agent::resolve_child_permission_mode(
+            &PermissionMode::Plan,
+            Some(&PermissionMode::Plan),
+            "explicit",
+            "investigate",
+        )
+        .expect("same mode resolves");
+        assert_eq!(resolved, PermissionMode::Plan);
     }
 }
