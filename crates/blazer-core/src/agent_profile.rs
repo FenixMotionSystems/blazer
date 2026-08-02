@@ -136,7 +136,10 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
                 "A good plan names the exact files to touch, the change in each, the test strategy, the risks and\n",
                 "dependencies, and any open questions — concrete enough that another agent could execute it without\n",
                 "re-deriving your analysis.\n",
-                "Your final message: a short summary of the plan and where it was written."
+                "Your final message: a short summary of the plan and where it was written.\n",
+                "If you are a swarm member: your final response is delivered automatically to the coordinator — never call\n",
+                "swarm_message merely to announce completion. Use it only when the coordinator or another member needs\n",
+                "information before your final response."
             )
             .into(),
             permission_mode: PermissionMode::Plan,
@@ -170,7 +173,10 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
                 "agent's job, not yours.\n",
                 "Do not drift into deep analysis or implementation. Read only the most relevant files and summarize\n",
                 "pointers, not full contents.\n",
-                "Your report IS your final message, delivered automatically to whoever asked when your turn ends."
+                "Your report IS your final message, delivered automatically to whoever asked when your turn ends.\n",
+                "If you are a swarm member: your final response is delivered automatically to the coordinator — never call\n",
+                "swarm_message merely to announce completion. Use it only when the coordinator or another member needs\n",
+                "information before your final response."
             )
             .into(),
             permission_mode: PermissionMode::Plan,
@@ -202,7 +208,10 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
                 "For each issue: cite the exact path and lines, explain why it matters, and describe the correct fix in\n",
                 "words. Do not skip edge cases, error-handling paths, or security boundaries. Structure your report:\n",
                 "Summary, Critical, Warnings, Suggestions.\n",
-                "Your report IS your final message, delivered automatically to whoever asked when your turn ends."
+                "Your report IS your final message, delivered automatically to whoever asked when your turn ends.\n",
+                "If you are a swarm member: your final response is delivered automatically to the coordinator — never call\n",
+                "swarm_message merely to announce completion. Use it only when the coordinator or another member needs\n",
+                "information before your final response."
             )
             .into(),
             permission_mode: PermissionMode::Plan,
@@ -279,7 +288,10 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
                 "Make only the changes the task needs: no unrelated refactoring, no over-engineering, no \"while I'm here\".\n",
                 "You cannot ask the user questions. If you hit a genuine blocker, state it clearly in your final message and\n",
                 "stop; otherwise keep going until the work is done and verified.\n",
-                "Your final message: what changed, what you verified (the exact tests + result), and anything left open."
+                "Your final message: what changed, what you verified (the exact tests + result), and anything left open.\n",
+                "If you are a swarm member: your final response is delivered automatically to the coordinator — never call\n",
+                "swarm_message merely to announce completion. Use it only when the coordinator or another member needs\n",
+                "information before your final response."
             )
             .into(),
             permission_mode: PermissionMode::BypassPermissions,

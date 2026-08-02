@@ -1599,13 +1599,13 @@ mod native_loop_tests {
 
     /// A scripted provider: records every ChatInput it receives and answers
     /// each call with the next pre-scripted batch of stream events.
-    struct ScriptedProvider {
+    pub(crate) struct ScriptedProvider {
         inputs: Mutex<Vec<ChatInput>>,
         scripts: Mutex<VecDeque<Vec<StreamEvent>>>,
     }
 
     impl ScriptedProvider {
-        fn new(scripts: Vec<Vec<StreamEvent>>) -> Self {
+        pub(crate) fn new(scripts: Vec<Vec<StreamEvent>>) -> Self {
             Self {
                 inputs: Mutex::new(Vec::new()),
                 scripts: Mutex::new(VecDeque::from(scripts)),
@@ -1648,7 +1648,7 @@ mod native_loop_tests {
         }
     }
 
-    fn done() -> StreamEvent {
+    pub(crate) fn done() -> StreamEvent {
         StreamEvent::Done {
             tokens_predicted: 1,
             tokens_evaluated: 1,
@@ -3360,5 +3360,401 @@ mod native_loop_tests {
             events.iter().any(|msg| matches!(msg, AgentMessage::Compacted { .. })),
             "Compacted event must follow Compacting"
         );
+    }
+}
+
+// =============================================================================
+// Task 5: typed individual turn outcomes. The member supervisor emits a typed
+// `Completion`/`Failure` event into the coordinator's mailbox BEFORE the member
+// is marked idle, and persists the member's terminal state in the store.
+// =============================================================================
+#[cfg(test)]
+mod swarm_completion_delivery_tests {
+    use super::*;
+    use blazer_common::llm::{ChatInput, LlmHealth, StreamEvent};
+    use crate::agent::run_loop::native_loop_tests::{done, ScriptedProvider};
+    use std::future::Future;
+    use std::pin::Pin;
+    use crate::swarm_event::{
+        AgentEventKind, AgentLifecycleStatus, AgentSessionId, EndpointKind, WakePolicy,
+    };
+    use crate::swarm_store::SwarmStore;
+    use crate::test_support::blazer_home_guard;
+    use std::time::Duration;
+
+    /// Coordinator with durable events opted in, plus the hub for the same
+    /// runtime root. The coordinator never runs a turn in these tests, so every
+    /// member event waits in its mailbox — which is exactly what "durable,
+    /// session-addressed, waking the coordinator at its next boundary" means.
+    fn coordinator(
+        sessions: &std::path::Path,
+        runtime: &std::path::Path,
+        scripts: Vec<Vec<StreamEvent>>,
+    ) -> (Agent, Arc<ScriptedProvider>, Arc<MailboxHub>, AgentSessionId) {
+        let provider = Arc::new(ScriptedProvider::new(scripts));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let coordinator_sid = uuid::Uuid::new_v4().to_string();
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(sessions.to_path_buf())
+            .session_id(coordinator_sid.clone())
+            .workspace_dir(sessions.to_path_buf())
+            .permission_mode(PermissionMode::Swarm)
+            .durable_event_root(runtime.to_path_buf())
+            .build(event_tx)
+            .expect("coordinator builds");
+        agent.swarm_context = Some(crate::swarm::SwarmContext {
+            coordinator_session_id: coordinator_sid.clone(),
+            members: Vec::new(),
+        });
+        let hub = MailboxHub::for_root(runtime).unwrap();
+        (
+            agent,
+            provider,
+            hub,
+            coordinator_sid.parse().expect("uuid coordinator id"),
+        )
+    }
+
+    async fn spawn_one(agent: &mut Agent, objective: &str) -> String {
+        let result = agent
+            .handle_swarm_spawn(&serde_json::json!({
+                "members": [
+                    {"objective": objective, "agent_type": "execute", "description": "A"}
+                ]
+            }))
+            .await;
+        serde_json::from_str::<serde_json::Value>(&result).expect("spawn returns json")
+            ["spawned"][0]["session_id"]
+            .as_str()
+            .expect("spawned session id")
+            .to_string()
+    }
+
+    /// Wait for one legacy completion notification (the member finished its
+    /// turn; the monitor marks it idle after the durable event is queued).
+    async fn wait_for_completion_notification(agent: &mut Agent) {
+        let rx = agent
+            .tool_injection_rx
+            .as_mut()
+            .expect("tool injection channel");
+        let _ = tokio::time::timeout(Duration::from_secs(15), rx.recv())
+            .await
+            .expect("member completion notification arrives")
+            .expect("channel open");
+    }
+
+    /// An individual completion is ONE typed `Completion` event addressed to
+    /// the coordinator, sent by the member, delivered durably — even though the
+    /// coordinator has no active turn (nothing is running, nothing was typed).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_member_completion_is_one_typed_event_in_the_coordinator_mailbox() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let (mut agent, _provider, hub, coordinator_sid) = coordinator(
+            sessions.path(),
+            runtime.path(),
+            vec![vec![
+                StreamEvent::Token {
+                    content: "final report".into(),
+                },
+                done(),
+            ]],
+        );
+        let sid = spawn_one(&mut agent, "research the bug").await;
+        wait_for_completion_notification(&mut agent).await;
+        // Close first: an assertion failure must never leave the member's
+        // live-idle loop holding the test runtime hostage.
+        agent.running_subagents.close(&sid);
+
+        assert_eq!(hub.pending_for_session(&coordinator_sid).unwrap(), 1);
+
+        let claim = hub
+            .claim_next(&coordinator_sid)
+            .unwrap()
+            .expect("a pending completion");
+        let event = claim.event();
+        assert_eq!(event.kind, AgentEventKind::Completion);
+        assert_eq!(event.to_session_id, coordinator_sid);
+        assert_eq!(event.from.kind, EndpointKind::Agent);
+        assert_eq!(
+            event.from.session_id.as_ref().expect("sender id").to_string(),
+            sid
+        );
+        assert_eq!(event.body, "final report");
+        assert_eq!(event.wake_policy, WakePolicy::IfIdleStartTurn);
+        hub.ack(&coordinator_sid, &claim).unwrap();
+
+        let store = SwarmStore::new(runtime.path()).unwrap();
+        let record = store
+            .get_member(&sid.parse().unwrap())
+            .unwrap()
+            .expect("member record persisted at spawn");
+        assert_eq!(record.state, AgentLifecycleStatus::Idle);
+        assert_eq!(record.last_report.as_deref(), Some("final report"));
+    }
+
+    /// Two members finishing near-simultaneously deliver two individual
+    /// `Completion` events — no batching, no barrier, no synthetic summary.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_simultaneous_completions_deliver_two_individual_events() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let (mut agent, _provider, hub, coordinator_sid) = coordinator(
+            sessions.path(),
+            runtime.path(),
+            vec![
+                vec![
+                    StreamEvent::Token {
+                        content: "A done".into(),
+                    },
+                    done(),
+                ],
+                vec![
+                    StreamEvent::Token {
+                        content: "B done".into(),
+                    },
+                    done(),
+                ],
+            ],
+        );
+        let result = agent
+            .handle_swarm_spawn(&serde_json::json!({
+                "members": [
+                    {"objective": "task A", "agent_type": "execute", "description": "A"},
+                    {"objective": "task B", "agent_type": "execute", "description": "B"}
+                ]
+            }))
+            .await;
+        let parsed: serde_json::Value =
+            serde_json::from_str(&result).expect("spawn returns json");
+        let sids: Vec<String> = parsed["spawned"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|member| member["session_id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(sids.len(), 2);
+
+        for _ in 0..2 {
+            wait_for_completion_notification(&mut agent).await;
+        }
+        for sid in &sids {
+            agent.running_subagents.close(sid);
+        }
+
+        assert_eq!(hub.pending_for_session(&coordinator_sid).unwrap(), 2);
+        let mut kinds = Vec::new();
+        let mut senders = Vec::new();
+        let mut bodies = Vec::new();
+        while let Some(claim) = hub.claim_next(&coordinator_sid).unwrap() {
+            kinds.push(claim.event().kind.clone());
+            senders.push(
+                claim
+                    .event()
+                    .from
+                    .session_id
+                    .as_ref()
+                    .unwrap()
+                    .to_string(),
+            );
+            bodies.push(claim.event().body.clone());
+            hub.ack(&coordinator_sid, &claim).unwrap();
+        }
+        assert_eq!(kinds, vec![AgentEventKind::Completion, AgentEventKind::Completion]);
+        assert_eq!(senders.iter().filter(|id| *id == &sids[0]).count(), 1);
+        assert_eq!(senders.iter().filter(|id| *id == &sids[1]).count(), 1);
+        assert!(bodies.contains(&"A done".to_string()));
+        assert!(bodies.contains(&"B done".to_string()));
+    }
+
+    /// A provider/tool failure is a `Failure` event and a `Failed` member
+    /// record — never a `Completion` pretending the work succeeded.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_member_error_becomes_a_failure_event_not_a_completion() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let (mut agent, _provider, hub, coordinator_sid) = coordinator(
+            sessions.path(),
+            runtime.path(),
+            vec![vec![StreamEvent::Error {
+                message: "provider exploded".into(),
+            }]],
+        );
+        let sid = spawn_one(&mut agent, "do the impossible").await;
+        wait_for_completion_notification(&mut agent).await;
+        agent.running_subagents.close(&sid);
+
+        let claim = hub
+            .claim_next(&coordinator_sid)
+            .unwrap()
+            .expect("a pending failure");
+        let event = claim.event();
+        assert_eq!(event.kind, AgentEventKind::Failure);
+        assert_eq!(
+            event.from.session_id.as_ref().expect("sender id").to_string(),
+            sid
+        );
+        assert!(event.body.contains("provider exploded"));
+        hub.ack(&coordinator_sid, &claim).unwrap();
+
+        let store = SwarmStore::new(runtime.path()).unwrap();
+        let record = store
+            .get_member(&sid.parse().unwrap())
+            .unwrap()
+            .expect("member record persisted at spawn");
+        assert_eq!(record.state, AgentLifecycleStatus::Failed);
+        assert!(record
+            .last_error
+            .as_deref()
+            .is_some_and(|error| error.contains("provider exploded")));
+    }
+
+    /// A member whose run task dies without ever reporting — a panic or a lost
+    /// channel — must NOT produce a `Completion` (a close is not a report) and
+    /// is recorded `Crashed` in the store, not `Idle`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_member_that_dies_without_a_terminal_event_never_emits_a_completion() {
+        struct PanickingProvider;
+        impl LlmProvider for PanickingProvider {
+            fn health(
+                &self,
+            ) -> Pin<Box<dyn Future<Output = anyhow::Result<LlmHealth>> + Send + '_>> {
+                Box::pin(async {
+                    Ok(LlmHealth {
+                        status: "ok".into(),
+                        slots_idle: None,
+                        slots_processing: None,
+                    })
+                })
+            }
+            fn stream_completion(
+                &self,
+                _input: ChatInput,
+                _cancel: CancellationToken,
+            ) -> mpsc::Receiver<StreamEvent> {
+                panic!("the member's provider died mid-call");
+            }
+        }
+
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let (mut agent, _provider, hub, coordinator_sid) = coordinator(
+            sessions.path(),
+            runtime.path(),
+            vec![],
+        );
+        agent.main_provider = Arc::new(PanickingProvider);
+        let sid = spawn_one(&mut agent, "work that kills the runtime").await;
+
+        // Give the dying member a moment to unwind its task and close the
+        // channel. No notification can arrive (nothing ever completed), so we
+        // poll the registry until the monitor's cleanup evicts the member.
+        let registry = std::sync::Arc::clone(&agent.running_subagents);
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while std::time::Instant::now() < deadline {
+            if registry.status(&sid) == None {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(registry.status(&sid), None, "monitor cleaned up the dead member");
+
+        // Nothing was ever delivered: no completion, no failure.
+        assert_eq!(hub.pending_for_session(&coordinator_sid).unwrap(), 0);
+
+        let store = SwarmStore::new(runtime.path()).unwrap();
+        let record = store
+            .get_member(&sid.parse().unwrap())
+            .unwrap()
+            .expect("member record persisted at spawn");
+        assert_eq!(record.state, AgentLifecycleStatus::Crashed);
+    }
+
+    /// A child that sends a legitimate mid-work `swarm_message` and THEN
+    /// finishes produces exactly two distinct typed events: one `Message`, one
+    /// `Completion` — in that order. A normal finish produces one event only
+    /// (covered by the first test above).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_mid_work_message_and_the_finish_are_two_distinct_events() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let tool_call = format!(
+            "<tool_call>{}</tool_call>",
+            serde_json::json!({
+                "name": "swarm_message",
+                "arguments": {
+                    "target_session_id": "coordinator",
+                    "message": "urgent mid-work finding",
+                    "description": "finding"
+                }
+            })
+        );
+        let (mut agent, _provider, hub, coordinator_sid) = coordinator(
+            sessions.path(),
+            runtime.path(),
+            vec![
+                // Turn: call swarm_message once, then finish with the report.
+                vec![
+                    StreamEvent::Token {
+                        content: tool_call,
+                    },
+                    done(),
+                ],
+                vec![
+                    StreamEvent::Token {
+                        content: "final answer".into(),
+                    },
+                    done(),
+                ],
+            ],
+        );
+        let sid = spawn_one(&mut agent, "coordinate with the team").await;
+        // The tool result feeds back and the member's second call answers with
+        // the final report. The FIRST channel notification is the swarm_message
+        // one, so wait on the durable side instead: both events must be
+        // pending. Then close before any assertion can fail.
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while hub.pending_for_session(&coordinator_sid).unwrap() < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "message and completion must both arrive"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        agent.running_subagents.close(&sid);
+
+        assert_eq!(hub.pending_for_session(&coordinator_sid).unwrap(), 2);
+        let first = hub
+            .claim_next(&coordinator_sid)
+            .unwrap()
+            .expect("the message event first");
+        assert_eq!(first.event().kind, AgentEventKind::Message);
+        assert_eq!(first.event().body, "urgent mid-work finding");
+        assert_eq!(
+            first.event().from.session_id.as_ref().expect("sender id").to_string(),
+            sid
+        );
+        hub.ack(&coordinator_sid, &first).unwrap();
+
+        let second = hub
+            .claim_next(&coordinator_sid)
+            .unwrap()
+            .expect("the completion event second");
+        assert_eq!(second.event().kind, AgentEventKind::Completion);
+        assert_eq!(second.event().body, "final answer");
+        hub.ack(&coordinator_sid, &second).unwrap();
+
+        assert_eq!(hub.pending_for_session(&coordinator_sid).unwrap(), 0);
     }
 }

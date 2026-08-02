@@ -206,6 +206,13 @@ impl AgentBuilder {
         self
     }
 
+    /// Set the durable-event root only when one is available; keeps callers
+    /// from writing an `Option` into the builder by hand.
+    pub fn durable_event_root_opt(mut self, root: Option<&std::path::Path>) -> Self {
+        self.durable_event_root = root.map(|path| path.to_path_buf());
+        self
+    }
+
     pub fn session_store_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.session_store_dir = Some(dir.into());
         self

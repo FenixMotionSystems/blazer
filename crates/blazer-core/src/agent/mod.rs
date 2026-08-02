@@ -366,12 +366,158 @@ pub(crate) fn should_compact_and_retry(
         && history_len > keep_recent
 }
 
+/// Durable-terminal delivery context for one member. When present, the member
+/// supervisor records every turn outcome as a typed swarm event in the
+/// coordinator's mailbox BEFORE the member is marked idle, and persists the
+/// member's terminal state in the swarm store. The store record is the durable
+/// outcome; the mailbox event is the delivery; `Idle` is the consequence, never
+/// the cause.
+pub(crate) struct MemberTerminalContext {
+    pub hub: std::sync::Arc<crate::swarm_runtime::MailboxHub>,
+    pub store: std::sync::Arc<crate::swarm_store::SwarmStore>,
+    pub swarm_id: Option<crate::swarm_event::SwarmId>,
+    pub launch: crate::swarm_store::AgentLaunchSpec,
+}
+
+/// Turn a member's finished turn into its typed terminal event and persist the
+/// member's terminal state. Ordering is the whole contract:
+///
+/// 1. the event is durably enqueued in the coordinator's mailbox first;
+/// 2. only then is the member's persisted state moved to `Idle`/`Failed`.
+///
+/// A failure is a `Failure` event, never a `Completion`; a deliberate
+/// close/pause is neither (it produces no terminal event here at all).
+fn emit_member_terminal_event(
+    ctx: &MemberTerminalContext,
+    sid: &str,
+    parent_sid: &str,
+    sequence: &mut u64,
+    report: &str,
+    is_error: bool,
+) {
+    let Ok(sender) = sid.parse::<crate::swarm_event::AgentSessionId>() else {
+        tracing::warn!(target: "blazer::swarm", member = %sid, "member session id is not a UUID; terminal event not emitted");
+        return;
+    };
+    let Ok(target) = parent_sid.parse::<crate::swarm_event::AgentSessionId>() else {
+        tracing::warn!(target: "blazer::swarm", member = %sid, "coordinator session id is not a UUID; terminal event not emitted");
+        return;
+    };
+    let role = ctx.launch.builtin_role.clone();
+    let body = if report.trim().is_empty() {
+        "(no output)".to_string()
+    } else {
+        report.to_string()
+    };
+    let event = crate::swarm_event::AgentEventEnvelope {
+        version: 1,
+        event_id: crate::swarm_event::AgentEventId::new(),
+        swarm_id: ctx.swarm_id.clone(),
+        from: crate::swarm_event::AgentEndpoint {
+            kind: crate::swarm_event::EndpointKind::Agent,
+            session_id: Some(sender.clone()),
+            display_name: Some(role.clone()),
+            role: Some(role),
+        },
+        to_session_id: target,
+        kind: if is_error {
+            crate::swarm_event::AgentEventKind::Failure
+        } else {
+            crate::swarm_event::AgentEventKind::Completion
+        },
+        body,
+        description: None,
+        correlation_id: None,
+        reason: None,
+        wake_policy: crate::swarm_event::WakePolicy::IfIdleStartTurn,
+        created_at: chrono::Utc::now(),
+        sequence: *sequence,
+    };
+    *sequence += 1;
+    if let Err(error) = ctx.hub.send_event(&event) {
+        tracing::warn!(
+            target: "blazer::swarm",
+            member = %sid,
+            %error,
+            "terminal event could not be persisted; member state left unchanged"
+        );
+        return;
+    }
+    let Ok(Some(mut record)) = ctx.store.get_member(&sender) else {
+        tracing::warn!(target: "blazer::swarm", member = %sid, "no member record to update after terminal event");
+        return;
+    };
+    record.state = if is_error {
+        crate::swarm_event::AgentLifecycleStatus::Failed
+    } else {
+        crate::swarm_event::AgentLifecycleStatus::Idle
+    };
+    if is_error {
+        record.last_error = Some(event.body.clone());
+    } else {
+        record.last_report = Some(event.body.clone());
+    }
+    record.last_active_at = chrono::Utc::now();
+    if let Err(error) = ctx.store.save_member(&record) {
+        tracing::warn!(
+            target: "blazer::swarm",
+            member = %sid,
+            %error,
+            "terminal member state could not be persisted"
+        );
+    }
+}
+
+/// The member's event channel closed without any terminal record: it died, was
+/// panicked, or its run task ended mid-flight. Persist `Crashed` — never a
+/// `Completion`. A deliberately closed member is gone from the registry already
+/// (its inject channel was dropped, its status is `None`), so a live status
+/// here is exactly the signal that this exit was unexpected.
+fn mark_member_crashed_unless_terminal(
+    ctx: &MemberTerminalContext,
+    sid: &str,
+    registry: &crate::swarm_registry::SwarmRegistry,
+) {
+    let Ok(member_id) = sid.parse::<crate::swarm_event::AgentSessionId>() else {
+        return;
+    };
+    let still_live = matches!(
+        registry.status(sid),
+        Some(crate::swarm_registry::MemberStatus::Running)
+            | Some(crate::swarm_registry::MemberStatus::Spawning)
+    );
+    if !still_live {
+        return;
+    }
+    let Ok(Some(mut record)) = ctx.store.get_member(&member_id) else {
+        return;
+    };
+    record.state = crate::swarm_event::AgentLifecycleStatus::Crashed;
+    record.last_error = Some(
+        "member exited without a terminal event (crash, panic, or lost run task)".to_string(),
+    );
+    record.last_active_at = chrono::Utc::now();
+    if let Err(error) = ctx.store.save_member(&record) {
+        tracing::warn!(
+            target: "blazer::swarm",
+            member = %sid,
+            %error,
+            "crashed member state could not be persisted"
+        );
+    }
+}
+
 /// Spawn the completion watcher for a freshly spawned member. It forwards the
 /// member's events to the swarm bridge (TUI panels), folds its final answer,
 /// and — on EVERY turn completion — flips the member to `Idle` (swarm) or
 /// closes it (normal subagent) and notifies the coordinator. This is the V1-e
 /// fix: the coordinator is woken with the result even when the member just
 /// goes idle instead of dying.
+///
+/// When `terminal` is present (durable events opted in), each turn completion
+/// additionally becomes a typed `Completion`/`Failure` event in the
+/// coordinator's mailbox and a persisted member state update, emitted BEFORE
+/// the member is marked idle.
 #[allow(clippy::too_many_arguments)]
 fn spawn_member_monitor(
     mut child_rx: mpsc::Receiver<AgentMessage>,
@@ -382,9 +528,11 @@ fn spawn_member_monitor(
     bridge_tx: Option<tokio::sync::mpsc::UnboundedSender<(String, AgentMessage)>>,
     parent_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     spawn_token: String,
+    terminal: Option<MemberTerminalContext>,
 ) {
     let _ = tokio::task::spawn(async move {
         let mut last_msg = String::new();
+        let mut sequence: u64 = 1;
         while let Some(msg) = child_rx.recv().await {
             if let Some(tx) = &bridge_tx {
                 let _ = tx.send((sid.clone(), msg.clone()));
@@ -403,6 +551,16 @@ fn spawn_member_monitor(
                 }
             };
             if let Some((result, is_error)) = completion {
+                if let Some(ctx) = &terminal {
+                    emit_member_terminal_event(
+                        ctx,
+                        &sid,
+                        &parent_sid,
+                        &mut sequence,
+                        &result,
+                        is_error,
+                    );
+                }
                 registry.mark_idle(&sid);
                 notify_member_completion(
                     &sid, &parent_sid, is_swarm, &registry, &bridge_tx, &parent_tx, result,
@@ -411,9 +569,13 @@ fn spawn_member_monitor(
             }
         }
         // The member's event channel closed → its agent is gone for good.
-        // (For a swarm member this only happens after a close; the removal is
-        // idempotent.) Only evict OUR generation: the session id may already
-        // have been re-registered by sub_agent_resume.
+        // A close arrives with the member already evicted from the registry, so
+        // a still-live status means the exit was unexpected: record Crashed.
+        if let Some(ctx) = &terminal {
+            mark_member_crashed_unless_terminal(ctx, &sid, &registry);
+        }
+        // Only evict OUR generation: the session id may already have been
+        // re-registered by sub_agent_resume.
         registry.close_if_token(&sid, &spawn_token);
     });
 }
@@ -2055,6 +2217,7 @@ impl Agent {
                 self.swarm_events_tx.clone(),
                 parent_tx,
                 spawn_token,
+                None,
             );
             // Agent is !Send so we run it on a blocking thread with block_on.
             // Swarm members stay LIVE-IDLE after each turn: the loop parks on the
@@ -2345,6 +2508,7 @@ impl Agent {
             self.swarm_events_tx.clone(),
             parent_tx,
             spawn_token,
+            None,
         );
         // Agent is !Send so we run it on a blocking thread with block_on
         // (same pattern as handle_subagent_call's async path). Dropping the
@@ -2760,7 +2924,73 @@ impl Agent {
             .coordinator_injection_tx
             .as_ref()
             .map(|tx| tx.send(notification.clone()));
+
+        // Durable, typed copy, when this member was built with durable events
+        // opted in: the coordinator's mailbox holds the semantic `Message`
+        // event with sender identity, and its run loop incorporates it at the
+        // next safe boundary. Additive with the legacy outbox during the
+        // compatibility window (Tasks 5–10); the textual paths are removed in
+        // Task 18.
+        if let Err(error) = self.enqueue_typed_message_to_coordinator(&message, args.get("description"))
+        {
+            return format!("swarm_message: {error}");
+        }
+
         "Message delivered to coordinator".into()
+    }
+
+    /// Enqueue a typed `Message` event into the coordinator's mailbox, with the
+    /// member's own identity as the sender. No-op for hosts that did not opt
+    /// into durable events.
+    fn enqueue_typed_message_to_coordinator(
+        &self,
+        message: &str,
+        description: Option<&serde_json::Value>,
+    ) -> Result<(), String> {
+        let Some((hub, _)) = &self.durable_events else {
+            return Ok(());
+        };
+        let Some(coordinator_id) = self.coordinator_session_id.as_deref() else {
+            return Err("no coordinator to report to".into());
+        };
+        let sender: crate::swarm_event::AgentSessionId =
+            self.session.session_id().parse().map_err(|_| {
+                "session id is not a UUID, cannot address the coordinator mailbox".to_string()
+            })?;
+        let target: crate::swarm_event::AgentSessionId =
+            coordinator_id.parse().map_err(|_| {
+                "coordinator session id is not a UUID, cannot address its mailbox".to_string()
+            })?;
+        let role = self
+            .agent_definition
+            .as_ref()
+            .map(|definition| definition.name.clone())
+            .unwrap_or_else(|| "member".to_string());
+        let event = crate::swarm_event::AgentEventEnvelope {
+            version: 1,
+            event_id: crate::swarm_event::AgentEventId::new(),
+            swarm_id: None,
+            from: crate::swarm_event::AgentEndpoint {
+                kind: crate::swarm_event::EndpointKind::Agent,
+                session_id: Some(sender),
+                display_name: Some(role.clone()),
+                role: Some(role),
+            },
+            to_session_id: target,
+            kind: crate::swarm_event::AgentEventKind::Message,
+            body: message.to_string(),
+            description: description
+                .and_then(|value| value.as_str())
+                .map(str::to_string),
+            correlation_id: None,
+            reason: None,
+            wake_policy: crate::swarm_event::WakePolicy::IfIdleStartTurn,
+            created_at: chrono::Utc::now(),
+            sequence: chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64,
+        };
+        hub.send_event(&event)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
     }
 
     async fn handle_swarm_message(&self, args: &serde_json::Value) -> String {
@@ -2899,7 +3129,10 @@ impl Agent {
              (or just \"coordinator\") — use it for something urgent it needs before you finish.\n"
         ));
         out.push_str(
-            "When your turn ends the coordinator is woken automatically with your result; stay available for follow-up messages.",
+            "Your FINAL response is delivered automatically to the coordinator — never call swarm_message \
+             merely to announce you are done. Use swarm_message only for questions, blockers, or useful \
+             mid-work findings the coordinator needs before you finish. When your turn ends you stay live \
+             and idle until the coordinator closes you.",
         );
         out
     }
@@ -2981,7 +3214,7 @@ impl Agent {
 
         let mut builder = AgentBuilder::new()
             .main_provider(child_provider)
-            .session_store_dir(subagent_dir)
+            .session_store_dir(&subagent_dir)
             .session_id(session_id.clone())
             .workspace_dir(workspace.clone())
             .is_subagent(true)
@@ -2989,6 +3222,14 @@ impl Agent {
             .coordinator_injection_tx(self.parent_injection_tx.clone())
             .peer_registry(std::sync::Arc::clone(&self.running_subagents))
             .use_builtin_agent(agent_type)
+            // The member shares the host's durable runtime when the host opted
+            // in: its own mailbox receives typed events addressed to it, and
+            // its `swarm_message` sends carry the same typed protocol.
+            .durable_event_root_opt(
+                self.durable_events
+                    .as_ref()
+                    .map(|(hub, _)| hub.runtime_root()),
+            )
             // Permission mode comes from the agent-type definition: read-only
             // types (investigate/plan/explore/review → Plan) get writes/bash
             // hard-blocked; execute runs full-access. Autonomy is the
@@ -3056,6 +3297,74 @@ impl Agent {
             })
             .await;
 
+        // Durable terminal delivery, when the host opted in: the member's turn
+        // outcomes become typed events in the coordinator's mailbox and its
+        // state is persisted in the swarm store. The store lives under the same
+        // runtime root as the mailboxes so one root is the whole runtime.
+        let child_system_prompt = child.combined_system_prompt();
+        let child_permission_mode = child.permission_mode.clone();
+        let child_max_iterations = child
+            .agent_definition
+            .as_ref()
+            .and_then(|definition| definition.max_iterations)
+            .unwrap_or(0);
+        let terminal = self.durable_events.as_ref().map(|(hub, _)| {
+            let launch = crate::swarm_store::AgentLaunchSpec {
+                builtin_role: agent_type.to_string(),
+                profile_name: profile_name.map(str::to_string),
+                system_prompt: child_system_prompt,
+                system_prompt_version: "builtin".to_string(),
+                provider_id: self.provider_id.clone().unwrap_or_default(),
+                model: self.model_name.clone().unwrap_or_default(),
+                generation: crate::swarm_store::LaunchGenerationConfig::default(),
+                tool_mode: child_tool_mode,
+                permission_mode: child_permission_mode,
+                max_iterations: child_max_iterations,
+                workspace_path: workspace.clone(),
+                session_store_path: subagent_dir.clone(),
+                parent_session_id: self.session.session_id().parse().ok(),
+                coordinator_session_id: self.session.session_id().parse().ok(),
+                swarm_id: None,
+                ..crate::swarm_store::AgentLaunchSpec::default()
+            };            let store = crate::swarm_store::SwarmStore::new(hub.runtime_root())
+                .expect("swarm store at the mailbox runtime root");
+            let ctx = MemberTerminalContext {
+                hub: std::sync::Arc::clone(hub),
+                store: std::sync::Arc::new(store),
+                swarm_id: None,
+                launch: launch.clone(),
+            };
+            if let Ok(member_id) = session_id.parse::<crate::swarm_event::AgentSessionId>() {
+                let now = chrono::Utc::now();
+                let record = crate::swarm_store::MemberRecord {
+                    schema_version: crate::swarm_store::MEMBER_RECORD_SCHEMA_VERSION,
+                    session_id: member_id,
+                    swarm_id: None,
+                    original_swarm_id: None,
+                    coordinator_session_id: self.session.session_id().parse().ok(),
+                    original_coordinator_session_id: None,
+                    state: crate::swarm_event::AgentLifecycleStatus::Running,
+                    objective: member.objective.clone(),
+                    last_report: None,
+                    last_error: None,
+                    launch,
+                    created_at: now,
+                    last_active_at: now,
+                    resume_count: 0,
+                    transition_history: Vec::new(),
+                };
+                if let Err(error) = ctx.store.save_member(&record) {
+                    tracing::warn!(
+                        target: "blazer::swarm",
+                        member = %session_id,
+                        %error,
+                        "member spawn record could not be persisted"
+                    );
+                }
+            }
+            ctx
+        });
+
         // Completion watcher: ALWAYS spawned (with or without a TUI bridge) so the
         // coordinator is notified on every member turn completion (V1-e).
         spawn_member_monitor(
@@ -3067,6 +3376,7 @@ impl Agent {
             self.swarm_events_tx.clone(),
             self.parent_injection_tx.clone(),
             spawn_token,
+            terminal,
         );
 
         // Live-idle loop: after each turn the member parks on its injection
