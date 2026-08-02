@@ -283,7 +283,9 @@ const TOOL_SEARCH_CATALOG: &[ToolSearchEntry] = &[
     },
     ToolSearchEntry {
         tool: ToolType::SubAgentResume,
-        keywords: &["agent", "resume", "relaunch", "closed", "session", "context"],
+        keywords: &[
+            "agent", "resume", "relaunch", "closed", "session", "context",
+        ],
     },
     ToolSearchEntry {
         tool: ToolType::Lsp,

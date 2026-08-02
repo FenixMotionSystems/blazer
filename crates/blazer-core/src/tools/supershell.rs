@@ -1081,11 +1081,8 @@ mod tests {
         supershell_write(&id, "sleep 300\n", None).await.unwrap();
         tokio::time::sleep(tokio::time::Duration::from_millis(300)).await;
 
-        let killed = tokio::time::timeout(
-            std::time::Duration::from_secs(5),
-            supershell_kill(&id),
-        )
-        .await;
+        let killed =
+            tokio::time::timeout(std::time::Duration::from_secs(5), supershell_kill(&id)).await;
         assert!(killed.is_ok(), "supershell_kill hung on a blocked shell");
         assert!(killed.unwrap().is_ok(), "supershell_kill returned an error");
         assert!(

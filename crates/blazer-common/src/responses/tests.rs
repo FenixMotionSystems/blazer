@@ -191,6 +191,23 @@ async fn per_turn_effort_overrides_the_model_wide_setting() {
 }
 
 #[tokio::test]
+async fn responses_preserves_gpt_5_6_max_effort_on_the_wire() {
+    let (base, server) =
+        spawn_sse_server("data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n")
+            .await;
+    let cfg = config(&base);
+    let client = OpenAiResponsesClient::new(cfg);
+
+    let mut input = chat_input();
+    input.reasoning_effort = Some("max".into());
+    let mut rx = client.stream_completion(input, CancellationToken::new());
+    while rx.recv().await.is_some() {}
+
+    let body: serde_json::Value = serde_json::from_str(&server.await.unwrap()).unwrap();
+    assert_eq!(body["reasoning"]["effort"], "max");
+}
+
+#[tokio::test]
 async fn reasoning_effort_replaces_temperature() {
     let (base, server) = spawn_sse_server(
         "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n",

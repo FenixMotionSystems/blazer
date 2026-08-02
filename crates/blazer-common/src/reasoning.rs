@@ -6,8 +6,11 @@ use serde_json::{json, Value};
 
 /// Effort levels OpenAI exposes broadly. opencode `WIDELY_SUPPORTED_EFFORTS`.
 pub const WIDELY_SUPPORTED_EFFORTS: &[&str] = &["low", "medium", "high"];
-/// Full OpenAI vocabulary. opencode `OPENAI_EFFORTS`.
-pub const OPENAI_EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh"];
+/// Full OpenAI vocabulary across model generations. Individual models expose
+/// a capability-filtered subset; GPT-5.6 adds the literal `max` rung.
+pub const OPENAI_EFFORTS: &[&str] = &[
+    "none", "minimal", "low", "medium", "high", "xhigh", "max",
+];
 
 /// Claude family version from a model id: `claude-opus-4-8` → (4, 8),
 /// `claude-opus-5` → (5, 0), `claude-4.7-opus` → (4, 7). Minors are capped at
@@ -165,13 +168,16 @@ pub fn is_gpt5_family(model: &str) -> bool {
 }
 
 /// The strongest reasoning tier an OpenAI model actually accepts. GPT-5.2 added
-/// `xhigh`; anything older tops out at `high`. Used to land the abstract `max`
-/// level on the real ceiling instead of always collapsing it to `high`.
+/// `xhigh`; GPT-5.6 added a literal `max`; older/unknown models top out at
+/// `high`. Used to land Blazer's abstract `max` on the model's real ceiling.
+///
+/// Canonical capability source:
+/// https://developers.openai.com/api/docs/guides/latest-model
 pub fn openai_top_effort(model: &str) -> &'static str {
-    if gpt5_version(model).is_some_and(|v| v >= 2) {
-        "xhigh"
-    } else {
-        "high"
+    match gpt5_version(model) {
+        Some(v) if v >= 6 => "max",
+        Some(v) if v >= 2 => "xhigh",
+        _ => "high",
     }
 }
 
@@ -238,9 +244,9 @@ pub fn apply_reasoning(
             body["chat_template_kwargs"]["enable_thinking"] = json!(enable);
         }
         ReasoningStyle::OpenAi => {
-            // Resolve the ceiling before mutating `body`: `max` is an abstract
-            // level, and collapsing it to "high" silently threw away a tier on
-            // models that accept "xhigh" (GPT-5.2 and newer).
+            // Resolve the ceiling before mutating `body`: `max` is abstract for
+            // older OpenAI-compatible models, but a literal supported tier on
+            // GPT-5.6. GPT-5.2–5.5 top out at `xhigh`.
             let top = body
                 .get("model")
                 .and_then(Value::as_str)
@@ -597,8 +603,9 @@ mod tests {
     }
 
     #[test]
-    fn openai_max_maps_to_high() {
-        // OpenAI has no "max"; opencode tops out at "high".
+    fn unknown_openai_model_maps_abstract_max_to_high() {
+        // Preserve the conservative ceiling for an unknown/legacy model.
+        // GPT-5.6's literal `max` support is covered separately below.
         let mut body = json!({"model": "gpt"});
         apply_reasoning(
             &mut body,
@@ -608,6 +615,54 @@ mod tests {
             Some(4096),
         );
         assert_eq!(body["reasoning_effort"], json!("high"));
+    }
+
+    #[test]
+    fn gpt_5_6_preserves_literal_max_effort() {
+        for model in [
+            "gpt-5.6",
+            "gpt-5.6-sol",
+            "gpt-5.6-terra",
+            "gpt-5.6-luna",
+            "openai/gpt-5.6-sol",
+        ] {
+            let mut body = json!({"model": model});
+            apply_reasoning(
+                &mut body,
+                ReasoningStyle::OpenAi,
+                Some("max"),
+                &ReasoningCaps::default(),
+                Some(4096),
+            );
+            assert_eq!(
+                body["reasoning_effort"],
+                json!("max"),
+                "{model} must keep the GPT-5.6 max tier on the wire"
+            );
+        }
+    }
+
+    #[test]
+    fn pre_5_6_openai_models_keep_their_existing_max_ceiling() {
+        let mut gpt_52 = json!({"model": "gpt-5.2"});
+        apply_reasoning(
+            &mut gpt_52,
+            ReasoningStyle::OpenAi,
+            Some("max"),
+            &ReasoningCaps::default(),
+            Some(4096),
+        );
+        assert_eq!(gpt_52["reasoning_effort"], json!("xhigh"));
+
+        let mut legacy = json!({"model": "gpt"});
+        apply_reasoning(
+            &mut legacy,
+            ReasoningStyle::OpenAi,
+            Some("max"),
+            &ReasoningCaps::default(),
+            Some(4096),
+        );
+        assert_eq!(legacy["reasoning_effort"], json!("high"));
     }
 
     #[test]

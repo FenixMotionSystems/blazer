@@ -2054,8 +2054,10 @@ pub fn valid_efforts_for_provider<'a>(provider_id: &str, model: &str) -> (&'a [&
     if mid.contains("kimi") || mid.contains("moonshot") {
         return (&["none", "low", "medium", "high"], "Kimi");
     }
-    // OpenRouter passes reasoning.effort to upstream providers
-    if pid == "openrouter" {
+    // OpenRouter passes reasoning.effort to upstream providers. For a known
+    // GPT-5 route, let the model-specific capability block below expose its
+    // fuller ladder (including GPT-5.6 `max`) instead of clamping it here.
+    if pid == "openrouter" && !crate::reasoning::is_gpt5_family(&mid) {
         return (&["none", "low", "medium", "high"], "OpenRouter");
     }
     // MiniMax exposes no reasoning knob at all: the m2 line is thinking-only, so
@@ -2083,11 +2085,15 @@ pub fn valid_efforts_for_provider<'a>(provider_id: &str, model: &str) -> (&'a [&
         return (&["none", "low", "medium", "high", "max"], "Anthropic");
     }
     // OpenAI GPT-5 family: accepted tiers depend on the minor version. 5.1
-    // replaced GPT-5's `minimal` with `none`; 5.2 and newer additionally accept
-    // `xhigh`, which is the real ceiling there — exposing only up to `high`
-    // hid a tier on current models.
+    // replaced GPT-5's `minimal` with `none`; 5.2 added `xhigh`; 5.6 added a
+    // literal `max` rung. Keep this model-specific: sending max to a pre-5.6
+    // API can produce a 400.
     if crate::reasoning::is_gpt5_family(&mid) {
         return match crate::reasoning::gpt5_version(&mid) {
+            Some(v) if v >= 6 => (
+                &["none", "low", "medium", "high", "xhigh", "max"],
+                "OpenAI GPT-5.6+",
+            ),
             Some(1) => (&["none", "low", "medium", "high"], "OpenAI GPT-5.1"),
             Some(_) => (
                 &["none", "low", "medium", "high", "xhigh"],
@@ -2170,6 +2176,26 @@ mod openai_compat_tests {
                 "{model} should expose xhigh"
             );
         }
+        // GPT-5.6 added a real `max` rung above xhigh. This applies to all
+        // family tiers and to provider-qualified model ids.
+        for model in [
+            "gpt-5.6",
+            "gpt-5.6-sol",
+            "gpt-5.6-terra",
+            "gpt-5.6-luna",
+            "openai/gpt-5.6-sol",
+        ] {
+            assert_eq!(
+                valid_efforts_for_provider("openai", model).0,
+                &["none", "low", "medium", "high", "xhigh", "max"],
+                "{model} must advertise the complete GPT-5.6 ladder"
+            );
+        }
+        assert_eq!(
+            valid_efforts_for_provider("openrouter", "openai/gpt-5.6-luna").0,
+            &["none", "low", "medium", "high", "xhigh", "max"],
+            "a provider-qualified GPT-5.6 route keeps the model's real ladder"
+        );
         // Unversioned gpt-5 keeps `minimal` and never offered xhigh.
         let (plain, _) = valid_efforts_for_provider("openai", "gpt-5");
         assert!(plain.contains(&"minimal") && !plain.contains(&"xhigh"));
@@ -3346,6 +3372,27 @@ mod native_tool_tests {
         assert_eq!(messages[2]["role"], "assistant");
         assert_eq!(messages[2]["content"], "hello");
         assert!(messages[2].get("tool_calls").is_none());
+    }
+
+    #[tokio::test]
+    async fn chat_completions_preserves_gpt_5_6_max_effort_on_the_wire() {
+        let (base_url, server) = spawn_sse_server(OPENAI_PLAIN_SSE).await;
+        let input = ChatInput {
+            messages: vec![ChatMessage::text("user", "hard problem")],
+            reasoning_effort: Some("max".into()),
+            ..Default::default()
+        };
+        let client = OpenAiCompatClient::new(ProviderConfig {
+            model_name: Some("gpt-5.6-sol".into()),
+            ..test_config(base_url)
+        });
+
+        let events =
+            collect_events(client.stream_completion(input, CancellationToken::new())).await;
+        assert!(matches!(events.last(), Some(StreamEvent::Done { .. })));
+
+        let body = captured_body(server).await;
+        assert_eq!(body["reasoning_effort"], serde_json::json!("max"));
     }
 
     #[tokio::test]

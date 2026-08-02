@@ -97,10 +97,8 @@ pub fn run_with_timeout(
     // just wait() while they work.
     let stdout_pipe = child.stdout.take().expect("piped stdout");
     let stderr_pipe = child.stderr.take().expect("piped stderr");
-    let stdout_thread =
-        std::thread::spawn(move || read_capped(stdout_pipe, MAX_EXEC_OUTPUT_BYTES));
-    let stderr_thread =
-        std::thread::spawn(move || read_capped(stderr_pipe, MAX_EXEC_OUTPUT_BYTES));
+    let stdout_thread = std::thread::spawn(move || read_capped(stdout_pipe, MAX_EXEC_OUTPUT_BYTES));
+    let stderr_thread = std::thread::spawn(move || read_capped(stderr_pipe, MAX_EXEC_OUTPUT_BYTES));
     let status = child.wait()?;
     let (stdout_bytes, stdout_truncated) = stdout_thread.join().expect("stdout reader thread");
     let (stderr_bytes, stderr_truncated) = stderr_thread.join().expect("stderr reader thread");
@@ -186,7 +184,10 @@ mod tests {
         // Writes ~5x the exec output cap, then exits on its own well inside
         // the 30s timeout budget — proves the pipeline drains fully and
         // returns promptly instead of hanging or ballooning memory.
-        let cmd = format!("head -c {} /dev/zero | tr '\\0' 'x'", MAX_EXEC_OUTPUT_BYTES * 5);
+        let cmd = format!(
+            "head -c {} /dev/zero | tr '\\0' 'x'",
+            MAX_EXEC_OUTPUT_BYTES * 5
+        );
         let out = run_with_timeout(&m, "general", &cmd, &dir.path().join("scratch"), 30).unwrap();
         assert_eq!(out.exit_code, Some(0));
         assert!(

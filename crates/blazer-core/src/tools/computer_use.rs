@@ -68,7 +68,10 @@ fn draw_crosshair(img: &mut image::RgbaImage, cx: i32, cy: i32) {
     let r = 14.0;
     for deg in 0..720 {
         let a = (deg as f32 * 0.5).to_radians();
-        put(cx + (r * a.cos()).round() as i32, cy + (r * a.sin()).round() as i32);
+        put(
+            cx + (r * a.cos()).round() as i32,
+            cy + (r * a.sin()).round() as i32,
+        );
     }
 }
 
@@ -203,7 +206,6 @@ mod tests {
         let args: MouseClickArgs = serde_json::from_str(r#"{"x":100,"y":200}"#).unwrap();
         assert_eq!(args.button, "left");
     }
-
 }
 
 #[cfg(all(test, feature = "computer-use"))]

@@ -888,7 +888,7 @@ mod tests {
     #[test]
     fn bump_skill_stats_noop_for_unknown_skill() {
         let _home = blazer_home_guard(); // hermetic: don't scan the real ~/.blazer
-        // Should not error even if the skill doesn't exist
+                                         // Should not error even if the skill doesn't exist
         let result = bump_skill_stats(None, "nonexistent-skill", true);
         assert!(result.is_ok());
     }
@@ -922,8 +922,22 @@ mod tests {
     fn build_skills_prompt_merges_global_and_workspace_skills() {
         let home = blazer_home_guard();
         let workspace = tempdir().unwrap();
-        write_skill_at(home.path(), "general", "from-global", "Global skill.", "body").unwrap();
-        write_skill_at(workspace.path(), "general", "from-workspace", "Workspace skill.", "body").unwrap();
+        write_skill_at(
+            home.path(),
+            "general",
+            "from-global",
+            "Global skill.",
+            "body",
+        )
+        .unwrap();
+        write_skill_at(
+            workspace.path(),
+            "general",
+            "from-workspace",
+            "Workspace skill.",
+            "body",
+        )
+        .unwrap();
         let manifest = serde_json::json!({
             "memory": { "workspace": workspace.path() }
         })
@@ -939,7 +953,14 @@ mod tests {
         let home = blazer_home_guard();
         let workspace = tempdir().unwrap();
         write_skill_at(home.path(), "general", "shared", "Global version.", "body").unwrap();
-        write_skill_at(workspace.path(), "general", "shared", "Workspace version.", "body").unwrap();
+        write_skill_at(
+            workspace.path(),
+            "general",
+            "shared",
+            "Workspace version.",
+            "body",
+        )
+        .unwrap();
         let manifest = serde_json::json!({
             "memory": { "workspace": workspace.path() }
         })
@@ -982,7 +1003,10 @@ mod tests {
             "scope": "global",
         });
         skill_write(&args, Some(&manifest)).await.unwrap();
-        assert!(home.path().join("skills/ops/deploy-server/SKILL.md").is_file());
+        assert!(home
+            .path()
+            .join("skills/ops/deploy-server/SKILL.md")
+            .is_file());
         assert!(
             !memory_global.path().join("skills").exists(),
             "the manifest memory.global dir must stay untouched"
@@ -1007,10 +1031,24 @@ mod tests {
     fn migration_copies_regenerates_index_and_removes_legacy_tree() {
         let legacy = tempdir().unwrap();
         let canonical = tempdir().unwrap();
-        write_skill_at(legacy.path(), "cad", "render-step", "Render step files.", "body").unwrap();
-        write_skill_at(legacy.path(), "ops", "deploy-server", "Deploy to aura.", "body2").unwrap();
+        write_skill_at(
+            legacy.path(),
+            "cad",
+            "render-step",
+            "Render step files.",
+            "body",
+        )
+        .unwrap();
+        write_skill_at(
+            legacy.path(),
+            "ops",
+            "deploy-server",
+            "Deploy to aura.",
+            "body2",
+        )
+        .unwrap();
         bump_stats_at(legacy.path(), "render-step", true).unwrap(); // creates stats.json
-        // The rest of the memory scope must be preserved.
+                                                                    // The rest of the memory scope must be preserved.
         std::fs::write(legacy.path().join("MEMORY.md"), "# MEMORY.md\n").unwrap();
 
         let m = migrate_global_skills_tree(legacy.path(), canonical.path()).unwrap();
@@ -1018,9 +1056,18 @@ mod tests {
         assert_eq!(m.already_present, 0);
         assert!(m.removed_legacy);
 
-        assert!(canonical.path().join("skills/cad/render-step/SKILL.md").is_file());
-        assert!(canonical.path().join("skills/cad/render-step/stats.json").is_file());
-        assert!(canonical.path().join("skills/ops/deploy-server/SKILL.md").is_file());
+        assert!(canonical
+            .path()
+            .join("skills/cad/render-step/SKILL.md")
+            .is_file());
+        assert!(canonical
+            .path()
+            .join("skills/cad/render-step/stats.json")
+            .is_file());
+        assert!(canonical
+            .path()
+            .join("skills/ops/deploy-server/SKILL.md")
+            .is_file());
         let index = std::fs::read_to_string(canonical.path().join("SKILLS.md")).unwrap();
         assert!(index.contains("- render-step — Render step files."));
         assert!(index.contains("- deploy-server — Deploy to aura."));
@@ -1048,15 +1095,20 @@ mod tests {
         let legacy = tempdir().unwrap();
         let canonical = tempdir().unwrap();
         write_skill_at(legacy.path(), "cad", "a", "Legacy version.", "legacy body").unwrap();
-        write_skill_at(canonical.path(), "cad", "a", "Canonical version.", "canonical body")
-            .unwrap();
+        write_skill_at(
+            canonical.path(),
+            "cad",
+            "a",
+            "Canonical version.",
+            "canonical body",
+        )
+        .unwrap();
 
         let m = migrate_global_skills_tree(legacy.path(), canonical.path()).unwrap();
         assert_eq!(m.copied, 0);
         assert_eq!(m.already_present, 1);
         assert!(m.removed_legacy);
-        let body =
-            std::fs::read_to_string(canonical.path().join("skills/cad/a/SKILL.md")).unwrap();
+        let body = std::fs::read_to_string(canonical.path().join("skills/cad/a/SKILL.md")).unwrap();
         assert!(body.contains("canonical body"));
         assert!(!legacy.path().join("skills").exists());
     }
@@ -1093,7 +1145,10 @@ mod tests {
 
         let m = migrate_global_skills_tree(legacy.path(), canonical.path()).unwrap();
         assert_eq!(m.copied, 1);
-        assert!(!m.removed_legacy, "unrecognized entry → legacy tree preserved");
+        assert!(
+            !m.removed_legacy,
+            "unrecognized entry → legacy tree preserved"
+        );
         assert!(legacy.path().join("skills").join(".DS_Store").is_file());
         assert!(canonical.path().join("skills/cad/a/SKILL.md").is_file());
     }
@@ -1254,7 +1309,10 @@ mod tests {
         // READ-ONLY guarantee: reading a Claude skill must not create blazer
         // artifacts (SKILLS.md index, stats.json) inside the Claude tree.
         assert!(!claude.path().join("SKILLS.md").exists());
-        assert!(!claude.path().join("skills/claude-skill/stats.json").exists());
+        assert!(!claude
+            .path()
+            .join("skills/claude-skill/stats.json")
+            .exists());
     }
 
     #[tokio::test]
@@ -1277,7 +1335,10 @@ mod tests {
         .await;
         restore_claude_config_dir(prev);
 
-        assert!(result.is_err(), "toggle off → claude skill must not resolve");
+        assert!(
+            result.is_err(),
+            "toggle off → claude skill must not resolve"
+        );
     }
 
     // =========================================================================
@@ -1327,10 +1388,9 @@ mod tests {
 
         // The built-in registers BEFORE disk discovery, so the user's own
         // skill wins the name without a recompile.
-        let prompt = build_skills_prompt_with_options(Some(&manifest), &builtin_opts(true)).unwrap();
-        assert!(prompt.contains(&format!(
-            "- {CUSTOMIZE_BLAZER_SKILL_NAME} — User override."
-        )));
+        let prompt =
+            build_skills_prompt_with_options(Some(&manifest), &builtin_opts(true)).unwrap();
+        assert!(prompt.contains(&format!("- {CUSTOMIZE_BLAZER_SKILL_NAME} — User override.")));
         assert!(!prompt.contains("Do NOT use"));
     }
 
