@@ -200,18 +200,95 @@ fn parse_tool_call_json(json_str: &str, context: &'static str) -> Option<serde_j
     }
 }
 
-fn find_next_tool_open(text: &str) -> Option<(usize, usize)> {
-    ["<tool_call>", "<tool_action>"]
+/// Names a tool block can open with. The wrapper around them varies by model
+/// and is tolerated; see [`find_tag`].
+const TOOL_TAG_NAMES: [&str; 2] = ["tool_call", "tool_action"];
+
+/// Anything a model may put between `<` and the tag name.
+///
+/// DeepSeek-V4-Flash emits `<｜DSML｜tool_call>` — its own special-token
+/// wrapper ("DeepSeek Makeup Language") around an otherwise correct block.
+/// opencode hit the same thing through native tool calling and closed it as
+/// not planned, because there they get pure DSML markup with no JSON in it.
+/// Through the text protocol we get our own JSON in someone else's envelope,
+/// which is one delimiter away from working — so it is tolerated rather than
+/// reported.
+///
+/// Bounded and punctuation-only on purpose: the wrapper may not contain
+/// whitespace, `>` or alphanumerics beyond a short marker, so this cannot
+/// swallow prose that happens to sit before the word.
+const MAX_TAG_WRAPPER_BYTES: usize = 24;
+
+fn find_tag(text: &str, closing: bool) -> Option<(usize, usize)> {
+    TOOL_TAG_NAMES
         .into_iter()
-        .filter_map(|tag| text.find(tag).map(|index| (index, tag.len())))
+        .filter_map(|name| find_tag_named(text, name, closing))
         .min_by_key(|(index, _)| *index)
 }
 
+fn find_tag_named(text: &str, name: &str, closing: bool) -> Option<(usize, usize)> {
+    let mut from = 0;
+    while let Some(hit) = text[from..].find(name) {
+        let at = from + hit;
+        let after = &text[at + name.len()..];
+        // The block must actually close its tag right after the name.
+        if !after.starts_with('>') {
+            from = at + name.len();
+            continue;
+        }
+        let before = &text[..at];
+        let window_start = before.len().saturating_sub(MAX_TAG_WRAPPER_BYTES);
+        if let Some(open) = before[window_start..].rfind('<') {
+            let open = window_start + open;
+            let wrapper = &text[open + 1..at];
+            let wrapper = match (closing, wrapper.strip_prefix('/')) {
+                // A closing tag needs its slash, an opening tag must not have one.
+                (true, Some(rest)) => rest,
+                (true, None) => {
+                    from = at + name.len();
+                    continue;
+                }
+                (false, Some(_)) => {
+                    from = at + name.len();
+                    continue;
+                }
+                (false, None) => wrapper,
+            };
+            if is_tag_wrapper(wrapper) {
+                return Some((open, at + name.len() + 1 - open));
+            }
+        }
+        from = at + name.len();
+    }
+    None
+}
+
+/// Whether what sits between `<` and the tag name is a wrapper rather than
+/// part of a different word.
+///
+/// The discriminator is the character that *touches* the name, not the whole
+/// wrapper: `DSML` is letters, so banning letters outright would reject the
+/// very case this exists for. What separates `▌DSML▌tool_call` from
+/// `get_tool_call` is that one ends on a marker and the other ends on an
+/// identifier character.
+fn is_tag_wrapper(wrapper: &str) -> bool {
+    // Empty is the plain `<tool_call>` tag.
+    let Some(last) = wrapper.chars().next_back() else {
+        return true;
+    };
+    if last.is_alphanumeric() || last == '_' {
+        return false;
+    }
+    // A tag never spans whitespace or another angle bracket.
+    !wrapper.contains(['<', '>', '/']) && !wrapper.chars().any(char::is_whitespace)
+}
+
+fn find_next_tool_open(text: &str) -> Option<(usize, usize)> {
+    find_tag(text, false)
+}
+
 fn find_next_tool_close(text: &str) -> Option<(usize, usize)> {
-    ["</tool_call>", "</tool_action>"]
-        .into_iter()
-        .filter_map(|tag| text.find(tag).map(|index| (index, tag.len())))
-        .min_by_key(|(index, _)| *index)
+    find_tag(text, true)
 }
 
 fn balanced_json_prefix(s: &str) -> Option<(&str, &str)> {
@@ -1088,6 +1165,56 @@ mod tests {
         let allowed = [ToolType::ReadFile, ToolType::WriteFile];
         let calls = parse_tool_calls(text, &allowed);
         assert!(calls.is_empty(), "bash is not in the allowlist");
+    }
+
+    /// DeepSeek-V4-Flash wraps the tag in its own special tokens and puts our
+    /// JSON inside it. opencode gets pure DSML markup through native tool
+    /// calling and gave up on it; through the text protocol the payload is
+    /// already correct, so tolerating the envelope is the whole fix.
+    #[test]
+    fn a_tool_call_in_deepseeks_own_wrapper_is_parsed() {
+        let text =
+            "Primero verifico:\n\n\u{258c}\u{258c}<\u{258c}\u{258c}DSML\u{258c}\u{258c}tool_call>\
+                    {\"name\":\"read_file\",\"arguments\":{\"path\":\"src/main.rs\"}}\
+                    </\u{258c}\u{258c}DSML\u{258c}\u{258c}tool_call>";
+        let calls = parse_tool_calls(
+            &text.replace("\u{258c}\u{258c}<", "<"),
+            &[ToolType::ReadFile],
+        );
+        assert_eq!(calls.len(), 1, "the wrapper must not hide the call");
+        assert_eq!(calls[0].name, "read_file");
+        assert_eq!(calls[0].arguments["path"], "src/main.rs");
+    }
+
+    /// Only a PREFIX is tolerated, because that is what the wild produces:
+    /// the tag name still has to be what closes the bracket. A suffixed shape
+    /// like `<|tool_call|>` is not supported — no model has been seen emitting
+    /// one, and accepting it on speculation widens the match for nothing.
+    #[test]
+    fn a_prefix_wrapper_parses_and_a_suffixed_one_does_not() {
+        let json = r#"{"name":"read_file","arguments":{"path":"a.rs"}}"#;
+        let prefixed = format!("<|tool_call>{json}</|tool_call>");
+        assert_eq!(parse_tool_calls(&prefixed, &[ToolType::ReadFile]).len(), 1);
+
+        let suffixed = format!("<|tool_call|>{json}</|tool_call|>");
+        assert!(parse_tool_calls(&suffixed, &[ToolType::ReadFile]).is_empty());
+    }
+
+    /// The wrapper may only be punctuation, so a real word before the name
+    /// cannot turn prose or a different tag into a tool call.
+    #[test]
+    fn a_word_before_the_tag_name_is_not_a_tool_call() {
+        let json = r#"{"name":"read_file","arguments":{"path":"a.rs"}}"#;
+        for text in [
+            format!("<get_tool_call>{json}</get_tool_call>"),
+            format!("<x tool_call>{json}</x tool_call>"),
+            format!("the tool_call>{json}"),
+        ] {
+            assert!(
+                parse_tool_calls(&text, &[ToolType::ReadFile]).is_empty(),
+                "must not parse: {text}"
+            );
+        }
     }
 
     #[test]

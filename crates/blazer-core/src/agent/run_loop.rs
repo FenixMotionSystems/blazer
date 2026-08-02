@@ -2044,21 +2044,20 @@ mod native_loop_tests {
         );
     }
 
-    /// The deepseek-v4-flash derail, end to end: the model wrote a real tool
-    /// call inside its own special-token wrapper, the parser saw nothing, and
-    /// the turn ended gracefully with the command sitting in the answer as
-    /// text. A perfectly good call, one delimiter away from running.
+    /// The nudge's remaining job, now that DeepSeek's own wrapper is parsed
+    /// outright rather than reported: a shape the parser genuinely cannot
+    /// rescue must still buy a round-trip instead of ending the turn with the
+    /// attempt sitting in the answer as text.
     ///
-    /// The announced-action nudge does not save this: "Primero verifico
-    /// herramientas básicas y red:" has the action verb but no intent phrase.
-    /// The evidence that the model tried to act is the malformed block itself.
+    /// The wrapper here is suffixed, which is deliberately not tolerated — the
+    /// tag name has to be what closes the bracket.
     #[tokio::test]
     async fn a_tool_call_in_an_unknown_wrapper_is_nudged_not_silently_dropped() {
         let dir = tempfile::TempDir::new().unwrap();
         let provider = Arc::new(ScriptedProvider::new(vec![
             vec![
                 StreamEvent::Token {
-                    content: "Primero verifico herramientas básicas y red:\n\n                              <\u{258c}\u{258c}DSML\u{258c}\u{258c}tool_call>                              {\"name\": \"read_file\", \"arguments\": {\"path\": \"a.rs\"}}                              </\u{258c}\u{258c}DSML\u{258c}\u{258c}tool_call>"
+                    content: "Primero verifico herramientas básicas y red:\n\n                              <\u{258c}tool_call\u{258c}>                              {\"name\": \"read_file\", \"arguments\": {\"path\": \"a.rs\"}}                              </\u{258c}tool_call\u{258c}>"
                         .into(),
                 },
                 done(),
