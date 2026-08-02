@@ -703,6 +703,20 @@ impl Agent {
                         continue;
                     }
 
+                    // The finalization boundary. An event that arrived while
+                    // this turn was closing is incorporated here and acted on
+                    // now, in one more pass, instead of sitting in the queue
+                    // until the user happens to type something.
+                    //
+                    // One pass, not a loop: the next natural stop drains again
+                    // and only continues if something *newer* arrived. And
+                    // `NeverWake` events are incorporated without continuing —
+                    // membership news is context for the next turn, not a
+                    // reason to start one.
+                    if self.drain_durable_events().wakeable > 0 {
+                        continue;
+                    }
+
                     if let Some(goal) = self.active_goal.clone() {
                         let workspace_dir = self
                             .workspace_dir

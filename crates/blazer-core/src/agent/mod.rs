@@ -5142,6 +5142,155 @@ mod durable_event_delivery_tests {
         assert_eq!(hub.pending_for_session(&session_id).unwrap(), 1);
     }
 
+    /// A provider that counts its calls and can drop an event into the target's
+    /// mailbox as the turn is closing — the finalization race, made
+    /// deterministic instead of hoped for.
+    struct EventDroppingProvider {
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        drop_on_call: usize,
+        event: AgentEventEnvelope,
+        runtime_root: PathBuf,
+    }
+
+    impl blazer_common::llm::LlmProvider for EventDroppingProvider {
+        fn health(
+            &self,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = anyhow::Result<blazer_common::llm::LlmHealth>> + Send + '_>,
+        > {
+            Box::pin(async {
+                Ok(blazer_common::llm::LlmHealth {
+                    status: "ok".into(),
+                    slots_idle: None,
+                    slots_processing: None,
+                })
+            })
+        }
+
+        fn stream_completion(
+            &self,
+            _input: blazer_common::llm::ChatInput,
+            _cancel: tokio_util::sync::CancellationToken,
+        ) -> mpsc::Receiver<blazer_common::llm::StreamEvent> {
+            let call = self
+                .calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                + 1;
+            if call == self.drop_on_call {
+                let hub = MailboxHub::for_root(&self.runtime_root).unwrap();
+                hub.send_event(&self.event).unwrap();
+            }
+            let (tx, rx) = mpsc::channel(4);
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(blazer_common::llm::StreamEvent::Token {
+                        content: format!("done with pass {call}"),
+                    })
+                    .await;
+                let _ = tx
+                    .send(blazer_common::llm::StreamEvent::Done {
+                        tokens_predicted: 0,
+                        tokens_evaluated: 0,
+                        duration_ms: 0,
+                        finish_reason: None,
+                    })
+                    .await;
+            });
+            rx
+        }
+    }
+
+    fn agent_racing_finalization(
+        event: AgentEventEnvelope,
+        runtime: &tempfile::TempDir,
+        sessions: &tempfile::TempDir,
+        session_id: &AgentSessionId,
+    ) -> (
+        Agent,
+        Arc<std::sync::atomic::AtomicUsize>,
+        mpsc::Receiver<AgentMessage>,
+    ) {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // The receiver has to outlive the run: the loop treats a closed event
+        // channel as "the host is gone" and returns before it ever finalizes.
+        let (event_tx, event_rx) = mpsc::channel(256);
+        let agent = AgentBuilder::new()
+            .main_provider(Arc::new(EventDroppingProvider {
+                calls: calls.clone(),
+                drop_on_call: 1,
+                event,
+                runtime_root: runtime.path().to_path_buf(),
+            }))
+            .session_store_dir(sessions.path().to_path_buf())
+            .session_id(session_id.to_string())
+            .durable_event_root(runtime.path().to_path_buf())
+            .build(event_tx)
+            .expect("agent builds");
+        (agent, calls, event_rx)
+    }
+
+    /// An event that lands while the turn is closing must be acted on now, in
+    /// exactly one more pass — not lost, not looped over, and not shown twice.
+    #[tokio::test]
+    async fn an_event_arriving_at_finalization_causes_exactly_one_more_pass() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let session_id = AgentSessionId::new();
+        let event = message_for(&session_id, "late but wakeable");
+        let (mut agent, calls, _events) =
+            agent_racing_finalization(event.clone(), &runtime, &sessions, &session_id);
+
+        agent
+            .run_loop_from_history("start")
+            .await
+            .expect("the turn completes");
+
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            2,
+            "one original pass plus exactly one follow-up"
+        );
+        let shown = agent
+            .history
+            .iter()
+            .filter(|message| message.content.contains("late but wakeable"))
+            .count();
+        assert_eq!(shown, 1, "incorporated once");
+        let hub = MailboxHub::for_root(runtime.path()).unwrap();
+        assert_eq!(hub.pending_for_session(&session_id).unwrap(), 0);
+    }
+
+    /// The same race with membership news. It must reach the transcript so the
+    /// next turn has it, but it must not start a turn on its own.
+    #[tokio::test]
+    async fn membership_news_arriving_at_finalization_starts_no_turn() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let session_id = AgentSessionId::new();
+        let mut event = message_for(&session_id, "a sibling joined the team");
+        event.kind = AgentEventKind::MembershipChanged;
+        event.wake_policy = WakePolicy::NeverWake;
+        let (mut agent, calls, _events) =
+            agent_racing_finalization(event.clone(), &runtime, &sessions, &session_id);
+
+        agent
+            .run_loop_from_history("start")
+            .await
+            .expect("the turn completes");
+
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "news must not buy itself a turn"
+        );
+        assert!(agent
+            .history
+            .iter()
+            .any(|message| message.content.contains("a sibling joined the team")));
+        let hub = MailboxHub::for_root(runtime.path()).unwrap();
+        assert_eq!(hub.pending_for_session(&session_id).unwrap(), 0);
+    }
+
     /// A mailbox is addressed by a UUID session id. A host that asks for
     /// durable events on a session that cannot have a mailbox is told at build
     /// time, rather than running deaf to events it asked to receive.

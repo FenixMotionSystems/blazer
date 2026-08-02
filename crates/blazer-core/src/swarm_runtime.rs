@@ -114,6 +114,12 @@ pub trait EventSink {
 pub struct DrainReport {
     /// Events the session took for the first time.
     pub incorporated: usize,
+    /// Of those, how many are allowed to make an idle session act. Membership
+    /// news is `NeverWake`: the session should carry it into its next turn,
+    /// but it is context, not an instruction, and must not start a turn by
+    /// itself. Events the session had already taken never count — whatever
+    /// they warranted happened on the pass that took them.
+    pub wakeable: usize,
     /// Events the session already had — an earlier attempt appended them and
     /// died before acknowledging. Acknowledged now, shown once.
     pub already_known: usize,
@@ -287,6 +293,9 @@ impl MailboxHub {
                     // delivered and the transcript never mentions.
                     mailbox.ack(&claim)?;
                     report.incorporated += 1;
+                    if !matches!(event.wake_policy, WakePolicy::NeverWake) {
+                        report.wakeable += 1;
+                    }
                 }
                 Err(reason) => {
                     // Put it back rather than dropping it, and stop. Stopping
@@ -667,6 +676,27 @@ mod tests {
         assert_eq!(report.incorporated, 0);
         assert!(sink.bodies.is_empty(), "already shown, not shown again");
         assert_eq!(hub.pending_for_session(&target).unwrap(), 0);
+    }
+
+    /// Membership news reaches the session but must not buy itself a turn.
+    /// Both halves matter: dropping it would hide the team from the model,
+    /// waking on it would restart an idle agent for an announcement.
+    #[tokio::test]
+    async fn news_is_incorporated_without_counting_as_a_reason_to_act() {
+        let root = TempDir::new().unwrap();
+        let hub = MailboxHub::new(root.path()).unwrap();
+        let target = AgentSessionId::new();
+        let mut news = event_to(&target, 1);
+        news.kind = AgentEventKind::MembershipChanged;
+        news.wake_policy = WakePolicy::NeverWake;
+        hub.send_event(&news).unwrap();
+        hub.send_event(&event_to(&target, 2)).unwrap();
+        let mut sink = RecordingSink::default();
+
+        let report = hub.drain_into(&target, &mut sink).unwrap();
+
+        assert_eq!(report.incorporated, 2, "both reach the session");
+        assert_eq!(report.wakeable, 1, "only the message is a reason to act");
     }
 
     /// Draining a quiet mailbox must cost one question and change nothing —
