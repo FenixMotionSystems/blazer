@@ -58,7 +58,12 @@ COPY prompts/ prompts/
 # little optimisation for a link that fits.
 ARG CARGO_PROFILE_RELEASE_LTO=true
 ENV CARGO_PROFILE_RELEASE_LTO=${CARGO_PROFILE_RELEASE_LTO}
-RUN cargo build --release -p blazer-server
+# Unset by default (cargo picks one job per core). The dependency graph here
+# includes datafusion, whose crates are individually memory-hungry, so on a
+# workstation building at full width can take the whole machine down with the
+# OOM killer — including whatever the user was doing. Pass a number to bound it.
+ARG CARGO_BUILD_JOBS=
+RUN cargo build --release -p blazer-server ${CARGO_BUILD_JOBS:+-j ${CARGO_BUILD_JOBS}}
 
 # ------- Web build stage -----------------------------------------------------
 FROM oven/bun:1-debian AS web-builder

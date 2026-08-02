@@ -1,0 +1,80 @@
+name: Build images (GitHub-hosted)
+
+# Builds the server/runner images on GitHub's runners and publishes them to
+# GHCR, so the machine that SERVES Blazer never has to compile it. Aura then
+# only pulls and restarts — seconds instead of a ~50-minute build competing with
+# the live server for CPU and memory.
+#
+# Note on runner size: this repository is private, so `ubuntu-latest` is a
+# 2-core / 7 GB machine — smaller than aura. The Rust dependency graph here
+# (lance/datafusion) is heavy, so the cache below matters, and a cold build may
+# be slow. If it turns out too slow or too tight, switch `runs-on` to a larger
+# runner (paid) or keep the aura path in deploy.yml.
+#
+# This does NOT deploy. Pairing it with a pull-and-restart job is the follow-up;
+# deploy.yml is untouched and remains the live path until that swap is made
+# deliberately.
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: build-images
+  cancel-in-progress: true
+
+env:
+  # GHCR requires a lowercase path; the owner is `FenixMotionSystems`.
+  REGISTRY: ghcr.io
+  OWNER: javiju555
+
+jobs:
+  build:
+    if: github.repository == 'FenixMotionSystems/blazer'
+    runs-on: ubuntu-latest
+    strategy:
+      # Both images share almost every Rust layer, but building them in one job
+      # would serialise them; separate jobs let the runner do them in parallel
+      # and keep a failure attributable to one image.
+      fail-fast: false
+      matrix:
+        include:
+          - name: blazer-server
+            dockerfile: deploy/Dockerfile.blazer-server
+          - name: blazer-runner
+            dockerfile: deploy/Dockerfile.blazer-runner
+    steps:
+      - name: Checkout
+        # Pinned to a full commit SHA (v4.2.2) so a moved tag can't swap the
+        # action out from under us.
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+
+      - name: Set up Buildx
+        # v3.7.1
+        uses: docker/setup-buildx-action@c47758b77c9736f4b2ef4073d4d51994fabfe349
+
+      - name: Log in to GHCR
+        # v3.3.0
+        uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build and push
+        # v6.9.0
+        uses: docker/build-push-action@4f58ea79222b3b9dc2c8bbdd6debcef730109a75
+        with:
+          context: .
+          file: ${{ matrix.dockerfile }}
+          push: true
+          tags: |
+            ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ matrix.name }}:latest
+            ${{ env.REGISTRY }}/${{ env.OWNER }}/${{ matrix.name }}:${{ github.sha }}
+          # Without a cache every run recompiles the whole dependency graph,
+          # which on a 2-core runner is the difference between usable and not.
+          cache-from: type=gha,scope=${{ matrix.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.name }}
