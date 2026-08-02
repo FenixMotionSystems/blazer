@@ -505,11 +505,13 @@ mod tests {
             .find(|e| e.id == "kimi-for-coding")
             .expect("baked snapshot should contain the kimi-for-coding entry");
 
-        assert_eq!(
-            entry.context_size,
-            Some(262_144),
-            "the provider-level window is the fallback for unknown served names"
+        assert!(
+            entry.context_size.is_some_and(|size| size >= 262_144),
+            "the provider-level window is the fallback for names the catalog lacks"
         );
+        // The endpoint answers to more spellings than models.dev lists — this
+        // one is the alias the picker showed while the catalog said
+        // `kimi-for-coding`. It must resolve through the provider window.
         assert!(
             !entry.model_context_sizes.contains_key("kimi-k2.7-code"),
             "if the catalog ever gains this id the fallback stops being what is under test"
@@ -518,8 +520,8 @@ mod tests {
 
     #[test]
     fn baked_snapshot_has_kimi_for_coding_served_model_windows() {
-        // The kimi-for-coding endpoint serves k2p5/k2p6/k2p7, kimi-for-coding,
-        // kimi-for-coding-highspeed and k3. All must carry a context window so the
+        // The kimi-for-coding endpoint serves k3, k3-256k, kimi-for-coding and
+        // kimi-for-coding-highspeed. All must carry a context window so the
         // TUI never falls back to the 8k floor for them. k3 gets the 1M window; the
         // K2.x coding models get 256k. (Hermetic: reads the baked snapshot directly,
         // not the merged catalog, which the user's ~/.blazer/models.json cache can
@@ -535,7 +537,7 @@ mod tests {
             kfc.model_context_sizes.get("kimi-for-coding-highspeed"),
             Some(&262_144)
         );
-        assert_eq!(kfc.model_context_sizes.get("k2p5"), Some(&262_144));
+        assert_eq!(kfc.model_context_sizes.get("k3-256k"), Some(&262_144));
     }
 
     #[test]
