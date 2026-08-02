@@ -751,6 +751,9 @@ pub struct ModelPickerModal {
     pub title: String,
     pub subtitle: String,
     pub all_models: Vec<String>,
+    /// Human label per entry of `all_models`, same length and order. `None`
+    /// means the catalog has nothing for that id, so the id is all we can show.
+    pub model_labels: Vec<Option<String>>,
     pub filtered_indices: Vec<usize>,
     pub filter: String,
     pub regex_error: Option<String>,
@@ -1387,6 +1390,15 @@ pub fn render_model_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
             } else {
                 Style::default().fg(theme.fg_dim)
             };
+            // A served id is what the API wants; a person wants the name.
+            // Show both — the id still has to be readable, because it is what
+            // gets typed to filter and what appears in errors.
+            if let Some(label) = modal.model_labels.get(idx).and_then(Option::as_ref) {
+                return ListItem::new(Line::from(vec![
+                    Span::styled(label.clone(), row_style),
+                    Span::styled(format!("  {name}"), dim_style),
+                ]));
+            }
             let line = if let Some((namespace, model)) = name.split_once('/') {
                 Line::from(vec![
                     Span::raw(model),

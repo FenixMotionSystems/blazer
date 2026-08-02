@@ -461,6 +461,12 @@ pub struct DirectProviderCatalogEntry {
     pub removed_models: Vec<String>,
     #[serde(default)]
     pub context_size: Option<u32>,
+    /// Human label per model id, from models.dev's `name`. The served id is
+    /// what the API wants; this is what a person recognises — `k2p7` is
+    /// "Kimi K2.7 Code". Absent for anything the catalog does not carry, so
+    /// callers fall back to the id.
+    #[serde(default)]
+    pub model_names: BTreeMap<String, String>,
     #[serde(default)]
     pub model_context_sizes: BTreeMap<String, u32>,
     /// Per-model maximum output tokens, keyed by model id. Holds both
@@ -668,6 +674,7 @@ fn seed_direct_provider_catalog() -> Vec<DirectProviderCatalogEntry> {
             provider: Some("openai_compat".to_string()),
             source: None,
             context_size: preset.context_size,
+            model_names: Default::default(),
             model_context_sizes: BTreeMap::new(),
             model_output_tokens: BTreeMap::new(),
             temperature: None,

@@ -19,7 +19,19 @@ impl App {
                         .all_models
                         .iter()
                         .enumerate()
-                        .filter(|(_, model)| regexes.iter().all(|regex| regex.is_match(model)))
+                        .filter(|(idx, model)| {
+                            // Either spelling finds it: people type `k2p7` as
+                            // often as they type "Kimi".
+                            let label = modal
+                                .model_labels
+                                .get(*idx)
+                                .and_then(Option::as_ref)
+                                .map(String::as_str)
+                                .unwrap_or("");
+                            regexes
+                                .iter()
+                                .all(|regex| regex.is_match(model) || regex.is_match(label))
+                        })
                         .map(|(idx, _)| idx)
                         .collect();
                 }

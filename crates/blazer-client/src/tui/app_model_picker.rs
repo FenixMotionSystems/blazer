@@ -1,8 +1,37 @@
 use super::*;
 
-use blazer_common::llm::fetch_openai_compat_models;
+use blazer_common::llm::{fetch_openai_compat_models, load_direct_provider_catalog};
 
 impl App {
+    /// Human labels for a served model list, in the same order.
+    ///
+    /// Looked up across every catalog entry rather than a single provider:
+    /// the picker is handed a list of ids with no provider attached, and an id
+    /// like `k2p7` is unambiguous anyway. Anything the catalog does not carry
+    /// stays `None` and shows as its id, which is the honest fallback.
+    fn catalog_model_labels(models: &[String]) -> Vec<Option<String>> {
+        let cwd = std::env::current_dir().ok();
+        let catalog = load_direct_provider_catalog(cwd.as_deref());
+        models
+            .iter()
+            .map(|model| {
+                let model = model.trim();
+                catalog.iter().find_map(|entry| {
+                    entry
+                        .model_names
+                        .get(model)
+                        .or_else(|| {
+                            model
+                                .rsplit_once('/')
+                                .and_then(|(_, suffix)| entry.model_names.get(suffix))
+                        })
+                        .cloned()
+                        .filter(|label| !label.eq_ignore_ascii_case(model))
+                })
+            })
+            .collect()
+    }
+
     pub(super) fn open_model_picker_modal(
         &mut self,
         title: impl Into<String>,
@@ -19,10 +48,12 @@ impl App {
             .and_then(|current| models.iter().position(|model| model == current))
             .unwrap_or(0);
 
+        let model_labels = Self::catalog_model_labels(&models);
         self.modal = Some(AppModal::ModelPicker(ModelPickerModal {
             title: title.into(),
             subtitle: subtitle.into(),
             all_models: models.clone(),
+            model_labels,
             filtered_indices: (0..models.len()).collect(),
             filter: String::new(),
             regex_error: None,

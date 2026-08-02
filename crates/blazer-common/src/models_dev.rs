@@ -70,6 +70,10 @@ fn resolve_from_npm(npm: &str, _id: &str) -> Option<(String, String)> {
 
 #[derive(Debug, Deserialize)]
 struct MdModel {
+    /// Human label from models.dev ("Kimi K2.7 Code"). Without it the UI can
+    /// only show the served id, which for this catalog means `k2p7`.
+    #[serde(default)]
+    name: Option<String>,
     #[serde(default)]
     modalities: MdModalities,
     #[serde(default)]
@@ -132,8 +136,12 @@ pub fn map_models_dev(api_json: &str) -> Result<Vec<DirectProviderCatalogEntry>>
         let mut model_vision_support = BTreeMap::new();
         let mut model_reasoning_support = BTreeMap::new();
         let mut model_tool_call = BTreeMap::new();
+        let mut model_names = BTreeMap::new();
         for (mid, m) in &p.models {
             models.push(mid.clone());
+            if let Some(name) = m.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
+                model_names.insert(mid.clone(), name.to_string());
+            }
             if let Some(ctx) = m.limit.context {
                 model_context_sizes.insert(mid.clone(), ctx);
             }
@@ -164,6 +172,7 @@ pub fn map_models_dev(api_json: &str) -> Result<Vec<DirectProviderCatalogEntry>>
             provider: Some(provider_kind),
             source: Some("cloud".to_string()),
             context_size,
+            model_names,
             model_context_sizes,
             model_output_tokens,
             temperature: None,
@@ -452,6 +461,43 @@ mod tests {
     /// provider-level `context_size` has to be a real rung — falling to the 8k
     /// floor told the user a 256k model held 10k, which quietly drives
     /// compaction and truncates the very context it was meant to protect.
+    /// models.dev carries a human label per model and Blazer was dropping it
+    /// on the floor, so the picker could only offer `k2p7` where opencode
+    /// offers "Kimi K2.7 Code".
+    ///
+    /// Tested on the parser rather than the baked snapshot: that file was
+    /// serialized before this field existed, so labels only appear there after
+    /// the next catalog regeneration. The live 24h refresh picks them up
+    /// without one.
+    #[test]
+    fn a_models_dev_label_survives_into_the_catalog() {
+        let api_json = r#"{
+          "kimi-for-coding": {
+            "id": "kimi-for-coding",
+            "name": "Kimi For Coding",
+            "api": "https://api.moonshot.ai/v1",
+            "env": ["MOONSHOT_API_KEY"],
+            "models": {
+              "k2p7": { "name": "Kimi K2.7 Code", "limit": { "context": 262144 } },
+              "k3":   { "limit": { "context": 1048576 } }
+            }
+          }
+        }"#;
+
+        let entry = map_models_dev(api_json)
+            .expect("valid models.dev json")
+            .into_iter()
+            .find(|e| e.id == "kimi-for-coding")
+            .expect("the provider survives the mapping");
+
+        assert_eq!(
+            entry.model_names.get("k2p7").map(String::as_str),
+            Some("Kimi K2.7 Code")
+        );
+        // No label in the source means no invented one: the caller shows the id.
+        assert!(!entry.model_names.contains_key("k3"));
+    }
+
     #[test]
     fn kimi_for_coding_declares_a_window_for_names_the_catalog_lacks() {
         let entry = baked_snapshot()
