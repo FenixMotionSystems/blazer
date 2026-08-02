@@ -1,12 +1,22 @@
 # Docs
 
-Internal documentation index for Blazer.
+Documentation index for Blazer.
+
+The `docs/` tree contains repository documentation plus a few explicitly marked
+local-only handoffs. Working plans, audits and architectural memory live in the
+Git-ignored `docs/superpowers/` tree; its entry point is
+`docs/superpowers/README.md` on development machines. The local
+`docs/organized/` tree is an editorial staging area: curated summaries intended
+to be promoted here later, not copies of the internal plans.
 
 ## Architecture
 
 - `architecture/ARCHITECTURE.md` — high-level system overview, crates, surfaces
 - `architecture/ARCHITECTURE_VISION.md` — platform-wide design vision and goals
-- `architecture/SESSION_MEMORY_ARCHITECTURE.md` — session memory subsystem design
+- `architecture/SESSION_MEMORY_ARCHITECTURE.md` — local-only session memory
+  subsystem design; validate against code
+- `architecture/project-memory-workspace-contract.md` — accepted public
+  contract for projects, runner workspaces, memory and session sync
 
 ## Operations
 
@@ -15,7 +25,7 @@ Internal documentation index for Blazer.
 
 ## Features & Design
 
-- `ocr-architecture.md` — OCR subsystem design
+- `ocr-architecture.md` — local-only OCR subsystem handoff
 - `ocr-endpoint.md` — OCR endpoint docs
 - `mcp-server.md` — MCP server integration
 - `how-it-learns.md` — learning/context system
@@ -24,6 +34,18 @@ Internal documentation index for Blazer.
 ## Reference
 
 - `audit-2026-06-17.md` — security audit record
+
+## Power users
+
+- `guides/power-users/browser-drivers.md` — browser selection and BiDi driver
+  setup
+
+## Authority
+
+For current behavior, trust the code and tests first, then
+`architecture/`. Feature specs describe intended behavior and may lag behind
+implementation; dated audits and implementation plans are historical evidence,
+not contracts.
 
 ## Top-level entry points (repo root)
 

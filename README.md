@@ -6,6 +6,8 @@
 
 One brain (memory + skills), every surface: a web app with a live canvas, a terminal UI, and a remote client/server split so the model can live on your GPU box while you work from anywhere.
 
+🌐 **Official Website:** [fenixmotionsystems.com/projects/blazer](https://fenixmotionsystems.com/projects/blazer)
+
 [![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
 ![Rust](https://img.shields.io/badge/Rust-server%20%2B%20TUI-orange)
 ![Svelte](https://img.shields.io/badge/Web-SvelteKit-ff3e00)
