@@ -2754,21 +2754,18 @@ async fn handle_client_message(
                 .host_message_receiver(host_rx)
                 .permission_mode(permission_mode_for_client_mode(&resolved_mode))
                 .user_generation(state.config.agent.generation.clone())
-                .provider_catalog({
-                    let normalized = state.config.normalized_provider_configs();
-                    let mut catalog = std::collections::HashMap::new();
-                    for profile in state.config.agent.generation.profiles.values() {
-                        if let Some(ref pid) = profile.provider {
-                            if !catalog.contains_key(pid) {
-                                if let Some(llm_cfg) = normalized.get(pid) {
-                                    catalog
-                                        .insert(pid.clone(), llm_cfg.to_provider_config_for(pid));
-                                }
-                            }
-                        }
-                    }
-                    catalog
-                });
+                // Every configured provider, not only the ones some profile
+                // happens to name. A profile that pins a model without naming a
+                // provider resolves against the parent's own entry, and a
+                // profile added while the server is running has one to find.
+                .provider_catalog(
+                    state
+                        .config
+                        .normalized_provider_configs()
+                        .iter()
+                        .map(|(pid, llm_cfg)| (pid.clone(), llm_cfg.to_provider_config_for(pid)))
+                        .collect(),
+                );
             builder = match resolved_mode.as_str() {
                 "auto" => builder.use_builtin_agent("build"),
                 "plan" => builder.use_builtin_agent("plan"),

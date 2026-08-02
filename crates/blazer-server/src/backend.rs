@@ -291,6 +291,10 @@ pub struct UpdateBackendRoutesRequest {
 
 pub struct BackendManager {
     providers: RwLock<BTreeMap<String, RuntimeProvider>>,
+    /// Clients built for a (provider, model) pair other than the provider's
+    /// configured one. Kept so a per-request model does not pay for a fresh
+    /// connection pool on every turn.
+    model_clients: RwLock<std::collections::HashMap<(String, String), Arc<dyn LlmProvider>>>,
     active_provider_id: RwLock<String>,
     fim_provider_id: RwLock<Option<String>>,
     vision_provider_id: RwLock<Option<String>>,
@@ -359,6 +363,7 @@ impl BackendManager {
 
         Ok(Self {
             providers: RwLock::new(providers),
+            model_clients: RwLock::new(std::collections::HashMap::new()),
             active_provider_id: RwLock::new(
                 stored_routes
                     .active_provider_id
@@ -564,17 +569,55 @@ impl BackendManager {
     /// Resolve a provider handle by id WITHOUT changing the global active provider.
     /// Optionally override the model name for this resolution. Returns an error if
     /// the provider id is unknown (caller should fall back to the active provider).
+    ///
+    /// A model override rebuilds the client. The model is baked into a client
+    /// when it is created — `ChatInput` carries no model — so handing back the
+    /// provider's existing client with only `config.model_name` rewritten sent
+    /// every request under the provider's configured model while every log,
+    /// session record and UI label said otherwise. Rebuilt clients are cached
+    /// per (provider, model): two sessions on the same pair share one, and
+    /// connection reuse survives.
     pub async fn provider_handle_for(
         &self,
         provider_id: &str,
         model_override: Option<&str>,
     ) -> Result<BackendProviderHandle> {
-        let providers = self.providers.read().await;
-        let mut handle = Self::provider_handle_from_map(&providers, provider_id)?;
-        if let Some(model) = model_override.map(str::trim).filter(|m| !m.is_empty()) {
-            handle.config.model_name = Some(model.to_string());
+        let mut handle = {
+            let providers = self.providers.read().await;
+            Self::provider_handle_from_map(&providers, provider_id)?
+        };
+        let Some(model) = model_override.map(str::trim).filter(|m| !m.is_empty()) else {
+            return Ok(handle);
+        };
+        if handle.config.model_name.as_deref() == Some(model) {
+            return Ok(handle);
         }
+        handle.config.model_name = Some(model.to_string());
+        handle.client = self
+            .client_for_model(provider_id, model, &handle.config)
+            .await;
         Ok(handle)
+    }
+
+    /// A client built for exactly this (provider, model), created once.
+    async fn client_for_model(
+        &self,
+        provider_id: &str,
+        model: &str,
+        config: &LlmConfig,
+    ) -> Arc<dyn LlmProvider> {
+        let key = (provider_id.to_string(), model.to_string());
+        if let Some(client) = self.model_clients.read().await.get(&key) {
+            return Arc::clone(client);
+        }
+        let mut clients = self.model_clients.write().await;
+        // Another task may have built it while this one waited for the lock.
+        if let Some(client) = clients.get(&key) {
+            return Arc::clone(client);
+        }
+        let client = create_provider(config.to_provider_config_for(provider_id));
+        clients.insert(key, Arc::clone(&client));
+        client
     }
 
     /// Resolve a provider handle from a MODEL name alone: the provider whose
@@ -602,7 +645,16 @@ impl BackendManager {
             .ok_or_else(|| anyhow!("no configured provider lists model '{model}'"))?;
 
         let mut handle = Self::provider_handle_from_map(&providers, &matched_id)?;
-        handle.config.model_name = Some(model.to_string());
+        if handle.config.model_name.as_deref() != Some(model) {
+            handle.config.model_name = Some(model.to_string());
+            // Same reason as `provider_handle_for`: the model lives in the
+            // client. This path is what the relay uses to resolve a bare model
+            // name, so without it a relay request naming a model the provider
+            // lists but is not configured for ran the configured one.
+            let config = handle.config.clone();
+            drop(providers);
+            handle.client = self.client_for_model(&matched_id, model, &config).await;
+        }
         Ok(handle)
     }
 
@@ -1691,6 +1743,111 @@ mod tests {
             models: vec![model.into()],
             ..LlmConfig::default()
         }
+    }
+
+    /// The relay resolves a bare model name to whichever provider lists it,
+    /// and that path had the same hole: it rewrote the model and kept the
+    /// provider's client, so asking for a model the provider lists but is not
+    /// configured for quietly ran the configured one.
+    #[test]
+    fn resolving_by_model_name_also_builds_a_client_for_that_model() {
+        // Sync + `block_on`: the env guard has to be held for the whole
+        // test to serialise access to the process environment, and holding
+        // a std mutex across an await inside an async test is a lint (and a
+        // real hazard on a multi-thread runtime).
+        let _guard = env_lock().lock().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let providers_path = unique_temp_path("providers-by-model.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("local".into());
+        let mut provider = local_provider("Local", "configured-model");
+        provider.models = vec!["configured-model".into(), "listed-model".into()];
+        config.providers.insert("local".into(), provider);
+        let manager = BackendManager::new(&config).unwrap();
+
+        runtime.block_on(async {
+            let configured = manager.provider_handle_for("local", None).await.unwrap();
+            let listed = manager
+                .provider_handle_for_model("listed-model")
+                .await
+                .unwrap();
+
+            assert_eq!(listed.id, "local");
+            assert_eq!(listed.config.model_name.as_deref(), Some("listed-model"));
+            assert!(
+                !Arc::ptr_eq(&configured.client, &listed.client),
+                "the relay must not run the configured model when another was named"
+            );
+        });
+    }
+
+    /// The model is baked into a client when it is built — `ChatInput` carries
+    /// no model — so a handle that only rewrote `config.model_name` and kept
+    /// the provider's existing client sent every request under the provider's
+    /// configured model. The session record, the UI label and the logs all
+    /// said the requested one. Two sessions asking the same provider for
+    /// different models both got the configured one, which is exactly the
+    /// shape of a swarm running two models on one provider.
+    #[test]
+    fn a_request_for_another_model_gets_a_client_built_for_it() {
+        // Sync + `block_on`: the env guard has to be held for the whole
+        // test to serialise access to the process environment, and holding
+        // a std mutex across an await inside an async test is a lint (and a
+        // real hazard on a multi-thread runtime).
+        let _guard = env_lock().lock().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let providers_path = unique_temp_path("providers-model-client.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("local".into());
+        config
+            .providers
+            .insert("local".into(), local_provider("Local", "configured-model"));
+        let manager = BackendManager::new(&config).unwrap();
+
+        runtime.block_on(async {
+            let configured = manager.provider_handle_for("local", None).await.unwrap();
+            let other = manager
+                .provider_handle_for("local", Some("other-model"))
+                .await
+                .unwrap();
+
+            assert_eq!(other.config.model_name.as_deref(), Some("other-model"));
+            assert!(
+                !Arc::ptr_eq(&configured.client, &other.client),
+                "a different model must not reuse the client built for the configured one"
+            );
+
+            // Asking for the SAME model twice shares one client, so a per-request
+            // model does not cost a fresh connection pool every turn.
+            let again = manager
+                .provider_handle_for("local", Some("other-model"))
+                .await
+                .unwrap();
+            assert!(
+                Arc::ptr_eq(&other.client, &again.client),
+                "the same (provider, model) pair reuses its client"
+            );
+
+            // And naming the provider's own configured model is not an override.
+            let same = manager
+                .provider_handle_for("local", Some("configured-model"))
+                .await
+                .unwrap();
+            assert!(
+                Arc::ptr_eq(&configured.client, &same.client),
+                "naming the configured model keeps the provider's own client"
+            );
+        });
     }
 
     #[test]
