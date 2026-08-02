@@ -575,9 +575,30 @@ impl ToolExecutor {
         *self.project_slug.lock().unwrap() = slug;
     }
 
+    /// Chunks returned when the caller does not ask for a count.
+    ///
+    /// Deliberately generous. This tool produces *leads* for the model to follow
+    /// with `knowledge_read`, so what matters is whether the right chunk is in
+    /// the batch at all, not whether it ranks first — recall, not precision.
+    /// Measured on a 4,400-chunk corpus of a real project: narrow questions were
+    /// answered within the first 5 hits, but broad ones ("what kinds of X are
+    /// planned") put the answering chunk at rank 7-11, because overview tables
+    /// and intro paragraphs are abstract and lose to concrete passages. A top_k
+    /// of 5 systematically hid exactly the material that answers a broad
+    /// question, which is the one case where search beats reading files.
+    const DEFAULT_KNOWLEDGE_TOP_K: usize = 12;
+    /// Bounds a model that asks for a thousand chunks.
+    const MAX_KNOWLEDGE_TOP_K: usize = 50;
+
     async fn run_knowledge_search(&self, args: &serde_json::Value) -> String {
         let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
-        let top_k = args.get("top_k").and_then(|v| v.as_u64()).unwrap_or(5) as usize;
+        let top_k = args
+            .get("top_k")
+            .and_then(|v| v.as_u64())
+            .map(|v| v as usize)
+            .filter(|v| *v > 0)
+            .unwrap_or(Self::DEFAULT_KNOWLEDGE_TOP_K)
+            .min(Self::MAX_KNOWLEDGE_TOP_K);
         if query.is_empty() {
             return "knowledge_search: query parameter is required".to_string();
         }
@@ -626,8 +647,9 @@ impl ToolExecutor {
                     Err(e) => format!("knowledge_read error: {e}"),
                 }
             }
-            None => "knowledge_read is not available in this runtime (no server-side RAG)."
-                .to_string(),
+            None => {
+                "knowledge_read is not available in this runtime (no server-side RAG).".to_string()
+            }
         }
     }
 
@@ -1298,12 +1320,10 @@ impl ToolExecutor {
             | ToolType::SwarmMessage
             | ToolType::SwarmClose
             | ToolType::SwarmList
-            | ToolType::SwitchMode => {
-                Err(anyhow::anyhow!(
-                    "{} is handled by the Agent; it should never reach the tool executor.",
-                    tool.name()
-                ))
-            }
+            | ToolType::SwitchMode => Err(anyhow::anyhow!(
+                "{} is handled by the Agent; it should never reach the tool executor.",
+                tool.name()
+            )),
 
             // Canvas — UI-only signal, no backend execution needed.
             ToolType::Canvas => {
@@ -1353,12 +1373,12 @@ impl ToolExecutor {
             // back" the draft without emitting an unknown tool call that would
             // be dropped and hang the turn — it points the model at the copy it
             // already has rather than plumbing frontend state back here.
-            ToolType::GetAgentDraft => Ok(
-                "The agent draft you are building is shown in full in the \
+            ToolType::GetAgentDraft => {
+                Ok("The agent draft you are building is shown in full in the \
                  '## Current draft' section of your instructions — re-read it \
                  there. Use update_agent_draft to change any field."
-                    .to_string(),
-            ),
+                    .to_string())
+            }
             // ActivateGoal is dispatched by Agent (sets active_goal), not here.
             ToolType::ActivateGoal => Ok("{\"ok\":true}".to_string()),
             ToolType::KnowledgeSearch => Ok(self.run_knowledge_search(&args).await),
@@ -1423,8 +1443,12 @@ mod path_policy_symlink_tests {
         // A legit file inside the workspace is still allowed.
         std::fs::write(root.path().join("ok.txt"), "fine").unwrap();
         assert!(
-            ensure_policy_path(&root.path().join("ok.txt").display().to_string(), &roots, &policy)
-                .is_ok(),
+            ensure_policy_path(
+                &root.path().join("ok.txt").display().to_string(),
+                &roots,
+                &policy
+            )
+            .is_ok(),
             "a real in-workspace path must still pass"
         );
 
@@ -1503,17 +1527,60 @@ mod knowledge_search_tests {
         ) -> anyhow::Result<String> {
             Ok(format!("hit project={project} query={query}"))
         }
-        async fn read_document(
-            &self,
-            project: &str,
-            name: &str,
-        ) -> anyhow::Result<Option<String>> {
+        async fn read_document(&self, project: &str, name: &str) -> anyhow::Result<Option<String>> {
             if name == "ecosystem" {
                 Ok(Some(format!("FULL DOC project={project} name={name}")))
             } else {
                 Ok(None)
             }
         }
+    }
+
+    /// Records the `top_k` it was asked for, so the defaulting and clamping
+    /// rules can be asserted rather than assumed.
+    struct EchoTopK(std::sync::Mutex<Vec<usize>>);
+    #[async_trait::async_trait]
+    impl KnowledgeSearch for EchoTopK {
+        async fn search(&self, _p: &str, _q: &str, top_k: usize) -> anyhow::Result<String> {
+            self.0.lock().unwrap().push(top_k);
+            Ok(String::new())
+        }
+        // `read_document` is unused here; the trait's default is enough.
+    }
+
+    /// The batch size is the product decision here: this tool returns leads for
+    /// the model to follow, so the answering chunk merely has to be *in* the
+    /// batch. A default of 5 hid broad-question material that measured at rank
+    /// 7-11 on a real corpus.
+    #[tokio::test]
+    async fn top_k_defaults_generously_and_is_bounded() {
+        let exec = ToolExecutor::new(30);
+        let echo = Arc::new(EchoTopK(std::sync::Mutex::new(Vec::new())));
+        exec.set_knowledge_search(Some(echo.clone()));
+
+        for args in [
+            serde_json::json!({"query": "q"}),                // absent
+            serde_json::json!({"query": "q", "top_k": 0}),    // nonsense
+            serde_json::json!({"query": "q", "top_k": 20}),   // honoured
+            serde_json::json!({"query": "q", "top_k": 5000}), // clamped
+        ] {
+            exec.execute_knowledge_search_for_test(&args).await;
+        }
+
+        let seen = echo.0.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![
+                ToolExecutor::DEFAULT_KNOWLEDGE_TOP_K,
+                ToolExecutor::DEFAULT_KNOWLEDGE_TOP_K,
+                20,
+                ToolExecutor::MAX_KNOWLEDGE_TOP_K,
+            ]
+        );
+        assert!(
+            ToolExecutor::DEFAULT_KNOWLEDGE_TOP_K >= 10,
+            "a small default is the failure this constant exists to prevent"
+        );
     }
 
     #[tokio::test]

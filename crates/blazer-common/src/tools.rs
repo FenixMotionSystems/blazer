@@ -663,7 +663,7 @@ impl ToolType {
             Self::UpdateAgentDraft => "Updates the agent draft under construction with the provided fields live in real-time.",
             Self::GetAgentDraft => "Returns the agent draft currently under construction (its fields as they stand now) so you can review it. Takes no arguments. The same draft is also shown in the '## Current draft' section of your instructions.",
             Self::ActivateGoal => "Activates a Goal Mode objective once the user has confirmed the proposed hard conditions (real commands) and soft criteria (judged). Starts an unattended loop that keeps working until the conditions are verifiably met or the agent gets stuck.",
-            Self::KnowledgeSearch => "Search project knowledge documents using semantic vector retrieval. Returns relevant chunks with source attribution.",
+            Self::KnowledgeSearch => "Find WHERE something is documented in the project's knowledge base. Semantic search over document chunks; returns each chunk with the document it came from. Treat the result as a set of leads, not as the answer: when a chunk looks right, open the whole document with knowledge_read, because a chunk is a fragment and the section that actually answers you may be next to it. Two failure modes worth knowing — summaries and overview tables rank BELOW specific passages, so a broad question ('what kinds of X exist') often needs a higher top_k than a narrow one; and an exact identifier you already know (a filename, a format, an error string) is usually found faster with grep than with this tool. Finding nothing is not evidence the project lacks it: say so rather than concluding it does not exist.",
             Self::KnowledgeRead => "Read a full project knowledge document by name (as listed in the knowledge manifest), returning the ENTIRE document. Use this when semantic search chunks are not enough and you need the whole file — e.g. to summarise or fully understand a document.",
         }
     }
@@ -2417,12 +2417,14 @@ impl ToolType {
                 "properties": {
                     "query": {
                         "type": "string",
-                        "description": "Search query to find relevant knowledge"
+                        "description": "What you are looking for, phrased in the words the documentation would use. Include the distinctive technical terms (a format name, a component, an identifier) — retrieval is strongest when the query carries something rare and weakest on generic wording."
                     },
                     "top_k": {
                         "type": "integer",
-                        "description": "Number of results to return (default 5)",
-                        "default": 5
+                        "description": "Chunks to return (default 12). Raise it to 20-30 when the question is broad or you do not know the project's vocabulary; the right chunk is often outside the first few.",
+                        "default": 12,
+                        "minimum": 1,
+                        "maximum": 50
                     }
                 },
                 "required": ["query"]
