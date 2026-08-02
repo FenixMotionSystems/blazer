@@ -46,6 +46,8 @@ use crate::session::{
     now_ts, session_plans_dir, session_todos_path, workspace_plans_dir, workspace_todos_path,
     SessionEntry, SessionStore,
 };
+use crate::swarm_event::{AgentEventEnvelope, AgentSessionId};
+use crate::swarm_runtime::{DrainReport, MailboxHub};
 use crate::todo::{TodoItem, TodoList, TodoPriority, TodoStatus};
 use crate::tools::{
     is_read_only, parse_tool_calls, tool_type_from_name, McpToolEntry, ToolExecutor, ToolType,
@@ -91,6 +93,11 @@ pub struct Agent {
     tool_mode: blazer_common::llm::ToolMode,
     workspace_dir: Option<PathBuf>,
     session: SessionStore,
+    /// Durable swarm events addressed to this session. `None` keeps every
+    /// existing host on exactly the wake paths it had before: this is the
+    /// compatibility adapter for Task 4, and nothing opts in until the tasks
+    /// that replace those paths land.
+    durable_events: Option<(Arc<MailboxHub>, AgentSessionId)>,
     permission_mode: PermissionMode,
     agent_definition: Option<AgentDefinition>,
     /// True for spawned sub-agents/swarm members. They now carry a host
@@ -1322,6 +1329,51 @@ impl Agent {
                     self.steer_pending = Some(text);
                 }
                 _ => {}
+            }
+        }
+    }
+
+    /// Take every durable swarm event this session has not seen yet, and put
+    /// it in front of the model as a sender-labelled block.
+    ///
+    /// Called at the start of a run and again at every tool-result boundary.
+    /// It never interrupts anything: a busy member reaches the next boundary
+    /// on its own and finds the event waiting, which is why an event can be
+    /// delivered mid-turn without cancelling the call in flight.
+    ///
+    /// A no-op unless the host asked for durable events — see
+    /// `AgentBuilder::durable_event_root`.
+    pub(crate) fn drain_durable_events(&mut self) -> DrainReport {
+        let Some((hub, session_id)) = self.durable_events.clone() else {
+            return DrainReport::default();
+        };
+        let native = matches!(self.tool_mode, blazer_common::llm::ToolMode::Native);
+        let mut sink = AgentEventSink {
+            agent: self,
+            native,
+        };
+        match hub.drain_into(&session_id, &mut sink) {
+            Ok(report) => {
+                if let Some(reason) = report.deferred.as_deref() {
+                    tracing::warn!(
+                        target: "blazer::swarm",
+                        session_id = %session_id,
+                        reason,
+                        "a durable event stays queued for the next boundary"
+                    );
+                }
+                report
+            }
+            Err(error) => {
+                // The queue is the durable side; leaving the events in it and
+                // trying again at the next boundary is the recoverable answer.
+                tracing::warn!(
+                    target: "blazer::swarm",
+                    session_id = %session_id,
+                    %error,
+                    "could not read this session's durable events"
+                );
+                DrainReport::default()
             }
         }
     }
@@ -4509,6 +4561,42 @@ mod approval_gating_tests {
     }
 }
 
+/// Bridges the durable queue to one running agent. Separate from `Agent` so
+/// the drain can borrow the agent mutably while holding its own handle on the
+/// hub.
+struct AgentEventSink<'a> {
+    agent: &'a mut Agent,
+    native: bool,
+}
+
+impl crate::swarm_runtime::EventSink for AgentEventSink<'_> {
+    fn already_incorporated(&self, event_id: &crate::swarm_event::AgentEventId) -> bool {
+        self.agent.session.contains_event_id(event_id)
+    }
+
+    fn incorporate(&mut self, event: &AgentEventEnvelope) -> Result<(), String> {
+        // The transcript keeps the typed envelope; only the model sees the
+        // projection. Persist first — if this fails the event must stay
+        // queued, so the error is returned rather than swallowed.
+        self.agent
+            .append_session_entry(&SessionEntry::AgentEvent {
+                event: event.clone(),
+                ts: now_ts(),
+            })
+            .map_err(|error| error.to_string())?;
+        let projected = event.project_for_model();
+        self.agent
+            .history
+            .push(ChatMessage::text("user", &projected));
+        if self.native {
+            self.agent
+                .native_turn_tail
+                .push(ChatMessage::text("user", &projected));
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod activate_goal_tests {
     use super::*;
@@ -4903,5 +4991,176 @@ mod swarm_message_to_coordinator_tests {
             coord_rx.try_recv().is_err(),
             "nothing may leak to the coordinator for an unknown target"
         );
+    }
+}
+
+#[cfg(test)]
+mod durable_event_delivery_tests {
+    use super::*;
+    use crate::agent::goal_judge_test_support::FakeLlmProvider;
+    use crate::swarm_event::{
+        AgentEndpoint, AgentEventId, AgentEventKind, EndpointKind, WakePolicy,
+    };
+
+    struct Harness {
+        agent: Agent,
+        hub: Arc<MailboxHub>,
+        session_id: AgentSessionId,
+        _sessions: tempfile::TempDir,
+        _runtime: tempfile::TempDir,
+    }
+
+    fn harness() -> Harness {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let session_id = AgentSessionId::new();
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let agent = AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .session_store_dir(sessions.path().to_path_buf())
+            .session_id(session_id.to_string())
+            .durable_event_root(runtime.path().to_path_buf())
+            .build(event_tx)
+            .expect("agent builds");
+        let hub = MailboxHub::for_root(runtime.path()).unwrap();
+        Harness {
+            agent,
+            hub,
+            session_id,
+            _sessions: sessions,
+            _runtime: runtime,
+        }
+    }
+
+    fn message_for(target: &AgentSessionId, body: &str) -> AgentEventEnvelope {
+        AgentEventEnvelope {
+            version: 1,
+            event_id: AgentEventId::new(),
+            swarm_id: None,
+            from: AgentEndpoint {
+                kind: EndpointKind::Agent,
+                session_id: Some(AgentSessionId::new()),
+                display_name: Some("coordinator".into()),
+                role: Some("coordinate".into()),
+            },
+            to_session_id: target.clone(),
+            kind: AgentEventKind::Message,
+            body: body.into(),
+            description: None,
+            correlation_id: None,
+            reason: None,
+            wake_policy: WakePolicy::IfIdleStartTurn,
+            created_at: chrono::Utc::now(),
+            sequence: 1,
+        }
+    }
+
+    /// The event reaches the model as a sender-labelled block, and the
+    /// transcript keeps the typed envelope rather than a flattened string.
+    #[tokio::test]
+    async fn a_durable_event_reaches_both_the_model_and_the_transcript() {
+        let mut harness = harness();
+        let event = message_for(&harness.session_id, "the parser is in relay.rs");
+        harness.hub.send_event(&event).unwrap();
+
+        let report = harness.agent.drain_durable_events();
+
+        assert_eq!(report.incorporated, 1);
+        let last = harness.agent.history.last().expect("a history entry");
+        assert!(last.content.contains("the parser is in relay.rs"));
+        assert!(last.content.contains("coordinator"));
+        let entries = harness.agent.session.load().unwrap();
+        assert!(entries
+            .iter()
+            .any(|entry| matches!(entry, SessionEntry::AgentEvent { event: stored, .. }
+                if stored.event_id == event.event_id)));
+        assert_eq!(
+            harness.hub.pending_for_session(&harness.session_id).unwrap(),
+            0
+        );
+    }
+
+    /// Every boundary of every turn drains. An event must survive that without
+    /// appearing twice — the session's index is what makes the second drain a
+    /// no-op, not luck about the queue being empty.
+    #[tokio::test]
+    async fn draining_again_shows_nothing_twice() {
+        let mut harness = harness();
+        let event = message_for(&harness.session_id, "only once");
+        harness.hub.send_event(&event).unwrap();
+        harness.agent.drain_durable_events();
+        let after_first = harness.agent.history.len();
+
+        // The same event re-queued: a resend, or a recovery that put it back.
+        let mailbox = crate::swarm_mailbox::SwarmMailbox::new(
+            harness.hub.runtime_root(),
+            harness.session_id.clone(),
+        )
+        .unwrap();
+        let mut requeued = event.clone();
+        requeued.sequence = 2;
+        let _ = mailbox.enqueue(&requeued);
+        let report = harness.agent.drain_durable_events();
+
+        assert_eq!(report.incorporated, 0);
+        assert_eq!(harness.agent.history.len(), after_first);
+        let shown = harness
+            .agent
+            .history
+            .iter()
+            .filter(|message| message.content.contains("only once"))
+            .count();
+        assert_eq!(shown, 1);
+    }
+
+    /// The adapter is opt-in. A host that did not ask for durable events keeps
+    /// exactly the behaviour it had, even with a full mailbox next to it.
+    #[tokio::test]
+    async fn an_agent_that_did_not_opt_in_is_left_alone() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let session_id = AgentSessionId::new();
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let mut agent = AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .session_store_dir(sessions.path().to_path_buf())
+            .session_id(session_id.to_string())
+            .build(event_tx)
+            .expect("agent builds");
+        let hub = MailboxHub::for_root(runtime.path()).unwrap();
+        hub.send_event(&message_for(&session_id, "ignored")).unwrap();
+        let before = agent.history.len();
+
+        let report = agent.drain_durable_events();
+
+        assert!(report.is_empty());
+        assert_eq!(agent.history.len(), before);
+        assert_eq!(hub.pending_for_session(&session_id).unwrap(), 1);
+    }
+
+    /// A mailbox is addressed by a UUID session id. A host that asks for
+    /// durable events on a session that cannot have a mailbox is told at build
+    /// time, rather than running deaf to events it asked to receive.
+    #[tokio::test]
+    async fn a_session_that_cannot_have_a_mailbox_is_refused_at_build_time() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let error = AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .session_store_dir(sessions.path().to_path_buf())
+            .session_id("member-abcdefgh".into())
+            .durable_event_root(runtime.path().to_path_buf())
+            .build(event_tx)
+            .err()
+            .expect("a non-UUID session cannot receive durable events");
+
+        assert!(error.to_string().contains("UUID session id"));
     }
 }

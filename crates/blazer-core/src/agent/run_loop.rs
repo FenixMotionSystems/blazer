@@ -20,6 +20,10 @@ impl Agent {
             }
             self.append_injected_message(wake);
         }
+        // Durable events addressed to this session, taken before the first
+        // call of the run so the model sees them as part of its opening
+        // context rather than as an interruption.
+        self.drain_durable_events();
         let mut total_output_tokens: usize = 0;
         let mut total_input_tokens: usize = 0;
         let mut total_duration_ms: u64 = 0;
@@ -103,6 +107,11 @@ impl Agent {
                     }
                     tracing::info!("Injected user message into active agent turn");
                 }
+
+                // The tool-result boundary: the safe point where new work can
+                // join the turn. Nothing in flight is cancelled — the events
+                // were already durable and simply wait here for the recipient.
+                self.drain_durable_events();
 
                 // User reminders (Ctrl+Enter / !reminder / RuntimeContext) are injected as a
                 // strong USER-role message wrapped in <system_reminder>, NOT appended to the

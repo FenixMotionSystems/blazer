@@ -12,6 +12,8 @@ use crate::context_metrics::estimate_context_window_tokens;
 use crate::hooks::AgentHook;
 use crate::protocol::{AgentMessage, HostMessage};
 use crate::session::{SessionEntry, SessionStore};
+use crate::swarm_event::AgentSessionId;
+use crate::swarm_runtime::MailboxHub;
 use crate::todo::TodoList;
 use crate::tools::search::McpToolEntry;
 use crate::tools::system_prompt::{
@@ -36,6 +38,7 @@ pub struct AgentBuilder {
     image_analysis_runtime: Option<crate::tools::image::ImageAnalysisRuntime>,
     session_id: Option<String>,
     session_store_dir: Option<PathBuf>,
+    durable_event_root: Option<PathBuf>,
     workspace_root: Option<PathBuf>,
     compaction_config: CompactionConfig,
     hooks: Vec<Arc<dyn AgentHook>>,
@@ -78,6 +81,7 @@ impl AgentBuilder {
             image_analysis_runtime: None,
             session_id: None,
             session_store_dir: None,
+            durable_event_root: None,
             workspace_root: None,
             compaction_config: CompactionConfig::default(),
             hooks: Vec::new(),
@@ -188,6 +192,17 @@ impl AgentBuilder {
 
     pub fn session_id(mut self, id: String) -> Self {
         self.session_id = Some(id);
+        self
+    }
+
+    /// Take durable swarm events addressed to this session from the mailboxes
+    /// under `root`, at every safe boundary of the run loop.
+    ///
+    /// Opt-in on purpose. This is the Task 4 compatibility adapter: hosts that
+    /// do not call it keep exactly the wake paths they had, and none of those
+    /// paths are removed until the tasks that replace them land.
+    pub fn durable_event_root(mut self, root: impl Into<PathBuf>) -> Self {
+        self.durable_event_root = Some(root.into());
         self
     }
 
@@ -383,6 +398,7 @@ impl AgentBuilder {
             image_analysis_runtime,
             session_id,
             session_store_dir,
+            durable_event_root,
             workspace_root,
             compaction_config,
             hooks,
@@ -438,6 +454,19 @@ impl AgentBuilder {
         std::fs::create_dir_all(&plans_dir)?;
         let session =
             SessionStore::new_in_dir_with_project(&base_dir, &sid, workspace_dir.as_deref())?;
+        // A session id that is not a UUID cannot address a mailbox, and a
+        // mailbox root that will not open is a host misconfiguration. Both are
+        // reported here rather than silently leaving the agent deaf to events
+        // it was explicitly asked to receive.
+        let durable_events = match durable_event_root {
+            Some(root) => {
+                let session_id: AgentSessionId = sid.parse().map_err(|_| {
+                    anyhow::anyhow!("durable events need a UUID session id, got {sid:?}")
+                })?;
+                Some((MailboxHub::for_root(root)?, session_id))
+            }
+            None => None,
+        };
         let tool_timeout = config.tool_timeout_seconds;
         let entries = session.load()?;
         let mut history = Vec::new();
@@ -691,6 +720,7 @@ impl AgentBuilder {
             tool_mode,
             workspace_dir,
             session,
+            durable_events,
             permission_mode,
             agent_definition,
             is_subagent,

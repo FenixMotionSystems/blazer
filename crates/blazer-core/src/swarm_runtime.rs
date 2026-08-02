@@ -92,6 +92,42 @@ pub enum SendOutcome {
     AlreadyQueued { state: MailboxState },
 }
 
+/// What [`MailboxHub::drain_into`] needs from a session in order to hand it
+/// events exactly once.
+///
+/// Deliberately this small: the dedup question is answered from an index the
+/// session keeps, never by scanning its history, so a session with tens of
+/// thousands of past events costs the same as a fresh one.
+pub trait EventSink {
+    /// Has this session already taken this event? Must be O(1) — it is asked
+    /// once per claimed event, forever.
+    fn already_incorporated(&self, event_id: &AgentEventId) -> bool;
+
+    /// Record the event durably. Returning `Err` means "not now": the event
+    /// goes back in the queue for a later boundary, and the reason is
+    /// reported to the caller.
+    fn incorporate(&mut self, event: &AgentEventEnvelope) -> Result<(), String>;
+}
+
+/// What one drain did.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DrainReport {
+    /// Events the session took for the first time.
+    pub incorporated: usize,
+    /// Events the session already had — an earlier attempt appended them and
+    /// died before acknowledging. Acknowledged now, shown once.
+    pub already_known: usize,
+    /// Set when the drain stopped early because the session refused an event.
+    /// It is back in the queue, ahead of everything after it.
+    pub deferred: Option<String>,
+}
+
+impl DrainReport {
+    pub fn is_empty(&self) -> bool {
+        self.incorporated == 0 && self.already_known == 0
+    }
+}
+
 /// Per-runtime-root delivery point. Hosts subscribe once; senders call
 /// [`MailboxHub::send_event`].
 pub struct MailboxHub {
@@ -220,6 +256,51 @@ impl MailboxHub {
         claim: &MailboxClaim,
     ) -> Result<(), MailboxError> {
         self.mailbox(session_id)?.nack(claim).map(|_| ())
+    }
+
+    /// Everything durable this session has not yet taken, in send order,
+    /// stopping at the first event it fails to incorporate.
+    ///
+    /// This is the compatibility adapter Tasks 5–10 will replace: it exists so
+    /// a host can consume the durable queue at a boundary it chooses, without
+    /// any of the old wake paths being removed yet.
+    pub fn drain_into(
+        &self,
+        session_id: &AgentSessionId,
+        sink: &mut impl EventSink,
+    ) -> Result<DrainReport, MailboxError> {
+        let mailbox = self.mailbox(session_id)?;
+        let mut report = DrainReport::default();
+        while let Some(claim) = mailbox.claim_next()? {
+            let event = claim.event();
+            if sink.already_incorporated(&event.event_id) {
+                // Appended on an earlier attempt that died before the ack.
+                // Finish the acknowledgement rather than showing it twice.
+                mailbox.ack(&claim)?;
+                report.already_known += 1;
+                continue;
+            }
+            match sink.incorporate(event) {
+                Ok(()) => {
+                    // Append first, ack second, always. An ack that lands
+                    // first turns a crash into an event that the mailbox calls
+                    // delivered and the transcript never mentions.
+                    mailbox.ack(&claim)?;
+                    report.incorporated += 1;
+                }
+                Err(reason) => {
+                    // Put it back rather than dropping it, and stop. Stopping
+                    // is not a preference: a refused event is pending again
+                    // the instant it is handed back, so carrying on would
+                    // claim the same event forever. Draining past it would
+                    // also reorder what the session sees.
+                    mailbox.nack(&claim)?;
+                    report.deferred = Some(reason);
+                    break;
+                }
+            }
+        }
+        Ok(report)
     }
 
     #[cfg(test)]
@@ -493,6 +574,137 @@ mod tests {
         let roundabout = MailboxHub::for_root(root.path().join("nested").join("..")).unwrap();
 
         assert!(Arc::ptr_eq(&plain, &roundabout));
+    }
+
+    /// A session that records everything and can be told to refuse.
+    #[derive(Default)]
+    struct RecordingSink {
+        taken: Vec<AgentEventId>,
+        bodies: Vec<String>,
+        refuse_after: Option<usize>,
+        asked: std::cell::Cell<usize>,
+    }
+
+    impl EventSink for RecordingSink {
+        fn already_incorporated(&self, event_id: &AgentEventId) -> bool {
+            self.asked.set(self.asked.get() + 1);
+            self.taken.contains(event_id)
+        }
+
+        fn incorporate(&mut self, event: &AgentEventEnvelope) -> Result<(), String> {
+            if self.refuse_after == Some(self.taken.len()) {
+                return Err("the turn ended before this could be shown".into());
+            }
+            self.taken.push(event.event_id.clone());
+            self.bodies.push(event.body.clone());
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_drain_hands_the_session_every_pending_event_in_order() {
+        let root = TempDir::new().unwrap();
+        let hub = MailboxHub::new(root.path()).unwrap();
+        let target = AgentSessionId::new();
+        for sequence in 1..=3 {
+            hub.send_event(&event_to(&target, sequence)).unwrap();
+        }
+        let mut sink = RecordingSink::default();
+
+        let report = hub.drain_into(&target, &mut sink).unwrap();
+
+        assert_eq!(report.incorporated, 3);
+        assert_eq!(sink.bodies, vec!["event 1", "event 2", "event 3"]);
+        assert_eq!(hub.pending_for_session(&target).unwrap(), 0);
+    }
+
+    /// The ordering rule, made observable: a session that cannot take the
+    /// event now must find it waiting later, not discover it was marked
+    /// delivered and lost. This is the crash-between-append-and-ack case.
+    #[tokio::test]
+    async fn an_event_the_session_refuses_stays_in_the_queue() {
+        let root = TempDir::new().unwrap();
+        let hub = MailboxHub::new(root.path()).unwrap();
+        let target = AgentSessionId::new();
+        for sequence in 1..=3 {
+            hub.send_event(&event_to(&target, sequence)).unwrap();
+        }
+        let mut sink = RecordingSink {
+            refuse_after: Some(1),
+            ..RecordingSink::default()
+        };
+
+        let report = hub.drain_into(&target, &mut sink).unwrap();
+
+        assert_eq!(report.incorporated, 1);
+        assert!(report.deferred.is_some());
+        assert_eq!(sink.bodies, vec!["event 1"]);
+        // The refused event and everything behind it are still there, in order.
+        assert_eq!(hub.pending_for_session(&target).unwrap(), 2);
+        let mut later = RecordingSink::default();
+        hub.drain_into(&target, &mut later).unwrap();
+        assert_eq!(later.bodies, vec!["event 2", "event 3"]);
+    }
+
+    /// An event appended by an attempt that died before acknowledging must be
+    /// acknowledged, not shown again. Dedup is the session's index answering,
+    /// never a scan of its history.
+    #[tokio::test]
+    async fn an_event_the_session_already_took_is_acknowledged_not_repeated() {
+        let root = TempDir::new().unwrap();
+        let hub = MailboxHub::new(root.path()).unwrap();
+        let target = AgentSessionId::new();
+        let event = event_to(&target, 1);
+        hub.send_event(&event).unwrap();
+        let mut sink = RecordingSink {
+            taken: vec![event.event_id.clone()],
+            ..RecordingSink::default()
+        };
+
+        let report = hub.drain_into(&target, &mut sink).unwrap();
+
+        assert_eq!(report.already_known, 1);
+        assert_eq!(report.incorporated, 0);
+        assert!(sink.bodies.is_empty(), "already shown, not shown again");
+        assert_eq!(hub.pending_for_session(&target).unwrap(), 0);
+    }
+
+    /// Draining a quiet mailbox must cost one question and change nothing —
+    /// it happens at every tool-result boundary of every turn.
+    #[tokio::test]
+    async fn draining_a_quiet_mailbox_does_nothing() {
+        let root = TempDir::new().unwrap();
+        let hub = MailboxHub::new(root.path()).unwrap();
+        let target = AgentSessionId::new();
+        let mut sink = RecordingSink::default();
+
+        let report = hub.drain_into(&target, &mut sink).unwrap();
+
+        assert!(report.is_empty());
+        assert_eq!(sink.asked.get(), 0);
+    }
+
+    /// The steady-state cost of a long-lived session: the dedup question is
+    /// asked exactly once per claimed event, no matter how much history the
+    /// session is carrying. Anything that scanned history instead would ask
+    /// far more, or ask nothing and duplicate the event.
+    #[tokio::test]
+    async fn dedup_asks_once_per_event_however_long_the_session_is() {
+        let root = TempDir::new().unwrap();
+        let hub = MailboxHub::new(root.path()).unwrap();
+        let target = AgentSessionId::new();
+        let mut sink = RecordingSink {
+            taken: (0..20_000).map(|_| AgentEventId::new()).collect(),
+            ..RecordingSink::default()
+        };
+        for sequence in 1..=5 {
+            hub.send_event(&event_to(&target, sequence)).unwrap();
+        }
+
+        let report = hub.drain_into(&target, &mut sink).unwrap();
+
+        assert_eq!(report.incorporated, 5);
+        assert_eq!(sink.asked.get(), 5);
     }
 
     /// Events for one session must not be visible to another. The mailbox
