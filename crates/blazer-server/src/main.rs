@@ -930,6 +930,10 @@ async fn main() -> Result<()> {
         let state = Arc::clone(&state);
         tokio::spawn(async move {
             agentes::backfill_knowledge_ingestion(&state).await;
+            // Same background task rather than a second one: both walk every
+            // project and hit the embedder, so running them in sequence keeps
+            // startup from firing two ingestion storms at once.
+            agentes::backfill_memory_ingestion(&state).await;
         });
     }
 

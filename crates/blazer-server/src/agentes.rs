@@ -970,6 +970,107 @@ pub async fn backfill_knowledge_ingestion(state: &crate::AppState) {
     }
 }
 
+/// Index each project's memory markdown into its own `memory` scope.
+///
+/// Memory is what the agent learned and decided; knowledge is what the project
+/// documents. Both answer questions, and an agent that cannot search its own
+/// notes re-derives the same conclusions every session — which is the whole
+/// reason memory exists. They stay in separate indexes (see `IndexKey`) so a
+/// question about the codebase is never answered out of a scratch note, and so
+/// either can be rebuilt without disturbing the other.
+///
+/// Mirrors the knowledge backfill: idempotent, skips what is already indexed,
+/// and safe to run on every startup. A project bound to another's memory
+/// (`.bound-to`) is followed, so bound projects share one index rather than
+/// duplicating it.
+pub async fn backfill_memory_ingestion(state: &crate::AppState) {
+    let Some(engine) = rag_engine_for(state).await else {
+        return;
+    };
+    let root = projects_root(state);
+    let Ok(entries) = std::fs::read_dir(&root) else {
+        return;
+    };
+    let mut total = 0usize;
+    for entry in entries.flatten() {
+        if !entry.path().is_dir() {
+            continue;
+        }
+        let Some(slug) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let Ok(mdir) = resolve_project_memory_dir(state, &slug) else {
+            continue;
+        };
+        if !mdir.exists() {
+            continue;
+        }
+        let key = IndexKey::memory(&slug);
+        let existing: std::collections::HashSet<String> = engine
+            .ingested_sources(&key)
+            .await
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+
+        for (name, path) in memory_markdown_files(&mdir) {
+            if existing.contains(&name) {
+                continue;
+            }
+            match tokio::fs::read_to_string(&path).await {
+                Ok(md) => match engine.ingest(&key, &md, &name).await {
+                    Ok(n) => {
+                        info!("memory backfill: indexed {n} chunks for {slug}/{name}");
+                        total += 1;
+                    }
+                    Err(e) => warn!("memory backfill: ingest failed for {slug}/{name}: {e}"),
+                },
+                Err(e) => warn!("memory backfill: read failed for {}: {e}", path.display()),
+            }
+        }
+    }
+    if total > 0 {
+        info!("memory backfill: indexed {total} memory file(s)");
+    }
+}
+
+/// Memory `.md` files, one level of subdirectories deep (`memory/frontend/…`),
+/// matching what the memory tool itself walks. The returned name keeps the
+/// subdirectory so `frontend/api.md` and `backend/api.md` stay distinct
+/// sources — without it, re-ingesting one would delete the other's rows.
+fn memory_markdown_files(dir: &std::path::Path) -> Vec<(String, PathBuf)> {
+    fn is_md(p: &std::path::Path) -> bool {
+        p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("md")
+    }
+    let mut out = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if is_md(&path) {
+            out.push((name, path));
+        } else if path.is_dir() {
+            let Ok(children) = std::fs::read_dir(&path) else {
+                continue;
+            };
+            for child in children.flatten() {
+                let cpath = child.path();
+                if !is_md(&cpath) {
+                    continue;
+                }
+                if let Some(cname) = child.file_name().to_str() {
+                    out.push((format!("{name}/{cname}"), cpath));
+                }
+            }
+        }
+    }
+    out
+}
+
 pub async fn rag_engine_for(state: &crate::AppState) -> Option<RagEngine> {
     let backend = &state.backend;
     // Resolve the DEDICATED embeddings route — never the chat provider. When no
@@ -1530,6 +1631,39 @@ mod tests {
         assert!(v.contains(&"notes.md".to_string()));
         assert!(!v.contains(&"notes.md.md".to_string()));
         assert!(v.contains(&"standalone.md".to_string()));
+    }
+
+    #[test]
+    /// Memory keeps subdirectories, and the source name must keep them too:
+    /// `frontend/api.md` and `backend/api.md` are different notes, and a bare
+    /// `api.md` for both would make re-ingesting one delete the other's rows.
+    #[test]
+    fn memory_markdown_files_walks_one_level_and_keeps_the_subdir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::write(root.join("MEMORY.md"), "raiz").unwrap();
+        std::fs::write(root.join("notas.txt"), "no es markdown").unwrap();
+        std::fs::create_dir_all(root.join("frontend")).unwrap();
+        std::fs::write(root.join("frontend").join("api.md"), "front").unwrap();
+        std::fs::create_dir_all(root.join("backend")).unwrap();
+        std::fs::write(root.join("backend").join("api.md"), "back").unwrap();
+        // Two levels deep is out of scope, like the memory tool itself.
+        std::fs::create_dir_all(root.join("backend").join("hondo")).unwrap();
+        std::fs::write(root.join("backend").join("hondo").join("x.md"), "hondo").unwrap();
+
+        let mut found: Vec<String> = super::memory_markdown_files(root)
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        found.sort();
+        assert_eq!(
+            found,
+            vec![
+                "MEMORY.md".to_string(),
+                "backend/api.md".to_string(),
+                "frontend/api.md".to_string(),
+            ]
+        );
     }
 
     #[test]

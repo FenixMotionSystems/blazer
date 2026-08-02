@@ -30,20 +30,54 @@ impl ServerKnowledgeSearch {
 
 #[async_trait::async_trait]
 impl KnowledgeSearch for ServerKnowledgeSearch {
+    /// Searches the project's documentation **and** the agent's own memory,
+    /// reported as separate sections.
+    ///
+    /// They live in separate indexes on purpose (see `IndexKey`) so a question
+    /// about the codebase is never answered out of a scratch note. But the
+    /// answer to "why is it done this way" is often in memory rather than in a
+    /// document, and making the agent guess which to search would cost it a turn
+    /// for nothing. So both are queried and the origin is labelled — what the
+    /// model needs is *provenance*, not two tools.
+    ///
+    /// Memory takes a small share of the batch: it is far smaller than the
+    /// documentation and should inform an answer, not crowd it out.
     async fn search(&self, project: &str, query: &str, top_k: usize) -> anyhow::Result<String> {
-        let results = self
+        let memory_k = (top_k / 4).clamp(1, 5);
+        let docs = self
             .engine
             .search(&IndexKey::knowledge(project), query, top_k)
             .await?;
-        if results.is_empty() {
+        // Best-effort: a project that has never written a memory file must not
+        // turn a working documentation search into an error.
+        let notes = self
+            .engine
+            .search(&IndexKey::memory(project), query, memory_k)
+            .await
+            .unwrap_or_default();
+
+        if docs.is_empty() && notes.is_empty() {
             return Ok("No relevant knowledge found for this query.".to_string());
         }
+
         let mut output = String::new();
-        for chunk in &results {
-            output.push_str(&format!(
-                "### {} (score: {:.2})\n{}\n\n",
-                chunk.source, chunk.score, chunk.text
-            ));
+        if !docs.is_empty() {
+            output.push_str("## From project documentation\n\n");
+            for chunk in &docs {
+                output.push_str(&format!(
+                    "### {} (score: {:.2})\n{}\n\n",
+                    chunk.source, chunk.score, chunk.text
+                ));
+            }
+        }
+        if !notes.is_empty() {
+            output.push_str("## From agent memory (notes and decisions, not documentation)\n\n");
+            for chunk in &notes {
+                output.push_str(&format!(
+                    "### memory/{} (score: {:.2})\n{}\n\n",
+                    chunk.source, chunk.score, chunk.text
+                ));
+            }
         }
         Ok(output)
     }
@@ -137,6 +171,65 @@ mod tests {
         let out = ks.search("proj-x", "alpha", 3).await.unwrap();
         assert!(out.contains("doc.md"));
         assert!(out.contains("alpha"));
+    }
+
+    /// Documentation and memory answer different kinds of question, so both are
+    /// searched — but the model must be able to tell which it is reading. A note
+    /// presented as documentation is worse than no note.
+    #[tokio::test]
+    async fn search_labels_documentation_and_memory_separately() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = VectorStore::open(tmp.path()).await.unwrap();
+        let engine = RagEngine::new(store, Arc::new(OneEmbedder));
+        engine
+            .ingest(
+                &IndexKey::knowledge("proj-x"),
+                "# Protocolo\n\nEl formato del cable es COBS.",
+                "protocolo.md",
+            )
+            .await
+            .unwrap();
+        engine
+            .ingest(
+                &IndexKey::memory("proj-x"),
+                "# Decision\n\nDescartamos LVGL por complejidad.",
+                "decisiones.md",
+            )
+            .await
+            .unwrap();
+
+        let ks = ServerKnowledgeSearch::new(engine, tmp.path().to_path_buf());
+        let out = ks.search("proj-x", "formato", 12).await.unwrap();
+
+        assert!(out.contains("From project documentation"), "{out}");
+        assert!(out.contains("From agent memory"), "{out}");
+        assert!(out.contains("protocolo.md"), "{out}");
+        assert!(out.contains("memory/decisiones.md"), "{out}");
+        // Provenance must be unambiguous: the memory hit is prefixed.
+        assert!(
+            !out.contains("### decisiones.md"),
+            "memory not labelled: {out}"
+        );
+    }
+
+    /// A project with no memory at all must still return its documentation.
+    #[tokio::test]
+    async fn search_works_when_a_project_has_no_memory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = VectorStore::open(tmp.path()).await.unwrap();
+        let engine = RagEngine::new(store, Arc::new(OneEmbedder));
+        engine
+            .ingest(
+                &IndexKey::knowledge("proj-y"),
+                "# Solo docs\n\nContenido documentado.",
+                "d.md",
+            )
+            .await
+            .unwrap();
+        let ks = ServerKnowledgeSearch::new(engine, tmp.path().to_path_buf());
+        let out = ks.search("proj-y", "contenido", 12).await.unwrap();
+        assert!(out.contains("d.md"));
+        assert!(!out.contains("From agent memory"));
     }
 
     /// A document past the cap must come back cut on a real boundary. The old
