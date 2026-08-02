@@ -800,10 +800,27 @@ impl Agent {
                     let tool_type = match tool_type_from_name(&call.name) {
                         Some(t) => t,
                         None => {
+                            // A call the parser could not make usable arrives
+                            // here carrying its own explanation. Passing that
+                            // through instead of "unknown tool" is the whole
+                            // difference between the model fixing itself and
+                            // guessing: it already knows it wanted a tool, what
+                            // it does not know is which name this turn accepts.
+                            let detail = call
+                                .arguments
+                                .get("error")
+                                .and_then(|value| value.as_str())
+                                .map(|reason| format!("Error: {reason}"))
+                                .unwrap_or_else(|| {
+                                    format!(
+                                        "Error: `{}` is not a tool available in this turn.",
+                                        call.name
+                                    )
+                                });
                             self.record_tool_outcome(
                                 &mut tool_results_block,
                                 &call.name,
-                                "Error: unknown tool",
+                                &detail,
                                 native_call_id.as_deref(),
                             );
                             continue;

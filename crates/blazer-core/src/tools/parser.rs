@@ -53,17 +53,7 @@ pub fn parse_tool_calls(text: &str, allowed_tools: &[ToolType]) -> Vec<ToolCallR
                     .cloned()
                     .unwrap_or(serde_json::Value::Object(Default::default()));
                 if !name.is_empty() {
-                    if is_allowed_tool_name(&name, allowed_tools) {
-                        calls.push(ToolCallRequest {
-                            name,
-                            arguments: args,
-                        });
-                    } else {
-                        tracing::warn!(
-                            name = %name,
-                            "tool_call name not in the tools offered this turn; ignoring"
-                        );
-                    }
+                    calls.push(resolve_call(name, args, allowed_tools));
                 }
             }
             remaining = &after_open[end + close_len..];
@@ -83,17 +73,7 @@ pub fn parse_tool_calls(text: &str, allowed_tools: &[ToolType]) -> Vec<ToolCallR
                     .cloned()
                     .unwrap_or(serde_json::Value::Object(Default::default()));
                 if !name.is_empty() {
-                    if is_allowed_tool_name(&name, allowed_tools) {
-                        calls.push(ToolCallRequest {
-                            name,
-                            arguments: args,
-                        });
-                    } else {
-                        tracing::warn!(
-                            name = %name,
-                            "truncated tool_call name not in the tools offered this turn; ignoring"
-                        );
-                    }
+                    calls.push(resolve_call(name, args, allowed_tools));
                 }
             }
             break;
@@ -105,6 +85,56 @@ pub fn parse_tool_calls(text: &str, allowed_tools: &[ToolType]) -> Vec<ToolCallR
 fn is_allowed_tool_name(name: &str, allowed_tools: &[ToolType]) -> bool {
     allowed_tools.iter().any(|t| t.name() == name)
 }
+
+/// The name a model wrote is not always the name we offer. Turn what it asked
+/// for into something the turn can act on.
+///
+/// Dropping an unusable call — which is what happened before, behind a
+/// `warn!` — left the turn with no tool calls at all, so it took the
+/// natural-stop path and ended. The model asked for something and got silence.
+///
+/// Borrowed from opencode: repair the name if it is merely mis-cased, and
+/// otherwise route it to [`INVALID_TOOL_NAME`], whose result explains the
+/// problem. Either way the turn continues, because a tool call exists.
+fn resolve_call(
+    name: String,
+    arguments: serde_json::Value,
+    allowed_tools: &[ToolType],
+) -> ToolCallRequest {
+    if is_allowed_tool_name(&name, allowed_tools) {
+        return ToolCallRequest { name, arguments };
+    }
+    // Case is the common miss: models write `Read` for `read_file`.
+    if let Some(matched) = allowed_tools
+        .iter()
+        .find(|tool| tool.name().eq_ignore_ascii_case(&name))
+    {
+        tracing::debug!(asked = %name, resolved = %matched.name(), "tool_call name repaired by case");
+        return ToolCallRequest {
+            name: matched.name().to_string(),
+            arguments,
+        };
+    }
+    tracing::warn!(
+        name = %name,
+        "tool_call name not in the tools offered this turn; answering with an error"
+    );
+    ToolCallRequest {
+        name: INVALID_TOOL_NAME.to_string(),
+        arguments: serde_json::json!({
+            "tool": name,
+            "error": format!(
+                "`{name}` is not a tool available in this turn. Use one of the tools listed \
+                 in the system prompt, or answer without calling a tool."
+            ),
+        }),
+    }
+}
+
+/// Name of the internal tool a rejected call is routed to. It is deliberately
+/// never offered to the model — it exists so the runtime has somewhere to put
+/// an answer, not so the model can call it.
+pub const INVALID_TOOL_NAME: &str = "__invalid_tool_call";
 
 fn parse_tool_call_json(json_str: &str, context: &'static str) -> Option<serde_json::Value> {
     match serde_json::from_str::<serde_json::Value>(json_str) {
@@ -1160,11 +1190,17 @@ mod tests {
     // (hallucination) or naming a tool that belongs to a different agent
     // profile / a stale system-prompt example.
     #[test]
-    fn tool_call_with_name_outside_allowlist_is_dropped() {
+    fn tool_call_outside_the_allowlist_is_refused_not_run() {
+        // Replaces a test that asserted the call was DROPPED. It still must
+        // not run — that part is a safety property and unchanged — but
+        // dropping it left the turn with nothing to do, so it ended silently.
+        // The contract changed deliberately: refuse it out loud.
         let text = r#"<tool_call>{"name":"bash","arguments":{"command":"ls"}}</tool_call>"#;
         let allowed = [ToolType::ReadFile, ToolType::WriteFile];
         let calls = parse_tool_calls(text, &allowed);
-        assert!(calls.is_empty(), "bash is not in the allowlist");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, INVALID_TOOL_NAME, "bash must not run");
+        assert_eq!(calls[0].arguments["tool"], "bash");
     }
 
     /// DeepSeek-V4-Flash wraps the tag in its own special tokens and puts our
@@ -1217,6 +1253,33 @@ mod tests {
         }
     }
 
+    /// A name we do not offer used to be dropped behind a `warn!`, which left
+    /// the turn with no tool calls at all — so it took the natural-stop path
+    /// and ended. The model asked for something and got silence.
+    #[test]
+    fn an_unknown_tool_name_becomes_an_answerable_call() {
+        let text = r#"<tool_call>{"name":"Search","arguments":{"q":"x"}}</tool_call>"#;
+        let calls = parse_tool_calls(text, &[ToolType::ReadFile]);
+        assert_eq!(calls.len(), 1, "the turn must still have something to run");
+        assert_eq!(calls[0].name, INVALID_TOOL_NAME);
+        assert_eq!(calls[0].arguments["tool"], "Search");
+        assert!(calls[0].arguments["error"]
+            .as_str()
+            .unwrap()
+            .contains("not a tool available"));
+    }
+
+    /// Case is the common miss — models write `Read` for `read_file`. Repair
+    /// it rather than spending a round-trip telling them so.
+    #[test]
+    fn a_miscased_tool_name_is_repaired_not_rejected() {
+        let text = r#"<tool_call>{"name":"Read_File","arguments":{"path":"a.rs"}}</tool_call>"#;
+        let calls = parse_tool_calls(text, &[ToolType::ReadFile]);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, ToolType::ReadFile.name());
+        assert_eq!(calls[0].arguments["path"], "a.rs");
+    }
+
     #[test]
     fn tool_call_with_name_inside_allowlist_is_kept() {
         let text = r#"<tool_call>{"name":"read_file","arguments":{"path":"a.txt"}}</tool_call>"#;
@@ -1228,11 +1291,13 @@ mod tests {
 
     #[test]
     fn unterminated_tool_call_still_respects_allowlist() {
-        // Exercises the "unterminated" fallback branch (no closing tag).
+        // Exercises the "unterminated" fallback branch (no closing tag). Same
+        // contract change as above: refused, not silently dropped.
         let text = r#"<tool_call>{"name":"bash","arguments":{"command":"ls"}}"#;
         let allowed = [ToolType::ReadFile];
         let calls = parse_tool_calls(text, &allowed);
-        assert!(calls.is_empty(), "bash is not in the allowlist");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, INVALID_TOOL_NAME, "bash must not run");
     }
 }
 

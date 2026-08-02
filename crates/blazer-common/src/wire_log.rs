@@ -98,6 +98,17 @@ pub fn record(kind: Wire, provider: &str, model: &str, payload: &str) {
         "model": model,
         "payload": redact(payload),
     });
+    // Mirrored into the ordinary log as well as the JSONL. The JSONL is what
+    // you grep; the log is where the exchange sits *in order* next to what the
+    // agent did with it, which is what you actually need when the question is
+    // "the turn ended here — why".
+    tracing::info!(
+        target: "blazer::wire",
+        kind = kind.as_str(),
+        provider = provider,
+        model = model,
+        payload = %redact(payload),
+    );
     let sink = SINK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let Some(path) = sink.as_ref() else {
         return;
