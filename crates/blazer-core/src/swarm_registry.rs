@@ -13,6 +13,10 @@
 //! (and their inject channels) alive across coordinator turns.
 
 use crate::protocol::HostMessage;
+use crate::swarm_store::{
+    MemberRecord, SwarmFilter, SwarmRecord, SwarmScope, SwarmStore, SwarmStoreError,
+};
+use crate::AgentSessionId;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
 use tokio::sync::mpsc::UnboundedSender;
@@ -241,6 +245,28 @@ impl SwarmRegistry {
         }
     }
 
+    /// Discover durable swarms from the store. The live registry remains a
+    /// process-local channel cache; persisted records are the source of truth
+    /// for a fresh coordinator or a process that has restarted.
+    pub fn persisted_swarms(
+        &self,
+        store: &SwarmStore,
+        scope: SwarmScope,
+        filter: &SwarmFilter,
+    ) -> Result<Vec<SwarmRecord>, SwarmStoreError> {
+        store.list_swarms(scope, filter)
+    }
+
+    /// Discover durable members for a coordinator/session without requiring a
+    /// live handle to have been registered in this process.
+    pub fn persisted_members(
+        &self,
+        store: &SwarmStore,
+        session_id: &AgentSessionId,
+    ) -> Result<Vec<MemberRecord>, SwarmStoreError> {
+        store.members_for_session(session_id)
+    }
+
     pub fn list(&self) -> Vec<MemberHandle> {
         self.lock().values().cloned().collect()
     }
@@ -353,6 +379,18 @@ pub fn registry_for_session(session_id: &str) -> Arc<SwarmRegistry> {
         .entry(session_id.to_string())
         .or_insert_with(|| Arc::new(SwarmRegistry::new()))
         .clone()
+}
+
+/// Store-backed discovery helper for hosts that do not yet have a live
+/// registry. It intentionally does not create or mutate a process-local cache.
+pub fn discover_persisted_swarms(
+    store: &SwarmStore,
+    session_id: &AgentSessionId,
+) -> Result<Vec<SwarmRecord>, SwarmStoreError> {
+    store.list_swarms(
+        SwarmScope::CurrentSession(session_id.clone()),
+        &SwarmFilter::default(),
+    )
 }
 
 /// Close every live member across ALL session registries: cancel their tokens
@@ -619,6 +657,43 @@ mod tests {
         assert!(Arc::ptr_eq(&a, &b), "same session → same registry");
         let c = registry_for_session("test-session-other-registry");
         assert!(!Arc::ptr_eq(&a, &c), "different session → different registry");
+    }
+
+    #[test]
+    fn fresh_registry_discovers_durable_swarms_without_live_handles() {
+        use crate::swarm_store::{SwarmRecord, SwarmStatus, SwarmStore};
+        use chrono::{TimeZone, Utc};
+        use tempfile::TempDir;
+
+        let root = TempDir::new().unwrap();
+        let store = SwarmStore::new_in_dir(root.path()).unwrap();
+        let coordinator = crate::AgentSessionId::new();
+        let swarm_id = crate::SwarmId::new();
+        let now = Utc.timestamp_opt(5_000, 0).unwrap();
+        store
+            .save_swarm(&SwarmRecord {
+                schema_version: crate::swarm_store::SWARM_RECORD_SCHEMA_VERSION,
+                swarm_id: swarm_id.clone(),
+                coordinator_session_id: coordinator.clone(),
+                status: SwarmStatus::Active,
+                member_ids: Vec::new(),
+                created_at: now,
+                updated_at: now,
+                contract_version: 1,
+            })
+            .unwrap();
+
+        let fresh_registry = SwarmRegistry::new();
+        let discovered = fresh_registry
+            .persisted_swarms(
+                &store,
+                SwarmScope::CurrentSession(coordinator),
+                &SwarmFilter::default(),
+            )
+            .unwrap();
+        assert_eq!(discovered.len(), 1);
+        assert_eq!(discovered[0].swarm_id, swarm_id);
+        assert!(fresh_registry.list().is_empty());
     }
 
     // ── Phase 5: messaging + has_queued ──

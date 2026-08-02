@@ -1,0 +1,2280 @@
+use crate::session::blazer_dir;
+use crate::{AgentLifecycleStatus, AgentSessionId, OwnershipGeneration, PermissionMode, SwarmId};
+use blazer_common::llm::ToolMode;
+use chrono::{DateTime, Duration, Utc};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::str::FromStr;
+use std::sync::{Arc, Mutex};
+
+pub const SWARM_STORE_SCHEMA_VERSION: u32 = 1;
+pub const SWARM_RECORD_SCHEMA_VERSION: u32 = 1;
+pub const MEMBER_RECORD_SCHEMA_VERSION: u32 = 1;
+pub const AGENT_LAUNCH_SPEC_SCHEMA_VERSION: u32 = 1;
+pub const LEASE_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SwarmStatus {
+    #[default]
+    Active,
+    Closing,
+    Closed,
+    Unknown(String),
+}
+
+impl SwarmStatus {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Active => "active",
+            Self::Closing => "closing",
+            Self::Closed => "closed",
+            Self::Unknown(value) => value,
+        }
+    }
+}
+
+impl fmt::Display for SwarmStatus {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl Serialize for SwarmStatus {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for SwarmStatus {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Ok(match value.as_str() {
+            "active" => Self::Active,
+            "closing" => Self::Closing,
+            "closed" => Self::Closed,
+            _ => Self::Unknown(value),
+        })
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LaunchGenerationConfig {
+    #[serde(default)]
+    pub temperature: Option<f32>,
+    #[serde(default)]
+    pub top_p: Option<f32>,
+    #[serde(default)]
+    pub top_k: Option<u32>,
+    #[serde(default)]
+    pub presence_penalty: Option<f32>,
+    #[serde(default)]
+    pub min_p: Option<f32>,
+    #[serde(default)]
+    pub enable_thinking: Option<bool>,
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AgentLaunchSpec {
+    #[serde(default = "default_launch_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub builtin_role: String,
+    #[serde(default)]
+    pub profile_name: Option<String>,
+    #[serde(default)]
+    pub system_prompt: String,
+    #[serde(default)]
+    pub system_prompt_version: String,
+    #[serde(default)]
+    pub provider_id: String,
+    #[serde(default)]
+    pub provider_kind: String,
+    #[serde(default)]
+    pub api_format: String,
+    #[serde(default)]
+    pub endpoint_identity: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub generation: LaunchGenerationConfig,
+    #[serde(default)]
+    pub tool_mode: ToolMode,
+    #[serde(default)]
+    pub context_window_tokens: usize,
+    #[serde(default)]
+    pub output_reserve_tokens: usize,
+    #[serde(default)]
+    pub permission_mode: PermissionMode,
+    #[serde(default)]
+    pub max_iterations: usize,
+    #[serde(default)]
+    pub workspace_path: PathBuf,
+    #[serde(default)]
+    pub session_store_path: PathBuf,
+    #[serde(default)]
+    pub parent_session_id: Option<AgentSessionId>,
+    #[serde(default)]
+    pub coordinator_session_id: Option<AgentSessionId>,
+    #[serde(default)]
+    pub swarm_id: Option<SwarmId>,
+}
+
+impl Default for AgentLaunchSpec {
+    fn default() -> Self {
+        Self {
+            schema_version: AGENT_LAUNCH_SPEC_SCHEMA_VERSION,
+            builtin_role: String::new(),
+            profile_name: None,
+            system_prompt: String::new(),
+            system_prompt_version: String::new(),
+            provider_id: String::new(),
+            provider_kind: String::new(),
+            api_format: String::new(),
+            endpoint_identity: String::new(),
+            model: String::new(),
+            generation: LaunchGenerationConfig::default(),
+            tool_mode: ToolMode::default(),
+            context_window_tokens: 0,
+            output_reserve_tokens: 0,
+            permission_mode: PermissionMode::default(),
+            max_iterations: 0,
+            workspace_path: PathBuf::new(),
+            session_store_path: PathBuf::new(),
+            parent_session_id: None,
+            coordinator_session_id: None,
+            swarm_id: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LifecycleTransition {
+    #[serde(default)]
+    pub from: Option<AgentLifecycleStatus>,
+    pub to: AgentLifecycleStatus,
+    #[serde(default)]
+    pub reason: Option<String>,
+    pub at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmRecord {
+    #[serde(default = "default_swarm_schema_version")]
+    pub schema_version: u32,
+    pub swarm_id: SwarmId,
+    pub coordinator_session_id: AgentSessionId,
+    #[serde(default)]
+    pub status: SwarmStatus,
+    #[serde(default)]
+    pub member_ids: Vec<AgentSessionId>,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    #[serde(default = "default_contract_version")]
+    pub contract_version: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MemberRecord {
+    #[serde(default = "default_member_schema_version")]
+    pub schema_version: u32,
+    pub session_id: AgentSessionId,
+    #[serde(default)]
+    pub swarm_id: Option<SwarmId>,
+    #[serde(default)]
+    pub original_swarm_id: Option<SwarmId>,
+    #[serde(default)]
+    pub coordinator_session_id: Option<AgentSessionId>,
+    #[serde(default)]
+    pub original_coordinator_session_id: Option<AgentSessionId>,
+    pub state: AgentLifecycleStatus,
+    #[serde(default)]
+    pub objective: String,
+    #[serde(default)]
+    pub last_report: Option<String>,
+    #[serde(default)]
+    pub last_error: Option<String>,
+    pub launch: AgentLaunchSpec,
+    pub created_at: DateTime<Utc>,
+    pub last_active_at: DateTime<Utc>,
+    #[serde(default)]
+    pub resume_count: u32,
+    #[serde(default)]
+    pub transition_history: Vec<LifecycleTransition>,
+}
+
+impl MemberRecord {
+    /// A live-looking state from a previous process is recoverable as a crash.
+    /// Idle, paused, waiting, completed, failed, and closed records retain their
+    /// semantic state and are not rewritten as crashes during catalog loading.
+    pub fn should_reconstruct_as_crashed(&self) -> bool {
+        matches!(
+            self.state,
+            AgentLifecycleStatus::Spawning
+                | AgentLifecycleStatus::Running
+                | AgentLifecycleStatus::Closing
+        )
+    }
+}
+
+pub type PersistedMemberState = AgentLifecycleStatus;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SwarmScope {
+    CurrentSwarm(SwarmId),
+    CurrentSession(AgentSessionId),
+    All,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SwarmFilter {
+    pub status: Option<SwarmStatus>,
+    pub provider_id: Option<String>,
+    /// Alias accepted by callers that use the tool-level `provider` name.
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub profile: Option<String>,
+    pub workspace: Option<PathBuf>,
+    pub include_closed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseIdentity {
+    pub host_instance_id: String,
+    pub pid: u32,
+    pub process_start_marker: String,
+}
+
+impl LeaseIdentity {
+    pub fn new(
+        host_instance_id: impl Into<String>,
+        pid: u32,
+        process_start_marker: impl Into<String>,
+    ) -> Self {
+        Self {
+            host_instance_id: host_instance_id.into(),
+            pid,
+            process_start_marker: process_start_marker.into(),
+        }
+    }
+
+    pub fn for_current_process() -> Self {
+        let pid = std::process::id();
+        let host = std::env::var("HOSTNAME").unwrap_or_else(|_| "unknown-host".to_string());
+        let start_marker = process_start_marker(pid);
+        Self::new(host, pid, start_marker)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseOwnerMetadata {
+    pub host_instance_id: String,
+    pub pid: u32,
+    pub process_start_marker: String,
+    pub coordinator_session_id: AgentSessionId,
+    pub swarm_id: SwarmId,
+    pub generation: OwnershipGeneration,
+    pub heartbeat_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OwnershipLease {
+    #[serde(default = "default_lease_schema_version")]
+    pub schema_version: u32,
+    pub host_instance_id: String,
+    pub pid: u32,
+    pub process_start_marker: String,
+    pub coordinator_session_id: AgentSessionId,
+    pub swarm_id: SwarmId,
+    pub generation: OwnershipGeneration,
+    pub heartbeat_at: DateTime<Utc>,
+    pub expires_at: DateTime<Utc>,
+    #[serde(default)]
+    pub previous_owner: Option<LeaseOwnerMetadata>,
+    #[serde(default)]
+    pub takeover_at: Option<DateTime<Utc>>,
+}
+
+impl OwnershipLease {
+    fn owner_metadata(&self) -> LeaseOwnerMetadata {
+        LeaseOwnerMetadata {
+            host_instance_id: self.host_instance_id.clone(),
+            pid: self.pid,
+            process_start_marker: self.process_start_marker.clone(),
+            coordinator_session_id: self.coordinator_session_id.clone(),
+            swarm_id: self.swarm_id.clone(),
+            generation: self.generation,
+            heartbeat_at: self.heartbeat_at,
+            expires_at: self.expires_at,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LeaseAcquireResult {
+    Acquired(OwnershipLease),
+    /// Someone is holding this member and is still heartbeating. No claim can
+    /// displace them, explicit or otherwise.
+    AlreadyOwned {
+        owner: LeaseOwnerMetadata,
+    },
+    /// A previous owner is recorded but has gone quiet, and it never released
+    /// the member. Ownership lasts until it is given up, so this is *not* a
+    /// free member: claiming it needs [`SwarmStore::takeover_lease`].
+    ///
+    /// A quiet lease is weak evidence of a dead owner. A long reasoning call, a
+    /// paused turn or a suspended machine all stop the heartbeat while the
+    /// process is perfectly alive, and treating that as abandonment lets two
+    /// coordinators drive one conversation — the thing the lease exists to stop.
+    StaleOwner {
+        owner: LeaseOwnerMetadata,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LeaseHeartbeatResult {
+    /// Boxed because the lease dwarfs the other variants, and this value is
+    /// returned on every heartbeat of every member: the enum would otherwise
+    /// cost its largest variant on each one.
+    Renewed(Box<OwnershipLease>),
+    StaleGeneration {
+        current: OwnershipGeneration,
+    },
+    NotFound,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LeaseReleaseResult {
+    Released,
+    AlreadyReleased,
+    StaleGeneration { current: OwnershipGeneration },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LeaseCleanupResult {
+    Cleaned,
+    AlreadyCleaned,
+    NotExpired,
+    StaleGeneration { current: OwnershipGeneration },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LeaseAudit {
+    pub previous_owner: LeaseOwnerMetadata,
+    pub new_owner: LeaseOwnerMetadata,
+    pub at: DateTime<Utc>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct LeaseGenerationRecord {
+    #[serde(default = "default_lease_schema_version")]
+    schema_version: u32,
+    generation: OwnershipGeneration,
+}
+
+pub trait StoreClock: Send + Sync {
+    fn now(&self) -> DateTime<Utc>;
+}
+
+pub use StoreClock as Clock;
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemClock;
+
+impl StoreClock for SystemClock {
+    fn now(&self) -> DateTime<Utc> {
+        Utc::now()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ManualClock {
+    now: Arc<Mutex<DateTime<Utc>>>,
+}
+
+impl ManualClock {
+    pub fn new(now: DateTime<Utc>) -> Self {
+        Self {
+            now: Arc::new(Mutex::new(now)),
+        }
+    }
+
+    pub fn advance(&self, duration: Duration) {
+        let mut now = self
+            .now
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *now = now
+            .checked_add_signed(duration)
+            .expect("manual clock overflow");
+    }
+
+    pub fn set(&self, now: DateTime<Utc>) {
+        *self
+            .now
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = now;
+    }
+}
+
+impl StoreClock for ManualClock {
+    fn now(&self) -> DateTime<Utc> {
+        *self
+            .now
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+#[derive(Debug)]
+pub enum SwarmStoreError {
+    Io(io::Error),
+    Json(serde_json::Error),
+    InvalidIdentifier {
+        field: &'static str,
+        value: String,
+    },
+    UnsafeLayout {
+        path: PathBuf,
+        reason: String,
+    },
+    CorruptRecord {
+        path: PathBuf,
+        quarantine_path: PathBuf,
+        reason: String,
+    },
+    UnsupportedSchema {
+        path: PathBuf,
+        found: u32,
+        supported: u32,
+    },
+    NotFound {
+        kind: &'static str,
+        id: String,
+    },
+    InvalidLeaseDuration,
+    GenerationOverflow,
+}
+
+impl fmt::Display for SwarmStoreError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(error) => write!(formatter, "swarm store I/O error: {error}"),
+            Self::Json(error) => write!(formatter, "swarm store JSON error: {error}"),
+            Self::InvalidIdentifier { field, value } => {
+                write!(formatter, "invalid {field} identifier: {value:?}")
+            }
+            Self::UnsafeLayout { path, reason } => {
+                write!(
+                    formatter,
+                    "unsafe swarm store layout at {}: {reason}",
+                    path.display()
+                )
+            }
+            Self::CorruptRecord {
+                path,
+                quarantine_path,
+                reason,
+            } => write!(
+                formatter,
+                "corrupt swarm record at {} (quarantined as {}): {reason}",
+                path.display(),
+                quarantine_path.display()
+            ),
+            Self::UnsupportedSchema {
+                path,
+                found,
+                supported,
+            } => write!(
+                formatter,
+                "unsupported swarm record schema {found} at {} (supported through {supported})",
+                path.display()
+            ),
+            Self::NotFound { kind, id } => write!(formatter, "{kind} {id} was not found"),
+            Self::InvalidLeaseDuration => write!(formatter, "lease duration must be positive"),
+            Self::GenerationOverflow => write!(formatter, "ownership generation overflowed"),
+        }
+    }
+}
+
+impl std::error::Error for SwarmStoreError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Io(error) => Some(error),
+            Self::Json(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<io::Error> for SwarmStoreError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+impl From<serde_json::Error> for SwarmStoreError {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Json(error)
+    }
+}
+
+#[derive(Clone)]
+pub struct SwarmStore {
+    runtime_root: PathBuf,
+    clock: Arc<dyn StoreClock>,
+    identity: LeaseIdentity,
+}
+
+impl fmt::Debug for SwarmStore {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("SwarmStore")
+            .field("runtime_root", &self.runtime_root)
+            .field("identity", &self.identity)
+            .finish_non_exhaustive()
+    }
+}
+
+impl SwarmStore {
+    pub fn new(path: impl AsRef<Path>) -> Result<Self, SwarmStoreError> {
+        Self::new_in_dir(path)
+    }
+
+    pub fn new_in_dir(path: impl AsRef<Path>) -> Result<Self, SwarmStoreError> {
+        Self::with_clock_and_identity(
+            path,
+            Arc::new(SystemClock),
+            LeaseIdentity::for_current_process(),
+        )
+    }
+
+    pub fn for_default() -> Result<Self, SwarmStoreError> {
+        Self::new_in_dir(blazer_dir().join("swarm-runtime"))
+    }
+
+    pub fn with_clock_and_identity(
+        path: impl AsRef<Path>,
+        clock: Arc<dyn StoreClock>,
+        identity: LeaseIdentity,
+    ) -> Result<Self, SwarmStoreError> {
+        let requested_root = path.as_ref().to_path_buf();
+        ensure_directory_tree_durable(&requested_root)?;
+        let runtime_root = fs::canonicalize(&requested_root)?;
+        let metadata = fs::symlink_metadata(&runtime_root)?;
+        if !metadata.is_dir() {
+            return Err(unsafe_layout(
+                &runtime_root,
+                "runtime root is not a directory",
+            ));
+        }
+        let store = Self {
+            runtime_root,
+            clock,
+            identity,
+        };
+        store.ensure_layout()?;
+        Ok(store)
+    }
+
+    pub fn runtime_root(&self) -> &Path {
+        &self.runtime_root
+    }
+
+    pub fn identity(&self) -> &LeaseIdentity {
+        &self.identity
+    }
+
+    pub fn save_swarm(&self, record: &SwarmRecord) -> Result<(), SwarmStoreError> {
+        self.ensure_layout()?;
+        validate_swarm_record(record)?;
+        let mut record = record.clone();
+        record.schema_version = SWARM_RECORD_SCHEMA_VERSION;
+        let path = self.swarms_dir().join(format!("{}.json", record.swarm_id));
+        write_json_atomic(&path, &record)
+    }
+
+    pub fn get_swarm(&self, swarm_id: &SwarmId) -> Result<Option<SwarmRecord>, SwarmStoreError> {
+        self.ensure_layout()?;
+        validate_swarm_id("swarm_id", swarm_id)?;
+        let path = self.swarms_dir().join(format!("{swarm_id}.json"));
+        if !path_exists(&path)? {
+            return Ok(None);
+        }
+        let mut record: SwarmRecord =
+            self.read_record(&path, RecordKind::Swarms, SWARM_RECORD_SCHEMA_VERSION)?;
+        record.schema_version = SWARM_RECORD_SCHEMA_VERSION;
+        Ok(Some(record))
+    }
+
+    pub fn list_swarms(
+        &self,
+        scope: SwarmScope,
+        filter: &SwarmFilter,
+    ) -> Result<Vec<SwarmRecord>, SwarmStoreError> {
+        self.ensure_layout()?;
+        let mut records = Vec::new();
+        for path in self.record_paths(RecordKind::Swarms)? {
+            let mut record: SwarmRecord =
+                self.read_record(&path, RecordKind::Swarms, SWARM_RECORD_SCHEMA_VERSION)?;
+            record.schema_version = SWARM_RECORD_SCHEMA_VERSION;
+            if !scope_matches(&record, &scope, self)? || !filter.matches_swarm(&record) {
+                continue;
+            }
+            if filter.requires_member_match() {
+                let members = self.members_for_swarm(&record.swarm_id)?;
+                if !members.iter().any(|member| filter.matches_member(member)) {
+                    continue;
+                }
+            }
+            records.push(record);
+        }
+        records.sort_by(|left, right| left.swarm_id.cmp(&right.swarm_id));
+        Ok(records)
+    }
+
+    pub fn save_member(&self, record: &MemberRecord) -> Result<(), SwarmStoreError> {
+        self.ensure_layout()?;
+        validate_member_record(record)?;
+        let mut record = record.clone();
+        record.schema_version = MEMBER_RECORD_SCHEMA_VERSION;
+        record.launch.schema_version = AGENT_LAUNCH_SPEC_SCHEMA_VERSION;
+        let path = self
+            .members_dir()
+            .join(format!("{}.json", record.session_id));
+        write_json_atomic(&path, &record)?;
+
+        if let Some(swarm_id) = record.swarm_id.as_ref() {
+            if let Some(mut swarm) = self.get_swarm(swarm_id)? {
+                if !swarm.member_ids.contains(&record.session_id) {
+                    swarm.member_ids.push(record.session_id.clone());
+                }
+                swarm.updated_at = self.clock.now();
+                self.save_swarm(&swarm)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn get_member(
+        &self,
+        session_id: &AgentSessionId,
+    ) -> Result<Option<MemberRecord>, SwarmStoreError> {
+        self.ensure_layout()?;
+        validate_session_id("session_id", session_id)?;
+        let path = self.members_dir().join(format!("{session_id}.json"));
+        if !path_exists(&path)? {
+            return Ok(None);
+        }
+        let mut record: MemberRecord =
+            self.read_record(&path, RecordKind::Members, MEMBER_RECORD_SCHEMA_VERSION)?;
+        record.schema_version = MEMBER_RECORD_SCHEMA_VERSION;
+        record.launch.schema_version = AGENT_LAUNCH_SPEC_SCHEMA_VERSION;
+        Ok(Some(record))
+    }
+
+    pub fn list_members(&self) -> Result<Vec<MemberRecord>, SwarmStoreError> {
+        self.ensure_layout()?;
+        let mut records = Vec::new();
+        for path in self.record_paths(RecordKind::Members)? {
+            let mut record: MemberRecord =
+                self.read_record(&path, RecordKind::Members, MEMBER_RECORD_SCHEMA_VERSION)?;
+            record.schema_version = MEMBER_RECORD_SCHEMA_VERSION;
+            record.launch.schema_version = AGENT_LAUNCH_SPEC_SCHEMA_VERSION;
+            records.push(record);
+        }
+        records.sort_by(|left, right| left.session_id.cmp(&right.session_id));
+        Ok(records)
+    }
+
+    pub fn members_for_swarm(
+        &self,
+        swarm_id: &SwarmId,
+    ) -> Result<Vec<MemberRecord>, SwarmStoreError> {
+        validate_swarm_id("swarm_id", swarm_id)?;
+        Ok(self
+            .list_members()?
+            .into_iter()
+            .filter(|member| member.swarm_id.as_ref() == Some(swarm_id))
+            .collect())
+    }
+
+    pub fn members_for_session(
+        &self,
+        session_id: &AgentSessionId,
+    ) -> Result<Vec<MemberRecord>, SwarmStoreError> {
+        validate_session_id("session_id", session_id)?;
+        Ok(self
+            .list_members()?
+            .into_iter()
+            .filter(|member| {
+                member.coordinator_session_id.as_ref() == Some(session_id)
+                    || member.original_coordinator_session_id.as_ref() == Some(session_id)
+                    || &member.session_id == session_id
+            })
+            .collect())
+    }
+
+    pub fn transition_member(
+        &self,
+        session_id: &AgentSessionId,
+        state: AgentLifecycleStatus,
+        reason: Option<String>,
+    ) -> Result<MemberRecord, SwarmStoreError> {
+        let mut member = self
+            .get_member(session_id)?
+            .ok_or_else(|| SwarmStoreError::NotFound {
+                kind: "member",
+                id: session_id.to_string(),
+            })?;
+        let now = self.clock.now();
+        member.transition_history.push(LifecycleTransition {
+            from: Some(member.state.clone()),
+            to: state.clone(),
+            reason,
+            at: now,
+        });
+        member.state = state;
+        member.last_active_at = now;
+        member.schema_version = MEMBER_RECORD_SCHEMA_VERSION;
+        self.save_member(&member)?;
+        Ok(member)
+    }
+
+    /// Take ownership of a member that nobody owns.
+    ///
+    /// Ownership ends when it is *released*, not when a clock runs out, so a
+    /// recorded owner blocks this call whether or not its lease has gone quiet.
+    /// Reclaiming a quiet owner is [`Self::takeover_lease`], deliberately a
+    /// different call: claiming someone else's member is always an explicit act.
+    pub fn acquire_lease(
+        &self,
+        member_id: &AgentSessionId,
+        coordinator_session_id: &AgentSessionId,
+        swarm_id: &SwarmId,
+        ttl: Duration,
+    ) -> Result<LeaseAcquireResult, SwarmStoreError> {
+        self.acquire_lease_inner(
+            member_id,
+            coordinator_session_id,
+            swarm_id,
+            ttl,
+            Claim::Acquire,
+        )
+    }
+
+    /// Reclaim a member whose owner has gone quiet without releasing it — a
+    /// crashed coordinator, or one that vanished with the session.
+    ///
+    /// Still refuses an owner that is heartbeating: expiry is the precondition
+    /// for a claim, so this can rescue an abandoned member but never steal a
+    /// live one.
+    pub fn takeover_lease(
+        &self,
+        member_id: &AgentSessionId,
+        coordinator_session_id: &AgentSessionId,
+        swarm_id: &SwarmId,
+        ttl: Duration,
+    ) -> Result<LeaseAcquireResult, SwarmStoreError> {
+        self.acquire_lease_inner(
+            member_id,
+            coordinator_session_id,
+            swarm_id,
+            ttl,
+            Claim::Takeover,
+        )
+    }
+
+    pub fn read_lease(
+        &self,
+        member_id: &AgentSessionId,
+    ) -> Result<Option<OwnershipLease>, SwarmStoreError> {
+        let lock = self.lock_lease(member_id)?;
+        let lease = self.read_lease_locked(&lock.owner_path)?;
+        drop(lock);
+        Ok(lease)
+    }
+
+    pub fn heartbeat(
+        &self,
+        member_id: &AgentSessionId,
+        generation: OwnershipGeneration,
+        ttl: Duration,
+    ) -> Result<LeaseHeartbeatResult, SwarmStoreError> {
+        validate_duration(ttl)?;
+        let lock = self.lock_lease(member_id)?;
+        let Some(mut lease) = self.read_lease_locked(&lock.owner_path)? else {
+            return Ok(LeaseHeartbeatResult::NotFound);
+        };
+        if lease.generation != generation {
+            return Ok(LeaseHeartbeatResult::StaleGeneration {
+                current: lease.generation,
+            });
+        }
+        // Deliberately no expiry check. Expiry no longer frees a member, so a
+        // lease that lapsed while its owner was busy, paused or asleep is still
+        // that owner's: letting it renew is what makes closing a laptop
+        // survivable. Anyone who legitimately took the member over bumped the
+        // generation, and that is caught above.
+        let now = self.clock.now();
+        lease.heartbeat_at = now;
+        lease.expires_at = checked_expiry(now, ttl)?;
+        write_json_atomic(&lock.owner_path, &lease)?;
+        Ok(LeaseHeartbeatResult::Renewed(Box::new(lease)))
+    }
+
+    pub fn release_lease(
+        &self,
+        member_id: &AgentSessionId,
+        generation: OwnershipGeneration,
+    ) -> Result<LeaseReleaseResult, SwarmStoreError> {
+        let lock = self.lock_lease(member_id)?;
+        let Some(lease) = self.read_lease_locked(&lock.owner_path)? else {
+            return Ok(LeaseReleaseResult::AlreadyReleased);
+        };
+        if lease.generation != generation {
+            return Ok(LeaseReleaseResult::StaleGeneration {
+                current: lease.generation,
+            });
+        }
+        remove_file_durable(&lock.owner_path)?;
+        Ok(LeaseReleaseResult::Released)
+    }
+
+    pub fn cleanup_expired_lease(
+        &self,
+        member_id: &AgentSessionId,
+        generation: OwnershipGeneration,
+    ) -> Result<LeaseCleanupResult, SwarmStoreError> {
+        let lock = self.lock_lease(member_id)?;
+        let Some(lease) = self.read_lease_locked(&lock.owner_path)? else {
+            return Ok(LeaseCleanupResult::AlreadyCleaned);
+        };
+        if lease.generation != generation {
+            return Ok(LeaseCleanupResult::StaleGeneration {
+                current: lease.generation,
+            });
+        }
+        if self.clock.now() < lease.expires_at {
+            return Ok(LeaseCleanupResult::NotExpired);
+        }
+        remove_file_durable(&lock.owner_path)?;
+        Ok(LeaseCleanupResult::Cleaned)
+    }
+
+    /// Reads the ownership handover trail. Test-only, like the other
+    /// `_for_test` helpers here: the trail is written for forensics, and
+    /// nothing in production reads it back yet. Wire a real reader when a
+    /// caller needs it rather than leaving a test hook in the public API.
+    #[cfg(test)]
+    fn lease_audit_for_test(
+        &self,
+        member_id: &AgentSessionId,
+    ) -> Result<Vec<LeaseAudit>, SwarmStoreError> {
+        let (_, audit_dir, _) = self.lease_paths(member_id)?;
+        let mut audits = Vec::new();
+        let mut paths = Vec::new();
+        for entry in fs::read_dir(audit_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|extension| extension.to_str()) == Some("json") {
+                paths.push(path);
+            }
+        }
+        paths.sort();
+        for path in paths {
+            audits.push(self.read_record(&path, RecordKind::Leases, LEASE_SCHEMA_VERSION)?);
+        }
+        Ok(audits)
+    }
+
+    fn acquire_lease_inner(
+        &self,
+        member_id: &AgentSessionId,
+        coordinator_session_id: &AgentSessionId,
+        swarm_id: &SwarmId,
+        ttl: Duration,
+        claim: Claim,
+    ) -> Result<LeaseAcquireResult, SwarmStoreError> {
+        validate_duration(ttl)?;
+        validate_session_id("member_id", member_id)?;
+        validate_session_id("coordinator_session_id", coordinator_session_id)?;
+        validate_swarm_id("swarm_id", swarm_id)?;
+        let lock = self.lock_lease(member_id)?;
+        let previous = self.read_lease_locked(&lock.owner_path)?;
+        let generation_floor = self.read_generation_locked(&lock.generation_path)?;
+        let now = self.clock.now();
+        if let Some(current) = previous.as_ref() {
+            if now < current.expires_at {
+                // Live owner: nothing displaces it, explicit or otherwise.
+                return Ok(LeaseAcquireResult::AlreadyOwned {
+                    owner: current.owner_metadata(),
+                });
+            }
+            if claim == Claim::Acquire {
+                // Quiet, but never released. A missed heartbeat is weak evidence
+                // of a dead owner — a long reasoning call, a paused turn or a
+                // sleeping machine all look exactly like this — so the member
+                // stays owned until someone asks for it by name.
+                return Ok(LeaseAcquireResult::StaleOwner {
+                    owner: current.owner_metadata(),
+                });
+            }
+        }
+        let previous_generation = previous
+            .as_ref()
+            .map(|lease| lease.generation)
+            .unwrap_or_default();
+        let generation = previous_generation
+            .0
+            .max(generation_floor.0)
+            .checked_add(1)
+            .map(OwnershipGeneration)
+            .ok_or(SwarmStoreError::GenerationOverflow)?;
+        let lease = OwnershipLease {
+            schema_version: LEASE_SCHEMA_VERSION,
+            host_instance_id: self.identity.host_instance_id.clone(),
+            pid: self.identity.pid,
+            process_start_marker: self.identity.process_start_marker.clone(),
+            coordinator_session_id: coordinator_session_id.clone(),
+            swarm_id: swarm_id.clone(),
+            generation,
+            heartbeat_at: now,
+            expires_at: checked_expiry(now, ttl)?,
+            previous_owner: previous.as_ref().map(OwnershipLease::owner_metadata),
+            takeover_at: previous.as_ref().map(|_| now),
+        };
+        write_json_atomic(
+            &lock.generation_path,
+            &LeaseGenerationRecord {
+                schema_version: LEASE_SCHEMA_VERSION,
+                generation,
+            },
+        )?;
+        if let Some(previous) = previous.as_ref() {
+            let audit = LeaseAudit {
+                previous_owner: previous.owner_metadata(),
+                new_owner: lease.owner_metadata(),
+                at: now,
+            };
+            let audit_path = lock.audit_dir.join(format!(
+                "{:020}-{}.json",
+                lease.generation.0,
+                uuid::Uuid::new_v4()
+            ));
+            write_json_atomic(&audit_path, &audit)?;
+        }
+        write_json_atomic(&lock.owner_path, &lease)?;
+        Ok(LeaseAcquireResult::Acquired(lease))
+    }
+
+    fn ensure_layout(&self) -> Result<(), SwarmStoreError> {
+        let swarms = ensure_child_directory(&self.runtime_root, "swarms", &self.runtime_root)?;
+        let members = ensure_child_directory(&self.runtime_root, "members", &self.runtime_root)?;
+        let leases = ensure_child_directory(&self.runtime_root, "leases", &self.runtime_root)?;
+        let quarantine =
+            ensure_child_directory(&self.runtime_root, "quarantine", &self.runtime_root)?;
+        ensure_child_directory(&quarantine, "swarms", &self.runtime_root)?;
+        ensure_child_directory(&quarantine, "members", &self.runtime_root)?;
+        ensure_child_directory(&quarantine, "leases", &self.runtime_root)?;
+        let _ = (swarms, members, leases);
+        Ok(())
+    }
+
+    fn swarms_dir(&self) -> PathBuf {
+        self.runtime_root.join("swarms")
+    }
+
+    fn members_dir(&self) -> PathBuf {
+        self.runtime_root.join("members")
+    }
+
+    fn leases_dir(&self) -> PathBuf {
+        self.runtime_root.join("leases")
+    }
+
+    fn quarantine_dir(&self) -> PathBuf {
+        self.runtime_root.join("quarantine")
+    }
+
+    fn record_paths(&self, kind: RecordKind) -> Result<Vec<PathBuf>, SwarmStoreError> {
+        let directory = self.record_directory(kind);
+        let mut paths = Vec::new();
+        for entry in fs::read_dir(directory)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|extension| extension.to_str()) == Some("json") {
+                paths.push(path);
+            }
+        }
+        paths.sort();
+        Ok(paths)
+    }
+
+    fn record_directory(&self, kind: RecordKind) -> PathBuf {
+        match kind {
+            RecordKind::Swarms => self.swarms_dir(),
+            RecordKind::Members => self.members_dir(),
+            RecordKind::Leases => self.leases_dir(),
+        }
+    }
+
+    fn read_record<T: DeserializeOwned>(
+        &self,
+        path: &Path,
+        kind: RecordKind,
+        supported_schema: u32,
+    ) -> Result<T, SwarmStoreError> {
+        let metadata = fs::symlink_metadata(path)?;
+        if metadata.file_type().is_symlink() {
+            return Err(unsafe_layout(path, "record symlink is forbidden"));
+        }
+        if !metadata.is_file() {
+            return Err(unsafe_layout(path, "record path is not a regular file"));
+        }
+        let bytes = fs::read(path)?;
+        let value: serde_json::Value = match serde_json::from_slice(&bytes) {
+            Ok(value) => value,
+            Err(error) => return Err(self.corrupt_record(path, kind, error.to_string())?),
+        };
+        let found = value
+            .get("schema_version")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0) as u32;
+        if found > supported_schema {
+            return Err(SwarmStoreError::UnsupportedSchema {
+                path: path.to_path_buf(),
+                found,
+                supported: supported_schema,
+            });
+        }
+        serde_json::from_value(value).map_err(|error| {
+            self.corrupt_record(path, kind, error.to_string())
+                .unwrap_or(error.into())
+        })
+    }
+
+    fn corrupt_record(
+        &self,
+        path: &Path,
+        kind: RecordKind,
+        reason: String,
+    ) -> Result<SwarmStoreError, SwarmStoreError> {
+        let quarantine_path = self.quarantine_file(path, kind)?;
+        Ok(SwarmStoreError::CorruptRecord {
+            path: path.to_path_buf(),
+            quarantine_path,
+            reason,
+        })
+    }
+
+    fn quarantine_file(&self, path: &Path, kind: RecordKind) -> Result<PathBuf, SwarmStoreError> {
+        let metadata = fs::symlink_metadata(path)?;
+        if metadata.file_type().is_symlink() {
+            return Err(unsafe_layout(
+                path,
+                "corrupt record symlink cannot be quarantined",
+            ));
+        }
+        if !metadata.is_file() {
+            return Err(unsafe_layout(path, "corrupt record is not a regular file"));
+        }
+        let quarantine_dir = self.quarantine_dir().join(kind.directory_name());
+        ensure_child_directory(
+            &self.quarantine_dir(),
+            kind.directory_name(),
+            &self.runtime_root,
+        )?;
+        let name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("record.json");
+        let destination = quarantine_dir.join(format!("{name}.{}", uuid::Uuid::new_v4()));
+        fs::rename(path, &destination)?;
+        sync_parent_directory(path)?;
+        sync_directory(&quarantine_dir)?;
+        Ok(destination)
+    }
+
+    fn lease_paths(
+        &self,
+        member_id: &AgentSessionId,
+    ) -> Result<(PathBuf, PathBuf, PathBuf), SwarmStoreError> {
+        validate_session_id("member_id", member_id)?;
+        self.ensure_layout()?;
+        let member_dir =
+            ensure_child_directory(&self.leases_dir(), member_id.as_str(), &self.runtime_root)?;
+        let audit_dir = ensure_child_directory(&member_dir, "audit", &self.runtime_root)?;
+        let lock_path = member_dir.join(".lease.lock");
+        Ok((member_dir, audit_dir, lock_path))
+    }
+
+    fn lock_lease(&self, member_id: &AgentSessionId) -> Result<LeaseFileLock, SwarmStoreError> {
+        let (member_dir, audit_dir, lock_path) = self.lease_paths(member_id)?;
+        let existed = match fs::symlink_metadata(&lock_path) {
+            Ok(metadata) => {
+                if metadata.file_type().is_symlink() {
+                    return Err(unsafe_layout(&lock_path, "lease lock symlink is forbidden"));
+                }
+                if !metadata.is_file() {
+                    return Err(unsafe_layout(
+                        &lock_path,
+                        "lease lock is not a regular file",
+                    ));
+                }
+                true
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+            Err(error) => return Err(error.into()),
+        };
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        if !existed {
+            sync_directory(&member_dir)?;
+        }
+        file.lock()?;
+        Ok(LeaseFileLock {
+            file,
+            owner_path: member_dir.join("owner.json"),
+            generation_path: member_dir.join("generation.json"),
+            audit_dir,
+        })
+    }
+
+    fn read_lease_locked(
+        &self,
+        owner_path: &Path,
+    ) -> Result<Option<OwnershipLease>, SwarmStoreError> {
+        if !path_exists(owner_path)? {
+            return Ok(None);
+        }
+        let mut lease: OwnershipLease =
+            self.read_record(owner_path, RecordKind::Leases, LEASE_SCHEMA_VERSION)?;
+        lease.schema_version = LEASE_SCHEMA_VERSION;
+        Ok(Some(lease))
+    }
+
+    fn read_generation_locked(
+        &self,
+        generation_path: &Path,
+    ) -> Result<OwnershipGeneration, SwarmStoreError> {
+        if !path_exists(generation_path)? {
+            return Ok(OwnershipGeneration::default());
+        }
+        let record: LeaseGenerationRecord =
+            self.read_record(generation_path, RecordKind::Leases, LEASE_SCHEMA_VERSION)?;
+        Ok(record.generation)
+    }
+
+    #[cfg(test)]
+    fn swarms_dir_for_test(&self) -> PathBuf {
+        self.swarms_dir()
+    }
+
+    #[cfg(test)]
+    fn quarantine_dir_for_test(&self) -> PathBuf {
+        self.quarantine_dir()
+    }
+}
+
+struct LeaseFileLock {
+    file: File,
+    owner_path: PathBuf,
+    generation_path: PathBuf,
+    audit_dir: PathBuf,
+}
+
+impl Drop for LeaseFileLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+/// Whether a caller is taking an unowned member or reclaiming a quiet one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Claim {
+    Acquire,
+    Takeover,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum RecordKind {
+    Swarms,
+    Members,
+    Leases,
+}
+
+impl RecordKind {
+    fn directory_name(self) -> &'static str {
+        match self {
+            Self::Swarms => "swarms",
+            Self::Members => "members",
+            Self::Leases => "leases",
+        }
+    }
+}
+
+impl SwarmFilter {
+    fn matches_swarm(&self, record: &SwarmRecord) -> bool {
+        if !self.include_closed && record.status == SwarmStatus::Closed {
+            return false;
+        }
+        self.status
+            .as_ref()
+            .is_none_or(|status| status == &record.status)
+    }
+
+    fn requires_member_match(&self) -> bool {
+        self.provider_id.is_some()
+            || self.provider.is_some()
+            || self.model.is_some()
+            || self.profile.is_some()
+            || self.workspace.is_some()
+    }
+
+    fn matches_member(&self, member: &MemberRecord) -> bool {
+        let provider_matches = self
+            .provider_id
+            .as_ref()
+            .or(self.provider.as_ref())
+            .is_none_or(|provider| &member.launch.provider_id == provider);
+        let model_matches = self
+            .model
+            .as_ref()
+            .is_none_or(|model| &member.launch.model == model);
+        let profile_matches = self
+            .profile
+            .as_ref()
+            .is_none_or(|profile| member.launch.profile_name.as_ref() == Some(profile));
+        let workspace_matches = self
+            .workspace
+            .as_ref()
+            .is_none_or(|workspace| &member.launch.workspace_path == workspace);
+        provider_matches && model_matches && profile_matches && workspace_matches
+    }
+}
+
+fn scope_matches(
+    record: &SwarmRecord,
+    scope: &SwarmScope,
+    store: &SwarmStore,
+) -> Result<bool, SwarmStoreError> {
+    match scope {
+        SwarmScope::All => Ok(true),
+        SwarmScope::CurrentSwarm(swarm_id) => Ok(&record.swarm_id == swarm_id),
+        SwarmScope::CurrentSession(session_id) => {
+            if &record.coordinator_session_id == session_id
+                || record.member_ids.contains(session_id)
+            {
+                return Ok(true);
+            }
+            Ok(store
+                .members_for_swarm(&record.swarm_id)?
+                .into_iter()
+                .any(|member| {
+                    member.session_id == *session_id
+                        || member.coordinator_session_id.as_ref() == Some(session_id)
+                        || member.original_coordinator_session_id.as_ref() == Some(session_id)
+                }))
+        }
+    }
+}
+
+fn validate_swarm_record(record: &SwarmRecord) -> Result<(), SwarmStoreError> {
+    validate_swarm_id("swarm_id", &record.swarm_id)?;
+    validate_session_id("coordinator_session_id", &record.coordinator_session_id)?;
+    for member_id in &record.member_ids {
+        validate_session_id("member_id", member_id)?;
+    }
+    Ok(())
+}
+
+fn validate_member_record(record: &MemberRecord) -> Result<(), SwarmStoreError> {
+    validate_session_id("session_id", &record.session_id)?;
+    if let Some(swarm_id) = record.swarm_id.as_ref() {
+        validate_swarm_id("swarm_id", swarm_id)?;
+    }
+    if let Some(swarm_id) = record.original_swarm_id.as_ref() {
+        validate_swarm_id("original_swarm_id", swarm_id)?;
+    }
+    if let Some(session_id) = record.coordinator_session_id.as_ref() {
+        validate_session_id("coordinator_session_id", session_id)?;
+    }
+    if let Some(session_id) = record.original_coordinator_session_id.as_ref() {
+        validate_session_id("original_coordinator_session_id", session_id)?;
+    }
+    Ok(())
+}
+
+fn validate_swarm_id(field: &'static str, id: &SwarmId) -> Result<(), SwarmStoreError> {
+    let parsed =
+        SwarmId::from_str(id.as_str()).map_err(|_| SwarmStoreError::InvalidIdentifier {
+            field,
+            value: id.to_string(),
+        })?;
+    if parsed.as_str() != id.as_str() {
+        return Err(SwarmStoreError::InvalidIdentifier {
+            field,
+            value: id.to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_session_id(field: &'static str, id: &AgentSessionId) -> Result<(), SwarmStoreError> {
+    let parsed =
+        AgentSessionId::from_str(id.as_str()).map_err(|_| SwarmStoreError::InvalidIdentifier {
+            field,
+            value: id.to_string(),
+        })?;
+    if parsed.as_str() != id.as_str() {
+        return Err(SwarmStoreError::InvalidIdentifier {
+            field,
+            value: id.to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn ensure_directory_tree_durable(path: &Path) -> Result<(), SwarmStoreError> {
+    let mut missing = Vec::new();
+    let mut current = path.to_path_buf();
+    loop {
+        match fs::symlink_metadata(&current) {
+            Ok(_) => break,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                missing.push(current.clone());
+                let Some(parent) = current.parent() else {
+                    break;
+                };
+                if parent.as_os_str().is_empty() {
+                    break;
+                }
+                current = parent.to_path_buf();
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    for directory in missing.into_iter().rev() {
+        match fs::create_dir(&directory) {
+            Ok(()) => sync_parent_directory(&directory)?,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+fn ensure_child_directory(
+    parent: &Path,
+    name: &str,
+    runtime_root: &Path,
+) -> Result<PathBuf, SwarmStoreError> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') {
+        return Err(unsafe_layout(parent, "directory component is unsafe"));
+    }
+    let path = parent.join(name);
+    let created = match fs::create_dir(&path) {
+        Ok(()) => true,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+        Err(error) => return Err(error.into()),
+    };
+    let metadata = fs::symlink_metadata(&path)?;
+    if metadata.file_type().is_symlink() {
+        return Err(unsafe_layout(&path, "symlink directory is forbidden"));
+    }
+    if !metadata.is_dir() {
+        return Err(unsafe_layout(&path, "catalog path is not a directory"));
+    }
+    let canonical = fs::canonicalize(&path)?;
+    if !canonical.starts_with(runtime_root) {
+        return Err(unsafe_layout(&path, "directory escapes the runtime root"));
+    }
+    if created {
+        sync_parent_directory(&path)?;
+    }
+    Ok(canonical)
+}
+
+fn write_json_atomic<T: Serialize>(path: &Path, value: &T) -> Result<(), SwarmStoreError> {
+    let parent = path.parent().ok_or_else(|| {
+        SwarmStoreError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "record path has no parent",
+        ))
+    })?;
+    // The destination is only inspected to reject a symlink or a non-file; the
+    // metadata itself is not needed past that check.
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() {
+                return Err(unsafe_layout(
+                    path,
+                    "record destination symlink is forbidden",
+                ));
+            }
+            if !metadata.is_file() {
+                return Err(unsafe_layout(
+                    path,
+                    "record destination is not a regular file",
+                ));
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    let payload = serde_json::to_vec_pretty(value)?;
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| unsafe_layout(path, "record filename is not valid UTF-8"))?;
+    let temp_path = parent.join(format!(".{file_name}.{}.tmp", uuid::Uuid::new_v4()));
+    let result = (|| {
+        let mut file = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&temp_path)?;
+        file.write_all(&payload)?;
+        file.sync_all()?;
+        drop(file);
+        sync_directory(parent)?;
+        fs::rename(&temp_path, path)?;
+        sync_directory(parent)?;
+        Ok::<(), SwarmStoreError>(())
+    })();
+    if result.is_err() {
+        let _ = remove_file_durable(&temp_path);
+    }
+    result
+}
+
+fn remove_file_durable(path: &Path) -> Result<(), SwarmStoreError> {
+    match fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    }
+    let parent = path.parent().ok_or_else(|| {
+        SwarmStoreError::Io(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "removed file has no parent directory",
+        ))
+    })?;
+    sync_directory(parent)
+}
+
+fn path_exists(path: &Path) -> Result<bool, SwarmStoreError> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn sync_parent_directory(path: &Path) -> Result<(), SwarmStoreError> {
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    sync_directory(parent)
+}
+
+fn sync_directory(path: &Path) -> Result<(), SwarmStoreError> {
+    #[cfg(unix)]
+    {
+        File::open(path)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+fn validate_duration(duration: Duration) -> Result<(), SwarmStoreError> {
+    if duration <= Duration::zero() {
+        Err(SwarmStoreError::InvalidLeaseDuration)
+    } else {
+        Ok(())
+    }
+}
+
+fn checked_expiry(now: DateTime<Utc>, ttl: Duration) -> Result<DateTime<Utc>, SwarmStoreError> {
+    now.checked_add_signed(ttl)
+        .ok_or(SwarmStoreError::InvalidLeaseDuration)
+}
+
+/// A value that changes when a PID is reused, so a recorded owner can be told
+/// apart from an unrelated process that later inherited its number.
+///
+/// **Linux only.** Elsewhere this falls back to the PID itself, which defeats
+/// the purpose: two different processes sharing a number look identical, so a
+/// dead owner can be mistaken for a live one. The swarm runtime targets Linux
+/// today and the fallback keeps it building everywhere, but a macOS or Windows
+/// host needs its own implementation (`sysinfo`, `proc_pidinfo`,
+/// `GetProcessTimes`) before that check can be trusted there. Not demonstrated
+/// on those platforms.
+fn process_start_marker(pid: u32) -> String {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) {
+            if let Some(marker) = stat
+                .rsplit_once(") ")
+                .and_then(|(_, rest)| rest.split_whitespace().nth(19))
+            {
+                return marker.to_string();
+            }
+        }
+    }
+    format!("pid-{pid}")
+}
+
+fn unsafe_layout(path: &Path, reason: impl Into<String>) -> SwarmStoreError {
+    SwarmStoreError::UnsafeLayout {
+        path: path.to_path_buf(),
+        reason: reason.into(),
+    }
+}
+
+fn default_launch_schema_version() -> u32 {
+    0
+}
+
+fn default_swarm_schema_version() -> u32 {
+    0
+}
+
+fn default_member_schema_version() -> u32 {
+    0
+}
+
+fn default_lease_schema_version() -> u32 {
+    0
+}
+
+fn default_contract_version() -> u32 {
+    1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        AgentLifecycleStatus, AgentSessionId, OwnershipGeneration, PermissionMode, SwarmId,
+    };
+    use blazer_common::llm::ToolMode;
+    use chrono::{Duration, TimeZone, Utc};
+    use std::path::PathBuf;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+    use tempfile::TempDir;
+
+    fn timestamp(seconds: i64) -> chrono::DateTime<Utc> {
+        Utc.timestamp_opt(seconds, 0).unwrap()
+    }
+
+    fn launch_spec(coordinator: &AgentSessionId, swarm_id: &SwarmId) -> AgentLaunchSpec {
+        AgentLaunchSpec {
+            schema_version: AGENT_LAUNCH_SPEC_SCHEMA_VERSION,
+            builtin_role: "execute".into(),
+            profile_name: Some("luna-max".into()),
+            system_prompt: "resolved prompt".into(),
+            system_prompt_version: "swarm-coordinator@1".into(),
+            provider_id: "openai".into(),
+            provider_kind: "openai".into(),
+            api_format: "chat_completions".into(),
+            endpoint_identity: "openai-production".into(),
+            model: "gpt-5.6-luna".into(),
+            generation: LaunchGenerationConfig {
+                temperature: Some(0.2),
+                top_p: Some(0.9),
+                top_k: Some(40),
+                presence_penalty: Some(0.1),
+                min_p: Some(0.05),
+                enable_thinking: Some(true),
+                reasoning_effort: Some("max".into()),
+            },
+            tool_mode: ToolMode::Text,
+            context_window_tokens: 128_000,
+            output_reserve_tokens: 16_000,
+            permission_mode: PermissionMode::Swarm,
+            max_iterations: 400,
+            workspace_path: PathBuf::from("/workspace/project"),
+            session_store_path: PathBuf::from("/sessions/member"),
+            parent_session_id: Some(coordinator.clone()),
+            coordinator_session_id: Some(coordinator.clone()),
+            swarm_id: Some(swarm_id.clone()),
+        }
+    }
+
+    fn swarm_record(
+        coordinator: &AgentSessionId,
+        swarm_id: &SwarmId,
+        created_at: chrono::DateTime<Utc>,
+    ) -> SwarmRecord {
+        SwarmRecord {
+            schema_version: SWARM_RECORD_SCHEMA_VERSION,
+            swarm_id: swarm_id.clone(),
+            coordinator_session_id: coordinator.clone(),
+            status: SwarmStatus::Active,
+            member_ids: Vec::new(),
+            created_at,
+            updated_at: created_at,
+            contract_version: 1,
+        }
+    }
+
+    fn member_record(
+        coordinator: &AgentSessionId,
+        swarm_id: &SwarmId,
+        session_id: &AgentSessionId,
+        state: AgentLifecycleStatus,
+    ) -> MemberRecord {
+        MemberRecord {
+            schema_version: MEMBER_RECORD_SCHEMA_VERSION,
+            session_id: session_id.clone(),
+            swarm_id: Some(swarm_id.clone()),
+            original_swarm_id: Some(swarm_id.clone()),
+            coordinator_session_id: Some(coordinator.clone()),
+            original_coordinator_session_id: Some(coordinator.clone()),
+            state,
+            objective: "investigate the durable store".into(),
+            last_report: Some("idle and reusable".into()),
+            last_error: None,
+            launch: launch_spec(coordinator, swarm_id),
+            created_at: timestamp(1_000),
+            last_active_at: timestamp(1_010),
+            resume_count: 2,
+            transition_history: vec![LifecycleTransition {
+                from: Some(AgentLifecycleStatus::Running),
+                to: AgentLifecycleStatus::Idle,
+                reason: Some("turn completed".into()),
+                at: timestamp(1_010),
+            }],
+        }
+    }
+
+    #[test]
+    fn two_swarms_under_one_coordinator_are_persisted_and_scoped() {
+        let root = TempDir::new().unwrap();
+        let coordinator = AgentSessionId::new();
+        let first = SwarmId::new();
+        let second = SwarmId::new();
+        let store = SwarmStore::new_in_dir(root.path()).unwrap();
+
+        store
+            .save_swarm(&swarm_record(&coordinator, &first, timestamp(1_000)))
+            .unwrap();
+        store
+            .save_swarm(&swarm_record(&coordinator, &second, timestamp(1_001)))
+            .unwrap();
+
+        let current = store
+            .list_swarms(
+                SwarmScope::CurrentSession(coordinator.clone()),
+                &SwarmFilter::default(),
+            )
+            .unwrap();
+        assert_eq!(current.len(), 2);
+
+        let all = store
+            .list_swarms(SwarmScope::All, &SwarmFilter::default())
+            .unwrap();
+        assert_eq!(all.len(), 2);
+
+        let scoped = store
+            .list_swarms(
+                SwarmScope::CurrentSwarm(first.clone()),
+                &SwarmFilter::default(),
+            )
+            .unwrap();
+        assert_eq!(scoped.len(), 1);
+        assert_eq!(scoped[0].swarm_id, first);
+
+        let fresh_store = SwarmStore::new_in_dir(root.path()).unwrap();
+        assert_eq!(
+            fresh_store
+                .list_swarms(
+                    SwarmScope::CurrentSession(coordinator),
+                    &SwarmFilter::default()
+                )
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[test]
+    fn launch_spec_round_trips_without_secrets_and_idle_member_survives_restart() {
+        let root = TempDir::new().unwrap();
+        let coordinator = AgentSessionId::new();
+        let swarm_id = SwarmId::new();
+        let member_id = AgentSessionId::new();
+        let store = SwarmStore::new_in_dir(root.path()).unwrap();
+        let member = member_record(
+            &coordinator,
+            &swarm_id,
+            &member_id,
+            AgentLifecycleStatus::Idle,
+        );
+        store.save_member(&member).unwrap();
+
+        drop(store);
+        let restarted = SwarmStore::new_in_dir(root.path()).unwrap();
+        let loaded = restarted.get_member(&member_id).unwrap().unwrap();
+        assert_eq!(loaded.state, AgentLifecycleStatus::Idle);
+        assert_eq!(loaded.launch.model, "gpt-5.6-luna");
+        assert_eq!(
+            loaded.launch.generation.reasoning_effort.as_deref(),
+            Some("max")
+        );
+        assert_eq!(loaded.launch.context_window_tokens, 128_000);
+        assert_eq!(
+            loaded.launch.workspace_path,
+            PathBuf::from("/workspace/project")
+        );
+
+        let encoded = serde_json::to_string(&loaded.launch).unwrap();
+        assert!(!encoded.contains("api_key"));
+        assert!(!encoded.contains("bearer"));
+        assert!(!encoded.contains("secret"));
+        assert!(!loaded.should_reconstruct_as_crashed());
+    }
+
+    #[test]
+    fn paused_and_closed_members_are_not_reconstructed_as_crashed() {
+        let coordinator = AgentSessionId::new();
+        let swarm_id = SwarmId::new();
+        let paused = member_record(
+            &coordinator,
+            &swarm_id,
+            &AgentSessionId::new(),
+            AgentLifecycleStatus::Paused,
+        );
+        let closed = member_record(
+            &coordinator,
+            &swarm_id,
+            &AgentSessionId::new(),
+            AgentLifecycleStatus::Closed,
+        );
+        let running = member_record(
+            &coordinator,
+            &swarm_id,
+            &AgentSessionId::new(),
+            AgentLifecycleStatus::Running,
+        );
+        assert!(!paused.should_reconstruct_as_crashed());
+        assert!(!closed.should_reconstruct_as_crashed());
+        assert!(running.should_reconstruct_as_crashed());
+    }
+
+    #[test]
+    fn corrupt_records_are_quarantined_and_reported() {
+        let root = TempDir::new().unwrap();
+        let store = SwarmStore::new_in_dir(root.path()).unwrap();
+        let swarm_id = SwarmId::new();
+        let path = store.swarms_dir_for_test().join(format!("{swarm_id}.json"));
+        std::fs::write(&path, b"{not-json").unwrap();
+
+        let error = store
+            .list_swarms(SwarmScope::All, &SwarmFilter::default())
+            .unwrap_err();
+        assert!(matches!(error, SwarmStoreError::CorruptRecord { .. }));
+        assert!(!path.exists());
+        assert!(store
+            .quarantine_dir_for_test()
+            .join("swarms")
+            .read_dir()
+            .unwrap()
+            .next()
+            .is_some());
+    }
+
+    #[test]
+    fn concurrent_lease_acquisition_has_exactly_one_owner() {
+        let root = TempDir::new().unwrap();
+        let clock = Arc::new(ManualClock::new(timestamp(2_000)));
+        let first = SwarmStore::with_clock_and_identity(
+            root.path(),
+            clock.clone(),
+            LeaseIdentity::new("host-a", 101, "start-a"),
+        )
+        .unwrap();
+        let second = SwarmStore::with_clock_and_identity(
+            root.path(),
+            clock,
+            LeaseIdentity::new("host-b", 202, "start-b"),
+        )
+        .unwrap();
+        let member = AgentSessionId::new();
+        let coordinator = AgentSessionId::new();
+        let swarm_id = SwarmId::new();
+        let barrier = Arc::new(Barrier::new(2));
+        let first_barrier = barrier.clone();
+        let second_barrier = barrier;
+        let first_member = member.clone();
+        let first_coordinator = coordinator.clone();
+        let first_swarm_id = swarm_id.clone();
+
+        let first_thread = thread::spawn(move || {
+            first_barrier.wait();
+            first.acquire_lease(
+                &first_member,
+                &first_coordinator,
+                &first_swarm_id,
+                Duration::seconds(30),
+            )
+        });
+        let second_thread = thread::spawn(move || {
+            second_barrier.wait();
+            second.acquire_lease(&member, &coordinator, &swarm_id, Duration::seconds(30))
+        });
+
+        let results = [
+            first_thread.join().unwrap().unwrap(),
+            second_thread.join().unwrap().unwrap(),
+        ];
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| matches!(result, LeaseAcquireResult::Acquired(_)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            results
+                .iter()
+                .filter(|result| matches!(result, LeaseAcquireResult::AlreadyOwned { .. }))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn stale_takeover_increments_generation_and_audits_previous_owner() {
+        let root = TempDir::new().unwrap();
+        let clock = Arc::new(ManualClock::new(timestamp(3_000)));
+        let first = SwarmStore::with_clock_and_identity(
+            root.path(),
+            clock.clone(),
+            LeaseIdentity::new("host-a", 101, "start-a"),
+        )
+        .unwrap();
+        let second = SwarmStore::with_clock_and_identity(
+            root.path(),
+            clock.clone(),
+            LeaseIdentity::new("host-b", 202, "start-b"),
+        )
+        .unwrap();
+        let member = AgentSessionId::new();
+        let coordinator = AgentSessionId::new();
+        let swarm_id = SwarmId::new();
+
+        let first_lease = match first
+            .acquire_lease(&member, &coordinator, &swarm_id, Duration::seconds(10))
+            .unwrap()
+        {
+            LeaseAcquireResult::Acquired(lease) => lease,
+            other => panic!("first owner unexpectedly blocked: {other:?}"),
+        };
+        clock.advance(Duration::seconds(11));
+        // Ownership now lasts until it is released, so reclaiming an owner
+        // that merely went quiet is an explicit act, not something an ordinary
+        // acquire does behind your back.
+        let second_lease = match second
+            .takeover_lease(&member, &coordinator, &swarm_id, Duration::seconds(10))
+            .unwrap()
+        {
+            LeaseAcquireResult::Acquired(lease) => lease,
+            other => panic!("expired lease was not taken over: {other:?}"),
+        };
+
+        assert_eq!(first_lease.generation, OwnershipGeneration(1));
+        assert_eq!(second_lease.generation, OwnershipGeneration(2));
+        assert_eq!(
+            second_lease
+                .previous_owner
+                .as_ref()
+                .unwrap()
+                .host_instance_id,
+            "host-a"
+        );
+        assert!(second
+            .lease_audit_for_test(&member)
+            .unwrap()
+            .iter()
+            .any(|audit| audit.new_owner.generation == OwnershipGeneration(2)));
+    }
+
+    /// Ownership lasts until the owner gives it up, not until a clock runs out.
+    ///
+    /// A lease going quiet does not mean the owner died: a three-minute
+    /// reasoning call, a paused turn, or a suspended laptop all stop the
+    /// heartbeat while the process is perfectly alive. Treating "expired" as
+    /// "free" hands the member to whoever asks next, and for a window both
+    /// coordinators believe they drive the same conversation — the exact
+    /// situation the lease exists to prevent.
+    #[test]
+    fn an_expired_lease_is_not_free_for_the_taking() {
+        let root = TempDir::new().unwrap();
+        let clock = Arc::new(ManualClock::new(timestamp(4_000)));
+        let owner = SwarmStore::with_clock_and_identity(
+            root.path(),
+            clock.clone(),
+            LeaseIdentity::new("host-a", 101, "start-a"),
+        )
+        .unwrap();
+        let stranger = SwarmStore::with_clock_and_identity(
+            root.path(),
+            clock.clone(),
+            LeaseIdentity::new("host-b", 202, "start-b"),
+        )
+        .unwrap();
+        let member = AgentSessionId::new();
+        let coordinator = AgentSessionId::new();
+        let other_coordinator = AgentSessionId::new();
+        let swarm_id = SwarmId::new();
+
+        owner
+            .acquire_lease(&member, &coordinator, &swarm_id, Duration::seconds(10))
+            .unwrap();
+        clock.advance(Duration::seconds(11));
+
+        // Ordinary acquisition must refuse: the owner never released it.
+        let result = stranger
+            .acquire_lease(
+                &member,
+                &other_coordinator,
+                &swarm_id,
+                Duration::seconds(10),
+            )
+            .unwrap();
+        match result {
+            LeaseAcquireResult::StaleOwner { owner: previous } => {
+                assert_eq!(previous.host_instance_id, "host-a");
+                assert_eq!(previous.generation, OwnershipGeneration(1));
+            }
+            other => panic!("a silent steal is exactly what must not happen: {other:?}"),
+        }
+
+        // Claiming it is still possible — but only by asking for it.
+        let taken = stranger
+            .takeover_lease(
+                &member,
+                &other_coordinator,
+                &swarm_id,
+                Duration::seconds(10),
+            )
+            .unwrap();
+        let LeaseAcquireResult::Acquired(lease) = taken else {
+            panic!("an explicit takeover of a quiet owner must succeed");
+        };
+        assert_eq!(lease.generation, OwnershipGeneration(2));
+        assert_eq!(lease.previous_owner.unwrap().host_instance_id, "host-a");
+    }
+
+    /// A released member has no owner, so picking it up needs no ceremony.
+    /// This is the graceful path and it must stay frictionless.
+    #[test]
+    fn a_released_member_is_acquired_without_a_takeover() {
+        let root = TempDir::new().unwrap();
+        let clock = Arc::new(ManualClock::new(timestamp(5_000)));
+        let owner = SwarmStore::with_clock_and_identity(
+            root.path(),
+            clock.clone(),
+            LeaseIdentity::new("host-a", 101, "start-a"),
+        )
+        .unwrap();
+        let next = SwarmStore::with_clock_and_identity(
+            root.path(),
+            clock,
+            LeaseIdentity::new("host-b", 202, "start-b"),
+        )
+        .unwrap();
+        let member = AgentSessionId::new();
+        let coordinator = AgentSessionId::new();
+        let swarm_id = SwarmId::new();
+
+        let LeaseAcquireResult::Acquired(first) = owner
+            .acquire_lease(&member, &coordinator, &swarm_id, Duration::seconds(30))
+            .unwrap()
+        else {
+            panic!("first acquisition failed");
+        };
+        assert_eq!(
+            owner.release_lease(&member, first.generation).unwrap(),
+            LeaseReleaseResult::Released
+        );
+
+        let result = next
+            .acquire_lease(&member, &coordinator, &swarm_id, Duration::seconds(30))
+            .unwrap();
+        let LeaseAcquireResult::Acquired(second) = result else {
+            panic!("a released member must be acquirable outright: {result:?}");
+        };
+        // Nothing was taken from anyone, so nothing is recorded as taken.
+        assert!(second.previous_owner.is_none());
+        assert!(second.takeover_at.is_none());
+        // Generation still moves forward, so a stale holder cannot come back.
+        assert_eq!(second.generation, OwnershipGeneration(2));
+    }
+
+    /// Nobody may take a member from an owner that is still heartbeating —
+    /// not even by asking. Expiry is the precondition for a claim.
+    #[test]
+    fn a_live_owner_cannot_be_taken_over() {
+        let root = TempDir::new().unwrap();
+        let clock = Arc::new(ManualClock::new(timestamp(6_000)));
+        let owner = SwarmStore::with_clock_and_identity(
+            root.path(),
+            clock.clone(),
+            LeaseIdentity::new("host-a", 101, "start-a"),
+        )
+        .unwrap();
+        let stranger = SwarmStore::with_clock_and_identity(
+            root.path(),
+            clock,
+            LeaseIdentity::new("host-b", 202, "start-b"),
+        )
+        .unwrap();
+        let member = AgentSessionId::new();
+        let coordinator = AgentSessionId::new();
+        let swarm_id = SwarmId::new();
+
+        owner
+            .acquire_lease(&member, &coordinator, &swarm_id, Duration::seconds(30))
+            .unwrap();
+        let result = stranger
+            .takeover_lease(&member, &coordinator, &swarm_id, Duration::seconds(30))
+            .unwrap();
+        assert!(
+            matches!(result, LeaseAcquireResult::AlreadyOwned { .. }),
+            "a live owner must survive an explicit takeover: {result:?}"
+        );
+    }
+
+    /// The suspended-laptop case. Expiry is measured on the wall clock, so a
+    /// machine that slept wakes with its own lease already past due. Since
+    /// expiry no longer frees anything, the rightful owner simply renews and
+    /// carries on — losing a member to a closed lid would be absurd.
+    #[test]
+    fn the_rightful_owner_can_renew_after_its_lease_went_quiet() {
+        let root = TempDir::new().unwrap();
+        let clock = Arc::new(ManualClock::new(timestamp(7_000)));
+        let owner = SwarmStore::with_clock_and_identity(
+            root.path(),
+            clock.clone(),
+            LeaseIdentity::new("host-a", 101, "start-a"),
+        )
+        .unwrap();
+        let member = AgentSessionId::new();
+        let coordinator = AgentSessionId::new();
+        let swarm_id = SwarmId::new();
+
+        let LeaseAcquireResult::Acquired(lease) = owner
+            .acquire_lease(&member, &coordinator, &swarm_id, Duration::seconds(10))
+            .unwrap()
+        else {
+            panic!("acquisition failed");
+        };
+        clock.advance(Duration::seconds(600)); // the lid was closed
+
+        let renewed = owner
+            .heartbeat(&member, lease.generation, Duration::seconds(10))
+            .unwrap();
+        let LeaseHeartbeatResult::Renewed(lease) = renewed else {
+            panic!("the owner must keep its own member across a sleep: {renewed:?}");
+        };
+        assert_eq!(lease.generation, OwnershipGeneration(1), "same ownership");
+        assert!(lease.expires_at > clock.now());
+    }
+
+    /// …but only the rightful owner. Once someone has legitimately taken the
+    /// member over, the old holder's renewal must fail rather than resurrect a
+    /// second writer.
+    #[test]
+    fn a_superseded_owner_cannot_renew_itself_back() {
+        let root = TempDir::new().unwrap();
+        let clock = Arc::new(ManualClock::new(timestamp(8_000)));
+        let first = SwarmStore::with_clock_and_identity(
+            root.path(),
+            clock.clone(),
+            LeaseIdentity::new("host-a", 101, "start-a"),
+        )
+        .unwrap();
+        let second = SwarmStore::with_clock_and_identity(
+            root.path(),
+            clock.clone(),
+            LeaseIdentity::new("host-b", 202, "start-b"),
+        )
+        .unwrap();
+        let member = AgentSessionId::new();
+        let coordinator = AgentSessionId::new();
+        let swarm_id = SwarmId::new();
+
+        let LeaseAcquireResult::Acquired(old) = first
+            .acquire_lease(&member, &coordinator, &swarm_id, Duration::seconds(10))
+            .unwrap()
+        else {
+            panic!("acquisition failed");
+        };
+        clock.advance(Duration::seconds(11));
+        second
+            .takeover_lease(&member, &coordinator, &swarm_id, Duration::seconds(10))
+            .unwrap();
+
+        let result = first
+            .heartbeat(&member, old.generation, Duration::seconds(10))
+            .unwrap();
+        assert_eq!(
+            result,
+            LeaseHeartbeatResult::StaleGeneration {
+                current: OwnershipGeneration(2)
+            },
+            "the superseded owner must be told it lost the member"
+        );
+    }
+
+    #[test]
+    fn old_generation_cannot_modify_a_new_owner() {
+        let root = TempDir::new().unwrap();
+        let clock = Arc::new(ManualClock::new(timestamp(4_000)));
+        let first = SwarmStore::with_clock_and_identity(
+            root.path(),
+            clock.clone(),
+            LeaseIdentity::new("host-a", 101, "start-a"),
+        )
+        .unwrap();
+        let second = SwarmStore::with_clock_and_identity(
+            root.path(),
+            clock.clone(),
+            LeaseIdentity::new("host-b", 202, "start-b"),
+        )
+        .unwrap();
+        let member = AgentSessionId::new();
+        let coordinator = AgentSessionId::new();
+        let swarm_id = SwarmId::new();
+        let first_lease = match first
+            .acquire_lease(&member, &coordinator, &swarm_id, Duration::seconds(10))
+            .unwrap()
+        {
+            LeaseAcquireResult::Acquired(lease) => lease,
+            other => panic!("first owner unexpectedly blocked: {other:?}"),
+        };
+        clock.advance(Duration::seconds(11));
+        // Ownership now lasts until it is released, so reclaiming an owner
+        // that merely went quiet is an explicit act, not something an ordinary
+        // acquire does behind your back.
+        let second_lease = match second
+            .takeover_lease(&member, &coordinator, &swarm_id, Duration::seconds(10))
+            .unwrap()
+        {
+            LeaseAcquireResult::Acquired(lease) => lease,
+            other => panic!("expired lease was not taken over: {other:?}"),
+        };
+
+        assert!(matches!(
+            first.heartbeat(&member, first_lease.generation, Duration::seconds(10)),
+            Ok(LeaseHeartbeatResult::StaleGeneration { .. })
+        ));
+        assert!(matches!(
+            first.release_lease(&member, first_lease.generation),
+            Ok(LeaseReleaseResult::StaleGeneration { .. })
+        ));
+        assert!(matches!(
+            first.cleanup_expired_lease(&member, first_lease.generation),
+            Ok(LeaseCleanupResult::StaleGeneration { .. })
+        ));
+        assert_eq!(
+            second.read_lease(&member).unwrap().unwrap().generation,
+            second_lease.generation
+        );
+    }
+
+    #[test]
+    fn released_generation_cannot_modify_a_reacquired_lease() {
+        let root = TempDir::new().unwrap();
+        let clock = Arc::new(ManualClock::new(timestamp(4_500)));
+        let first = SwarmStore::with_clock_and_identity(
+            root.path(),
+            clock.clone(),
+            LeaseIdentity::new("host-a", 101, "start-a"),
+        )
+        .unwrap();
+        let second = SwarmStore::with_clock_and_identity(
+            root.path(),
+            clock,
+            LeaseIdentity::new("host-b", 202, "start-b"),
+        )
+        .unwrap();
+        let member = AgentSessionId::new();
+        let coordinator = AgentSessionId::new();
+        let swarm_id = SwarmId::new();
+        let first_lease = match first
+            .acquire_lease(&member, &coordinator, &swarm_id, Duration::seconds(10))
+            .unwrap()
+        {
+            LeaseAcquireResult::Acquired(lease) => lease,
+            other => panic!("first owner unexpectedly blocked: {other:?}"),
+        };
+        assert!(matches!(
+            first.release_lease(&member, first_lease.generation),
+            Ok(LeaseReleaseResult::Released)
+        ));
+
+        let second_lease = match second
+            .acquire_lease(&member, &coordinator, &swarm_id, Duration::seconds(10))
+            .unwrap()
+        {
+            LeaseAcquireResult::Acquired(lease) => lease,
+            other => panic!("second owner unexpectedly blocked: {other:?}"),
+        };
+        assert_eq!(second_lease.generation, OwnershipGeneration(2));
+        assert!(matches!(
+            first.heartbeat(&member, first_lease.generation, Duration::seconds(10)),
+            Ok(LeaseHeartbeatResult::StaleGeneration { .. })
+        ));
+        assert!(matches!(
+            first.release_lease(&member, first_lease.generation),
+            Ok(LeaseReleaseResult::StaleGeneration { .. })
+        ));
+        assert!(matches!(
+            first.cleanup_expired_lease(&member, first_lease.generation),
+            Ok(LeaseCleanupResult::StaleGeneration { .. })
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn catalog_directories_cannot_be_symlinked_outside_runtime_root() {
+        use std::os::unix::fs::symlink;
+
+        let root = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let store = SwarmStore::new_in_dir(root.path()).unwrap();
+        std::fs::remove_dir(store.swarms_dir_for_test()).unwrap();
+        symlink(outside.path(), store.swarms_dir_for_test()).unwrap();
+
+        let error = SwarmStore::new_in_dir(root.path()).unwrap_err();
+        assert!(matches!(error, SwarmStoreError::UnsafeLayout { .. }));
+        assert!(outside.path().read_dir().unwrap().next().is_none());
+    }
+}

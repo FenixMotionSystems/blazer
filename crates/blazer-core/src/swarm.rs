@@ -24,6 +24,26 @@ impl SwarmMemberStatus {
             Self::Crashed => AgentLifecycleStatus::Crashed,
         }
     }
+
+    /// Project a persisted typed lifecycle state into the legacy in-memory
+    /// view. The store remains authoritative; this is only a compatibility
+    /// projection for callers that still render `SwarmContext`.
+    pub fn from_lifecycle_status(status: &AgentLifecycleStatus) -> Self {
+        match status {
+            AgentLifecycleStatus::Running | AgentLifecycleStatus::Spawning => Self::Running,
+            AgentLifecycleStatus::Idle | AgentLifecycleStatus::Completed => Self::Done,
+            AgentLifecycleStatus::WaitingCoordinator | AgentLifecycleStatus::Paused => {
+                Self::Blocked
+            }
+            AgentLifecycleStatus::Crashed | AgentLifecycleStatus::Failed => Self::Crashed,
+            AgentLifecycleStatus::Closing | AgentLifecycleStatus::Closed => Self::Done,
+            // A state this build does not recognise is not a success. The legacy
+            // view has no "unknown", and of the four it offers, announcing the
+            // member finished is the reading that loses information a user would
+            // act on.
+            AgentLifecycleStatus::Unknown(_) => Self::Blocked,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -33,6 +53,18 @@ pub struct SwarmMember {
     pub workspace: PathBuf,
     pub objective: String,
     pub status: SwarmMemberStatus,
+}
+
+impl SwarmMember {
+    pub fn from_persisted(record: &crate::swarm_store::MemberRecord) -> Self {
+        Self {
+            session_id: record.session_id.to_string(),
+            agent_type: record.launch.builtin_role.clone(),
+            workspace: record.launch.workspace_path.clone(),
+            objective: record.objective.clone(),
+            status: SwarmMemberStatus::from_lifecycle_status(&record.state),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -74,5 +106,35 @@ mod tests {
             SwarmMemberStatus::Blocked.as_lifecycle_status(),
             AgentLifecycleStatus::WaitingCoordinator
         );
+    }
+
+    #[test]
+    fn persisted_member_projects_to_legacy_swarm_view() {
+        let session_id = crate::AgentSessionId::new();
+        let record = crate::swarm_store::MemberRecord {
+            schema_version: crate::swarm_store::MEMBER_RECORD_SCHEMA_VERSION,
+            session_id: session_id.clone(),
+            swarm_id: None,
+            original_swarm_id: None,
+            coordinator_session_id: None,
+            original_coordinator_session_id: None,
+            state: AgentLifecycleStatus::Idle,
+            objective: "resume this work".into(),
+            last_report: None,
+            last_error: None,
+            launch: crate::swarm_store::AgentLaunchSpec {
+                builtin_role: "execute".into(),
+                workspace_path: PathBuf::from("/workspace"),
+                ..Default::default()
+            },
+            created_at: chrono::Utc::now(),
+            last_active_at: chrono::Utc::now(),
+            resume_count: 0,
+            transition_history: Vec::new(),
+        };
+        let projected = SwarmMember::from_persisted(&record);
+        assert_eq!(projected.session_id, session_id.to_string());
+        assert_eq!(projected.workspace, PathBuf::from("/workspace"));
+        assert_eq!(projected.status, SwarmMemberStatus::Done);
     }
 }
