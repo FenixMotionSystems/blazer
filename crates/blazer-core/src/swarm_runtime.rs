@@ -376,44 +376,96 @@ impl AskResolution {
 /// lost — the `CoordinatorReply` event is already durable in the child's
 /// mailbox, and its next turn incorporates it.
 pub struct AskWaiters {
-    inner: Mutex<HashMap<CoordinatorRequestId, tokio::sync::watch::Sender<Option<AskResolution>>>>,
+    inner: Mutex<HashMap<CoordinatorRequestId, Waiter>>,
+}
+
+/// One request's state in the registry.
+enum Waiter {
+    /// A child is blocked on this request right now.
+    Waiting(tokio::sync::watch::Sender<Option<AskResolution>>),
+    /// The answer arrived before anyone waited for it. Held until the asker
+    /// registers, then handed over.
+    Resolved {
+        resolution: AskResolution,
+        at: std::time::Instant,
+    },
 }
 
 static ASK_WAITERS: OnceLock<AskWaiters> = OnceLock::new();
 
 impl AskWaiters {
+    /// How long an unclaimed resolution is kept. A coordinator in this process
+    /// can resolve an ask for a child in ANOTHER process, and nobody here will
+    /// ever register for it — without an expiry those would accumulate for the
+    /// life of the host.
+    const UNCLAIMED_TTL: std::time::Duration = std::time::Duration::from_secs(600);
+
     fn shared() -> &'static Self {
         ASK_WAITERS.get_or_init(|| Self {
             inner: Mutex::new(HashMap::new()),
         })
     }
 
-    /// Register a waiter for one request. Returns the receiver the blocked
-    /// ask handler awaits, and the request id (the caller must persist the ask
-    /// BEFORE registering, so a crash between the two can never strand a
-    /// reply the child can no longer account for).
+    fn prune(waiters: &mut HashMap<CoordinatorRequestId, Waiter>) {
+        waiters.retain(|_, waiter| match waiter {
+            Waiter::Resolved { at, .. } => at.elapsed() < Self::UNCLAIMED_TTL,
+            Waiter::Waiting(_) => true,
+        });
+    }
+
+    /// Register a waiter for one request. Returns the receiver the blocked ask
+    /// handler awaits (the caller must persist the ask BEFORE registering, so
+    /// a crash between the two can never strand a reply the child can no
+    /// longer account for).
+    ///
+    /// The returned receiver may ALREADY carry the resolution: the child
+    /// publishes its question — and so wakes the coordinator — before it gets
+    /// here, so a fast coordinator can answer in between. The caller must read
+    /// `borrow()` before it waits; a child blocked inside the tool call has no
+    /// next turn in which to pick the durable reply up instead.
     pub fn register(
         request_id: &CoordinatorRequestId,
     ) -> tokio::sync::watch::Receiver<Option<AskResolution>> {
-        let (tx, rx) = tokio::sync::watch::channel(None);
-        Self::shared()
+        let mut waiters = Self::shared()
             .inner
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(request_id.clone(), tx);
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Self::prune(&mut waiters);
+        if let Some(Waiter::Resolved { resolution, .. }) = waiters.remove(request_id) {
+            // The sender is dropped on the spot; a `watch` receiver still
+            // reads the value it was created with.
+            let (_tx, rx) = tokio::sync::watch::channel(Some(resolution));
+            return rx;
+        }
+        let (tx, rx) = tokio::sync::watch::channel(None);
+        waiters.insert(request_id.clone(), Waiter::Waiting(tx));
         rx
     }
 
     /// Resolve a pending ask. Idempotent and race-free: only the first
-    /// resolution is delivered; later ones are ignored (the reply event is
-    /// still durable, and duplicates are handled by the store).
+    /// resolution counts, whether or not anyone is waiting for it yet.
     pub fn resolve(request_id: &CoordinatorRequestId, resolution: AskResolution) {
         let mut waiters = Self::shared()
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(tx) = waiters.remove(request_id) {
-            let _ = tx.send(Some(resolution));
+        Self::prune(&mut waiters);
+        match waiters.get(request_id) {
+            Some(Waiter::Resolved { .. }) => {}
+            Some(Waiter::Waiting(_)) => {
+                if let Some(Waiter::Waiting(tx)) = waiters.remove(request_id) {
+                    let _ = tx.send(Some(resolution));
+                }
+            }
+            None => {
+                waiters.insert(
+                    request_id.clone(),
+                    Waiter::Resolved {
+                        resolution,
+                        at: std::time::Instant::now(),
+                    },
+                );
+            }
         }
     }
 }
@@ -820,5 +872,77 @@ mod tests {
 
         assert_eq!(hub.pending_for_session(&bystander).unwrap(), 0);
         assert!(hub.claim_next(&bystander).unwrap().is_none());
+    }
+
+    /// The child persists its question and wakes the coordinator BEFORE it
+    /// registers to wait for the answer. A coordinator that is fast enough to
+    /// reply inside that window would, with a registry that only forwards
+    /// live resolutions, have its answer dropped — and the child would then
+    /// wait forever, because a child blocked inside `swarm_ask_coordinator`
+    /// has no next turn in which to incorporate the durable reply.
+    #[test]
+    fn a_resolution_that_lands_before_the_waiter_is_kept() {
+        let request_id = crate::swarm_event::CoordinatorRequestId::new();
+        AskWaiters::resolve(
+            &request_id,
+            AskResolution::Answer {
+                answer: "ship it".into(),
+            },
+        );
+        let rx = AskWaiters::register(&request_id);
+        assert_eq!(
+            rx.borrow().clone(),
+            Some(AskResolution::Answer {
+                answer: "ship it".into()
+            }),
+            "the early answer must be waiting for the child that asked"
+        );
+    }
+
+    /// The ordinary order still delivers, and the receiver observes it as a
+    /// change rather than an initial value.
+    #[tokio::test]
+    async fn a_resolution_after_the_waiter_still_wakes_it() {
+        let request_id = crate::swarm_event::CoordinatorRequestId::new();
+        let mut rx = AskWaiters::register(&request_id);
+        assert_eq!(rx.borrow().clone(), None);
+        AskWaiters::resolve(
+            &request_id,
+            AskResolution::Closed {
+                reason: "swarm closed".into(),
+            },
+        );
+        rx.changed().await.expect("the waiter is notified");
+        assert_eq!(
+            rx.borrow().clone(),
+            Some(AskResolution::Closed {
+                reason: "swarm closed".into()
+            })
+        );
+    }
+
+    /// Only the first resolution counts, whichever side arrived first.
+    #[test]
+    fn an_early_resolution_is_not_overwritten_by_a_later_one() {
+        let request_id = crate::swarm_event::CoordinatorRequestId::new();
+        AskWaiters::resolve(
+            &request_id,
+            AskResolution::Answer {
+                answer: "first".into(),
+            },
+        );
+        AskWaiters::resolve(
+            &request_id,
+            AskResolution::Answer {
+                answer: "second".into(),
+            },
+        );
+        let rx = AskWaiters::register(&request_id);
+        assert_eq!(
+            rx.borrow()
+                .clone()
+                .and_then(|r| r.answer().map(str::to_string)),
+            Some("first".to_string())
+        );
     }
 }

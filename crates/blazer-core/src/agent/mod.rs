@@ -4401,17 +4401,24 @@ impl Agent {
         // coordinator answers here; the durable reply event covers every other
         // path (another process, a restarted coordinator).
         let mut rx = crate::swarm_runtime::AskWaiters::register(&request_id);
-        let resolution = tokio::select! {
-            changed = rx.changed() => {
-                let _ = changed;
-                rx.borrow().clone().unwrap_or_else(|| {
-                    crate::swarm_runtime::AskResolution::Closed {
-                        reason: "the coordinator went away while the question was pending".into(),
-                    }
-                })
-            }
-            _ = self.cancel.cancelled() => crate::swarm_runtime::AskResolution::Closed {
-                reason: "the member was stopped while waiting".into(),
+        // The coordinator may have answered between the question being
+        // published and this line. Read the answer before waiting for one.
+        let already = rx.borrow().clone();
+        let resolution = match already {
+            Some(resolution) => resolution,
+            None => tokio::select! {
+                changed = rx.changed() => {
+                    let _ = changed;
+                    rx.borrow().clone().unwrap_or_else(|| {
+                        crate::swarm_runtime::AskResolution::Closed {
+                            reason: "the coordinator went away while the question was pending"
+                                .into(),
+                        }
+                    })
+                }
+                _ = self.cancel.cancelled() => crate::swarm_runtime::AskResolution::Closed {
+                    reason: "the member was stopped while waiting".into(),
+                },
             },
         };
 
