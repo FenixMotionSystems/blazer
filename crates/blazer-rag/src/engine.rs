@@ -138,9 +138,11 @@ impl RagEngine {
     async fn embed_resilient(&self, texts: &[String]) -> anyhow::Result<(Vec<Vec<f32>>, usize)> {
         /// Below this a rejection can no longer be about size.
         const MIN_TRIM_CHARS: usize = 200;
-        /// Inputs per attempt. The embedder batches internally too; this only
-        /// bounds how much has to be retried when one input is bad.
-        const GROUP: usize = 8;
+        /// Inputs per attempt. Matched to the embedder's own request batch so a
+        /// group maps to one request — a smaller group here would silently cap
+        /// the batching below it. This is also the blast radius when one input
+        /// is refused: the whole group is retried one at a time.
+        const GROUP: usize = crate::embed::EMBED_BATCH;
 
         let mut out: Vec<Vec<f32>> = Vec::with_capacity(texts.len());
         let mut shrunk = 0usize;

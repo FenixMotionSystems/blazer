@@ -37,7 +37,7 @@ fn rfind_break(s: &str, marks: &[char]) -> Option<usize> {
         let followed_by_space = s[after..]
             .chars()
             .next()
-            .map_or(true, |next| next.is_whitespace());
+            .is_none_or(|next| next.is_whitespace());
         if followed_by_space {
             best = Some(after);
         }

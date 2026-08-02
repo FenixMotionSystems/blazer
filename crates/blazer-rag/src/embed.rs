@@ -57,13 +57,35 @@ impl HttpEmbedder {
     }
 }
 
-/// Inputs per embeddings request. A local llama.cpp embedding server has a
-/// bounded batch (`n_batch` / parallel slots) and answers **500** when a single
-/// request carries more inputs than it can hold — which is how a 23 KB knowledge
-/// doc (~14 chunks sent in one call) silently failed to ingest, leaving the
-/// document searchable-by-name but absent from RAG. Keep requests small and
-/// concatenate; the trailing batch may be shorter.
-const EMBED_BATCH: usize = 4;
+/// Inputs per embeddings request.
+///
+/// An earlier comment here blamed the *number* of inputs: a 23 KB knowledge doc
+/// sent as ~14 chunks in one call had failed with a 500, and the batch was cut
+/// to 4 in response. Measured against granite-embed, that attribution is wrong —
+/// **128 inputs in one request succeed**. llama.cpp's batch bound applies to a
+/// single input, not to the request, so what failed back then was one oversized
+/// chunk (the era of a 256-token ceiling), not the count.
+///
+/// Which leaves throughput as the only thing this number decides, and 4 was
+/// leaving a lot of it unused. Per chunk, at ~1000 tokens each:
+///
+/// ```text
+///  4 inputs → 139 ms      16 inputs → 115 ms
+///  8 inputs → 116 ms      32 inputs → 107 ms
+/// ```
+///
+/// 16 sits at the knee: four times fewer round trips than before, essentially
+/// all of the available gain, and without putting 32k tokens in flight at once
+/// on a memory-tight host.
+pub(crate) const EMBED_BATCH: usize = 16;
+
+/// A sanity bound rather than a server limit: a runaway value here would put an
+/// unbounded amount of text in flight on a memory-tight host. Checked at compile
+/// time so raising it past what was measured has to be a deliberate edit.
+const _: () = assert!(
+    EMBED_BATCH > 0 && EMBED_BATCH <= 32,
+    "embedding batch must stay within the measured range"
+);
 
 #[async_trait]
 impl Embedder for HttpEmbedder {
@@ -172,25 +194,27 @@ pub(crate) mod tests {
     /// split into bounded batches (order preserved by concatenation).
     #[test]
     fn embed_splits_large_input_into_bounded_batches() {
-        assert!(
-            EMBED_BATCH > 0 && EMBED_BATCH <= 8,
-            "batch must be small enough for a local embedding server"
-        );
-        let texts: Vec<String> = (0..14).map(|i| format!("chunk {i}")).collect();
+        // What matters is that batching is exhaustive and bounded — every chunk
+        // embedded exactly once, no request over the cap. The old version also
+        // asserted `EMBED_BATCH <= 8` and that 14 chunks *must* be split, both
+        // of which encoded the belief that a request fails on input count.
+        // Measured against granite-embed, 128 inputs in one request succeed; the
+        // server's bound is per input. See `EMBED_BATCH`.
+        let texts: Vec<String> = (0..37).map(|i| format!("chunk {i}")).collect();
         let batches: Vec<&[String]> = texts.chunks(EMBED_BATCH).collect();
         assert!(
-            batches.len() > 1,
-            "14 chunks must be split, not sent as one request"
-        );
-        assert!(
-            batches.iter().all(|b| b.len() <= EMBED_BATCH),
-            "no batch may exceed the cap"
+            batches
+                .iter()
+                .all(|b| !b.is_empty() && b.len() <= EMBED_BATCH),
+            "no batch may be empty or exceed the cap"
         );
         assert_eq!(
             batches.iter().map(|b| b.len()).sum::<usize>(),
             texts.len(),
             "every chunk must be embedded exactly once"
         );
+        let seen: Vec<&String> = batches.into_iter().flatten().collect();
+        assert_eq!(seen.len(), texts.len(), "batching must not drop or repeat");
     }
 
     #[test]
