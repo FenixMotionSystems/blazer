@@ -289,7 +289,13 @@ fn default_ask_schema_version() -> u32 {
 #[serde(rename_all = "snake_case")]
 pub enum SwarmScope {
     CurrentSwarm(SwarmId),
+    /// Every team this session is attached to: the ones it coordinates AND
+    /// the ones it merely belongs to. This is "what can I address".
     CurrentSession(AgentSessionId),
+    /// Only the teams this session runs. Narrower than `CurrentSession` on
+    /// purpose: a session that is a worker on somebody else's team is
+    /// attached to it but does not coordinate it.
+    CoordinatedBy(AgentSessionId),
     All,
 }
 
@@ -868,7 +874,11 @@ impl SwarmStore {
             }
             let in_scope_directly = scope_matches_directly(&record, &scope);
             let consults_members = filter.requires_member_match()
-                || (!in_scope_directly && matches!(scope, SwarmScope::CurrentSession(_)));
+                || (!in_scope_directly
+                    && matches!(
+                        scope,
+                        SwarmScope::CurrentSession(_) | SwarmScope::CoordinatedBy(_)
+                    ));
             if consults_members && members.is_none() {
                 let (loaded, member_damage) = self.list_members()?.into_parts();
                 damaged.extend(member_damage);
@@ -1826,6 +1836,7 @@ fn scope_matches_directly(record: &SwarmRecord, scope: &SwarmScope) -> bool {
         SwarmScope::CurrentSession(session_id) => {
             &record.coordinator_session_id == session_id || record.member_ids.contains(session_id)
         }
+        SwarmScope::CoordinatedBy(session_id) => &record.coordinator_session_id == session_id,
     }
 }
 
@@ -1837,15 +1848,23 @@ fn scope_matches_through_members(
     scope: &SwarmScope,
     members: &[MemberRecord],
 ) -> bool {
-    let SwarmScope::CurrentSession(session_id) = scope else {
-        return false;
-    };
-    members.iter().any(|member| {
-        member.swarm_id.as_ref() == Some(&record.swarm_id)
-            && (member.session_id == *session_id
-                || member.coordinator_session_id.as_ref() == Some(session_id)
-                || member.original_coordinator_session_id.as_ref() == Some(session_id))
-    })
+    // A rescued team still names its original coordinator in the catalog while
+    // its members already report to whoever took it over, so both scopes have
+    // to be able to find a team through its members — `CoordinatedBy` only
+    // through the one field that means "this session runs it".
+    match scope {
+        SwarmScope::CurrentSession(session_id) => members.iter().any(|member| {
+            member.swarm_id.as_ref() == Some(&record.swarm_id)
+                && (member.session_id == *session_id
+                    || member.coordinator_session_id.as_ref() == Some(session_id)
+                    || member.original_coordinator_session_id.as_ref() == Some(session_id))
+        }),
+        SwarmScope::CoordinatedBy(session_id) => members.iter().any(|member| {
+            member.swarm_id.as_ref() == Some(&record.swarm_id)
+                && member.coordinator_session_id.as_ref() == Some(session_id)
+        }),
+        _ => false,
+    }
 }
 
 fn validate_swarm_record(record: &SwarmRecord) -> Result<(), SwarmStoreError> {
@@ -1916,6 +1935,20 @@ pub fn validate_lifecycle_transition(
     to: &AgentLifecycleStatus,
 ) -> Result<(), SwarmStoreError> {
     use AgentLifecycleStatus as S;
+    // A hand stop reaches a member in ANY live state, including one that was
+    // already closing — the person pressing the key is not asking, and the
+    // record has to be able to say what happened to it.
+    if matches!(to, S::ForceClosed) {
+        return match from {
+            S::Closed | S::Failed | S::Completed | S::ForceClosed => {
+                Err(SwarmStoreError::InvalidTransition {
+                    from: from.as_str().to_string(),
+                    to: to.as_str().to_string(),
+                })
+            }
+            _ => Ok(()),
+        };
+    }
     let allowed = match from {
         S::Spawning => matches!(to, S::Running | S::Closing | S::Crashed),
         S::Running => matches!(
@@ -1943,7 +1976,7 @@ pub fn validate_lifecycle_transition(
         S::Closing => matches!(to, S::Closed | S::Crashed),
         // Terminal states only leave by an explicit relaunch (a fresh record
         // for a resumed member), never by an in-place transition.
-        S::Closed | S::Failed | S::Completed => matches!(to, S::Crashed),
+        S::Closed | S::Failed | S::Completed | S::ForceClosed => matches!(to, S::Crashed),
         S::Crashed => matches!(to, S::Running | S::Closed),
         S::Unknown(_) => true,
     };
@@ -2288,6 +2321,61 @@ mod tests {
                 at: timestamp(1_010),
             }],
         }
+    }
+
+    /// "The teams I run" and "the teams I can talk to" are different questions
+    /// and a picker has to be able to ask each one. A session can be a member
+    /// of somebody else's team: that team is attached to it, but it does not
+    /// coordinate it, and listing them together makes the difference invisible
+    /// exactly where somebody is choosing what to address.
+    #[test]
+    fn the_teams_i_run_are_not_the_same_set_as_the_teams_i_am_in() {
+        let root = TempDir::new().unwrap();
+        let me = AgentSessionId::new();
+        let somebody_else = AgentSessionId::new();
+        let mine = SwarmId::new();
+        let theirs = SwarmId::new();
+        let store = SwarmStore::new_in_dir(root.path()).unwrap();
+
+        store
+            .save_swarm(&swarm_record(&me, &mine, timestamp(1_000)))
+            .unwrap();
+        store
+            .save_swarm(&swarm_record(&somebody_else, &theirs, timestamp(1_001)))
+            .unwrap();
+        // I am a worker on their team.
+        store
+            .save_member(&member_record(
+                &somebody_else,
+                &theirs,
+                &me,
+                AgentLifecycleStatus::Idle,
+            ))
+            .unwrap();
+
+        let coordinated = store
+            .list_swarms(
+                SwarmScope::CoordinatedBy(me.clone()),
+                &SwarmFilter::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            coordinated
+                .records()
+                .iter()
+                .map(|swarm| swarm.swarm_id.clone())
+                .collect::<Vec<_>>(),
+            vec![mine.clone()],
+            "only the team I coordinate"
+        );
+
+        let attached = store
+            .list_swarms(
+                SwarmScope::CurrentSession(me.clone()),
+                &SwarmFilter::default(),
+            )
+            .unwrap();
+        assert_eq!(attached.records().len(), 2, "both teams are attached to me");
     }
 
     #[test]

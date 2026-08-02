@@ -2213,14 +2213,14 @@ impl Agent {
             let is_swarm = self.swarm_context.is_some();
             let spawn_token = {
                 let handle = if is_swarm {
-                    crate::swarm_registry::MemberHandle::new_swarm(
+                    self.with_runtime_root(crate::swarm_registry::MemberHandle::new_swarm(
                         &session_id,
                         agent_type,
                         &task,
                         inject_tx,
                         child_cancel,
                         Some(member_host_tx),
-                    )
+                    ))
                 } else {
                     crate::swarm_registry::MemberHandle::new_subagent(
                         &session_id,
@@ -2620,14 +2620,14 @@ impl Agent {
 
         let spawn_token = {
             let handle = if is_swarm {
-                crate::swarm_registry::MemberHandle::new_swarm(
+                self.with_runtime_root(crate::swarm_registry::MemberHandle::new_swarm(
                     &session_id,
                     agent_type,
                     &task,
                     inject_tx,
                     child_cancel,
                     Some(member_host_tx),
-                )
+                ))
             } else {
                 crate::swarm_registry::MemberHandle::new_subagent(
                     &session_id,
@@ -3633,14 +3633,14 @@ impl Agent {
         child.pending_system_reminders.push(briefing);
 
         let (spawn_token, run_ended) = {
-            let handle = crate::swarm_registry::MemberHandle::new_swarm(
+            let handle = self.with_runtime_root(crate::swarm_registry::MemberHandle::new_swarm(
                 &session_id,
                 agent_type,
                 &member.objective,
                 inject_tx,
                 child.cancellation_token(),
                 Some(member_host_tx),
-            );
+            ));
             let token = handle.spawn_token.clone();
             let run_ended = handle.run_ended.clone();
             self.running_subagents.insert(handle);
@@ -3995,8 +3995,14 @@ impl Agent {
     }
 
     /// How long a graceful close waits for the member's run task to end before
-    /// declaring it `ForceClosed`. Bounded on purpose: the tool handler must
-    /// never wait indefinitely for a non-cooperating runtime.
+    /// reporting back and letting the rest happen in the background.
+    ///
+    /// Short on purpose, and NOT a deadline the member is judged against. A
+    /// member that is idle or between tools stops in milliseconds, and this
+    /// makes that — the common case — synchronous. A member inside a slow tool
+    /// (a big search, a fetch, an oracle call) will outlast it routinely;
+    /// cancellation is cooperative, so it lands when the tool returns. Waiting
+    /// for that would stall the coordinator's turn on somebody else's I/O.
     const SWARM_CLOSE_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
 
     /// `swarm_pause`: pause one member's CURRENT turn — interrupt its in-flight
@@ -4103,8 +4109,10 @@ impl Agent {
             .is_err();
 
         // Terminal state is persisted BEFORE the live handle goes away. A
-        // non-cooperating runtime is recorded as a force close, distinct from
-        // a clean close (both are `Closed`; the recorded reason differs).
+        // member still finishing a slow tool when the grace runs out is closed
+        // all the same — its token is cancelled and nobody can reach it again.
+        // It is NOT force-closed: that word is reserved for somebody stopping
+        // the swarm by hand, and a 5-second tool would spend it on nothing.
         if let Ok(member_id) = sid.parse::<crate::swarm_event::AgentSessionId>() {
             if let Some((hub, _)) = &self.durable_events {
                 if let Ok(store) = crate::swarm_store::SwarmStore::new(hub.runtime_root()) {
@@ -4112,7 +4120,10 @@ impl Agent {
                         &member_id,
                         crate::swarm_event::AgentLifecycleStatus::Closed,
                         Some(if force {
-                            format!("force close ({})", reason.code.as_str())
+                            format!(
+                                "closed ({}) while still inside a tool call",
+                                reason.code.as_str()
+                            )
                         } else {
                             format!("closed ({})", reason.code.as_str())
                         }),
@@ -4130,7 +4141,8 @@ impl Agent {
         }
         if force {
             format!(
-                "Force-closed member {sid} ({}) — its run task did not stop within the grace period; state recorded as force-close.",
+                "Closed member {sid} ({}) — it was mid-tool, so its cancellation lands when that tool returns. \
+                 It will take no further turns, but do not assume its workspace is quiet yet.",
                 reason.code.as_str()
             )
         } else {
@@ -4171,9 +4183,9 @@ impl Agent {
                 },
                 None => self.current_swarm_id(),
             };
-            let members: Vec<String> = match (addressed, self.swarm_store()) {
+            let members: Vec<String> = match (&addressed, self.swarm_store()) {
                 (Some(swarm_id), Some(store)) => store
-                    .members_for_swarm(&swarm_id)
+                    .members_for_swarm(swarm_id)
                     .map(|listing| {
                         listing
                             .records()
@@ -4197,6 +4209,18 @@ impl Agent {
                     .starts_with("Closed")
                 {
                     closed += 1;
+                }
+            }
+            // The TEAM closes too, not only its workers. Closing releases
+            // runtime resources; it does not delete anything, so the record
+            // stays readable and resumable — `swarm_list` just stops offering
+            // it as somewhere to send work.
+            if let (Some(swarm_id), Some(store)) = (&addressed, self.swarm_store()) {
+                if let Ok(Some(mut swarm)) = store.get_swarm(swarm_id) {
+                    if swarm.status != crate::swarm_store::SwarmStatus::Closed {
+                        swarm.status = crate::swarm_store::SwarmStatus::Closed;
+                        let _ = store.save_swarm(&swarm);
+                    }
                 }
             }
             return format!(
@@ -4549,6 +4573,19 @@ impl Agent {
         .to_string()
     }
 
+    /// Give a member handle the runtime root, when this host has one, so that
+    /// stopping the swarm by hand can be recorded durably. The registry is a
+    /// process-global map of channels and has no other route to the store.
+    fn with_runtime_root(
+        &self,
+        handle: crate::swarm_registry::MemberHandle,
+    ) -> crate::swarm_registry::MemberHandle {
+        match self.durable_events.as_ref() {
+            Some((hub, _)) => handle.with_runtime_root(hub.runtime_root()),
+            None => handle,
+        }
+    }
+
     /// The coordinator that owns this member, when it is not us.
     ///
     /// The question a move must answer is "who owns it", not "is there a
@@ -4760,13 +4797,16 @@ impl Agent {
             // Swarms, scoped.
             let swarm_scope = match scope {
                 "all" => crate::swarm_store::SwarmScope::All,
+                // Everything this session can address, including teams it only
+                // belongs to.
                 "attached" => session_id
                     .as_ref()
                     .map(|id| crate::swarm_store::SwarmScope::CurrentSession(id.clone()))
                     .unwrap_or(crate::swarm_store::SwarmScope::All),
+                // The default: the teams this session actually runs.
                 _ => session_id
                     .as_ref()
-                    .map(|id| crate::swarm_store::SwarmScope::CurrentSession(id.clone()))
+                    .map(|id| crate::swarm_store::SwarmScope::CoordinatedBy(id.clone()))
                     .unwrap_or(crate::swarm_store::SwarmScope::All),
             };
             let filter = crate::swarm_store::SwarmFilter {

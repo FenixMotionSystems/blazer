@@ -95,12 +95,12 @@ impl FromStr for OwnershipGeneration {
 macro_rules! string_enum {
     (
         $name:ident {
-            $( $variant:ident => $wire:literal ),+ $(,)?
+            $( $(#[$variant_meta:meta])* $variant:ident => $wire:literal ),+ $(,)?
         }
     ) => {
         #[derive(Clone, Debug, PartialEq, Eq, Hash)]
         pub enum $name {
-            $( $variant, )+
+            $( $(#[$variant_meta])* $variant, )+
             Unknown(String),
         }
 
@@ -246,6 +246,13 @@ string_enum!(AgentLifecycleStatus {
     Paused => "paused",
     Closing => "closing",
     Closed => "closed",
+    /// Somebody stopped this member by hand — double-ESC on the coordinator,
+    /// or quitting Blazer with the team still running. Deliberately NOT what a
+    /// close through the tool becomes when the member's runtime is slow to
+    /// stop: that is still an ordinary close. This one says a person pulled
+    /// the plug mid-work, which is what anyone deciding what to resume needs
+    /// to know.
+    ForceClosed => "force_closed",
     Crashed => "crashed",
     Completed => "completed",
     Failed => "failed",

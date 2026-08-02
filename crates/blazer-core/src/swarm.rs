@@ -37,6 +37,11 @@ impl SwarmMemberStatus {
             }
             AgentLifecycleStatus::Crashed | AgentLifecycleStatus::Failed => Self::Crashed,
             AgentLifecycleStatus::Closing | AgentLifecycleStatus::Closed => Self::Done,
+            // Stopped by hand mid-work. The legacy view cannot say that — which
+            // is why the typed state exists — and of the four readings it does
+            // offer, "Done" is the one that claims work finished when it did
+            // not. Same principle as `Unknown` below.
+            AgentLifecycleStatus::ForceClosed => Self::Crashed,
             // A state this build does not recognise is not a success. The legacy
             // view has no "unknown", and of the four it offers, announcing the
             // member finished is the reading that loses information a user would

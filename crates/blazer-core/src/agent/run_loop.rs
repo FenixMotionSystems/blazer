@@ -4580,6 +4580,137 @@ mod swarm_ask_tests {
 
     /// Two members asking simultaneously produce two individual questions and
     /// two individual answers; each ask resolves its own request.
+    /// The point of a child asking its coordinator is that the coordinator may
+    /// not know either — and the plan's answer for that is the existing
+    /// `ask_user`. Both halves are tested apart; what nobody had checked is
+    /// that they chain: the human's words, not a paraphrase, reach the child
+    /// tied to the question that was actually asked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_question_the_coordinator_cannot_answer_goes_to_the_user_and_back() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::Token {
+                    content: format!(
+                        "<tool_call>{}</tool_call>",
+                        serde_json::json!({
+                            "name": "swarm_ask_coordinator",
+                            "arguments": {
+                                "question": "delete the legacy table or keep it?",
+                                "options": ["delete", "keep"]
+                            }
+                        })
+                    ),
+                },
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "kept the table as instructed".into(),
+                },
+                done(),
+            ],
+        ]));
+
+        // The coordinator needs a host channel: that is where the user's
+        // answer comes from.
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let (host_tx, host_rx) = mpsc::unbounded_channel::<HostMessage>();
+        let coordinator_sid = uuid::Uuid::new_v4().to_string();
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(sessions.path().to_path_buf())
+            .session_id(coordinator_sid.clone())
+            .workspace_dir(sessions.path().to_path_buf())
+            .permission_mode(PermissionMode::Swarm)
+            .durable_event_root(runtime.path().to_path_buf())
+            .host_message_receiver(host_rx)
+            .build(event_tx)
+            .expect("coordinator builds");
+        agent.swarm_context = Some(crate::swarm::SwarmContext {
+            coordinator_session_id: coordinator_sid.clone(),
+            members: Vec::new(),
+        });
+        let hub = MailboxHub::for_root(runtime.path()).unwrap();
+        let coordinator_id: AgentSessionId = coordinator_sid.parse().unwrap();
+
+        let sid = spawn_one(&mut agent, "clean up the schema").await;
+        let member: AgentSessionId = sid.parse().unwrap();
+
+        wait_for_pending(&hub, &coordinator_id, 1).await;
+        let question = hub.claim_next(&coordinator_id).unwrap().unwrap();
+        assert_eq!(question.event().kind, AgentEventKind::CoordinatorQuestion);
+        let request_id = question
+            .event()
+            .correlation_id
+            .clone()
+            .expect("the question carries its request id");
+        hub.ack(&coordinator_id, &question).unwrap();
+
+        // The coordinator puts it to the user, through the same call the
+        // `ask_user` tool makes. The user answers from the host side.
+        host_tx
+            .send(HostMessage::UserInputResponse("keep".into()))
+            .expect("the host answers");
+        let from_user = agent
+            .wait_for_user_input(
+                &question.event().body,
+                &["delete".into(), "keep".into()],
+                true,
+            )
+            .await
+            .expect("the user answered");
+        assert_eq!(from_user, "keep");
+
+        // ...and relays exactly that.
+        let replied = agent
+            .handle_swarm_reply(&serde_json::json!({
+                "request_id": request_id,
+                "answer": from_user,
+            }))
+            .await;
+        assert!(replied.contains("answered"), "reply succeeds: {replied}");
+
+        let store = SwarmStore::new(runtime.path()).unwrap();
+        let ask = store
+            .get_ask(&request_id.parse::<CoordinatorRequestId>().unwrap())
+            .unwrap()
+            .expect("persisted ask");
+        assert_eq!(ask.status, AskStatus::Answered);
+        assert_eq!(
+            ask.answer.as_deref(),
+            Some("keep"),
+            "the user's words, not the coordinator's paraphrase"
+        );
+
+        wait_for_pending(&hub, &member, 1).await;
+        let reply = hub.claim_next(&member).unwrap().unwrap();
+        assert_eq!(reply.event().kind, AgentEventKind::CoordinatorReply);
+        assert_eq!(reply.event().body, "keep");
+        assert_eq!(
+            reply.event().correlation_id.as_deref(),
+            Some(request_id.as_str()),
+            "tied to the question that was asked"
+        );
+        hub.ack(&member, &reply).unwrap();
+
+        // The member unblocked and finished on the user's decision.
+        let rx = agent
+            .tool_injection_rx
+            .as_mut()
+            .expect("tool injection channel");
+        let notif = tokio::time::timeout(Duration::from_secs(15), rx.recv())
+            .await
+            .expect("member completion notification arrives")
+            .expect("channel open");
+        assert!(notif.contains("kept the table"), "got: {notif}");
+
+        agent.running_subagents.close(&sid);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn two_simultaneous_asks_get_two_individual_replies() {
         let sessions = tempfile::TempDir::new().unwrap();
@@ -5280,7 +5411,7 @@ mod swarm_lifecycle_tests {
     /// A non-cooperating runtime becomes a FORCE close after the bounded grace
     /// — distinct from a clean close, and the tool handler never waits forever.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn force_close_after_a_non_cooperating_runtime() {
+    async fn a_close_during_a_slow_tool_is_still_an_ordinary_close() {
         let sessions = tempfile::TempDir::new().unwrap();
         let runtime = tempfile::TempDir::new().unwrap();
         let _blazer_home = blazer_home_guard();
@@ -5324,14 +5455,19 @@ mod swarm_lifecycle_tests {
             )
             .await;
         assert!(
-            result.contains("Force-closed"),
-            "a stuck runtime must be force-closed: {result}"
+            result.contains("mid-tool"),
+            "a member inside a slow tool is closed, and the coordinator is told what that means: {result}"
         );
         assert_eq!(agent.running_subagents.status(&sid), None);
 
         let store = SwarmStore::new(runtime.path()).unwrap();
         let record = store.get_member(&member).unwrap().expect("member record");
         assert_eq!(record.state, AgentLifecycleStatus::Closed);
+        assert_ne!(
+            record.state,
+            AgentLifecycleStatus::ForceClosed,
+            "a slow tool is not somebody pulling the plug"
+        );
         assert!(
             record
                 .transition_history
@@ -5339,8 +5475,8 @@ mod swarm_lifecycle_tests {
                 .any(|t| t
                     .reason
                     .as_deref()
-                    .is_some_and(|r| r.contains("force close"))),
-            "the recorded reason distinguishes the force close"
+                    .is_some_and(|r| r.contains("inside a tool call"))),
+            "the reason records that it was still inside a tool"
         );
 
         // Let the member's run task finish (the tool ends, then the run loop
@@ -5863,6 +5999,36 @@ mod swarm_scope_tests {
                 .unwrap()
                 .state,
             AgentLifecycleStatus::Closed
+        );
+
+        // Closing a team closes the TEAM, not only its workers: the record
+        // says so, it survives to be listed and read, and it stops answering
+        // as an active team — which is what anyone choosing a swarm reads.
+        assert_eq!(
+            store
+                .get_swarm(&swarm_a)
+                .unwrap()
+                .expect("swarm A survives")
+                .status,
+            crate::swarm_store::SwarmStatus::Closed,
+            "the addressed swarm is recorded closed"
+        );
+        assert_eq!(
+            store.get_swarm(&swarm_b).unwrap().expect("swarm B").status,
+            crate::swarm_store::SwarmStatus::Active,
+            "the other team is untouched"
+        );
+        let default_list = agent.handle_swarm_list(&serde_json::json!({})).await;
+        assert!(
+            !default_list.contains(&swarm_a.as_str()[..8]),
+            "a closed team is out of the way by default: {default_list}"
+        );
+        let with_closed = agent
+            .handle_swarm_list(&serde_json::json!({"include_closed": true}))
+            .await;
+        assert!(
+            with_closed.contains(&swarm_a.as_str()[..8]),
+            "and still there when asked for: {with_closed}"
         );
         assert_eq!(
             store.get_swarm(&swarm_b).unwrap().unwrap().status,

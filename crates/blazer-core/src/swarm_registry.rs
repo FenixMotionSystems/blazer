@@ -71,6 +71,10 @@ pub struct MemberHandle {
     /// channel closed). `close_member` waits on it (bounded) so a clean close
     /// is distinguishable from a forced one.
     pub run_ended: tokio::sync::watch::Sender<bool>,
+    /// Where this member's durable record lives, when the host has a swarm
+    /// runtime at all. A hand stop goes through the registry, which has no
+    /// other way to reach the store and say what happened.
+    pub runtime_root: Option<std::path::PathBuf>,
 }
 
 impl MemberHandle {
@@ -95,7 +99,35 @@ impl MemberHandle {
             spawned_at: chrono::Utc::now(),
             spawn_token: uuid::Uuid::new_v4().to_string(),
             run_ended: tokio::sync::watch::channel(false).0,
+            runtime_root: None,
         }
+    }
+
+    /// Tell the handle where the durable records live, so a hand stop can be
+    /// recorded. Hosts without a swarm runtime simply never call it.
+    pub fn with_runtime_root(mut self, root: impl Into<std::path::PathBuf>) -> Self {
+        self.runtime_root = Some(root.into());
+        self
+    }
+
+    /// Write "a person stopped this" into the durable record. Best effort by
+    /// design: this runs while Blazer is quitting, and a member whose record
+    /// cannot be reached must not keep the process from exiting.
+    fn record_force_closed(&self) {
+        let Some(root) = self.runtime_root.as_ref() else {
+            return;
+        };
+        let Ok(member_id) = self.session_id.parse::<AgentSessionId>() else {
+            return;
+        };
+        let Ok(store) = SwarmStore::new(root) else {
+            return;
+        };
+        let _ = store.transition_member(
+            &member_id,
+            crate::swarm_event::AgentLifecycleStatus::ForceClosed,
+            Some("stopped by hand".into()),
+        );
     }
     pub fn new_swarm(
         session_id: &str,
@@ -233,12 +265,18 @@ impl SwarmRegistry {
         false
     }
 
-    /// Hard-stop the ENTIRE swarm: cancel and remove every member. Returns how
-    /// many members were closed.
+    /// Hard-stop the ENTIRE swarm: cancel and remove every member, and record
+    /// each one as `ForceClosed`. Returns how many members were closed.
+    ///
+    /// This is the hand-stop path — double-ESC on the coordinator, or quitting
+    /// Blazer with the team running. It is deliberately the ONLY way to reach
+    /// `ForceClosed`: an agent closing a member through the tool always goes
+    /// through the graceful close, however slow that member turns out to be.
     pub fn close_all(&self) -> usize {
         let members: Vec<MemberHandle> = self.lock().drain().map(|(_, m)| m).collect();
         for member in &members {
             member.cancel.cancel();
+            member.record_force_closed();
         }
         self.queued.lock().unwrap_or_else(|e| e.into_inner()).clear();
         members.len()
@@ -710,6 +748,63 @@ mod tests {
         assert_eq!(discovered.records().len(), 1);
         assert_eq!(discovered.records()[0].swarm_id, swarm_id);
         assert!(fresh_registry.list().is_empty());
+    }
+
+    /// Double-ESC and quitting Blazer both land here. They cancel the member's
+    /// token, but until now they left the durable record saying `running` —
+    /// so after every exit the store described members that had been dead
+    /// since the last session, and `swarm_list` repeated it.
+    ///
+    /// A hand stop is also not the same event as a member finishing or being
+    /// closed through the tool: somebody pulled the plug mid-work, and the
+    /// record has to say so for anyone later deciding what to resume.
+    #[test]
+    fn a_hand_stop_records_the_member_as_force_closed() {
+        use crate::swarm_store::{MemberRecord, SwarmStore, MEMBER_RECORD_SCHEMA_VERSION};
+        use tempfile::TempDir;
+
+        let root = TempDir::new().unwrap();
+        let store = SwarmStore::new_in_dir(root.path()).unwrap();
+        let member_id = crate::AgentSessionId::new();
+        store
+            .save_member(&MemberRecord {
+                schema_version: MEMBER_RECORD_SCHEMA_VERSION,
+                session_id: member_id.clone(),
+                swarm_id: None,
+                original_swarm_id: None,
+                coordinator_session_id: None,
+                original_coordinator_session_id: None,
+                state: crate::swarm_event::AgentLifecycleStatus::Running,
+                objective: "long job".into(),
+                last_report: None,
+                last_error: None,
+                launch: crate::swarm_store::AgentLaunchSpec::default(),
+                created_at: chrono::Utc::now(),
+                last_active_at: chrono::Utc::now(),
+                resume_count: 0,
+                transition_history: Vec::new(),
+            })
+            .unwrap();
+
+        let registry = SwarmRegistry::new();
+        registry.insert(
+            MemberHandle::new_swarm(
+                member_id.as_str(),
+                "execute",
+                "long job",
+                dummy_tx(),
+                CancellationToken::new(),
+                None,
+            )
+            .with_runtime_root(root.path()),
+        );
+
+        assert_eq!(registry.close_all(), 1);
+        assert_eq!(
+            store.get_member(&member_id).unwrap().unwrap().state,
+            crate::swarm_event::AgentLifecycleStatus::ForceClosed,
+            "a member somebody stopped by hand is force-closed, not just gone"
+        );
     }
 
     // ── Phase 5: messaging + has_queued ──
