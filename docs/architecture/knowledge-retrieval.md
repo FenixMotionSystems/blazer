@@ -130,6 +130,34 @@ el rechazo se acota: se reintenta de uno en uno para localizar al culpable y
 sólo a ése se le recorta. Si el embedder rechaza hasta un trozo pequeño, sigue
 fallando alto — eso ya no es un problema de tamaño.
 
+## Coste de ingesta
+
+**Es lineal en el número de documentos, y no lo era.** Cada upsert borra las
+filas de la fuente que reemplaza, y ese borrado escanea la tabla entera: con N
+documentos, cada uno pagaba por todos los anteriores. Medido con un embedder de
+juguete, para cronometrar sólo el almacenamiento:
+
+| documentos | antes | ahora |
+|---|---|---|
+| 200 | 97 ms/doc | ~6 ms/doc |
+| 400 | 120 ms/doc | ~6 ms/doc |
+
+Que el coste **por documento** se doblara al doblar el corpus es la señal de que
+era cuadrático. El store lleva ahora qué fuentes contiene cada tabla —sembrado
+de la propia tabla la primera vez que se toca, así que un proceso recién
+arrancado nunca se equivoca— y se salta el borrado cuando la fuente no está. Un
+índice escalar sobre `source` se probó primero y **no sirvió**: las filas
+añadidas después de crear el índice no entran en él hasta un `optimize`.
+
+Asume **un solo escritor por store**, que es lo que hace Blazer. Si dejara de
+serlo, el precio de equivocarse son filas duplicadas de una fuente, que la
+siguiente reingesta de esa fuente limpia.
+
+En un backfill real la ganancia es menor de lo que sugiere ese banco —217
+documentos pasaron de 206s a 186s— porque **el cuello es el embedder**, no el
+disco. Lo que importa es la forma: lo cuadrático ya no acecha con un corpus
+varias veces mayor.
+
 ## Referencias
 
 - `crates/blazer-rag/src/chunk.rs` — escalera de corte y truncado
