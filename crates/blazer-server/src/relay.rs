@@ -131,6 +131,12 @@ pub async fn relay_chat_completions(
         min_p: request.min_p,
         max_tokens: request.max_tokens,
         chat_template_kwargs: request.chat_template_kwargs,
+        // `reasoning_effort` arrives in the flatten map like any unrecognised
+        // key, and would then travel only in the opaque `extra_body` — which
+        // the provider layer treats as a managed key and refuses to pass
+        // through, so the effort a caller asked for was dropped on this path.
+        // It is a typed field; lift it.
+        reasoning_effort: effort_from_request_extra(&request.extra),
         ..Default::default()
     };
     // TOML `request_options` form the BASE layer under the request params:
@@ -258,6 +264,23 @@ fn lowered_request_options(
 /// (flatten-captured) keys superimposed — the TUI wins key by key. `None`
 /// when both layers are empty, so a plain request produces the exact same
 /// body as before passthrough existed. Keys that collide with blazer-managed
+
+/// The reasoning effort a relay request asked for.
+///
+/// It arrives in the flatten map like any key `OpenAiChatRequest` does not
+/// name, and from there it would travel only in the opaque `extra_body` —
+/// which the provider layer treats as a managed key and refuses to pass
+/// through. So the effort was dropped, and nothing anywhere said so: a caller
+/// asking a reasoning model for `max` silently got the model's default.
+fn effort_from_request_extra(extra: &blazer_common::provider_options::JsonMap) -> Option<String> {
+    extra
+        .get("reasoning_effort")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|effort| !effort.is_empty())
+        .map(str::to_string)
+}
+
 /// fields are filtered downstream (merge_extra_body), never here.
 fn compose_extra_body(
     request_options: &blazer_common::provider_options::JsonMap,
@@ -865,30 +888,36 @@ mod tests {
         assert_eq!(bare.chat_template_kwargs, None);
     }
 
-    /// Characterization: `reasoning_effort` is currently captured by the
-    /// flatten map and put in opaque extra_body, but never reaches the typed
-    /// ChatInput field. The common provider layer treats that managed key as
-    /// non-passthrough, so this path does not reliably forward effort.
+    /// `reasoning_effort` arrives as an unrecognised key like any other, and
+    /// used to travel only in the opaque `extra_body` — which the provider
+    /// layer treats as managed and refuses to pass through. So a caller asking
+    /// a reasoning model for `max` got whatever the model defaults to, with
+    /// nothing anywhere saying the request had been ignored.
     #[test]
-    fn relay_request_does_not_forward_effort() {
+    fn relay_request_forwards_effort_as_a_typed_field() {
         let request: OpenAiChatRequest = serde_json::from_value(serde_json::json!({
             "messages": [{"role": "user", "content": "hard problem"}],
             "reasoning_effort": "max"
         }))
         .unwrap();
-
         assert_eq!(request.extra["reasoning_effort"], serde_json::json!("max"));
 
-        let mut input = ChatInput::default();
-        input.extra_body = compose_extra_body(
-            &blazer_common::provider_options::JsonMap::new(),
-            request.extra,
-        );
-        assert_eq!(input.reasoning_effort, None);
         assert_eq!(
-            input.extra_body.as_ref().unwrap()["reasoning_effort"],
-            serde_json::json!("max")
+            effort_from_request_extra(&request.extra).as_deref(),
+            Some("max")
         );
+    }
+
+    /// A blank effort is not an effort: it must not become an empty string on
+    /// the wire.
+    #[test]
+    fn a_blank_effort_is_not_forwarded() {
+        let request: OpenAiChatRequest = serde_json::from_value(serde_json::json!({
+            "messages": [{"role": "user", "content": "hi"}],
+            "reasoning_effort": "  "
+        }))
+        .unwrap();
+        assert_eq!(effort_from_request_extra(&request.extra), None);
     }
 
     #[test]
