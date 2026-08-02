@@ -684,6 +684,14 @@ mod tests {
         // App-shutdown cleanup: every member of every session must be cancelled
         // so its parked spawn_blocking thread exits and the runtime can drop
         // (the double-Ctrl+C exit hang). Registry Arcs stay (only members die).
+        //
+        // Holds the crate-wide guard because this is the one test that reaches
+        // ACROSS sessions: the registries are process-global, so calling the
+        // app-shutdown path while another test has a live member closes that
+        // member too, and the other test then fails with "no reachable swarm
+        // agent" somewhere unrelated. Every swarm test takes this guard, so
+        // taking it here serialises this one against all of them.
+        let _guard = crate::test_support::blazer_home_guard();
         let a = registry_for_session("close-all-sessions-A-unique");
         let b = registry_for_session("close-all-sessions-B-unique");
         let ta = CancellationToken::new();

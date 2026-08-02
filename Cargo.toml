@@ -83,6 +83,17 @@ jsonwebtoken = { version = "10", default-features = false, features = ["use_pem"
 sha2 = "0.10"
 rand = "0.9"
 
+# Debug builds carry FULL debug info by default, which put the blazer-server
+# test binary at 2.0 GB and made linking it a memory event — lld crashed on a
+# 15 GB machine with the rest of a desktop running. Line tables keep what a
+# backtrace actually needs (file and line, symbol names) and drop the type and
+# variable descriptions a debugger would use; `unpacked` leaves the remaining
+# DWARF in the object files instead of copying it into the executable, so the
+# linker stops moving hundreds of megabytes it never reads.
+[profile.dev]
+debug = "line-tables-only"
+split-debuginfo = "unpacked"
+
 [profile.release]
 opt-level = 3
 lto = true

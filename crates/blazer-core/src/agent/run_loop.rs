@@ -5016,8 +5016,41 @@ mod swarm_ask_tests {
         assert!(result.contains("different"), "got: {result}");
 
         // Only ONE reply event was ever delivered to the member.
+        //
+        // Counted as "still queued PLUS already taken", because the member is a
+        // live agent draining its own mailbox: asserting on the pending count
+        // alone races that drain, and under load the member wins and the count
+        // reads zero. What must hold is that a duplicate reply never enqueued a
+        // second event, whoever got there first.
         let member: AgentSessionId = sid.parse().unwrap();
-        assert_eq!(hub.pending_for_session(&member).unwrap(), 1);
+        let still_queued = hub.pending_for_session(&member).unwrap();
+        let subagent_dir = crate::session::blazer_dir()
+            .join("sessions")
+            .join("subagent");
+        let already_taken = crate::session::SessionStore::new_in_dir(&subagent_dir, &sid)
+            .map(|store| {
+                store
+                    .load()
+                    .map(|entries| {
+                        entries
+                            .iter()
+                            .filter(|entry| {
+                                matches!(
+                                    entry,
+                                    crate::session::SessionEntry::AgentEvent { event, .. }
+                                        if event.kind == AgentEventKind::CoordinatorReply
+                                )
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0)
+            })
+            .unwrap_or(0);
+        assert_eq!(
+            still_queued + already_taken,
+            1,
+            "exactly one reply reached the member (queued {still_queued}, taken {already_taken})"
+        );
 
         agent.running_subagents.close(&sid);
     }
