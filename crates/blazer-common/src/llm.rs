@@ -239,8 +239,37 @@ impl NativeToolDef {
         Self {
             name: tool.name().to_string(),
             description: tool.description().to_string(),
-            parameters: tool.parameters_schema(),
+            parameters: object_schema(tool.parameters_schema()),
         }
+    }
+}
+
+/// Guarantee the top-level `type: "object"` a tool's parameter schema needs.
+///
+/// Our schemas start straight at `properties`, or at a `oneOf` for tools with
+/// alternative shapes. OpenAI infers the object; **Moonshot rejects the whole
+/// request**:
+///
+/// ```text
+/// tools.function.parameters.type is required and must be "object"
+/// ```
+///
+/// One missing key made every native-tool model on that endpoint unusable, and
+/// the failure is all-or-nothing — the 400 kills the request before a single
+/// token, so there is no partial mode to notice it in.
+///
+/// Added rather than rewritten: `type` alongside `oneOf` is valid JSON Schema,
+/// so nothing that already worked changes shape.
+fn object_schema(mut schema: serde_json::Value) -> serde_json::Value {
+    match schema.as_object_mut() {
+        Some(map) => {
+            map.entry("type")
+                .or_insert_with(|| serde_json::Value::String("object".into()));
+            schema
+        }
+        // A non-object schema cannot describe named parameters at all; the
+        // empty object is what every provider accepts for "takes nothing".
+        None => serde_json::json!({ "type": "object", "properties": {} }),
     }
 }
 
@@ -3251,6 +3280,35 @@ mod native_tool_tests {
         assert_eq!(result.role, "tool");
         assert_eq!(result.tool_call_id.as_deref(), Some("c1"));
         assert!(result.tool_calls.is_none());
+    }
+
+    /// The literal 400 from Kimi's k3, which killed every request before a
+    /// single token: our schemas start at `properties` (or at a `oneOf`) and
+    /// Moonshot requires the top-level `type`.
+    #[test]
+    fn every_native_tool_declares_an_object_schema() {
+        for tool in crate::tools::ToolType::all() {
+            let def = NativeToolDef::from_tool_type(&tool);
+            assert_eq!(
+                def.parameters.get("type").and_then(|t| t.as_str()),
+                Some("object"),
+                "{} must declare parameters.type = object",
+                def.name
+            );
+        }
+    }
+
+    /// Adding the key must not rewrite a schema that already says something.
+    #[test]
+    fn an_existing_schema_shape_is_left_alone() {
+        let with_oneof = object_schema(serde_json::json!({
+            "oneOf": [{"properties": {"a": {"type": "string"}}}]
+        }));
+        assert_eq!(with_oneof["type"], "object");
+        assert!(with_oneof["oneOf"].is_array(), "the alternatives survive");
+
+        let already = object_schema(serde_json::json!({"type": "object", "properties": {}}));
+        assert_eq!(already["type"], "object");
     }
 
     #[test]
