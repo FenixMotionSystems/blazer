@@ -708,12 +708,26 @@ async fn pdf_ocr_text(record: &SessionFileRecord, bytes: &[u8]) -> Option<String
     Some(bound_injected_text(&md))
 }
 
+/// Cap the extracted text of an attachment before it goes into the model's
+/// context.
+///
+/// The cap is in characters, but the cut lands on a real boundary. A raw
+/// `chars().take(n)` ends a large PDF mid-word — `"...the configuration val"` —
+/// which reads as a corrupt extraction rather than a deliberate cut, and invites
+/// the model to complete the fragment instead of asking for the rest.
 fn bound_injected_text(text: &str) -> String {
     let total = text.chars().count();
     if total <= ATTACHMENT_TEXT_INJECTION_CAP {
         return text.trim().to_string();
     }
-    let head: String = text.chars().take(ATTACHMENT_TEXT_INJECTION_CAP).collect();
+    // Byte offset of the character cap, so the budget stays in characters while
+    // the boundary search (which works in bytes) sees the right window.
+    let cap_bytes = text
+        .char_indices()
+        .nth(ATTACHMENT_TEXT_INJECTION_CAP)
+        .map(|(i, _)| i)
+        .unwrap_or(text.len());
+    let head = blazer_rag::truncate_on_boundary(text, cap_bytes);
     format!(
         "{}\n…[truncated; {total} chars total — pull the file with workspace_put_attachment to read the rest]",
         head.trim()
@@ -1190,14 +1204,24 @@ fn html_entity_decode(value: &str) -> String {
         .replace("&apos;", "'")
 }
 
+/// One-line preview of an attachment, shown in listings.
+///
+/// Ends on a whole word: a preview is read by a person, and `"…configurac…"`
+/// looks like a broken file rather than a shortened one.
 fn truncate_preview(text: &str) -> String {
+    const PREVIEW_CHARS: usize = 400;
     let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if normalized.chars().count() <= 400 {
+    if normalized.chars().count() <= PREVIEW_CHARS {
         return normalized;
     }
+    let cap_bytes = normalized
+        .char_indices()
+        .nth(PREVIEW_CHARS)
+        .map(|(i, _)| i)
+        .unwrap_or(normalized.len());
     format!(
         "{}…",
-        normalized.chars().take(400).collect::<String>().trim()
+        blazer_rag::truncate_on_boundary(&normalized, cap_bytes).trim()
     )
 }
 
@@ -1272,6 +1296,56 @@ mod tests {
     }
 
     #[test]
+    /// The extracted text of a large attachment goes straight into the model's
+    /// context. Cutting it mid-word reads as a corrupt extraction, not as a
+    /// deliberate cut, and invites the model to finish the fragment.
+    #[test]
+    fn injected_text_is_capped_on_a_word_boundary() {
+        let text = "palabra ".repeat(4_000); // well past the 12k char cap
+        let out = super::bound_injected_text(&text);
+        assert!(out.contains("truncated"), "should announce the cut");
+        let head = out.split('\n').next().unwrap();
+        assert!(
+            head.split_whitespace().all(|w| w == "palabra"),
+            "cut a word: {:?}",
+            head.split_whitespace().find(|w| *w != "palabra")
+        );
+        assert!(head.chars().count() <= super::ATTACHMENT_TEXT_INJECTION_CAP);
+    }
+
+    /// Short text is returned untouched — the boundary logic must not cost
+    /// anything on the common case.
+    #[test]
+    fn short_injected_text_is_left_alone() {
+        let out = super::bound_injected_text("  texto corto  ");
+        assert_eq!(out, "texto corto");
+    }
+
+    /// Accented text must not be sliced through a multibyte character.
+    #[test]
+    fn injected_text_handles_multibyte_without_panicking() {
+        let text = "configuración ".repeat(2_000);
+        let out = super::bound_injected_text(&text);
+        let head = out.split('\n').next().unwrap();
+        assert!(
+            head.split_whitespace().all(|w| w == "configuración"),
+            "cut a multibyte word"
+        );
+    }
+
+    #[test]
+    fn preview_ends_on_a_whole_word() {
+        let text = "supercalifragilistico ".repeat(60);
+        let out = super::truncate_preview(&text);
+        assert!(out.ends_with('…'));
+        let body = out.trim_end_matches('…').trim();
+        assert!(
+            body.split_whitespace()
+                .all(|w| w == "supercalifragilistico"),
+            "preview cut a word: {body:?}"
+        );
+    }
+
     fn extract_preview_on_malformed_pdf_does_not_panic() {
         // A PDF header followed by garbage: pdf-extract may Err OR panic on it.
         // extract_preview must swallow both (catch_unwind) and report "pdf_stored"
