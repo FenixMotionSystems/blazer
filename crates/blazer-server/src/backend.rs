@@ -1745,6 +1745,96 @@ mod tests {
         }
     }
 
+    /// Two providers, two models each, all resolving at once. The routing
+    /// layer is shared mutable state — one map of providers, one cache of
+    /// clients — and the failure it has to be proof against is the one that
+    /// only shows up under load: a request picking up the client another
+    /// request just built. Every task checks its own pair on every iteration,
+    /// and the whole set starts together so the resolutions actually overlap.
+    #[test]
+    fn concurrent_requests_each_keep_their_own_provider_and_model() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-concurrent.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("alpha".into());
+        // Both requested models differ from each provider's CONFIGURED one, so
+        // every resolution goes through the per-(provider, model) cache. With
+        // one of them being the configured model, that request short-circuits
+        // to the provider's own client and a cache keyed only by provider id
+        // would still look correct.
+        let mut alpha = local_provider("Alpha", "alpha-base");
+        alpha.models = vec!["alpha-base".into(), "alpha-one".into(), "alpha-two".into()];
+        let mut beta = local_provider("Beta", "beta-base");
+        beta.base_url = "http://127.0.0.1:10/v1".into();
+        beta.models = vec!["beta-base".into(), "beta-one".into(), "beta-two".into()];
+        config.providers.insert("alpha".into(), alpha);
+        config.providers.insert("beta".into(), beta);
+
+        runtime.block_on(async {
+            let manager = Arc::new(BackendManager::new(&config).unwrap());
+            let wanted = [
+                ("alpha", "alpha-one"),
+                ("alpha", "alpha-two"),
+                ("beta", "beta-one"),
+                ("beta", "beta-two"),
+            ];
+            let barrier = Arc::new(tokio::sync::Barrier::new(wanted.len()));
+
+            let mut tasks = Vec::new();
+            for (provider_id, model) in wanted {
+                let manager = Arc::clone(&manager);
+                let barrier = Arc::clone(&barrier);
+                tasks.push(tokio::spawn(async move {
+                    barrier.wait().await;
+                    let mut clients = Vec::new();
+                    for _ in 0..25 {
+                        let handle = manager
+                            .provider_handle_for(provider_id, Some(model))
+                            .await
+                            .unwrap();
+                        assert_eq!(handle.id, provider_id, "a request changed provider");
+                        assert_eq!(
+                            handle.config.model_name.as_deref(),
+                            Some(model),
+                            "a request changed model"
+                        );
+                        clients.push(handle.client);
+                    }
+                    // One client for one pair, however many times it resolved.
+                    for client in &clients[1..] {
+                        assert!(
+                            Arc::ptr_eq(&clients[0], client),
+                            "the same pair must resolve to one client"
+                        );
+                    }
+                    (provider_id, model, Arc::clone(&clients[0]))
+                }));
+            }
+
+            let mut resolved = Vec::new();
+            for task in tasks {
+                resolved.push(task.await.expect("no task panicked"));
+            }
+
+            // And no two pairs ended up sharing one.
+            for (i, (pid_a, model_a, client_a)) in resolved.iter().enumerate() {
+                for (pid_b, model_b, client_b) in resolved.iter().skip(i + 1) {
+                    assert!(
+                        !Arc::ptr_eq(client_a, client_b),
+                        "{pid_a}/{model_a} and {pid_b}/{model_b} share a client"
+                    );
+                }
+            }
+        });
+    }
+
     /// The relay resolves a bare model name to whichever provider lists it,
     /// and that path had the same hole: it rewrote the model and kept the
     /// provider's client, so asking for a model the provider lists but is not
