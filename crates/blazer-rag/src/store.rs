@@ -6,9 +6,14 @@ use arrow_schema::{DataType, Field, Schema};
 use futures::TryStreamExt;
 use lance_arrow::FixedSizeListArrayExt;
 use lancedb::connection::Connection;
-use lancedb::query::{ExecutableQuery, QueryBase};
+use lancedb::index::scalar::{FtsIndexBuilder, FullTextSearchQuery};
+use lancedb::index::Index;
+use lancedb::query::{ExecutableQuery, QueryBase, QueryExecutionOptions};
 
 use crate::Chunk;
+
+/// Column the BM25 index is built over.
+const TEXT_COL: &str = "text";
 
 /// A chunk retrieved from the vector store, including a relevance score.
 #[derive(Debug, Clone)]
@@ -199,6 +204,10 @@ impl VectorStore {
         let batch = make_batch(items, dim)?;
         table.add(vec![batch]).execute().await?;
 
+        // Keep the lexical half of the search available. Done here rather than
+        // per-query so the metadata round trip is paid once per ingest.
+        Self::ensure_text_index(&table).await;
+
         Ok(())
     }
 
@@ -244,11 +253,58 @@ impl VectorStore {
         Ok(())
     }
 
-    /// Query the vector store for the nearest chunks to a query vector.
+    /// Build the BM25 index over `text` if the table does not have one.
+    ///
+    /// Best-effort by design: a store without this index still answers, just
+    /// without the lexical half. Failing an ingest because an index could not be
+    /// built would trade a working system for a better one.
+    async fn ensure_text_index(table: &lancedb::Table) {
+        let already = table
+            .list_indices()
+            .await
+            .map(|indices| {
+                indices
+                    .iter()
+                    .any(|index| index.columns.iter().any(|c| c == TEXT_COL))
+            })
+            .unwrap_or(false);
+        if already {
+            return;
+        }
+        if let Err(e) = table
+            .create_index(&[TEXT_COL], Index::FTS(FtsIndexBuilder::default()))
+            .execute()
+            .await
+        {
+            tracing::debug!(
+                target: "blazer::rag",
+                "no full-text index for this table, lexical search disabled: {e}"
+            );
+        }
+    }
+
+    /// Retrieve the chunks most relevant to a query.
+    ///
+    /// Runs **both** halves of the search and fuses them: nearest-neighbour over
+    /// the embeddings, and BM25 over the raw text, combined by reciprocal rank
+    /// fusion. They fail in opposite directions, which is the whole point.
+    ///
+    /// Embeddings bridge vocabulary — a question about "physical devices" finds
+    /// a document that says "surfaces" — but they *dilute rare tokens*, exactly
+    /// the identifiers that carry the most signal in technical documentation.
+    /// Measured on a real corpus: a query naming `ILSpy` ranked the document
+    /// that introduces it **23rd** by vector similarity, and a document titled
+    /// with an unusual product name never surfaced at all — while a plain
+    /// substring match found both instantly. Lexical search is not a fallback
+    /// here; it is the half that handles names.
+    ///
+    /// `query_text` may be empty, and a table may predate the text index; either
+    /// way this degrades to pure vector search rather than failing.
     pub async fn query(
         &self,
         key: &IndexKey,
         query_vec: &[f32],
+        query_text: &str,
         top_k: usize,
     ) -> anyhow::Result<Vec<StoredChunk>> {
         let name = key.as_table();
@@ -259,17 +315,29 @@ impl VectorStore {
         }
         let table = db.open_table(name).execute().await?;
 
-        let results = table
-            .query()
-            .nearest_to(query_vec)?
-            .limit(top_k)
-            .execute()
-            .await?;
-
-        let batches: Vec<RecordBatch> = results.try_collect().await?;
+        let batches = if query_text.trim().is_empty() {
+            Self::vector_only(&table, query_vec, top_k).await?
+        } else {
+            match Self::hybrid(&table, query_vec, query_text, top_k).await {
+                Ok(batches) => batches,
+                Err(e) => {
+                    tracing::debug!(
+                        target: "blazer::rag",
+                        "hybrid search unavailable, falling back to vectors only: {e}"
+                    );
+                    Self::vector_only(&table, query_vec, top_k).await?
+                }
+            }
+        };
 
         let mut stored = Vec::new();
         for batch in &batches {
+            // An empty result can arrive with a projection that carries none of
+            // our columns (the hybrid path returns the reranker's schema when it
+            // has nothing to rerank). There is nothing to extract either way.
+            if batch.num_rows() == 0 {
+                continue;
+            }
             let text_col = batch
                 .column_by_name("text")
                 .and_then(|c| c.as_any().downcast_ref::<StringArray>())
@@ -282,22 +350,75 @@ impl VectorStore {
                 .column_by_name("ordinal")
                 .and_then(|c| c.as_any().downcast_ref::<UInt32Array>())
                 .ok_or_else(|| anyhow::anyhow!("missing ordinal column"))?;
-            let distance_col = batch
-                .column_by_name("_distance")
-                .and_then(|c| c.as_any().downcast_ref::<Float32Array>());
 
             for i in 0..batch.num_rows() {
                 stored.push(StoredChunk {
                     text: text_col.value(i).to_string(),
                     source: source_col.value(i).to_string(),
                     ordinal: ordinal_col.value(i) as usize,
-                    score: distance_col.map(|d| d.value(i)).unwrap_or(0.0),
+                    score: relevance_at(batch, i),
                 });
             }
         }
+        stored.truncate(top_k);
 
         Ok(stored)
     }
+
+    async fn vector_only(
+        table: &lancedb::Table,
+        query_vec: &[f32],
+        top_k: usize,
+    ) -> anyhow::Result<Vec<RecordBatch>> {
+        let results = table
+            .query()
+            .nearest_to(query_vec)?
+            .limit(top_k)
+            .execute()
+            .await?;
+        Ok(results.try_collect().await?)
+    }
+
+    async fn hybrid(
+        table: &lancedb::Table,
+        query_vec: &[f32],
+        query_text: &str,
+        top_k: usize,
+    ) -> anyhow::Result<Vec<RecordBatch>> {
+        let results = table
+            .query()
+            .full_text_search(FullTextSearchQuery::new(query_text.to_string()))
+            .nearest_to(query_vec)?
+            .limit(top_k)
+            .execute_hybrid(QueryExecutionOptions::default())
+            .await?;
+        Ok(results.try_collect().await?)
+    }
+}
+
+/// Relevance of row `i`, normalised so **higher always means more relevant**.
+///
+/// The two paths disagree on this: vector search reports `_distance`, where
+/// lower is closer, while the hybrid reranker reports a relevance score where
+/// higher wins. This value is rendered into the tool output a model reads, so
+/// letting the direction flip with the query path would be actively misleading.
+fn relevance_at(batch: &RecordBatch, i: usize) -> f32 {
+    for col in ["_relevance_score", "_score"] {
+        if let Some(values) = batch
+            .column_by_name(col)
+            .and_then(|c| c.as_any().downcast_ref::<Float32Array>())
+        {
+            return values.value(i);
+        }
+    }
+    if let Some(distance) = batch
+        .column_by_name("_distance")
+        .and_then(|c| c.as_any().downcast_ref::<Float32Array>())
+    {
+        // Monotonic and bounded to (0, 1]: keeps ordering, flips direction.
+        return 1.0 / (1.0 + distance.value(i).max(0.0));
+    }
+    0.0
 }
 
 #[cfg(test)]
@@ -409,9 +530,105 @@ mod tests {
         assert_eq!(store.list_sources(&b).await.unwrap(), vec!["b.md"]);
 
         // Identical query vector: without isolation this would return both.
-        let hits = store.query(&a, &[1.0, 0.0, 0.0, 0.0], 10).await.unwrap();
+        let hits = store
+            .query(&a, &[1.0, 0.0, 0.0, 0.0], "", 10)
+            .await
+            .unwrap();
         assert_eq!(hits.len(), 1, "leaked rows from the other project");
         assert_eq!(hits[0].text, "de A");
+    }
+
+    // ── Hybrid retrieval ─────────────────────────────────────────────────────
+
+    /// The case vectors are worst at, and the reason the lexical half exists.
+    ///
+    /// One chunk holds a rare identifier but sits far away in vector space;
+    /// another is a near-perfect vector match with no mention of it. Pure
+    /// nearest-neighbour returns the wrong one — that is exactly what happened
+    /// on a real corpus, where a query naming `ILSpy` put the document that
+    /// introduces it at rank 23.
+    #[tokio::test]
+    async fn a_rare_term_beats_a_closer_vector() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = VectorStore::open(tmp.path()).await.unwrap();
+        let key = IndexKey::knowledge("proj");
+
+        let items = vec![
+            // Far in vector space, but it is the one that names the tool.
+            (
+                make_chunk(
+                    "Los ensamblados se decompilaron con ILSpy hasta obtener el codigo",
+                    "reverse.md",
+                    0,
+                ),
+                vec![0.0, 0.0, 1.0, 0.0],
+            ),
+            // Nearly identical to the query vector, and irrelevant.
+            (
+                make_chunk(
+                    "Notas generales sobre el proyecto y su alcance",
+                    "notas.md",
+                    0,
+                ),
+                vec![1.0, 0.0, 0.0, 0.0],
+            ),
+            (
+                make_chunk("Otro documento de relleno sin relacion", "relleno.md", 0),
+                vec![0.0, 1.0, 0.0, 0.0],
+            ),
+        ];
+        store.upsert(&key, &items, 4).await.unwrap();
+
+        let query_vec = [0.98, 0.02, 0.0, 0.0];
+
+        // Vector-only (empty query text) picks the near neighbour: the bug.
+        let vector_only = store.query(&key, &query_vec, "", 1).await.unwrap();
+        assert_eq!(vector_only[0].source, "notas.md");
+
+        // With the term, the lexical half pulls the right document into the batch.
+        let hybrid = store.query(&key, &query_vec, "ILSpy", 3).await.unwrap();
+        assert!(
+            hybrid.iter().any(|c| c.source == "reverse.md"),
+            "the chunk naming the rare term never surfaced: {:?}",
+            hybrid.iter().map(|c| &c.source).collect::<Vec<_>>()
+        );
+    }
+
+    /// Whatever the path, the number shown to a model must mean the same thing.
+    /// Vector search reports a distance (lower is closer) and the hybrid
+    /// reranker reports relevance (higher wins); a flipping direction would be
+    /// worse than no score at all.
+    #[tokio::test]
+    async fn relevance_is_always_higher_is_better() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = VectorStore::open(tmp.path()).await.unwrap();
+        let key = IndexKey::knowledge("proj");
+
+        store
+            .upsert(
+                &key,
+                &[
+                    (make_chunk("cerca", "a.md", 0), vec![1.0, 0.0, 0.0, 0.0]),
+                    (make_chunk("lejos", "b.md", 0), vec![0.0, 0.0, 1.0, 0.0]),
+                ],
+                4,
+            )
+            .await
+            .unwrap();
+
+        let hits = store
+            .query(&key, &[1.0, 0.0, 0.0, 0.0], "", 2)
+            .await
+            .unwrap();
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].text, "cerca");
+        assert!(
+            hits[0].score > hits[1].score,
+            "the closer chunk must score higher: {} vs {}",
+            hits[0].score,
+            hits[1].score
+        );
+        assert!(hits.iter().all(|h| h.score > 0.0 && h.score <= 1.0));
     }
 
     /// Memory and knowledge live in the same project but must not mix in a
@@ -440,7 +657,10 @@ mod tests {
             .await
             .unwrap();
 
-        let hits = store.query(&k, &[1.0, 0.0, 0.0, 0.0], 10).await.unwrap();
+        let hits = store
+            .query(&k, &[1.0, 0.0, 0.0, 0.0], "", 10)
+            .await
+            .unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].text, "doc");
     }
@@ -497,7 +717,7 @@ mod tests {
             .unwrap();
 
         let results = store
-            .query(&IndexKey::knowledge("proj"), &[0.9, 0.1, 0.0, 0.0], 1)
+            .query(&IndexKey::knowledge("proj"), &[0.9, 0.1, 0.0, 0.0], "", 1)
             .await
             .unwrap();
         assert_eq!(results.len(), 1);
@@ -524,7 +744,7 @@ mod tests {
             .unwrap();
 
         let results = store
-            .query(&IndexKey::knowledge("proj"), &[1.0, 0.0, 0.0, 0.0], 10)
+            .query(&IndexKey::knowledge("proj"), &[1.0, 0.0, 0.0, 0.0], "", 10)
             .await
             .unwrap();
         assert_eq!(results.len(), 1);
@@ -564,7 +784,7 @@ mod tests {
         // If injection succeeds via the OR clause: safe.md would ALSO be deleted
         // (or the malformed filter would error differently).
         let results = store
-            .query(&IndexKey::knowledge("proj"), &[0.0, 1.0, 0.0, 0.0], 10)
+            .query(&IndexKey::knowledge("proj"), &[0.0, 1.0, 0.0, 0.0], "", 10)
             .await
             .unwrap();
         assert_eq!(
@@ -599,7 +819,7 @@ mod tests {
 
         // Query should only find the new chunk from a.md
         let results = store
-            .query(&IndexKey::knowledge("proj"), &[0.0, 0.0, 1.0, 0.0], 10)
+            .query(&IndexKey::knowledge("proj"), &[0.0, 0.0, 1.0, 0.0], "", 10)
             .await
             .unwrap();
         let a_results: Vec<_> = results.iter().filter(|c| c.source == "a.md").collect();

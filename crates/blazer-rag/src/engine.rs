@@ -219,7 +219,9 @@ impl RagEngine {
             .into_iter()
             .next()
             .ok_or_else(|| anyhow::anyhow!("empty embedding response"))?;
-        self.store.query(key, &vec, top_k).await
+        // The raw query goes to the store as well as its embedding: the store
+        // runs both halves of the search and fuses them (see `VectorStore::query`).
+        self.store.query(key, &vec, query, top_k).await
     }
 }
 
