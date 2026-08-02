@@ -2279,37 +2279,38 @@ impl Agent {
             None => return "sub_agent_inject: missing message".to_string(),
         };
 
-        // Delivery mode: explicit `method` beats the content heuristic. Steer
-        // rides the member's HOST channel so it cuts the in-flight generation
-        // and redirects NOW; a plain inject only lands at the next iteration
-        // boundary — which investigate-style members mid-generation never
-        // reached ("the members ignore steer" bug).
-        let message_type = match args
-            .get("method")
-            .or_else(|| args.get("type"))
-            .and_then(|v| v.as_str())
-        {
-            Some("steer") => crate::swarm_registry::MessageType::Steer,
-            Some("reminder") => crate::swarm_registry::MessageType::Reminder,
-            Some("queue") => crate::swarm_registry::MessageType::Queue,
-            _ => crate::swarm_registry::classify_message_type(&message),
+        // Delivery mode: explicit `delivery`/`method` (with `wake` override).
+        // Steer rides the member's HOST channel so it cuts the in-flight
+        // generation and redirects NOW; a plain inject only lands at the next
+        // iteration boundary — which investigate-style members mid-generation
+        // never reached ("the members ignore steer" bug). Semantics are the
+        // caller's explicit choice, never inferred from the message wording.
+        let (delivery, _wake_policy) = match crate::swarm_event::resolve_delivery_policy(
+            args.get("delivery")
+                .or_else(|| args.get("method"))
+                .or_else(|| args.get("type"))
+                .and_then(|v| v.as_str()),
+            args.get("wake").and_then(|v| v.as_str()),
+        ) {
+            Ok(pair) => pair,
+            Err(error) => return error,
         };
 
         if matches!(
-            message_type,
-            crate::swarm_registry::MessageType::Steer
-                | crate::swarm_registry::MessageType::Reminder
+            delivery,
+            crate::swarm_event::DeliveryMode::Steer
+                | crate::swarm_event::DeliveryMode::Reminder
         ) {
             if let Some(host_tx) = self.running_subagents.get_host_tx(&session_id) {
-                let host_msg = match message_type {
-                    crate::swarm_registry::MessageType::Steer => {
+                let host_msg = match delivery {
+                    crate::swarm_event::DeliveryMode::Steer => {
                         HostMessage::Steer { text: message.clone() }
                     }
                     _ => HostMessage::Reminder { text: message.clone() },
                 };
                 if host_tx.send(host_msg).is_ok() {
-                    return match message_type {
-                        crate::swarm_registry::MessageType::Steer => {
+                    return match delivery {
+                        crate::swarm_event::DeliveryMode::Steer => {
                             self.running_subagents.set_status(
                                 &session_id,
                                 crate::swarm_registry::MemberStatus::Running,
@@ -2930,67 +2931,30 @@ impl Agent {
         // event with sender identity, and its run loop incorporates it at the
         // next safe boundary. Additive with the legacy outbox during the
         // compatibility window (Tasks 5–10); the textual paths are removed in
-        // Task 18.
-        if let Err(error) = self.enqueue_typed_message_to_coordinator(&message, args.get("description"))
-        {
+        // Task 18. The explicit delivery/wake choices are honoured here too.
+        let (_delivery, wake_policy) =
+            match crate::swarm_event::resolve_delivery_policy(
+                args.get("delivery")
+                    .or_else(|| args.get("method"))
+                    .and_then(|v| v.as_str()),
+                args.get("wake").and_then(|v| v.as_str()),
+            ) {
+                Ok(pair) => pair,
+                Err(error) => return format!("swarm_message: {error}"),
+            };
+        let correlation_id = Some(uuid::Uuid::new_v4().to_string());
+        if let Err(error) = self.enqueue_typed_event_to(
+            &coordinator_id.to_string(),
+            crate::swarm_event::AgentEventKind::Message,
+            &message,
+            args.get("description").and_then(|v| v.as_str()).map(str::to_string),
+            wake_policy,
+            correlation_id,
+        ) {
             return format!("swarm_message: {error}");
         }
 
         "Message delivered to coordinator".into()
-    }
-
-    /// Enqueue a typed `Message` event into the coordinator's mailbox, with the
-    /// member's own identity as the sender. No-op for hosts that did not opt
-    /// into durable events.
-    fn enqueue_typed_message_to_coordinator(
-        &self,
-        message: &str,
-        description: Option<&serde_json::Value>,
-    ) -> Result<(), String> {
-        let Some((hub, _)) = &self.durable_events else {
-            return Ok(());
-        };
-        let Some(coordinator_id) = self.coordinator_session_id.as_deref() else {
-            return Err("no coordinator to report to".into());
-        };
-        let sender: crate::swarm_event::AgentSessionId =
-            self.session.session_id().parse().map_err(|_| {
-                "session id is not a UUID, cannot address the coordinator mailbox".to_string()
-            })?;
-        let target: crate::swarm_event::AgentSessionId =
-            coordinator_id.parse().map_err(|_| {
-                "coordinator session id is not a UUID, cannot address its mailbox".to_string()
-            })?;
-        let role = self
-            .agent_definition
-            .as_ref()
-            .map(|definition| definition.name.clone())
-            .unwrap_or_else(|| "member".to_string());
-        let event = crate::swarm_event::AgentEventEnvelope {
-            version: 1,
-            event_id: crate::swarm_event::AgentEventId::new(),
-            swarm_id: None,
-            from: crate::swarm_event::AgentEndpoint {
-                kind: crate::swarm_event::EndpointKind::Agent,
-                session_id: Some(sender),
-                display_name: Some(role.clone()),
-                role: Some(role),
-            },
-            to_session_id: target,
-            kind: crate::swarm_event::AgentEventKind::Message,
-            body: message.to_string(),
-            description: description
-                .and_then(|value| value.as_str())
-                .map(str::to_string),
-            correlation_id: None,
-            reason: None,
-            wake_policy: crate::swarm_event::WakePolicy::IfIdleStartTurn,
-            created_at: chrono::Utc::now(),
-            sequence: chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64,
-        };
-        hub.send_event(&event)
-            .map(|_| ())
-            .map_err(|error| error.to_string())
     }
 
     async fn handle_swarm_message(&self, args: &serde_json::Value) -> String {
@@ -3036,8 +3000,127 @@ impl Agent {
             .unwrap_or("")
             .to_string();
 
-        // Phase 5: auto-classify the message type.
-        let msg_type = crate::swarm_registry::classify_message_type(&message);
+        // The delivery mode is the caller's explicit choice, never an inference
+        // from the message wording: `message` wakes if idle, `reminder` never
+        // wakes, `steer` interrupts and restarts. `wake` overrides the default
+        // when supplied. Unknown values are errors.
+        let (delivery, wake_policy) = match crate::swarm_event::resolve_delivery_policy(
+            args.get("delivery")
+                .or_else(|| args.get("method"))
+                .and_then(|v| v.as_str()),
+            args.get("wake").and_then(|v| v.as_str()),
+        ) {
+            Ok(pair) => pair,
+            Err(error) => return format!("swarm_message: {error}"),
+        };
+        let correlation_id = Some(uuid::Uuid::new_v4().to_string());
+        let durable = self.durable_events.is_some();
+        let idle = matches!(
+            registry.status(&target_id),
+            Some(crate::swarm_registry::MemberStatus::Idle)
+        );
+
+        // Durable, typed delivery into the recipient's mailbox (when the host
+        // opted in). This is the authoritative delivery: it survives the
+        // recipient being mid-turn, idle, or restarted. The live channels below
+        // only wake and interrupt; they never carry the content by themselves.
+        if durable {
+            if let Err(error) = self.enqueue_typed_event_to(
+                &target_id,
+                crate::swarm_event::AgentEventKind::Message,
+                &message,
+                (!description.is_empty()).then(|| description.clone()),
+                wake_policy.clone(),
+                correlation_id.clone(),
+            ) {
+                return format!("swarm_message: {error}");
+            }
+            // Peer-to-peer: the coordinator gets a durable audit copy with
+            // sender, target, and full message. Delivery to the target does not
+            // depend on the coordinator consuming it.
+            if let Err(error) = self.enqueue_typed_audit_to_coordinator(
+                &target_id,
+                &message,
+                (!description.is_empty()).then(|| description.clone()),
+                correlation_id.clone(),
+            ) {
+                tracing::warn!(target: "blazer::swarm", %error, "peer audit event not persisted");
+            }
+        }
+
+        // Wake / interrupt behaviour around the delivery. An ordinary message
+        // never cancels work: a busy recipient drains its mailbox at the next
+        // safe boundary, and only an idle wakeable recipient gets a live wake.
+        // A steer additionally interrupts the in-flight provider call through
+        // the recipient's host channel.
+        match delivery {
+            crate::swarm_event::DeliveryMode::Steer => {
+                if idle {
+                    // An idle member has nothing to interrupt: wake it with the
+                    // steer content; its run start drains the typed event.
+                    if let Some(tx) = registry.get_inject_tx(&target_id) {
+                        if tx.send(message).is_err() {
+                            return format!("swarm_message: agent {target_id} channel closed");
+                        }
+                        registry.set_status(
+                            &target_id,
+                            crate::swarm_registry::MemberStatus::Running,
+                        );
+                        return "Steer delivered to member — it will change direction on wake".into();
+                    }
+                } else if let Some(host_tx) = registry.get_host_tx(&target_id) {
+                    let _ = host_tx.send(crate::protocol::HostMessage::Steer {
+                        text: message,
+                    });
+                    registry.set_status(
+                        &target_id,
+                        crate::swarm_registry::MemberStatus::Running,
+                    );
+                    return "Steer delivered to member — its in-flight generation is being interrupted and it will change direction now".into();
+                }
+                // No host channel (member exiting): fall through to inject.
+                if let Some(tx) = registry.get_inject_tx(&target_id) {
+                    if tx.send(message).is_err() {
+                        return format!("swarm_message: agent {target_id} channel closed");
+                    }
+                    registry.set_status(
+                        &target_id,
+                        crate::swarm_registry::MemberStatus::Running,
+                    );
+                    return "Steer delivered to member".into();
+                }
+            }
+            crate::swarm_event::DeliveryMode::Reminder => {
+                // A reminder never wakes an idle recipient. With durable
+                // events, the typed event (NeverWake) IS the reminder; a busy
+                // member incorporates it at its next safe boundary. Legacy
+                // hosts still use the host channel.
+                if durable {
+                    return "Reminder queued for member — applied without interrupting its current work".into();
+                }
+                if let Some(host_tx) = registry.get_host_tx(&target_id) {
+                    let _ = host_tx.send(crate::protocol::HostMessage::Reminder {
+                        text: message,
+                    });
+                    return "Reminder delivered to member — applied without interrupting its current work".into();
+                }
+                // Host channel gone (member exiting) — fall through to inject.
+            }
+            crate::swarm_event::DeliveryMode::Message => {
+                if matches!(wake_policy, crate::swarm_event::WakePolicy::NeverWake) {
+                    // Explicit `wake: never`: no live wake, ever. The typed
+                    // event waits for the member's next natural turn.
+                    return "Message queued for member — it will be seen at its next natural turn".into();
+                }
+                if durable && !idle {
+                    // Busy: the durable event waits; the member drains it at
+                    // its next safe boundary. No cancellation, no injection.
+                    return "Message queued for member — delivered at the next safe boundary".into();
+                }
+                // Idle (or legacy host): wake it with the message content.
+            }
+        }
+
         match registry.get_inject_tx(&target_id) {
             Some(tx) => {
                 if tx.send(message).is_err() {
@@ -3045,17 +3128,12 @@ impl Agent {
                 }
                 // A successful send wakes an Idle member for another turn.
                 registry.set_status(&target_id, crate::swarm_registry::MemberStatus::Running);
-                // Queue = do-not-close guard.
-                if matches!(msg_type, crate::swarm_registry::MessageType::Queue) {
-                    registry.mark_queued(&target_id);
-                }
             }
             None => {
                 return format!("swarm_message: no reachable swarm agent with id {target_id}");
             }
         }
 
-        let sender_id = self.session.session_id().to_string();
         // Tell the coordinator two of its members talked. For a member that is
         // coordinator_injection_tx; for the coordinator itself there is no one
         // above, so it falls back to its own channel (unchanged behaviour).
@@ -3064,18 +3142,98 @@ impl Agent {
             .as_ref()
             .or(self.parent_injection_tx.as_ref());
         if let Some(tx) = notify_tx {
-            let type_label = format!("{:?}", msg_type).to_lowercase();
+            let sender_id = self.session.session_id().to_string();
             let notification = format!(
-                "[swarm_message: {} \u{2192} {} ({})]\n{}",
+                "[swarm_message: {} \u{2192} {}]\n{}",
                 crate::char_safe_prefix(&sender_id, 8),
                 crate::char_safe_prefix(&target_id, 8),
-                type_label,
                 description
             );
             let _ = tx.send(notification);
         }
 
         "Message delivered".into()
+    }
+
+    /// Enqueue a typed event from THIS agent into the mailbox of `to_session`.
+    /// Sender identity is this agent's session; the envelope carries the
+    /// explicit wake policy and correlation id. Requires the durable host.
+    fn enqueue_typed_event_to(
+        &self,
+        to_session: &str,
+        kind: crate::swarm_event::AgentEventKind,
+        body: &str,
+        description: Option<String>,
+        wake_policy: crate::swarm_event::WakePolicy,
+        correlation_id: Option<String>,
+    ) -> Result<(), String> {
+        let Some((hub, _)) = &self.durable_events else {
+            return Ok(());
+        };
+        let sender: crate::swarm_event::AgentSessionId =
+            self.session.session_id().parse().map_err(|_| {
+                "session id is not a UUID, cannot address a mailbox".to_string()
+            })?;
+        let target: crate::swarm_event::AgentSessionId =
+            to_session.parse().map_err(|_| {
+                format!("target session id is not a UUID, cannot address its mailbox")
+            })?;
+        let role = self
+            .agent_definition
+            .as_ref()
+            .map(|definition| definition.name.clone())
+            .unwrap_or_else(|| "member".to_string());
+        let event = crate::swarm_event::AgentEventEnvelope {
+            version: 1,
+            event_id: crate::swarm_event::AgentEventId::new(),
+            swarm_id: None,
+            from: crate::swarm_event::AgentEndpoint {
+                kind: crate::swarm_event::EndpointKind::Agent,
+                session_id: Some(sender),
+                display_name: Some(role.clone()),
+                role: Some(role),
+            },
+            to_session_id: target,
+            kind,
+            body: body.to_string(),
+            description,
+            correlation_id,
+            reason: None,
+            wake_policy,
+            created_at: chrono::Utc::now(),
+            sequence: chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0) as u64,
+        };
+        hub.send_event(&event)
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    /// Enqueue the peer-to-peer audit copy for the coordinator: sender, target,
+    /// and the full message, with the same correlation id as the delivery.
+    fn enqueue_typed_audit_to_coordinator(
+        &self,
+        target_id: &str,
+        message: &str,
+        description: Option<String>,
+        correlation_id: Option<String>,
+    ) -> Result<(), String> {
+        let Some(coordinator_id) = self.coordinator_session_id.as_deref() else {
+            return Ok(()); // the coordinator itself has no coordinator above it
+        };
+        let body = format!(
+            "[peer message: {} \u{2192} {}]\n{}",
+            crate::char_safe_prefix(self.session.session_id(), 8),
+            crate::char_safe_prefix(target_id, 8),
+            message
+        );
+        self.enqueue_typed_event_to(
+            coordinator_id,
+            crate::swarm_event::AgentEventKind::Message,
+            &body,
+            description,
+            crate::swarm_event::WakePolicy::IfIdleStartTurn,
+            correlation_id,
+        )
     }
 
     /// Build the swarm-membership briefing seeded into every member BEFORE its
@@ -3326,7 +3484,8 @@ impl Agent {
                 coordinator_session_id: self.session.session_id().parse().ok(),
                 swarm_id: None,
                 ..crate::swarm_store::AgentLaunchSpec::default()
-            };            let store = crate::swarm_store::SwarmStore::new(hub.runtime_root())
+            };
+            let store = crate::swarm_store::SwarmStore::new(hub.runtime_root())
                 .expect("swarm store at the mailbox runtime root");
             let ctx = MemberTerminalContext {
                 hub: std::sync::Arc::clone(hub),
@@ -3525,8 +3684,13 @@ impl Agent {
             return format!("swarm_add: {e}");
         }
 
-        // Refresh every OTHER living member's context: inject a system reminder
-        // naming the newcomer. A successful send also wakes an Idle member.
+        // Refresh every OTHER living member's context: a typed `MembershipChanged`
+        // event (NeverWake) is enqueued for each sibling when the host opted in
+        // — idle siblings observe it at their next turn, busy ones at their next
+        // safe boundary, and NO sibling is woken by membership news. Legacy
+        // hosts keep the injected system reminder (a successful send wakes an
+        // Idle member; unchanged behaviour).
+        let durable = self.durable_events.is_some();
         let id8 = &session_id[..8.min(session_id.len())];
         let reminder = format!(
             "[system_reminder] New swarm member joined: {id8} [{agent_type}]: {} (session_id: {session_id}). Update your swarm context — you can reach them directly with swarm_message.",
@@ -3535,6 +3699,19 @@ impl Agent {
         let mut notified = 0usize;
         for m in self.running_subagents.list() {
             if m.session_id == session_id {
+                continue;
+            }
+            if durable {
+                if let Ok(()) = self.enqueue_typed_event_to(
+                    &m.session_id,
+                    crate::swarm_event::AgentEventKind::MembershipChanged,
+                    &reminder,
+                    None,
+                    crate::swarm_event::WakePolicy::NeverWake,
+                    None,
+                ) {
+                    notified += 1;
+                }
                 continue;
             }
             if let Some(tx) = self.running_subagents.get_inject_tx(&m.session_id) {

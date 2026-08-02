@@ -1600,7 +1600,7 @@ mod native_loop_tests {
     /// A scripted provider: records every ChatInput it receives and answers
     /// each call with the next pre-scripted batch of stream events.
     pub(crate) struct ScriptedProvider {
-        inputs: Mutex<Vec<ChatInput>>,
+        pub(crate) inputs: Mutex<Vec<ChatInput>>,
         scripts: Mutex<VecDeque<Vec<StreamEvent>>>,
     }
 
@@ -1610,6 +1610,12 @@ mod native_loop_tests {
                 inputs: Mutex::new(Vec::new()),
                 scripts: Mutex::new(VecDeque::from(scripts)),
             }
+        }
+
+        /// Append one script at runtime, so a test can build later turns after
+        /// it knows the session ids the model will address.
+        pub(crate) fn push_script(&self, script: Vec<StreamEvent>) {
+            self.scripts.lock().unwrap().push_back(script);
         }
     }
 
@@ -1661,15 +1667,15 @@ mod native_loop_tests {
     /// cancel token fires (recording that it did). Later calls answer
     /// "steered-result" and finish. Models a long in-flight generation — the
     /// thing a steer or a hard-stop must be able to abort.
-    struct StallingProvider {
-        inputs: Mutex<Vec<ChatInput>>,
-        calls: std::sync::atomic::AtomicUsize,
-        streaming: Arc<std::sync::atomic::AtomicBool>,
-        cancel_seen: Arc<std::sync::atomic::AtomicBool>,
+    pub(crate) struct StallingProvider {
+        pub(crate) inputs: Mutex<Vec<ChatInput>>,
+        pub(crate) calls: std::sync::atomic::AtomicUsize,
+        pub(crate) streaming: Arc<std::sync::atomic::AtomicBool>,
+        pub(crate) cancel_seen: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl StallingProvider {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self {
                 inputs: Mutex::new(Vec::new()),
                 calls: std::sync::atomic::AtomicUsize::new(0),
@@ -1745,7 +1751,7 @@ mod native_loop_tests {
         }
     }
 
-    async fn wait_until(flag: &std::sync::atomic::AtomicBool, what: &str) {
+    pub(crate) async fn wait_until(flag: &std::sync::atomic::AtomicBool, what: &str) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
         while !flag.load(std::sync::atomic::Ordering::SeqCst) {
             assert!(
@@ -3757,4 +3763,557 @@ mod swarm_completion_delivery_tests {
 
         assert_eq!(hub.pending_for_session(&coordinator_sid).unwrap(), 0);
     }
+}
+
+// =============================================================================
+// Task 6: explicit delivery policy. Delivery/wake are the caller's choice
+// (`message|reminder|steer`, `wake: auto|never|if_idle|always`), persisted into
+// the recipient's mailbox; ordinary messages never cancel a busy recipient,
+// reminders never wake, and membership news never wakes.
+// =============================================================================
+#[cfg(test)]
+mod message_delivery_tests {
+    use super::*;
+    use blazer_common::llm::{ChatInput, LlmHealth, StreamEvent};
+    use crate::agent::run_loop::native_loop_tests::{
+        done, wait_until, ScriptedProvider, StallingProvider,
+    };
+    use crate::swarm_event::{
+        AgentEventKind, AgentLifecycleStatus, AgentSessionId, EndpointKind, WakePolicy,
+    };
+    use crate::test_support::blazer_home_guard;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::time::Duration;
+
+    fn coordinator(
+        sessions: &std::path::Path,
+        runtime: &std::path::Path,
+        provider: Arc<dyn LlmProvider>,
+    ) -> (Agent, Arc<MailboxHub>, AgentSessionId) {
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let coordinator_sid = uuid::Uuid::new_v4().to_string();
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(sessions.to_path_buf())
+            .session_id(coordinator_sid.clone())
+            .workspace_dir(sessions.to_path_buf())
+            .permission_mode(PermissionMode::Swarm)
+            .durable_event_root(runtime.to_path_buf())
+            .build(event_tx)
+            .expect("coordinator builds");
+        agent.swarm_context = Some(crate::swarm::SwarmContext {
+            coordinator_session_id: coordinator_sid.clone(),
+            members: Vec::new(),
+        });
+        let hub = MailboxHub::for_root(runtime).unwrap();
+        (
+            agent,
+            hub,
+            coordinator_sid.parse().expect("uuid coordinator id"),
+        )
+    }
+
+    async fn spawn_one(agent: &mut Agent, objective: &str) -> String {
+        let result = agent
+            .handle_swarm_spawn(&serde_json::json!({
+                "members": [
+                    {"objective": objective, "agent_type": "execute", "description": "A"}
+                ]
+            }))
+            .await;
+        serde_json::from_str::<serde_json::Value>(&result).expect("spawn returns json")
+            ["spawned"][0]["session_id"]
+            .as_str()
+            .expect("spawned session id")
+            .to_string()
+    }
+
+    async fn wait_for_completion_notification(agent: &mut Agent) {
+        let rx = agent
+            .tool_injection_rx
+            .as_mut()
+            .expect("tool injection channel");
+        // A completion notification is `[swarm member <id> completed]` /
+        // `[subagent <id> completed]`. The legacy peer-audit line the
+        // coordinator sends to its own channel (`[swarm_message: ...]`) is
+        // noise for wake purposes — skip it.
+        loop {
+            let msg = tokio::time::timeout(Duration::from_secs(15), rx.recv())
+                .await
+                .expect("member completion notification arrives")
+                .expect("channel open");
+            if msg.contains("completed]") {
+                return;
+            }
+        }
+    }
+
+    async fn wait_for_pending(hub: &MailboxHub, session: &AgentSessionId, count: usize) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while hub.pending_for_session(session).unwrap() < count {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {count} pending events"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// An ordinary message to a BUSY member is queued durably and never
+    /// cancels the provider call in flight. The member drains it at its next
+    /// safe boundary — the follow-up turn is scheduled, not the current one cut.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_message_to_a_busy_member_is_queued_without_cancelling_it() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let stalling = Arc::new(StallingProvider::new());
+        let cancel_seen = Arc::clone(&stalling.cancel_seen);
+        let (mut agent, hub, _coordinator_sid) =
+            coordinator(sessions.path(), runtime.path(), stalling.clone());
+        let sid = spawn_one(&mut agent, "investigate the whole repo").await;
+        let member: AgentSessionId = sid.parse().unwrap();
+
+        // The member is mid-generation (first token streamed, stream open).
+        wait_until(&stalling.streaming, "the member's first generation to start").await;
+
+        let result = agent
+            .handle_swarm_message(&serde_json::json!({
+                "target_session_id": sid,
+                "message": "new information while you work",
+                "description": "queued note",
+                "delivery": "message",
+            }))
+            .await;
+        assert!(
+            result.contains("queued"),
+            "a busy recipient must be told the message waits: {result}"
+        );
+
+        // The in-flight provider call was NOT cancelled by ordinary delivery.
+        assert!(
+            !cancel_seen.load(std::sync::atomic::Ordering::SeqCst),
+            "an ordinary message must never cancel a busy member's generation"
+        );
+        // The event is durable and waiting at the recipient's mailbox.
+        assert_eq!(hub.pending_for_session(&member).unwrap(), 1);
+        let claim = hub.claim_next(&member).unwrap().unwrap();
+        assert_eq!(claim.event().kind, AgentEventKind::Message);
+        assert_eq!(claim.event().body, "new information while you work");
+        assert_eq!(claim.event().wake_policy, WakePolicy::IfIdleStartTurn);
+        assert_eq!(
+            claim.event().from.kind,
+            EndpointKind::Agent,
+            "sender identity is structured, never inferred from text"
+        );
+        hub.ack(&member, &claim).unwrap();
+
+        // Clean up: close the member so its stalled call aborts and its
+        // live-idle loop exits.
+        agent.running_subagents.close(&sid);
+    }
+
+    /// A message to an IDLE member wakes it, and the durable event arrives
+    /// even after the sender (the coordinator here) has long since become
+    /// idle itself. The member's run start drains the mailbox exactly once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_message_to_an_idle_member_wakes_it_and_arrives_exactly_once() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            // Member turn 1: finishes and goes idle.
+            vec![
+                StreamEvent::Token {
+                    content: "first turn".into(),
+                },
+                done(),
+            ],
+            // Member turn 2 (woken by the message).
+            vec![
+                StreamEvent::Token {
+                    content: "second turn".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (mut agent, hub, _coordinator_sid) =
+            coordinator(sessions.path(), runtime.path(), provider.clone());
+        let sid = spawn_one(&mut agent, "do the work").await;
+        let member: AgentSessionId = sid.parse().unwrap();
+        wait_for_completion_notification(&mut agent).await;
+        assert_eq!(
+            agent.running_subagents.status(&sid),
+            Some(crate::swarm_registry::MemberStatus::Idle)
+        );
+
+        let result = agent
+            .handle_swarm_message(&serde_json::json!({
+                "target_session_id": sid,
+                "message": "follow-up task",
+                "description": "next assignment",
+            }))
+            .await;
+        assert!(result.contains("delivered"), "idle member wakes: {result}");
+
+        // The member woke (its turn 2 ran) and incorporated the event.
+        wait_for_completion_notification(&mut agent).await;
+        wait_for_pending(&hub, &member, 0).await;
+        assert_eq!(hub.pending_for_session(&member).unwrap(), 0);
+        {
+            let inputs = provider.inputs.lock().unwrap();
+            for (i, input) in inputs.iter().enumerate() {
+                eprintln!("INPUT {i}: {:?}", input.messages.iter().map(|m| m.content.clone()).collect::<Vec<_>>());
+            }
+        }
+        eprintln!("STATUS: {:?}", agent.running_subagents.status(&sid));
+        eprintln!("PENDING: {}", hub.pending_for_session(&member).unwrap());
+        let inputs = provider.inputs.lock().unwrap();
+        assert_eq!(inputs.len(), 2, "idle member was woken for turn 2");
+        assert!(
+            inputs[1]
+                .messages
+                .iter()
+                .any(|m| m.content.contains("follow-up task")),
+            "turn 2 must carry the message content"
+        );
+        drop(inputs);
+
+        agent.running_subagents.close(&sid);
+    }
+
+    /// A steer cancels the in-flight generation and restarts the member turn,
+    /// and the interruption is recorded as a typed `InterruptAndRestart` event.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_steer_interrupts_a_busy_member_and_records_the_restart() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let stalling = Arc::new(StallingProvider::new());
+        let cancel_seen = Arc::clone(&stalling.cancel_seen);
+        let (mut agent, hub, _coordinator_sid) =
+            coordinator(sessions.path(), runtime.path(), stalling.clone());
+        let sid = spawn_one(&mut agent, "read everything").await;
+        let member: AgentSessionId = sid.parse().unwrap();
+        wait_until(&stalling.streaming, "the member's first generation to start").await;
+
+        let result = agent
+            .handle_swarm_message(&serde_json::json!({
+                "target_session_id": sid,
+                "message": "different direction now",
+                "delivery": "steer",
+            }))
+            .await;
+        assert!(result.contains("interrupted"), "steer interrupts: {result}");
+
+        wait_until(&cancel_seen, "the steer to abort the in-flight call").await;
+        // The steered member continues its turn and drains the typed steer
+        // event at its next boundary; the interruption must not be lost.
+        wait_for_completion_notification(&mut agent).await;
+        // Close first: an assertion failure must never leave the member's
+        // live-idle loop holding the test runtime hostage.
+        agent.running_subagents.close(&sid);
+
+        assert_eq!(
+            hub.pending_for_session(&member).unwrap(),
+            0,
+            "the steer event was incorporated, not left queued"
+        );
+        let inputs = stalling.inputs.lock().unwrap();
+        let steered = inputs[1]
+            .messages
+            .iter()
+            .any(|m| m.content.contains("different direction now"));
+        assert!(steered, "the redirected turn must carry the steer content");
+        drop(inputs);
+
+        // The typed event is in the member's transcript, not in the mailbox.
+        let subagent_dir = crate::session::blazer_dir().join("sessions").join("subagent");
+        let store = crate::session::SessionStore::new_in_dir(&subagent_dir, &sid).unwrap();
+        let entries = store.load().unwrap();
+        assert!(
+            entries.iter().any(|entry| matches!(
+                entry,
+                crate::session::SessionEntry::AgentEvent { event, .. }
+                    if event.body == "different direction now"
+                        && event.wake_policy == WakePolicy::InterruptAndRestart
+            )),
+            "the typed steer event must be in the member's session history"
+        );
+    }
+
+    /// A reminder never wakes an idle member; the typed event (NeverWake)
+    /// waits in the mailbox until the member's next natural turn.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_reminder_never_wakes_an_idle_member() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: "only turn".into(),
+            },
+            done(),
+        ]]));
+        let (mut agent, hub, _coordinator_sid) =
+            coordinator(sessions.path(), runtime.path(), provider.clone());
+        let sid = spawn_one(&mut agent, "one shot").await;
+        let member: AgentSessionId = sid.parse().unwrap();
+        wait_for_completion_notification(&mut agent).await;
+        assert_eq!(
+            agent.running_subagents.status(&sid),
+            Some(crate::swarm_registry::MemberStatus::Idle)
+        );
+
+        let result = agent
+            .handle_swarm_message(&serde_json::json!({
+                "target_session_id": sid,
+                "message": "when you get a chance, check X",
+                "delivery": "reminder",
+            }))
+            .await;
+        assert!(
+            !result.contains("wake"),
+            "a reminder must not claim a wake: {result}"
+        );
+
+        // Still idle, still one provider call — the reminder did not wake it.
+        assert_eq!(
+            agent.running_subagents.status(&sid),
+            Some(crate::swarm_registry::MemberStatus::Idle)
+        );
+        assert_eq!(provider.inputs.lock().unwrap().len(), 1);
+        assert_eq!(hub.pending_for_session(&member).unwrap(), 1);
+        let claim = hub.claim_next(&member).unwrap().unwrap();
+        assert_eq!(claim.event().wake_policy, WakePolicy::NeverWake);
+        assert_eq!(claim.event().body, "when you get a chance, check X");
+        hub.ack(&member, &claim).unwrap();
+
+        agent.running_subagents.close(&sid);
+    }
+
+    /// `swarm_add` enqueues `MembershipChanged` with `NeverWake` for existing
+    /// siblings: membership news reaches the transcript, but an idle sibling is
+    /// not woken just to read it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn swarm_add_membership_news_does_not_wake_idle_siblings() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            // Member A turn 1.
+            vec![
+                StreamEvent::Token {
+                    content: "A done".into(),
+                },
+                done(),
+            ],
+            // Member B turn 1 (swarm_add).
+            vec![
+                StreamEvent::Token {
+                    content: "B done".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (mut agent, hub, _coordinator_sid) =
+            coordinator(sessions.path(), runtime.path(), provider.clone());
+        let sid_a = spawn_one(&mut agent, "first member").await;
+        let member_a: AgentSessionId = sid_a.parse().unwrap();
+        wait_for_completion_notification(&mut agent).await;
+        assert_eq!(
+            agent.running_subagents.status(&sid_a),
+            Some(crate::swarm_registry::MemberStatus::Idle)
+        );
+
+        let result = agent
+            .handle_swarm_add(&serde_json::json!({
+                "objective": "late joiner",
+                "agent_type": "execute",
+                "description": "B"
+            }))
+            .await;
+        assert!(result.contains("\"session_id\""), "swarm_add succeeded: {result}");
+        let sid_b = serde_json::from_str::<serde_json::Value>(&result).unwrap()["session_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // B runs its own first turn; give it a moment, then check A.
+        wait_for_completion_notification(&mut agent).await;
+
+        // A was NOT woken: still idle, still one provider call. But the news
+        // reached its mailbox with NeverWake.
+        assert_eq!(
+            agent.running_subagents.status(&sid_a),
+            Some(crate::swarm_registry::MemberStatus::Idle)
+        );
+        assert_eq!(
+            agent.running_subagents.status(&sid_b),
+            Some(crate::swarm_registry::MemberStatus::Idle)
+        );
+        assert_eq!(provider.inputs.lock().unwrap().len(), 2);
+        assert_eq!(hub.pending_for_session(&member_a).unwrap(), 1);
+        let claim = hub.claim_next(&member_a).unwrap().unwrap();
+        assert_eq!(claim.event().kind, AgentEventKind::MembershipChanged);
+        assert_eq!(claim.event().wake_policy, WakePolicy::NeverWake);
+        assert!(claim.event().body.contains(&sid_b[..8.min(sid_b.len())]));
+        hub.ack(&member_a, &claim).unwrap();
+
+        agent.running_subagents.close(&sid_a);
+        agent.running_subagents.close(&sid_b);
+    }
+
+    /// A peer message sent by a MEMBER is durable in the target's mailbox and
+    /// audited to the coordinator with the same correlation id. It survives
+    /// the sender going idle and is still incorporated by the target at its
+    /// next turn — the wake does not depend on the sender. Deterministic: the
+    /// peer message is sent with `wake: never`, inspected and handed back,
+    /// then a normal message wakes the target, whose run start drains both
+    /// events exactly once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_peer_message_survives_the_sender_going_idle() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![]));
+        let (mut agent, hub, coordinator_sid) =
+            coordinator(sessions.path(), runtime.path(), provider.clone());
+
+        // Spawn B first and let it finish (idle, reachable).
+        provider.push_script(vec![
+            StreamEvent::Token {
+                content: "B ready".into(),
+            },
+            done(),
+        ]);
+        let sid_b = spawn_one(&mut agent, "receiver").await;
+        let member_b: AgentSessionId = sid_b.parse().unwrap();
+        wait_for_completion_notification(&mut agent).await;
+
+        // Spawn A; its first turn sends the peer message to B (wake: never),
+        // then finishes with its report.
+        provider.push_script(vec![
+            StreamEvent::Token {
+                content: format!(
+                    "<tool_call>{}</tool_call>",
+                    serde_json::json!({
+                        "name": "swarm_message",
+                        "arguments": {
+                            "target_session_id": sid_b,
+                            "message": "handoff from A",
+                            "description": "handoff",
+                            "wake": "never"
+                        }
+                    })
+                ),
+            },
+            done(),
+        ]);
+        provider.push_script(vec![
+            StreamEvent::Token {
+                content: "A done".into(),
+            },
+            done(),
+        ]);
+        let sid_a = spawn_one(&mut agent, "sender").await;
+        wait_for_completion_notification(&mut agent).await;
+
+        // The target's mailbox holds the durable peer message, with the
+        // sender's identity in structured metadata.
+        assert_eq!(hub.pending_for_session(&member_b).unwrap(), 1);
+        let delivery = hub.claim_next(&member_b).unwrap().unwrap();
+        assert_eq!(delivery.event().kind, AgentEventKind::Message);
+        assert_eq!(delivery.event().body, "handoff from A");
+        assert_eq!(delivery.event().from.kind, EndpointKind::Agent);
+        assert_eq!(
+            delivery
+                .event()
+                .from
+                .session_id
+                .as_ref()
+                .expect("sender id")
+                .to_string(),
+            sid_a
+        );
+        assert_eq!(delivery.event().wake_policy, WakePolicy::NeverWake);
+        let correlation = delivery.event().correlation_id.clone().expect("correlation id");
+        // Hand it back: the target must still incorporate it at its next turn.
+        hub.nack(&member_b, &delivery).unwrap();
+
+        // The coordinator holds the audit copy with the same correlation id.
+        // (It may also hold member completions; find the audit by id.)
+        wait_for_pending(&hub, &coordinator_sid, 1).await;
+        let mut audit_found = None;
+        while let Some(claim) = hub.claim_next(&coordinator_sid).unwrap() {
+            if claim.event().correlation_id.as_deref() == Some(correlation.as_str()) {
+                audit_found = Some(claim);
+            } else {
+                hub.ack(&coordinator_sid, &claim).unwrap();
+            }
+        }
+        let audit = audit_found.expect("the coordinator's audit copy");
+        assert_eq!(audit.event().kind, AgentEventKind::Message);
+        assert!(audit.event().body.contains("handoff from A"));
+        hub.ack(&coordinator_sid, &audit).unwrap();
+
+        // B was never woken by the peer message itself: still idle, and the
+        // provider saw only B turn 1 + A turn 1 + A turn 2 (3 calls).
+        assert_eq!(
+            agent.running_subagents.status(&sid_b),
+            Some(crate::swarm_registry::MemberStatus::Idle)
+        );
+        assert_eq!(
+            provider.inputs.lock().unwrap().len(),
+            3,
+            "B:1 turn + A:2 turns; the peer message must not have woken B"
+        );
+
+        // A normal message wakes B; its run start drains the queued peer event
+        // and the new one, incorporating the handoff exactly once.
+        provider.push_script(vec![
+            StreamEvent::Token {
+                content: "B got it".into(),
+            },
+            done(),
+        ]);
+        let result = agent
+            .handle_swarm_message(&serde_json::json!({
+                "target_session_id": sid_b,
+                "message": "now follow up",
+            }))
+            .await;
+        assert!(result.contains("delivered"), "idle member wakes: {result}");
+        wait_for_completion_notification(&mut agent).await;
+        wait_for_pending(&hub, &member_b, 0).await;
+        assert_eq!(hub.pending_for_session(&member_b).unwrap(), 0);
+        let inputs = provider.inputs.lock().unwrap();
+        assert_eq!(inputs.len(), 4, "B turn 1 + A turn 1 + A turn 2 + B turn 2");
+        assert!(
+            inputs[3]
+                .messages
+                .iter()
+                .any(|m| m.content.contains("handoff from A")),
+            "B's woken turn must carry the typed peer message"
+        );
+        assert!(
+            inputs[3]
+                .messages
+                .iter()
+                .any(|m| m.content.contains("now follow up")),
+            "B's woken turn must carry the waking message too"
+        );
+        drop(inputs);
+
+        agent.running_subagents.close(&sid_a);
+        agent.running_subagents.close(&sid_b);
+    }
+
 }

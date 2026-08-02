@@ -25,42 +25,6 @@ use tokio_util::sync::CancellationToken;
 /// Auto-detected message type for user→member messaging.
 /// Maps to Codex's Interrupt/Steer/Queue but keeps blazer's names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MessageType {
-    /// Abrupt turn — change direction NOW (cuts the loop).
-    Steer,
-    /// Gentle correction — changes the outcome without a hard turn.
-    Reminder,
-    /// Extra task appended AFTER the current work.
-    Queue,
-}
-
-/// Auto-flag the message type based on content heuristics.
-pub fn classify_message_type(text: &str) -> MessageType {
-    let lower = text.to_lowercase();
-    if lower.contains("wrong")
-        || lower.contains("mistake")
-        || lower.contains("error")
-        || lower.contains("must be")
-        || lower.contains("stop")
-        || lower.starts_with("you're")
-        || lower.starts_with("you are")
-        || lower.starts_with("no,")
-        || lower.starts_with("no!")
-    {
-        MessageType::Steer
-    } else if lower.contains("when you finish")
-        || lower.contains("also ")
-        || lower.contains("after that")
-        || lower.contains("additionally")
-        || lower.contains("queue")
-    {
-        MessageType::Queue
-    } else {
-        MessageType::Reminder
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MemberStatus {
     Spawning,
     Running,
@@ -718,13 +682,6 @@ mod tests {
     }
 
     #[test]
-    fn classify_swarm_message_types() {
-        assert_eq!(classify_message_type("You're wrong: the button must be red"), MessageType::Steer);
-        assert_eq!(classify_message_type("Not pure blue, a pastel one"), MessageType::Reminder);
-        assert_eq!(classify_message_type("When you finish, also research X"), MessageType::Queue);
-        assert_eq!(classify_message_type("hello there"), MessageType::Reminder); // default
-    }
-
     // ── Phase 3 small fix: unique-prefix id resolution ──
 
     #[test]

@@ -167,6 +167,77 @@ string_enum!(WakePolicy {
     InterruptAndRestart => "interrupt_and_restart",
 });
 
+/// Explicit delivery mode chosen by the caller of a message tool. Semantics
+/// are never inferred from message wording: the same text in two modes keeps
+/// the caller's chosen behaviour.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum DeliveryMode {
+    /// Safe-boundary delivery; wake an idle recipient.
+    Message,
+    /// Safe-boundary delivery; never wake an idle recipient.
+    Reminder,
+    /// Cleanly cancel the recipient's current provider call and restart.
+    Steer,
+}
+
+impl DeliveryMode {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Message => "message",
+            Self::Reminder => "reminder",
+            Self::Steer => "steer",
+        }
+    }
+
+    pub fn default_wake_policy(&self) -> WakePolicy {
+        match self {
+            Self::Message => WakePolicy::IfIdleStartTurn,
+            Self::Reminder => WakePolicy::NeverWake,
+            Self::Steer => WakePolicy::InterruptAndRestart,
+        }
+    }
+}
+
+impl fmt::Display for DeliveryMode {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+/// Resolve the explicit `delivery`/`wake` choices from a tool call. Unknown
+/// values are errors — there is deliberately no content heuristic here.
+///
+/// Defaults follow the contract: an ordinary message wakes if idle, a reminder
+/// never wakes, a steer interrupts and restarts. `wake` overrides the default
+/// when the caller is allowed to choose it.
+pub fn resolve_delivery_policy(
+    delivery: Option<&str>,
+    wake: Option<&str>,
+) -> Result<(DeliveryMode, WakePolicy), String> {
+    let mode = match delivery.map(str::trim).filter(|value| !value.is_empty()) {
+        None | Some("message") | Some("queue") => DeliveryMode::Message,
+        Some("reminder") => DeliveryMode::Reminder,
+        Some("steer") => DeliveryMode::Steer,
+        Some(other) => {
+            return Err(format!(
+                "unknown delivery mode '{other}' (message|reminder|steer)"
+            ))
+        }
+    };
+    let policy = match wake.map(str::trim).filter(|value| !value.is_empty()) {
+        None | Some("auto") => mode.default_wake_policy(),
+        Some("never") => WakePolicy::NeverWake,
+        Some("if_idle") => WakePolicy::IfIdleStartTurn,
+        Some("always") => WakePolicy::InterruptAndRestart,
+        Some(other) => {
+            return Err(format!(
+                "unknown wake policy '{other}' (auto|never|if_idle|always)"
+            ))
+        }
+    };
+    Ok((mode, policy))
+}
+
 string_enum!(AgentLifecycleStatus {
     Spawning => "spawning",
     Running => "running",
@@ -440,6 +511,72 @@ mod tests {
         preserves_unknown_wire_value!(WakePolicy, "future_wake");
         preserves_unknown_wire_value!(AgentLifecycleStatus, "future_status");
         preserves_unknown_wire_value!(AgentStopCode, "future_stop_code");
+    }
+
+    #[test]
+    fn delivery_mode_defaults_follow_the_explicit_contract() {
+        assert_eq!(
+            resolve_delivery_policy(None, None).unwrap(),
+            (DeliveryMode::Message, WakePolicy::IfIdleStartTurn)
+        );
+        assert_eq!(
+            resolve_delivery_policy(Some("message"), None).unwrap(),
+            (DeliveryMode::Message, WakePolicy::IfIdleStartTurn)
+        );
+        assert_eq!(
+            resolve_delivery_policy(Some("reminder"), None).unwrap(),
+            (DeliveryMode::Reminder, WakePolicy::NeverWake)
+        );
+        assert_eq!(
+            resolve_delivery_policy(Some("steer"), None).unwrap(),
+            (DeliveryMode::Steer, WakePolicy::InterruptAndRestart)
+        );
+        // The legacy `queue` name is a message alias, never a separate mode.
+        assert_eq!(
+            resolve_delivery_policy(Some("queue"), None).unwrap(),
+            (DeliveryMode::Message, WakePolicy::IfIdleStartTurn)
+        );
+    }
+
+    #[test]
+    fn an_explicit_wake_choice_overrides_the_mode_default() {
+        assert_eq!(
+            resolve_delivery_policy(Some("message"), Some("never")).unwrap(),
+            (DeliveryMode::Message, WakePolicy::NeverWake)
+        );
+        assert_eq!(
+            resolve_delivery_policy(Some("reminder"), Some("if_idle")).unwrap(),
+            (DeliveryMode::Reminder, WakePolicy::IfIdleStartTurn)
+        );
+        assert_eq!(
+            resolve_delivery_policy(Some("message"), Some("always")).unwrap(),
+            (DeliveryMode::Message, WakePolicy::InterruptAndRestart)
+        );
+        assert_eq!(
+            resolve_delivery_policy(None, Some("auto")).unwrap(),
+            (DeliveryMode::Message, WakePolicy::IfIdleStartTurn)
+        );
+    }
+
+    #[test]
+    fn the_same_text_in_two_explicit_modes_keeps_the_callers_choice() {
+        // "stop" is a steer only when the caller SAYS so; as a reminder it
+        // queues without interrupting, and as a message it wakes if idle.
+        let (_reminder_mode, reminder_wake) =
+            resolve_delivery_policy(Some("reminder"), None).unwrap();
+        let (_message_mode, message_wake) =
+            resolve_delivery_policy(Some("message"), None).unwrap();
+        let (_steer_mode, steer_wake) = resolve_delivery_policy(Some("steer"), None).unwrap();
+        assert_eq!(reminder_wake, WakePolicy::NeverWake);
+        assert_eq!(message_wake, WakePolicy::IfIdleStartTurn);
+        assert_eq!(steer_wake, WakePolicy::InterruptAndRestart);
+    }
+
+    #[test]
+    fn unknown_delivery_and_wake_values_are_errors_not_heuristics() {
+        assert!(resolve_delivery_policy(Some("urgent"), None).is_err());
+        assert!(resolve_delivery_policy(None, Some("sometimes")).is_err());
+        assert!(resolve_delivery_policy(Some("steer"), Some("urgent")).is_err());
     }
 
     #[test]

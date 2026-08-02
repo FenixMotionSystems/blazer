@@ -1392,8 +1392,13 @@ impl ToolType {
                     },
                     "method": {
                         "type": "string",
-                        "enum": ["queue", "steer", "reminder"],
-                        "description": "queue: deliver at the next iteration boundary (appends to current work). steer: INTERRUPT the in-flight generation and redirect the agent now. reminder: gentle correction applied without interrupting. Omitted: auto-detected from the message content."
+                        "enum": ["message", "reminder", "steer"],
+                        "description": "message: deliver at the next safe boundary and wake an idle agent (default). reminder: deliver at the next safe boundary without waking an idle agent. steer: INTERRUPT the in-flight generation and redirect the agent now. The choice is explicit — content wording never selects the mode."
+                    },
+                    "wake": {
+                        "type": "string",
+                        "enum": ["auto", "never", "if_idle", "always"],
+                        "description": "Override the wake policy: auto (default of the delivery mode), never, if_idle, always (interrupt and restart)."
                     }
                 },
                 "required": ["session_id", "message"]
@@ -1520,6 +1525,16 @@ impl ToolType {
                     "description": {
                         "type": "string",
                         "description": "Brief human-readable reason shown to the coordinator."
+                    },
+                    "delivery": {
+                        "type": "string",
+                        "enum": ["message", "reminder", "steer"],
+                        "description": "message: safe-boundary delivery that wakes an idle recipient (default). reminder: safe-boundary delivery that NEVER wakes an idle recipient. steer: cancels the recipient's in-flight generation and restarts its turn. The choice is explicit — content wording never selects the mode."
+                    },
+                    "wake": {
+                        "type": "string",
+                        "enum": ["auto", "never", "if_idle", "always"],
+                        "description": "Override the wake policy: auto (default of the delivery mode), never, if_idle, always (interrupt and restart)."
                     }
                 },
                 "required": ["target_session_id", "message", "description"]
@@ -2862,7 +2877,7 @@ impl ToolType {
             Self::WebSearch => "query: str, max_results?: int",
             Self::ImageAnalysis => "prompt: str, file_id?: str",
            Self::SubAgent => "type: str, task: str, mode: str, profile?: str, context?: str",
-            Self::SubAgentInject => "session_id: str, message: str, method?: str",
+            Self::SubAgentInject => "session_id: str, message: str, method?: message|reminder|steer, wake?: auto|never|if_idle|always",
             Self::SubAgentResume => "session_id: str, task: str, description?: str",
             Self::Lsp => "action: str, path: str, line?: int",
             Self::AskUser => "question: str, options?: [str] (use ['none'] for freeform-only)",
@@ -2926,7 +2941,7 @@ impl ToolType {
             Self::KnowledgeRead => "name: str",
             Self::SwarmSpawn => "members: [{objective: str, workspace?: str, agent_type?: str, profile?: str, description: str}] (min 1)",
             Self::SwarmAdd => "objective: str, workspace?: str, agent_type?: str, profile?: str, description: str",
-            Self::SwarmMessage => "target_session_id: str, message: str, description: str",
+            Self::SwarmMessage => "target_session_id: str, message: str, description: str, delivery?: message|reminder|steer, wake?: auto|never|if_idle|always",
             Self::SwarmClose => "session_id: str (or \"all\" to hard-stop the WHOLE swarm)",
             Self::SwarmList => "(no params)",
             Self::SwitchMode => "mode: str, reason: str",
@@ -2959,7 +2974,7 @@ impl ToolType {
             Self::WebSearch => "query: str, max_results?: int",
             Self::ImageAnalysis => "prompt: str, file_id?: str, image_path?: str",
           Self::SubAgent => "type: plan|investigate|explore|review|execute, task: str, mode: blocking|async, profile?: str, context?: str",
-            Self::SubAgentInject => "session_id: str, message: str, method?: queue|steer|reminder (steer interrupts the in-flight generation)",
+            Self::SubAgentInject => "session_id: str, message: str, method?: message|reminder|steer (steer interrupts the in-flight generation), wake?: auto|never|if_idle|always",
             Self::SubAgentResume => "session_id: str (closed session, see swarm_list), task: str, description?: str",
             Self::Lsp => "action: str, path: str, line?: int, column?: int",
             Self::AskUser => "question: str, options?: [str], allow_freeform?: bool (typed input is always available; use ['none'] for freeform-only)",
@@ -3025,7 +3040,7 @@ impl ToolType {
             Self::KnowledgeRead => "name: str",
             Self::SwarmSpawn => "members: [{objective: str, workspace?: str, agent_type?: plan|investigate|execute|review|explore, profile?: str, description: str}] — spawn the FULL team in one call",
             Self::SwarmAdd => "objective: str, workspace?: str, agent_type?: plan|investigate|execute|review|explore, profile?: str, description: str",
-            Self::SwarmMessage => "target_session_id: str, message: str, description: str",
+            Self::SwarmMessage => "target_session_id: str, message: str, description: str, delivery?: message|reminder|steer, wake?: auto|never|if_idle|always",
             Self::SwarmClose => "session_id: str (or \"all\" to hard-stop the WHOLE swarm)",
             Self::SwarmList => "(no params)",
             Self::SwitchMode => "mode: plan|swarm|accept_edits, reason: str",
@@ -3374,6 +3389,54 @@ mod tests {
         ] {
             assert!(item_props.contains_key(key), "member missing '{key}'");
         }
+    }
+
+    #[test]
+    fn swarm_schema_swarm_message_advertises_explicit_delivery_and_wake() {
+        let schema = ToolType::SwarmMessage.parameters_schema();
+        let props = schema["properties"].as_object().unwrap();
+        let delivery = props
+            .get("delivery")
+            .expect("swarm_message schema must have a 'delivery' field");
+        assert_eq!(
+            delivery["enum"],
+            serde_json::json!(["message", "reminder", "steer"])
+        );
+        let wake = props
+            .get("wake")
+            .expect("swarm_message schema must have a 'wake' field");
+        assert_eq!(
+            wake["enum"],
+            serde_json::json!(["auto", "never", "if_idle", "always"])
+        );
+        assert!(
+            ToolType::SwarmMessage
+                .prompt_description()
+                .contains("delivery?: message|reminder|steer"),
+            "the model-facing shorthand must advertise explicit delivery"
+        );
+    }
+
+    #[test]
+    fn swarm_schema_sub_agent_inject_has_explicit_delivery_and_wake() {
+        let schema = ToolType::SubAgentInject.parameters_schema();
+        let props = schema["properties"].as_object().unwrap();
+        let method = props
+            .get("method")
+            .expect("sub_agent_inject schema must have a 'method' field");
+        assert_eq!(
+            method["enum"],
+            serde_json::json!(["message", "reminder", "steer"]),
+            "the content heuristic is gone; the enum is the explicit contract"
+        );
+        assert!(
+            props.contains_key("wake"),
+            "sub_agent_inject schema must have a 'wake' field"
+        );
+        assert_eq!(
+            props["wake"]["enum"],
+            serde_json::json!(["auto", "never", "if_idle", "always"])
+        );
     }
 
     #[test]
