@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use anyhow::Context as _;
+
 use crate::chunk::chunk_markdown;
 use crate::embed::Embedder;
 use crate::store::{StoredChunk, VectorStore};
@@ -72,7 +74,8 @@ impl RagEngine {
     /// The size bound is the embedding server's, not ours: it refuses any single
     /// oversized input with a 500, which surfaced as "knowledge backfill: ingest
     /// failed". See [`DEFAULT_MAX_CHUNK_TOKENS`] for where that ceiling actually
-    /// comes from.
+    /// comes from, and [`Self::embed_resilient`] for why one such chunk no longer
+    /// costs the whole document.
     pub async fn ingest(
         &self,
         project: &str,
@@ -88,7 +91,14 @@ impl RagEngine {
         }
 
         let texts: Vec<String> = chunks.iter().map(|c| c.text.clone()).collect();
-        let vectors = self.embedder.embed(&texts).await?;
+        let (vectors, shrunk) = self.embed_resilient(&texts).await?;
+        if shrunk > 0 {
+            tracing::info!(
+                target: "blazer::rag",
+                "{source}: {shrunk}/{} chunk(s) exceeded the embedder and were trimmed to fit",
+                texts.len()
+            );
+        }
 
         // A conformant embedder returns one vector per input. If it returns fewer,
         // `zip` would silently drop the trailing chunks — fail loudly instead.
@@ -108,6 +118,85 @@ impl RagEngine {
             .await?;
 
         Ok(count)
+    }
+
+    /// Embed every chunk, degrading instead of failing the document.
+    ///
+    /// [`CHARS_PER_TOKEN`] is an estimate, and estimates are wrong at the tail:
+    /// a markdown table of numbers or a base64 blob can be twice as dense as
+    /// prose, so a chunk sized to fit can still land past the server's limit and
+    /// come back a 500. The old behaviour propagated that error, which meant
+    /// **one pathological chunk dropped an entire document** out of the index —
+    /// silently, since the doc stayed listed by name.
+    ///
+    /// So a rejection is narrowed rather than propagated: the batch is retried
+    /// one input at a time to find the culprit, and only that chunk is trimmed
+    /// (on a word boundary, via the same [`crate::chunk::split_point`] ladder the
+    /// chunker uses) until the server accepts it. Returns the vectors plus how
+    /// many chunks had to be trimmed.
+    ///
+    /// An error still propagates if even a small chunk is refused — at that point
+    /// the embedder is down or misconfigured, and failing loudly is correct.
+    async fn embed_resilient(&self, texts: &[String]) -> anyhow::Result<(Vec<Vec<f32>>, usize)> {
+        /// Below this a rejection can no longer be about size.
+        const MIN_TRIM_CHARS: usize = 200;
+        /// Inputs per attempt. The embedder batches internally too; this only
+        /// bounds how much has to be retried when one input is bad.
+        const GROUP: usize = 8;
+
+        let mut out: Vec<Vec<f32>> = Vec::with_capacity(texts.len());
+        let mut shrunk = 0usize;
+
+        for group in texts.chunks(GROUP) {
+            if let Ok(vectors) = self.embedder.embed(group).await {
+                if vectors.len() == group.len() {
+                    out.extend(vectors);
+                    continue;
+                }
+            }
+            // Something in this group was refused: isolate it.
+            for text in group {
+                if let Ok(mut v) = self.embedder.embed(std::slice::from_ref(text)).await {
+                    if v.len() == 1 {
+                        out.push(v.remove(0));
+                        continue;
+                    }
+                }
+                let (vector, trimmed_from) = self.embed_trimmed(text, MIN_TRIM_CHARS).await?;
+                tracing::warn!(
+                    target: "blazer::rag",
+                    "chunk of {trimmed_from} chars refused by the embedder; trimmed to fit"
+                );
+                out.push(vector);
+                shrunk += 1;
+            }
+        }
+
+        Ok((out, shrunk))
+    }
+
+    /// Shrink `text` on word boundaries until the embedder accepts it.
+    async fn embed_trimmed(
+        &self,
+        text: &str,
+        min_chars: usize,
+    ) -> anyhow::Result<(Vec<f32>, usize)> {
+        let original = text.len();
+        let mut candidate = text.to_string();
+        let mut last_error = None;
+
+        while candidate.len() > min_chars {
+            let target = candidate.len() * 3 / 4;
+            candidate.truncate(crate::chunk::split_point(&candidate, target));
+            match self.embedder.embed(std::slice::from_ref(&candidate)).await {
+                Ok(mut v) if v.len() == 1 => return Ok((v.remove(0), original)),
+                Ok(_) => last_error = Some(anyhow::anyhow!("embedder returned no vector")),
+                Err(e) => last_error = Some(e),
+            }
+        }
+
+        Err(last_error.unwrap_or_else(|| anyhow::anyhow!("embedder rejected every size")))
+            .context("embedder refused a chunk even after trimming — is it running?")
     }
 
     /// Source names already ingested for `project` (for the startup backfill).
@@ -241,6 +330,76 @@ mod tests {
         }
     }
 
+    /// The regression that motivated `embed_resilient`: a single chunk denser
+    /// than the estimate used to abort the whole document, which then stayed
+    /// listed by name while being absent from the index — a silent hole.
+    #[tokio::test]
+    async fn one_oversized_chunk_no_longer_drops_the_whole_document() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = VectorStore::open(tmp.path()).await.unwrap();
+        // Budget 300 chars, embedder accepts only 200: every chunk that fills the
+        // budget is refused, so the trimming path runs for real.
+        let embedder = Arc::new(LimitedEmbedder::new(200));
+        let engine = RagEngine::new(store, embedder.clone());
+
+        let doc = format!("# Denso\n\n{}", "palabra ".repeat(300));
+        let count = {
+            let _guard = EnvOverride::set(Some("100")); // 100 * 3 = 300 chars
+            engine.ingest("proj", &doc, "denso.md").await.unwrap()
+        };
+
+        assert!(count > 1, "expected several chunks, got {count}");
+        let accepted = embedder.accepted();
+        assert_eq!(accepted.len(), count, "every chunk must reach the store");
+        for text in &accepted {
+            assert!(
+                text.len() <= 200,
+                "an oversized input got through: {}",
+                text.len()
+            );
+            // Trimming must respect words, like the chunker does.
+            let last = text.split_whitespace().last().unwrap_or("");
+            assert!(
+                last == "palabra" || last == "Denso" || last == "#",
+                "trim cut a word: {last:?}"
+            );
+        }
+    }
+
+    /// Trimming must not paper over an embedder that is simply not there.
+    #[tokio::test]
+    async fn a_dead_embedder_still_fails_loudly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = VectorStore::open(tmp.path()).await.unwrap();
+        let engine = RagEngine::new(store, Arc::new(DeadEmbedder));
+
+        let err = engine
+            .ingest("proj", "# Doc\n\nalgo de contenido aqui.", "d.md")
+            .await
+            .unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("trimming") || msg.contains("connection refused"),
+            "error should name the real cause: {msg}"
+        );
+    }
+
+    /// Chunks that fit are embedded untouched — the resilience path must not
+    /// cost anything on the normal case.
+    #[tokio::test]
+    async fn chunks_within_the_limit_are_never_trimmed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = VectorStore::open(tmp.path()).await.unwrap();
+        let embedder = Arc::new(LimitedEmbedder::new(100_000));
+        let engine = RagEngine::new(store, embedder.clone());
+
+        let doc = "# Corto\n\nContenido breve que cabe de sobra.";
+        let count = engine.ingest("proj", doc, "corto.md").await.unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(embedder.accepted().len(), 1);
+        assert!(embedder.accepted()[0].contains("Contenido breve"));
+    }
+
     #[tokio::test]
     async fn ingest_uses_the_configured_budget() {
         let tmp = tempfile::tempdir().unwrap();
@@ -265,6 +424,54 @@ mod tests {
             small > large,
             "64-token chunks ({small}) should outnumber 1024-token ones ({large})"
         );
+    }
+
+    /// Stands in for a llama.cpp embedding server: refuses any single input past
+    /// its batch, exactly as granite does with
+    /// `input (N tokens) is too large to process`. Records what it was asked to
+    /// embed so a test can assert the trimming happened on a word boundary.
+    struct LimitedEmbedder {
+        limit: usize,
+        seen: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl LimitedEmbedder {
+        fn new(limit: usize) -> Self {
+            Self {
+                limit,
+                seen: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+        fn accepted(&self) -> Vec<String> {
+            self.seen.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Embedder for LimitedEmbedder {
+        async fn embed(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
+            if let Some(big) = texts.iter().find(|t| t.len() > self.limit) {
+                anyhow::bail!("input ({} chars) is too large to process", big.len());
+            }
+            self.seen.lock().unwrap().extend(texts.iter().cloned());
+            Ok(texts.iter().map(|_| vec![1.0, 0.0, 0.0, 0.0]).collect())
+        }
+        fn dim(&self) -> usize {
+            4
+        }
+    }
+
+    /// Refuses everything: the embedder is down, not the chunk too big.
+    struct DeadEmbedder;
+
+    #[async_trait::async_trait]
+    impl Embedder for DeadEmbedder {
+        async fn embed(&self, _texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
+            anyhow::bail!("connection refused")
+        }
+        fn dim(&self) -> usize {
+            4
+        }
     }
 
     /// A mock embedder that maps known words to orthogonal vectors.
