@@ -90,6 +90,41 @@ pub(crate) fn split_point(s: &str, max: usize) -> usize {
     hard
 }
 
+/// Longest prefix of `s` that fits in `max_bytes`, cut on the most meaningful
+/// boundary available rather than mid-word.
+///
+/// Anywhere text is capped before reaching a model — a whole knowledge document,
+/// an OCR transcript, a tool result — the naive cut is a byte or char slice, and
+/// it ends the text inside a word: `"…the configuration val"`. That reads as
+/// corruption and invites the model to guess at the fragment. This walks the
+/// same boundary ladder the chunker uses, so a truncated document ends at a
+/// paragraph, a line or at worst a whole word.
+///
+/// Returns the whole string when it already fits, so callers can compare
+/// lengths to decide whether to append a "truncated" notice.
+pub fn truncate_on_boundary(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let cut = split_point(s, max_bytes);
+    let head = &s[..cut];
+
+    // `split_point` is tuned for *windowing*, where a very short chunk is a real
+    // cost, so it will accept a hard cut over an early boundary. Truncation
+    // happens once and is never resumed, so the opposite trade applies: a
+    // shorter clean cut always beats a longer broken one. Back off to the last
+    // whole word when the ladder had to fall through.
+    if head.ends_with(char::is_whitespace) || s[cut..].starts_with(char::is_whitespace) {
+        return head;
+    }
+    match head.char_indices().rev().find(|(_, c)| c.is_whitespace()) {
+        Some((i, c)) => &head[..i + c.len_utf8()],
+        // No whitespace at all: one token longer than the budget. A hard cut is
+        // the only option left.
+        None => head,
+    }
+}
+
 /// Where the next window starts, given the previous one ended at `end`.
 /// Snapped forward to the start of a word so a chunk never *begins* mid-word
 /// either — the overlap exists to carry context, not to repeat half a token.
@@ -446,6 +481,52 @@ mod tests {
         for c in &chunks {
             assert!(c.text.len() <= 120, "over budget: {}", c.text.len());
         }
+    }
+
+    // ── Public truncation helper ─────────────────────────────────────────────
+
+    #[test]
+    fn truncate_returns_the_whole_string_when_it_fits() {
+        let s = "cabe entero";
+        assert_eq!(truncate_on_boundary(s, 1000), s);
+        assert_eq!(truncate_on_boundary(s, s.len()), s);
+    }
+
+    #[test]
+    fn truncate_never_ends_mid_word() {
+        let s = "La configuración del módulo requiere un valor numérico positivo";
+        for cap in 10..s.len() {
+            let head = truncate_on_boundary(s, cap);
+            assert!(head.len() <= cap, "over cap {cap}: {}", head.len());
+            if head.len() == s.len() {
+                continue;
+            }
+            let tail = s[head.len()..].chars().next().unwrap_or(' ');
+            let ends_clean = head.ends_with(char::is_whitespace)
+                || tail.is_whitespace()
+                // Single oversized token: a hard cut is the only option.
+                || !s[..head.len()].contains(char::is_whitespace);
+            assert!(ends_clean, "cut mid-word at {cap}: {head:?}");
+        }
+    }
+
+    #[test]
+    fn truncate_is_char_safe_on_multibyte_input() {
+        let s = "🔥🚀 ñandú corazón 🔥🚀 ñandú corazón";
+        for cap in 1..s.len() {
+            let head = truncate_on_boundary(s, cap);
+            assert!(head.len() <= cap);
+            // Slicing already proved the boundary is valid; assert it round-trips.
+            assert_eq!(head, &s[..head.len()]);
+        }
+    }
+
+    #[test]
+    fn truncate_prefers_a_paragraph_over_a_word() {
+        let s =
+            "Primer parrafo corto.\n\nSegundo parrafo que continua bastante mas alla del limite.";
+        let head = truncate_on_boundary(s, 50);
+        assert_eq!(head, "Primer parrafo corto.\n\n");
     }
 
     #[test]

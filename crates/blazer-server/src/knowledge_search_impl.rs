@@ -84,11 +84,17 @@ impl KnowledgeSearch for ServerKnowledgeSearch {
         let content = tokio::fs::read_to_string(&path).await?;
         // Cap to keep a large document from blowing the context window; the
         // agent can fall back to knowledge_search for specific sections.
+        //
+        // Cut on a real boundary, not a byte offset. A char-safe slice still
+        // ends inside a word — `"...the configuration val"` — which reads as a
+        // corrupt file and tempts the model to complete the fragment itself.
         const CAP: usize = 120_000;
-        if content.len() > CAP {
-            let head = blazer_core::char_safe_prefix(&content, CAP);
+        let head = blazer_rag::truncate_on_boundary(&content, CAP);
+        if head.len() < content.len() {
             Ok(Some(format!(
-                "{head}\n\n[... document truncated at {CAP} bytes — use knowledge_search for specific sections beyond this point ...]"
+                "{head}\n\n[... document truncated at {} of {} bytes — use knowledge_search for specific sections beyond this point ...]",
+                head.len(),
+                content.len()
             )))
         } else {
             Ok(Some(content))
@@ -131,6 +137,34 @@ mod tests {
         let out = ks.search("proj-x", "alpha", 3).await.unwrap();
         assert!(out.contains("doc.md"));
         assert!(out.contains("alpha"));
+    }
+
+    /// A document past the cap must come back cut on a real boundary. The old
+    /// `char_safe_prefix` ended mid-word, which reads as a corrupt file and
+    /// invites the model to complete the fragment it was handed.
+    #[tokio::test]
+    async fn read_document_truncates_on_a_word_boundary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = VectorStore::open(&tmp.path().join("rag")).await.unwrap();
+        let engine = RagEngine::new(store, Arc::new(OneEmbedder));
+        let kdir = tmp.path().join("proj-x").join(".blazer").join("knowledge");
+        std::fs::create_dir_all(&kdir).unwrap();
+
+        // Comfortably past the 120 KB cap, with no paragraph breaks so the cut
+        // has to fall through to the word rule.
+        let body = "palabra ".repeat(40_000);
+        std::fs::write(kdir.join("grande.md"), format!("# Grande\n\n{body}")).unwrap();
+        let ks = ServerKnowledgeSearch::new(engine, tmp.path().to_path_buf());
+
+        let out = ks.read_document("proj-x", "grande").await.unwrap().unwrap();
+        assert!(out.contains("truncated at"), "should announce the cut");
+
+        let head = out.split("\n\n[...").next().unwrap();
+        let last = head.split_whitespace().last().unwrap();
+        assert!(
+            last == "palabra" || last == "Grande" || last == "#",
+            "truncation cut a word: {last:?}"
+        );
     }
 
     #[tokio::test]
