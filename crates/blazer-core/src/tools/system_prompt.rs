@@ -170,6 +170,8 @@ fn should_expose_in_prompt(
             | ToolType::SwarmAskCoordinator
             | ToolType::SwarmReply
             | ToolType::SwarmPause
+            | ToolType::SwarmMove
+            | ToolType::SwarmMerge
             | ToolType::SwitchMode
             | ToolType::BrowserOpen
             | ToolType::BrowserNavigate

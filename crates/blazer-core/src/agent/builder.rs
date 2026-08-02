@@ -587,7 +587,13 @@ impl AgentBuilder {
             prompt_tools.retain(|t| *t != ToolType::SwarmAskCoordinator);
             if permission_mode != PermissionMode::Swarm {
                 prompt_tools.retain(|t| {
-                    *t != ToolType::SwarmReply && *t != ToolType::SwarmPause
+                    !matches!(
+                        t,
+                        ToolType::SwarmReply
+                            | ToolType::SwarmPause
+                            | ToolType::SwarmMove
+                            | ToolType::SwarmMerge
+                    )
                 });
             }
         }

@@ -894,6 +894,136 @@ impl SwarmStore {
         Ok(SwarmListing::new(records, damaged))
     }
 
+    /// Create a fresh swarm owned by `coordinator_session_id`.
+    pub fn create_swarm(
+        &self,
+        coordinator_session_id: &AgentSessionId,
+    ) -> Result<SwarmRecord, SwarmStoreError> {
+        validate_session_id("coordinator_session_id", coordinator_session_id)?;
+        let now = self.clock.now();
+        let record = SwarmRecord {
+            schema_version: SWARM_RECORD_SCHEMA_VERSION,
+            swarm_id: SwarmId::new(),
+            coordinator_session_id: coordinator_session_id.clone(),
+            status: SwarmStatus::Active,
+            member_ids: Vec::new(),
+            created_at: now,
+            updated_at: now,
+            contract_version: 0,
+        };
+        self.save_swarm(&record)?;
+        Ok(record)
+    }
+
+    /// Atomically move one member into another swarm. The member's single
+    /// `swarm_id` is rewritten in one file write, so no member is ever owned
+    /// by two live teams. `original_swarm_id` and `original_coordinator`
+    /// are preserved for audit. Errors (missing member/target) leave the
+    /// member exactly where it was.
+    pub fn move_member(
+        &self,
+        member_id: &AgentSessionId,
+        target_swarm_id: &SwarmId,
+    ) -> Result<MemberRecord, SwarmStoreError> {
+        validate_session_id("member_id", member_id)?;
+        let mut member = self
+            .get_member(member_id)?
+            .ok_or_else(|| SwarmStoreError::NotFound {
+                kind: "member",
+                id: member_id.to_string(),
+            })?;
+        let target = self
+            .get_swarm(target_swarm_id)?
+            .ok_or_else(|| SwarmStoreError::NotFound {
+                kind: "swarm",
+                id: target_swarm_id.to_string(),
+            })?;
+        if target.status == SwarmStatus::Closed {
+            return Err(SwarmStoreError::InvalidIdentifier {
+                field: "target swarm",
+                value: target_swarm_id.to_string(),
+            });
+        }
+        let previous_swarm = member.swarm_id.clone();
+        if member.original_swarm_id.is_none() {
+            member.original_swarm_id = member.swarm_id.clone();
+        }
+        if member.original_coordinator_session_id.is_none() {
+            member.original_coordinator_session_id = member.coordinator_session_id.clone();
+        }
+        member.swarm_id = Some(target_swarm_id.clone());
+        // A move that left the member reporting to its old coordinator would
+        // be cosmetic: its completions would still go to the team it left.
+        member.coordinator_session_id = Some(target.coordinator_session_id.clone());
+        member.last_active_at = self.clock.now();
+        // The old team's roster is pruned FIRST, and `save_member` adds the
+        // member to the new one. A crash between the two writes leaves the
+        // member in the old swarm by its own record — the authority — with one
+        // name missing from a roster the member records can rebuild. The other
+        // order would leave two teams naming it at once, which is the single
+        // state this operation exists to prevent.
+        if let Some(previous) = previous_swarm.filter(|id| id != target_swarm_id) {
+            if let Some(mut old) = self.get_swarm(&previous)? {
+                old.member_ids.retain(|id| id != member_id);
+                old.updated_at = self.clock.now();
+                self.save_swarm(&old)?;
+            }
+        }
+        self.save_member(&member)?;
+        Ok(member)
+    }
+
+    /// Merge `source` into `target`: every member of the source swarm becomes
+    /// a member of the target, then the source swarm is recorded `Closed`.
+    /// Validation happens before any write, so a missing/invalid target leaves
+    /// both swarms untouched. Member records are the ownership authority: each
+    /// carries exactly one `swarm_id`, so no member is ever in two live teams.
+    pub fn merge_swarms(
+        &self,
+        source_swarm_id: &SwarmId,
+        target_swarm_id: &SwarmId,
+    ) -> Result<usize, SwarmStoreError> {
+        if source_swarm_id == target_swarm_id {
+            return Err(SwarmStoreError::InvalidIdentifier {
+                field: "swarm merge",
+                value: "source and target are the same swarm".into(),
+            });
+        }
+        let source = self
+            .get_swarm(source_swarm_id)?
+            .ok_or_else(|| SwarmStoreError::NotFound {
+                kind: "swarm",
+                id: source_swarm_id.to_string(),
+            })?;
+        let target = self
+            .get_swarm(target_swarm_id)?
+            .ok_or_else(|| SwarmStoreError::NotFound {
+                kind: "swarm",
+                id: target_swarm_id.to_string(),
+            })?;
+        if source.status == SwarmStatus::Closed || target.status == SwarmStatus::Closed {
+            return Err(SwarmStoreError::InvalidIdentifier {
+                field: "swarm merge",
+                value: "a closed swarm cannot merge".into(),
+            });
+        }
+        let (members, _damaged) = self.members_for_swarm(source_swarm_id)?.into_parts();
+        let mut moved = 0usize;
+        for member in members {
+            self.move_member(&member.session_id, target_swarm_id)?;
+            moved += 1;
+        }
+        // The source is closed AFTER every member moved.
+        let mut source = source;
+        source.status = SwarmStatus::Closed;
+        source.updated_at = self.clock.now();
+        let mut target = target;
+        target.updated_at = self.clock.now();
+        self.save_swarm(&source)?;
+        self.save_swarm(&target)?;
+        Ok(moved)
+    }
+
     pub fn save_member(&self, record: &MemberRecord) -> Result<(), SwarmStoreError> {
         self.ensure_layout()?;
         validate_member_record(record)?;

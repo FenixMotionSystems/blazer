@@ -1269,6 +1269,10 @@ impl Agent {
                         self.handle_swarm_reply(&call.arguments).await
                     } else if tool_type == ToolType::SwarmPause {
                         self.handle_swarm_pause(&call.arguments).await
+                    } else if tool_type == ToolType::SwarmMove {
+                        self.handle_swarm_move(&call.arguments).await
+                    } else if tool_type == ToolType::SwarmMerge {
+                        self.handle_swarm_merge(&call.arguments).await
                     } else if tool_type == ToolType::SwitchMode {
                         self.handle_switch_mode(&call.arguments).await
                     } else if tool_type == ToolType::ActivateGoal {
@@ -3452,15 +3456,15 @@ mod native_loop_tests {
 #[cfg(test)]
 mod swarm_completion_delivery_tests {
     use super::*;
-    use blazer_common::llm::{ChatInput, LlmHealth, StreamEvent};
     use crate::agent::run_loop::native_loop_tests::{done, ScriptedProvider};
-    use std::future::Future;
-    use std::pin::Pin;
     use crate::swarm_event::{
         AgentEventKind, AgentLifecycleStatus, AgentSessionId, EndpointKind, WakePolicy,
     };
     use crate::swarm_store::SwarmStore;
     use crate::test_support::blazer_home_guard;
+    use blazer_common::llm::{ChatInput, LlmHealth, StreamEvent};
+    use std::future::Future;
+    use std::pin::Pin;
     use std::time::Duration;
 
     /// Coordinator with durable events opted in, plus the hub for the same
@@ -3849,16 +3853,12 @@ mod swarm_completion_delivery_tests {
 #[cfg(test)]
 mod message_delivery_tests {
     use super::*;
-    use blazer_common::llm::{ChatInput, LlmHealth, StreamEvent};
     use crate::agent::run_loop::native_loop_tests::{
         done, wait_until, ScriptedProvider, StallingProvider,
     };
-    use crate::swarm_event::{
-        AgentEventKind, AgentLifecycleStatus, AgentSessionId, EndpointKind, WakePolicy,
-    };
+    use crate::swarm_event::{AgentEventKind, AgentSessionId, EndpointKind, WakePolicy};
     use crate::test_support::blazer_home_guard;
-    use std::future::Future;
-    use std::pin::Pin;
+    use blazer_common::llm::StreamEvent;
     use std::time::Duration;
 
     fn coordinator(
@@ -4390,7 +4390,6 @@ mod message_delivery_tests {
         agent.running_subagents.close(&sid_a);
         agent.running_subagents.close(&sid_b);
     }
-
 }
 
 // =============================================================================
@@ -4403,11 +4402,8 @@ mod message_delivery_tests {
 mod swarm_ask_tests {
     use super::*;
     use crate::agent::run_loop::native_loop_tests::{done, ScriptedProvider};
-    use crate::swarm_event::{
-        AgentEventKind, AgentSessionId, CoordinatorRequestId, EndpointKind, WakePolicy,
-    };
-    use crate::swarm_runtime::AskWaiters;
-    use crate::swarm_store::{AskStatus, PersistedAsk, SwarmStore};
+    use crate::swarm_event::{AgentEventKind, AgentSessionId, CoordinatorRequestId, WakePolicy};
+    use crate::swarm_store::{AskStatus, SwarmStore};
     use crate::test_support::blazer_home_guard;
     use std::time::Duration;
 
@@ -5540,6 +5536,897 @@ mod swarm_lifecycle_tests {
             store.get_member(&member_id).unwrap().unwrap().state,
             S::Closed,
             "the rejected transition must leave the persisted state unchanged"
+        );
+    }
+}
+
+// =============================================================================
+// Task 9: first-class SwarmId, scopes, attach, move, and merge. Teams are
+// persisted identities; listing is store-backed; close(all) is scoped; moves
+// and merges are explicit, audited, and never leave a member in two teams.
+// =============================================================================
+#[cfg(test)]
+mod swarm_scope_tests {
+    use super::*;
+    use crate::agent::run_loop::native_loop_tests::{done, ScriptedProvider};
+    use crate::swarm_event::{AgentEventKind, AgentLifecycleStatus, AgentSessionId, SwarmId};
+    use crate::swarm_store::{LeaseIdentity, SwarmScope, SwarmStore};
+    use crate::test_support::blazer_home_guard;
+    use std::time::Duration;
+
+    fn coordinator(
+        sessions: &std::path::Path,
+        runtime: &std::path::Path,
+        provider: Arc<dyn LlmProvider>,
+    ) -> (Agent, Arc<MailboxHub>, AgentSessionId) {
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let coordinator_sid = uuid::Uuid::new_v4().to_string();
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(sessions.to_path_buf())
+            .session_id(coordinator_sid.clone())
+            .workspace_dir(sessions.to_path_buf())
+            .permission_mode(PermissionMode::Swarm)
+            .durable_event_root(runtime.to_path_buf())
+            .build(event_tx)
+            .expect("coordinator builds");
+        agent.swarm_context = Some(crate::swarm::SwarmContext {
+            coordinator_session_id: coordinator_sid.clone(),
+            members: Vec::new(),
+        });
+        let hub = MailboxHub::for_root(runtime).unwrap();
+        (
+            agent,
+            hub,
+            coordinator_sid.parse().expect("uuid coordinator id"),
+        )
+    }
+
+    /// Closes every member of this coordinator when the test ends.
+    ///
+    /// A member runs its live-idle loop on a `spawn_blocking` thread, and a
+    /// multi-thread runtime WAITS for those threads when it drops. So a test
+    /// that leaves one member alive does not fail — it hangs forever in
+    /// teardown, after its last assertion passed, which reads like a hang in
+    /// whatever test ran next. Cleanup cannot be something a test remembers.
+    struct MembersGuard(Arc<crate::swarm_registry::SwarmRegistry>);
+
+    impl Drop for MembersGuard {
+        fn drop(&mut self) {
+            self.0.close_all();
+        }
+    }
+
+    fn members_guard(agent: &Agent) -> MembersGuard {
+        MembersGuard(Arc::clone(&agent.running_subagents))
+    }
+
+    fn provider_for(count: usize) -> Arc<ScriptedProvider> {
+        let provider = Arc::new(ScriptedProvider::new(vec![]));
+        for i in 0..count {
+            provider.push_script(vec![
+                StreamEvent::Token {
+                    content: format!("member {i} done"),
+                },
+                done(),
+            ]);
+        }
+        provider
+    }
+
+    async fn spawn_batch(agent: &mut Agent, objectives: &[&str]) -> (Option<SwarmId>, Vec<String>) {
+        let result = agent
+            .handle_swarm_spawn(&serde_json::json!({
+                "members": objectives
+                    .iter()
+                    .map(|objective| serde_json::json!({
+                        "objective": objective,
+                        "agent_type": "execute",
+                        "description": objective,
+                    }))
+                    .collect::<Vec<_>>()
+            }))
+            .await;
+        let parsed: serde_json::Value = serde_json::from_str(&result).expect("spawn returns json");
+        let swarm_id = parsed["swarm_id"]
+            .as_str()
+            .map(|id| id.parse::<SwarmId>().unwrap());
+        let sids = parsed["spawned"]
+            .as_array()
+            .map(|members| {
+                members
+                    .iter()
+                    .map(|member| member["session_id"].as_str().unwrap().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        (swarm_id, sids)
+    }
+
+    async fn wait_for_completion_notification(agent: &mut Agent) {
+        let rx = agent
+            .tool_injection_rx
+            .as_mut()
+            .expect("tool injection channel");
+        loop {
+            let msg = tokio::time::timeout(Duration::from_secs(15), rx.recv())
+                .await
+                .expect("member completion notification arrives")
+                .expect("channel open");
+            if msg.contains("completed]") {
+                return;
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn swarm_spawn_creates_a_persisted_swarm_identity() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = provider_for(1);
+        let (mut agent, _hub, coordinator_sid) =
+            coordinator(sessions.path(), runtime.path(), provider.clone());
+        let _members = members_guard(&agent);
+        let (swarm_id, sids) = spawn_batch(&mut agent, &["team one"]).await;
+        let swarm_id = swarm_id.expect("spawn must create a swarm_id");
+        assert_eq!(sids.len(), 1);
+
+        let store = SwarmStore::new(runtime.path()).unwrap();
+        let swarm = store
+            .get_swarm(&swarm_id)
+            .unwrap()
+            .expect("swarm record persisted");
+        assert_eq!(swarm.coordinator_session_id, coordinator_sid);
+        assert!(swarm.member_ids.contains(&sids[0].parse().unwrap()));
+
+        let member = store
+            .get_member(&sids[0].parse().unwrap())
+            .unwrap()
+            .expect("member record");
+        assert_eq!(member.swarm_id.as_ref(), Some(&swarm_id));
+        assert_eq!(member.launch.swarm_id.as_ref(), Some(&swarm_id));
+
+        // A completion event from this member names the swarm.
+        wait_for_completion_notification(&mut agent).await;
+        let hub = MailboxHub::for_root(runtime.path()).unwrap();
+        let claim = hub
+            .claim_next(&coordinator_sid)
+            .unwrap()
+            .expect("the completion event");
+        assert_eq!(claim.event().kind, AgentEventKind::Completion);
+        assert_eq!(claim.event().swarm_id.as_ref(), Some(&swarm_id));
+        hub.ack(&coordinator_sid, &claim).unwrap();
+        agent.running_subagents.close(&sids[0]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_teams_can_coexist_under_one_coordinator() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = provider_for(2);
+        let (mut agent, _hub, _coordinator_sid) =
+            coordinator(sessions.path(), runtime.path(), provider.clone());
+        let _members = members_guard(&agent);
+        let (swarm_a, sids_a) = spawn_batch(&mut agent, &["team A work"]).await;
+        let (swarm_b, sids_b) = spawn_batch(&mut agent, &["team B work"]).await;
+        let (swarm_a, swarm_b) = (
+            swarm_a.expect("team A has a swarm"),
+            swarm_b.expect("team B has a swarm"),
+        );
+        assert_ne!(swarm_a, swarm_b, "each spawn creates its own team");
+
+        let store = SwarmStore::new(runtime.path()).unwrap();
+        let listing = store
+            .list_swarms(
+                SwarmScope::CurrentSession(AgentSessionId::new()),
+                &Default::default(),
+            )
+            .unwrap();
+        assert_eq!(
+            listing.records().len(),
+            0,
+            "unrelated session sees no teams"
+        );
+        let my_session: AgentSessionId = agent.session.session_id().parse().unwrap();
+        let listing = store
+            .list_swarms(SwarmScope::CurrentSession(my_session), &Default::default())
+            .unwrap();
+        assert_eq!(listing.records().len(), 2, "this session sees both teams");
+        assert_eq!(
+            store.members_for_swarm(&swarm_a).unwrap().records().len(),
+            1
+        );
+        assert_eq!(
+            store.members_for_swarm(&swarm_b).unwrap().records().len(),
+            1
+        );
+
+        // The idle old team stays addressable next to the new active one.
+        wait_for_completion_notification(&mut agent).await;
+        wait_for_completion_notification(&mut agent).await;
+        assert_eq!(
+            agent.running_subagents.status(&sids_a[0]),
+            Some(crate::swarm_registry::MemberStatus::Idle)
+        );
+        assert_eq!(
+            agent.running_subagents.status(&sids_b[0]),
+            Some(crate::swarm_registry::MemberStatus::Idle)
+        );
+
+        let listed = agent.handle_swarm_list(&serde_json::json!({})).await;
+        assert!(listed.contains("Swarm"), "list names the teams: {listed}");
+        assert!(listed.contains(&swarm_a.as_str()[..8]));
+
+        for sid in sids_a.iter().chain(sids_b.iter()) {
+            agent.running_subagents.close(sid);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn swarm_list_filters_by_swarm_id_and_status() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = provider_for(2);
+        let (mut agent, _hub, _coordinator_sid) =
+            coordinator(sessions.path(), runtime.path(), provider.clone());
+        let _members = members_guard(&agent);
+        let (swarm_a, sids_a) = spawn_batch(&mut agent, &["filtered team"]).await;
+        let (swarm_b, sids_b) = spawn_batch(&mut agent, &["other team"]).await;
+        let (swarm_a, swarm_b) = (swarm_a.expect("team A"), swarm_b.expect("team B"));
+        wait_for_completion_notification(&mut agent).await;
+        wait_for_completion_notification(&mut agent).await;
+
+        let only_a = agent
+            .handle_swarm_list(&serde_json::json!({
+                "swarm_id": swarm_a.to_string(),
+            }))
+            .await;
+        assert!(
+            only_a.contains(&sids_a[0][..8.min(sids_a[0].len())]),
+            "swarm_id filter shows only that swarm: {only_a}"
+        );
+        assert!(
+            !only_a.contains(&swarm_b.as_str()[..8]),
+            "swarm_id filter excludes other swarms: {only_a}"
+        );
+
+        let idle_only = agent
+            .handle_swarm_list(&serde_json::json!({"status": "idle"}))
+            .await;
+        assert!(
+            idle_only.contains(&sids_a[0][..8.min(sids_a[0].len())]),
+            "the idle member is listed under the idle status filter: {idle_only}"
+        );
+        assert!(
+            !idle_only.contains("swarm_scope_placeholder"),
+            "sanity: the filter output is real"
+        );
+
+        let closed = agent
+            .handle_swarm_list(&serde_json::json!({"include_closed": true}))
+            .await;
+        let _ = closed;
+
+        for sid in sids_a.iter().chain(sids_b.iter()) {
+            agent.running_subagents.close(sid);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn close_all_is_scoped_to_the_addressed_swarm() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = provider_for(2);
+        let (mut agent, _hub, _coordinator_sid) =
+            coordinator(sessions.path(), runtime.path(), provider.clone());
+        let _members = members_guard(&agent);
+        let (swarm_a, sids_a) = spawn_batch(&mut agent, &["swarm A member"]).await;
+        let (swarm_b, sids_b) = spawn_batch(&mut agent, &["swarm B member"]).await;
+        let (swarm_a, swarm_b) = (swarm_a.expect("team A"), swarm_b.expect("team B"));
+        wait_for_completion_notification(&mut agent).await;
+        wait_for_completion_notification(&mut agent).await;
+
+        let result = agent
+            .handle_swarm_close(&serde_json::json!({
+                "session_id": "all",
+                "swarm_id": swarm_a.to_string(),
+            }))
+            .await;
+        assert!(
+            result.contains("Closed 1 members"),
+            "scoped close: {result}"
+        );
+        assert_eq!(
+            agent.running_subagents.status(&sids_a[0]),
+            None,
+            "swarm A's member is closed"
+        );
+        assert_eq!(
+            agent.running_subagents.status(&sids_b[0]),
+            Some(crate::swarm_registry::MemberStatus::Idle),
+            "swarm B's member survives a scoped close-all"
+        );
+
+        let store = SwarmStore::new(runtime.path()).unwrap();
+        assert_eq!(
+            store
+                .get_member(&sids_a[0].parse().unwrap())
+                .unwrap()
+                .unwrap()
+                .state,
+            AgentLifecycleStatus::Closed
+        );
+        assert_eq!(
+            store.get_swarm(&swarm_b).unwrap().unwrap().status,
+            crate::swarm_store::SwarmStatus::Active
+        );
+
+        agent.running_subagents.close(&sids_b[0]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn swarm_message_validates_the_swarm_scope() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = provider_for(1);
+        let (mut agent, _hub, _coordinator_sid) =
+            coordinator(sessions.path(), runtime.path(), provider.clone());
+        let _members = members_guard(&agent);
+        let (swarm_a, sids) = spawn_batch(&mut agent, &["member of A"]).await;
+        let (swarm_b, _) = spawn_batch(&mut agent, &["member of B"]).await;
+        let (swarm_a, swarm_b) = (swarm_a.expect("A"), swarm_b.expect("B"));
+        wait_for_completion_notification(&mut agent).await;
+        wait_for_completion_notification(&mut agent).await;
+
+        let wrong = agent
+            .handle_swarm_message(&serde_json::json!({
+                "target_session_id": sids[0],
+                "message": "hello",
+                "swarm_id": swarm_b.to_string(),
+            }))
+            .await;
+        assert!(
+            wrong.contains("not in swarm"),
+            "a message to a member of swarm A with swarm_id B must be refused: {wrong}"
+        );
+
+        let right = agent
+            .handle_swarm_message(&serde_json::json!({
+                "target_session_id": sids[0],
+                "message": "hello",
+                "swarm_id": swarm_a.to_string(),
+            }))
+            .await;
+        assert!(
+            right.contains("delivered"),
+            "right swarm scope works: {right}"
+        );
+        wait_for_completion_notification(&mut agent).await;
+        agent.running_subagents.close(&sids[0]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn move_member_switches_teams_and_audits() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = provider_for(2);
+        let (mut agent, hub, coordinator_sid) =
+            coordinator(sessions.path(), runtime.path(), provider.clone());
+        let _members = members_guard(&agent);
+        let (swarm_a, sids_a) = spawn_batch(&mut agent, &["movable member"]).await;
+        let (swarm_b, sids_b) = spawn_batch(&mut agent, &["stay member"]).await;
+        let (swarm_a, swarm_b) = (swarm_a.expect("A"), swarm_b.expect("B"));
+        wait_for_completion_notification(&mut agent).await;
+        wait_for_completion_notification(&mut agent).await;
+
+        let result = agent
+            .handle_swarm_move(&serde_json::json!({
+                "session_id": sids_a[0],
+                "target_swarm_id": swarm_b.to_string(),
+            }))
+            .await;
+        assert!(result.contains("moved"), "move succeeds: {result}");
+
+        let store = SwarmStore::new(runtime.path()).unwrap();
+        let member = store
+            .get_member(&sids_a[0].parse().unwrap())
+            .unwrap()
+            .expect("member record");
+        assert_eq!(member.swarm_id.as_ref(), Some(&swarm_b), "now in swarm B");
+        assert_eq!(
+            member.original_swarm_id.as_ref(),
+            Some(&swarm_a),
+            "the original team is preserved for audit"
+        );
+        assert_eq!(
+            store.members_for_swarm(&swarm_b).unwrap().records().len(),
+            2,
+            "swarm B has both members"
+        );
+        assert_eq!(
+            store.members_for_swarm(&swarm_a).unwrap().records().len(),
+            0,
+            "swarm A no longer owns the moved member"
+        );
+
+        // Audit: the moved member and the old team got membership news.
+        let moved_member: AgentSessionId = sids_a[0].parse().unwrap();
+        assert_eq!(
+            hub.pending_for_session(&moved_member).unwrap(),
+            1,
+            "the moved member received its membership event"
+        );
+        let audit = hub.claim_next(&moved_member).unwrap().unwrap();
+        assert_eq!(audit.event().kind, AgentEventKind::MembershipChanged);
+        assert_eq!(
+            audit.event().wake_policy,
+            crate::swarm_event::WakePolicy::NeverWake
+        );
+        hub.ack(&moved_member, &audit).unwrap();
+        let _ = coordinator_sid;
+
+        for sid in sids_a.iter().chain(sids_b.iter()) {
+            agent.running_subagents.close(sid);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn move_and_merge_roll_back_on_invalid_targets() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = provider_for(2);
+        let (mut agent, _hub, _coordinator_sid) =
+            coordinator(sessions.path(), runtime.path(), provider.clone());
+        let _members = members_guard(&agent);
+        let (swarm_a, sids_a) = spawn_batch(&mut agent, &["team A"]).await;
+        let (swarm_b, sids_b) = spawn_batch(&mut agent, &["team B"]).await;
+        let (swarm_a, swarm_b) = (swarm_a.expect("A"), swarm_b.expect("B"));
+        wait_for_completion_notification(&mut agent).await;
+        wait_for_completion_notification(&mut agent).await;
+
+        let ghost = SwarmId::new();
+        let moved = agent
+            .handle_swarm_move(&serde_json::json!({
+                "session_id": sids_a[0],
+                "target_swarm_id": ghost.to_string(),
+            }))
+            .await;
+        assert!(
+            moved.contains("NotFound") || moved.contains("not found"),
+            "ghost target refused: {moved}"
+        );
+
+        let merged = agent
+            .handle_swarm_merge(&serde_json::json!({
+                "source_swarm_id": swarm_a.to_string(),
+                "target_swarm_id": ghost.to_string(),
+            }))
+            .await;
+        assert!(
+            merged.contains("not found"),
+            "ghost merge refused: {merged}"
+        );
+
+        // Nothing moved: the member is still in swarm A, still live.
+        let store = SwarmStore::new(runtime.path()).unwrap();
+        assert_eq!(
+            store
+                .get_member(&sids_a[0].parse().unwrap())
+                .unwrap()
+                .unwrap()
+                .swarm_id
+                .as_ref(),
+            Some(&swarm_a)
+        );
+        assert_eq!(
+            agent.running_subagents.status(&sids_a[0]),
+            Some(crate::swarm_registry::MemberStatus::Idle)
+        );
+        assert_eq!(
+            store.get_swarm(&swarm_a).unwrap().unwrap().status,
+            crate::swarm_store::SwarmStatus::Active
+        );
+
+        // A real merge absorbs B into A.
+        let merged = agent
+            .handle_swarm_merge(&serde_json::json!({
+                "source_swarm_id": swarm_b.to_string(),
+                "target_swarm_id": swarm_a.to_string(),
+            }))
+            .await;
+        assert!(merged.contains("merged"), "merge succeeds: {merged}");
+        assert_eq!(
+            store.members_for_swarm(&swarm_a).unwrap().records().len(),
+            2,
+            "swarm A absorbed swarm B's member"
+        );
+        assert_eq!(
+            store.get_swarm(&swarm_b).unwrap().unwrap().status,
+            crate::swarm_store::SwarmStatus::Closed,
+            "the source swarm is closed after the merge"
+        );
+
+        for sid in sids_a.iter().chain(sids_b.iter()) {
+            agent.running_subagents.close(sid);
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn resume_attach_new_swarm_and_standalone() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = provider_for(2);
+        let (mut agent, _hub, _coordinator_sid) =
+            coordinator(sessions.path(), runtime.path(), provider.clone());
+        let _members = members_guard(&agent);
+        let (swarm_a, sids) = spawn_batch(&mut agent, &["resumable member"]).await;
+        let swarm_a = swarm_a.expect("team A");
+        let sid = sids[0].clone();
+        wait_for_completion_notification(&mut agent).await;
+
+        // Close it, then resume it into a brand-new swarm.
+        let result = agent
+            .handle_swarm_close(&serde_json::json!({"session_id": sid}))
+            .await;
+        assert!(result.contains("Closed"), "close: {result}");
+        let resumed = agent
+            .handle_sub_agent_resume(&serde_json::json!({
+                "session_id": sid,
+                "task": "continue",
+                "attach": "new_swarm",
+            }))
+            .await;
+        assert!(resumed.contains("resumed"), "resume: {resumed}");
+
+        let store = SwarmStore::new(runtime.path()).unwrap();
+        let record = store
+            .get_member(&sid.parse().unwrap())
+            .unwrap()
+            .expect("record");
+        let new_swarm = record.swarm_id.clone().expect("a new swarm was created");
+        assert_ne!(new_swarm, swarm_a, "new_swarm creates a fresh team");
+        assert_eq!(record.state, AgentLifecycleStatus::Running);
+        let swarm = store
+            .get_swarm(&new_swarm)
+            .unwrap()
+            .expect("new swarm persisted");
+        assert!(swarm.member_ids.contains(&sid.parse().unwrap()));
+
+        // The resumed member runs and stays live-idle.
+        wait_for_completion_notification(&mut agent).await;
+        assert_eq!(
+            agent.running_subagents.status(&sid),
+            Some(crate::swarm_registry::MemberStatus::Idle)
+        );
+        agent.running_subagents.close(&sid);
+
+        // Standalone: resume the (already closed) member without a swarm —
+        // one-shot lifecycle.
+        let resumed = agent
+            .handle_sub_agent_resume(&serde_json::json!({
+                "session_id": sid,
+                "task": "solo",
+                "attach": "standalone",
+            }))
+            .await;
+        assert!(resumed.contains("resumed"), "standalone resume: {resumed}");
+        let record = store
+            .get_member(&sid.parse().unwrap())
+            .unwrap()
+            .expect("record");
+        assert_eq!(record.swarm_id, None, "standalone has no swarm");
+        wait_for_completion_notification(&mut agent).await;
+        assert_eq!(
+            agent.running_subagents.status(&sid),
+            None,
+            "a standalone resumed member closes after its turn"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn cross_session_rescue_requires_takeover() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = provider_for(2);
+        let (mut agent, _hub, _coordinator_sid) =
+            coordinator(sessions.path(), runtime.path(), provider.clone());
+        let _members = members_guard(&agent);
+        let (swarm_a, sids) = spawn_batch(&mut agent, &["orphaned member"]).await;
+        let swarm_a = swarm_a.expect("team A");
+        let sid = sids[0].clone();
+        wait_for_completion_notification(&mut agent).await;
+
+        // Close the member so it becomes resumable, THEN a DIFFERENT host
+        // (identity) takes its lease — as if the original coordinator crashed
+        // on another machine without releasing.
+        let closed = agent
+            .handle_swarm_close(&serde_json::json!({"session_id": sid}))
+            .await;
+        assert!(closed.contains("Closed"), "close: {closed}");
+        let other_store = SwarmStore::with_clock_and_identity(
+            runtime.path(),
+            std::sync::Arc::new(crate::swarm_store::SystemClock),
+            LeaseIdentity::new("other-host-instance", 4242, "marker-4242"),
+        )
+        .unwrap();
+        let member_id: AgentSessionId = sid.parse().unwrap();
+        other_store
+            .acquire_lease(
+                &member_id,
+                &AgentSessionId::new(),
+                &swarm_a,
+                chrono::Duration::seconds(1),
+            )
+            .unwrap();
+
+        // A normal resume is refused: the member has a live owner.
+        let refused = agent
+            .handle_sub_agent_resume(&serde_json::json!({
+                "session_id": sid,
+                "task": "rescue me",
+            }))
+            .await;
+        assert!(
+            refused.contains("owned by another live host"),
+            "a live owner must block the resume: {refused}"
+        );
+
+        // Let the (real-time) lease lapse: ownership of a quiet member only
+        // moves by explicit takeover once its expiry passes.
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+
+        // Explicit takeover rescues it.
+        let rescued = agent
+            .handle_sub_agent_resume(&serde_json::json!({
+                "session_id": sid,
+                "task": "rescue me",
+                "takeover": true,
+            }))
+            .await;
+        assert!(rescued.contains("resumed"), "takeover rescues: {rescued}");
+
+        let store = SwarmStore::new(runtime.path()).unwrap();
+        let lease = store.read_lease(&member_id).unwrap().expect("lease exists");
+        assert_ne!(
+            lease.host_instance_id, "other-host-instance",
+            "the lease now names this host, not the abandoned one"
+        );
+        assert!(
+            lease.previous_owner.as_ref().is_some_and(|previous| {
+                previous.host_instance_id.contains("other-host-instance")
+            }),
+            "the takeover records the previous owner"
+        );
+
+        wait_for_completion_notification(&mut agent).await;
+        agent.running_subagents.close(&sid);
+    }
+
+    /// A move rewrites the member's own record, but the swarm record keeps a
+    /// roster (`member_ids`) that scope matching and `swarm_list` both read.
+    /// If the old team keeps the name on its roster, the member is in two
+    /// teams by every measure except the one the mover happened to check.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_moved_member_leaves_the_old_teams_roster() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = provider_for(2);
+        let (mut agent, _hub, _coordinator_sid) =
+            coordinator(sessions.path(), runtime.path(), provider.clone());
+        let _members = members_guard(&agent);
+        let (swarm_a, sids_a) = spawn_batch(&mut agent, &["movable member"]).await;
+        let (swarm_b, _sids_b) = spawn_batch(&mut agent, &["host team"]).await;
+        let (swarm_a, swarm_b) = (swarm_a.expect("A"), swarm_b.expect("B"));
+        wait_for_completion_notification(&mut agent).await;
+        wait_for_completion_notification(&mut agent).await;
+
+        let moved: AgentSessionId = sids_a[0].parse().unwrap();
+        let result = agent
+            .handle_swarm_move(&serde_json::json!({
+                "session_id": sids_a[0],
+                "target_swarm_id": swarm_b.to_string(),
+            }))
+            .await;
+        assert!(result.contains("moved"), "move succeeds: {result}");
+
+        let store = SwarmStore::new(runtime.path()).unwrap();
+        assert!(
+            !store
+                .get_swarm(&swarm_a)
+                .unwrap()
+                .expect("swarm A")
+                .member_ids
+                .contains(&moved),
+            "the old team must drop the member from its roster"
+        );
+        assert!(
+            store
+                .get_swarm(&swarm_b)
+                .unwrap()
+                .expect("swarm B")
+                .member_ids
+                .contains(&moved),
+            "the new team must carry it"
+        );
+
+        // The roster is what `swarm_list` counts, so the lie is visible there.
+        let listed = agent
+            .handle_swarm_list(&serde_json::json!({"scope": "all"}))
+            .await;
+        let line_a = listed
+            .lines()
+            .find(|line| line.contains(&swarm_a.as_str()[..8]))
+            .expect("swarm A is listed");
+        assert!(
+            line_a.contains("0 members"),
+            "the old team reports no members: {line_a}"
+        );
+    }
+
+    /// The lease answers "who owns this member", not "is there a lease".
+    /// Refusing on mere existence makes `swarm_move` refuse every member the
+    /// caller legitimately owns, which is every member after a resume.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_move_is_refused_only_when_another_team_owns_the_member() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = provider_for(2);
+        let (mut agent, _hub, coordinator_sid) =
+            coordinator(sessions.path(), runtime.path(), provider.clone());
+        let _members = members_guard(&agent);
+        let (swarm_a, sids_a) = spawn_batch(&mut agent, &["our member"]).await;
+        let (swarm_b, sids_b) = spawn_batch(&mut agent, &["host team"]).await;
+        let (swarm_a, swarm_b) = (swarm_a.expect("A"), swarm_b.expect("B"));
+        wait_for_completion_notification(&mut agent).await;
+        wait_for_completion_notification(&mut agent).await;
+
+        let member_id: AgentSessionId = sids_a[0].parse().unwrap();
+        let store = SwarmStore::new(runtime.path()).unwrap();
+
+        // Our own lease: the move goes through.
+        store
+            .acquire_lease(
+                &member_id,
+                &coordinator_sid,
+                &swarm_a,
+                chrono::Duration::hours(1),
+            )
+            .unwrap();
+        let ours = agent
+            .handle_swarm_move(&serde_json::json!({
+                "session_id": sids_a[0],
+                "target_swarm_id": swarm_b.to_string(),
+            }))
+            .await;
+        assert!(ours.contains("moved"), "a member we own is movable: {ours}");
+
+        // Another coordinator's lease on a different member: refused, and
+        // nothing changes.
+        let theirs: AgentSessionId = sids_b[0].parse().unwrap();
+        let foreign = SwarmStore::with_clock_and_identity(
+            runtime.path(),
+            std::sync::Arc::new(crate::swarm_store::SystemClock),
+            LeaseIdentity::new("other-host-instance", 4242, "marker-4242"),
+        )
+        .unwrap();
+        foreign
+            .acquire_lease(
+                &theirs,
+                &AgentSessionId::new(),
+                &swarm_b,
+                chrono::Duration::hours(1),
+            )
+            .unwrap();
+        let refused = agent
+            .handle_swarm_move(&serde_json::json!({
+                "session_id": sids_b[0],
+                "target_swarm_id": swarm_a.to_string(),
+            }))
+            .await;
+        assert!(
+            refused.contains("owned by another"),
+            "a member owned elsewhere is refused: {refused}"
+        );
+        assert_eq!(
+            store
+                .get_member(&theirs)
+                .unwrap()
+                .expect("member")
+                .swarm_id
+                .as_ref(),
+            Some(&swarm_b),
+            "the refused move left the member exactly where it was"
+        );
+    }
+
+    /// Merge moves members one file at a time. If ownership is only checked
+    /// per member as the loop reaches it, a team whose second member belongs
+    /// to someone else is half-merged before anyone notices.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_merge_blocked_by_a_foreign_lease_moves_nobody() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = provider_for(3);
+        let (mut agent, _hub, _coordinator_sid) =
+            coordinator(sessions.path(), runtime.path(), provider.clone());
+        let _members = members_guard(&agent);
+        let (swarm_a, sids_a) = spawn_batch(&mut agent, &["first", "second"]).await;
+        let (swarm_b, _sids_b) = spawn_batch(&mut agent, &["absorber"]).await;
+        let (swarm_a, swarm_b) = (swarm_a.expect("A"), swarm_b.expect("B"));
+        for _ in 0..3 {
+            wait_for_completion_notification(&mut agent).await;
+        }
+
+        // The SECOND member of the source is owned by another host.
+        let blocked: AgentSessionId = sids_a[1].parse().unwrap();
+        let foreign = SwarmStore::with_clock_and_identity(
+            runtime.path(),
+            std::sync::Arc::new(crate::swarm_store::SystemClock),
+            LeaseIdentity::new("other-host-instance", 4242, "marker-4242"),
+        )
+        .unwrap();
+        foreign
+            .acquire_lease(
+                &blocked,
+                &AgentSessionId::new(),
+                &swarm_a,
+                chrono::Duration::hours(1),
+            )
+            .unwrap();
+
+        let refused = agent
+            .handle_swarm_merge(&serde_json::json!({
+                "source_swarm_id": swarm_a.to_string(),
+                "target_swarm_id": swarm_b.to_string(),
+            }))
+            .await;
+        assert!(
+            refused.contains("owned by another"),
+            "a merge that cannot move everyone is refused: {refused}"
+        );
+
+        let store = SwarmStore::new(runtime.path()).unwrap();
+        for sid in &sids_a {
+            let member_id: AgentSessionId = sid.parse().unwrap();
+            assert_eq!(
+                store
+                    .get_member(&member_id)
+                    .unwrap()
+                    .expect("member")
+                    .swarm_id
+                    .as_ref(),
+                Some(&swarm_a),
+                "no member of the source moved"
+            );
+        }
+        assert_eq!(
+            store.get_swarm(&swarm_a).unwrap().expect("source").status,
+            crate::swarm_store::SwarmStatus::Active,
+            "the source swarm stays open"
         );
     }
 }

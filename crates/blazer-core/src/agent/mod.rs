@@ -2331,10 +2331,12 @@ impl Agent {
         ) {
             if let Some(host_tx) = self.running_subagents.get_host_tx(&session_id) {
                 let host_msg = match delivery {
-                    crate::swarm_event::DeliveryMode::Steer => {
-                        HostMessage::Steer { text: message.clone() }
-                    }
-                    _ => HostMessage::Reminder { text: message.clone() },
+                    crate::swarm_event::DeliveryMode::Steer => HostMessage::Steer {
+                        text: message.clone(),
+                    },
+                    _ => HostMessage::Reminder {
+                        text: message.clone(),
+                    },
                 };
                 if host_tx.send(host_msg).is_ok() {
                     return match delivery {
@@ -2443,6 +2445,124 @@ impl Agent {
         let agent_type = agent_type_sidecar.unwrap_or_else(|| "execute".to_string());
         let agent_type = agent_type.as_str();
 
+        // Task 9: attach mode decides swarm membership and the live-idle
+        // lifecycle of the resumed member. `standalone` resumes without a
+        // swarm (one-shot close); every other mode keeps the member live-idle
+        // in a swarm. The default `existing` rejoins the member's original
+        // swarm; `current_swarm`/`new_swarm`/an explicit `swarm_id` change it.
+        let attach = args
+            .get("attach")
+            .and_then(|v| v.as_str())
+            .unwrap_or("existing");
+        let takeover = args
+            .get("takeover")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let explicit_swarm: Option<crate::swarm_event::SwarmId> = match args
+            .get("swarm_id")
+            .and_then(|v| v.as_str())
+            .filter(|id| !id.trim().is_empty())
+        {
+            Some(raw) => match raw.parse::<crate::swarm_event::SwarmId>() {
+                Ok(id) => Some(id),
+                Err(_) => return format!("sub_agent_resume: invalid swarm_id {raw:?}"),
+            },
+            None => None,
+        };
+        let resolved_swarm: Option<crate::swarm_event::SwarmId> = match attach {
+            "standalone" => None,
+            "new_swarm" => Some(
+                self.swarm_store()
+                    .and_then(|store| {
+                        self.session
+                            .session_id()
+                            .parse::<crate::swarm_event::AgentSessionId>()
+                            .ok()
+                            .and_then(|coordinator| store.create_swarm(&coordinator).ok())
+                    })
+                    .map(|swarm| swarm.swarm_id)
+                    .unwrap_or_default(),
+            ),
+            "current_swarm" => match self.current_swarm_id() {
+                Some(id) => Some(id),
+                // Asking to join "the current swarm" when there is none is a
+                // question, not a default: silently resuming standalone would
+                // hand back a member the caller believes is on a team.
+                None => {
+                    return "sub_agent_resume: this session has no current swarm; pass swarm_id or attach=new_swarm"
+                        .to_string()
+                }
+            },
+            // "existing" (default): the member's stored swarm, if any.
+            _ => self
+                .swarm_store()
+                .and_then(|store| {
+                    session_id
+                        .parse::<crate::swarm_event::AgentSessionId>()
+                        .ok()
+                        .and_then(|member_id| store.get_member(&member_id).ok().flatten())
+                })
+                .and_then(|record| record.swarm_id),
+        };
+        let swarm_id = explicit_swarm.or(resolved_swarm);
+        // A swarm member stays live-idle after its turn; an ordinary subagent
+        // closes. `attach` alone cannot decide that: its default (`existing`)
+        // applies to a plain `sub_agent_resume` too, and reading it as "swarm"
+        // leaves every resumed subagent parked forever with nobody holding a
+        // handle to close it. What makes a member is belonging to a team.
+        let is_swarm = attach != "standalone"
+            && (swarm_id.is_some() || self.swarm_context.is_some());
+
+        // Ownership lease + member record for the resumed session, checked
+        // BEFORE anything spawns: a member with a live owner cannot be resumed
+        // from another host unless the caller explicitly takes over
+        // (cross-session rescue). The lease is per swarm member; standalone
+        // resumes have no swarm and no lease.
+        if let (Some(store), Some(member_id)) = (
+            self.swarm_store(),
+            session_id
+                .parse::<crate::swarm_event::AgentSessionId>()
+                .ok(),
+        ) {
+            if let Some(swarm_id) = swarm_id.as_ref() {
+                let coordinator_id: crate::swarm_event::AgentSessionId =
+                    match self.session.session_id().parse() {
+                        Ok(id) => id,
+                        Err(_) => return "sub_agent_resume: coordinator id is not a UUID".into(),
+                    };
+                match store.read_lease(&member_id) {
+                    Ok(None) | Err(_) => {
+                        let _ = store.acquire_lease(
+                            &member_id,
+                            &coordinator_id,
+                            swarm_id,
+                            chrono::Duration::hours(1),
+                        );
+                    }
+                    Ok(Some(_)) if takeover => {
+                        let _ = store.takeover_lease(
+                            &member_id,
+                            &coordinator_id,
+                            swarm_id,
+                            chrono::Duration::hours(1),
+                        );
+                    }
+                    Ok(Some(_)) => {
+                        return "sub_agent_resume: this member is owned by another live host; pass takeover=true to rescue it"
+                            .to_string();
+                    }
+                }
+            }
+            if let Ok(Some(mut record)) = store.get_member(&member_id) {
+                record.swarm_id = swarm_id.clone();
+                record.state = crate::swarm_event::AgentLifecycleStatus::Running;
+                record.launch.swarm_id = swarm_id.clone();
+                record.last_active_at = chrono::Utc::now();
+                record.resume_count = record.resume_count.saturating_add(1);
+                let _ = store.save_member(&record);
+            }
+        }
+
         let (child_tx, child_rx) = tokio::sync::mpsc::channel::<AgentMessage>(64);
         let (inject_tx, inject_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let (member_host_tx, member_host_rx) =
@@ -2497,7 +2617,7 @@ impl Agent {
 
         // Same lifecycle as an async sub_agent spawn: swarm-coordinated parents
         // get a live-idle member, everyone else a close-on-completion subagent.
-        let is_swarm = self.swarm_context.is_some();
+
         let spawn_token = {
             let handle = if is_swarm {
                 crate::swarm_registry::MemberHandle::new_swarm(
@@ -2986,6 +3106,36 @@ impl Agent {
         "Message delivered to coordinator".into()
     }
 
+    /// The swarm store for this host's runtime root, when durable events are
+    /// enabled. All swarm identity queries go through the store — the live
+    /// registry is only a cache of running handles.
+    fn swarm_store(&self) -> Option<crate::swarm_store::SwarmStore> {
+        self.durable_events
+            .as_ref()
+            .and_then(|(hub, _)| crate::swarm_store::SwarmStore::new(hub.runtime_root()).ok())
+    }
+
+    /// This coordinator's current swarm: the most recently updated ACTIVE
+    /// swarm it created. Store-backed, so it survives the coordinator's Agent
+    /// being rebuilt for every turn.
+    fn current_swarm_id(&self) -> Option<crate::swarm_event::SwarmId> {
+        let store = self.swarm_store()?;
+        let session_id: crate::swarm_event::AgentSessionId =
+            self.session.session_id().parse().ok()?;
+        let listing = store
+            .list_swarms(
+                crate::swarm_store::SwarmScope::CurrentSession(session_id),
+                &crate::swarm_store::SwarmFilter::default(),
+            )
+            .ok()?;
+        listing
+            .records()
+            .iter()
+            .filter(|swarm| swarm.status == crate::swarm_store::SwarmStatus::Active)
+            .max_by_key(|swarm| swarm.updated_at)
+            .map(|swarm| swarm.swarm_id.clone())
+    }
+
     async fn handle_swarm_message(&self, args: &serde_json::Value) -> String {
         let raw_id = match args.get("target_session_id").and_then(|v| v.as_str()) {
             Some(id) => id.to_string(),
@@ -3042,6 +3192,35 @@ impl Agent {
             Ok(pair) => pair,
             Err(error) => return format!("swarm_message: {error}"),
         };
+        // An explicit swarm scope is validated when supplied: the target must
+        // actually belong to that swarm.
+        if let Some(store) = self.swarm_store() {
+            if let Some(raw_swarm) = args
+                .get("swarm_id")
+                .and_then(|v| v.as_str())
+                .filter(|id| !id.trim().is_empty())
+            {
+                match raw_swarm.parse::<crate::swarm_event::SwarmId>() {
+                    Ok(swarm_id) => {
+                        let in_swarm = store
+                            .members_for_swarm(&swarm_id)
+                            .map(|listing| {
+                                listing
+                                    .records()
+                                    .iter()
+                                    .any(|member| member.session_id.to_string() == target_id)
+                            })
+                            .unwrap_or(false);
+                        if !in_swarm {
+                            return format!(
+                                "swarm_message: member {target_id} is not in swarm {raw_swarm}"
+                            );
+                        }
+                    }
+                    Err(_) => return format!("swarm_message: invalid swarm_id {raw_swarm:?}"),
+                }
+            }
+        }
         let correlation_id = Some(uuid::Uuid::new_v4().to_string());
         let durable = self.durable_events.is_some();
         let idle = matches!(
@@ -3200,14 +3379,14 @@ impl Agent {
         let Some((hub, _)) = &self.durable_events else {
             return Ok(());
         };
-        let sender: crate::swarm_event::AgentSessionId =
-            self.session.session_id().parse().map_err(|_| {
-                "session id is not a UUID, cannot address a mailbox".to_string()
-            })?;
-        let target: crate::swarm_event::AgentSessionId =
-            to_session.parse().map_err(|_| {
-                format!("target session id is not a UUID, cannot address its mailbox")
-            })?;
+        let sender: crate::swarm_event::AgentSessionId = self
+            .session
+            .session_id()
+            .parse()
+            .map_err(|_| "session id is not a UUID, cannot address a mailbox".to_string())?;
+        let target: crate::swarm_event::AgentSessionId = to_session
+            .parse()
+            .map_err(|_| "target session id is not a UUID, cannot address its mailbox".to_string())?;
         let role = self
             .agent_definition
             .as_ref()
@@ -3333,6 +3512,7 @@ impl Agent {
         member: &blazer_common::tools::SwarmSpawnMember,
         session_id: String,
         briefing: String,
+        swarm_id: Option<crate::swarm_event::SwarmId>,
     ) -> Result<(), String> {
         let profile_name = member.profile.as_deref();
         let (agent_type_str, child_provider, profile_gen_override): (
@@ -3513,7 +3693,7 @@ impl Agent {
                 session_store_path: subagent_dir.clone(),
                 parent_session_id: self.session.session_id().parse().ok(),
                 coordinator_session_id: self.session.session_id().parse().ok(),
-                swarm_id: None,
+                swarm_id: swarm_id.clone(),
                 ..crate::swarm_store::AgentLaunchSpec::default()
             };
             let store = crate::swarm_store::SwarmStore::new(hub.runtime_root())
@@ -3521,7 +3701,7 @@ impl Agent {
             let ctx = MemberTerminalContext {
                 hub: std::sync::Arc::clone(hub),
                 store: std::sync::Arc::new(store),
-                swarm_id: None,
+                swarm_id: swarm_id.clone(),
                 launch: launch.clone(),
             };
             if let Ok(member_id) = session_id.parse::<crate::swarm_event::AgentSessionId>() {
@@ -3529,8 +3709,8 @@ impl Agent {
                 let record = crate::swarm_store::MemberRecord {
                     schema_version: crate::swarm_store::MEMBER_RECORD_SCHEMA_VERSION,
                     session_id: member_id,
-                    swarm_id: None,
-                    original_swarm_id: None,
+                    swarm_id: swarm_id.clone(),
+                    original_swarm_id: swarm_id.clone(),
                     coordinator_session_id: self.session.session_id().parse().ok(),
                     original_coordinator_session_id: None,
                     state: crate::swarm_event::AgentLifecycleStatus::Running,
@@ -3638,6 +3818,32 @@ impl Agent {
             .map(|m| (uuid::Uuid::new_v4().to_string(), m))
             .collect();
 
+        // Every spawn creates a first-class, persisted swarm identity. An
+        // explicit `swarm_id` argument adds to an existing swarm instead
+        // (a batch addition to a known team).
+        let swarm_id: Option<crate::swarm_event::SwarmId> = match args
+            .get("swarm_id")
+            .and_then(|v| v.as_str())
+            .filter(|id| !id.trim().is_empty())
+        {
+            Some(raw) => match raw.parse::<crate::swarm_event::SwarmId>() {
+                Ok(id) => Some(id),
+                Err(_) => {
+                    return format!("swarm_spawn: invalid swarm_id {raw:?}");
+                }
+            },
+            None => match self.swarm_store().and_then(|store| {
+                self.session
+                    .session_id()
+                    .parse::<crate::swarm_event::AgentSessionId>()
+                    .ok()
+                    .and_then(|session_id| store.create_swarm(&session_id).ok())
+            }) {
+                Some(swarm) => Some(swarm.swarm_id),
+                None => None,
+            },
+        };
+
         let mut spawned: Vec<serde_json::Value> = Vec::new();
         let mut spawn_errors: Vec<serde_json::Value> = Vec::new();
         for (session_id, member) in &plan {
@@ -3647,7 +3853,7 @@ impl Agent {
                 &plan,
             );
             if let Err(e) = self
-                .spawn_swarm_member(member, session_id.clone(), briefing)
+                .spawn_swarm_member(member, session_id.clone(), briefing, swarm_id.clone())
                 .await
             {
                 spawn_errors.push(serde_json::json!({
@@ -3664,6 +3870,7 @@ impl Agent {
         }
 
         let mut result = serde_json::json!({
+            "swarm_id": swarm_id,
             "spawned": spawned,
             "rejected": rejected.iter().map(|m| serde_json::json!({
                 "agent_type": m.agent_type.as_deref().unwrap_or("execute"),
@@ -3707,10 +3914,33 @@ impl Agent {
             .agent_type
             .clone()
             .unwrap_or_else(|| "execute".into());
+        // The member joins an explicit swarm, or this coordinator's current
+        // swarm; with no swarm anywhere, one is created.
+        let swarm_id: Option<crate::swarm_event::SwarmId> = match args
+            .get("swarm_id")
+            .and_then(|v| v.as_str())
+            .filter(|id| !id.trim().is_empty())
+        {
+            Some(raw) => match raw.parse::<crate::swarm_event::SwarmId>() {
+                Ok(id) => Some(id),
+                Err(_) => return format!("swarm_add: invalid swarm_id {raw:?}"),
+            },
+            None => match self.current_swarm_id() {
+                Some(id) => Some(id),
+                None => self.swarm_store().and_then(|store| {
+                    self.session
+                        .session_id()
+                        .parse::<crate::swarm_event::AgentSessionId>()
+                        .ok()
+                        .and_then(|session_id| store.create_swarm(&session_id).ok())
+                        .map(|swarm| swarm.swarm_id)
+                }),
+            },
+        };
         let plan = vec![(session_id.clone(), member.clone())];
         let briefing = self.swarm_briefing(&session_id, &agent_type, &plan);
         if let Err(e) = self
-            .spawn_swarm_member(&member, session_id.clone(), briefing)
+            .spawn_swarm_member(&member, session_id.clone(), briefing, swarm_id.clone())
             .await
         {
             return format!("swarm_add: {e}");
@@ -3925,14 +4155,40 @@ impl Agent {
                 role: Some("coordinate".into()),
             },
         };
-        // Hard-stop the WHOLE swarm in one call.
+        // `swarm_close(all)` means every member of the ADDRESSED swarm only —
+        // never every member this coordinator ever created. The swarm is the
+        // explicit `swarm_id`, else the coordinator's current swarm, else the
+        // whole live registry (legacy hosts without a store).
         if raw_id.trim().eq_ignore_ascii_case("all") {
-            let members: Vec<String> = self
-                .running_subagents
-                .list()
-                .into_iter()
-                .map(|member| member.session_id)
-                .collect();
+            let addressed: Option<crate::swarm_event::SwarmId> = match args
+                .get("swarm_id")
+                .and_then(|v| v.as_str())
+                .filter(|id| !id.trim().is_empty())
+            {
+                Some(raw) => match raw.parse::<crate::swarm_event::SwarmId>() {
+                    Ok(id) => Some(id),
+                    Err(_) => return format!("swarm_close: invalid swarm_id {raw:?}"),
+                },
+                None => self.current_swarm_id(),
+            };
+            let members: Vec<String> = match (addressed, self.swarm_store()) {
+                (Some(swarm_id), Some(store)) => store
+                    .members_for_swarm(&swarm_id)
+                    .map(|listing| {
+                        listing
+                            .records()
+                            .iter()
+                            .map(|member| member.session_id.to_string())
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                _ => self
+                    .running_subagents
+                    .list()
+                    .into_iter()
+                    .map(|member| member.session_id)
+                    .collect(),
+            };
             let mut closed = 0usize;
             for sid in &members {
                 if self
@@ -3943,7 +4199,9 @@ impl Agent {
                     closed += 1;
                 }
             }
-            return format!("Closed {closed} members (in-flight work cancelled).");
+            return format!(
+                "Closed {closed} members of the addressed swarm (in-flight work cancelled)."
+            );
         }
         let sid = match self.running_subagents.resolve_member_id(raw_id) {
             Ok(id) => id,
@@ -4284,17 +4542,333 @@ impl Agent {
         .to_string()
     }
 
-    async fn handle_swarm_list(&self, _args: &serde_json::Value) -> String {
-        let members = self.running_subagents.list();
-        let mut out = String::new();
-        if members.is_empty() {
-            out.push_str("No active members.\n");
-        } else {
-            out.push_str(&if self.has_running_subagents() {
-                format!("Swarm members ({} total, work in flight):\n", members.len())
-            } else {
-                format!("Swarm members ({} total, none running):\n", members.len())
+    /// The coordinator that owns this member, when it is not us.
+    ///
+    /// The question a move must answer is "who owns it", not "is there a
+    /// lease": every member acquires one on resume, so refusing on mere
+    /// existence refuses precisely the members the caller legitimately owns.
+    /// A lapsed-but-unreleased lease still belongs to its owner — expiry does
+    /// not free a member, only an explicit takeover does — so expiry is not
+    /// consulted here either.
+    fn foreign_lease_holder(
+        &self,
+        store: &crate::swarm_store::SwarmStore,
+        member_id: &crate::swarm_event::AgentSessionId,
+    ) -> Option<String> {
+        let lease = store.read_lease(member_id).ok().flatten()?;
+        let ours: Option<crate::swarm_event::AgentSessionId> =
+            self.session.session_id().parse().ok();
+        if ours.as_ref() == Some(&lease.coordinator_session_id) {
+            return None;
+        }
+        let owner = lease.coordinator_session_id.to_string();
+        Some(owner[..8.min(owner.len())].to_string())
+    }
+
+    /// `swarm_move`: move one member into another swarm. Atomic at the record
+    /// level (one write = one team), lease-validated, and audited to the old
+    /// and new teams with `MembershipChanged` (NeverWake).
+    async fn handle_swarm_move(&self, args: &serde_json::Value) -> String {
+        let raw_id = match args.get("session_id").and_then(|v| v.as_str()) {
+            Some(id) if !id.trim().is_empty() => id.trim().to_string(),
+            _ => return "swarm_move: missing session_id".to_string(),
+        };
+        let target_raw = match args.get("target_swarm_id").and_then(|v| v.as_str()) {
+            Some(id) if !id.trim().is_empty() => id.trim(),
+            _ => return "swarm_move: missing target_swarm_id".to_string(),
+        };
+        let Some(store) = self.swarm_store() else {
+            return "swarm_move: the swarm runtime is not available".into();
+        };
+        let target: crate::swarm_event::SwarmId = match target_raw.parse() {
+            Ok(id) => id,
+            Err(_) => return format!("swarm_move: invalid target_swarm_id {target_raw:?}"),
+        };
+        // Resolve the member: live registry first, then the store (an idle or
+        // paused member may not be running in this process).
+        let member_id: crate::swarm_event::AgentSessionId =
+            match self.running_subagents.resolve_member_id(&raw_id) {
+                Ok(id) => match id.parse() {
+                    Ok(parsed) => parsed,
+                    Err(_) => return format!("swarm_move: member {id} is not a UUID session"),
+                },
+                Err(_) => match raw_id.parse::<crate::swarm_event::AgentSessionId>() {
+                    Ok(id) => id,
+                    Err(_) => return format!("swarm_move: no member with id {raw_id}"),
+                },
+            };
+        // Lease validation: a member owned by another LIVE team cannot move.
+        if let Some(owner) = self.foreign_lease_holder(&store, &member_id) {
+            return format!(
+                "swarm_move: member {raw_id} is owned by another team (coordinator {owner}); release or take over its lease first"
+            );
+        }
+        // Audit BEFORE the move: the old team (including the moved member) is
+        // captured while it still names it, so the news reaches everyone it
+        // should.
+        let before_move = store
+            .get_member(&member_id)
+            .ok()
+            .flatten()
+            .and_then(|record| record.swarm_id)
+            .and_then(|old_swarm| {
+                store
+                    .members_for_swarm(&old_swarm)
+                    .ok()
+                    .map(|listing| (old_swarm, listing.into_records()))
             });
+        let moved = match store.move_member(&member_id, &target) {
+            Ok(member) => member,
+            Err(error) => return format!("swarm_move: {error}"),
+        };
+        let _ = moved;
+        let body = format!(
+            "Member moved to swarm {}",
+            &target.as_str()[..8.min(target.as_str().len())]
+        );
+        let mut told: std::collections::HashSet<String> = std::collections::HashSet::new();
+        if let Some((_old_swarm, members)) = before_move {
+            for member in members {
+                told.insert(member.session_id.to_string());
+            }
+        }
+        // The receiving team is told too: it gained a member without asking.
+        if let Ok(Some(new_team)) = store.get_swarm(&target) {
+            told.insert(new_team.coordinator_session_id.to_string());
+        }
+        for session_id in told {
+            let _ = self.enqueue_typed_event_to(
+                &session_id,
+                crate::swarm_event::AgentEventKind::MembershipChanged,
+                &body,
+                None,
+                crate::swarm_event::WakePolicy::NeverWake,
+                None,
+            );
+        }
+        serde_json::json!({
+            "status": "moved",
+            "session_id": member_id,
+            "swarm_id": target,
+        })
+        .to_string()
+    }
+
+    /// `swarm_merge`: merge an entire source swarm into a target. Explicit
+    /// only; every source member lands in the target and the source swarm is
+    /// closed. Never implicit, never partial by design.
+    async fn handle_swarm_merge(&self, args: &serde_json::Value) -> String {
+        let source_raw = match args.get("source_swarm_id").and_then(|v| v.as_str()) {
+            Some(id) if !id.trim().is_empty() => id.trim(),
+            _ => return "swarm_merge: missing source_swarm_id".to_string(),
+        };
+        let target_raw = match args.get("target_swarm_id").and_then(|v| v.as_str()) {
+            Some(id) if !id.trim().is_empty() => id.trim(),
+            _ => return "swarm_merge: missing target_swarm_id".to_string(),
+        };
+        let Some(store) = self.swarm_store() else {
+            return "swarm_merge: the swarm runtime is not available".into();
+        };
+        let source: crate::swarm_event::SwarmId = match source_raw.parse() {
+            Ok(id) => id,
+            Err(_) => return format!("swarm_merge: invalid source_swarm_id {source_raw:?}"),
+        };
+        let target: crate::swarm_event::SwarmId = match target_raw.parse() {
+            Ok(id) => id,
+            Err(_) => return format!("swarm_merge: invalid target_swarm_id {target_raw:?}"),
+        };
+        // Ownership is checked for the WHOLE source before the first write.
+        // The store moves members one file at a time, so a per-member check
+        // inside that loop would half-merge the team before refusing.
+        if let Ok(listing) = store.members_for_swarm(&source) {
+            for member in listing.records() {
+                if let Some(owner) = self.foreign_lease_holder(&store, &member.session_id) {
+                    let short =
+                        &member.session_id.as_str()[..8.min(member.session_id.as_str().len())];
+                    return format!(
+                        "swarm_merge: member {short} is owned by another team (coordinator {owner}); nothing was merged"
+                    );
+                }
+            }
+        }
+        let moved = match store.merge_swarms(&source, &target) {
+            Ok(count) => count,
+            Err(error) => return format!("swarm_merge: {error}"),
+        };
+        let body = format!(
+            "Swarm merged into {}",
+            &target.as_str()[..8.min(target.as_str().len())]
+        );
+        if let Ok(listing) = store.members_for_swarm(&target) {
+            for member in listing.records() {
+                let _ = self.enqueue_typed_event_to(
+                    &member.session_id.to_string(),
+                    crate::swarm_event::AgentEventKind::MembershipChanged,
+                    &body,
+                    None,
+                    crate::swarm_event::WakePolicy::NeverWake,
+                    None,
+                );
+            }
+        }
+        serde_json::json!({
+            "status": "merged",
+            "source_swarm_id": source,
+            "target_swarm_id": target,
+            "members_moved": moved,
+        })
+        .to_string()
+    }
+
+    async fn handle_swarm_list(&self, args: &serde_json::Value) -> String {
+        let scope = args
+            .get("scope")
+            .and_then(|v| v.as_str())
+            .unwrap_or("this_session");
+        let status_filter = args
+            .get("status")
+            .and_then(|v| v.as_str())
+            .filter(|status| !status.trim().is_empty());
+        let swarm_filter: Option<crate::swarm_event::SwarmId> = match args
+            .get("swarm_id")
+            .and_then(|v| v.as_str())
+            .filter(|id| !id.trim().is_empty())
+        {
+            Some(raw) => match raw.parse::<crate::swarm_event::SwarmId>() {
+                Ok(id) => Some(id),
+                Err(_) => return format!("swarm_list: invalid swarm_id {raw:?}"),
+            },
+            None => None,
+        };
+        let include_closed = args
+            .get("include_closed")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+
+        let mut out = String::new();
+        let session_id: Option<crate::swarm_event::AgentSessionId> =
+            self.session.session_id().parse().ok();
+
+        if let Some(store) = self.swarm_store() {
+            // Swarms, scoped.
+            let swarm_scope = match scope {
+                "all" => crate::swarm_store::SwarmScope::All,
+                "attached" => session_id
+                    .as_ref()
+                    .map(|id| crate::swarm_store::SwarmScope::CurrentSession(id.clone()))
+                    .unwrap_or(crate::swarm_store::SwarmScope::All),
+                _ => session_id
+                    .as_ref()
+                    .map(|id| crate::swarm_store::SwarmScope::CurrentSession(id.clone()))
+                    .unwrap_or(crate::swarm_store::SwarmScope::All),
+            };
+            let filter = crate::swarm_store::SwarmFilter {
+                include_closed,
+                ..Default::default()
+            };
+            if let Ok(swarms) = store.list_swarms(swarm_scope.clone(), &filter) {
+                for swarm in swarms.records() {
+                    if let Some(requested) = &swarm_filter {
+                        if requested != &swarm.swarm_id {
+                            continue;
+                        }
+                    }
+                    out.push_str(&format!(
+                        "Swarm {} [{}] coordinator {} — {} members\n",
+                        &swarm.swarm_id.as_str()[..8.min(swarm.swarm_id.as_str().len())],
+                        swarm.status.as_str(),
+                        &swarm.coordinator_session_id.as_str()
+                            [..8.min(swarm.coordinator_session_id.as_str().len())],
+                        swarm.member_ids.len(),
+                    ));
+                }
+            }
+
+            // Members, scoped, from the store (the authority).
+            let members = match (&swarm_filter, scope) {
+                (Some(swarm_id), _) => store
+                    .members_for_swarm(swarm_id)
+                    .map(|listing| listing.into_records())
+                    .unwrap_or_default(),
+                _ => match &session_id {
+                    Some(id) => store
+                        .members_for_session(id)
+                        .map(|listing| listing.into_records())
+                        .unwrap_or_default(),
+                    None => Vec::new(),
+                },
+            };
+            if members.is_empty() {
+                out.push_str("No active swarms.\n");
+            }
+            for member in members {
+                if let Some(status) = status_filter {
+                    if member.state.as_str() != status {
+                        continue;
+                    }
+                }
+                if member.state == crate::swarm_event::AgentLifecycleStatus::Closed
+                    && !include_closed
+                {
+                    continue;
+                }
+                let lease_owner = store
+                    .read_lease(&member.session_id)
+                    .ok()
+                    .flatten()
+                    .map(|lease| {
+                        format!(
+                            "lease={}:gen{}",
+                            &lease.host_instance_id[..8.min(lease.host_instance_id.len())],
+                            lease.generation
+                        )
+                    })
+                    .unwrap_or_else(|| "lease=none".to_string());
+                let effort = member
+                    .launch
+                    .generation
+                    .reasoning_effort
+                    .clone()
+                    .unwrap_or_else(|| "auto".to_string());
+                out.push_str(&format!(
+                    "  {} [{}] {} [{}] profile={} model={} provider={} effort={} swarm={} {} — {}\n",
+                    &member.session_id.as_str()[..8.min(member.session_id.as_str().len())],
+                    member.launch.builtin_role,
+                    member.state.as_str(),
+                    member
+                        .launch
+                        .profile_name
+                        .as_deref()
+                        .unwrap_or("default"),
+                    member
+                        .launch
+                        .profile_name
+                        .as_deref()
+                        .unwrap_or("default"),
+                    member.launch.model,
+                    member.launch.provider_id,
+                    effort,
+                    member
+                        .swarm_id
+                        .as_ref()
+                        .map(|id| id.as_str()[..8.min(id.as_str().len())].to_string())
+                        .unwrap_or_else(|| "none".to_string()),
+                    lease_owner,
+                    member.objective,
+                ));
+            }
+        } else {
+            // Legacy host without durable events: live registry only.
+            let members = self.running_subagents.list();
+            if members.is_empty() {
+                out.push_str("No active members.\n");
+            } else {
+                out.push_str(&if self.has_running_subagents() {
+                    format!("Swarm members ({} total, work in flight):\n", members.len())
+                } else {
+                    format!("Swarm members ({} total, none running):\n", members.len())
+                });
+            }
             for m in &members {
                 let marker = match m.status {
                     crate::swarm_registry::MemberStatus::Spawning => "[spawning]",
@@ -4323,8 +4897,10 @@ impl Agent {
         let subagent_dir = crate::session::blazer_dir()
             .join("sessions")
             .join("subagent");
-        let live_ids: std::collections::HashSet<String> = members
-            .iter()
+        let live_ids: std::collections::HashSet<String> = self
+            .running_subagents
+            .list()
+            .into_iter()
             .map(|m| m.session_id.clone())
             .collect();
         let resumable = list_resumable_subagent_sessions(&subagent_dir, &live_ids);
@@ -5735,7 +6311,6 @@ mod compacted_history_tests {
 
 #[cfg(test)]
 mod parse_subagent_and_marker_tests {
-    use super::*;
 
     #[test]
     fn parse_subagent_report_extracts_structured_output() {
@@ -6168,7 +6743,11 @@ mod durable_event_delivery_tests {
         fn health(
             &self,
         ) -> std::pin::Pin<
-            Box<dyn std::future::Future<Output = anyhow::Result<blazer_common::llm::LlmHealth>> + Send + '_>,
+            Box<
+                dyn std::future::Future<Output = anyhow::Result<blazer_common::llm::LlmHealth>>
+                    + Send
+                    + '_,
+            >,
         > {
             Box::pin(async {
                 Ok(blazer_common::llm::LlmHealth {

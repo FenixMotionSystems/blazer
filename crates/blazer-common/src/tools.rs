@@ -138,6 +138,10 @@ pub enum ToolType {
     /// the member stays addressable and re-taskable. Double-ESC on the
     /// coordinator maps to this.
     SwarmPause,
+    /// Move one member into another swarm (explicit, audited).
+    SwarmMove,
+    /// Merge one swarm into another (explicit, never implicit).
+    SwarmMerge,
     /// Agent-initiated mode transition (swarm / plan / accept_edits).
     /// Always requires user approval for swarm target.
     SwitchMode,
@@ -379,6 +383,8 @@ impl ToolType {
             Self::SwarmAskCoordinator => "swarm_ask_coordinator",
             Self::SwarmReply => "swarm_reply",
             Self::SwarmPause => "swarm_pause",
+            Self::SwarmMove => "swarm_move",
+            Self::SwarmMerge => "swarm_merge",
             Self::SwitchMode => "switch_mode",
             Self::Lsp => "lsp",
             Self::AskUser => "ask_user",
@@ -490,6 +496,8 @@ impl ToolType {
             "swarm_ask_coordinator" | "SwarmAskCoordinator" => Some(Self::SwarmAskCoordinator),
             "swarm_reply" | "SwarmReply" => Some(Self::SwarmReply),
             "swarm_pause" | "SwarmPause" => Some(Self::SwarmPause),
+            "swarm_move" | "SwarmMove" => Some(Self::SwarmMove),
+            "swarm_merge" | "SwarmMerge" => Some(Self::SwarmMerge),
             "switch_mode" | "SwitchMode" => Some(Self::SwitchMode),
             "lsp" | "Lsp" => Some(Self::Lsp),
             "ask_user" | "AskUser" | "question" => Some(Self::AskUser),
@@ -618,6 +626,8 @@ impl ToolType {
             Self::SwarmAskCoordinator => "Ask your coordinator a question and block until it answers. Use it when you need a decision, information, or permission only the coordinator has — you WAIT (without spending tokens) until it replies. Never use it to report completion; your final response is the delivery.",
             Self::SwarmReply => "Answer one of your members' coordinator questions. The request must be an open question addressed to you; unknown, foreign, or already-closed requests are rejected. A duplicate answer to the same question is idempotent.",
             Self::SwarmPause => "Pause one swarm member's current turn: its in-flight generation is interrupted cleanly, the member stays a member (idle and re-taskable), and a later message wakes it with a fresh turn. Use it to stop a worker that is off track without dissolving the team.",
+            Self::SwarmMove => "Move one member to another swarm. Explicit and audited: the member keeps its identity and history, its record is rewritten once (no member is ever in two teams), and both the old and new teams get a membership event.",
+            Self::SwarmMerge => "Merge an entire source swarm into a target swarm: every member of the source becomes a member of the target and the source swarm is closed. Explicit only — teams are never merged implicitly.",
             Self::SwarmList => "List the swarm's live members with their lifecycle status ([running]/[idle]/[crashed]) plus closed sub-agent sessions that can be relaunched with sub_agent_resume ([closed-resumable])",
             Self::SwitchMode => "Request a mode transition (swarm / plan / accept_edits)",
             Self::Lsp => "Query LSP for code intelligence (hover, definitions, references)",
@@ -722,6 +732,8 @@ impl ToolType {
             Self::SwarmAskCoordinator => "❓",
             Self::SwarmReply => "💬",
             Self::SwarmPause => "⏸",
+            Self::SwarmMove => "➡️",
+            Self::SwarmMerge => "🔀",
             Self::SwitchMode => "⚙️",
             Self::Lsp => "💡",
             Self::AskUser => "💬",
@@ -902,6 +914,8 @@ impl ToolType {
                 | Self::SwarmAskCoordinator
                 | Self::SwarmReply
                 | Self::SwarmPause
+                | Self::SwarmMove
+                | Self::SwarmMerge
                 | Self::SwitchMode
         )
     }
@@ -947,6 +961,8 @@ impl ToolType {
             Self::SwarmAskCoordinator,
             Self::SwarmReply,
             Self::SwarmPause,
+            Self::SwarmMove,
+            Self::SwarmMerge,
             Self::SwitchMode,
             Self::Lsp,
             Self::AskUser,
@@ -1633,6 +1649,36 @@ impl ToolType {
                     }
                 },
                 "required": ["session_id"]
+            }),
+
+            Self::SwarmMove => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "session_id of the member to move."
+                    },
+                    "target_swarm_id": {
+                        "type": "string",
+                        "description": "The swarm to move the member into."
+                    }
+                },
+                "required": ["session_id", "target_swarm_id"]
+            }),
+
+            Self::SwarmMerge => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "source_swarm_id": {
+                        "type": "string",
+                        "description": "The swarm to merge (its members move to the target; it is then closed)."
+                    },
+                    "target_swarm_id": {
+                        "type": "string",
+                        "description": "The swarm that absorbs the source's members."
+                    }
+                },
+                "required": ["source_swarm_id", "target_swarm_id"]
             }),
 
             Self::SwitchMode => serde_json::json!({
@@ -2956,7 +3002,7 @@ impl ToolType {
             Self::ImageAnalysis => "prompt: str, file_id?: str",
            Self::SubAgent => "type: str, task: str, mode: str, profile?: str, context?: str",
             Self::SubAgentInject => "session_id: str, message: str, method?: message|reminder|steer, wake?: auto|never|if_idle|always",
-            Self::SubAgentResume => "session_id: str, task: str, description?: str",
+            Self::SubAgentResume => "session_id: str, task: str, description?: str, attach?: existing|current_swarm|new_swarm|standalone, swarm_id?: str, takeover?: bool",
             Self::Lsp => "action: str, path: str, line?: int",
             Self::AskUser => "question: str, options?: [str] (use ['none'] for freeform-only)",
             Self::OracleCall => "stuck_on: str, question: str",
@@ -3017,14 +3063,16 @@ impl ToolType {
             Self::ActivateGoal => "objective: str, hard_conditions?: [str], soft_criteria?: [str]",
             Self::KnowledgeSearch => "query: str, top_k?: int",
             Self::KnowledgeRead => "name: str",
-            Self::SwarmSpawn => "members: [{objective: str, workspace?: str, agent_type?: str, profile?: str, description: str}] (min 1)",
+            Self::SwarmSpawn => "members: [{objective: str, workspace?: str, agent_type?: str, profile?: str, description: str}] (min 1) — creates/returns a swarm_id",
             Self::SwarmAdd => "objective: str, workspace?: str, agent_type?: str, profile?: str, description: str",
             Self::SwarmMessage => "target_session_id: str, message: str, description: str, delivery?: message|reminder|steer, wake?: auto|never|if_idle|always",
-            Self::SwarmClose => "session_id: str (or \"all\" to hard-stop the WHOLE swarm)",
-            Self::SwarmList => "(no params)",
+            Self::SwarmClose => "session_id: str, or \"all\" with swarm_id?: str to close the ADDRESSED swarm only",
+            Self::SwarmList => "scope?: this_session|attached|all, status?: str, swarm_id?: str, include_closed?: bool",
             Self::SwarmAskCoordinator => "question: str, options?: [str], allow_freeform?: bool, context?: str",
             Self::SwarmReply => "request_id: str, answer: str",
             Self::SwarmPause => "session_id: str",
+            Self::SwarmMove => "session_id: str, target_swarm_id: str",
+            Self::SwarmMerge => "source_swarm_id: str, target_swarm_id: str",
             Self::SwitchMode => "mode: str, reason: str",
         }
     }
@@ -3056,7 +3104,7 @@ impl ToolType {
             Self::ImageAnalysis => "prompt: str, file_id?: str, image_path?: str",
           Self::SubAgent => "type: plan|investigate|explore|review|execute, task: str, mode: blocking|async, profile?: str, context?: str",
             Self::SubAgentInject => "session_id: str, message: str, method?: message|reminder|steer (steer interrupts the in-flight generation), wake?: auto|never|if_idle|always",
-            Self::SubAgentResume => "session_id: str (closed session, see swarm_list), task: str, description?: str",
+            Self::SubAgentResume => "session_id: str (closed session, see swarm_list), task: str, description?: str, attach?: existing|current_swarm|new_swarm|standalone, swarm_id?: str, takeover?: bool",
             Self::Lsp => "action: str, path: str, line?: int, column?: int",
             Self::AskUser => "question: str, options?: [str], allow_freeform?: bool (typed input is always available; use ['none'] for freeform-only)",
             Self::OracleCall => {
@@ -3122,11 +3170,13 @@ impl ToolType {
             Self::SwarmSpawn => "members: [{objective: str, workspace?: str, agent_type?: plan|investigate|execute|review|explore, profile?: str, description: str}] — spawn the FULL team in one call",
             Self::SwarmAdd => "objective: str, workspace?: str, agent_type?: plan|investigate|execute|review|explore, profile?: str, description: str",
             Self::SwarmMessage => "target_session_id: str, message: str, description: str, delivery?: message|reminder|steer, wake?: auto|never|if_idle|always",
-            Self::SwarmClose => "session_id: str (or \"all\" to hard-stop the WHOLE swarm)",
-            Self::SwarmList => "(no params)",
+            Self::SwarmClose => "session_id: str, or \"all\" with swarm_id?: str to close the ADDRESSED swarm only",
+            Self::SwarmList => "scope?: this_session|attached|all, status?: str, swarm_id?: str, include_closed?: bool",
             Self::SwarmAskCoordinator => "question: str, options?: [str], allow_freeform?: bool, context?: str — blocks until the coordinator answers",
             Self::SwarmReply => "request_id: str, answer: str",
             Self::SwarmPause => "session_id: str",
+            Self::SwarmMove => "session_id: str, target_swarm_id: str",
+            Self::SwarmMerge => "source_swarm_id: str, target_swarm_id: str",
             Self::SwitchMode => "mode: plan|swarm|accept_edits, reason: str",
         };
         format!("{}({}) — {}", self.name(), params, self.description())

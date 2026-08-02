@@ -733,7 +733,6 @@ mod tests {
         assert!(!reg.has_queued("m2"));
     }
 
-    #[test]
     // ── Phase 3 small fix: unique-prefix id resolution ──
 
     #[test]
