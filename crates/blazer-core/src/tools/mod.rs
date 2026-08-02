@@ -1352,6 +1352,7 @@ impl ToolExecutor {
             | ToolType::SwarmList
             | ToolType::SwarmAskCoordinator
             | ToolType::SwarmReply
+            | ToolType::SwarmPause
             | ToolType::SwitchMode => Err(anyhow::anyhow!(
                 "{} is handled by the Agent; it should never reach the tool executor.",
                 tool.name()

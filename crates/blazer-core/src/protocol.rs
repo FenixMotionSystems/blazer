@@ -60,6 +60,12 @@ pub enum HostMessage {
     /// Handled TUI-side as Cancel + queued UserMessage; variant exists for server relay.
     Steer { text: String },
 
+    /// Pause the CURRENT turn: abort the in-flight provider call and end the
+    /// turn WITHOUT a completion event. Membership, mailbox, provider config,
+    /// and injectability stay intact; a later wake/re-task starts a fresh
+    /// turn. The reason records who asked and why.
+    Pause { reason: crate::AgentStopReason },
+
     /// Manual `/compact` trigger. Sent to a dedicated compaction-only agent
     /// run (see `Agent::run_manual_compaction`), which performs the same
     /// core `force_compaction` used by automatic mid-turn compaction — with

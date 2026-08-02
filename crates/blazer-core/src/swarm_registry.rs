@@ -32,6 +32,12 @@ pub enum MemberStatus {
     /// The member's turn is suspended on a `swarm_ask_coordinator` question;
     /// it consumes no tokens until the coordinator answers or closes it.
     WaitingCoordinator,
+    /// The current turn was paused (double-ESC / swarm_pause); membership,
+    /// mailbox, and injectability are intact and a re-task wakes it.
+    Paused,
+    /// The member is being closed: cancelled, waiting for its run task to
+    /// end (bounded), before removal.
+    Closing,
     Closed,
     Crashed,
 }
@@ -61,6 +67,10 @@ pub struct MemberHandle {
     /// draining its dead child's channel; the monitor's final cleanup must only
     /// evict its OWN generation, never the fresh one (see `close_if_token`).
     pub spawn_token: String,
+    /// Signalled `true` when this member's run task has ended (its event
+    /// channel closed). `close_member` waits on it (bounded) so a clean close
+    /// is distinguishable from a forced one.
+    pub run_ended: tokio::sync::watch::Sender<bool>,
 }
 
 impl MemberHandle {
@@ -84,6 +94,7 @@ impl MemberHandle {
             is_swarm,
             spawned_at: chrono::Utc::now(),
             spawn_token: uuid::Uuid::new_v4().to_string(),
+            run_ended: tokio::sync::watch::channel(false).0,
         }
     }
     pub fn new_swarm(
@@ -182,6 +193,44 @@ impl SwarmRegistry {
             member.cancel.cancel();
         }
         self.clear_queued(session_id);
+    }
+
+    /// Begin a graceful close: mark the member `Closing` and hand back its
+    /// lifetime token plus the run-end signal. The member stays in the
+    /// registry until [`SwarmRegistry::remove_if_token`] — the closer cancels
+    /// the token, waits (bounded) for the run end, then removes it. Returns
+    /// `None` if the member is not reachable.
+    pub fn mark_closing(
+        &self,
+        session_id: &str,
+    ) -> Option<(
+        CancellationToken,
+        tokio::sync::watch::Receiver<bool>,
+        String,
+    )> {
+        let mut members = self.lock();
+        let member = members.get_mut(session_id)?;
+        member.status = MemberStatus::Closing;
+        Some((
+            member.cancel.clone(),
+            member.run_ended.subscribe(),
+            member.spawn_token.clone(),
+        ))
+    }
+
+    /// Remove a member only if it is still OUR generation. Guards against an
+    /// old close racing a fresh `sub_agent_resume` registration.
+    pub fn remove_if_token(&self, session_id: &str, spawn_token: &str) -> bool {
+        let mut members = self.lock();
+        if members
+            .get(session_id)
+            .is_some_and(|m| m.spawn_token == spawn_token)
+        {
+            members.remove(session_id);
+            self.clear_queued(session_id);
+            return true;
+        }
+        false
     }
 
     /// Hard-stop the ENTIRE swarm: cancel and remove every member. Returns how

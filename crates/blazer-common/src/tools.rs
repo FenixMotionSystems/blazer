@@ -134,6 +134,10 @@ pub enum ToolType {
     /// Answer one of the member coordinator questions.
     /// Only available where the addressed request is visible.
     SwarmReply,
+    /// Pause a member's current turn: its in-flight work is interrupted and
+    /// the member stays addressable and re-taskable. Double-ESC on the
+    /// coordinator maps to this.
+    SwarmPause,
     /// Agent-initiated mode transition (swarm / plan / accept_edits).
     /// Always requires user approval for swarm target.
     SwitchMode,
@@ -374,6 +378,7 @@ impl ToolType {
             Self::SwarmList => "swarm_list",
             Self::SwarmAskCoordinator => "swarm_ask_coordinator",
             Self::SwarmReply => "swarm_reply",
+            Self::SwarmPause => "swarm_pause",
             Self::SwitchMode => "switch_mode",
             Self::Lsp => "lsp",
             Self::AskUser => "ask_user",
@@ -484,6 +489,7 @@ impl ToolType {
             "swarm_list" | "SwarmList" => Some(Self::SwarmList),
             "swarm_ask_coordinator" | "SwarmAskCoordinator" => Some(Self::SwarmAskCoordinator),
             "swarm_reply" | "SwarmReply" => Some(Self::SwarmReply),
+            "swarm_pause" | "SwarmPause" => Some(Self::SwarmPause),
             "switch_mode" | "SwitchMode" => Some(Self::SwitchMode),
             "lsp" | "Lsp" => Some(Self::Lsp),
             "ask_user" | "AskUser" | "question" => Some(Self::AskUser),
@@ -611,6 +617,7 @@ impl ToolType {
             Self::SwarmClose => "Close a swarm member agent, ending its session and removing it from the swarm",
             Self::SwarmAskCoordinator => "Ask your coordinator a question and block until it answers. Use it when you need a decision, information, or permission only the coordinator has — you WAIT (without spending tokens) until it replies. Never use it to report completion; your final response is the delivery.",
             Self::SwarmReply => "Answer one of your members' coordinator questions. The request must be an open question addressed to you; unknown, foreign, or already-closed requests are rejected. A duplicate answer to the same question is idempotent.",
+            Self::SwarmPause => "Pause one swarm member's current turn: its in-flight generation is interrupted cleanly, the member stays a member (idle and re-taskable), and a later message wakes it with a fresh turn. Use it to stop a worker that is off track without dissolving the team.",
             Self::SwarmList => "List the swarm's live members with their lifecycle status ([running]/[idle]/[crashed]) plus closed sub-agent sessions that can be relaunched with sub_agent_resume ([closed-resumable])",
             Self::SwitchMode => "Request a mode transition (swarm / plan / accept_edits)",
             Self::Lsp => "Query LSP for code intelligence (hover, definitions, references)",
@@ -714,6 +721,7 @@ impl ToolType {
             Self::SwarmList => "📋",
             Self::SwarmAskCoordinator => "❓",
             Self::SwarmReply => "💬",
+            Self::SwarmPause => "⏸",
             Self::SwitchMode => "⚙️",
             Self::Lsp => "💡",
             Self::AskUser => "💬",
@@ -893,6 +901,7 @@ impl ToolType {
                 | Self::SwarmList
                 | Self::SwarmAskCoordinator
                 | Self::SwarmReply
+                | Self::SwarmPause
                 | Self::SwitchMode
         )
     }
@@ -937,6 +946,7 @@ impl ToolType {
             Self::SwarmList,
             Self::SwarmAskCoordinator,
             Self::SwarmReply,
+            Self::SwarmPause,
             Self::SwitchMode,
             Self::Lsp,
             Self::AskUser,
@@ -1612,6 +1622,17 @@ impl ToolType {
                     }
                 },
                 "required": ["request_id", "answer"]
+            }),
+
+            Self::SwarmPause => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "session_id": {
+                        "type": "string",
+                        "description": "session_id of the member to pause. Its current turn is interrupted; it stays a member and a later message re-tasks it."
+                    }
+                },
+                "required": ["session_id"]
             }),
 
             Self::SwitchMode => serde_json::json!({
@@ -3003,6 +3024,7 @@ impl ToolType {
             Self::SwarmList => "(no params)",
             Self::SwarmAskCoordinator => "question: str, options?: [str], allow_freeform?: bool, context?: str",
             Self::SwarmReply => "request_id: str, answer: str",
+            Self::SwarmPause => "session_id: str",
             Self::SwitchMode => "mode: str, reason: str",
         }
     }
@@ -3104,6 +3126,7 @@ impl ToolType {
             Self::SwarmList => "(no params)",
             Self::SwarmAskCoordinator => "question: str, options?: [str], allow_freeform?: bool, context?: str — blocks until the coordinator answers",
             Self::SwarmReply => "request_id: str, answer: str",
+            Self::SwarmPause => "session_id: str",
             Self::SwitchMode => "mode: plan|swarm|accept_edits, reason: str",
         };
         format!("{}({}) — {}", self.name(), params, self.description())

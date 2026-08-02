@@ -676,6 +676,10 @@ pub enum SwarmStoreError {
         request_id: String,
         detail: String,
     },
+    InvalidTransition {
+        from: String,
+        to: String,
+    },
 }
 
 impl fmt::Display for SwarmStoreError {
@@ -718,6 +722,10 @@ impl fmt::Display for SwarmStoreError {
             Self::AskConflict { request_id, detail } => {
                 write!(formatter, "ask {request_id}: {detail}")
             }
+            Self::InvalidTransition { from, to } => write!(
+                formatter,
+                "invalid member lifecycle transition {from} → {to}"
+            ),
         }
     }
 }
@@ -990,6 +998,7 @@ impl SwarmStore {
                 kind: "member",
                 id: session_id.to_string(),
             })?;
+        validate_lifecycle_transition(&member.state, &state)?;
         let now = self.clock.now();
         member.transition_history.push(LifecycleTransition {
             from: Some(member.state.clone()),
@@ -1766,6 +1775,56 @@ fn validate_request_id(
         });
     }
     Ok(())
+}
+
+/// The member lifecycle: `Spawning → Running ↔ Idle/WaitingCoordinator/Paused
+/// → Closing → Closed`, plus `Crashed` from any live state and an explicit
+/// relaunch back to `Running`. `Closed` and `Failed` are terminal; anything
+/// else is an invalid transition and leaves the persisted state unchanged.
+pub fn validate_lifecycle_transition(
+    from: &AgentLifecycleStatus,
+    to: &AgentLifecycleStatus,
+) -> Result<(), SwarmStoreError> {
+    use AgentLifecycleStatus as S;
+    let allowed = match from {
+        S::Spawning => matches!(to, S::Running | S::Closing | S::Crashed),
+        S::Running => matches!(
+            to,
+            S::Idle
+                | S::WaitingCoordinator
+                | S::Paused
+                | S::Closing
+                | S::Crashed
+                | S::Failed
+                | S::Completed
+        ),
+        S::Idle => matches!(
+            to,
+            S::Running | S::WaitingCoordinator | S::Paused | S::Closing | S::Crashed
+        ),
+        S::WaitingCoordinator => matches!(
+            to,
+            S::Running | S::Idle | S::Paused | S::Closing | S::Crashed
+        ),
+        S::Paused => matches!(
+            to,
+            S::Running | S::WaitingCoordinator | S::Closing | S::Crashed
+        ),
+        S::Closing => matches!(to, S::Closed | S::Crashed),
+        // Terminal states only leave by an explicit relaunch (a fresh record
+        // for a resumed member), never by an in-place transition.
+        S::Closed | S::Failed | S::Completed => matches!(to, S::Crashed),
+        S::Crashed => matches!(to, S::Running | S::Closed),
+        S::Unknown(_) => true,
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(SwarmStoreError::InvalidTransition {
+            from: from.as_str().to_string(),
+            to: to.as_str().to_string(),
+        })
+    }
 }
 
 fn validate_session_id(field: &'static str, id: &AgentSessionId) -> Result<(), SwarmStoreError> {

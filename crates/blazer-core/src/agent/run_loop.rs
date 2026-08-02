@@ -8,6 +8,13 @@ impl Agent {
         let loop_started = std::time::Instant::now();
         let max_iter = self.config.max_iterations;
 
+        // A fresh per-turn control token: a pause cancels THIS turn only, and
+        // the next turn starts with a new one. The lifetime token (`cancel`)
+        // stays for close/shutdown.
+        self.turn_token = CancellationToken::new();
+        self.turn_pause_reason = None;
+        self.turn_aborted_by_lifetime = false;
+
         // Member completions that arrived while NO agent turn was alive for this
         // session (coordinator was closed) are parked in the session registry's
         // outbox. Deliver them now so the model sees them as ordinary injected
@@ -55,6 +62,11 @@ impl Agent {
         // long as context budget remains, instead of hard-stopping mid-plan.
         loop {
             'turn: for _iter in 0..max_iter {
+                // A pause requested between iterations ends the turn now.
+                if self.turn_pause_reason.is_some() || self.turn_aborted_by_lifetime {
+                    let _ = self.set_state(AgentState::Idle).await;
+                    return Ok(());
+                }
                 // Drain non-interrupting host messages (Reminder → pending_system_reminders, Steer → steer_pending)
                 self.drain_host_reminders();
 
@@ -194,12 +206,13 @@ impl Agent {
                 };
 
                 // 3. Stream completion. The provider gets a per-call CHILD
-                // token: a steer cancels only the in-flight call (the turn
-                // continues with the new direction), while the parent token
-                // (user cancel / member hard-stop) still aborts everything —
-                // cancelling a parent cancels its children.
+                // token of the per-TURN token: a steer or pause cancels only
+                // the in-flight call (the turn ends on pause, continues on
+                // steer), while the lifetime token (close / app shutdown) still
+                // aborts everything via the select below — cancelling a parent
+                // cancels its children.
                 self.set_state(AgentState::Processing).await?;
-                let call_cancel = self.cancel.child_token();
+                let call_cancel = self.turn_token.child_token();
                 let mut rx = self
                     .main_provider
                     .stream_completion(input, call_cancel.clone());
@@ -224,8 +237,20 @@ impl Agent {
                             host_msg = hrx.recv() => {
                                 match host_msg {
                                     Some(HostMessage::Cancel) => {
+                                        call_cancel.cancel();
                                         self.cancel.cancel();
                                         // Drain remaining stream tokens (provider will stop quickly)
+                                        while rx.recv().await.is_some() {}
+                                        break;
+                                    }
+                                    Some(HostMessage::Pause { reason }) => {
+                                        // Pause the CURRENT turn: abort the
+                                        // in-flight call and end the turn with
+                                        // no completion event. The next turn
+                                        // gets a fresh token.
+                                        self.turn_pause_reason = Some(reason);
+                                        call_cancel.cancel();
+                                        self.turn_token.cancel();
                                         while rx.recv().await.is_some() {}
                                         break;
                                     }
@@ -275,6 +300,16 @@ impl Agent {
                                     Some(e) => e,
                                     None => break,
                                 }
+                            }
+                            _ = self.cancel.cancelled() => {
+                                // Lifetime cancellation (close / application
+                                // shutdown): abort the in-flight call and end
+                                // the turn WITHOUT a completion — a deliberate
+                                // close is never a report.
+                                call_cancel.cancel();
+                                self.turn_aborted_by_lifetime = true;
+                                while rx.recv().await.is_some() {}
+                                break;
                             }
                         }
                     } else {
@@ -394,6 +429,40 @@ impl Agent {
                     }
                 }
                 self.host_rx = host_rx;
+
+                // A pause or a lifetime abort ended the generation mid-stream.
+                // Persist the partial text so the transcript is honest, but end
+                // the turn WITHOUT a completion event: a pause is not a report,
+                // and a deliberate close is never a completion.
+                if self.turn_pause_reason.is_some() || self.turn_aborted_by_lifetime {
+                    if !full_response.trim().is_empty() || !full_thinking.trim().is_empty() {
+                        let ts = now_ts();
+                        let visible = strip_model_internal_blocks(&full_response);
+                        let suffix = if self.turn_pause_reason.is_some() {
+                            "_[turno pausado]_"
+                        } else {
+                            "_[detenido]_"
+                        };
+                        let stopped_content =
+                            format!("{}\n\n{suffix}", visible.trim_end());
+                        let thinking_opt = if full_thinking.trim().is_empty() {
+                            None
+                        } else {
+                            Some(full_thinking.clone())
+                        };
+                        let _ = self.append_session_entry(&SessionEntry::Assistant {
+                            content: stopped_content,
+                            thinking: thinking_opt,
+                            ts,
+                            input_tokens: Some(total_input_tokens as u64),
+                            output_tokens: Some(total_output_tokens as u64),
+                            model: self.model_name.clone(),
+                            provider: self.provider_id.clone(),
+                        });
+                    }
+                    let _ = self.set_state(AgentState::Idle).await;
+                    return Ok(());
+                }
 
                 if self.cancel.is_cancelled() {
                     // Clear any active goal on cancel (Esc stops the Goal Mode loop).
@@ -1198,6 +1267,8 @@ impl Agent {
                         self.handle_swarm_ask_coordinator(&call.arguments).await
                     } else if tool_type == ToolType::SwarmReply {
                         self.handle_swarm_reply(&call.arguments).await
+                    } else if tool_type == ToolType::SwarmPause {
+                        self.handle_swarm_pause(&call.arguments).await
                     } else if tool_type == ToolType::SwitchMode {
                         self.handle_switch_mode(&call.arguments).await
                     } else if tool_type == ToolType::ActivateGoal {
@@ -4786,15 +4857,25 @@ mod swarm_ask_tests {
             .expect("persisted ask");
         assert_eq!(ask.status, AskStatus::Closed);
 
-        // ...and the member's mailbox holds the typed Closed event.
-        wait_for_pending(&hub, &member, 1).await;
-        let closed = hub.claim_next(&member).unwrap().unwrap();
-        assert_eq!(closed.event().kind, AgentEventKind::Closed);
-        assert_eq!(
-            closed.event().correlation_id.as_deref(),
-            Some(request_id.as_str())
+        // ...and the member's turn incorporated the typed Closed event before
+        // its run task ended (drained at the next safe boundary).
+        let subagent_dir = crate::session::blazer_dir().join("sessions").join("subagent");
+        let member_store = crate::session::SessionStore::new_in_dir(&subagent_dir, &sid).unwrap();
+        let entries = member_store.load().unwrap();
+        assert!(
+            entries.iter().any(|entry| matches!(
+                entry,
+                crate::session::SessionEntry::AgentEvent { event, .. }
+                    if event.kind == AgentEventKind::Closed
+                        && event.correlation_id.as_deref() == Some(request_id.as_str())
+            )),
+            "the member's session must record the typed Closed resolution"
         );
-        hub.ack(&member, &closed).unwrap();
+        assert_eq!(
+            hub.pending_for_session(&member).unwrap(),
+            0,
+            "the Closed event was incorporated, not left queued"
+        );
     }
 
     /// The ask survives a coordinator restart: a fresh agent object for the
@@ -4876,5 +4957,589 @@ mod swarm_ask_tests {
         );
 
         agent.running_subagents.close(&sid);
+    }
+}
+
+// =============================================================================
+// Task 8: lifetime vs turn cancellation, pause, and graceful close. A pause
+// interrupts only the current turn and keeps the member reusable; a close is
+// immediate, terminal, and never a completion; a non-cooperating runtime
+// becomes a force close after a bounded grace.
+// =============================================================================
+#[cfg(test)]
+mod swarm_lifecycle_tests {
+    use super::*;
+    use crate::agent::run_loop::native_loop_tests::{done, wait_until, ScriptedProvider, StallingProvider};
+    use crate::swarm_event::{AgentEventKind, AgentLifecycleStatus, AgentSessionId};
+    use crate::swarm_store::SwarmStore;
+    use crate::test_support::blazer_home_guard;
+    use std::time::Duration;
+
+    fn coordinator(
+        sessions: &std::path::Path,
+        runtime: &std::path::Path,
+        provider: Arc<dyn LlmProvider>,
+    ) -> (Agent, Arc<MailboxHub>, AgentSessionId) {
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let coordinator_sid = uuid::Uuid::new_v4().to_string();
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(sessions.to_path_buf())
+            .session_id(coordinator_sid.clone())
+            .workspace_dir(sessions.to_path_buf())
+            .permission_mode(PermissionMode::Swarm)
+            .durable_event_root(runtime.to_path_buf())
+            .build(event_tx)
+            .expect("coordinator builds");
+        agent.swarm_context = Some(crate::swarm::SwarmContext {
+            coordinator_session_id: coordinator_sid.clone(),
+            members: Vec::new(),
+        });
+        let hub = MailboxHub::for_root(runtime).unwrap();
+        (
+            agent,
+            hub,
+            coordinator_sid.parse().expect("uuid coordinator id"),
+        )
+    }
+
+    async fn spawn_one(agent: &mut Agent, objective: &str) -> String {
+        let result = agent
+            .handle_swarm_spawn(&serde_json::json!({
+                "members": [
+                    {"objective": objective, "agent_type": "execute", "description": "A"}
+                ]
+            }))
+            .await;
+        serde_json::from_str::<serde_json::Value>(&result).expect("spawn returns json")
+            ["spawned"][0]["session_id"]
+            .as_str()
+            .expect("spawned session id")
+            .to_string()
+    }
+
+    async fn wait_for_pending(hub: &MailboxHub, session: &AgentSessionId, count: usize) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        while hub.pending_for_session(session).unwrap() < count {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {count} pending events"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    async fn wait_for_completion_notification(agent: &mut Agent) {
+        let rx = agent
+            .tool_injection_rx
+            .as_mut()
+            .expect("tool injection channel");
+        loop {
+            let msg = tokio::time::timeout(Duration::from_secs(15), rx.recv())
+                .await
+                .expect("member completion notification arrives")
+                .expect("channel open");
+            if msg.contains("completed]") {
+                return;
+            }
+        }
+    }
+
+    /// Close during a provider stream: the lifetime cancel aborts the call
+    /// immediately and the turn ends WITHOUT a completion event — a close is
+    /// never a report. The member's record is `Closed`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn close_during_provider_stream_is_clean_and_never_a_completion() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let stalling = Arc::new(StallingProvider::new());
+        let cancel_seen = Arc::clone(&stalling.cancel_seen);
+        let (mut agent, hub, coordinator_sid) =
+            coordinator(sessions.path(), runtime.path(), stalling.clone());
+        let sid = spawn_one(&mut agent, "generate forever").await;
+        let member: AgentSessionId = sid.parse().unwrap();
+        wait_until(&stalling.streaming, "the member's first generation to start").await;
+
+        let result = agent
+            .handle_swarm_close(&serde_json::json!({"session_id": sid}))
+            .await;
+        assert!(result.contains("Closed"), "clean close: {result}");
+
+        wait_until(&cancel_seen, "the close to abort the in-flight call").await;
+        assert_eq!(agent.running_subagents.status(&sid), None);
+        assert_eq!(
+            hub.pending_for_session(&coordinator_sid).unwrap(),
+            0,
+            "a closed member must never emit a completion"
+        );
+        let store = SwarmStore::new(runtime.path()).unwrap();
+        let record = store.get_member(&member).unwrap().expect("member record");
+        assert_eq!(record.state, AgentLifecycleStatus::Closed);
+        let history = &record.transition_history;
+        assert!(
+            history.iter().any(|t| {
+                t.from.as_ref() == Some(&AgentLifecycleStatus::Running)
+                    && t.to == AgentLifecycleStatus::Closing
+            }),
+            "the persisted history shows Running → Closing"
+        );
+        assert!(
+            history.iter().any(|t| {
+                t.from.as_ref() == Some(&AgentLifecycleStatus::Closing)
+                    && t.to == AgentLifecycleStatus::Closed
+            }),
+            "the persisted history shows Closing → Closed"
+        );
+    }
+
+    /// Close while idle is clean and instant; a closed member stays resumable
+    /// from disk but is gone from the live registry.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn close_while_idle_is_clean_and_resumable() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: "finished turn".into(),
+            },
+            done(),
+        ]]));
+        let (mut agent, hub, coordinator_sid) =
+            coordinator(sessions.path(), runtime.path(), provider.clone());
+        let sid = spawn_one(&mut agent, "one shot").await;
+        let member: AgentSessionId = sid.parse().unwrap();
+        wait_for_completion_notification(&mut agent).await;
+        assert_eq!(
+            agent.running_subagents.status(&sid),
+            Some(crate::swarm_registry::MemberStatus::Idle)
+        );
+        // The completed turn's typed Completion is already in the mailbox.
+        wait_for_pending(&hub, &coordinator_sid, 1).await;
+
+        let result = agent
+            .handle_swarm_close(&serde_json::json!({"session_id": sid}))
+            .await;
+        assert!(result.contains("Closed"), "clean close: {result}");
+        assert_eq!(agent.running_subagents.status(&sid), None);
+        let store = SwarmStore::new(runtime.path()).unwrap();
+        let record = store.get_member(&member).unwrap().expect("member record");
+        assert_eq!(record.state, AgentLifecycleStatus::Closed);
+    }
+
+    /// Pause interrupts ONLY the current turn: the in-flight call is aborted,
+    /// the member stays a member (`Paused`, re-taskable), and NO completion is
+    /// emitted. A later message wakes it with a FRESH turn token and it
+    /// completes normally.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn pause_interrupts_the_turn_and_retask_starts_a_fresh_turn() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let stalling = Arc::new(StallingProvider::new());
+        let cancel_seen = Arc::clone(&stalling.cancel_seen);
+        let (mut agent, hub, coordinator_sid) =
+            coordinator(sessions.path(), runtime.path(), stalling.clone());
+        let sid = spawn_one(&mut agent, "long investigation").await;
+        let member: AgentSessionId = sid.parse().unwrap();
+        wait_until(&stalling.streaming, "the member's first generation to start").await;
+
+        let result = agent
+            .handle_swarm_pause(&serde_json::json!({"session_id": sid}))
+            .await;
+        assert!(result.contains("paused"), "pause succeeds: {result}");
+
+        wait_until(&cancel_seen, "the pause to abort the in-flight call").await;
+        assert_eq!(
+            agent.running_subagents.status(&sid),
+            Some(crate::swarm_registry::MemberStatus::Paused),
+            "a paused member stays a member"
+        );
+        assert_eq!(
+            hub.pending_for_session(&coordinator_sid).unwrap(),
+            0,
+            "a paused turn is not a completion"
+        );
+        let store = SwarmStore::new(runtime.path()).unwrap();
+        let record = store.get_member(&member).unwrap().expect("member record");
+        assert_eq!(record.state, AgentLifecycleStatus::Paused);
+
+        // Re-task: the paused member wakes and runs a FRESH turn.
+        let result = agent
+            .handle_swarm_message(&serde_json::json!({
+                "target_session_id": sid,
+                "message": "new direction, keep going",
+            }))
+            .await;
+        assert!(result.contains("delivered"), "retask wakes: {result}");
+        wait_for_completion_notification(&mut agent).await;
+        assert_eq!(
+            agent.running_subagents.status(&sid),
+            Some(crate::swarm_registry::MemberStatus::Idle)
+        );
+        let record = store.get_member(&member).unwrap().expect("member record");
+        assert_eq!(record.state, AgentLifecycleStatus::Idle);
+        assert!(
+            record.transition_history.iter().any(|t| {
+                t.from.as_ref() == Some(&AgentLifecycleStatus::Running)
+                    && t.to == AgentLifecycleStatus::Paused
+            }),
+            "the persisted history records the pause"
+        );
+        agent.running_subagents.close(&sid);
+    }
+
+    /// Double close is safe: the second call reports the member is gone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn double_close_is_safe() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: "done".into(),
+            },
+            done(),
+        ]]));
+        let (mut agent, _hub, _coordinator_sid) =
+            coordinator(sessions.path(), runtime.path(), provider.clone());
+        let sid = spawn_one(&mut agent, "closable").await;
+        wait_for_completion_notification(&mut agent).await;
+
+        let first = agent
+            .handle_swarm_close(&serde_json::json!({"session_id": sid}))
+            .await;
+        assert!(first.contains("Closed"), "first close: {first}");
+        let second = agent
+            .handle_swarm_close(&serde_json::json!({"session_id": sid}))
+            .await;
+        assert!(
+            second.contains("no reachable"),
+            "second close must say the member is gone: {second}"
+        );
+    }
+
+    /// Close during a tool execution: the tool's result is discarded, the turn
+    /// ends without a completion, and the member is recorded `Closed` — the
+    /// bounded wait makes a running tool a clean close, not a force one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn close_during_tool_execution_is_clean() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            // Turn 1: a slow bash call.
+            vec![
+                StreamEvent::Token {
+                    content: format!(
+                        "<tool_call>{}</tool_call>",
+                        serde_json::json!({
+                            "name": "bash",
+                            "arguments": {
+                                "command": "sleep 0.3",
+                                "timeout": 30
+                            }
+                        })
+                    ),
+                },
+                done(),
+            ],
+        ]));
+        let (mut agent, hub, coordinator_sid) =
+            coordinator(sessions.path(), runtime.path(), provider.clone());
+        let sid = spawn_one(&mut agent, "run the slow tool").await;
+        let member: AgentSessionId = sid.parse().unwrap();
+
+        // Let the member reach the tool, then close it mid-tool.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let result = agent
+            .handle_swarm_close(&serde_json::json!({"session_id": sid}))
+            .await;
+        assert!(result.contains("Closed"), "clean close: {result}");
+        assert_eq!(agent.running_subagents.status(&sid), None);
+        assert_eq!(
+            hub.pending_for_session(&coordinator_sid).unwrap(),
+            0,
+            "no completion from a closed member"
+        );
+        let store = SwarmStore::new(runtime.path()).unwrap();
+        let record = store.get_member(&member).unwrap().expect("member record");
+        assert_eq!(record.state, AgentLifecycleStatus::Closed);
+        // Wait for the member's run task to end so the runtime drops cleanly.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while store.get_member(&member).is_ok()
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            break;
+        }
+    }
+
+    /// A non-cooperating runtime becomes a FORCE close after the bounded grace
+    /// — distinct from a clean close, and the tool handler never waits forever.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn force_close_after_a_non_cooperating_runtime() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: format!(
+                    "<tool_call>{}</tool_call>",
+                    serde_json::json!({
+                        "name": "bash",
+                        "arguments": {
+                            "command": "sleep 1.0",
+                            "timeout": 30
+                        }
+                    })
+                ),
+            },
+            done(),
+        ]]));
+        let (mut agent, _hub, _coordinator_sid) =
+            coordinator(sessions.path(), runtime.path(), provider.clone());
+        let sid = spawn_one(&mut agent, "blocked in a tool").await;
+        let member: AgentSessionId = sid.parse().unwrap();
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        // Grace far below the tool's runtime: the run task cannot stop in time.
+        let result = agent
+            .close_member_with_grace(
+                &sid,
+                crate::swarm_event::AgentStopReason {
+                    code: crate::swarm_event::AgentStopCode::CoordinatorClose,
+                    detail: None,
+                    requested_by: crate::swarm_event::AgentEndpoint {
+                        kind: crate::swarm_event::EndpointKind::Agent,
+                        session_id: None,
+                        display_name: None,
+                        role: None,
+                    },
+                },
+                Duration::from_millis(50),
+            )
+            .await;
+        assert!(
+            result.contains("Force-closed"),
+            "a stuck runtime must be force-closed: {result}"
+        );
+        assert_eq!(agent.running_subagents.status(&sid), None);
+
+        let store = SwarmStore::new(runtime.path()).unwrap();
+        let record = store.get_member(&member).unwrap().expect("member record");
+        assert_eq!(record.state, AgentLifecycleStatus::Closed);
+        assert!(
+            record
+                .transition_history
+                .iter()
+                .any(|t| t
+                    .reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("force close"))),
+            "the recorded reason distinguishes the force close"
+        );
+
+        // Let the member's run task finish (the tool ends, then the run loop
+        // sees the cancelled lifetime) so the test runtime drops cleanly.
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+    }
+
+    /// Close during an ask resolves the pending ask with a typed `Closed` —
+    /// the member's blocked ask handler returns immediately.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn close_during_ask_resolves_the_pending_ask() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: format!(
+                    "<tool_call>{}</tool_call>",
+                    serde_json::json!({
+                        "name": "swarm_ask_coordinator",
+                        "arguments": { "question": "wait for me?" }
+                    })
+                ),
+            },
+            done(),
+        ]]));
+        let (mut agent, hub, coordinator_sid) =
+            coordinator(sessions.path(), runtime.path(), provider.clone());
+        let sid = spawn_one(&mut agent, "ask then wait").await;
+        let member: AgentSessionId = sid.parse().unwrap();
+
+        wait_for_pending(&hub, &coordinator_sid, 1).await;
+        let question = hub.claim_next(&coordinator_sid).unwrap().unwrap();
+        let request_id = question
+            .event()
+            .correlation_id
+            .clone()
+            .expect("request id");
+        hub.ack(&coordinator_sid, &question).unwrap();
+
+        let result = agent
+            .handle_swarm_close(&serde_json::json!({"session_id": sid}))
+            .await;
+        assert!(result.contains("Closed"), "close succeeds: {result}");
+        assert_eq!(agent.running_subagents.status(&sid), None);
+
+        // The ask was resolved with a typed Closed event: the member's turn
+        // incorporated it (drained from its mailbox) before the run task ended.
+        let subagent_dir = crate::session::blazer_dir().join("sessions").join("subagent");
+        let store = crate::session::SessionStore::new_in_dir(&subagent_dir, &sid).unwrap();
+        let entries = store.load().unwrap();
+        assert!(
+            entries.iter().any(|entry| matches!(
+                entry,
+                crate::session::SessionEntry::AgentEvent { event, .. }
+                    if event.kind == AgentEventKind::Closed
+                        && event.correlation_id.as_deref() == Some(request_id.as_str())
+            )),
+            "the member's session must record the typed Closed resolution"
+        );
+        assert_eq!(
+            hub.pending_for_session(&member).unwrap(),
+            0,
+            "the Closed event was incorporated, not left queued"
+        );
+    }
+
+    /// The old monitor of a closed member must not evict a freshly resumed
+    /// generation of the same session id.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn old_monitor_does_not_evict_the_new_generation() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            // First generation: one turn.
+            vec![
+                StreamEvent::Token {
+                    content: "gen one".into(),
+                },
+                done(),
+            ],
+            // Resumed generation: one turn.
+            vec![
+                StreamEvent::Token {
+                    content: "gen two".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (mut agent, hub, coordinator_sid) =
+            coordinator(sessions.path(), runtime.path(), provider.clone());
+        let sid = spawn_one(&mut agent, "resumable").await;
+        wait_for_completion_notification(&mut agent).await;
+        wait_for_pending(&hub, &coordinator_sid, 1).await;
+
+        let result = agent
+            .handle_swarm_close(&serde_json::json!({"session_id": sid}))
+            .await;
+        assert!(result.contains("Closed"), "close: {result}");
+        assert_eq!(agent.running_subagents.status(&sid), None);
+
+        // Resume the closed member under the SAME session id.
+        let resumed = agent
+            .handle_sub_agent_resume(&serde_json::json!({
+                "session_id": sid,
+                "task": "continue the work",
+                "description": "resume",
+            }))
+            .await;
+        assert!(resumed.contains("resumed"), "resume: {resumed}");
+        assert!(
+            agent.running_subagents.is_reachable(&sid),
+            "the fresh generation must be live"
+        );
+
+        // Give the old monitor's cleanup a chance to run; the new generation
+        // must survive it.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(
+            agent.running_subagents.is_reachable(&sid),
+            "the old monitor must not evict the new generation"
+        );
+
+        wait_for_completion_notification(&mut agent).await;
+        assert!(
+            agent.running_subagents.is_reachable(&sid),
+            "the resumed member completes normally"
+        );
+        agent.running_subagents.close(&sid);
+    }
+
+    /// Store-level: the lifecycle state machine rejects invalid transitions
+    /// and leaves the persisted state unchanged.
+    #[tokio::test]
+    async fn invalid_lifecycle_transitions_are_rejected() {
+        use crate::swarm_event::AgentLifecycleStatus as S;
+        use crate::swarm_store::SwarmStoreError;
+
+        let runtime = tempfile::TempDir::new().unwrap();
+        let store = SwarmStore::new(runtime.path()).unwrap();
+        let member_id = AgentSessionId::new();
+        let now = chrono::Utc::now();
+        let launch = crate::swarm_store::AgentLaunchSpec::default();
+        store
+            .save_member(&crate::swarm_store::MemberRecord {
+                schema_version: crate::swarm_store::MEMBER_RECORD_SCHEMA_VERSION,
+                session_id: member_id.clone(),
+                swarm_id: None,
+                original_swarm_id: None,
+                coordinator_session_id: None,
+                original_coordinator_session_id: None,
+                state: S::Spawning,
+                objective: "state machine".into(),
+                last_report: None,
+                last_error: None,
+                launch,
+                created_at: now,
+                last_active_at: now,
+                resume_count: 0,
+                transition_history: Vec::new(),
+            })
+            .unwrap();
+
+        // Valid: Spawning → Running → Idle → Paused → Running → Closing → Closed.
+        for (from, to) in [
+            (S::Spawning, S::Running),
+            (S::Running, S::Idle),
+            (S::Idle, S::Paused),
+            (S::Paused, S::Running),
+            (S::Running, S::Closing),
+            (S::Closing, S::Closed),
+        ] {
+            assert_eq!(
+                store.transition_member(&member_id, to.clone(), None).unwrap().state,
+                to,
+                "{from} → {to} must be allowed"
+            );
+        }
+
+        // Invalid: Closed is terminal.
+        assert!(matches!(
+            store.transition_member(&member_id, S::Running, None),
+            Err(SwarmStoreError::InvalidTransition { .. })
+        ));
+        // Invalid: Spawning → Closed skips the closing step.
+        store
+            .transition_member(&member_id, S::Spawning, None)
+            .unwrap_err();
+        assert_eq!(
+            store.get_member(&member_id).unwrap().unwrap().state,
+            S::Closed,
+            "the rejected transition must leave the persisted state unchanged"
+        );
     }
 }

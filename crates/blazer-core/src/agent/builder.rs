@@ -586,7 +586,9 @@ impl AgentBuilder {
             // may answer member questions.
             prompt_tools.retain(|t| *t != ToolType::SwarmAskCoordinator);
             if permission_mode != PermissionMode::Swarm {
-                prompt_tools.retain(|t| *t != ToolType::SwarmReply);
+                prompt_tools.retain(|t| {
+                    *t != ToolType::SwarmReply && *t != ToolType::SwarmPause
+                });
             }
         }
         // Gate image_analysis: only expose when a vision binding is configured
@@ -754,6 +756,9 @@ impl AgentBuilder {
             steer_pending: None,
             pending_approval_payload: None,
             cancel: cancel_token.unwrap_or_else(CancellationToken::new),
+            turn_token: CancellationToken::new(),
+            turn_pause_reason: None,
+            turn_aborted_by_lifetime: false,
             injection_rx,
             tool_injection_rx: Some(tool_rx),
             files_read_this_session: std::collections::HashSet::new(),

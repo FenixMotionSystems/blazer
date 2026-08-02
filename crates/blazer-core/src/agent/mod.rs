@@ -129,6 +129,17 @@ pub struct Agent {
 
     // Cancellation
     cancel: CancellationToken,
+    /// Fresh per-turn control token. A pause cancels it; the next turn
+    /// replaces it, so cancelling one turn never poisons the next. Provider
+    /// calls use a child of this token (Task 8).
+    turn_token: CancellationToken,
+    /// Set when the current turn was paused (`HostMessage::Pause`). The turn
+    /// then ends WITHOUT a completion event.
+    turn_pause_reason: Option<crate::swarm_event::AgentStopReason>,
+    /// Set when the lifetime token fired while a turn was in flight (close /
+    /// application shutdown). The turn ends WITHOUT a completion event — a
+    /// deliberate close is never a completion.
+    turn_aborted_by_lifetime: bool,
 
     // Mid-session message injection
     injection_rx: Option<mpsc::UnboundedReceiver<String>>,
@@ -519,6 +530,7 @@ fn mark_member_crashed_unless_terminal(
 /// coordinator's mailbox and a persisted member state update, emitted BEFORE
 /// the member is marked idle.
 #[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 fn spawn_member_monitor(
     mut child_rx: mpsc::Receiver<AgentMessage>,
     sid: String,
@@ -529,6 +541,7 @@ fn spawn_member_monitor(
     parent_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     spawn_token: String,
     terminal: Option<MemberTerminalContext>,
+    run_ended: Option<tokio::sync::watch::Sender<bool>>,
 ) {
     let _ = tokio::task::spawn(async move {
         let mut last_msg = String::new();
@@ -573,6 +586,11 @@ fn spawn_member_monitor(
         // a still-live status means the exit was unexpected: record Crashed.
         if let Some(ctx) = &terminal {
             mark_member_crashed_unless_terminal(ctx, &sid, &registry);
+        }
+        // Signal the run end BEFORE eviction so a graceful closer waiting on
+        // it can distinguish a clean close from a forced one.
+        if let Some(run_ended) = &run_ended {
+            let _ = run_ended.send(true);
         }
         // Only evict OUR generation: the session id may already have been
         // re-registered by sub_agent_resume.
@@ -1490,6 +1508,15 @@ impl Agent {
                 HostMessage::Steer { text } => {
                     self.steer_pending = Some(text);
                 }
+                HostMessage::Pause { reason } => {
+                    tracing::info!(
+                        target: "blazer::agent",
+                        ?reason,
+                        "received HostMessage::Pause, ending the current turn"
+                    );
+                    self.turn_pause_reason = Some(reason);
+                    self.turn_token.cancel();
+                }
                 _ => {}
             }
         }
@@ -2218,6 +2245,7 @@ impl Agent {
                 parent_tx,
                 spawn_token,
                 None,
+                None,
             );
             // Agent is !Send so we run it on a blocking thread with block_on.
             // Swarm members stay LIVE-IDLE after each turn: the loop parks on the
@@ -2509,6 +2537,7 @@ impl Agent {
             self.swarm_events_tx.clone(),
             parent_tx,
             spawn_token,
+            None,
             None,
         );
         // Agent is !Send so we run it on a blocking thread with block_on
@@ -3018,6 +3047,7 @@ impl Agent {
         let idle = matches!(
             registry.status(&target_id),
             Some(crate::swarm_registry::MemberStatus::Idle)
+                | Some(crate::swarm_registry::MemberStatus::Paused)
         );
 
         // Durable, typed delivery into the recipient's mailbox (when the host
@@ -3422,7 +3452,7 @@ impl Agent {
         // and every sibling from the start.
         child.pending_system_reminders.push(briefing);
 
-        let spawn_token = {
+        let (spawn_token, run_ended) = {
             let handle = crate::swarm_registry::MemberHandle::new_swarm(
                 &session_id,
                 agent_type,
@@ -3432,8 +3462,9 @@ impl Agent {
                 Some(member_host_tx),
             );
             let token = handle.spawn_token.clone();
+            let run_ended = handle.run_ended.clone();
             self.running_subagents.insert(handle);
-            token
+            (token, run_ended)
         };
 
         if let Some(ref mut ctx) = self.swarm_context {
@@ -3536,6 +3567,7 @@ impl Agent {
             self.parent_injection_tx.clone(),
             spawn_token,
             terminal,
+            Some(run_ended),
         );
 
         // Live-idle loop: after each turn the member parks on its injection
@@ -3732,41 +3764,133 @@ impl Agent {
         .to_string()
     }
 
-    async fn handle_swarm_close(&mut self, args: &serde_json::Value) -> String {
+    /// How long a graceful close waits for the member's run task to end before
+    /// declaring it `ForceClosed`. Bounded on purpose: the tool handler must
+    /// never wait indefinitely for a non-cooperating runtime.
+    const SWARM_CLOSE_GRACE: std::time::Duration = std::time::Duration::from_secs(5);
+
+    /// `swarm_pause`: pause one member's CURRENT turn — interrupt its in-flight
+    /// generation, record who/why, and keep membership, mailbox, and
+    /// injectability intact. A later message re-tasks it with a fresh turn
+    /// token; pausing is never a close and never a completion.
+    async fn handle_swarm_pause(&self, args: &serde_json::Value) -> String {
         let Some(raw_id) = args.get("session_id").and_then(|v| v.as_str()) else {
-            return "swarm_close: missing session_id".to_string();
+            return "swarm_pause: missing session_id".to_string();
         };
-        // Hard-stop the WHOLE swarm in one call.
-        if raw_id.trim().eq_ignore_ascii_case("all") {
-            // Resolve every open ask BEFORE the registry is emptied.
-            if let Some((hub, _)) = &self.durable_events {
-                if let Ok(store) = crate::swarm_store::SwarmStore::new(hub.runtime_root()) {
-                    for member in self.running_subagents.list() {
-                        self.resolve_pending_asks_for_close(&store, &member.session_id);
-                    }
-                }
-            }
-            let closed = self.running_subagents.close_all();
-            if let Some(ref mut ctx) = self.swarm_context {
-                for member in ctx.members.iter_mut() {
-                    member.status = crate::swarm::SwarmMemberStatus::Done;
-                }
-            }
-            return format!("Closed all {closed} members (in-flight work cancelled).");
-        }
         let sid = match self.running_subagents.resolve_member_id(raw_id) {
             Ok(id) => id,
             Err(e) => return e,
         };
-        if let Some((hub, _)) = &self.durable_events {
-            if let Ok(store) = crate::swarm_store::SwarmStore::new(hub.runtime_root()) {
-                self.resolve_pending_asks_for_close(&store, &sid);
+        let reason = crate::swarm_event::AgentStopReason {
+            code: crate::swarm_event::AgentStopCode::CoordinatorPause,
+            detail: args
+                .get("reason")
+                .and_then(|v| v.as_str())
+                .filter(|text| !text.trim().is_empty())
+                .map(str::to_string),
+            requested_by: crate::swarm_event::AgentEndpoint {
+                kind: crate::swarm_event::EndpointKind::Agent,
+                session_id: self.session.session_id().parse().ok(),
+                display_name: Some("coordinator".into()),
+                role: Some("coordinate".into()),
+            },
+        };
+
+        // Persisted state first.
+        if let Ok(member_id) = sid.parse::<crate::swarm_event::AgentSessionId>() {
+            if let Some((hub, _)) = &self.durable_events {
+                if let Ok(store) = crate::swarm_store::SwarmStore::new(hub.runtime_root()) {
+                    let _ = store.transition_member(
+                        &member_id,
+                        crate::swarm_event::AgentLifecycleStatus::Paused,
+                        Some(format!("paused by coordinator ({})", reason.code.as_str())),
+                    );
+                }
             }
         }
-        // close() cancels the member's token (aborting any in-flight LLM
-        // call/tool immediately) and removes it from the registry; dropping the
-        // handle also drops the inject/host senders, so the live-idle loop ends.
-        self.running_subagents.close(&sid);
+        self.running_subagents
+            .set_status(&sid, crate::swarm_registry::MemberStatus::Paused);
+
+        // Interrupt the in-flight generation (if any) via the host channel.
+        if let Some(host_tx) = self.running_subagents.get_host_tx(&sid) {
+            let _ = host_tx.send(crate::protocol::HostMessage::Pause {
+                reason: reason.clone(),
+            });
+        }
+
+        serde_json::json!({
+            "status": "paused",
+            "session_id": sid,
+            "reason": reason.code.as_str(),
+        })
+        .to_string()
+    }
+
+    /// Graceful member close shared by `swarm_close` (and later by the TUI's
+    /// double-ESC / approved-close mapping). Sequence:
+    ///
+    /// 1. persist `Closing`; 2. cancel the LIFETIME token (aborts the in-flight
+    ///    call via the run loop's lifetime arm); 3. wait — bounded by `grace` —
+    ///    for the member's run task to end; 4. persist `Closed` (or
+    ///    `ForceClosed` when the runtime did not cooperate); 5. remove the
+    ///    member from the registry only after the terminal state is persisted.
+    ///
+    /// Pending asks are resolved first with a typed `Closed`.
+    async fn close_member_with_grace(
+        &mut self,
+        sid: &str,
+        reason: crate::swarm_event::AgentStopReason,
+        grace: std::time::Duration,
+    ) -> String {
+        // Pending asks resolve before anything is torn down.
+        if let Some((hub, _)) = &self.durable_events {
+            if let Ok(store) = crate::swarm_store::SwarmStore::new(hub.runtime_root()) {
+                self.resolve_pending_asks_for_close(&store, sid);
+            }
+        }
+        let Some((lifetime_cancel, mut run_ended, spawn_token)) =
+            self.running_subagents.mark_closing(sid)
+        else {
+            return format!("swarm_close: no reachable swarm member with id {sid}");
+        };
+
+        // Persist Closing before the interrupt.
+        if let Ok(member_id) = sid.parse::<crate::swarm_event::AgentSessionId>() {
+            if let Some((hub, _)) = &self.durable_events {
+                if let Ok(store) = crate::swarm_store::SwarmStore::new(hub.runtime_root()) {
+                    let _ = store.transition_member(
+                        &member_id,
+                        crate::swarm_event::AgentLifecycleStatus::Closing,
+                        Some(format!("close requested by {}", reason.requested_by.kind.as_str())),
+                    );
+                }
+            }
+        }
+
+        lifetime_cancel.cancel();
+        let force = tokio::time::timeout(grace, run_ended.wait_for(|ended| *ended))
+            .await
+            .is_err();
+
+        // Terminal state is persisted BEFORE the live handle goes away. A
+        // non-cooperating runtime is recorded as a force close, distinct from
+        // a clean close (both are `Closed`; the recorded reason differs).
+        if let Ok(member_id) = sid.parse::<crate::swarm_event::AgentSessionId>() {
+            if let Some((hub, _)) = &self.durable_events {
+                if let Ok(store) = crate::swarm_store::SwarmStore::new(hub.runtime_root()) {
+                    let _ = store.transition_member(
+                        &member_id,
+                        crate::swarm_event::AgentLifecycleStatus::Closed,
+                        Some(if force {
+                            format!("force close ({})", reason.code.as_str())
+                        } else {
+                            format!("closed ({})", reason.code.as_str())
+                        }),
+                    );
+                }
+            }
+        }
+        self.running_subagents.remove_if_token(sid, &spawn_token);
         if let Some(ref mut ctx) = self.swarm_context {
             for member in ctx.members.iter_mut() {
                 if member.session_id == sid {
@@ -3774,7 +3898,59 @@ impl Agent {
                 }
             }
         }
-        format!("Closed member {sid} (in-flight work cancelled).")
+        if force {
+            format!(
+                "Force-closed member {sid} ({}) — its run task did not stop within the grace period; state recorded as force-close.",
+                reason.code.as_str()
+            )
+        } else {
+            format!(
+                "Closed member {sid} ({}) — in-flight work cancelled cleanly.",
+                reason.code.as_str()
+            )
+        }
+    }
+
+    async fn handle_swarm_close(&mut self, args: &serde_json::Value) -> String {
+        let Some(raw_id) = args.get("session_id").and_then(|v| v.as_str()) else {
+            return "swarm_close: missing session_id".to_string();
+        };
+        let reason = crate::swarm_event::AgentStopReason {
+            code: crate::swarm_event::AgentStopCode::CoordinatorClose,
+            detail: None,
+            requested_by: crate::swarm_event::AgentEndpoint {
+                kind: crate::swarm_event::EndpointKind::Agent,
+                session_id: self.session.session_id().parse().ok(),
+                display_name: Some("coordinator".into()),
+                role: Some("coordinate".into()),
+            },
+        };
+        // Hard-stop the WHOLE swarm in one call.
+        if raw_id.trim().eq_ignore_ascii_case("all") {
+            let members: Vec<String> = self
+                .running_subagents
+                .list()
+                .into_iter()
+                .map(|member| member.session_id)
+                .collect();
+            let mut closed = 0usize;
+            for sid in &members {
+                if self
+                    .close_member_with_grace(sid, reason.clone(), Self::SWARM_CLOSE_GRACE)
+                    .await
+                    .starts_with("Closed")
+                {
+                    closed += 1;
+                }
+            }
+            return format!("Closed {closed} members (in-flight work cancelled).");
+        }
+        let sid = match self.running_subagents.resolve_member_id(raw_id) {
+            Ok(id) => id,
+            Err(e) => return e,
+        };
+        self.close_member_with_grace(&sid, reason, Self::SWARM_CLOSE_GRACE)
+            .await
     }
 
     /// Resolve every open ask of one member with a typed `Closed` resolution:
@@ -4127,6 +4303,8 @@ impl Agent {
                     crate::swarm_registry::MemberStatus::WaitingCoordinator => {
                         "[waiting-coordinator]"
                     }
+                    crate::swarm_registry::MemberStatus::Paused => "[paused]",
+                    crate::swarm_registry::MemberStatus::Closing => "[closing]",
                     crate::swarm_registry::MemberStatus::Closed => "[closed]",
                     crate::swarm_registry::MemberStatus::Crashed => "[crashed]",
                 };
