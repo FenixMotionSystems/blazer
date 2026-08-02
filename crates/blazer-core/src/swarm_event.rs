@@ -317,7 +317,10 @@ impl AgentEventEnvelope {
     /// Project the semantic event into a provider-portable, sender-labelled
     /// prompt block. Persistence and UI transport retain the typed envelope.
     pub fn project_for_model(&self) -> String {
-        let mut attributes = vec![format!("kind=\"{}\"", xml_escape(self.kind.as_str()))];
+        let mut attributes = vec![
+            format!("kind=\"{}\"", xml_escape(self.kind.as_str())),
+            format!("from_kind=\"{}\"", xml_escape(self.from.kind.as_str())),
+        ];
         if let Some(session_id) = self.from.session_id.as_ref() {
             attributes.push(format!(
                 "from_session=\"{}\"",
@@ -332,6 +335,9 @@ impl AgentEventEnvelope {
         }
         if let Some(swarm_id) = self.swarm_id.as_ref() {
             attributes.push(format!("swarm_id=\"{}\"", xml_escape(swarm_id.as_str())));
+        }
+        if let Some(correlation_id) = self.correlation_id.as_deref() {
+            attributes.push(format!("correlation_id=\"{}\"", xml_escape(correlation_id)));
         }
         format!(
             "<agent_event {}>\n{}\n</agent_event>",
@@ -622,6 +628,45 @@ mod tests {
         assert!(first_projection.contains("researcher-luna"));
         assert!(second_projection.contains("builder-terra"));
         assert!(first_projection.contains("same text"));
+    }
+
+    /// What the model is shown must let it answer "who is this from, which
+    /// team, and what is it about". The sender's KIND separates a peer from
+    /// the user or the host, and the correlation id is the only way to tell
+    /// which of two open questions a reply belongs to once the in-process
+    /// waiter is gone — after a restart, or across processes.
+    #[test]
+    fn the_projection_names_the_sender_kind_and_what_it_answers() {
+        let event = AgentEventEnvelope {
+            version: 1,
+            event_id: AgentEventId::new(),
+            swarm_id: Some(SwarmId::new()),
+            from: AgentEndpoint {
+                kind: EndpointKind::User,
+                session_id: Some(AgentSessionId::new()),
+                display_name: Some("javiju".into()),
+                role: None,
+            },
+            to_session_id: AgentSessionId::new(),
+            kind: AgentEventKind::CoordinatorReply,
+            body: "use the second option".into(),
+            description: None,
+            correlation_id: Some("req-42".into()),
+            reason: None,
+            wake_policy: WakePolicy::IfIdleStartTurn,
+            created_at: Utc::now(),
+            sequence: 1,
+        };
+
+        let projected = event.project_for_model();
+        assert!(
+            projected.contains(&format!("from_kind=\"{}\"", EndpointKind::User.as_str())),
+            "the sender kind must be projected: {projected}"
+        );
+        assert!(
+            projected.contains("correlation_id=\"req-42\""),
+            "a reply must say which request it answers: {projected}"
+        );
     }
 
     #[test]
