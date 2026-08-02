@@ -214,6 +214,7 @@ pub(super) fn looks_like_malformed_tool_call(visible_response: &str) -> bool {
 /// the turn silently dead.
 pub(super) fn looks_like_announced_action(visible_response: &str) -> bool {
     static INTENT_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    static FIRST_PERSON_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     static ACTION_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
 
     let text = visible_response.trim();
@@ -225,6 +226,27 @@ pub(super) fn looks_like_announced_action(visible_response: &str) -> bool {
     if lower.contains("let me know") || lower.contains("let you know") {
         // Conversational closer, not an announced action.
         return false;
+    }
+    // Spanish announces an action in the plain present indicative far more
+    // often than with a periphrasis: "leo el README", not "voy a leer el
+    // README". The intent list below only had the periphrastic forms, so the
+    // most natural way to say it in Spanish fell straight through and the turn
+    // died — observed with Kimi: "así que elijo el de blazer".
+    //
+    // The determiner/quote/path that has to follow is what keeps this from
+    // firing on prose: it separates "elijo el de blazer" from "Leo dijo que".
+    //
+    // `listo` is deliberately absent. It is an adjective far more often than a
+    // verb in Spanish ("ya está listo"), and the determiner rule does not save
+    // it — "listo para producción" reads exactly like an announcement.
+    let first_person = FIRST_PERSON_RE.get_or_init(|| {
+        regex::Regex::new(
+            r#"\b(?:leo|miro|reviso|repaso|busco|abro|ejecuto|lanzo|corro|compruebo|verifico|valido|analizo|exploro|consulto|inspecciono|elijo|empiezo|pruebo)\s+(?:el|la|los|las|un|una|unos|unas|mi|su|este|esta|ese|esa|aquel|primero|ahora|en|de|a|con|por|para|["'`./~])"#,
+        )
+        .expect("first-person regex compiles")
+    });
+    if first_person.is_match(&lower) {
+        return true;
     }
     let intent = INTENT_RE.get_or_init(|| {
         regex::Regex::new(
@@ -522,6 +544,51 @@ mod tests {
         // A `<` too far away must not pair with the name.
         assert!(!looks_like_malformed_tool_call(
             "<p>filler filler filler filler filler filler</p> tool_call"
+        ));
+    }
+
+    /// The exact reply Kimi ended a turn on, word for word. It announced a
+    /// read, called nothing, and the turn closed with the user staring at a
+    /// plan — the "se calla al ir a usar una tool" report.
+    ///
+    /// It missed on both halves: no periphrastic intent phrase, and `leo` /
+    /// `elijo` are present indicative where the verb list only had infinitives.
+    #[test]
+    fn spanish_present_indicative_counts_as_an_announced_action() {
+        assert!(looks_like_announced_action(
+            "Hay muchos READMEs. Para un test rápido, leo el principal de la raíz si existe, \
+             o el de uno de los proyectos propios. No hay README en la raíz, así que elijo \
+             el de blazer (parece el proyecto principal del entorno)."
+        ));
+        assert!(looks_like_announced_action(
+            "Reviso el archivo de configuración."
+        ));
+        assert!(looks_like_announced_action(
+            "Primero compruebo la ruta ./src y sigo."
+        ));
+        assert!(looks_like_announced_action("Ejecuto los tests del crate."));
+    }
+
+    /// The determiner that has to follow is the whole reason this can be
+    /// widened safely: it separates an announcement from prose that happens to
+    /// contain one of these words.
+    #[test]
+    fn prose_that_merely_contains_the_verb_is_not_an_announcement() {
+        // A name, not a verb.
+        assert!(!looks_like_announced_action(
+            "Leo dijo que el fichero estaba vacío."
+        ));
+        // An adjective, not a verb.
+        assert!(!looks_like_announced_action(
+            "Ya está listo para producción."
+        ));
+        // Past tense: a report of work done, which is a legitimate final answer.
+        assert!(!looks_like_announced_action(
+            "Revisé el README y no menciona el runner."
+        ));
+        // A question is always a legitimate ending.
+        assert!(!looks_like_announced_action(
+            "¿Reviso el archivo de configuración?"
         ));
     }
 

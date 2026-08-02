@@ -1247,6 +1247,11 @@ pub struct OpenAiCompatClient {
     /// flipped to false automatically when the backend returns a vision-related
     /// 400 error, so that subsequent requests skip image content blocks.
     vision_supported: Arc<AtomicBool>,
+    /// Runtime temperature flag. Some models accept exactly one temperature
+    /// and reject any other with a 400 — Kimi's k3 says "only 1 is allowed for
+    /// this model". Cleared on that rejection and remembered for the session,
+    /// so the cost is one silent retry rather than a dead turn.
+    temperature_supported: Arc<AtomicBool>,
     /// Lazily-probed reasoning caps for this endpoint (one `/props` call).
     reasoning_caps: Arc<tokio::sync::OnceCell<crate::reasoning::ReasoningCaps>>,
 }
@@ -1266,10 +1271,12 @@ fn build_llm_http_client() -> Client {
 impl OpenAiCompatClient {
     pub fn new(config: ProviderConfig) -> Self {
         let vision = Arc::new(AtomicBool::new(config.vision_supported));
+        let temperature_supported = Arc::new(AtomicBool::new(true));
         Self {
             config,
             http: build_llm_http_client(),
             vision_supported: vision,
+            temperature_supported,
             reasoning_caps: Arc::new(tokio::sync::OnceCell::new()),
         }
     }
@@ -1356,6 +1363,27 @@ impl OpenAiCompatClient {
                 || body.contains("no support")
                 || body.contains("cannot process")
                 || body.contains("multimodal"))
+    }
+
+    /// Whether a 400 is the provider refusing the temperature we asked for.
+    ///
+    /// Two shapes are covered because two things are going on in the wild: a
+    /// model that accepts exactly one value ("only 1 is allowed for this
+    /// model"), and a reasoning model that rejects the key outright. Both are
+    /// answered the same way — stop sending it and let the API apply its own
+    /// default, which for these models is the only value they would accept.
+    fn is_temperature_not_supported_error(status: u16, body: &str) -> bool {
+        if status != 400 && status != 422 {
+            return false;
+        }
+        let body = body.to_ascii_lowercase();
+        body.contains("temperature")
+            && (body.contains("only 1")
+                || body.contains("only the default")
+                || body.contains("invalid temperature")
+                || body.contains("not support")
+                || body.contains("does not support")
+                || body.contains("unsupported"))
     }
 
     /// Build the messages vec for async-openai from our provider-agnostic ChatInput.
@@ -1546,6 +1574,7 @@ impl LlmProvider for OpenAiCompatClient {
         let max_tokens = input.max_tokens.or(self.config.max_tokens);
         let stop = self.config.stop_sequences.clone();
         let vision_flag = Arc::clone(&self.vision_supported);
+        let temperature_flag = Arc::clone(&self.temperature_supported);
         let url = self.chat_completions_url();
         let http = self.http.clone();
         let api_key = self.config.api_key.clone().unwrap_or_default();
@@ -1593,16 +1622,24 @@ impl LlmProvider for OpenAiCompatClient {
                 // rejects an image-bearing request (auto-detection below).
                 let mut vision_active = vision_flag.load(Ordering::Relaxed);
                 let mut vision_retry = false; // set true to rebuild body without images
+                let mut temperature_active = temperature_flag.load(Ordering::Relaxed);
+                let mut temperature_retry = false; // set true to rebuild without temperature
 
-                let build_body = |vision: bool| -> Result<serde_json::Value, String> {
+                let build_body =
+                    |vision: bool, send_temperature: bool| -> Result<serde_json::Value, String> {
                     let messages = Self::build_messages(&input, vision);
                     let mut builder = CreateChatCompletionRequestArgs::default();
                     builder
                         .model(&model)
                         .messages(messages)
-                        .temperature(temperature)
                         .stop(StopConfiguration::StringArray(stop.clone()))
                         .stream(true);
+                    // Left out rather than pinned to 1: a model that refuses our
+                    // value either takes only its own default or rejects the key
+                    // outright, and omitting it satisfies both.
+                    if send_temperature {
+                        builder.temperature(temperature);
+                    }
                     // Only a declared cap hits the wire: when nothing declares
                     // max_tokens the key is omitted and the upstream API
                     // applies its own ceiling. No artificial floor.
@@ -1679,7 +1716,7 @@ impl LlmProvider for OpenAiCompatClient {
                     Ok(body)
                 };
 
-                let mut body = build_body(vision_active)?;
+                let mut body = build_body(vision_active, temperature_active)?;
                 if crate::wire_log::enabled() {
                     crate::wire_log::record(
                         crate::wire_log::Wire::Request,
@@ -1692,9 +1729,10 @@ impl LlmProvider for OpenAiCompatClient {
                 let resp = {
                     let mut send_attempt: usize = 0;
                     loop {
-                        if vision_retry {
+                        if vision_retry || temperature_retry {
                             vision_retry = false;
-                            body = build_body(false)?;
+                            temperature_retry = false;
+                            body = build_body(vision_active, temperature_active)?;
                         }
 
                         if cancel.is_cancelled() {
@@ -1729,6 +1767,22 @@ impl LlmProvider for OpenAiCompatClient {
                                     vision_active = false;
                                     vision_flag.store(false, Ordering::Relaxed);
                                     vision_retry = true;
+                                    continue;
+                                }
+
+                                // The model takes exactly one temperature, or
+                                // none. Drop ours, retry, and remember it so the
+                                // rest of the session costs nothing.
+                                if temperature_active
+                                    && Self::is_temperature_not_supported_error(status, &body)
+                                {
+                                    warn!(
+                                        "Backend rejected the temperature ({}); retrying without it and leaving it out for this session",
+                                        status
+                                    );
+                                    temperature_active = false;
+                                    temperature_flag.store(false, Ordering::Relaxed);
+                                    temperature_retry = true;
                                     continue;
                                 }
 
@@ -2995,6 +3049,41 @@ mod native_tool_tests {
                 .collect(),
             ..Default::default()
         }
+    }
+
+    /// The literal body Kimi returns. Every Kimi model on the official
+    /// endpoint takes exactly one temperature, and `kimi-for-coding` is just
+    /// another name for k2.7-code — so this is detected from the provider's
+    /// own words rather than from a list of model ids we would have to keep.
+    #[test]
+    fn kimis_temperature_refusal_is_recognised() {
+        let body = r#"{"error":{"message":"invalid temperature: only 1 is allowed for this model","type":"invalid_request_error"}}"#;
+        assert!(OpenAiCompatClient::is_temperature_not_supported_error(
+            400, body
+        ));
+    }
+
+    #[test]
+    fn a_reasoning_model_that_rejects_the_key_outright_is_recognised() {
+        let body = r#"{"error":{"message":"Unsupported parameter: 'temperature' is not supported with this model."}}"#;
+        assert!(OpenAiCompatClient::is_temperature_not_supported_error(
+            400, body
+        ));
+    }
+
+    /// It must not swallow unrelated 400s, or a real request error would turn
+    /// into a silent retry that changes the request and fails differently.
+    #[test]
+    fn an_unrelated_bad_request_is_not_a_temperature_refusal() {
+        assert!(!OpenAiCompatClient::is_temperature_not_supported_error(
+            400,
+            r#"{"error":{"message":"messages: at least one message is required"}}"#
+        ));
+        // Right words, wrong status: a 500 mentioning temperature is an outage.
+        assert!(!OpenAiCompatClient::is_temperature_not_supported_error(
+            500,
+            r#"{"error":{"message":"invalid temperature"}}"#
+        ));
     }
 
     #[test]

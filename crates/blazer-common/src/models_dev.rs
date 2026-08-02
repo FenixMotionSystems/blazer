@@ -446,6 +446,30 @@ mod tests {
         );
     }
 
+    /// The endpoint serves names the catalog does not carry: it answered to
+    /// `kimi-for-coding` and `kimi-k2.7-code` while the snapshot still lists
+    /// `k2p7`. Whatever it serves shares the endpoint's window, so the
+    /// provider-level `context_size` has to be a real rung — falling to the 8k
+    /// floor told the user a 256k model held 10k, which quietly drives
+    /// compaction and truncates the very context it was meant to protect.
+    #[test]
+    fn kimi_for_coding_declares_a_window_for_names_the_catalog_lacks() {
+        let entry = baked_snapshot()
+            .into_iter()
+            .find(|e| e.id == "kimi-for-coding")
+            .expect("baked snapshot should contain the kimi-for-coding entry");
+
+        assert_eq!(
+            entry.context_size,
+            Some(262_144),
+            "the provider-level window is the fallback for unknown served names"
+        );
+        assert!(
+            !entry.model_context_sizes.contains_key("kimi-k2.7-code"),
+            "if the catalog ever gains this id the fallback stops being what is under test"
+        );
+    }
+
     #[test]
     fn baked_snapshot_has_kimi_for_coding_served_model_windows() {
         // The kimi-for-coding endpoint serves k2p5/k2p6/k2p7, kimi-for-coding,

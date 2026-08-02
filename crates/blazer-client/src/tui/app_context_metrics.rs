@@ -214,7 +214,7 @@ impl App {
             return Some(size as usize);
         }
         // Suffix-insensitive match (e.g. "vendor/mimo-v2.5" vs "mimo-v2.5").
-        entry.model_context_sizes.iter().find_map(|(known, size)| {
+        let by_suffix = entry.model_context_sizes.iter().find_map(|(known, size)| {
             let matches = known
                 .rsplit_once('/')
                 .map(|(_, suffix)| suffix == model)
@@ -224,7 +224,22 @@ impl App {
                     .map(|(_, suffix)| suffix == known.as_str())
                     .unwrap_or(false);
             (matches && *size > 0).then_some(*size as usize)
-        })
+        });
+        if by_suffix.is_some() {
+            return by_suffix;
+        }
+        // The endpoint serves models the catalog has not caught up with — Kimi
+        // For Coding answers to `kimi-for-coding` and `kimi-k2.7-code` for what
+        // the catalog still calls `k2p7`. Falling to the 8k floor there told the
+        // user a 256k model held 10k, which silently drives compaction.
+        //
+        // The provider's own declared window is the right answer for any model
+        // it serves: same endpoint, same ceiling. It self-heals for names that
+        // do not exist yet, which is the whole problem with pinning ids.
+        entry
+            .context_size
+            .filter(|value| *value > 0)
+            .map(|v| v as usize)
     }
 
     fn resolved_max_context_tokens_uncached(&self) -> usize {
