@@ -25,6 +25,8 @@ pub mod swarm_mailbox;
 pub use swarm_mailbox::*;
 pub mod swarm_store;
 pub use swarm_store::*;
+pub mod swarm_runtime;
+pub use swarm_runtime::{MailboxHub, MailboxWake, SendOutcome, WakeSignal, WakeSubscription};
 pub mod swarm_registry;
 pub use swarm_registry::{classify_message_type, discover_persisted_swarms, MessageType};
 pub mod todo;
