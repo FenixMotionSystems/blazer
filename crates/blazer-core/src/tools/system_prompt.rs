@@ -1,6 +1,7 @@
 use super::bash::environment_info;
 use super::browser::is_browser_enabled;
 use super::computer_use::is_computer_use_enabled;
+use super::is_knowledge_search_available;
 use blazer_common::llm::ToolMode;
 use blazer_common::{PromptWorkload, ToolType};
 
@@ -48,8 +49,17 @@ fn default_prompt_tools(surface: Option<&str>, workload: Option<PromptWorkload>)
         .filter(|tool| should_expose_in_prompt(tool, surface, workload))
         .filter(|tool| !is_computer_use_tool(tool) || is_computer_use_enabled())
         .filter(|tool| !is_browser_tool(tool) || is_browser_enabled())
+        // Offering a tool that can only answer "this runtime has no RAG" wastes
+        // a turn; the TUI in direct mode has none at all.
+        .filter(|tool| !is_knowledge_tool(tool) || is_knowledge_search_available())
         .cloned()
         .collect()
+}
+
+/// The tools backed by the knowledge index. Both are useless without it:
+/// searching finds nothing and reading resolves no document.
+fn is_knowledge_tool(tool: &ToolType) -> bool {
+    matches!(tool, ToolType::KnowledgeSearch | ToolType::KnowledgeRead)
 }
 
 fn should_expose_in_prompt(
@@ -240,6 +250,9 @@ pub fn prompt_tools_from_host_manifest(manifest: Option<&str>) -> Vec<ToolType> 
         .filter(|tool| should_expose_in_prompt(tool, surface.as_deref(), workload))
         .filter(|tool| !is_computer_use_tool(tool) || is_computer_use_enabled())
         .filter(|tool| !is_browser_tool(tool) || is_browser_enabled())
+        // Offering a tool that can only answer "this runtime has no RAG" wastes
+        // a turn; the TUI in direct mode has none at all.
+        .filter(|tool| !is_knowledge_tool(tool) || is_knowledge_search_available())
         .collect::<Vec<_>>();
 
     if tools.is_empty() {
@@ -652,6 +665,35 @@ mod tests {
         assert!(tools.contains(&ToolType::AskUser));
     }
 
+    /// A tool that can only answer "this runtime has no RAG" is worse than an
+    /// absent one: the model spends a turn discovering that. The server wires
+    /// the backend only when an embeddings provider is configured
+    /// (`main.rs`: `if let Some(engine) = rag_engine_for(..)`), so a server
+    /// without one used to advertise a tool that could never work.
+    #[test]
+    fn knowledge_tools_are_only_offered_when_a_backend_exists() {
+        // The flag is process-global, so serialise the two halves of this test
+        // against each other and restore whatever the process had.
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let previous = super::super::set_knowledge_available_for_test(false);
+
+        let without = default_prompt_tools(Some("web"), Some(PromptWorkload::Chat));
+        assert!(!without.contains(&ToolType::KnowledgeSearch));
+        assert!(!without.contains(&ToolType::KnowledgeRead));
+        // Only the knowledge tools go away; the rest of the toolset is intact.
+        assert!(without.contains(&ToolType::ReadFile));
+        assert!(without.contains(&ToolType::Grep));
+        assert!(without.contains(&ToolType::AskUser));
+
+        super::super::set_knowledge_available_for_test(true);
+        let with = default_prompt_tools(Some("web"), Some(PromptWorkload::Chat));
+        assert!(with.contains(&ToolType::KnowledgeSearch));
+        assert!(with.contains(&ToolType::KnowledgeRead));
+
+        super::super::set_knowledge_available_for_test(previous);
+    }
+
     #[test]
     fn web_chat_tools_include_ocr() {
         assert!(should_expose_in_prompt(
@@ -778,7 +820,11 @@ mod tests {
 
     #[test]
     fn sub_agent_resume_exposed_in_prompt() {
-        assert!(should_expose_in_prompt(&ToolType::SubAgentResume, None, None));
+        assert!(should_expose_in_prompt(
+            &ToolType::SubAgentResume,
+            None,
+            None
+        ));
     }
 
     #[test]

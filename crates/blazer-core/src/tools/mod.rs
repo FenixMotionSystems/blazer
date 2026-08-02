@@ -9,6 +9,33 @@ pub use blazer_common::tools::{
     ProjectToolConfig, SecurityRules, ToolType,
 };
 
+/// Whether anything in this process has wired a knowledge backend.
+///
+/// Advertising `knowledge_search` without one costs the model a whole turn: it
+/// sees the tool, calls it, and is told the runtime has no RAG. The server
+/// wires the backend **only when an embeddings provider is configured** (see
+/// `main.rs`, `if let Some(engine) = rag_engine_for(..)`), so any deployment
+/// without one was offering a tool that could never answer.
+///
+/// Process-global for the same reason computer-use is: availability is a
+/// property of the runtime, not of one agent.
+static KNOWLEDGE_AVAILABLE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// True once a knowledge backend has been injected. Used by prompt assembly to
+/// decide whether the knowledge tools are worth offering.
+pub fn is_knowledge_search_available() -> bool {
+    KNOWLEDGE_AVAILABLE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Force the flag, returning the previous value so a test can restore it.
+/// Only tests need this: production sets it once, on injection, and never
+/// clears it.
+#[cfg(test)]
+pub(crate) fn set_knowledge_available_for_test(value: bool) -> bool {
+    KNOWLEDGE_AVAILABLE.swap(value, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Server-side semantic knowledge retrieval (RAG). Implemented by blazer-server
 /// over the RagEngine and injected into the ToolExecutor for a server-hosted core.
 /// blazer-core never depends on the RAG implementation — this trait is the seam.
@@ -568,6 +595,9 @@ impl ToolExecutor {
     }
 
     pub fn set_knowledge_search(&self, ks: Option<Arc<dyn KnowledgeSearch>>) {
+        if ks.is_some() {
+            KNOWLEDGE_AVAILABLE.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         *self.knowledge_search.lock().unwrap() = ks;
     }
 
