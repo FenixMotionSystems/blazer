@@ -514,8 +514,13 @@ impl Agent {
                 let announced_action = !internal_only
                     && !self.prompt_tools.is_empty()
                     && looks_like_announced_action(&visible_response);
+                // Stronger evidence than any guess about intent: the model
+                // wrote a tool call and got the wrapper wrong, so the parser
+                // saw nothing and the attempt is sitting in the visible answer.
+                let malformed_tool_call = !self.prompt_tools.is_empty()
+                    && looks_like_malformed_tool_call(&visible_response);
                 if tool_calls.is_empty()
-                    && (internal_only || announced_action)
+                    && (internal_only || announced_action || malformed_tool_call)
                     && (!full_thinking.trim().is_empty() || !full_response.trim().is_empty())
                     && thinking_only_retries < 2
                     // A reply cut by the output token limit (finish_reason=length)
@@ -524,7 +529,13 @@ impl Agent {
                     && last_finish_reason.as_deref() != Some("length")
                 {
                     thinking_only_retries += 1;
-                    let note = if announced_action {
+                    let note = if malformed_tool_call {
+                        if native {
+                            "[System note: your previous reply contained something shaped like a tool call, but not through the native tool-calling API, so nothing was executed. Call the tool via the native API now, with no surrounding text.]".to_string()
+                        } else {
+                            "[System note: your previous reply contained a tool call in a wrapper this host does not accept, so nothing was executed. The only accepted form is a literal <tool_call> ... </tool_call> block containing JSON — no special tokens, no prefixes inside the tag. Emit exactly one such block now, with no surrounding text.]".to_string()
+                        }
+                    } else if announced_action {
                         if native {
                             format!(
                                 "[System note: your previous reply ANNOUNCED an action in prose (\"{}\") but called no tool, so nothing was executed and the turn would have ended. If you intended to act, call the tool via the native tool-calling API now, with no surrounding text; if no tool is needed, give the complete final answer in natural language.]",
@@ -2030,6 +2041,58 @@ mod native_loop_tests {
         assert!(
             !agent.has_running_subagents(),
             "an Idle swarm member must NOT count as running"
+        );
+    }
+
+    /// The deepseek-v4-flash derail, end to end: the model wrote a real tool
+    /// call inside its own special-token wrapper, the parser saw nothing, and
+    /// the turn ended gracefully with the command sitting in the answer as
+    /// text. A perfectly good call, one delimiter away from running.
+    ///
+    /// The announced-action nudge does not save this: "Primero verifico
+    /// herramientas básicas y red:" has the action verb but no intent phrase.
+    /// The evidence that the model tried to act is the malformed block itself.
+    #[tokio::test]
+    async fn a_tool_call_in_an_unknown_wrapper_is_nudged_not_silently_dropped() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::Token {
+                    content: "Primero verifico herramientas básicas y red:\n\n                              <\u{258c}\u{258c}DSML\u{258c}\u{258c}tool_call>                              {\"name\": \"read_file\", \"arguments\": {\"path\": \"a.rs\"}}                              </\u{258c}\u{258c}DSML\u{258c}\u{258c}tool_call>"
+                        .into(),
+                },
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "Sorry — here is the plain answer.".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("malformed-tool-call".into())
+            .build(event_tx)
+            .expect("agent builds");
+
+        agent
+            .run_loop_from_history("check the tools")
+            .await
+            .expect("the turn completes");
+
+        assert_eq!(
+            provider.inputs.lock().unwrap().len(),
+            2,
+            "the malformed attempt must buy one more round-trip, not end the turn"
+        );
+        assert!(
+            agent.history.iter().any(|message| message
+                .content
+                .contains("wrapper this host does not accept")),
+            "the model must be told exactly which form is accepted"
         );
     }
 

@@ -170,6 +170,40 @@ pub(super) fn is_model_internal_only_response(visible_response: &str) -> bool {
         || normalized == "no response needed for internal thought"
 }
 
+/// Detects a reply that TRIED to call a tool and got the wrapper wrong, so the
+/// parser saw nothing and the turn would end with the attempt sitting in the
+/// visible answer as text.
+///
+/// Observed with deepseek-v4-flash through a relay, which emitted
+/// `<▌▌DSML▌▌tool_call>{...}</▌▌DSML▌▌tool_call>` — its own special-token
+/// wrapper instead of the plain tag. `looks_like_announced_action` does not
+/// catch this: the prose around it ("Primero verifico herramientas básicas y
+/// red:") carries an action verb but no intent phrase, so the turn died
+/// silently with a perfectly good tool call one delimiter away from running.
+///
+/// Evidence, not a guess about intent: a `<` opening something whose name is
+/// `tool_call`/`tool_action` is a model trying to act. Prose that merely
+/// mentions the words does not match, and a false positive costs the same one
+/// round-trip the announced-action nudge already accepts.
+pub(super) fn looks_like_malformed_tool_call(visible_response: &str) -> bool {
+    const NAMES: [&str; 2] = ["tool_call", "tool_action"];
+    // Whatever sits between `<` and the name is the wrapper the model invented.
+    // Bounded so an unrelated `<` far earlier in the text cannot pair with it.
+    const MAX_WRAPPER_BYTES: usize = 32;
+
+    NAMES.iter().any(|name| {
+        visible_response.match_indices(name).any(|(at, _)| {
+            let before = &visible_response[..at];
+            let window = &before[before.len().saturating_sub(MAX_WRAPPER_BYTES)..];
+            match window.rfind('<') {
+                // An intervening `>` means the `<` already closed its own tag.
+                Some(open) => !window[open..].contains('>'),
+                None => false,
+            }
+        })
+    })
+}
+
 /// Detects an assistant reply that ANNOUNCES a tool action in prose instead of
 /// emitting a `<tool_call>` block (observed with chatty models, e.g. "déjame
 /// mirar cómo están montados…" — the turn then ends with nothing executed and
@@ -462,6 +496,33 @@ mod tests {
             listing.contains("default provider"),
             "listing must note default provider"
         );
+    }
+
+    #[test]
+    fn a_tool_call_in_the_wrong_wrapper_is_recognised_as_an_attempt() {
+        // The exact shape deepseek-v4-flash produced through the relay.
+        assert!(looks_like_malformed_tool_call(
+            "Primero verifico:\n\n<\u{258c}\u{258c}DSML\u{258c}\u{258c}tool_call>{\"name\": \"workspace_exec\"}</\u{258c}\u{258c}DSML\u{258c}\u{258c}tool_call>"
+        ));
+        assert!(looks_like_malformed_tool_call(
+            "<|tool_call|>{\"name\": \"read_file\"}"
+        ));
+        assert!(looks_like_malformed_tool_call("<function=tool_call>"));
+    }
+
+    #[test]
+    fn prose_about_tool_calls_is_not_an_attempt() {
+        // Blazer's own docs and answers talk about the tag constantly.
+        assert!(!looks_like_malformed_tool_call(
+            "The parser accepts a tool_call block and ignores anything else."
+        ));
+        assert!(!looks_like_malformed_tool_call(
+            "Mira <code>parser.rs</code>: ahí se define el formato tool_call."
+        ));
+        // A `<` too far away must not pair with the name.
+        assert!(!looks_like_malformed_tool_call(
+            "<p>filler filler filler filler filler filler</p> tool_call"
+        ));
     }
 
     #[test]
