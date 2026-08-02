@@ -2027,21 +2027,63 @@ impl Agent {
         &self,
         profile: &crate::UserAgentProfile,
     ) -> Result<Arc<dyn LlmProvider>, String> {
-        match &profile.provider {
-            Some(pid) => match self.provider_catalog.get(pid) {
-                Some(cfg) => {
-                    let mut cfg = cfg.clone();
-                    if let Some(model) = profile.model.as_deref() {
-                        if !model.trim().is_empty() {
-                            cfg.model_name = Some(model.trim().to_string());
-                        }
-                    }
-                    Ok(blazer_common::llm::create_provider(cfg))
-                }
-                None => Err(format!("provider '{pid}' not found for profile")),
-            },
+        match Self::resolve_child_provider_config(
+            profile,
+            self.provider_id.as_deref(),
+            &self.provider_catalog,
+        )? {
+            Some(cfg) => Ok(blazer_common::llm::create_provider(cfg)),
             None => Ok(Arc::clone(&self.main_provider)),
         }
+    }
+
+    /// The provider config a spawned profile needs, before anything is built.
+    ///
+    /// Pure, so the precedence is testable without a network client, and split
+    /// out because the interesting case has no provider name in it at all: a
+    /// profile that pins only a `model` means "the provider I am already on,
+    /// with this model". Handing back the parent's live client there — which is
+    /// what "no provider named, so inherit" used to do — runs the coordinator's
+    /// model under the child's name. The child reports as the cheap worker you
+    /// configured while spending the expensive model's tokens, and nothing in
+    /// the transcript contradicts it.
+    ///
+    /// `None` means the child genuinely should reuse the parent's client, which
+    /// is only true when the profile pins neither provider nor model.
+    fn resolve_child_provider_config(
+        profile: &crate::UserAgentProfile,
+        parent_provider_id: Option<&str>,
+        catalog: &std::collections::HashMap<String, blazer_common::llm::ProviderConfig>,
+    ) -> Result<Option<blazer_common::llm::ProviderConfig>, String> {
+        let pinned_model = profile
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty());
+
+        let provider_id = match (profile.provider.as_deref(), pinned_model) {
+            (Some(pid), _) => pid,
+            // A model with no provider: same provider as the parent, other
+            // model. Refusing beats guessing — a host that cannot resolve its
+            // own provider cannot honour the pin, and falling back to the
+            // parent's client is the silent-wrong-model outcome again.
+            (None, Some(model)) => parent_provider_id.ok_or_else(|| {
+                format!(
+                    "profile pins model '{model}' but this host does not know which provider it \
+                     is running on; name the provider in the profile"
+                )
+            })?,
+            (None, None) => return Ok(None),
+        };
+
+        let mut cfg = catalog
+            .get(provider_id)
+            .cloned()
+            .ok_or_else(|| format!("provider '{provider_id}' not found for profile"))?;
+        if let Some(model) = pinned_model {
+            cfg.model_name = Some(model.to_string());
+        }
+        Ok(Some(cfg))
     }
 
     /// Resolve a child agent's context window. When the child runs a DIFFERENT
@@ -2050,12 +2092,30 @@ impl Agent {
     /// TUI/FenixPad direct mode) instead of the parent's: they can differ by 4x+
     /// (e.g. a MiMo parent spawning a local qwen). Falls back to the parent's
     /// window when the child inherits the parent's model or the size is unknown.
-    fn resolve_child_context_window(&self, provider_id: Option<&str>) -> usize {
+    fn resolve_child_context_window(&self, profile: Option<&crate::UserAgentProfile>) -> usize {
         let parent = self.compaction_config.max_context_tokens;
-        let Some(cfg) = provider_id.and_then(|pid| self.provider_catalog.get(pid)) else {
+        let Some(profile) = profile else {
             return parent;
         };
-        let Some(model) = cfg.model_name.as_deref() else {
+        let resolved = Self::resolve_child_provider_config(
+            profile,
+            self.provider_id.as_deref(),
+            &self.provider_catalog,
+        );
+        Self::child_context_window(parent, resolved.ok().flatten().as_ref())
+    }
+
+    /// The window a child actually has, given the config it will run on.
+    ///
+    /// Keyed on the resolved MODEL rather than on a provider name, because a
+    /// profile that pins only a model still changes the window — and the two
+    /// can differ by an order of magnitude. A child told it has the parent's
+    /// window compacts far too late and overflows the real one.
+    fn child_context_window(
+        parent: usize,
+        resolved: Option<&blazer_common::llm::ProviderConfig>,
+    ) -> usize {
+        let Some(model) = resolved.and_then(|cfg| cfg.model_name.as_deref()) else {
             return parent;
         };
         blazer_common::models_dev::context_window_for_model(model)
@@ -2182,13 +2242,9 @@ impl Agent {
             // models.dev catalog when it runs a different model; the parent's
             // otherwise). Fixes the 32k default that produced a bogus "context near
             // full" at ~29k and stopped subagents far too early.
-            .context_window_tokens(
-                self.resolve_child_context_window(
-                    profile_name
-                        .and_then(|pn| self.user_profiles.get(pn))
-                        .and_then(|p| p.provider.as_deref()),
-                ),
-            );
+            .context_window_tokens(self.resolve_child_context_window(
+                profile_name.and_then(|pn| self.user_profiles.get(pn)),
+            ));
         if let Some(gen) = profile_gen_override {
             builder = builder.profile_generation_override(gen);
         }
@@ -3612,13 +3668,9 @@ impl Agent {
             // models.dev catalog when it runs a different model; the parent's
             // otherwise). Fixes the 32k default that produced a bogus "context near
             // full" at ~29k and stopped subagents far too early.
-            .context_window_tokens(
-                self.resolve_child_context_window(
-                    profile_name
-                        .and_then(|pn| self.user_profiles.get(pn))
-                        .and_then(|p| p.provider.as_deref()),
-                ),
-            );
+            .context_window_tokens(self.resolve_child_context_window(
+                profile_name.and_then(|pn| self.user_profiles.get(pn)),
+            ));
         if let Some(gen) = profile_gen_override {
             builder = builder.profile_generation_override(gen);
         }
@@ -3672,6 +3724,31 @@ impl Agent {
         // runtime root as the mailboxes so one root is the whole runtime.
         let child_system_prompt = child.combined_system_prompt();
         let child_permission_mode = child.permission_mode.clone();
+        // What the child actually runs, not what its coordinator runs. This is
+        // the record `swarm_list` reads and the spec a resume rebuilds from, so
+        // recording the parent's provider here would both describe every worker
+        // as the coordinator's model and relaunch it as one.
+        let child_runtime = profile_name
+            .and_then(|pname| self.user_profiles.get(pname))
+            .and_then(|profile| {
+                Self::resolve_child_provider_config(
+                    profile,
+                    self.provider_id.as_deref(),
+                    &self.provider_catalog,
+                )
+                .ok()
+                .flatten()
+            });
+        let child_provider_id = profile_name
+            .and_then(|pname| self.user_profiles.get(pname))
+            .and_then(|profile| profile.provider.clone())
+            .or_else(|| self.provider_id.clone())
+            .unwrap_or_default();
+        let child_model = child_runtime
+            .as_ref()
+            .and_then(|cfg| cfg.model_name.clone())
+            .or_else(|| self.model_name.clone())
+            .unwrap_or_default();
         let child_max_iterations = child
             .agent_definition
             .as_ref()
@@ -3683,8 +3760,8 @@ impl Agent {
                 profile_name: profile_name.map(str::to_string),
                 system_prompt: child_system_prompt,
                 system_prompt_version: "builtin".to_string(),
-                provider_id: self.provider_id.clone().unwrap_or_default(),
-                model: self.model_name.clone().unwrap_or_default(),
+                provider_id: child_provider_id.clone(),
+                model: child_model.clone(),
                 generation: crate::swarm_store::LaunchGenerationConfig::default(),
                 tool_mode: child_tool_mode,
                 permission_mode: child_permission_mode,
@@ -6987,5 +7064,174 @@ mod durable_event_delivery_tests {
             .expect("a non-UUID session cannot receive durable events");
 
         assert!(error.to_string().contains("UUID session id"));
+    }
+}
+
+#[cfg(test)]
+mod child_provider_tests {
+    use super::*;
+    use blazer_common::llm::{ProviderConfig, ProviderKind};
+
+    fn catalog_entry(model: &str) -> ProviderConfig {
+        ProviderConfig {
+            provider: ProviderKind::OpenAiCompat,
+            base_url: "https://api.example.com".into(),
+            model_name: Some(model.into()),
+            ..ProviderConfig::default()
+        }
+    }
+
+    fn catalog(entries: &[(&str, &str)]) -> std::collections::HashMap<String, ProviderConfig> {
+        entries
+            .iter()
+            .map(|(id, model)| ((*id).to_string(), catalog_entry(model)))
+            .collect()
+    }
+
+    fn profile(provider: Option<&str>, model: Option<&str>) -> crate::UserAgentProfile {
+        crate::UserAgentProfile {
+            base: "execute".into(),
+            provider: provider.map(str::to_string),
+            model: model.map(str::to_string),
+            system_prompt: None,
+            max_iterations: None,
+            permission_mode: None,
+            generation: Default::default(),
+        }
+    }
+
+    /// The reason to write `model = "deepseek-v4-flash"` in a profile is to run
+    /// that model. Inheriting the parent's already-built client instead runs
+    /// the coordinator's model under the child's name — the child reports as
+    /// the cheap worker you asked for while spending the expensive model's
+    /// tokens, and nothing in the transcript says otherwise.
+    #[test]
+    fn a_profile_with_a_model_and_no_provider_keeps_the_parent_provider_and_swaps_the_model() {
+        let catalog = catalog(&[("openai", "gpt-5.6-sol")]);
+        let resolved = Agent::resolve_child_provider_config(
+            &profile(None, Some("gpt-5.6-luna")),
+            Some("openai"),
+            &catalog,
+        )
+        .expect("resolves")
+        .expect("a model override must build its own client, not reuse the parent's");
+
+        assert_eq!(resolved.model_name.as_deref(), Some("gpt-5.6-luna"));
+        assert_eq!(resolved.base_url, "https://api.example.com");
+    }
+
+    #[test]
+    fn a_profile_naming_both_uses_that_provider_with_that_model() {
+        let catalog = catalog(&[("openai", "gpt-5.6-sol"), ("moonshot", "kimi-k2.7-code")]);
+        let resolved = Agent::resolve_child_provider_config(
+            &profile(Some("moonshot"), Some("kimi-k3")),
+            Some("openai"),
+            &catalog,
+        )
+        .expect("resolves")
+        .expect("an explicit provider always builds");
+
+        assert_eq!(resolved.model_name.as_deref(), Some("kimi-k3"));
+    }
+
+    /// Nothing pinned means nothing to build: the child runs on the parent's
+    /// live client, which is also the only case where reusing it is right.
+    #[test]
+    fn a_profile_pinning_nothing_inherits_the_parents_client() {
+        let catalog = catalog(&[("openai", "gpt-5.6-sol")]);
+        let resolved =
+            Agent::resolve_child_provider_config(&profile(None, None), Some("openai"), &catalog)
+                .expect("resolves");
+        assert!(resolved.is_none());
+    }
+
+    /// A model override the host cannot honour has to say so. Falling back to
+    /// the parent's client would be the silent-wrong-model bug again, just
+    /// reached from a different direction.
+    #[test]
+    fn a_model_override_with_no_resolvable_parent_provider_is_an_error() {
+        let catalog = catalog(&[("openai", "gpt-5.6-sol")]);
+
+        let unknown_parent = Agent::resolve_child_provider_config(
+            &profile(None, Some("gpt-5.6-luna")),
+            Some("not-in-catalog"),
+            &catalog,
+        );
+        assert!(unknown_parent.is_err(), "got: {unknown_parent:?}");
+
+        let no_parent = Agent::resolve_child_provider_config(
+            &profile(None, Some("gpt-5.6-luna")),
+            None,
+            &catalog,
+        );
+        assert!(no_parent.is_err(), "got: {no_parent:?}");
+    }
+
+    #[test]
+    fn an_unknown_named_provider_is_an_error() {
+        let catalog = catalog(&[("openai", "gpt-5.6-sol")]);
+        let resolved = Agent::resolve_child_provider_config(
+            &profile(Some("ghost"), None),
+            Some("openai"),
+            &catalog,
+        );
+        assert!(resolved.is_err());
+    }
+
+    /// A blank `model` is not a model.
+    #[test]
+    fn a_blank_model_is_ignored_rather_than_pinned() {
+        let catalog = catalog(&[("openai", "gpt-5.6-sol")]);
+        let resolved = Agent::resolve_child_provider_config(
+            &profile(None, Some("   ")),
+            Some("openai"),
+            &catalog,
+        )
+        .expect("resolves");
+        assert!(resolved.is_none(), "a blank model pins nothing");
+    }
+}
+
+#[cfg(test)]
+mod child_context_window_tests {
+    use super::*;
+    use blazer_common::llm::{ProviderConfig, ProviderKind};
+
+    fn cfg(model: Option<&str>) -> ProviderConfig {
+        ProviderConfig {
+            provider: ProviderKind::OpenAiCompat,
+            base_url: "https://api.example.com".into(),
+            model_name: model.map(str::to_string),
+            ..ProviderConfig::default()
+        }
+    }
+
+    /// A profile that pins only a model still changes the window. Kimi's 262k
+    /// against a million-token parent is not a rounding difference: a child
+    /// told it has the parent's window compacts far too late and overflows the
+    /// one it really has.
+    #[test]
+    fn the_window_follows_the_model_the_child_will_run() {
+        let parent = 1_000_000;
+        let resolved = cfg(Some("kimi-k2.7-code"));
+        assert_eq!(
+            Agent::child_context_window(parent, Some(&resolved)),
+            262_144
+        );
+    }
+
+    #[test]
+    fn a_child_that_inherits_everything_keeps_the_parents_window() {
+        assert_eq!(Agent::child_context_window(500_000, None), 500_000);
+    }
+
+    /// A model nobody has heard of is not a reason to invent a number.
+    #[test]
+    fn an_unknown_model_falls_back_to_the_parents_window() {
+        let resolved = cfg(Some("some-unreleased-model-xyz"));
+        assert_eq!(
+            Agent::child_context_window(500_000, Some(&resolved)),
+            500_000
+        );
     }
 }

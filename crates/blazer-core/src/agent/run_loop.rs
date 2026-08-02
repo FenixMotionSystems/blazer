@@ -6476,6 +6476,102 @@ mod swarm_scope_tests {
         agent.running_subagents.close(&sid);
     }
 
+    /// The member record is what `swarm_list` reads and what a resume rebuilds
+    /// from. Recording the coordinator's provider and model there describes a
+    /// team of cheap workers as copies of the expensive coordinator, and then
+    /// relaunches them as one — the bill and the transcript both agree, and
+    /// both are wrong.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_member_record_names_the_model_the_member_runs() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        // The child's provider points at a closed local port: the spawn must
+        // resolve and record it without anything leaving this machine.
+        let mut catalog = std::collections::HashMap::new();
+        catalog.insert(
+            "moonshot".to_string(),
+            blazer_common::llm::ProviderConfig {
+                provider: blazer_common::llm::ProviderKind::OpenAiCompat,
+                base_url: "http://127.0.0.1:1".into(),
+                model_name: Some("kimi-k2.7-code".into()),
+                ..blazer_common::llm::ProviderConfig::default()
+            },
+        );
+        let mut profiles = std::collections::BTreeMap::new();
+        profiles.insert(
+            "cheap".to_string(),
+            crate::UserAgentProfile {
+                base: "execute".into(),
+                provider: Some("moonshot".into()),
+                model: Some("kimi-k3".into()),
+                system_prompt: None,
+                max_iterations: None,
+                permission_mode: None,
+                generation: Default::default(),
+            },
+        );
+
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let coordinator_sid = uuid::Uuid::new_v4().to_string();
+        let provider = provider_for(1);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(sessions.path().to_path_buf())
+            .session_id(coordinator_sid.clone())
+            .workspace_dir(sessions.path().to_path_buf())
+            .permission_mode(PermissionMode::Swarm)
+            .durable_event_root(runtime.path().to_path_buf())
+            .provider_id("openai".to_string())
+            .model_name("gpt-5.6-sol".to_string())
+            .provider_catalog(catalog)
+            .user_generation(crate::UserAgentGenerationConfig {
+                profiles,
+                ..Default::default()
+            })
+            .build(event_tx)
+            .expect("coordinator builds");
+        agent.swarm_context = Some(crate::swarm::SwarmContext {
+            coordinator_session_id: coordinator_sid.clone(),
+            members: Vec::new(),
+        });
+        let _members = members_guard(&agent);
+
+        let result = agent
+            .handle_swarm_spawn(&serde_json::json!({
+                "members": [{
+                    "objective": "grind through the migration",
+                    "agent_type": "execute",
+                    "description": "cheap worker",
+                    "profile": "cheap",
+                }]
+            }))
+            .await;
+        let parsed: serde_json::Value = serde_json::from_str(&result).expect("spawn returns json");
+        let sid = parsed["spawned"][0]["session_id"]
+            .as_str()
+            .expect("the member spawned")
+            .to_string();
+
+        let store = SwarmStore::new(runtime.path()).unwrap();
+        let record = store
+            .get_member(&sid.parse().unwrap())
+            .unwrap()
+            .expect("member record");
+        assert_eq!(
+            record.launch.provider_id, "moonshot",
+            "the member's own provider, not its coordinator's"
+        );
+        assert_eq!(
+            record.launch.model, "kimi-k3",
+            "the model the profile pinned, not the coordinator's"
+        );
+        assert_eq!(record.launch.profile_name.as_deref(), Some("cheap"));
+
+        agent.running_subagents.close(&sid);
+    }
+
     /// A move rewrites the member's own record, but the swarm record keeps a
     /// roster (`member_ids`) that scope matching and `swarm_list` both read.
     /// If the old team keeps the name on its roster, the member is in two

@@ -63,9 +63,10 @@ pub struct UserAgentProfile {
     /// Provider ID from providers.json. None = inherit coordinator's active provider.
     #[serde(default)]
     pub provider: Option<String>,
-    /// Pins a specific model within `provider`. None = use that provider's
-    /// configured default model. Ignored when `provider` is None (inheriting
-    /// the coordinator's provider — there is no catalog entry to override).
+    /// Pins a specific model. None = use the provider's configured default.
+    /// With no `provider`, this means "the provider the coordinator is on,
+    /// running this model instead" — the child gets its own client built from
+    /// that catalog entry rather than a share of the coordinator's.
     #[serde(default)]
     pub model: Option<String>,
     /// Overrides the builtin system prompt. None = use builtin.
