@@ -101,14 +101,25 @@ fn extract_title(html: &str) -> Option<String> {
     Some(content.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
+/// Cap fetched page content at `max_chars`, cutting where it means something.
+///
+/// This is prose on its way into the model's context, so a raw
+/// `chars().take(n)` ending mid-word reads as a broken fetch rather than a
+/// shortened one. The budget stays in characters — the byte offset of the
+/// character cap is what the boundary search is given.
 pub(crate) fn truncate_chars(value: String, max_chars: usize) -> String {
-    if max_chars == 0 {
+    if max_chars == 0 || value.chars().count() <= max_chars {
         return value;
     }
-    if value.chars().count() <= max_chars {
-        return value;
-    }
-    format!("{}…", value.chars().take(max_chars).collect::<String>())
+    let cap_bytes = value
+        .char_indices()
+        .nth(max_chars)
+        .map(|(i, _)| i)
+        .unwrap_or(value.len());
+    format!(
+        "{}…",
+        blazer_common::text::truncate_on_boundary(&value, cap_bytes).trim_end()
+    )
 }
 
 fn fetch_accept_header(format: &str) -> &'static str {

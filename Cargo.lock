@@ -1128,6 +1128,7 @@ dependencies = [
  "arrow-array",
  "arrow-schema",
  "async-trait",
+ "blazer-common",
  "futures",
  "lance-arrow",
  "lancedb",

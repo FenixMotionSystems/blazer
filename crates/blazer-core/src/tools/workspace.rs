@@ -50,15 +50,27 @@ struct WorkspaceExecRecord {
     notes: Vec<String>,
 }
 
+/// Preview of a command's stdout/stderr for the model.
+///
+/// Cut on a boundary like every other capped text: program output is often
+/// prose (a compiler error, a test summary), and half a word at the edge reads
+/// as a truncated *stream* rather than a truncated preview.
 fn preview_text(value: &str, max_chars: usize) -> String {
     if value.is_empty() {
         return String::new();
     }
-    let mut preview = value.chars().take(max_chars).collect::<String>();
-    if value.chars().count() > max_chars {
-        preview.push('…');
+    if value.chars().count() <= max_chars {
+        return value.to_string();
     }
-    preview
+    let cap_bytes = value
+        .char_indices()
+        .nth(max_chars)
+        .map(|(i, _)| i)
+        .unwrap_or(value.len());
+    format!(
+        "{}…",
+        blazer_common::text::truncate_on_boundary(value, cap_bytes).trim_end()
+    )
 }
 
 fn parse_workspace_manifest(manifest: Option<&str>) -> Result<WorkspaceManifest> {
