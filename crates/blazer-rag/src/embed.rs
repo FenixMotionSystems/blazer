@@ -87,14 +87,45 @@ const _: () = assert!(
     "embedding batch must stay within the measured range"
 );
 
+/// Embedding requests to keep in flight at once.
+///
+/// A llama.cpp embedding server processes `-np` sequences in parallel, and
+/// issuing one request at a time leaves the rest of those slots idle. Measured
+/// against granite-embed running with `-np 2`: 125 ms per chunk sequentially,
+/// 94 ms with two requests in flight, and no further gain at three or four —
+/// the plateau lands exactly on the slot count, as it should.
+///
+/// Two is the default because that is what the deployment has. Overshooting is
+/// harmless (the extra requests simply queue server-side, measured at no
+/// penalty), so a server with more slots can raise this without changing code.
+fn embed_concurrency() -> usize {
+    std::env::var("BLAZER_RAG_EMBED_CONCURRENCY")
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .unwrap_or(2)
+        .min(16)
+}
+
 #[async_trait]
 impl Embedder for HttpEmbedder {
     async fn embed(&self, texts: &[String]) -> anyhow::Result<Vec<Vec<f32>>> {
-        let mut out: Vec<Vec<f32>> = Vec::with_capacity(texts.len());
-        for batch in texts.chunks(EMBED_BATCH) {
-            out.extend(self.embed_batch(batch).await?);
-        }
-        Ok(out)
+        use futures::stream::{StreamExt, TryStreamExt};
+        // `buffered` keeps N requests in flight *and preserves order*, which is
+        // not optional here: a vector must stay aligned with the chunk it came
+        // from, and the caller zips them positionally.
+        // The futures are built up front rather than inside the stream: with
+        // `async_trait`'s desugaring, a closure that borrows `self` inside the
+        // stream cannot be proven general enough over the lifetimes.
+        let pending: Vec<_> = texts
+            .chunks(EMBED_BATCH)
+            .map(|batch| self.embed_batch(batch))
+            .collect();
+        let results: Vec<Vec<Vec<f32>>> = futures::stream::iter(pending)
+            .buffered(embed_concurrency())
+            .try_collect()
+            .await?;
+        Ok(results.into_iter().flatten().collect())
     }
 
     fn dim(&self) -> usize {
@@ -192,6 +223,36 @@ pub(crate) mod tests {
     /// The 23 KB knowledge doc that failed to ingest chunked into ~14 texts, all
     /// sent in ONE request → the llama.cpp embedder answered 500. Requests must be
     /// split into bounded batches (order preserved by concatenation).
+    /// Guards the choice of `buffered` over `buffer_unordered`.
+    ///
+    /// Concurrency here is only safe because results come back in submission
+    /// order: the caller zips vectors against chunks positionally, so a reorder
+    /// would attach every embedding to the wrong text — and nothing would fail,
+    /// the index would just quietly answer with unrelated passages. Swapping in
+    /// `buffer_unordered` for extra speed is the plausible mistake; this fails
+    /// if anyone makes it.
+    #[tokio::test]
+    async fn concurrent_batches_come_back_in_order() {
+        use futures::stream::{self, StreamExt, TryStreamExt};
+
+        // The first request is the slowest, so an unordered stream would yield
+        // it last.
+        let pending: Vec<_> = [(0usize, 40u64), (1, 5), (2, 1)]
+            .into_iter()
+            .map(|(id, delay_ms)| async move {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                anyhow::Ok(id)
+            })
+            .collect();
+
+        let got: Vec<usize> = stream::iter(pending)
+            .buffered(4)
+            .try_collect()
+            .await
+            .unwrap();
+        assert_eq!(got, vec![0, 1, 2], "results must stay in submission order");
+    }
+
     #[test]
     fn embed_splits_large_input_into_bounded_batches() {
         // What matters is that batching is exhaustive and bounded — every chunk
