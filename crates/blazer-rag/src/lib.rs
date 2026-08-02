@@ -6,4 +6,4 @@ pub mod store;
 pub use chunk::{chunk_markdown, Chunk};
 pub use embed::{Embedder, HttpEmbedder};
 pub use engine::RagEngine;
-pub use store::{StoredChunk, VectorStore};
+pub use store::{IndexKey, StoredChunk, VectorStore};

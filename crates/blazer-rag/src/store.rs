@@ -19,7 +19,92 @@ pub struct StoredChunk {
     pub score: f32,
 }
 
-/// Per-project LanceDB vector store. One table per project slug.
+/// Names one index inside the store: which project, and which kind of content
+/// within it.
+///
+/// The project string alone is not a safe table name. Two different projects
+/// can arrive with the *same* slug — `slugify` maps "Fenix Mixer", "Fénix-Mixer"
+/// and "fenix.mixer" all to `fenix-mixer` — and a caller that is not the server
+/// (a local/direct host keying by directory name) has no uniqueness guarantee at
+/// all. Sharing a table silently merges two projects' knowledge, which is the
+/// worst possible failure: retrieval keeps working and quietly answers from the
+/// wrong repository.
+///
+/// So the table name carries a **stable hash of the exact inputs**. Identical
+/// inputs always resolve to the same table; anything different gets its own,
+/// even when the readable part collides.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IndexKey {
+    table: String,
+}
+
+impl IndexKey {
+    /// Uploaded project documentation — what `knowledge_search` reads.
+    pub const KNOWLEDGE: &'static str = "knowledge";
+    /// Agent memory kept as markdown alongside the project.
+    pub const MEMORY: &'static str = "memory";
+
+    pub fn new(project: &str, scope: &str) -> Self {
+        // Hash the raw inputs with a separator that cannot appear in either, so
+        // ("ab", "c") and ("a", "bc") stay distinct.
+        let digest = fnv1a64(&format!("{project}\u{1}{scope}"));
+        Self {
+            table: format!(
+                "{}__{}__{digest:016x}",
+                table_safe(project),
+                table_safe(scope)
+            ),
+        }
+    }
+
+    pub fn knowledge(project: &str) -> Self {
+        Self::new(project, Self::KNOWLEDGE)
+    }
+
+    pub fn memory(project: &str) -> Self {
+        Self::new(project, Self::MEMORY)
+    }
+
+    pub fn as_table(&self) -> &str {
+        &self.table
+    }
+}
+
+/// FNV-1a. Deliberately not `DefaultHasher`: this value ends up in a **table
+/// name on disk**, and `DefaultHasher`'s output is explicitly not stable across
+/// Rust releases — a toolchain upgrade would silently orphan every index.
+fn fnv1a64(data: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in data.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// Readable, filesystem-safe part of a table name. Purely cosmetic — the hash is
+/// what makes the name unique — so lossy folding here is fine.
+fn table_safe(s: &str) -> String {
+    let folded: String = s
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = folded.trim_matches('_');
+    let capped: String = trimmed.chars().take(40).collect();
+    if capped.is_empty() {
+        "x".to_string()
+    } else {
+        capped
+    }
+}
+
+/// Per-project LanceDB vector store. One table per [`IndexKey`].
 pub struct VectorStore {
     root: std::path::PathBuf,
 }
@@ -78,7 +163,7 @@ impl VectorStore {
     /// matches (re-ingest), then inserts the new vectors.
     pub async fn upsert(
         &self,
-        project: &str,
+        key: &IndexKey,
         items: &[(Chunk, Vec<f32>)],
         dim: usize,
     ) -> anyhow::Result<()> {
@@ -86,14 +171,15 @@ impl VectorStore {
             return Ok(());
         }
 
+        let name = key.as_table();
         let db = self.connect().await?;
         let tables = db.table_names().execute().await?;
 
-        let table = if tables.contains(&project.to_string()) {
-            db.open_table(project).execute().await?
+        let table = if tables.contains(&name.to_string()) {
+            db.open_table(name).execute().await?
         } else {
             let batch = make_batch(items, dim)?;
-            db.create_table(project, vec![batch]).execute().await?
+            db.create_table(name, vec![batch]).execute().await?
         };
 
         // Delete old rows for the sources being re-inserted
@@ -119,13 +205,14 @@ impl VectorStore {
     /// Distinct `source` names already stored for `project`. Empty if the
     /// project has never been ingested (no table). Used by the startup backfill
     /// to skip docs already indexed.
-    pub async fn list_sources(&self, project: &str) -> anyhow::Result<Vec<String>> {
+    pub async fn list_sources(&self, key: &IndexKey) -> anyhow::Result<Vec<String>> {
+        let name = key.as_table();
         let db = self.connect().await?;
         let tables = db.table_names().execute().await?;
-        if !tables.contains(&project.to_string()) {
+        if !tables.contains(&name.to_string()) {
             return Ok(Vec::new());
         }
-        let table = db.open_table(project).execute().await?;
+        let table = db.open_table(name).execute().await?;
         let results = table.query().limit(1_000_000).execute().await?;
         let batches: Vec<RecordBatch> = results.try_collect().await?;
         let mut sources = std::collections::HashSet::new();
@@ -143,13 +230,14 @@ impl VectorStore {
     }
 
     /// Delete all chunks from a given source in a project table.
-    pub async fn delete_source(&self, project: &str, source: &str) -> anyhow::Result<()> {
+    pub async fn delete_source(&self, key: &IndexKey, source: &str) -> anyhow::Result<()> {
+        let name = key.as_table();
         let db = self.connect().await?;
         let tables = db.table_names().execute().await?;
-        if !tables.contains(&project.to_string()) {
+        if !tables.contains(&name.to_string()) {
             return Ok(());
         }
-        let table = db.open_table(project).execute().await?;
+        let table = db.open_table(name).execute().await?;
         table
             .delete(&format!("source = '{}'", source.replace('\'', "''")))
             .await?;
@@ -159,16 +247,17 @@ impl VectorStore {
     /// Query the vector store for the nearest chunks to a query vector.
     pub async fn query(
         &self,
-        project: &str,
+        key: &IndexKey,
         query_vec: &[f32],
         top_k: usize,
     ) -> anyhow::Result<Vec<StoredChunk>> {
+        let name = key.as_table();
         let db = self.connect().await?;
         let tables = db.table_names().execute().await?;
-        if !tables.contains(&project.to_string()) {
+        if !tables.contains(&name.to_string()) {
             return Ok(Vec::new());
         }
-        let table = db.open_table(project).execute().await?;
+        let table = db.open_table(name).execute().await?;
 
         let results = table
             .query()
@@ -223,25 +312,172 @@ mod tests {
         }
     }
 
+    // ── Index isolation ──────────────────────────────────────────────────────
+
+    /// The table name is persisted state: the same project must resolve to the
+    /// same table on every run, or an index silently becomes unreachable.
+    #[test]
+    fn the_same_key_always_resolves_to_the_same_table() {
+        assert_eq!(
+            IndexKey::knowledge("fenix-mixer").as_table(),
+            IndexKey::knowledge("fenix-mixer").as_table()
+        );
+    }
+
+    /// Pins the hash. Changing the algorithm orphans every index on disk, so
+    /// this test exists to make that a deliberate, visible decision rather than
+    /// a silent side effect of a refactor.
+    #[test]
+    fn the_table_name_is_stable_across_builds() {
+        assert_eq!(
+            IndexKey::knowledge("fenix-mixer").as_table(),
+            "fenix_mixer__knowledge__b1601e607f1ca43e"
+        );
+    }
+
+    /// The defect this key type exists for. Distinct projects reach the store
+    /// with names that fold together, and sharing a table would silently answer
+    /// one project's questions from another's documents.
+    #[test]
+    fn names_that_fold_together_still_get_separate_tables() {
+        let a = IndexKey::knowledge("Fenix Mixer");
+        let b = IndexKey::knowledge("fenix.mixer");
+        let c = IndexKey::knowledge("fénix-mixer");
+        assert_ne!(a.as_table(), b.as_table());
+        assert_ne!(b.as_table(), c.as_table());
+        assert_ne!(a.as_table(), c.as_table());
+    }
+
+    #[test]
+    fn scopes_do_not_share_a_table() {
+        let project = "blazer";
+        assert_ne!(
+            IndexKey::knowledge(project).as_table(),
+            IndexKey::memory(project).as_table()
+        );
+    }
+
+    /// The separator must make ("ab","c") and ("a","bc") distinct, or two
+    /// unrelated scopes could collide through the concatenation alone.
+    #[test]
+    fn the_project_scope_boundary_is_unambiguous() {
+        assert_ne!(
+            IndexKey::new("ab", "c").as_table(),
+            IndexKey::new("a", "bc").as_table()
+        );
+    }
+
+    #[test]
+    fn table_names_are_filesystem_safe() {
+        for raw in ["../escape", "a/b\\c", "  ", "Ñandú 🔥", ""] {
+            let name = IndexKey::knowledge(raw).table;
+            assert!(
+                name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'),
+                "unsafe table name from {raw:?}: {name}"
+            );
+            assert!(!name.is_empty());
+        }
+    }
+
+    /// End to end: two projects whose readable names collide never see each
+    /// other's rows.
+    #[tokio::test]
+    async fn colliding_project_names_keep_separate_data() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = VectorStore::open(tmp.path()).await.unwrap();
+
+        let a = IndexKey::knowledge("Fenix Mixer");
+        let b = IndexKey::knowledge("fenix.mixer");
+        store
+            .upsert(
+                &a,
+                &[(make_chunk("de A", "a.md", 0), vec![1.0, 0.0, 0.0, 0.0])],
+                4,
+            )
+            .await
+            .unwrap();
+        store
+            .upsert(
+                &b,
+                &[(make_chunk("de B", "b.md", 0), vec![1.0, 0.0, 0.0, 0.0])],
+                4,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(store.list_sources(&a).await.unwrap(), vec!["a.md"]);
+        assert_eq!(store.list_sources(&b).await.unwrap(), vec!["b.md"]);
+
+        // Identical query vector: without isolation this would return both.
+        let hits = store.query(&a, &[1.0, 0.0, 0.0, 0.0], 10).await.unwrap();
+        assert_eq!(hits.len(), 1, "leaked rows from the other project");
+        assert_eq!(hits[0].text, "de A");
+    }
+
+    /// Memory and knowledge live in the same project but must not mix in a
+    /// search — memory is the agent's notes, not the project's documentation.
+    #[tokio::test]
+    async fn memory_and_knowledge_do_not_mix() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = VectorStore::open(tmp.path()).await.unwrap();
+
+        let k = IndexKey::knowledge("blazer");
+        let m = IndexKey::memory("blazer");
+        store
+            .upsert(
+                &k,
+                &[(make_chunk("doc", "d.md", 0), vec![1.0, 0.0, 0.0, 0.0])],
+                4,
+            )
+            .await
+            .unwrap();
+        store
+            .upsert(
+                &m,
+                &[(make_chunk("nota", "n.md", 0), vec![1.0, 0.0, 0.0, 0.0])],
+                4,
+            )
+            .await
+            .unwrap();
+
+        let hits = store.query(&k, &[1.0, 0.0, 0.0, 0.0], 10).await.unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].text, "doc");
+    }
+
     #[tokio::test]
     async fn list_sources_returns_distinct_ingested_sources() {
         let tmp = tempfile::tempdir().unwrap();
         let store = VectorStore::open(tmp.path()).await.unwrap();
         // Empty project / never ingested → no sources.
-        assert!(store.list_sources("proj").await.unwrap().is_empty());
+        assert!(store
+            .list_sources(&IndexKey::knowledge("proj"))
+            .await
+            .unwrap()
+            .is_empty());
 
         let items = vec![
             (make_chunk("a1", "a.md", 0), vec![1.0, 0.0, 0.0, 0.0]),
             (make_chunk("a2", "a.md", 1), vec![0.9, 0.1, 0.0, 0.0]),
             (make_chunk("b1", "b.md", 0), vec![0.0, 1.0, 0.0, 0.0]),
         ];
-        store.upsert("proj", &items, 4).await.unwrap();
+        store
+            .upsert(&IndexKey::knowledge("proj"), &items, 4)
+            .await
+            .unwrap();
 
-        let mut got = store.list_sources("proj").await.unwrap();
+        let mut got = store
+            .list_sources(&IndexKey::knowledge("proj"))
+            .await
+            .unwrap();
         got.sort();
         assert_eq!(got, vec!["a.md".to_string(), "b.md".to_string()]);
         // A different project is unaffected.
-        assert!(store.list_sources("other").await.unwrap().is_empty());
+        assert!(store
+            .list_sources(&IndexKey::knowledge("other"))
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]
@@ -255,9 +491,15 @@ mod tests {
             (make_chunk("gamma", "c.md", 0), vec![0.0, 0.0, 1.0, 0.0]),
         ];
 
-        store.upsert("proj", &items, 4).await.unwrap();
+        store
+            .upsert(&IndexKey::knowledge("proj"), &items, 4)
+            .await
+            .unwrap();
 
-        let results = store.query("proj", &[0.9, 0.1, 0.0, 0.0], 1).await.unwrap();
+        let results = store
+            .query(&IndexKey::knowledge("proj"), &[0.9, 0.1, 0.0, 0.0], 1)
+            .await
+            .unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].source, "a.md");
     }
@@ -271,12 +513,18 @@ mod tests {
             (make_chunk("alpha", "a.md", 0), vec![1.0, 0.0, 0.0, 0.0]),
             (make_chunk("beta", "b.md", 0), vec![0.0, 1.0, 0.0, 0.0]),
         ];
-        store.upsert("proj", &items, 4).await.unwrap();
+        store
+            .upsert(&IndexKey::knowledge("proj"), &items, 4)
+            .await
+            .unwrap();
 
-        store.delete_source("proj", "a.md").await.unwrap();
+        store
+            .delete_source(&IndexKey::knowledge("proj"), "a.md")
+            .await
+            .unwrap();
 
         let results = store
-            .query("proj", &[1.0, 0.0, 0.0, 0.0], 10)
+            .query(&IndexKey::knowledge("proj"), &[1.0, 0.0, 0.0, 0.0], 10)
             .await
             .unwrap();
         assert_eq!(results.len(), 1);
@@ -302,15 +550,21 @@ mod tests {
             ),
             (make_chunk("beta", "safe.md", 0), vec![0.0, 1.0, 0.0, 0.0]),
         ];
-        store.upsert("proj", &items, 4).await.unwrap();
+        store
+            .upsert(&IndexKey::knowledge("proj"), &items, 4)
+            .await
+            .unwrap();
 
-        store.delete_source("proj", evil_source).await.unwrap();
+        store
+            .delete_source(&IndexKey::knowledge("proj"), evil_source)
+            .await
+            .unwrap();
 
         // If escaping holds: only the evil-sourced row is gone, safe.md survives.
         // If injection succeeds via the OR clause: safe.md would ALSO be deleted
         // (or the malformed filter would error differently).
         let results = store
-            .query("proj", &[0.0, 1.0, 0.0, 0.0], 10)
+            .query(&IndexKey::knowledge("proj"), &[0.0, 1.0, 0.0, 0.0], 10)
             .await
             .unwrap();
         assert_eq!(
@@ -331,15 +585,21 @@ mod tests {
             (make_chunk("alpha", "a.md", 0), vec![1.0, 0.0, 0.0, 0.0]),
             (make_chunk("beta", "a.md", 1), vec![0.0, 1.0, 0.0, 0.0]),
         ];
-        store.upsert("proj", &items, 4).await.unwrap();
+        store
+            .upsert(&IndexKey::knowledge("proj"), &items, 4)
+            .await
+            .unwrap();
 
         // Second upsert with 1 chunk (same source)
         let items2 = vec![(make_chunk("gamma", "a.md", 0), vec![0.0, 0.0, 1.0, 0.0])];
-        store.upsert("proj", &items2, 4).await.unwrap();
+        store
+            .upsert(&IndexKey::knowledge("proj"), &items2, 4)
+            .await
+            .unwrap();
 
         // Query should only find the new chunk from a.md
         let results = store
-            .query("proj", &[0.0, 0.0, 1.0, 0.0], 10)
+            .query(&IndexKey::knowledge("proj"), &[0.0, 0.0, 1.0, 0.0], 10)
             .await
             .unwrap();
         let a_results: Vec<_> = results.iter().filter(|c| c.source == "a.md").collect();

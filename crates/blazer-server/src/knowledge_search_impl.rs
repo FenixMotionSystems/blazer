@@ -1,5 +1,5 @@
 use blazer_core::KnowledgeSearch;
-use blazer_rag::RagEngine;
+use blazer_rag::{IndexKey, RagEngine};
 use std::path::PathBuf;
 
 /// Server-side KnowledgeSearch over the RAG engine. Holds the engine (for
@@ -31,7 +31,10 @@ impl ServerKnowledgeSearch {
 #[async_trait::async_trait]
 impl KnowledgeSearch for ServerKnowledgeSearch {
     async fn search(&self, project: &str, query: &str, top_k: usize) -> anyhow::Result<String> {
-        let results = self.engine.search(project, query, top_k).await?;
+        let results = self
+            .engine
+            .search(&IndexKey::knowledge(project), query, top_k)
+            .await?;
         if results.is_empty() {
             return Ok("No relevant knowledge found for this query.".to_string());
         }
@@ -96,7 +99,7 @@ impl KnowledgeSearch for ServerKnowledgeSearch {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use blazer_rag::{RagEngine, VectorStore};
+    use blazer_rag::{IndexKey, RagEngine, VectorStore};
     use std::sync::Arc;
 
     // Reuse blazer-rag's test embedder shape: maps text → a fixed-dim vector.
@@ -117,7 +120,11 @@ mod tests {
         let store = VectorStore::open(tmp.path()).await.unwrap();
         let engine = RagEngine::new(store, Arc::new(OneEmbedder));
         engine
-            .ingest("proj-x", "# Doc\n\nalpha content here.", "doc.md")
+            .ingest(
+                &IndexKey::knowledge("proj-x"),
+                "# Doc\n\nalpha content here.",
+                "doc.md",
+            )
             .await
             .unwrap();
         let ks = ServerKnowledgeSearch::new(engine, tmp.path().to_path_buf());

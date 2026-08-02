@@ -9,7 +9,7 @@ use axum::{
 };
 use blazer_common::ClientSurface;
 use blazer_core::{parse_agent_md, to_agent_md, AgentDefinition};
-use blazer_rag::{HttpEmbedder, RagEngine, VectorStore};
+use blazer_rag::{HttpEmbedder, IndexKey, RagEngine, VectorStore};
 use serde::Serialize;
 use serde_json::json;
 use tracing::{info, warn};
@@ -934,7 +934,7 @@ pub async fn backfill_knowledge_ingestion(state: &crate::AppState) {
             continue;
         }
         let existing: std::collections::HashSet<String> = engine
-            .ingested_sources(slug)
+            .ingested_sources(&IndexKey::knowledge(slug))
             .await
             .unwrap_or_default()
             .into_iter()
@@ -954,7 +954,7 @@ pub async fn backfill_knowledge_ingestion(state: &crate::AppState) {
                 continue;
             }
             match tokio::fs::read_to_string(&path).await {
-                Ok(md) => match engine.ingest(slug, &md, name).await {
+                Ok(md) => match engine.ingest(&IndexKey::knowledge(slug), &md, name).await {
                     Ok(n) => {
                         info!("knowledge backfill: ingested {n} chunks for {slug}/{name}");
                         total += 1;
@@ -1200,7 +1200,14 @@ pub async fn upload_knowledge_handler(
                         let source_name = safe_name.clone();
                         let slug_clone = slug.clone();
                         tokio::spawn(async move {
-                            match engine.ingest(&slug_clone, &md_content, &source_name).await {
+                            match engine
+                                .ingest(
+                                    &IndexKey::knowledge(&slug_clone),
+                                    &md_content,
+                                    &source_name,
+                                )
+                                .await
+                            {
                                 Ok(n) => info!("Ingested {} chunks for {}", n, source_name),
                                 Err(e) => warn!("RAG ingest failed for {}: {}", source_name, e),
                             }
@@ -1265,7 +1272,7 @@ pub async fn delete_knowledge_handler(
     // Drop the corresponding chunks from the vector store (best-effort).
     if let Some(engine) = rag_engine_for(&state).await {
         for source in &removed {
-            if let Err(e) = engine.remove(&slug, source).await {
+            if let Err(e) = engine.remove(&IndexKey::knowledge(&slug), source).await {
                 warn!("knowledge delete: RAG remove failed for {slug}/{source}: {e}");
             }
         }

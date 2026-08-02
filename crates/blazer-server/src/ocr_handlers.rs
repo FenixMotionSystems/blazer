@@ -1178,7 +1178,7 @@ async fn handle_knowledge_search_tool(
         .unwrap_or("default");
 
     match crate::agentes::rag_engine_for(state).await {
-        Some(engine) => match engine.search(project_slug, query, top_k).await {
+        Some(engine) => match engine.search(&blazer_rag::IndexKey::knowledge(project_slug), query, top_k).await {
             Ok(results) => {
                 if results.is_empty() {
                     return (

@@ -4,7 +4,7 @@ use anyhow::Context as _;
 
 use crate::chunk::chunk_markdown;
 use crate::embed::Embedder;
-use crate::store::{StoredChunk, VectorStore};
+use crate::store::{IndexKey, StoredChunk, VectorStore};
 
 /// Tokens a single chunk may reach.
 ///
@@ -78,7 +78,7 @@ impl RagEngine {
     /// costs the whole document.
     pub async fn ingest(
         &self,
-        project: &str,
+        key: &IndexKey,
         markdown: &str,
         source: &str,
     ) -> anyhow::Result<usize> {
@@ -113,9 +113,7 @@ impl RagEngine {
         let items: Vec<_> = chunks.into_iter().zip(vectors).collect();
         let count = items.len();
 
-        self.store
-            .upsert(project, &items, self.embedder.dim())
-            .await?;
+        self.store.upsert(key, &items, self.embedder.dim()).await?;
 
         Ok(count)
     }
@@ -200,19 +198,19 @@ impl RagEngine {
     }
 
     /// Source names already ingested for `project` (for the startup backfill).
-    pub async fn ingested_sources(&self, project: &str) -> anyhow::Result<Vec<String>> {
-        self.store.list_sources(project).await
+    pub async fn ingested_sources(&self, key: &IndexKey) -> anyhow::Result<Vec<String>> {
+        self.store.list_sources(key).await
     }
 
     /// Remove all chunks from a given source.
-    pub async fn remove(&self, project: &str, source: &str) -> anyhow::Result<()> {
-        self.store.delete_source(project, source).await
+    pub async fn remove(&self, key: &IndexKey, source: &str) -> anyhow::Result<()> {
+        self.store.delete_source(key, source).await
     }
 
     /// Embed the query, return top-k chunks for the project.
     pub async fn search(
         &self,
-        project: &str,
+        key: &IndexKey,
         query: &str,
         top_k: usize,
     ) -> anyhow::Result<Vec<StoredChunk>> {
@@ -221,7 +219,7 @@ impl RagEngine {
             .into_iter()
             .next()
             .ok_or_else(|| anyhow::anyhow!("empty embedding response"))?;
-        self.store.query(project, &vec, top_k).await
+        self.store.query(key, &vec, top_k).await
     }
 }
 
@@ -345,7 +343,10 @@ mod tests {
         let doc = format!("# Denso\n\n{}", "palabra ".repeat(300));
         let count = {
             let _guard = EnvOverride::set(Some("100")); // 100 * 3 = 300 chars
-            engine.ingest("proj", &doc, "denso.md").await.unwrap()
+            engine
+                .ingest(&IndexKey::knowledge("proj"), &doc, "denso.md")
+                .await
+                .unwrap()
         };
 
         assert!(count > 1, "expected several chunks, got {count}");
@@ -374,7 +375,11 @@ mod tests {
         let engine = RagEngine::new(store, Arc::new(DeadEmbedder));
 
         let err = engine
-            .ingest("proj", "# Doc\n\nalgo de contenido aqui.", "d.md")
+            .ingest(
+                &IndexKey::knowledge("proj"),
+                "# Doc\n\nalgo de contenido aqui.",
+                "d.md",
+            )
             .await
             .unwrap_err();
         let msg = format!("{err:#}");
@@ -394,7 +399,10 @@ mod tests {
         let engine = RagEngine::new(store, embedder.clone());
 
         let doc = "# Corto\n\nContenido breve que cabe de sobra.";
-        let count = engine.ingest("proj", doc, "corto.md").await.unwrap();
+        let count = engine
+            .ingest(&IndexKey::knowledge("proj"), doc, "corto.md")
+            .await
+            .unwrap();
         assert_eq!(count, 1);
         assert_eq!(embedder.accepted().len(), 1);
         assert!(embedder.accepted()[0].contains("Contenido breve"));
@@ -413,11 +421,17 @@ mod tests {
         // constant. Both ingests are serialised by the same env guard.
         let small = {
             let _guard = EnvOverride::set(Some("64"));
-            engine.ingest("proj", &doc, "small.md").await.unwrap()
+            engine
+                .ingest(&IndexKey::knowledge("proj"), &doc, "small.md")
+                .await
+                .unwrap()
         };
         let large = {
             let _guard = EnvOverride::set(Some("1024"));
-            engine.ingest("proj", &doc, "large.md").await.unwrap()
+            engine
+                .ingest(&IndexKey::knowledge("proj"), &doc, "large.md")
+                .await
+                .unwrap()
         };
 
         assert!(
@@ -508,11 +522,17 @@ mod tests {
 
         let doc = "# Section Alpha\n\nThis is all about alpha and its properties.\n\nLots of alpha content here.\n\nMore alpha discussion.\n\n# Section Beta\n\nThis section covers beta topics exclusively.\n\nBeta has many interesting features.\n\nMore beta details here.\n";
 
-        let count = engine.ingest("proj", doc, "test.md").await.unwrap();
+        let count = engine
+            .ingest(&IndexKey::knowledge("proj"), doc, "test.md")
+            .await
+            .unwrap();
         assert!(count >= 2, "Expected multiple chunks, got {}", count);
 
         // Search for alpha - should return section alpha
-        let results = engine.search("proj", "alpha", 2).await.unwrap();
+        let results = engine
+            .search(&IndexKey::knowledge("proj"), "alpha", 2)
+            .await
+            .unwrap();
         assert!(!results.is_empty());
         assert!(
             results[0].text.contains("alpha"),
@@ -528,7 +548,10 @@ mod tests {
         let engine = RagEngine::new(store, embedder);
 
         let doc = "# Short\n\nJust a brief doc.";
-        let count = engine.ingest("proj", doc, "short.md").await.unwrap();
+        let count = engine
+            .ingest(&IndexKey::knowledge("proj"), doc, "short.md")
+            .await
+            .unwrap();
         assert_eq!(count, 1);
     }
 
@@ -540,11 +563,20 @@ mod tests {
         let engine = RagEngine::new(store, embedder);
 
         let doc = "# Test\n\nSome content here for testing.";
-        engine.ingest("proj", doc, "test.md").await.unwrap();
+        engine
+            .ingest(&IndexKey::knowledge("proj"), doc, "test.md")
+            .await
+            .unwrap();
 
-        engine.remove("proj", "test.md").await.unwrap();
+        engine
+            .remove(&IndexKey::knowledge("proj"), "test.md")
+            .await
+            .unwrap();
 
-        let results = engine.search("proj", "test", 10).await.unwrap();
+        let results = engine
+            .search(&IndexKey::knowledge("proj"), "test", 10)
+            .await
+            .unwrap();
         assert!(results.is_empty());
     }
 }
