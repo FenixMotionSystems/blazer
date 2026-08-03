@@ -7,6 +7,8 @@
   import { matchArtifactLink } from '$lib/artifactLinks';
   import { renderMarkdown as renderContent, escHtml } from '$lib/markdown';
   import { formatToolArgsSummary } from '$lib/toolArgs';
+  import { extractCitations } from '$lib/citations';
+  import Citations from './Citations.svelte';
   import 'katex/dist/katex.min.css';
 
   let {
@@ -295,6 +297,10 @@
             </div>
           {/each}
         {/if}
+
+        <!-- Sources last, under everything the turn produced: the answer first,
+             then what it rests on. -->
+        <Citations citations={extractCitations(msg.toolCalls)} />
       </div>
     </div>
   {/if}
