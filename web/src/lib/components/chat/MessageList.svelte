@@ -794,6 +794,18 @@
   color: var(--accent); border-color: var(--accent);
 }
 .msg-wrap :global(.code-copy svg) { flex-shrink: 0; }
+.msg-wrap :global(.code-run) {
+  display: inline-flex; align-items: center; gap: 5px;
+  background: transparent; border: 1px solid var(--border); border-radius: 6px;
+  padding: 2px 8px; cursor: pointer; color: var(--text-3);
+  font-family: var(--font-mono); font-size: 10px; font-weight: 600;
+  text-transform: none; letter-spacing: 0; line-height: 1.4;
+  transition: color .12s ease, border-color .12s ease, background .12s ease;
+}
+.msg-wrap :global(.code-run:hover) {
+  color: var(--accent); border-color: var(--accent); background: rgba(155,135,255,0.08);
+}
+.msg-wrap :global(.code-run svg) { flex-shrink: 0; }
 .msg-wrap :global(code) {
   background: rgba(155,135,255,0.1); color: var(--accent);
   padding: 2px 5px; border-radius: 4px; font-family: var(--font-mono); font-size: 0.88em;

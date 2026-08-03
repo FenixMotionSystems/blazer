@@ -1,4 +1,5 @@
 import katex from 'katex';
+import { normalizeRunnableLang } from './codeRunner';
 
 // Escapes the five HTML-significant characters. The quotes MUST be escaped:
 // escHtml is used for attribute VALUES (href/src/alt) built from untrusted model
@@ -92,7 +93,14 @@ export function renderMarkdown(rawText: string): string {
   // 1. Temporarily store Code Blocks
   const codeBlocks: string[] = [];
   html = html.replace(/```(\w+)?\n([\s\S]*?)```/g, (_, lang, code) => {
-    codeBlocks.push(`<div class="pre-lang"><span>${lang || 'code'}</span><button class="code-copy" type="button" title="Copiar código" aria-label="Copiar código"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg><span class="code-copy-label">Copiar</span></button></div><pre>${escHtml(code.trim())}</pre>`);
+    // Runnable languages also get a ChatGPT-style "Ejecutar" button; the click
+    // is delegated from the chat container (see ChatPane.svelte) and the engine
+    // lives in codeRunner.ts. data-lang carries the normalised engine name.
+    const engine = normalizeRunnableLang(lang);
+    const runBtn = engine
+      ? `<button class="code-run" type="button" data-lang="${engine}" title="Ejecutar código" aria-label="Ejecutar código"><svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><path d="M8 5v14l11-7z"></path></svg><span class="code-run-label">Ejecutar</span></button>`
+      : '';
+    codeBlocks.push(`<div class="pre-lang"><span>${lang || 'code'}</span>${runBtn}<button class="code-copy" type="button" title="Copiar código" aria-label="Copiar código"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg><span class="code-copy-label">Copiar</span></button></div><pre>${escHtml(code.trim())}</pre>`);
     return `%%%CB_${codeBlocks.length - 1}%%%`;
   });
 

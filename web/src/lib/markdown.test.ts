@@ -132,3 +132,26 @@ test('escapes \\# so it is not a heading', () => {
   expect(html).toContain('# not a heading');
   expect(html).not.toContain('<h1>');
 });
+
+// --- Run button on runnable code blocks (ChatGPT-style "Ejecutar") ---
+test('a python block gets a run button tagged with its engine', () => {
+  const html = renderMarkdown('```python\nprint("hola")\n```');
+  expect(html).toContain('class="code-run"');
+  expect(html).toContain('data-lang="python"');
+});
+
+test('js-family blocks get the run button normalised to js', () => {
+  expect(renderMarkdown('```js\nconsole.log(1)\n```')).toContain('data-lang="js"');
+  expect(renderMarkdown('```javascript\nconsole.log(1)\n```')).toContain('data-lang="js"');
+});
+
+test('non-runnable blocks do not get a run button', () => {
+  expect(renderMarkdown('```rust\nfn main() {}\n```')).not.toContain('code-run');
+  expect(renderMarkdown('```\nplain\n```')).not.toContain('code-run');
+});
+
+test('the run button never replaces the copy button', () => {
+  const html = renderMarkdown('```python\nprint(1)\n```');
+  expect(html).toContain('code-copy');
+  expect(html).toContain('code-run');
+});

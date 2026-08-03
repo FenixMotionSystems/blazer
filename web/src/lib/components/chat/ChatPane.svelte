@@ -6,6 +6,9 @@
   import MessageList from './MessageList.svelte';
   import MessageTimeline from './MessageTimeline.svelte';
   import ChatInput from './ChatInput.svelte';
+  import CodeRunModal from './CodeRunModal.svelte';
+  import { codeRunner } from '$lib/codeRunner.svelte';
+  import { extractRunnableBlocks, type RunnableLang } from '$lib/codeRunner';
   
   let {
     controller,
@@ -53,10 +56,37 @@
     };
   });
 
-  // Code blocks are injected via {@html}, so their copy buttons can't use Svelte
-  // handlers — delegate the click from the messages container instead.
+  // Auto-run (opt-in, see codeRunner.svelte.ts): when the agent finishes a
+  // message, run its newest runnable block in the hot env. Deduped by message
+  // id so a re-render never re-fires the same code.
+  let lastAutoRunId: string | null = null;
+  $effect(() => {
+    const messages = controller.messages;
+    const last = messages[messages.length - 1];
+    if (!codeRunner.autoRun) return;
+    if (!last || last.role !== 'assistant' || !last.done) return;
+    if (last.id === lastAutoRunId) return;
+    lastAutoRunId = last.id;
+    const blocks = extractRunnableBlocks(last.content);
+    const newest = blocks[blocks.length - 1];
+    if (newest) codeRunner.runBlock(newest.engine, newest.code);
+  });
+
+  // Code blocks are injected via {@html}, so their copy/run buttons can't use
+  // Svelte handlers — delegate the click from the messages container instead.
   function handleMsgsClick(e: MouseEvent) {
-    const btn = (e.target as HTMLElement)?.closest?.('.code-copy') as HTMLElement | null;
+    const target = e.target as HTMLElement;
+
+    const runBtn = target?.closest?.('.code-run') as HTMLElement | null;
+    if (runBtn) {
+      const engine = runBtn.dataset.lang as RunnableLang | undefined;
+      const pre = runBtn.closest('.pre-lang')?.nextElementSibling as HTMLElement | null;
+      const code = pre?.innerText ?? '';
+      if (engine && code) codeRunner.runBlock(engine, code);
+      return;
+    }
+
+    const btn = target?.closest?.('.code-copy') as HTMLElement | null;
     if (!btn) return;
     const pre = btn.closest('.pre-lang')?.nextElementSibling as HTMLElement | null;
     const text = pre?.innerText ?? '';
@@ -120,6 +150,7 @@
         : undefined}
     onsend={(t, a) => controller.send(t, a)}
     onstop={() => controller.stop()} />
+  <CodeRunModal />
 </div>
 
 <style>
