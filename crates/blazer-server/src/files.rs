@@ -1426,6 +1426,86 @@ mod tests {
         assert_eq!(list_both.len(), 2);
     }
 
+    /// `session_id` and `file_id` arrive straight from the URL path of
+    /// `/files/:session/:id`, and the directory helpers below do no
+    /// sanitisation of their own — they just join. The guard against traversal
+    /// therefore lives HERE, at the boundary that receives untrusted input,
+    /// and nothing else in the tree notices if it is removed: `blazer-core`
+    /// tests the predicate, not that this caller consults it.
+    ///
+    /// A real file is planted one level above the base so an escape would
+    /// succeed loudly rather than fail for an unrelated "not found".
+    #[tokio::test]
+    async fn a_traversing_id_is_refused_before_it_becomes_a_path() {
+        let dir = tempdir().unwrap();
+        let base = dir.path().join("worktrees");
+        std::fs::create_dir_all(&base).unwrap();
+
+        let secret_dir = dir.path().join("secrets");
+        std::fs::create_dir_all(&secret_dir).unwrap();
+        let secret = secret_dir.join("stolen.json");
+        std::fs::write(
+            &secret,
+            serde_json::to_string(&record_for("victim", "sha", &secret)).unwrap(),
+        )
+        .unwrap();
+        assert!(secret.exists(), "the file an escape would reach exists");
+
+        for escape in [
+            "../secrets",
+            "..",
+            "a/../../secrets",
+            "sess/../../..",
+            "sess\\..\\..",
+        ] {
+            let by_session = load_session_file(&base, escape, "stolen").await;
+            assert!(
+                by_session.is_err(),
+                "session id {escape:?} must be refused, got {by_session:?}"
+            );
+            assert!(
+                by_session
+                    .unwrap_err()
+                    .to_string()
+                    .contains("invalid session id"),
+                "refused for the right reason: {escape:?}"
+            );
+
+            let listed = list_session_files(&base, escape).await;
+            assert!(listed.is_err(), "listing {escape:?} must be refused");
+        }
+
+        // And the same for the attachment id, which is joined onto the path too.
+        for escape in ["../../secrets/stolen", "..", "a/b"] {
+            let by_file = load_session_file(&base, "session123", escape).await;
+            assert!(
+                by_file.is_err(),
+                "attachment id {escape:?} must be refused, got {by_file:?}"
+            );
+            assert!(
+                by_file
+                    .unwrap_err()
+                    .to_string()
+                    .contains("invalid attachment id"),
+                "refused for the right reason: {escape:?}"
+            );
+        }
+
+        // A well-formed id is still served, so the guard is not just "reject
+        // everything".
+        std::fs::create_dir_all(attachments_dir(&base, "session123")).unwrap();
+        let record = save_base64_item(
+            &attachments_dir(&base, "session123"),
+            "session123",
+            "data:text/plain;name=ok.txt;base64,b2s=",
+        )
+        .await
+        .unwrap();
+        assert!(load_session_file(&base, "session123", &record.id)
+            .await
+            .is_ok());
+    }
+
     async fn write_test_attachment(
         base: &Path, session: &str, name: &str, mime: &str, body: &str,
     ) -> String {

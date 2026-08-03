@@ -1745,6 +1745,59 @@ mod tests {
         }
     }
 
+    /// The relay resolves a provider on every single request. When several
+    /// requests name the same model — one swarm, five workers, one model —
+    /// they must share a client rather than each opening its own connection
+    /// pool. This is the property that makes the cache worth having, and it
+    /// is separate from correctness: routing was already right, it was just
+    /// paying for a fresh client per request.
+    #[test]
+    fn repeated_resolutions_of_one_model_share_a_client() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-shared-client.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("local".into());
+        let mut provider = local_provider("Local", "base-model");
+        provider.models = vec!["base-model".into(), "other-model".into()];
+        config.providers.insert("local".into(), provider);
+
+        runtime.block_on(async {
+            let manager = BackendManager::new(&config).unwrap();
+
+            // Named as "provider/model", the way the relay splits it.
+            let first = manager
+                .provider_handle_for("local", Some("other-model"))
+                .await
+                .unwrap();
+            let second = manager
+                .provider_handle_for("local", Some("other-model"))
+                .await
+                .unwrap();
+            assert!(Arc::ptr_eq(&first.client, &second.client));
+
+            // And named bare, the way surfaces usually send it.
+            let bare_first = manager
+                .provider_handle_for_model("other-model")
+                .await
+                .unwrap();
+            let bare_second = manager
+                .provider_handle_for_model("other-model")
+                .await
+                .unwrap();
+            assert!(Arc::ptr_eq(&bare_first.client, &bare_second.client));
+            assert!(
+                Arc::ptr_eq(&first.client, &bare_first.client),
+                "the same model reached two ways is still one client"
+            );
+        });
+    }
+
     /// Two providers, two models each, all resolving at once. The routing
     /// layer is shared mutable state — one map of providers, one cache of
     /// clients — and the failure it has to be proof against is the one that

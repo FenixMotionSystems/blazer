@@ -222,13 +222,12 @@ async fn resolve_relay_provider(
             .provider_handle_for(provider_id, model_override)
             .await
         {
+            // `provider_handle_for` hands back a client built for exactly the
+            // (provider, model) asked for, and caches it. Rebuilding here — as
+            // this used to, back when the handle only rewrote the model name —
+            // would now construct a second client per request and throw away
+            // the cached one, on the hottest path there is.
             let request_options = lowered_request_options(&handle.config);
-            if model_override.is_some() {
-                // The shared client carries the provider's active model;
-                // rebuild one carrying the requested model.
-                let config = handle.config.to_provider_config_for(provider_id);
-                return Ok((blazer_common::llm::create_provider(config), request_options));
-            }
             return Ok((handle.client, request_options));
         }
         // Not a provider id: surfaces usually send BARE model names (and model
@@ -237,8 +236,7 @@ async fn resolve_relay_provider(
         // back to the active provider — one GPU serving an entire swarm.
         if let Ok(handle) = state.backend.provider_handle_for_model(model).await {
             let request_options = lowered_request_options(&handle.config);
-            let config = handle.config.to_provider_config_for(&handle.id);
-            return Ok((blazer_common::llm::create_provider(config), request_options));
+            return Ok((handle.client, request_options));
         }
         warn!("relay: model '{model}' did not resolve to a provider; using the active provider");
     }

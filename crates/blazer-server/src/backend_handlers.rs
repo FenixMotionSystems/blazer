@@ -837,3 +837,75 @@ pub(crate) async fn backend_title_handler(
         axum::Json(serde_json::json!({ "title": title })),
     )
 }
+
+#[cfg(test)]
+mod candidate_model_tests {
+    use super::*;
+
+    /// The model picker is built from this. A provider nobody has heard of has
+    /// nothing to offer — the important part being that it offers NOTHING
+    /// rather than falling back to some other provider's model list, which is
+    /// how a picker ends up showing models the endpoint cannot serve.
+    #[test]
+    fn an_unknown_provider_offers_no_models() {
+        assert!(build_candidate_models(
+            "not-a-real-provider-xyz",
+            "https://nowhere.invalid/v1",
+            false
+        )
+        .is_empty());
+    }
+
+    /// `vision_only` narrows, and every model it keeps really does declare
+    /// vision. Derived from the catalog rather than hardcoded, so refreshing
+    /// models.dev cannot quietly turn this into a test of nothing — the
+    /// non-empty assertion is what keeps it honest.
+    #[test]
+    fn vision_only_keeps_a_subset_that_all_declare_vision() {
+        let all = build_candidate_models("302ai", "", false);
+        assert!(
+            !all.is_empty(),
+            "the fixture provider must exist in the catalog for this to test anything"
+        );
+
+        let vision = build_candidate_models("302ai", "", true);
+        assert!(!vision.is_empty(), "the fixture provider has vision models");
+        assert!(vision.len() < all.len(), "and also some without");
+
+        for model in &vision {
+            assert_eq!(
+                model.vision,
+                Some(true),
+                "{} was kept by the vision filter without declaring vision",
+                model.id
+            );
+            assert!(
+                all.iter().any(|candidate| candidate.id == model.id),
+                "{} is not even in the unfiltered list",
+                model.id
+            );
+        }
+    }
+
+    /// A provider is found by id first, and by base URL when the id is unknown
+    /// — that second path is what lets a user add a catalog provider under
+    /// their own name and still get its metadata.
+    #[test]
+    fn a_provider_added_under_another_name_is_still_matched_by_its_url() {
+        let by_id = build_candidate_models("302ai", "", false);
+        let by_url = build_candidate_models(
+            "my-own-name-for-it",
+            &blazer_common::models_dev::baked_snapshot()
+                .into_iter()
+                .find(|entry| entry.id == "302ai")
+                .expect("the fixture provider")
+                .base_url,
+            false,
+        );
+        assert_eq!(
+            by_id.len(),
+            by_url.len(),
+            "the same provider reached two ways offers the same models"
+        );
+    }
+}
