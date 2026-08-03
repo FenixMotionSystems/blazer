@@ -85,7 +85,7 @@ pub(super) fn mcp_arguments_without_transport_fields(
 /// Each such pair is turned into an `ImageAttachment`; the `data:image/` line is
 /// stripped from the returned text so the model doesn't receive redundant raw
 /// base64 as text (saves tokens and avoids confusing non-vision models).
-pub(super) fn extract_tool_result_images(block: &str) -> (String, Vec<ImageAttachment>) {
+pub fn extract_tool_result_images(block: &str) -> (String, Vec<ImageAttachment>) {
     let mut images: Vec<ImageAttachment> = Vec::new();
     let mut cleaned_lines: Vec<&str> = Vec::new();
     let mut skip_next = false;

@@ -12,8 +12,9 @@ use doom_loop::{
 mod thinking_parser;
 use thinking_parser::ThinkingParser;
 mod helpers;
+pub use helpers::extract_tool_result_images;
 use helpers::{
-    elapsed_ms_u64, extract_tool_result_images, filter_native_calls, fold_subagent_result,
+    elapsed_ms_u64, filter_native_calls, fold_subagent_result,
     is_model_internal_only_response, looks_like_announced_action, looks_like_malformed_tool_call,
     mcp_arguments_without_transport_fields, parse_json_string_value, render_tool_call_block,
     split_mcp_tool_reference, string_field, strip_model_internal_blocks, tool_name_field,

@@ -654,24 +654,7 @@ pub(crate) async fn handle_render_pdf_pages_tool(
         );
     }
 
-    let mut output = String::new();
-    output.push_str(&format!(
-        "Rendered {} page(s) of '{}' to PNG at 150 DPI in the workspace:\n",
-        produced.len(),
-        record.original_name
-    ));
-    for (page, path) in &produced {
-        if *page > 0 {
-            output.push_str(&format!("  page {page}: {path}\n"));
-        } else {
-            output.push_str(&format!("  {path}\n"));
-        }
-    }
-    output.push_str(
-        "\nTo read the figures/diagrams/scans on these pages, view each PNG with \
-         image_analysis(image_path=<path>, prompt=\"…what you want to know…\"). \
-         If this chat model has native vision, the pages are also delivered directly on the next turn.",
-    );
+    let output = render_pdf_pages_output(&record.original_name, &produced);
 
     (
         StatusCode::OK,
@@ -681,6 +664,33 @@ pub(crate) async fn handle_render_pdf_pages_tool(
             error: None,
         }),
     )
+}
+
+/// Build the tool result text for `render_pdf_pages`. Pure so tests can feed the
+/// exact bytes the model receives back into the agent's image extractor.
+///
+/// Every rendered page must be emitted as a bare `path: <workspace-relative.png>`
+/// line with nothing after the path. That is the exact shape
+/// `blazer_core::agent::extract_tool_result_images` recognises (prefix at column
+/// 0, extension = last dot of the remainder), so a natively vision-capable model
+/// receives each page as an image on the next turn. The page number is not
+/// repeated in text: it is already encoded in the filename (`render-<id>-NN.png`).
+fn render_pdf_pages_output(original_name: &str, produced: &[(u32, String)]) -> String {
+    let mut output = String::new();
+    output.push_str(&format!(
+        "Rendered {} page(s) of '{}' to PNG at 150 DPI in the workspace:\n",
+        produced.len(),
+        original_name
+    ));
+    for (_, path) in produced {
+        output.push_str(&format!("path: {path}\n"));
+    }
+    output.push_str(
+        "\nTo read the figures/diagrams/scans on these pages, view each PNG with \
+         image_analysis(image_path=<path>, prompt=\"…what you want to know…\"). \
+         If this chat model has native vision, the pages are also delivered directly on the next turn.",
+    );
+    output
 }
 
 pub(crate) async fn handle_runner_artifact_tool(
@@ -1332,6 +1342,38 @@ mod tests {
         // would report "produced no images" even on a successful render.
         let cmd = build_render_command("a.pdf", "scratch/render-abc", &[1]);
         assert!(cmd.ends_with("ls -1 scratch/render-abc-*.png"), "{cmd}");
+    }
+
+    #[test]
+    fn render_pdf_pages_output_is_lifted_by_the_agent_image_extractor() {
+        // Real handler output: paths as the runner reports them, sorted by page.
+        let produced = vec![
+            (6, "scratch/render-abc-06.png".to_string()),
+            (7, "scratch/render-abc-07.png".to_string()),
+        ];
+        let output = render_pdf_pages_output("report.pdf", &produced);
+
+        // The exact collector the agent runs on the next turn's tool results.
+        let (clean, images) =
+            blazer_core::agent::extract_tool_result_images(&output);
+
+        assert_eq!(
+            images.len(),
+            produced.len(),
+            "every rendered page must arrive as an ImageAttachment: {output}"
+        );
+        for (page, path) in &produced {
+            let img = images
+                .iter()
+                .find(|i| i.path == *path)
+                .unwrap_or_else(|| panic!("missing image attachment for page {page}: {output}"));
+            assert_eq!(img.path, *path, "page {page}");
+        }
+        // The collector keeps the lines in the visible text (helpers.rs), so the
+        // model still reads each path even in non-vision mode.
+        for (_, path) in &produced {
+            assert!(clean.contains(path.as_str()), "visible text must keep {path}");
+        }
     }
 
     #[test]
