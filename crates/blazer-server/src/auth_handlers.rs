@@ -30,8 +30,8 @@ async fn authed_username(state: &AppState, headers: &axum::http::HeaderMap) -> O
     let token = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|h| h.to_str().ok())
-        .and_then(|h| h.strip_prefix("Bearer "))
-        .map(|t| t.trim().to_string())?;
+        .and_then(blazer_common::accounts::bearer_token)
+        .map(str::to_string)?;
     state
         .accounts
         .read()
@@ -118,8 +118,8 @@ pub(crate) async fn auth_refresh_handler(
     let token = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .unwrap_or("")
+        .and_then(blazer_common::accounts::bearer_token)
+        .unwrap_or_default()
         .to_string();
     let store = state.accounts.read().await;
     match store.refresh_session(&token) {

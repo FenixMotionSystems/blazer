@@ -193,6 +193,34 @@ fn sha256_hex(s: &str) -> String {
 }
 
 /// Generate a new API key (the raw secret shown once) and its stored record.
+/// The token out of an `Authorization` header value, if it carries a bearer.
+///
+/// One implementation because there were three, and they had already drifted:
+/// one filtered empty tokens, one did not, and a third skipped the trim
+/// entirely and handed `""` to the resolver. Parsing the credential header is
+/// not the place for three opinions.
+///
+/// The scheme is matched case-insensitively — RFC 7235 says it is a
+/// case-insensitive token, and a client sending `bearer` is not wrong. The
+/// value is trimmed, and a header with no token after the scheme yields
+/// `None` rather than an empty string that every caller then has to think
+/// about.
+pub fn bearer_token(header_value: &str) -> Option<&str> {
+    const SCHEME: &str = "bearer";
+    let rest = header_value.get(..SCHEME.len())?;
+    if !rest.eq_ignore_ascii_case(SCHEME) {
+        return None;
+    }
+    let token = header_value[SCHEME.len()..].trim_start();
+    // The scheme has to be followed by separating space, or `bearerfoo` would
+    // read as the token `foo`.
+    if token.len() == header_value.len() - SCHEME.len() {
+        return None;
+    }
+    let token = token.trim();
+    (!token.is_empty()).then_some(token)
+}
+
 pub fn generate_api_key(label: &str) -> (String, ApiKeyRecord) {
     let mut bytes = [0u8; 24];
     rand::rng().fill_bytes(&mut bytes);
@@ -416,5 +444,54 @@ mod tests {
         assert_eq!(claims.role, "admin");
         // A garbage token cannot be refreshed.
         assert!(store.refresh_session("not-a-jwt").is_none());
+    }
+}
+
+#[cfg(test)]
+mod bearer_token_tests {
+    use super::bearer_token;
+
+    #[test]
+    fn a_plain_bearer_header_yields_its_token() {
+        assert_eq!(bearer_token("Bearer sk-abc123"), Some("sk-abc123"));
+    }
+
+    /// RFC 7235: the scheme is a case-insensitive token. A client sending
+    /// `bearer` is not wrong, and all three previous copies rejected it.
+    #[test]
+    fn the_scheme_is_case_insensitive() {
+        for header in ["bearer sk-abc", "BEARER sk-abc", "BeArEr sk-abc"] {
+            assert_eq!(bearer_token(header), Some("sk-abc"), "header: {header}");
+        }
+    }
+
+    #[test]
+    fn surrounding_whitespace_is_not_part_of_the_token() {
+        assert_eq!(bearer_token("Bearer    sk-abc  "), Some("sk-abc"));
+        assert_eq!(bearer_token("Bearer\tsk-abc"), Some("sk-abc"));
+    }
+
+    /// A header with a scheme and nothing after it is not a credential. One of
+    /// the three copies turned this into `""` and passed it to the resolver.
+    #[test]
+    fn a_scheme_with_no_token_is_not_a_credential() {
+        for header in ["Bearer", "Bearer ", "Bearer     ", "bearer\t"] {
+            assert_eq!(bearer_token(header), None, "header: {header:?}");
+        }
+    }
+
+    #[test]
+    fn another_scheme_is_not_a_bearer() {
+        assert_eq!(bearer_token("Basic dXNlcjpwYXNz"), None);
+        assert_eq!(bearer_token(""), None);
+        assert_eq!(bearer_token("sk-abc"), None);
+    }
+
+    /// The scheme must be followed by a separator: without this check
+    /// `bearerfoo` reads as the token `foo`.
+    #[test]
+    fn a_scheme_run_into_the_token_is_not_a_bearer() {
+        assert_eq!(bearer_token("Bearersk-abc"), None);
+        assert_eq!(bearer_token("bearer-token sk-abc"), None);
     }
 }

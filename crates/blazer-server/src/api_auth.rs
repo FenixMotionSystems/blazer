@@ -24,9 +24,8 @@ fn bearer_token(req: &Request) -> Option<String> {
     req.headers()
         .get(AUTHORIZATION)
         .and_then(|header| header.to_str().ok())
-        .and_then(|header| header.strip_prefix("Bearer "))
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty())
+        .and_then(blazer_common::accounts::bearer_token)
+        .map(str::to_string)
 }
 
 /// `?token=` from an asset-download GET (browser previews can't send headers).
