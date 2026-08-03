@@ -42,13 +42,15 @@
 
   function updateIframe() {
     if (!iframeEl) return;
-    // The iframe is sandboxed WITHOUT allow-same-origin, so the parent can't write
+    // The frame is sandboxed WITHOUT allow-same-origin, so the parent can't write
     // into its document. Render via srcdoc: the LLM-generated HTML then runs in an
     // isolated null origin and cannot reach this page (no session/JWT theft even if
     // a prompt-injection slips malicious script into the canvas). Guard the
     // same-value set so the onload→update path doesn't trigger a reload loop.
-    // The reporter rides along so a script that throws says so, instead of
-    // leaving a dead panel and a trip to DevTools. See canvasErrorReporter.ts.
+    // The preamble rides along: an in-memory storage shim so a script that saves
+    // a high score doesn't die on line one, and the error reporter so a script
+    // that still throws says so instead of leaving a dead panel and a trip to
+    // DevTools. See canvasErrorReporter.ts.
     const withReporter = injectErrorReporter(_htmlContent);
     if (iframeEl.srcdoc !== withReporter) {
       iframeEl.srcdoc = withReporter;
