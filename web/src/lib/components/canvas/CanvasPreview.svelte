@@ -1,6 +1,8 @@
 <script lang="ts">
+  import { onMount } from 'svelte';
   import type { CanvasType } from '$lib/types';
   import { renderMarkdown } from '$lib/markdown';
+  import { injectErrorReporter, parseCanvasErrorReport } from '$lib/canvasErrorReporter';
 
   let {
     content,
@@ -45,8 +47,11 @@
     // isolated null origin and cannot reach this page (no session/JWT theft even if
     // a prompt-injection slips malicious script into the canvas). Guard the
     // same-value set so the onload→update path doesn't trigger a reload loop.
-    if (iframeEl.srcdoc !== _htmlContent) {
-      iframeEl.srcdoc = _htmlContent;
+    // The reporter rides along so a script that throws says so, instead of
+    // leaving a dead panel and a trip to DevTools. See canvasErrorReporter.ts.
+    const withReporter = injectErrorReporter(_htmlContent);
+    if (iframeEl.srcdoc !== withReporter) {
+      iframeEl.srcdoc = withReporter;
     }
   }
 
@@ -97,6 +102,19 @@ li{margin:4px 0;line-height:1.6}
       .replace(/"/g, '&quot;')
       .replace(/'/g, '&#039;');
   }
+
+  // The frame is a null origin, so the parent cannot read into it: anything it
+  // wants understood, it has to post. Treated strictly as text — this is the
+  // thing being contained.
+  onMount(() => {
+    const onMessage = (event: MessageEvent) => {
+      if (iframeEl && event.source !== iframeEl.contentWindow) return;
+      const reported = parseCanvasErrorReport(event.data);
+      if (reported) error = reported;
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  });
 
   function onIframeLoad() {
     // If we have content, inject it now that iframe is ready
