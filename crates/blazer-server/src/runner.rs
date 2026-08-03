@@ -761,6 +761,64 @@ pub async fn get_file(ws: &RunnerWorkspace, path: &str) -> Result<Vec<u8>> {
 mod tests {
     use super::*;
 
+    /// The audit trail's only job is to answer "who tried to reach what, and
+    /// was it allowed" after the fact. A DENIED attempt is the interesting
+    /// half — an audit that only recorded successes would be silent about
+    /// exactly the events somebody would go looking for.
+    #[test]
+    fn every_access_decision_is_appended_including_the_refusals() {
+        let dir = tempfile::TempDir::new().unwrap();
+
+        record_workspace_access(
+            dir.path(),
+            "session-a",
+            Some("project-one"),
+            "ws-owned",
+            "attach",
+            true,
+        );
+        record_workspace_access(
+            dir.path(),
+            "session-b",
+            Some("project-two"),
+            "ws-owned",
+            "attach",
+            false,
+        );
+        // A session with no scope at all still leaves a trace.
+        record_workspace_access(dir.path(), "session-c", None, "ws-owned", "attach", false);
+
+        let written =
+            std::fs::read_to_string(dir.path().join("runner-workspace-access.jsonl")).unwrap();
+        let records: Vec<Value> = written
+            .lines()
+            .map(|line| serde_json::from_str(line).expect("one JSON object per line"))
+            .collect();
+
+        assert_eq!(
+            records.len(),
+            3,
+            "every decision is appended, none replaced"
+        );
+        assert_eq!(records[0]["allowed"], json!(true));
+        assert_eq!(records[0]["owner_scope"], json!("project-one"));
+        assert_eq!(records[1]["allowed"], json!(false));
+        assert_eq!(records[1]["session_id"], json!("session-b"));
+        assert_eq!(
+            records[2]["owner_scope"],
+            Value::Null,
+            "a scopeless session is recorded as such, not omitted"
+        );
+        for record in &records {
+            assert_eq!(record["workspace_id"], json!("ws-owned"));
+            assert_eq!(record["action"], json!("attach"));
+            assert!(
+                record["ts"].as_str().is_some_and(|ts| ts.contains('T')),
+                "each decision is timestamped: {record}"
+            );
+        }
+    }
+
     #[test]
     fn base_url_is_normalised_and_optional() {
         std::env::remove_var("BLAZER_RUNNER_URL");
