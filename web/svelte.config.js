@@ -8,6 +8,11 @@ const config = {
     }),
     alias: {
       $lib: './src/lib'
+    },
+    version: {
+      // Poll _app/version.json so a tab holding an old build is detected and
+      // reloaded (see src/lib/staleClient.ts) instead of 404ing a dead chunk.
+      pollInterval: 60_000
     }
   }
 };
