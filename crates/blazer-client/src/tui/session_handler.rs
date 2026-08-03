@@ -600,47 +600,6 @@ impl App {
                     self.targeted_wakes.schedule_session(target);
                 }
             }
-            AgentMessage::SwarmNotification {
-                sender_id,
-                target_session_id,
-                description,
-            } => {
-                let tool_id = format!("swarm-message-{}-{}", sender_id, target_session_id);
-                if let Some(s) = self.sessions.get_mut(session_id) {
-                    let tool = ToolExecution {
-                        id: tool_id.clone(),
-                        tool_name: "swarm_message".to_string(),
-                        args: serde_json::json!({
-                            "sender_id": sender_id.clone(),
-                            "target_session_id": target_session_id.clone(),
-                            "description": description.clone(),
-                        }),
-                        status: ToolStatus::Success { duration_ms: 0 },
-                        result: Some(ToolExecutionResult {
-                            success: true,
-                            output: description,
-                            error: None,
-                            metadata: ToolMetadata {
-                                duration_ms: 0,
-                                bytes_read: None,
-                                bytes_written: None,
-                                files_affected: vec![],
-                            },
-                        }),
-                    };
-                    s.collapsed_tools.insert(tool_id);
-                    s.messages.push(ChatMessage {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        role: MessageRole::Assistant,
-                        content: String::new(),
-                        thinking: None,
-                        tools: vec![tool],
-                        attachments: vec![],
-                        timestamp: chrono::Local::now().into(),
-                    });
-                }
-                self.pin_session_to_bottom_unless_reading(session_id);
-            }
             AgentMessage::SwarmEvent { event, status } => {
                 let addressed_to_panel = self
                     .canonical_session_id_for_key(session_id)
@@ -1340,12 +1299,9 @@ mod swarm_panel_lifecycle_tests {
         );
     }
 
-    /// THE auto-wake bug (Javiju's swarm repro): a member finishes, its result
-    /// arrives over the bridge as a SubAgentResult tagged with the COORDINATOR's
-    /// session id, and the coordinator is idle. The TUI must enqueue a wake so a
-    /// fresh coordinator turn opens — otherwise the result sits until the user
-    /// types (the "results dump on my next message" symptom). This drives the
-    /// real handle_session_agent_message path, no live TUI loop needed.
+    /// A normal async sub-agent may fall back to a `SubAgentResult` bridge event
+    /// after its parent turn has gone away. That result still wakes the parent;
+    /// swarm completions use the durable typed mailbox instead.
     #[test]
     fn member_result_wakes_an_idle_coordinator() {
         let mut app = App::default();
@@ -1365,9 +1321,9 @@ mod swarm_panel_lifecycle_tests {
             &coord,
             AgentMessage::SubAgentResult {
                 session_id: "child-1".into(),
-                output: "[swarm member child-1 completed]\nfound the root cause".into(),
+                output: "found the root cause".into(),
                 status: "success".into(),
-                tool_name: Some("swarm_member_result".into()),
+                tool_name: Some("sub_agent_result".into()),
             },
         );
 
@@ -1394,7 +1350,7 @@ mod swarm_panel_lifecycle_tests {
                 session_id: "child-1".into(),
                 output: "finished".into(),
                 status: "success".into(),
-                tool_name: Some("swarm_member_result".into()),
+                tool_name: Some("sub_agent_result".into()),
             },
         );
 

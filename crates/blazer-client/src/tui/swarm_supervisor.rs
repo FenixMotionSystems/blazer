@@ -373,8 +373,8 @@ impl App {
     }
 
     /// Route a panel message straight to the child and put an exact audit copy
-    /// in its coordinator's mailbox. Returns false only when the durable host
-    /// is unavailable, allowing the temporary compatibility path to run.
+    /// in its coordinator's mailbox. A false result leaves the caller's input
+    /// intact: there is deliberately no lossy textual compatibility path.
     pub(crate) fn enqueue_direct_user_message(
         &mut self,
         child_key: &str,
@@ -557,6 +557,34 @@ mod tests {
         assert_eq!(direct.event().correlation_id, audit.event().correlation_id);
         assert_eq!(direct.event().to_session_id, child_id);
         assert_eq!(audit.event().to_session_id, parent_id);
+    }
+
+    #[tokio::test]
+    async fn unavailable_mailbox_keeps_child_input_without_promoting_the_session() {
+        let parent_id = AgentSessionId::new();
+        let child_id = AgentSessionId::new();
+        let mut app = App::default();
+        app.sessions.clear();
+        app.sessions.insert(
+            "parent-panel".into(),
+            state_with_canonical_id("parent-panel", &parent_id),
+        );
+        let mut child = state_with_canonical_id("child-panel", &child_id);
+        child.is_subagent = true;
+        child.parent_session_id = Some("parent-panel".into());
+        child.input = "do not lose this".into();
+        app.sessions.insert("child-panel".into(), child);
+        app.active_session_id = Some("child-panel".into());
+
+        app.handle_submit().await;
+
+        let child = &app.sessions["child-panel"];
+        assert!(child.is_subagent);
+        assert_eq!(child.input, "do not lose this");
+        assert!(matches!(
+            app.status,
+            crate::tui::AppStatus::Error(ref message) if message.contains("kept for retry")
+        ));
     }
 
     #[tokio::test]

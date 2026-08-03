@@ -1,14 +1,17 @@
 use crate::session::blazer_dir;
-use crate::{AgentLifecycleStatus, AgentSessionId, CoordinatorRequestId, OwnershipGeneration, PermissionMode, SwarmId};
+use crate::{
+    AgentLifecycleStatus, AgentSessionId, CoordinatorRequestId, OwnershipGeneration,
+    PermissionMode, SwarmId,
+};
 use blazer_common::llm::ToolMode;
 use chrono::{DateTime, Duration, Utc};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::str::FromStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::sync::{Arc, Mutex};
 
 pub const SWARM_STORE_SCHEMA_VERSION: u32 = 1;
@@ -17,6 +20,23 @@ pub const MEMBER_RECORD_SCHEMA_VERSION: u32 = 1;
 pub const AGENT_LAUNCH_SPEC_SCHEMA_VERSION: u32 = 1;
 pub const LEASE_SCHEMA_VERSION: u32 = 1;
 pub const ASK_RECORD_SCHEMA_VERSION: u32 = 1;
+pub const LEGACY_UNKNOWN_RUNTIME_VALUE: &str = "legacy_unknown";
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LegacySidecarMigrationReport {
+    pub migrated: usize,
+    pub skipped: usize,
+    pub damaged: Vec<String>,
+    pub already_completed: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+struct LegacySidecarMigrationMarker {
+    version: u32,
+    source_root: PathBuf,
+    completed_at: DateTime<Utc>,
+    report: LegacySidecarMigrationReport,
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum SwarmStatus {
@@ -779,6 +799,41 @@ pub struct SwarmStore {
     identity: LeaseIdentity,
 }
 
+#[derive(Deserialize)]
+struct LegacySubagentSidecar {
+    #[serde(default)]
+    agent_type: Option<String>,
+    #[serde(default)]
+    objective: Option<String>,
+}
+
+fn read_legacy_sidecar(path: &Path) -> Result<LegacySubagentSidecar, String> {
+    let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err("agent.json is not a regular file".into());
+    }
+    let file = File::open(path).map_err(|error| error.to_string())?;
+    serde_json::from_reader(file).map_err(|error| error.to_string())
+}
+
+fn read_legacy_session_start(path: &Path) -> Option<(PathBuf, DateTime<Utc>)> {
+    let metadata = fs::symlink_metadata(path).ok()?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return None;
+    }
+    let entries = crate::session::load_entries_from_path(path).ok()?;
+    entries.into_iter().find_map(|entry| match entry {
+        crate::session::SessionEntry::SessionStart {
+            project_dir, ts, ..
+        } => {
+            let workspace = project_dir.map(PathBuf::from).unwrap_or_default();
+            let created_at = DateTime::parse_from_rfc3339(&ts).ok()?.with_timezone(&Utc);
+            Some((workspace, created_at))
+        }
+        _ => None,
+    })
+}
+
 impl fmt::Debug for SwarmStore {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
@@ -836,6 +891,148 @@ impl SwarmStore {
 
     pub fn identity(&self) -> &LeaseIdentity {
         &self.identity
+    }
+
+    /// Import the pre-runtime `sessions/subagent/<uuid>/agent.json` catalog.
+    ///
+    /// This is a one-window, versioned migration. Only metadata present in the
+    /// sidecar/transcript is copied; provider, model, prompt and effort are
+    /// explicitly marked `legacy_unknown` so resume code cannot silently use a
+    /// current parent configuration as if it were the historical one.
+    pub fn migrate_legacy_subagent_sidecars(
+        &self,
+        legacy_root: &Path,
+    ) -> Result<LegacySidecarMigrationReport, SwarmStoreError> {
+        const VERSION: u32 = 1;
+        let migrations =
+            ensure_child_directory(&self.runtime_root, "migrations", &self.runtime_root)?;
+        let marker_path = migrations.join(format!("legacy-subagent-sidecars-v{VERSION}.json"));
+        if path_exists(&marker_path)? {
+            let metadata = fs::symlink_metadata(&marker_path)?;
+            if metadata.file_type().is_symlink() || !metadata.is_file() {
+                return Err(unsafe_layout(
+                    &marker_path,
+                    "migration marker is not a regular file",
+                ));
+            }
+            let marker: LegacySidecarMigrationMarker =
+                serde_json::from_reader(File::open(&marker_path)?)?;
+            let mut report = marker.report;
+            report.already_completed = true;
+            return Ok(report);
+        }
+        let source_metadata = match fs::symlink_metadata(legacy_root) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return Ok(LegacySidecarMigrationReport::default());
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if source_metadata.file_type().is_symlink() || !source_metadata.is_dir() {
+            return Err(unsafe_layout(
+                legacy_root,
+                "legacy sidecar root is not a regular directory",
+            ));
+        }
+
+        let mut report = LegacySidecarMigrationReport::default();
+        let mut directories = Vec::new();
+        for entry in fs::read_dir(legacy_root)? {
+            let entry = entry?;
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path)?;
+            if metadata.file_type().is_symlink() || !metadata.is_dir() {
+                report.skipped += 1;
+                continue;
+            }
+            directories.push(path);
+        }
+        directories.sort();
+
+        for directory in directories {
+            let Some(raw_id) = directory.file_name().and_then(|name| name.to_str()) else {
+                report.skipped += 1;
+                continue;
+            };
+            let session_id: AgentSessionId = match raw_id.parse() {
+                Ok(session_id) => session_id,
+                Err(_) => {
+                    report.skipped += 1;
+                    continue;
+                }
+            };
+            if self.get_member(&session_id)?.is_some() {
+                report.skipped += 1;
+                continue;
+            }
+
+            let sidecar_path = directory.join("agent.json");
+            let sidecar = match read_legacy_sidecar(&sidecar_path) {
+                Ok(sidecar) => sidecar,
+                Err(reason) => {
+                    report.damaged.push(format!("{raw_id}: {reason}"));
+                    continue;
+                }
+            };
+            let (workspace_path, created_at) =
+                read_legacy_session_start(&directory.join("conversation.jsonl"))
+                    .unwrap_or_else(|| (PathBuf::new(), self.clock.now()));
+            let now = self.clock.now();
+            let unknown = LEGACY_UNKNOWN_RUNTIME_VALUE.to_string();
+            let record = MemberRecord {
+                schema_version: MEMBER_RECORD_SCHEMA_VERSION,
+                session_id: session_id.clone(),
+                swarm_id: None,
+                original_swarm_id: None,
+                coordinator_session_id: None,
+                original_coordinator_session_id: None,
+                state: AgentLifecycleStatus::Unknown(unknown.clone()),
+                objective: sidecar.objective.unwrap_or_default(),
+                last_report: None,
+                last_error: None,
+                launch: AgentLaunchSpec {
+                    schema_version: AGENT_LAUNCH_SPEC_SCHEMA_VERSION,
+                    builtin_role: sidecar.agent_type.unwrap_or_else(|| unknown.clone()),
+                    profile_name: None,
+                    system_prompt: unknown.clone(),
+                    system_prompt_version: unknown.clone(),
+                    provider_id: unknown.clone(),
+                    provider_kind: unknown.clone(),
+                    api_format: unknown.clone(),
+                    endpoint_identity: unknown.clone(),
+                    model: unknown.clone(),
+                    generation: LaunchGenerationConfig {
+                        reasoning_effort: Some(unknown),
+                        ..LaunchGenerationConfig::default()
+                    },
+                    tool_mode: ToolMode::default(),
+                    context_window_tokens: 0,
+                    output_reserve_tokens: 0,
+                    permission_mode: PermissionMode::default(),
+                    max_iterations: 0,
+                    workspace_path,
+                    session_store_path: legacy_root.to_path_buf(),
+                    parent_session_id: None,
+                    coordinator_session_id: None,
+                    swarm_id: None,
+                },
+                created_at,
+                last_active_at: now,
+                resume_count: 0,
+                transition_history: Vec::new(),
+            };
+            self.save_member(&record)?;
+            report.migrated += 1;
+        }
+
+        let marker = LegacySidecarMigrationMarker {
+            version: VERSION,
+            source_root: legacy_root.to_path_buf(),
+            completed_at: self.clock.now(),
+            report: report.clone(),
+        };
+        write_json_atomic(&marker_path, &marker)?;
+        Ok(report)
     }
 
     pub fn save_swarm(&self, record: &SwarmRecord) -> Result<(), SwarmStoreError> {
@@ -2348,6 +2545,103 @@ mod tests {
 
     fn timestamp(seconds: i64) -> chrono::DateTime<Utc> {
         Utc.timestamp_opt(seconds, 0).unwrap()
+    }
+
+    #[test]
+    fn legacy_subagent_sidecars_migrate_once_without_guessing_runtime_identity() {
+        let runtime = TempDir::new().unwrap();
+        let sessions = TempDir::new().unwrap();
+        let member = AgentSessionId::new();
+        let member_dir = sessions.path().join(member.to_string());
+        std::fs::create_dir_all(&member_dir).unwrap();
+        std::fs::write(
+            member_dir.join("agent.json"),
+            r#"{"agent_type":"research","objective":"trace the old flow"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            member_dir.join("conversation.jsonl"),
+            format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "session_start",
+                    "session_id": member.to_string(),
+                    "project_dir": "/legacy/workspace",
+                    "ts": "2026-08-01T12:00:00Z"
+                })
+            ),
+        )
+        .unwrap();
+
+        let store = SwarmStore::new(runtime.path()).unwrap();
+        let first = store
+            .migrate_legacy_subagent_sidecars(sessions.path())
+            .unwrap();
+        let second = store
+            .migrate_legacy_subagent_sidecars(sessions.path())
+            .unwrap();
+        assert_eq!(first.migrated, 1);
+        assert!(second.already_completed);
+
+        let record = store.get_member(&member).unwrap().unwrap();
+        assert_eq!(
+            record.state,
+            AgentLifecycleStatus::Unknown("legacy_unknown".into())
+        );
+        assert_eq!(record.objective, "trace the old flow");
+        assert_eq!(record.launch.builtin_role, "research");
+        assert_eq!(record.launch.provider_id, "legacy_unknown");
+        assert_eq!(record.launch.model, "legacy_unknown");
+        assert_eq!(record.launch.system_prompt, "legacy_unknown");
+        assert_eq!(
+            record.launch.workspace_path,
+            PathBuf::from("/legacy/workspace")
+        );
+        assert!(record.swarm_id.is_none());
+        assert!(record.coordinator_session_id.is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_sidecar_migration_rejects_a_symlinked_marker() {
+        use std::os::unix::fs::symlink;
+
+        let runtime = TempDir::new().unwrap();
+        let sessions = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let store = SwarmStore::new(runtime.path()).unwrap();
+        let migrations = runtime.path().join("migrations");
+        std::fs::create_dir_all(&migrations).unwrap();
+        let outside_marker = outside.path().join("marker.json");
+        std::fs::write(&outside_marker, "{}").unwrap();
+        symlink(
+            outside_marker,
+            migrations.join("legacy-subagent-sidecars-v1.json"),
+        )
+        .unwrap();
+
+        let error = store
+            .migrate_legacy_subagent_sidecars(sessions.path())
+            .unwrap_err();
+        assert!(matches!(error, SwarmStoreError::UnsafeLayout { .. }));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn legacy_sidecar_migration_rejects_a_symlinked_source_root() {
+        use std::os::unix::fs::symlink;
+
+        let runtime = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let container = TempDir::new().unwrap();
+        let linked_source = container.path().join("subagent");
+        symlink(outside.path(), &linked_source).unwrap();
+        let store = SwarmStore::new(runtime.path()).unwrap();
+
+        let error = store
+            .migrate_legacy_subagent_sidecars(&linked_source)
+            .unwrap_err();
+        assert!(matches!(error, SwarmStoreError::UnsafeLayout { .. }));
     }
 
     fn launch_spec(coordinator: &AgentSessionId, swarm_id: &SwarmId) -> AgentLaunchSpec {

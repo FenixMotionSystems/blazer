@@ -37,6 +37,8 @@ to be promoted here later, not copies of the internal plans.
 
 ## Power users
 
+- `guides/local-swarm.md` — durable local swarm lifecycle, delivery, reuse and
+  per-member provider/model profiles
 - `guides/power-users/browser-drivers.md` — browser selection and BiDi driver
   setup
 

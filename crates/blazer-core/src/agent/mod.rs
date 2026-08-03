@@ -15,8 +15,7 @@ mod helpers;
 use helpers::{
     elapsed_ms_u64, extract_tool_result_images, filter_native_calls, fold_subagent_result,
     is_model_internal_only_response, looks_like_announced_action, looks_like_malformed_tool_call,
-    mcp_arguments_without_transport_fields, parse_agent_completion_injection,
-    parse_json_string_value, parse_swarm_message_injection, render_tool_call_block,
+    mcp_arguments_without_transport_fields, parse_json_string_value, render_tool_call_block,
     split_mcp_tool_reference, string_field, strip_model_internal_blocks, tool_name_field,
 };
 mod builder;
@@ -150,6 +149,8 @@ pub struct Agent {
 
     // Tool-generated mid-session injections (background task completions, etc.)
     tool_injection_rx: Option<mpsc::UnboundedReceiver<String>>,
+    background_event_tx: mpsc::UnboundedSender<BackgroundAgentEvent>,
+    background_event_rx: mpsc::UnboundedReceiver<BackgroundAgentEvent>,
 
     // Tracks paths read this session so EditFile can auto-read before editing
     files_read_this_session: std::collections::HashSet<String>,
@@ -160,26 +161,15 @@ pub struct Agent {
     // Rewind store for file snapshots
     rewind_store: crate::tools::rewind::RewindStore,
 
-    // For subagent async completion notifications.
-    // NOTE: despite the name this is the agent's OWN tool-injection channel
-    // (builder: `tool_tx.clone()`). A coordinator hands a clone of it to each
-    // member's monitor so completions land here; it is NOT a channel to this
-    // agent's own parent. For that, see `coordinator_injection_tx` below.
-    parent_injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     // Set on swarm members / subagents: the session id of the coordinator that
-    // spawned this agent, and a sender into that coordinator's injection
-    // channel. Together they let a member reach its coordinator with
-    // `swarm_message` — the coordinator is not a registry member, so
-    // `resolve_member_id` can never find it.
+    // spawned this agent. Durable mailbox addressing, not a special live
+    // channel, carries member→coordinator messages.
     coordinator_session_id: Option<String>,
-    coordinator_injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     /// The COORDINATOR's member registry, shared with each member so it can
     /// resolve and reach its SIBLINGS. Deliberately separate from
-    /// `running_subagents` (which stays private per member): the run loop drains
-    /// `pending_wakes` from `running_subagents` at every run start, so handing a
-    /// member the coordinator's registry wholesale would make it swallow the
-    /// messages parked for the coordinator. This handle is used for peer
-    /// resolution ONLY — never for the outbox, lifecycle, or close semantics.
+    /// `running_subagents` (which stays private per member). This handle is used
+    /// for peer resolution only; durable mailboxes carry communication and the
+    /// coordinator retains ownership of lifecycle and close semantics.
     peer_registry: Option<std::sync::Arc<crate::swarm_registry::SwarmRegistry>>,
     // Registry of subagent/swarm members and their lifecycle (replaces the old
     // flat session_id → inject_tx map). Swarm members stay Idle-but-reachable
@@ -399,6 +389,17 @@ enum MemberTurnInput {
     DurableWake,
 }
 
+/// Structured, in-process results produced by background workers for the
+/// coordinator that spawned them. Unlike the old string markers, this cannot
+/// be mistaken for authored user input and needs no parser to recover meaning.
+enum BackgroundAgentEvent {
+    SubagentCompletion {
+        session_id: String,
+        output: String,
+        is_error: bool,
+    },
+}
+
 /// Turn a member's finished turn into its typed terminal event and persist the
 /// member's terminal state. Ordering is the whole contract:
 ///
@@ -585,7 +586,7 @@ fn spawn_member_monitor(
     is_swarm: bool,
     registry: std::sync::Arc<crate::swarm_registry::SwarmRegistry>,
     bridge_tx: Option<tokio::sync::mpsc::UnboundedSender<(String, AgentMessage)>>,
-    parent_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    parent_background_tx: tokio::sync::mpsc::UnboundedSender<BackgroundAgentEvent>,
     spawn_token: String,
     terminal: Option<MemberTerminalContext>,
     run_ended: Option<tokio::sync::watch::Sender<bool>>,
@@ -621,6 +622,7 @@ fn spawn_member_monitor(
                         is_error,
                     )
                 });
+                let has_typed_terminal = typed_terminal.is_some();
                 if let (Some(tx), Some(event)) = (&bridge_tx, typed_terminal) {
                     let _ = tx.send((
                         sid.clone(),
@@ -643,16 +645,16 @@ fn spawn_member_monitor(
                 } else {
                     registry.mark_idle(&sid);
                 }
-                notify_member_completion(
-                    &sid,
-                    &parent_sid,
-                    is_swarm,
-                    &registry,
-                    &bridge_tx,
-                    &parent_tx,
-                    result,
-                    is_error,
-                );
+                if !is_swarm || !has_typed_terminal {
+                    notify_subagent_completion(
+                        &sid,
+                        &parent_sid,
+                        &bridge_tx,
+                        &parent_background_tx,
+                        result,
+                        is_error,
+                    );
+                }
             }
         }
         // The member's event channel closed → its agent is gone for good.
@@ -688,58 +690,30 @@ fn spawn_member_monitor(
     });
 }
 
-/// Deliver a member's turn result to the coordinator. The notification is
-/// ALWAYS parked in the session registry's outbox first; then:
-/// 1. Mid-turn: the coordinator's agent is alive → send to its tool-injection
-///    channel; the run loop drains it on the next iteration (or at turn end)
-///    and removes the parked copy. If the turn closes before draining, the
-///    parked copy survives for the next run.
-/// 2. Wake (send failed → coordinator's per-turn agent already dropped): over
-///    the swarm bridge tagged with the COORDINATOR session id the TUI sees a
-///    `SubAgentResult` and enqueues a fresh coordinator turn with this exact
-///    text; the run-start outbox drain then skips it (it IS the new input).
-///    Without a bridge (server), the outbox copy alone is drained by the next
-///    agent built for the session at run start.
-#[allow(clippy::too_many_arguments)]
-fn notify_member_completion(
+/// Deliver a non-swarm sub-agent's result to its still-running parent through
+/// a structured in-process channel. Swarm members use the durable typed
+/// terminal event above and must never duplicate it here.
+fn notify_subagent_completion(
     sid: &str,
     parent_sid: &str,
-    is_swarm: bool,
-    registry: &crate::swarm_registry::SwarmRegistry,
     bridge_tx: &Option<tokio::sync::mpsc::UnboundedSender<(String, AgentMessage)>>,
-    parent_tx: &Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    parent_background_tx: &tokio::sync::mpsc::UnboundedSender<BackgroundAgentEvent>,
     result: String,
     is_error: bool,
 ) {
-    let kind = if is_swarm { "swarm member" } else { "subagent" };
-    let body = if result.is_empty() {
-        "(no output)"
+    let output = if result.is_empty() {
+        "(no output)".to_string()
     } else {
-        result.as_str()
+        result
     };
-    let notification = format!("[{kind} {sid} completed]\n{body}");
-    registry.push_pending_wake(notification.clone());
-    let delivered_mid_turn = parent_tx
-        .as_ref()
-        .map(|tx| tx.send(notification.clone()).is_ok())
-        .unwrap_or(false);
-    // TRACE(swarm-wake): the decision that determines whether the coordinator
-    // auto-wakes. `live_sent=true` short-circuits the bridge on the assumption
-    // the coordinator is mid-turn and draining; if it is NOT (turn closed but
-    // channel receiver still alive), the completion is stranded until the next
-    // user message. `has_bridge=false` means there is no way to notify the TUI
-    // at all.
-    tracing::info!(
-        target: "swarm_wake",
-        member = %sid,
-        parent = %parent_sid,
-        is_swarm,
-        delivered_mid_turn,
-        has_bridge = bridge_tx.is_some(),
-        "member completion: parked in outbox; bridge {}",
-        if delivered_mid_turn { "SKIPPED (live_sent)" } else { "will emit" }
-    );
-    if delivered_mid_turn {
+    if parent_background_tx
+        .send(BackgroundAgentEvent::SubagentCompletion {
+            session_id: sid.to_string(),
+            output: output.clone(),
+            is_error,
+        })
+        .is_ok()
+    {
         return;
     }
     if let Some(tx) = bridge_tx {
@@ -747,16 +721,9 @@ fn notify_member_completion(
             parent_sid.to_string(),
             AgentMessage::SubAgentResult {
                 session_id: sid.to_string(),
-                output: notification,
+                output,
                 status: if is_error { "error" } else { "success" }.to_string(),
-                tool_name: Some(
-                    if is_swarm {
-                        "swarm_member_result"
-                    } else {
-                        "sub_agent_result"
-                    }
-                    .to_string(),
-                ),
+                tool_name: Some("sub_agent_result".to_string()),
             },
         ));
     }
@@ -1707,53 +1674,6 @@ impl Agent {
 
     fn append_injected_message(&mut self, injected: String) {
         let ts = now_ts();
-        if let Some(completion) = parse_agent_completion_injection(&injected) {
-            let tool_ts = ts.clone();
-            let status = if completion
-                .output
-                .trim_start()
-                .starts_with("sub_agent error:")
-            {
-                "error"
-            } else {
-                "success"
-            };
-            let _ = self.append_session_entry(&SessionEntry::ToolCall {
-                name: completion.tool_name.to_string(),
-                args: serde_json::json!({
-                    "session_id": completion.session_id.clone(),
-                    "description": completion.description,
-                    "status": status,
-                }),
-                result: completion.output.clone(),
-                ts: tool_ts,
-            });
-            let _ = self.event_tx.try_send(AgentMessage::SubAgentResult {
-                session_id: completion.session_id,
-                output: completion.output,
-                status: status.to_string(),
-                tool_name: Some(completion.tool_name.to_string()),
-            });
-        } else if let Some((sender_id, target_session_id, description)) =
-            parse_swarm_message_injection(&injected)
-        {
-            let tool_ts = ts.clone();
-            let _ = self.append_session_entry(&SessionEntry::ToolCall {
-                name: "swarm_message".to_string(),
-                args: serde_json::json!({
-                    "sender_id": sender_id.clone(),
-                    "target_session_id": target_session_id.clone(),
-                    "description": description.clone(),
-                }),
-                result: description.clone(),
-                ts: tool_ts,
-            });
-            let _ = self.event_tx.try_send(AgentMessage::SwarmNotification {
-                sender_id,
-                target_session_id,
-                description,
-            });
-        }
         let _ = self.append_session_entry(&SessionEntry::User {
             content: format!("[Injected] {}", injected),
             ts,
@@ -1765,6 +1685,50 @@ impl Agent {
         tracing::info!("Injected user message into active agent turn");
     }
 
+    fn append_background_event(&mut self, event: BackgroundAgentEvent) {
+        match event {
+            BackgroundAgentEvent::SubagentCompletion {
+                session_id,
+                output,
+                is_error,
+            } => {
+                let status = if is_error { "error" } else { "success" };
+                let _ = self.append_session_entry(&SessionEntry::ToolCall {
+                    name: "sub_agent_result".to_string(),
+                    args: serde_json::json!({
+                        "session_id": session_id,
+                        "description": "Async sub-agent completed",
+                        "status": status,
+                    }),
+                    result: output.clone(),
+                    ts: now_ts(),
+                });
+                self.history.push(ChatMessage::text(
+                    "user",
+                    format!("[Tool: sub_agent_result]\n{output}"),
+                ));
+                let _ = self.event_tx.try_send(AgentMessage::SubAgentResult {
+                    session_id,
+                    output,
+                    status: status.to_string(),
+                    tool_name: Some("sub_agent_result".to_string()),
+                });
+            }
+        }
+    }
+
+    fn drain_background_events(&mut self) -> bool {
+        let mut events = Vec::new();
+        while let Ok(event) = self.background_event_rx.try_recv() {
+            events.push(event);
+        }
+        let had_events = !events.is_empty();
+        for event in events {
+            self.append_background_event(event);
+        }
+        had_events
+    }
+
     /// True while at least one member is actively working (`MemberStatus::Running`).
     /// `Idle` swarm members are reachable but NOT working — they must not hold
     /// the coordinator's turn open nor count as in-flight background work.
@@ -1774,6 +1738,7 @@ impl Agent {
 
     async fn wait_for_background_injection(&mut self, should_wait: bool) -> bool {
         let mut messages = Vec::new();
+        let mut background_events = Vec::new();
 
         if let Some(ref mut rx) = self.injection_rx {
             while let Ok(injected) = rx.try_recv() {
@@ -1784,20 +1749,41 @@ impl Agent {
             while let Ok(injected) = rx.try_recv() {
                 messages.push(injected);
             }
-            if should_wait && messages.is_empty() {
-                match tokio::time::timeout(std::time::Duration::from_secs(30 * 60), rx.recv()).await
-                {
-                    Ok(Some(injected)) => messages.push(injected),
-                    _ => {}
+        }
+        while let Ok(event) = self.background_event_rx.try_recv() {
+            background_events.push(event);
+        }
+        if should_wait && messages.is_empty() && background_events.is_empty() {
+            let tool_rx = &mut self.tool_injection_rx;
+            let background_rx = &mut self.background_event_rx;
+            let received = tokio::time::timeout(std::time::Duration::from_secs(30 * 60), async {
+                tokio::select! {
+                    injected = async {
+                        match tool_rx {
+                            Some(rx) => rx.recv().await,
+                            None => std::future::pending().await,
+                        }
+                    } => (injected, None),
+                    event = background_rx.recv() => (None, event),
+                }
+            })
+            .await;
+            if let Ok((injected, event)) = received {
+                if let Some(injected) = injected {
+                    messages.push(injected);
+                }
+                if let Some(event) = event {
+                    background_events.push(event);
                 }
             }
         }
 
-        let had_messages = !messages.is_empty();
+        let had_messages = !messages.is_empty() || !background_events.is_empty();
         for injected in messages {
-            // Consumed mid-turn: drop any parked outbox copy (dedupe).
-            self.running_subagents.remove_pending_wake(&injected);
             self.append_injected_message(injected);
+        }
+        for event in background_events {
+            self.append_background_event(event);
         }
         had_messages
     }
@@ -2442,7 +2428,6 @@ impl Agent {
             .clone()
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
         let _main_provider = Arc::clone(&self.main_provider);
-        let parent_tx = self.parent_injection_tx.clone();
 
         // The child inherits the parent's mode, unless its profile routes it to
         // a provider with its own resolved mode in the catalog.
@@ -2465,7 +2450,6 @@ impl Agent {
             .workspace_dir(workspace)
             .is_subagent(true)
             .coordinator_session_id(self.session.session_id().to_string())
-            .coordinator_injection_tx(self.parent_injection_tx.clone())
             .peer_registry(std::sync::Arc::clone(&self.running_subagents))
             .use_builtin_agent(agent_type)
             .profile_overrides(profile_prompt.as_deref(), profile_iterations)
@@ -2544,7 +2528,7 @@ impl Agent {
                 is_swarm,
                 std::sync::Arc::clone(&self.running_subagents),
                 self.swarm_events_tx.clone(),
-                parent_tx,
+                self.background_event_tx.clone(),
                 spawn_token,
                 None,
                 None,
@@ -2877,7 +2861,6 @@ impl Agent {
             .workspace_dir
             .clone()
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-        let parent_tx = self.parent_injection_tx.clone();
 
         // Same builder as handle_subagent_call — but with the EXISTING session
         // id, so build() loads the persisted history. Children always run
@@ -2890,7 +2873,6 @@ impl Agent {
             .workspace_dir(workspace)
             .is_subagent(true)
             .coordinator_session_id(self.session.session_id().to_string())
-            .coordinator_injection_tx(self.parent_injection_tx.clone())
             .peer_registry(std::sync::Arc::clone(&self.running_subagents))
             .use_builtin_agent(agent_type)
             // Permission mode comes from the agent-type definition (read-only
@@ -2960,7 +2942,7 @@ impl Agent {
             is_swarm,
             std::sync::Arc::clone(&self.running_subagents),
             self.swarm_events_tx.clone(),
-            parent_tx,
+            self.background_event_tx.clone(),
             spawn_token,
             None,
             None,
@@ -3259,24 +3241,8 @@ impl Agent {
                     members: Vec::new(),
                 });
                 self.pending_system_reminders.push(
-                    concat!(
-                        "## Swarm Mode Active\n\n",
-                        "You are now the swarm coordinator. Your responsibilities:\n",
-                        "- Decompose the task into independent sub-tasks. Prefer parallel execution.\n",
-                        "- Use swarm_spawn with the FULL team in ONE call (members array): one approval covers the whole batch and every member is born knowing all its siblings' session ids.\n",
-                        "- Use swarm_add later to add a late member; every living member is notified automatically.\n\n",
-                        "### END YOUR TURN after launching — this is the most important rule\n",
-                        "Once swarm_spawn returns, say one short line about what you launched and STOP. Do NOT\n",
-                        "narrate waiting, do NOT poll with swarm_list, do NOT keep the turn open to 'monitor'\n",
-                        "them. Members run in the background and you are WOKEN AUTOMATICALLY when each one\n",
-                        "finishes; a turn you hold open only delays their results reaching the user.\n\n",
-                        "- Members stay live after finishing a turn: message them again with sub_agent_inject, check them with swarm_list, and free them with swarm_close when done.\n",
-                        "- If a sub-agent is blocked, use sub_agent_inject to redirect or inform the user.\n",
-                        "- When you are woken with results, synthesise them into a single coherent summary for the user.\n",
-                        "Sub-agents work in technical mode (English, terse). Translate their output for the user.\n",
-                        "You are the only agent that talks to the user directly."
-                    )
-                    .to_string(),
+                    "Swarm mode is active. Before using a swarm tool, read the built-in `swarm-coordinator` skill; it is the versioned delivery and lifecycle contract."
+                        .to_string(),
                 );
                 let _ = self
                     .event_tx
@@ -3338,10 +3304,8 @@ impl Agent {
         }
     }
 
-    /// Deliver a member's `swarm_message` up to its coordinator. The message
-    /// rides the coordinator's injection channel — the same one member
-    /// completions use — so it is drained at the coordinator's next iteration
-    /// boundary without interrupting whatever it is doing.
+    /// Deliver a member's `swarm_message` up to its coordinator through the
+    /// coordinator's durable mailbox.
     fn deliver_to_coordinator(&self, args: &serde_json::Value) -> String {
         let Some(coordinator_id) = self.coordinator_session_id.as_deref() else {
             return "swarm_message: this agent has no coordinator to report to".into();
@@ -3354,57 +3318,25 @@ impl Agent {
         if message.is_empty() {
             return "swarm_message: message is empty".into();
         }
-        let sender_id = self.session.session_id().to_string();
-        let notification = format!(
-            "[swarm member {} says]\n{}",
-            crate::char_safe_prefix(&sender_id, 8),
-            message
-        );
-
-        // Park it in the coordinator's session-scoped outbox FIRST. That store is
-        // process-global and survives the coordinator's Agent being dropped, which
-        // matters because a coordinator ENDS ITS TURN right after launching (we
-        // now tell it to) — its injection receiver dies with that turn's Agent, so
-        // the live channel is closed exactly when a background member has
-        // something to report. The run-start drain picks the message up when the
-        // coordinator next runs. Same three-tier shape as notify_member_completion.
-        let outbox = crate::swarm_registry::registry_for_session(coordinator_id);
-        outbox.push_pending_wake(notification.clone());
-
-        // Fast path: if the coordinator IS mid-turn its receiver is alive, so it
-        // gets the message this turn instead of the next one. Do NOT unpark on a
-        // successful send — `send` only proves the value entered the buffer, and
-        // the coordinator may be in its last iteration and drop the receiver
-        // without ever reading it. Dedup happens at CONSUMPTION instead
-        // (run_loop.rs `remove_pending_wake(&injected)`), exactly as
-        // notify_member_completion does it.
-        let _ = self
-            .coordinator_injection_tx
-            .as_ref()
-            .map(|tx| tx.send(notification.clone()));
-
-        // Durable, typed copy, when this member was built with durable events
-        // opted in: the coordinator's mailbox holds the semantic `Message`
-        // event with sender identity, and its run loop incorporates it at the
-        // next safe boundary. Additive with the legacy outbox during the
-        // compatibility window (Tasks 5–10); the textual paths are removed in
-        // Task 18. The explicit delivery/wake choices are honoured here too.
-        let (_delivery, wake_policy) =
-            match crate::swarm_event::resolve_delivery_policy(
-                args.get("delivery")
-                    .or_else(|| args.get("method"))
-                    .and_then(|v| v.as_str()),
-                args.get("wake").and_then(|v| v.as_str()),
-            ) {
-                Ok(pair) => pair,
-                Err(error) => return format!("swarm_message: {error}"),
-            };
+        // The coordinator's mailbox is the delivery boundary. A closed turn,
+        // process restart, or failed wake hint cannot lose this event.
+        let (_delivery, wake_policy) = match crate::swarm_event::resolve_delivery_policy(
+            args.get("delivery")
+                .or_else(|| args.get("method"))
+                .and_then(|v| v.as_str()),
+            args.get("wake").and_then(|v| v.as_str()),
+        ) {
+            Ok(pair) => pair,
+            Err(error) => return format!("swarm_message: {error}"),
+        };
         let correlation_id = Some(uuid::Uuid::new_v4().to_string());
         if let Err(error) = self.enqueue_typed_event_to(
-            &coordinator_id.to_string(),
+            coordinator_id,
             crate::swarm_event::AgentEventKind::Message,
-            &message,
-            args.get("description").and_then(|v| v.as_str()).map(str::to_string),
+            message,
+            args.get("description")
+                .and_then(|v| v.as_str())
+                .map(str::to_string),
             wake_policy,
             correlation_id,
         ) {
@@ -3418,9 +3350,16 @@ impl Agent {
     /// enabled. All swarm identity queries go through the store — the live
     /// registry is only a cache of running handles.
     fn swarm_store(&self) -> Option<crate::swarm_store::SwarmStore> {
-        self.durable_events
+        let store = self
+            .durable_events
             .as_ref()
-            .and_then(|(hub, _)| crate::swarm_store::SwarmStore::new(hub.runtime_root()).ok())
+            .and_then(|(hub, _)| crate::swarm_store::SwarmStore::new(hub.runtime_root()).ok())?;
+        if let Some(context) = &self.swarm_context {
+            if let Err(error) = context.migrate_to_store(&store) {
+                tracing::warn!(%error, "could not migrate legacy in-memory swarm context");
+            }
+        }
+        Some(store)
     }
 
     /// This coordinator's current swarm: the most recently updated ACTIVE
@@ -3574,39 +3513,34 @@ impl Agent {
             }
         }
         let correlation_id = Some(uuid::Uuid::new_v4().to_string());
-        let durable = self.durable_events.is_some();
         let idle = matches!(
             registry.status(&target_id),
             Some(crate::swarm_registry::MemberStatus::Idle)
                 | Some(crate::swarm_registry::MemberStatus::Paused)
         );
 
-        // Durable, typed delivery into the recipient's mailbox (when the host
-        // opted in). This is the authoritative delivery: it survives the
-        // recipient being mid-turn, idle, or restarted. The live channels below
-        // only wake and interrupt; they never carry the content by themselves.
-        if durable {
-            if let Err(error) = self.enqueue_typed_event_to(
-                &target_id,
-                crate::swarm_event::AgentEventKind::Message,
-                &message,
-                (!description.is_empty()).then(|| description.clone()),
-                wake_policy.clone(),
-                correlation_id.clone(),
-            ) {
-                return format!("swarm_message: {error}");
-            }
-            // Peer-to-peer: the coordinator gets a durable audit copy with
-            // sender, target, and full message. Delivery to the target does not
-            // depend on the coordinator consuming it.
-            if let Err(error) = self.enqueue_typed_audit_to_coordinator(
-                &target_id,
-                &message,
-                (!description.is_empty()).then(|| description.clone()),
-                correlation_id.clone(),
-            ) {
-                tracing::warn!(target: "blazer::swarm", %error, "peer audit event not persisted");
-            }
+        // Durable, typed delivery into the recipient's mailbox. This is the
+        // authoritative delivery: live channels below may interrupt a steer,
+        // but they never carry the only copy of the content.
+        if let Err(error) = self.enqueue_typed_event_to(
+            &target_id,
+            crate::swarm_event::AgentEventKind::Message,
+            &message,
+            (!description.is_empty()).then(|| description.clone()),
+            wake_policy.clone(),
+            correlation_id.clone(),
+        ) {
+            return format!("swarm_message: {error}");
+        }
+        // Peer-to-peer: the coordinator gets a durable audit copy with sender,
+        // target, and full message. It is independent of target delivery.
+        if let Err(error) = self.enqueue_typed_audit_to_coordinator(
+            &target_id,
+            &message,
+            (!description.is_empty()).then(|| description.clone()),
+            correlation_id.clone(),
+        ) {
+            tracing::warn!(target: "blazer::swarm", %error, "peer audit event not persisted");
         }
 
         // Wake / interrupt behaviour around the delivery. An ordinary message
@@ -3617,103 +3551,31 @@ impl Agent {
         match delivery {
             crate::swarm_event::DeliveryMode::Steer => {
                 if idle {
-                    // An idle member has nothing to interrupt: wake it with the
-                    // steer content; its run start drains the typed event.
-                    if let Some(tx) = registry.get_inject_tx(&target_id) {
-                        if tx.send(message).is_err() {
-                            return format!("swarm_message: agent {target_id} channel closed");
-                        }
-                        registry.set_status(
-                            &target_id,
-                            crate::swarm_registry::MemberStatus::Running,
-                        );
-                        return "Steer delivered to member — it will change direction on wake".into();
-                    }
+                    return "Steer queued for member — the durable wake will restart it".into();
                 } else if let Some(host_tx) = registry.get_host_tx(&target_id) {
-                    let _ = host_tx.send(crate::protocol::HostMessage::Steer {
-                        text: message,
-                    });
-                    registry.set_status(
-                        &target_id,
-                        crate::swarm_registry::MemberStatus::Running,
-                    );
+                    let _ = host_tx.send(crate::protocol::HostMessage::Steer { text: message });
                     return "Steer delivered to member — its in-flight generation is being interrupted and it will change direction now".into();
                 }
-                // No host channel (member exiting): fall through to inject.
-                if let Some(tx) = registry.get_inject_tx(&target_id) {
-                    if tx.send(message).is_err() {
-                        return format!("swarm_message: agent {target_id} channel closed");
-                    }
-                    registry.set_status(
-                        &target_id,
-                        crate::swarm_registry::MemberStatus::Running,
-                    );
-                    return "Steer delivered to member".into();
-                }
+                "Steer queued for member — no live turn needed interrupting".into()
             }
             crate::swarm_event::DeliveryMode::Reminder => {
-                // A reminder never wakes an idle recipient. With durable
-                // events, the typed event (NeverWake) IS the reminder; a busy
-                // member incorporates it at its next safe boundary. Legacy
-                // hosts still use the host channel.
-                if durable {
-                    return "Reminder queued for member — applied without interrupting its current work".into();
-                }
-                if let Some(host_tx) = registry.get_host_tx(&target_id) {
-                    let _ = host_tx.send(crate::protocol::HostMessage::Reminder {
-                        text: message,
-                    });
-                    return "Reminder delivered to member — applied without interrupting its current work".into();
-                }
-                // Host channel gone (member exiting) — fall through to inject.
+                "Reminder queued for member — applied without interrupting its current work".into()
             }
             crate::swarm_event::DeliveryMode::Message => {
                 if matches!(wake_policy, crate::swarm_event::WakePolicy::NeverWake) {
                     // Explicit `wake: never`: no live wake, ever. The typed
-                    // event waits for the member's next natural turn.
-                    return "Message queued for member — it will be seen at its next natural turn".into();
+                    return "Message queued for member — it will be seen at its next natural turn"
+                        .into();
                 }
-                if durable && !idle {
+                if !idle {
                     // Busy: the durable event waits; the member drains it at
                     // its next safe boundary. No cancellation, no injection.
-                    return "Message queued for member — delivered at the next safe boundary".into();
+                    return "Message queued for member — delivered at the next safe boundary"
+                        .into();
                 }
-                // Idle (or legacy host): wake it with the message content.
+                "Message queued for member — the durable host will wake it".into()
             }
         }
-
-        match registry.get_inject_tx(&target_id) {
-            Some(tx) => {
-                if tx.send(message).is_err() {
-                    return format!("swarm_message: agent {target_id} channel closed");
-                }
-                // A successful send wakes an Idle member for another turn.
-                registry.set_status(&target_id, crate::swarm_registry::MemberStatus::Running);
-            }
-            None => {
-                return format!("swarm_message: no reachable swarm agent with id {target_id}");
-            }
-        }
-
-        // Tell the coordinator two of its members talked. For a member that is
-        // coordinator_injection_tx; for the coordinator itself there is no one
-        // above, so it falls back to its own channel (unchanged behaviour).
-        let notify_tx = self
-            .coordinator_injection_tx
-            .as_ref()
-            .or(self.parent_injection_tx.as_ref());
-        if let Some(tx) = notify_tx {
-            let sender_id = self.session.session_id().to_string();
-            let notification = format!(
-                "[swarm_message: {} \u{2192} {}]\n{}",
-                crate::char_safe_prefix(&sender_id, 8),
-                crate::char_safe_prefix(&target_id, 8),
-                description
-            );
-            let _ = tx.send(notification);
-        }
-
-        "Message delivered".into()
     }
 
     /// Enqueue a typed event from THIS agent into the mailbox of `to_session`.
@@ -3729,16 +3591,16 @@ impl Agent {
         correlation_id: Option<String>,
     ) -> Result<(), String> {
         let Some((hub, _)) = &self.durable_events else {
-            return Ok(());
+            return Err("durable swarm runtime is unavailable".into());
         };
         let sender: crate::swarm_event::AgentSessionId = self
             .session
             .session_id()
             .parse()
             .map_err(|_| "session id is not a UUID, cannot address a mailbox".to_string())?;
-        let target: crate::swarm_event::AgentSessionId = to_session
-            .parse()
-            .map_err(|_| "target session id is not a UUID, cannot address its mailbox".to_string())?;
+        let target: crate::swarm_event::AgentSessionId = to_session.parse().map_err(|_| {
+            "target session id is not a UUID, cannot address its mailbox".to_string()
+        })?;
         let role = self
             .agent_definition
             .as_ref()
@@ -3941,7 +3803,6 @@ impl Agent {
             .workspace_dir(workspace.clone())
             .is_subagent(true)
             .coordinator_session_id(self.session.session_id().to_string())
-            .coordinator_injection_tx(self.parent_injection_tx.clone())
             .peer_registry(std::sync::Arc::clone(&self.running_subagents))
             .use_builtin_agent(agent_type)
             .profile_overrides(profile_prompt.as_deref(), profile_iterations)
@@ -4121,7 +3982,7 @@ impl Agent {
             true, // always a swarm member
             std::sync::Arc::clone(&self.running_subagents),
             self.swarm_events_tx.clone(),
-            self.parent_injection_tx.clone(),
+            self.background_event_tx.clone(),
             spawn_token,
             terminal,
             Some(run_ended),
@@ -4327,13 +4188,10 @@ impl Agent {
             return format!("swarm_add: {e}");
         }
 
-        // Refresh every OTHER living member's context: a typed `MembershipChanged`
-        // event (NeverWake) is enqueued for each sibling when the host opted in
-        // — idle siblings observe it at their next turn, busy ones at their next
-        // safe boundary, and NO sibling is woken by membership news. Legacy
-        // hosts keep the injected system reminder (a successful send wakes an
-        // Idle member; unchanged behaviour).
-        let durable = self.durable_events.is_some();
+        // Refresh every OTHER living member's context with a typed
+        // `MembershipChanged` event. `NeverWake` means an idle sibling observes
+        // it only when some real work starts a later turn; membership news by
+        // itself never wakes or interrupts anybody.
         let id8 = &session_id[..8.min(session_id.len())];
         let reminder = format!(
             "[system_reminder] New swarm member joined: {id8} [{agent_type}]: {} (session_id: {session_id}). Update your swarm context — you can reach them directly with swarm_message.",
@@ -4344,25 +4202,18 @@ impl Agent {
             if m.session_id == session_id {
                 continue;
             }
-            if durable {
-                if let Ok(()) = self.enqueue_typed_event_to(
+            if self
+                .enqueue_typed_event_to(
                     &m.session_id,
                     crate::swarm_event::AgentEventKind::MembershipChanged,
                     &reminder,
                     None,
                     crate::swarm_event::WakePolicy::NeverWake,
                     None,
-                ) {
-                    notified += 1;
-                }
-                continue;
-            }
-            if let Some(tx) = self.running_subagents.get_inject_tx(&m.session_id) {
-                if tx.send(reminder.clone()).is_ok() {
-                    self.running_subagents
-                        .set_status(&m.session_id, crate::swarm_registry::MemberStatus::Running);
-                    notified += 1;
-                }
+                )
+                .is_ok()
+            {
+                notified += 1;
             }
         }
 
@@ -5228,6 +5079,23 @@ impl Agent {
             .get("include_closed")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let provider_filter = args
+            .get("provider")
+            .or_else(|| args.get("provider_id"))
+            .and_then(|value| value.as_str())
+            .filter(|value| !value.trim().is_empty());
+        let model_filter = args
+            .get("model")
+            .and_then(|value| value.as_str())
+            .filter(|value| !value.trim().is_empty());
+        let profile_filter = args
+            .get("profile")
+            .and_then(|value| value.as_str())
+            .filter(|value| !value.trim().is_empty());
+        let workspace_filter = args
+            .get("workspace")
+            .and_then(|value| value.as_str())
+            .filter(|value| !value.trim().is_empty());
 
         let mut out = String::new();
         let session_id: Option<crate::swarm_event::AgentSessionId> =
@@ -5277,6 +5145,10 @@ impl Agent {
                     .members_for_swarm(swarm_id)
                     .map(|listing| listing.into_records())
                     .unwrap_or_default(),
+                (None, "all") => store
+                    .list_members()
+                    .map(|listing| listing.into_records())
+                    .unwrap_or_default(),
                 _ => match &session_id {
                     Some(id) => store
                         .members_for_session(id)
@@ -5296,6 +5168,16 @@ impl Agent {
                 }
                 if member.state == crate::swarm_event::AgentLifecycleStatus::Closed
                     && !include_closed
+                {
+                    continue;
+                }
+                if provider_filter.is_some_and(|value| member.launch.provider_id != value)
+                    || model_filter.is_some_and(|value| member.launch.model != value)
+                    || profile_filter
+                        .is_some_and(|value| member.launch.profile_name.as_deref() != Some(value))
+                    || workspace_filter.is_some_and(|value| {
+                        member.launch.workspace_path != std::path::Path::new(value)
+                    })
                 {
                     continue;
                 }
@@ -6379,39 +6261,6 @@ mod subagent_result_tests {
         assert_eq!(r, Some("sub_agent error: boom".to_string()));
     }
 
-    #[test]
-    fn parses_async_completion_injection() {
-        let parsed = parse_agent_completion_injection(
-            "[subagent 123e4567 completed]\nHere is the report.\nLine 2.",
-        )
-        .unwrap();
-        assert_eq!(parsed.tool_name, "sub_agent_result");
-        assert_eq!(parsed.session_id, "123e4567");
-        assert_eq!(parsed.output, "Here is the report.\nLine 2.");
-    }
-
-    #[test]
-    fn parses_swarm_member_completion_injection() {
-        let parsed = parse_agent_completion_injection(
-            "[swarm member abc12345 completed]\nInventory complete.",
-        )
-        .unwrap();
-        assert_eq!(parsed.tool_name, "swarm_member_result");
-        assert_eq!(parsed.description, "Swarm member completed");
-        assert_eq!(parsed.session_id, "abc12345");
-        assert_eq!(parsed.output, "Inventory complete.");
-    }
-
-    #[test]
-    fn parses_swarm_message_injection() {
-        let parsed = parse_swarm_message_injection(
-            "[swarm_message: abc12345 \u{2192} def67890]\nSchema handed off.",
-        )
-        .unwrap();
-        assert_eq!(parsed.0, "abc12345");
-        assert_eq!(parsed.1, "def67890");
-        assert_eq!(parsed.2, "Schema handed off.");
-    }
 }
 
 #[cfg(test)]
@@ -6839,26 +6688,40 @@ mod swarm_message_to_coordinator_tests {
     use super::*;
     use crate::agent::goal_judge_test_support::FakeLlmProvider;
 
-    /// Build a swarm member wired to a coordinator, returning the member and
-    /// the receiving end of the coordinator's injection channel.
-    fn member_with_coordinator(
-        coordinator_id: &str,
-    ) -> (Agent, mpsc::UnboundedReceiver<String>, tempfile::TempDir) {
-        let dir = tempfile::TempDir::new().unwrap();
-        let (coord_tx, coord_rx) = mpsc::unbounded_channel::<String>();
+    struct MemberHarness {
+        agent: Agent,
+        hub: std::sync::Arc<crate::MailboxHub>,
+        coordinator_id: crate::AgentSessionId,
+        member_id: crate::AgentSessionId,
+        _sessions: tempfile::TempDir,
+        _runtime: tempfile::TempDir,
+    }
+
+    fn member_with_coordinator() -> MemberHarness {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let coordinator_id = crate::AgentSessionId::new();
+        let member_id = crate::AgentSessionId::new();
         let (event_tx, _event_rx) = mpsc::channel(8);
         let agent = AgentBuilder::new()
             .main_provider(Arc::new(FakeLlmProvider {
                 response: "ok".into(),
             }))
-            .session_store_dir(dir.path().to_path_buf())
-            .session_id("member-abcdefgh".into())
+            .session_store_dir(sessions.path().to_path_buf())
+            .session_id(member_id.to_string())
             .is_subagent(true)
             .coordinator_session_id(coordinator_id.to_string())
-            .coordinator_injection_tx(Some(coord_tx))
+            .durable_event_root(runtime.path().to_path_buf())
             .build(event_tx)
             .expect("agent builds");
-        (agent, coord_rx, dir)
+        MemberHarness {
+            agent,
+            hub: crate::MailboxHub::for_root(runtime.path()).unwrap(),
+            coordinator_id,
+            member_id,
+            _sessions: sessions,
+            _runtime: runtime,
+        }
     }
 
     /// The coordinator is not a registry member, so `resolve_member_id` can
@@ -6866,191 +6729,97 @@ mod swarm_message_to_coordinator_tests {
     /// pueden" bug. Targeting the coordinator's session id must now deliver.
     #[tokio::test]
     async fn member_can_message_its_coordinator_by_session_id() {
-        let (agent, mut coord_rx, _dir) = member_with_coordinator("coordinator-1234");
-        let result = agent
+        let harness = member_with_coordinator();
+        let result = harness
+            .agent
             .handle_swarm_message(&serde_json::json!({
-                "target_session_id": "coordinator-1234",
+                "target_session_id": harness.coordinator_id.to_string(),
                 "message": "found the root cause in relay.rs",
             }))
             .await;
 
         assert_eq!(result, "Message delivered to coordinator");
-        let delivered = coord_rx.try_recv().expect("coordinator received it");
-        assert!(
-            delivered.contains("found the root cause in relay.rs"),
-            "the member's message must survive verbatim, got: {delivered}"
-        );
-        assert!(
-            delivered.contains("member-a"),
-            "delivery must say which member spoke, got: {delivered}"
-        );
+        let claim = harness
+            .hub
+            .claim_next(&harness.coordinator_id)
+            .unwrap()
+            .expect("coordinator mailbox receives it");
+        assert_eq!(claim.event().body, "found the root cause in relay.rs");
+        assert_eq!(claim.event().from.session_id, Some(harness.member_id));
     }
 
     /// Notifications abbreviate ids to 8 chars, so models echo the short form.
     #[tokio::test]
     async fn member_can_message_its_coordinator_by_id_prefix() {
-        let (agent, mut coord_rx, _dir) = member_with_coordinator("coordinator-1234");
-        let result = agent
+        let harness = member_with_coordinator();
+        let prefix = crate::char_safe_prefix(harness.coordinator_id.as_str(), 8);
+        let result = harness
+            .agent
             .handle_swarm_message(&serde_json::json!({
-                "target_session_id": "coordina",
+                "target_session_id": prefix,
                 "message": "status: halfway",
             }))
             .await;
 
         assert_eq!(result, "Message delivered to coordinator");
-        assert!(coord_rx.try_recv().is_ok());
-    }
-
-    /// The coordinator ends its turn right after launching (we now instruct it
-    /// to), so its injection receiver is dead exactly when a background member
-    /// has something to report. The message must survive that: it is parked in
-    /// the coordinator's session-scoped outbox, which outlives the Agent.
-    #[tokio::test]
-    async fn message_survives_a_coordinator_whose_turn_already_closed() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let (event_tx, _event_rx) = mpsc::channel(8);
-        let coordinator_id = "coordinator-closed-turn";
-        // A dead channel: the receiver is dropped, exactly as when the
-        // coordinator's per-turn Agent is dropped at end of turn.
-        let (dead_tx, dead_rx) = mpsc::unbounded_channel::<String>();
-        drop(dead_rx);
-        let agent = AgentBuilder::new()
-            .main_provider(Arc::new(FakeLlmProvider {
-                response: "ok".into(),
-            }))
-            .session_store_dir(dir.path().to_path_buf())
-            .session_id("member-closed-turn".into())
-            .is_subagent(true)
-            .coordinator_session_id(coordinator_id.to_string())
-            .coordinator_injection_tx(Some(dead_tx))
-            .build(event_tx)
-            .expect("agent builds");
-
-        let result = agent
-            .handle_swarm_message(&serde_json::json!({
-                "target_session_id": coordinator_id,
-                "message": "blocked: the migration needs a decision",
-            }))
-            .await;
-
         assert_eq!(
-            result, "Message delivered to coordinator",
-            "a closed live channel must NOT be reported as a failure"
-        );
-        let parked =
-            crate::swarm_registry::registry_for_session(coordinator_id).drain_pending_wakes();
-        assert!(
-            parked.iter().any(|w| w.contains("needs a decision")),
-            "the message must be parked in the coordinator's outbox, got: {parked:?}"
-        );
-    }
-
-    /// A mid-turn coordinator gets the message on its live channel AND keeps a
-    /// parked copy. The parked copy must NOT be dropped just because `send`
-    /// returned Ok: an unbounded send only proves the value entered the buffer,
-    /// and a coordinator in its final iteration drops the receiver without ever
-    /// reading it. Dedup is the consumer's job (run_loop removes the parked copy
-    /// when it actually injects the message), so the invariant here is
-    /// "never lost", not "never parked".
-    #[tokio::test]
-    async fn live_delivery_still_parks_a_copy_so_the_message_cannot_be_lost() {
-        let coordinator_id = "coordinator-live-turn";
-        let dir = tempfile::TempDir::new().unwrap();
-        let (coord_tx, mut coord_rx) = mpsc::unbounded_channel::<String>();
-        let (event_tx, _event_rx) = mpsc::channel(8);
-        let agent = AgentBuilder::new()
-            .main_provider(Arc::new(FakeLlmProvider {
-                response: "ok".into(),
-            }))
-            .session_store_dir(dir.path().to_path_buf())
-            .session_id("member-live-turn".into())
-            .is_subagent(true)
-            .coordinator_session_id(coordinator_id.to_string())
-            .coordinator_injection_tx(Some(coord_tx))
-            .build(event_tx)
-            .expect("agent builds");
-
-        let _ = agent
-            .handle_swarm_message(&serde_json::json!({
-                "target_session_id": coordinator_id,
-                "message": "halfway done",
-            }))
-            .await;
-
-        let live = coord_rx.try_recv().expect("the live channel receives it");
-        assert!(live.contains("halfway done"));
-
-        let parked =
-            crate::swarm_registry::registry_for_session(coordinator_id).drain_pending_wakes();
-        assert!(
-            parked.iter().any(|w| w.contains("halfway done")),
-            "a copy must stay parked until someone actually consumes it, got: {parked:?}"
+            harness
+                .hub
+                .pending_for_session(&harness.coordinator_id)
+                .unwrap(),
+            1
         );
     }
 
     /// Member↔member messaging. Each member is built with a PRIVATE, empty
-    /// registry, so `resolve_member_id` on a sibling always failed — the other
-    /// half of "los miembros no podían hablar". The shared peer registry fixes
-    /// resolution WITHOUT handing the member the coordinator's outbox (the run
-    /// loop drains pending_wakes from `running_subagents`, so sharing that one
-    /// would make a member swallow the coordinator's parked messages).
+    /// registry, so `resolve_member_id` on a sibling always failed. The shared
+    /// peer registry resolves identity; delivery itself stays mailbox-backed.
     #[tokio::test]
     async fn a_member_can_message_its_sibling() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let (event_tx, _event_rx) = mpsc::channel(8);
+        let mut harness = member_with_coordinator();
 
-        // The coordinator's registry, holding one sibling with a live channel.
         let team = std::sync::Arc::new(crate::swarm_registry::SwarmRegistry::new());
-        let (sib_tx, mut sib_rx) = mpsc::unbounded_channel::<String>();
+        let (sib_tx, _sib_rx) = mpsc::unbounded_channel::<String>();
+        let sibling_id = crate::AgentSessionId::new();
         team.insert(crate::swarm_registry::MemberHandle::new_swarm(
-            "sibling-77778888",
+            sibling_id.as_str(),
             "investigate",
             "audit the parser",
             sib_tx,
             tokio_util::sync::CancellationToken::new(),
             None,
         ));
+        harness.agent.peer_registry = Some(team);
 
-        let agent = AgentBuilder::new()
-            .main_provider(Arc::new(FakeLlmProvider {
-                response: "ok".into(),
-            }))
-            .session_store_dir(dir.path().to_path_buf())
-            .session_id("member-11112222".into())
-            .is_subagent(true)
-            .coordinator_session_id("coordinator-abcd".into())
-            .peer_registry(std::sync::Arc::clone(&team))
-            .build(event_tx)
-            .expect("agent builds");
-
-        let result = agent
+        let result = harness
+            .agent
             .handle_swarm_message(&serde_json::json!({
-                "target_session_id": "sibling-77778888",
+                "target_session_id": sibling_id.to_string(),
                 "message": "I already covered relay.rs, take the parser",
             }))
             .await;
 
-        assert_eq!(result, "Message delivered");
-        let got = sib_rx.try_recv().expect("the sibling receives it");
-        assert!(
-            got.contains("take the parser"),
-            "the message must reach the sibling verbatim, got: {got}"
+        assert!(result.contains("queued"));
+        let direct = harness.hub.claim_next(&sibling_id).unwrap().unwrap();
+        assert_eq!(
+            direct.event().body,
+            "I already covered relay.rs, take the parser"
         );
-
-        // The member's own outbox must stay untouched — the coordinator's
-        // parked messages are not ours to drain.
-        assert!(
-            agent.running_subagents.drain_pending_wakes().is_empty(),
-            "peer messaging must not touch the member's own registry"
-        );
+        let audit = harness
+            .hub
+            .claim_next(&harness.coordinator_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(direct.event().correlation_id, audit.event().correlation_id);
     }
 
     /// An id that is neither a member nor the coordinator must still fail —
     /// the fallback must not become a catch-all that swallows typos.
     #[tokio::test]
     async fn unknown_target_still_errors() {
-        let (agent, mut coord_rx, _dir) = member_with_coordinator("coordinator-1234");
-        let result = agent
+        let harness = member_with_coordinator();
+        let result = harness
+            .agent
             .handle_swarm_message(&serde_json::json!({
                 "target_session_id": "nobody-9999",
                 "message": "hello?",
@@ -7061,9 +6830,12 @@ mod swarm_message_to_coordinator_tests {
             result.contains("no reachable swarm agent"),
             "unknown ids must keep erroring, got: {result}"
         );
-        assert!(
-            coord_rx.try_recv().is_err(),
-            "nothing may leak to the coordinator for an unknown target"
+        assert_eq!(
+            harness
+                .hub
+                .pending_for_session(&harness.coordinator_id)
+                .unwrap(),
+            0
         );
     }
 }
@@ -7148,12 +6920,15 @@ mod durable_event_delivery_tests {
         assert!(last.content.contains("the parser is in relay.rs"));
         assert!(last.content.contains("coordinator"));
         let entries = harness.agent.session.load().unwrap();
-        assert!(entries
-            .iter()
-            .any(|entry| matches!(entry, SessionEntry::AgentEvent { event: stored, .. }
-                if stored.event_id == event.event_id)));
+        assert!(entries.iter().any(
+            |entry| matches!(entry, SessionEntry::AgentEvent { event: stored, .. }
+                if stored.event_id == event.event_id)
+        ));
         assert_eq!(
-            harness.hub.pending_for_session(&harness.session_id).unwrap(),
+            harness
+                .hub
+                .pending_for_session(&harness.session_id)
+                .unwrap(),
             0
         );
     }
@@ -7266,7 +7041,8 @@ mod durable_event_delivery_tests {
             .build(event_tx)
             .expect("agent builds");
         let hub = MailboxHub::for_root(runtime.path()).unwrap();
-        hub.send_event(&message_for(&session_id, "ignored")).unwrap();
+        hub.send_event(&message_for(&session_id, "ignored"))
+            .unwrap();
         let before = agent.history.len();
 
         let report = agent.drain_durable_events();
@@ -7310,10 +7086,7 @@ mod durable_event_delivery_tests {
             _input: blazer_common::llm::ChatInput,
             _cancel: tokio_util::sync::CancellationToken,
         ) -> mpsc::Receiver<blazer_common::llm::StreamEvent> {
-            let call = self
-                .calls
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-                + 1;
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
             if call == self.drop_on_call {
                 let hub = MailboxHub::for_root(&self.runtime_root).unwrap();
                 hub.send_event(&self.event).unwrap();

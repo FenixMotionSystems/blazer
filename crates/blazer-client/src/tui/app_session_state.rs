@@ -1251,42 +1251,6 @@ mod tool_rejection_queue_drain_tests {
              — the agent would stay parked exactly as the user reported"
         );
     }
-
-    /// Auto-wake bug, gate half (Javiju's swarm repro) — RED until the fix.
-    /// A member-completion wake is enqueued as a UserMessage, but
-    /// `process_next_queued_command` drains ONLY when the GLOBAL
-    /// `app.status == Ready`. During a swarm the coordinator finishes its spawn
-    /// turn unfocused, so the global stays `Generating`, and the wake is
-    /// stranded until the user types (which force-drains via CORE) — exactly the
-    /// "results dump on my next message" symptom. The coordinator session ITSELF
-    /// is idle, so it SHOULD drain. Ignored until the drain gate becomes
-    /// per-session; remove `#[ignore]` when the fix lands (this is its RED test).
-    #[tokio::test]
-    async fn idle_coordinator_wake_drains_despite_generating_global_status() {
-        let mut app = App::default();
-        let coord = app.active_session_id.clone().expect("default session");
-        // Coordinator is idle, but the GLOBAL status is stuck Generating — the
-        // exact state a swarm leaves after the coordinator's spawn turn ends
-        // unfocused.
-        app.status = crate::tui::AppStatus::Generating;
-        assert!(app
-            .sessions
-            .get(&coord)
-            .map(|s| !s.is_agent_running && s.agent_host_tx.is_none())
-            .unwrap_or(false));
-        app.command_queue.push(
-            QueuedCommand::UserMessage("[swarm member child-1 completed]\nfound it".into()),
-            CommandPriority::Normal,
-        );
-
-        app.process_next_queued_command().await;
-
-        assert!(
-            app.command_queue.is_empty(),
-            "an idle coordinator's member wake must drain even while the GLOBAL status is \
-             Generating (some OTHER session's leftover) — the drain gate must be per-session"
-        );
-    }
 }
 
 #[cfg(test)]

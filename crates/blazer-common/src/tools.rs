@@ -617,18 +617,18 @@ impl ToolType {
             Self::SubAgent => "Spawn a specialized sub-agent for a focused task",
             Self::SubAgentInject => "Send a message to a running async sub-agent",
             Self::SubAgentResume => {
-                "Resume a closed sub-agent session from disk with its full prior context"
+                "Resume a stored sub-agent session with its prior context; explicitly choose standalone, current/new swarm, or an existing swarm, and use takeover only for a stale owner"
             }
             Self::SwarmSpawn => "Propose the full swarm team in ONE batch call (members array); the user approves the batch once. After it returns, END YOUR TURN — members run in the background and you are woken automatically with each result; holding the turn open to wait only delays them",
-            Self::SwarmAdd => "Add one more member to the running swarm; every living member is notified. After it returns, END YOUR TURN — you are woken when the new member reports",
-            Self::SwarmMessage => "Send a message to another agent in the swarm: any teammate by their exact session id, or the COORDINATOR by its session id or just \"coordinator\"",
-            Self::SwarmClose => "Close a swarm member agent, ending its session and removing it from the swarm",
+            Self::SwarmAdd => "Add one member to an existing swarm. Siblings receive queued membership news without being woken solely for it; the coordinator is woken when the new member reports",
+            Self::SwarmMessage => "Send a typed, sender-labelled message to a teammate or coordinator. Ordinary messages queue without cancelling busy work; reminder never wakes; steer deliberately interrupts and restarts",
+            Self::SwarmClose => "Gracefully close a member: interrupt current work, resolve pending asks, persist Closed, retain its history/catalog record, and return success",
             Self::SwarmAskCoordinator => "Ask your coordinator a question and block until it answers. Use it when you need a decision, information, or permission only the coordinator has — you WAIT (without spending tokens) until it replies. Never use it to report completion; your final response is the delivery.",
             Self::SwarmReply => "Answer one of your members' coordinator questions. The request must be an open question addressed to you; unknown, foreign, or already-closed requests are rejected. A duplicate answer to the same question is idempotent.",
             Self::SwarmPause => "Pause one swarm member's current turn: its in-flight generation is interrupted cleanly, the member stays a member (idle and re-taskable), and a later message wakes it with a fresh turn. Use it to stop a worker that is off track without dissolving the team.",
             Self::SwarmMove => "Move one member to another swarm. Explicit and audited: the member keeps its identity and history, its record is rewritten once (no member is ever in two teams), and both the old and new teams get a membership event.",
             Self::SwarmMerge => "Merge an entire source swarm into a target swarm: every member of the source becomes a member of the target and the source swarm is closed. Explicit only — teams are never merged implicitly.",
-            Self::SwarmList => "List the swarm's live members with their lifecycle status ([running]/[idle]/[crashed]) plus closed sub-agent sessions that can be relaunched with sub_agent_resume ([closed-resumable])",
+            Self::SwarmList => "List durable teams/members by this_session, attached, or all scope with lifecycle, swarm, provider/model/profile/workspace and include_closed filters",
             Self::SwitchMode => "Request a mode transition (swarm / plan / accept_edits)",
             Self::Lsp => "Query LSP for code intelligence (hover, definitions, references)",
             Self::Search => "Search file contents (legacy alias for grep)",
@@ -1462,6 +1462,19 @@ impl ToolType {
                     "description": {
                         "type": "string",
                         "description": "Short human-readable summary of this call, shown to the user in the UI."
+                    },
+                    "attach": {
+                        "type": "string",
+                        "enum": ["existing", "current_swarm", "new_swarm", "standalone"],
+                        "description": "Where the resumed session belongs. existing uses its persisted team (default); current_swarm/new_swarm attach explicitly; standalone is a one-shot sub-agent."
+                    },
+                    "swarm_id": {
+                        "type": "string",
+                        "description": "Explicit target swarm UUID. Overrides the swarm selected by attach."
+                    },
+                    "takeover": {
+                        "type": "boolean",
+                        "description": "Explicitly take ownership from a stale prior host. A live owner still blocks duplicate execution."
                     }
                 },
                 "required": ["session_id", "task"]
@@ -1589,7 +1602,11 @@ impl ToolType {
                 "properties": {
                     "session_id": {
                         "type": "string",
-                        "description": "session_id of the swarm member to close — its in-flight work is cancelled immediately and it is removed from the swarm. Pass \"all\" to hard-stop the ENTIRE swarm in one call."
+                        "description": "session_id of the member to close gracefully. Its current work is interrupted, pending asks are resolved, Closed is persisted, and the history/catalog record remains. Pass \"all\" to close every member of the addressed swarm."
+                    },
+                    "swarm_id": {
+                        "type": "string",
+                        "description": "Required to disambiguate which team is addressed when session_id is \"all\" and more than one swarm exists."
                     }
                 },
                 "required": ["session_id"]
@@ -1597,7 +1614,20 @@ impl ToolType {
 
             Self::SwarmList => serde_json::json!({
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "scope": {
+                        "type": "string",
+                        "enum": ["this_session", "attached", "all"],
+                        "description": "this_session lists teams coordinated here; attached includes teams this session belongs to; all searches the local durable catalog."
+                    },
+                    "status": {"type": "string", "description": "Exact member lifecycle status filter."},
+                    "swarm_id": {"type": "string", "description": "Exact swarm UUID filter."},
+                    "provider": {"type": "string", "description": "Exact persisted provider id filter."},
+                    "model": {"type": "string", "description": "Exact persisted model filter."},
+                    "profile": {"type": "string", "description": "Exact persisted profile name filter."},
+                    "workspace": {"type": "string", "description": "Exact persisted workspace path filter."},
+                    "include_closed": {"type": "boolean", "description": "Include closed swarm/member records (default false)."}
+                },
                 "required": []
             }),
 

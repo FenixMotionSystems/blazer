@@ -1,5 +1,5 @@
-use anyhow::Result;
 use crate::swarm_event::{AgentEventEnvelope, AgentEventId};
+use anyhow::Result;
 use std::collections::HashSet;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Write};
@@ -39,6 +39,14 @@ pub enum SessionEntry {
     /// `Agent` object is rebuilt for every turn, and a coordinator that had to
     /// re-read the swarm contract on each one would be paying for it forever.
     SkillLoaded {
+        name: String,
+        version: u32,
+        ts: String,
+    },
+    /// Records an append-only, versioned compatibility migration. Migration
+    /// code uses this marker to make a historical rewrite idempotent without
+    /// mutating or deleting the original JSONL entries.
+    Migration {
         name: String,
         version: u32,
         ts: String,
@@ -325,6 +333,100 @@ impl SessionStore {
         Ok(entries)
     }
 
+    /// Convert pre-redesign textual swarm injections into typed events once.
+    ///
+    /// The original entries remain in the append-only log but are hidden from
+    /// prompt/UI projection. Invalid legacy sender IDs are kept as display
+    /// metadata instead of being turned into invented session identities.
+    pub fn migrate_legacy_swarm_injections(&mut self) -> anyhow::Result<usize> {
+        const NAME: &str = "legacy_swarm_injections";
+        const VERSION: u32 = 1;
+
+        let target: crate::swarm_event::AgentSessionId = match self.session_id.parse() {
+            Ok(session_id) => session_id,
+            Err(_) => return Ok(0),
+        };
+        let entries = self.load()?;
+        if entries.iter().any(|entry| {
+            matches!(
+                entry,
+                SessionEntry::Migration { name, version, .. }
+                    if name == NAME && *version >= VERSION
+            )
+        }) {
+            return Ok(0);
+        }
+
+        let already_migrated: HashSet<&str> = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                SessionEntry::AgentEvent { event, .. }
+                    if event.description.as_deref()
+                        == Some("migrated from a legacy textual swarm injection") =>
+                {
+                    event.correlation_id.as_deref()
+                }
+                _ => None,
+            })
+            .collect();
+        let mut migrated = Vec::new();
+        let mut legacy_candidates = 0usize;
+        for (sequence, entry) in entries.iter().enumerate() {
+            let SessionEntry::User { content, ts } = entry else {
+                continue;
+            };
+            let Some(legacy) = parse_legacy_swarm_injection(content) else {
+                continue;
+            };
+            legacy_candidates += 1;
+            let correlation_id = format!("legacy-jsonl:{sequence}");
+            if already_migrated.contains(correlation_id.as_str()) {
+                continue;
+            }
+            let sender_id = legacy.sender.parse().ok();
+            let created_at = chrono::DateTime::parse_from_rfc3339(ts)
+                .map(|value| value.with_timezone(&chrono::Utc))
+                .unwrap_or_else(|_| chrono::Utc::now());
+            migrated.push(SessionEntry::AgentEvent {
+                event: crate::swarm_event::AgentEventEnvelope {
+                    version: 1,
+                    event_id: crate::swarm_event::AgentEventId::new(),
+                    swarm_id: None,
+                    from: crate::swarm_event::AgentEndpoint {
+                        kind: crate::swarm_event::EndpointKind::Agent,
+                        session_id: sender_id,
+                        display_name: Some(format!("legacy {}", legacy.sender)),
+                        role: Some("legacy_unknown".into()),
+                    },
+                    to_session_id: target.clone(),
+                    kind: legacy.kind,
+                    body: legacy.body,
+                    description: Some("migrated from a legacy textual swarm injection".into()),
+                    correlation_id: Some(correlation_id),
+                    reason: None,
+                    wake_policy: crate::swarm_event::WakePolicy::NeverWake,
+                    created_at,
+                    sequence: sequence as u64,
+                },
+                ts: ts.clone(),
+            });
+        }
+        if legacy_candidates == 0 {
+            return Ok(0);
+        }
+
+        let count = migrated.len();
+        for entry in migrated {
+            self.append(&entry)?;
+        }
+        self.append(&SessionEntry::Migration {
+            name: NAME.into(),
+            version: VERSION,
+            ts: now_ts(),
+        })?;
+        Ok(count)
+    }
+
     /// Returns whether the session has already incorporated this event. The
     /// live index is rebuilt once at load and updated after durable append,
     /// making replay checks O(1) without rescanning JSONL history.
@@ -528,6 +630,50 @@ impl SessionStore {
             ts: now_ts(),
         })
     }
+}
+
+struct LegacySwarmInjection {
+    sender: String,
+    kind: crate::swarm_event::AgentEventKind,
+    body: String,
+}
+
+fn parse_legacy_swarm_injection(content: &str) -> Option<LegacySwarmInjection> {
+    let content = content.trim_start();
+    let (header, body) = content.split_once('\n').unwrap_or((content, ""));
+    let completion_sender = ["[Injected] [subagent ", "[Injected] [swarm member "]
+        .into_iter()
+        .find_map(|prefix| {
+            header
+                .strip_prefix(prefix)
+                .and_then(|rest| rest.strip_suffix(" completed]"))
+        });
+    if let Some(sender) = completion_sender {
+        let kind = if body.trim_start().starts_with("sub_agent error:") {
+            crate::swarm_event::AgentEventKind::Failure
+        } else {
+            crate::swarm_event::AgentEventKind::Completion
+        };
+        return Some(LegacySwarmInjection {
+            sender: sender.trim().to_string(),
+            kind,
+            body: body.to_string(),
+        });
+    }
+
+    let route = header
+        .strip_prefix("[Injected] [swarm_message: ")?
+        .strip_suffix(']')?;
+    let sender = route
+        .split_once('→')
+        .or_else(|| route.split_once("->"))?
+        .0
+        .trim();
+    Some(LegacySwarmInjection {
+        sender: sender.to_string(),
+        kind: crate::swarm_event::AgentEventKind::Message,
+        body: body.to_string(),
+    })
 }
 
 // =============================================================================
@@ -1622,6 +1768,108 @@ mod swarm_event_session_tests {
     }
 
     #[test]
+    fn legacy_swarm_text_is_migrated_once_to_typed_events() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let coordinator = "00000000-0000-4000-8000-000000000001";
+        let member = "00000000-0000-4000-8000-000000000002";
+        let mut store = SessionStore::new_in_dir(dir.path(), coordinator).unwrap();
+        for content in [
+            format!("[Injected] [swarm member {member} completed]\nfinal report"),
+            "[Injected] [subagent legacy-short-id completed]\nsub_agent error: provider failed"
+                .to_string(),
+            format!("[Injected] [swarm_message: {member} → peer-short]\ncheck the lock"),
+        ] {
+            store
+                .append(&SessionEntry::User {
+                    content,
+                    ts: "2026-08-01T12:00:00Z".into(),
+                })
+                .unwrap();
+        }
+
+        assert_eq!(store.migrate_legacy_swarm_injections().unwrap(), 3);
+        assert_eq!(store.migrate_legacy_swarm_injections().unwrap(), 0);
+
+        let entries = store.load().unwrap();
+        let migrated: Vec<_> = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                SessionEntry::AgentEvent { event, .. } => Some(event),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(migrated.len(), 3);
+        assert_eq!(migrated[0].kind, AgentEventKind::Completion);
+        assert_eq!(
+            migrated[0]
+                .from
+                .session_id
+                .as_ref()
+                .map(ToString::to_string),
+            Some(member.to_string())
+        );
+        assert_eq!(migrated[1].kind, AgentEventKind::Failure);
+        assert!(migrated[1].from.session_id.is_none());
+        assert_eq!(migrated[2].kind, AgentEventKind::Message);
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| matches!(
+                    entry,
+                    SessionEntry::Migration { name, version: 1, .. }
+                        if name == "legacy_swarm_injections"
+                ))
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn interrupted_legacy_migration_resumes_without_duplicate_events() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let coordinator = "00000000-0000-4000-8000-000000000001";
+        let member = "00000000-0000-4000-8000-000000000002";
+        let mut store = SessionStore::new_in_dir(dir.path(), coordinator).unwrap();
+        store
+            .append(&SessionEntry::User {
+                content: format!("[Injected] [swarm member {member} completed]\nfinal report"),
+                ts: "2026-08-01T12:00:00Z".into(),
+            })
+            .unwrap();
+        let source_sequence = store
+            .load()
+            .unwrap()
+            .iter()
+            .position(|entry| matches!(entry, SessionEntry::User { .. }))
+            .unwrap();
+        let mut recovered = event();
+        recovered.to_session_id = coordinator.parse().unwrap();
+        recovered.description = Some("migrated from a legacy textual swarm injection".into());
+        recovered.correlation_id = Some(format!("legacy-jsonl:{source_sequence}"));
+        store
+            .append(&SessionEntry::AgentEvent {
+                event: recovered,
+                ts: "2026-08-01T12:00:00Z".into(),
+            })
+            .unwrap();
+
+        assert_eq!(store.migrate_legacy_swarm_injections().unwrap(), 0);
+        let entries = store.load().unwrap();
+        assert_eq!(
+            entries
+                .iter()
+                .filter(|entry| matches!(entry, SessionEntry::AgentEvent { .. }))
+                .count(),
+            1
+        );
+        assert!(entries.iter().any(|entry| matches!(
+            entry,
+            SessionEntry::Migration { name, version: 1, .. }
+                if name == "legacy_swarm_injections"
+        )));
+    }
+
+    #[test]
     fn loading_a_session_builds_an_o1_agent_event_index() {
         let dir = tempfile::TempDir::new().unwrap();
         let session_id = "typed-event-index";
@@ -1709,7 +1957,7 @@ fn protocol_session_from_entries(
     for entry in entries {
         match entry {
             // Bookkeeping, not a message: nothing to show a client.
-            SessionEntry::SkillLoaded { .. } => {}
+            SessionEntry::SkillLoaded { .. } | SessionEntry::Migration { .. } => {}
             SessionEntry::SessionStart {
                 project_dir: session_project_dir,
                 ts,

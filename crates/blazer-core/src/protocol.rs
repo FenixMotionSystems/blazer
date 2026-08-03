@@ -138,13 +138,6 @@ pub enum AgentMessage {
         tool_name: Option<String>,
     },
 
-    /// A swarm member sent a peer-to-peer message; the coordinator is notified.
-    SwarmNotification {
-        sender_id: String,
-        target_session_id: String,
-        description: String,
-    },
-
     /// Typed swarm/runtime activity for UI consumers. The envelope carries
     /// semantic event identity and sender metadata; status is never inferred
     /// from display text.

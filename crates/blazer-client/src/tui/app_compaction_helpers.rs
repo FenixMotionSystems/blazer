@@ -156,7 +156,7 @@ impl App {
             match entry {
                 // A contract this session read: bookkeeping, not conversation,
                 // so compaction neither summarises nor drops it.
-                SessionEntry::SkillLoaded { .. } => {}
+                SessionEntry::SkillLoaded { .. } | SessionEntry::Migration { .. } => {}
                 SessionEntry::SessionStart {
                     session_id,
                     project_dir,
@@ -266,7 +266,7 @@ impl App {
             &entries
                 .iter()
                 .filter_map(|entry| match entry {
-                    SessionEntry::SkillLoaded { .. } => None,
+                    SessionEntry::SkillLoaded { .. } | SessionEntry::Migration { .. } => None,
                     SessionEntry::User { content, .. } => {
                         Some(("user".to_string(), content.clone()))
                     }

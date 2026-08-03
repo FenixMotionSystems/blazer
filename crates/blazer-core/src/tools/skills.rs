@@ -523,7 +523,7 @@ pub const SWARM_COORDINATOR_SKILL_NAME: &str = "swarm-coordinator";
 /// Bumped only when the contract changes in a way a coordinator that read the
 /// previous version would get wrong. A session that recorded an older version
 /// is asked to read it again; a session that recorded this one is not.
-pub const SWARM_COORDINATOR_SKILL_VERSION: u32 = 1;
+pub const SWARM_COORDINATOR_SKILL_VERSION: u32 = 2;
 
 /// One line, because it competes for attention with every other skill in the
 /// index and its whole job is to be read before the first swarm call.
@@ -594,7 +594,20 @@ model, effort, prompt. A profile may make a worker safer than its base type;
 it may not make a read-only type able to write.
 
 Spawn the cheap model for the wide work and keep the expensive one for
-judgement. That is the entire point of a team."#
+judgement. That is the entire point of a team.
+
+## Listing, attaching and recovery
+
+Use `swarm_list` with `this_session` for the current coordinator, `attached`
+for every team this session can address, and `all` only when recovering or
+reusing work from another session. Narrow `all` with status, swarm, provider,
+model, profile or workspace filters.
+
+Resume may keep a worker standalone, attach it to the current or an explicit
+swarm, or create a new swarm. A quiet worker still has an owner: takeover is a
+separate explicit choice. If an imported record says `legacy_unknown`, choose
+its profile/runtime explicitly rather than inheriting today's parent and
+pretending it was the historical configuration."#
     )
 }
 

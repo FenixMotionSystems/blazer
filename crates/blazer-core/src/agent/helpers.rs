@@ -398,66 +398,6 @@ pub(super) fn fold_subagent_result(acc: &mut String, msg: &AgentMessage) -> Opti
     }
 }
 
-pub(super) struct InjectedCompletion {
-    pub(super) tool_name: &'static str,
-    pub(super) description: &'static str,
-    pub(super) session_id: String,
-    pub(super) output: String,
-}
-
-pub(super) fn parse_completion_injection_with_prefix(
-    injected: &str,
-    prefix: &str,
-    tool_name: &'static str,
-    description: &'static str,
-) -> Option<InjectedCompletion> {
-    let rest = injected.strip_prefix(prefix)?;
-    let (session_id, output) = rest.split_once(" completed]\n")?;
-    let session_id = session_id.trim();
-    if session_id.is_empty() {
-        return None;
-    }
-    Some(InjectedCompletion {
-        tool_name,
-        description,
-        session_id: session_id.to_string(),
-        output: output.to_string(),
-    })
-}
-
-pub(super) fn parse_agent_completion_injection(injected: &str) -> Option<InjectedCompletion> {
-    parse_completion_injection_with_prefix(
-        injected,
-        "[subagent ",
-        "sub_agent_result",
-        "Async sub-agent completed",
-    )
-    .or_else(|| {
-        parse_completion_injection_with_prefix(
-            injected,
-            "[swarm member ",
-            "swarm_member_result",
-            "Swarm member completed",
-        )
-    })
-}
-
-pub(super) fn parse_swarm_message_injection(injected: &str) -> Option<(String, String, String)> {
-    let rest = injected.strip_prefix("[swarm_message: ")?;
-    let (route, description) = rest.split_once("]\n")?;
-    let (sender_id, target_session_id) = route.split_once(" → ")?;
-    let sender_id = sender_id.trim();
-    let target_session_id = target_session_id.trim();
-    if sender_id.is_empty() || target_session_id.is_empty() {
-        return None;
-    }
-    Some((
-        sender_id.to_string(),
-        target_session_id.to_string(),
-        description.to_string(),
-    ))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -630,23 +570,6 @@ mod tests {
         assert!(!looks_like_announced_action(
             "The parser lives in crates/blazer-core/src/tools/parser.rs."
         ));
-    }
-
-    #[test]
-    fn switch_mode_notification_format() {
-        let sender_id = "abc12345";
-        let target_id = "def67890";
-        let description = "Sending API schema to unblock frontend";
-        let notification = format!(
-            "[swarm_message: {} → {}]\n{}",
-            &sender_id[..sender_id.len().min(8)],
-            &target_id[..target_id.len().min(8)],
-            description
-        );
-        assert!(notification.contains("swarm_message:"));
-        assert!(notification.contains("abc12345"));
-        assert!(notification.contains("def67890"));
-        assert!(notification.contains("Sending API schema"));
     }
 
     #[test]

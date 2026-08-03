@@ -893,14 +893,14 @@ impl App {
 
     async fn handle_submit_kind(&mut self, internal_mailbox_turn: bool) {
         // A message typed into a sub-agent / swarm-member panel is a note to that
-        // child — routed to its PARENT via inject — not a new turn on a top-level
+        // child — routed through its durable mailbox and audited to its parent —
+        // not a new turn on a top-level
         // session. Gating this on swarm_mode meant a plain (non-swarm) sub-agent
         // messaged by the user fell through to normal submit, which ran a real
         // turn and PROMOTED the child into a standalone session that then showed
         // up in the session picker ("no debería promover esa sesión al modal de
         // selección"). Both swarm members and plain sub-agents carry is_subagent +
-        // parent_session_id, so gate on that instead. Only route while the parent
-        // is a live agent that can receive the inject; otherwise fall through.
+        // parent_session_id, so gate on that instead.
         let subagent_parent = (!internal_mailbox_turn)
             .then(|| self.active_session_id.clone())
             .flatten()
@@ -918,29 +918,19 @@ impl App {
                 .map(|s| s.input.trim().to_string())
                 .unwrap_or_default();
             if !input.is_empty() {
-                if let Some(s) = self.active_session_mut() {
-                    s.input_history.push(input.clone());
-                    s.input_history_index = None;
-                    s.input_draft.clear();
-                    s.input.clear();
-                    s.input_cursor = 0;
-                }
                 if self.enqueue_direct_user_message(&active_id, &parent_id, &input) {
+                    if let Some(s) = self.active_session_mut() {
+                        s.input_history.push(input);
+                        s.input_history_index = None;
+                        s.input_draft.clear();
+                        s.input.clear();
+                        s.input_cursor = 0;
+                    }
                     return;
                 }
-                if let Some(parent_state) = self.sessions.get(&parent_id) {
-                    if let Some(tx) = &parent_state.agent_host_tx {
-                        let inject_msg = format!(
-                            "[User wrote directly to sub-agent {}]: {}",
-                            &active_id[..active_id.len().min(8)],
-                            input
-                        );
-                        let _ = tx.send(HostMessage::UserInput {
-                            content: inject_msg,
-                            context: vec![],
-                        });
-                    }
-                }
+                self.status = AppStatus::Error(
+                    "Durable swarm mailbox unavailable; message kept for retry".into(),
+                );
             }
             return;
         }

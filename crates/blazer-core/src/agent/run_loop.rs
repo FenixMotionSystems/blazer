@@ -3,6 +3,24 @@ use super::skill_reflection::{
 };
 use super::*;
 
+#[cfg(test)]
+async fn receive_background_completion(agent: &mut Agent) -> (String, String, bool) {
+    let event = tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        agent.background_event_rx.recv(),
+    )
+    .await
+    .expect("background sub-agent completion arrives")
+    .expect("background event channel remains open");
+    match event {
+        BackgroundAgentEvent::SubagentCompletion {
+            session_id,
+            output,
+            is_error,
+        } => (session_id, output, is_error),
+    }
+}
+
 impl Agent {
     pub(crate) async fn run_loop_from_history(&mut self, user_input: &str) -> anyhow::Result<()> {
         let loop_started = std::time::Instant::now();
@@ -15,18 +33,7 @@ impl Agent {
         self.turn_pause_reason = None;
         self.turn_aborted_by_lifetime = false;
 
-        // Member completions that arrived while NO agent turn was alive for this
-        // session (coordinator was closed) are parked in the session registry's
-        // outbox. Deliver them now so the model sees them as ordinary injected
-        // completions. Skip the one that IS this turn's input (the TUI wake path
-        // submits the parked notification as the user message that opened this
-        // turn — injecting it again would duplicate it in history).
-        for wake in self.running_subagents.drain_pending_wakes() {
-            if wake.trim() == user_input.trim() {
-                continue;
-            }
-            self.append_injected_message(wake);
-        }
+        self.drain_background_events();
         // Durable events addressed to this session, taken before the first
         // call of the run so the model sees them as part of its opening
         // context rather than as an interruption.
@@ -103,9 +110,6 @@ impl Agent {
                     messages
                 };
                 for injected in injected_messages {
-                    // Consumed mid-turn: drop any parked outbox copy so the next
-                    // run doesn't deliver the same notification twice.
-                    self.running_subagents.remove_pending_wake(&injected);
                     let ts = now_ts();
                     let _ = self.append_session_entry(&SessionEntry::User {
                         content: format!("[Injected] {}", injected),
@@ -119,6 +123,7 @@ impl Agent {
                     }
                     tracing::info!("Injected user message into active agent turn");
                 }
+                self.drain_background_events();
 
                 // The tool-result boundary: the safe point where new work can
                 // join the turn. Nothing in flight is cancelled — the events
@@ -1702,11 +1707,13 @@ impl Agent {
 #[cfg(test)]
 mod native_loop_tests {
     use super::*;
+    use crate::{AgentEventKind, WakePolicy};
     use blazer_common::llm::{ChatInput, LlmHealth, NativeToolCall, StreamEvent};
     use std::collections::VecDeque;
     use std::future::Future;
     use std::pin::Pin;
     use std::sync::Mutex;
+    use std::time::Duration;
 
     /// A scripted provider: records every ChatInput it receives and answers
     /// each call with the next pre-scripted batch of stream events.
@@ -1917,10 +1924,10 @@ mod native_loop_tests {
         );
     }
 
-    /// Characterization: the current wake path appends a textual wake to the
-    /// JSONL as a User entry and projects it into model history as role=user.
+    /// Generic tool-produced text remains a user-role injection. Swarm wakes
+    /// and completions no longer use this untyped path.
     #[test]
-    fn textual_wake_is_projected_as_user_content() {
+    fn generic_tool_injection_is_projected_as_user_content() {
         let dir = tempfile::TempDir::new().unwrap();
         let provider = Arc::new(RecordingProvider::new("wake"));
         let (event_tx, _event_rx) = mpsc::channel(8);
@@ -1935,7 +1942,10 @@ mod native_loop_tests {
 
         let projected = agent.history.last().expect("wake reaches history");
         assert_eq!(projected.role, "user");
-        assert_eq!(projected.content, "[Injected mid-session] member completion wake");
+        assert_eq!(
+            projected.content,
+            "[Injected mid-session] member completion wake"
+        );
 
         let entries = agent.session.load().expect("session loads");
         assert!(entries.iter().any(|entry| matches!(
@@ -2376,22 +2386,10 @@ mod native_loop_tests {
             .expect("session_id present")
             .to_string();
 
-        // First completion notification reaches the parent's injection channel.
-        // The monitor marks the member Idle BEFORE notifying, so the status
-        // assertion below is already settled when we receive this.
-        let rx = agent
-            .tool_injection_rx
-            .as_mut()
-            .expect("tool injection channel");
-        let notif1 = tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv())
-            .await
-            .expect("first completion notification arrives")
-            .expect("channel open");
-        assert!(
-            notif1.contains(&format!("[swarm member {sid} completed]")),
-            "unexpected notification: {notif1}"
-        );
-        assert!(notif1.contains("member-result-1"), "got: {notif1}");
+        let (completed_sid, report1, is_error) = receive_background_completion(&mut agent).await;
+        assert_eq!(completed_sid, sid);
+        assert!(!is_error);
+        assert!(report1.contains("member-result-1"), "got: {report1}");
 
         // The member is Idle but STILL reachable and injectable (the core fix).
         assert_eq!(
@@ -2406,11 +2404,9 @@ mod native_loop_tests {
 
         // The member wakes for a second turn and its completion notifies again
         // (the live-idle loop, not a one-shot child).
-        let notif2 = tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv())
-            .await
-            .expect("second completion notification arrives")
-            .expect("channel open");
-        assert!(notif2.contains("member-result-2"), "got: {notif2}");
+        let (_, report2, is_error) = receive_background_completion(&mut agent).await;
+        assert!(!is_error);
+        assert!(report2.contains("member-result-2"), "got: {report2}");
 
         // Coordinator closes the member → gone.
         agent.running_subagents.close(&sid);
@@ -2477,18 +2473,16 @@ mod native_loop_tests {
             .expect("steer send");
 
         // The steer aborts the in-flight call (the provider sees its cancel)…
-        wait_until(&cancel_seen, "the in-flight call to be aborted by the steer").await;
+        wait_until(
+            &cancel_seen,
+            "the in-flight call to be aborted by the steer",
+        )
+        .await;
 
         // …and the SAME member turn continues with the new direction and
         // completes, notifying the coordinator with the steered result.
-        let rx = agent
-            .tool_injection_rx
-            .as_mut()
-            .expect("tool injection channel");
-        let notif = tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv())
-            .await
-            .expect("completion notification arrives after the steer")
-            .expect("channel open");
+        let (_, notif, is_error) = receive_background_completion(&mut agent).await;
+        assert!(!is_error);
         assert!(
             notif.contains("steered-result"),
             "the member must finish with the steered work, got: {notif}"
@@ -2627,20 +2621,13 @@ mod native_loop_tests {
                 "mode": "async",
             }))
             .await;
-        let sid = serde_json::from_str::<serde_json::Value>(&result)
-            .expect("spawn returns json")["session_id"]
+        let sid = serde_json::from_str::<serde_json::Value>(&result).expect("spawn returns json")
+            ["session_id"]
             .as_str()
             .expect("session_id present")
             .to_string();
 
-        let rx = agent
-            .tool_injection_rx
-            .as_mut()
-            .expect("tool injection channel");
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv())
-            .await
-            .expect("member completion notification arrives")
-            .expect("channel open");
+        let _ = receive_background_completion(&mut agent).await;
 
         // Close the member so its live-idle loop exits (test-runtime cleanup).
         agent.running_subagents.close(&sid);
@@ -2733,15 +2720,8 @@ mod native_loop_tests {
         assert_ne!(sid_a, sid_b);
 
         // Both members finish their first turn and notify the coordinator.
-        let rx = agent
-            .tool_injection_rx
-            .as_mut()
-            .expect("tool injection channel");
         for _ in 0..2 {
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv())
-                .await
-                .expect("member completion notification arrives")
-                .expect("channel open");
+            let _ = receive_background_completion(&mut agent).await;
         }
 
         // Each member's FIRST turn carried the swarm briefing with BOTH
@@ -2831,14 +2811,7 @@ mod native_loop_tests {
         let sid = spawned[0]["session_id"].as_str().unwrap().to_string();
         assert!(agent.running_subagents.is_reachable(&sid));
 
-        let rx = agent
-            .tool_injection_rx
-            .as_mut()
-            .expect("tool injection channel");
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv())
-            .await
-            .expect("member completion notification arrives")
-            .expect("channel open");
+        let _ = receive_background_completion(&mut agent).await;
         agent.running_subagents.close(&sid);
     }
 
@@ -2902,22 +2875,16 @@ mod native_loop_tests {
         // The payload was consumed.
         assert!(agent.pending_approval_payload.is_none());
 
-        let rx = agent
-            .tool_injection_rx
-            .as_mut()
-            .expect("tool injection channel");
-        let _ = tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv())
-            .await
-            .expect("member completion notification arrives")
-            .expect("channel open");
+        let _ = receive_background_completion(&mut agent).await;
         agent.running_subagents.close(&sid);
     }
 
-    /// Phase 3: `swarm_add` spawns one more member AND injects a system
-    /// reminder into every living member so their swarm context refreshes.
+    /// `swarm_add` queues typed membership news for existing members without
+    /// waking an idle sibling solely to read it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn swarm_add_injects_reminder_to_living_members() {
+    async fn swarm_add_queues_membership_news_without_waking_idle_members() {
         let dir = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
         let _blazer_home = blazer_home_guard();
 
         let provider = Arc::new(ScriptedProvider::new(vec![
@@ -2935,22 +2902,16 @@ mod native_loop_tests {
                 },
                 done(),
             ],
-            // Member A turn 2 (woken by the new-member reminder).
-            vec![
-                StreamEvent::Token {
-                    content: "A turn 2".into(),
-                },
-                done(),
-            ],
         ]));
         let (event_tx, _event_rx) = mpsc::channel(64);
-        let coordinator_sid = format!("coord-{}", uuid::Uuid::new_v4());
+        let coordinator_sid = uuid::Uuid::new_v4().to_string();
         let mut agent = AgentBuilder::new()
             .main_provider(provider.clone())
             .session_store_dir(dir.path().to_path_buf())
             .session_id(coordinator_sid.clone())
             .workspace_dir(dir.path().to_path_buf())
             .permission_mode(PermissionMode::Swarm)
+            .durable_event_root(runtime.path().to_path_buf())
             .build(event_tx)
             .expect("coordinator builds");
         agent.swarm_context = Some(crate::swarm::SwarmContext {
@@ -2973,16 +2934,15 @@ mod native_loop_tests {
             .to_string();
 
         // A finishes turn 1 and goes Idle.
-        {
-            let rx = agent
-                .tool_injection_rx
-                .as_mut()
-                .expect("tool injection channel");
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv())
-                .await
-                .expect("A completion arrives")
-                .expect("channel open");
-        }
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while agent.running_subagents.status(&sid_a)
+                != Some(crate::swarm_registry::MemberStatus::Idle)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("A becomes idle");
 
         // Add member B.
         let result = agent
@@ -3001,44 +2961,38 @@ mod native_loop_tests {
         assert_ne!(sid_a, sid_b);
         assert!(agent.running_subagents.is_reachable(&sid_b));
 
-        // B completes its first turn; A wakes with the reminder and completes
-        // a second turn — two more notifications arrive.
-        {
-            let rx = agent
-                .tool_injection_rx
-                .as_mut()
-                .expect("tool injection channel");
-            for _ in 0..2 {
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv())
-                    .await
-                    .expect("completion notification arrives")
-                    .expect("channel open");
+        // B completes its first turn. A must stay idle; its typed news remains
+        // queued until some real work wakes it later.
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while agent.running_subagents.status(&sid_b)
+                != Some(crate::swarm_registry::MemberStatus::Idle)
+            {
+                tokio::task::yield_now().await;
             }
-        }
-
-        // A's second turn input carries the new-member reminder with B's id.
-        let inputs = provider.inputs.lock().unwrap();
-        let a_turn2 = inputs.iter().find(|input| {
-            input
-                .messages
-                .iter()
-                .any(|m| m.content.contains("New swarm member joined"))
-        });
-        let a_turn2 = a_turn2.expect("A received the new-member reminder");
-        let reminder = a_turn2
-            .messages
-            .iter()
-            .find(|m| m.content.contains("New swarm member joined"))
-            .map(|m| m.content.clone())
-            .unwrap();
-        assert!(
-            reminder.contains(&sid_b),
-            "reminder names the new member: {reminder}"
-        );
-        drop(inputs);
+        })
+        .await
+        .expect("B becomes idle");
+        let hub = MailboxHub::for_root(runtime.path()).unwrap();
+        let a_id: AgentSessionId = sid_a.parse().unwrap();
+        let claim = hub
+            .claim_next(&a_id)
+            .unwrap()
+            .expect("membership news for A");
+        let kind = claim.event().kind.clone();
+        let wake = claim.event().wake_policy.clone();
+        let body = claim.event().body.clone();
+        hub.ack(&a_id, &claim).unwrap();
 
         agent.running_subagents.close(&sid_a);
         agent.running_subagents.close(&sid_b);
+        assert_eq!(kind, AgentEventKind::MembershipChanged);
+        assert_eq!(wake, WakePolicy::NeverWake);
+        assert!(body.contains(&sid_b), "news names the new member: {body}");
+        assert_eq!(
+            provider.inputs.lock().unwrap().len(),
+            2,
+            "A was not woken for membership news"
+        );
     }
 
     /// `sub_agent_resume` happy path: a normal (non-swarm) async subagent
@@ -3092,15 +3046,9 @@ mod native_loop_tests {
 
         // The subagent completes and — being a normal subagent — CLOSES.
         {
-            let rx = agent
-                .tool_injection_rx
-                .as_mut()
-                .expect("tool injection channel");
-            let notif = tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv())
-                .await
-                .expect("first completion notification arrives")
-                .expect("channel open");
-            assert!(notif.contains("first-result"), "got: {notif}");
+            let (_, report, is_error) = receive_background_completion(&mut agent).await;
+            assert!(!is_error);
+            assert!(report.contains("first-result"), "got: {report}");
         }
         assert!(
             !agent.running_subagents.is_reachable(&sid),
@@ -3125,15 +3073,9 @@ mod native_loop_tests {
 
         // The resumed agent completes its new turn.
         {
-            let rx = agent
-                .tool_injection_rx
-                .as_mut()
-                .expect("tool injection channel");
-            let notif = tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv())
-                .await
-                .expect("resumed completion notification arrives")
-                .expect("channel open");
-            assert!(notif.contains("resumed-result"), "got: {notif}");
+            let (_, report, is_error) = receive_background_completion(&mut agent).await;
+            assert!(!is_error);
+            assert!(report.contains("resumed-result"), "got: {report}");
         }
 
         // The resumed turn ran with the PRIOR history loaded: the provider saw
@@ -3202,14 +3144,7 @@ mod native_loop_tests {
             .expect("session_id present")
             .to_string();
         {
-            let rx = agent
-                .tool_injection_rx
-                .as_mut()
-                .expect("tool injection channel");
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv())
-                .await
-                .expect("member completion notification arrives")
-                .expect("channel open");
+            let _ = receive_background_completion(&mut agent).await;
         }
         assert!(agent.running_subagents.is_reachable(&sid));
 
@@ -3323,14 +3258,7 @@ mod native_loop_tests {
             .expect("session_id present")
             .to_string();
         {
-            let rx = agent
-                .tool_injection_rx
-                .as_mut()
-                .expect("tool injection channel");
-            let _ = tokio::time::timeout(std::time::Duration::from_secs(15), rx.recv())
-                .await
-                .expect("member completion notification arrives")
-                .expect("channel open");
+            let _ = receive_background_completion(&mut agent).await;
         }
 
         // While the member is live-idle: shown as [idle], NOT as resumable.
@@ -3507,7 +3435,12 @@ mod swarm_completion_delivery_tests {
         sessions: &std::path::Path,
         runtime: &std::path::Path,
         scripts: Vec<Vec<StreamEvent>>,
-    ) -> (Agent, Arc<ScriptedProvider>, Arc<MailboxHub>, AgentSessionId) {
+    ) -> (
+        Agent,
+        Arc<ScriptedProvider>,
+        Arc<MailboxHub>,
+        AgentSessionId,
+    ) {
         let provider = Arc::new(ScriptedProvider::new(scripts));
         let (event_tx, _event_rx) = mpsc::channel(64);
         let coordinator_sid = uuid::Uuid::new_v4().to_string();
@@ -3541,24 +3474,23 @@ mod swarm_completion_delivery_tests {
                 ]
             }))
             .await;
-        serde_json::from_str::<serde_json::Value>(&result).expect("spawn returns json")
-            ["spawned"][0]["session_id"]
+        serde_json::from_str::<serde_json::Value>(&result).expect("spawn returns json")["spawned"]
+            [0]["session_id"]
             .as_str()
             .expect("spawned session id")
             .to_string()
     }
 
-    /// Wait for one legacy completion notification (the member finished its
-    /// turn; the monitor marks it idle after the durable event is queued).
+    /// Wait until every currently running member has reached its terminal
+    /// per-turn state. Delivery itself is observed through the durable mailbox.
     async fn wait_for_completion_notification(agent: &mut Agent) {
-        let rx = agent
-            .tool_injection_rx
-            .as_mut()
-            .expect("tool injection channel");
-        let _ = tokio::time::timeout(Duration::from_secs(15), rx.recv())
-            .await
-            .expect("member completion notification arrives")
-            .expect("channel open");
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while agent.running_subagents.has_running() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("member reaches a non-running state");
     }
 
     /// A member is not offered `oracle_call`, `ask_user` or `sub_agent`: they
@@ -3607,14 +3539,7 @@ mod swarm_completion_delivery_tests {
         );
         let sid = spawn_one(&mut agent, "run the migration").await;
 
-        let rx = agent
-            .tool_injection_rx
-            .as_mut()
-            .expect("tool injection channel");
-        let _ = tokio::time::timeout(Duration::from_secs(15), rx.recv())
-            .await
-            .expect("the member finishes its turn")
-            .expect("channel open");
+        wait_for_completion_notification(&mut agent).await;
 
         let inputs = provider.inputs.lock().unwrap();
         let after_refusal = inputs
@@ -3662,11 +3587,45 @@ mod swarm_completion_delivery_tests {
                 done(),
             ]],
         );
+        let mut wakes = hub.subscribe();
         let sid = spawn_one(&mut agent, "research the bug").await;
-        wait_for_completion_notification(&mut agent).await;
-        // Close first: an assertion failure must never leave the member's
-        // live-idle loop holding the test runtime hostage.
+        let wake = tokio::time::timeout(Duration::from_secs(15), wakes.next())
+            .await
+            .expect("typed completion wake arrives");
+        assert!(matches!(
+            wake,
+            crate::swarm_runtime::WakeSignal::Wake(ref wake)
+                if wake.target_session_id == coordinator_sid
+        ));
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while agent.running_subagents.status(&sid)
+                != Some(crate::swarm_registry::MemberStatus::Idle)
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("member monitor reaches Idle");
+        let mut textual_duplicate = None;
+        for _ in 0..100 {
+            if let Ok(message) = agent
+                .tool_injection_rx
+                .as_mut()
+                .expect("tool injection channel")
+                .try_recv()
+            {
+                textual_duplicate = Some(message);
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        // Close before any assertion so a regression cannot strand the live
+        // member's blocking loop during test teardown.
         agent.running_subagents.close(&sid);
+        assert!(
+            textual_duplicate.is_none(),
+            "a typed swarm completion must not also inject a textual completion"
+        );
 
         assert_eq!(hub.pending_for_session(&coordinator_sid).unwrap(), 1);
 
@@ -3679,7 +3638,12 @@ mod swarm_completion_delivery_tests {
         assert_eq!(event.to_session_id, coordinator_sid);
         assert_eq!(event.from.kind, EndpointKind::Agent);
         assert_eq!(
-            event.from.session_id.as_ref().expect("sender id").to_string(),
+            event
+                .from
+                .session_id
+                .as_ref()
+                .expect("sender id")
+                .to_string(),
             sid
         );
         assert_eq!(event.body, "final report");
@@ -3729,8 +3693,7 @@ mod swarm_completion_delivery_tests {
                 ]
             }))
             .await;
-        let parsed: serde_json::Value =
-            serde_json::from_str(&result).expect("spawn returns json");
+        let parsed: serde_json::Value = serde_json::from_str(&result).expect("spawn returns json");
         let sids: Vec<String> = parsed["spawned"]
             .as_array()
             .unwrap()
@@ -3752,19 +3715,14 @@ mod swarm_completion_delivery_tests {
         let mut bodies = Vec::new();
         while let Some(claim) = hub.claim_next(&coordinator_sid).unwrap() {
             kinds.push(claim.event().kind.clone());
-            senders.push(
-                claim
-                    .event()
-                    .from
-                    .session_id
-                    .as_ref()
-                    .unwrap()
-                    .to_string(),
-            );
+            senders.push(claim.event().from.session_id.as_ref().unwrap().to_string());
             bodies.push(claim.event().body.clone());
             hub.ack(&coordinator_sid, &claim).unwrap();
         }
-        assert_eq!(kinds, vec![AgentEventKind::Completion, AgentEventKind::Completion]);
+        assert_eq!(
+            kinds,
+            vec![AgentEventKind::Completion, AgentEventKind::Completion]
+        );
         assert_eq!(senders.iter().filter(|id| *id == &sids[0]).count(), 1);
         assert_eq!(senders.iter().filter(|id| *id == &sids[1]).count(), 1);
         assert!(bodies.contains(&"A done".to_string()));
@@ -3801,7 +3759,12 @@ mod swarm_completion_delivery_tests {
         let event = claim.event();
         assert_eq!(event.kind, AgentEventKind::Failure);
         assert_eq!(
-            event.from.session_id.as_ref().expect("sender id").to_string(),
+            event
+                .from
+                .session_id
+                .as_ref()
+                .expect("sender id")
+                .to_string(),
             sid
         );
         assert!(event.body.contains("provider exploded"));
@@ -3851,11 +3814,8 @@ mod swarm_completion_delivery_tests {
         let runtime = tempfile::TempDir::new().unwrap();
         let _blazer_home = blazer_home_guard();
 
-        let (mut agent, _provider, hub, coordinator_sid) = coordinator(
-            sessions.path(),
-            runtime.path(),
-            vec![],
-        );
+        let (mut agent, _provider, hub, coordinator_sid) =
+            coordinator(sessions.path(), runtime.path(), vec![]);
         agent.main_provider = Arc::new(PanickingProvider);
         let sid = spawn_one(&mut agent, "work that kills the runtime").await;
 
@@ -3869,7 +3829,11 @@ mod swarm_completion_delivery_tests {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert_eq!(registry.status(&sid), None, "monitor cleaned up the dead member");
+        assert_eq!(
+            registry.status(&sid),
+            None,
+            "monitor cleaned up the dead member"
+        );
 
         let claim = hub
             .claim_next(&coordinator_sid)
@@ -3923,12 +3887,7 @@ mod swarm_completion_delivery_tests {
             runtime.path(),
             vec![
                 // Turn: call swarm_message once, then finish with the report.
-                vec![
-                    StreamEvent::Token {
-                        content: tool_call,
-                    },
-                    done(),
-                ],
+                vec![StreamEvent::Token { content: tool_call }, done()],
                 vec![
                     StreamEvent::Token {
                         content: "final answer".into(),
@@ -3960,7 +3919,13 @@ mod swarm_completion_delivery_tests {
         assert_eq!(first.event().kind, AgentEventKind::Message);
         assert_eq!(first.event().body, "urgent mid-work finding");
         assert_eq!(
-            first.event().from.session_id.as_ref().expect("sender id").to_string(),
+            first
+                .event()
+                .from
+                .session_id
+                .as_ref()
+                .expect("sender id")
+                .to_string(),
             sid
         );
         hub.ack(&coordinator_sid, &first).unwrap();
@@ -4030,31 +3995,21 @@ mod message_delivery_tests {
                 ]
             }))
             .await;
-        serde_json::from_str::<serde_json::Value>(&result).expect("spawn returns json")
-            ["spawned"][0]["session_id"]
+        serde_json::from_str::<serde_json::Value>(&result).expect("spawn returns json")["spawned"]
+            [0]["session_id"]
             .as_str()
             .expect("spawned session id")
             .to_string()
     }
 
     async fn wait_for_completion_notification(agent: &mut Agent) {
-        let rx = agent
-            .tool_injection_rx
-            .as_mut()
-            .expect("tool injection channel");
-        // A completion notification is `[swarm member <id> completed]` /
-        // `[subagent <id> completed]`. The legacy peer-audit line the
-        // coordinator sends to its own channel (`[swarm_message: ...]`) is
-        // noise for wake purposes — skip it.
-        loop {
-            let msg = tokio::time::timeout(Duration::from_secs(15), rx.recv())
-                .await
-                .expect("member completion notification arrives")
-                .expect("channel open");
-            if msg.contains("completed]") {
-                return;
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while agent.running_subagents.has_running() {
+                tokio::task::yield_now().await;
             }
-        }
+        })
+        .await
+        .expect("member reaches a non-running state");
     }
 
     async fn wait_for_pending(hub: &MailboxHub, session: &AgentSessionId, count: usize) {
@@ -4085,7 +4040,11 @@ mod message_delivery_tests {
         let member: AgentSessionId = sid.parse().unwrap();
 
         // The member is mid-generation (first token streamed, stream open).
-        wait_until(&stalling.streaming, "the member's first generation to start").await;
+        wait_until(
+            &stalling.streaming,
+            "the member's first generation to start",
+        )
+        .await;
 
         let result = agent
             .handle_swarm_message(&serde_json::json!({
@@ -4165,32 +4124,47 @@ mod message_delivery_tests {
                 "description": "next assignment",
             }))
             .await;
-        assert!(result.contains("delivered"), "idle member wakes: {result}");
-
-        // The member woke (its turn 2 ran) and incorporated the event.
-        wait_for_completion_notification(&mut agent).await;
-        wait_for_pending(&hub, &member, 0).await;
-        assert_eq!(hub.pending_for_session(&member).unwrap(), 0);
-        {
-            let inputs = provider.inputs.lock().unwrap();
-            for (i, input) in inputs.iter().enumerate() {
-                eprintln!("INPUT {i}: {:?}", input.messages.iter().map(|m| m.content.clone()).collect::<Vec<_>>());
+        let host = match agent.running_subagents.get_host_tx(&sid) {
+            Some(host) => host,
+            None => {
+                agent.running_subagents.close(&sid);
+                panic!("the local host owns the idle member")
             }
+        };
+        host.send(HostMessage::MailboxWake)
+            .expect("the targeted supervisor wake reaches the member");
+        let completed = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if provider.inputs.lock().unwrap().len() == 2
+                    && agent.running_subagents.status(&sid)
+                        == Some(crate::swarm_registry::MemberStatus::Idle)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        if completed.is_err() {
+            agent.running_subagents.close(&sid);
+            panic!("the targeted host wake did not complete a fresh turn");
         }
-        eprintln!("STATUS: {:?}", agent.running_subagents.status(&sid));
-        eprintln!("PENDING: {}", hub.pending_for_session(&member).unwrap());
+        let pending = hub.pending_for_session(&member).unwrap();
         let inputs = provider.inputs.lock().unwrap();
-        assert_eq!(inputs.len(), 2, "idle member was woken for turn 2");
-        assert!(
-            inputs[1]
-                .messages
-                .iter()
-                .any(|m| m.content.contains("follow-up task")),
-            "turn 2 must carry the message content"
-        );
+        let input_count = inputs.len();
+        let carried_message = inputs[1]
+            .messages
+            .iter()
+            .any(|message| message.content.contains("follow-up task"));
         drop(inputs);
-
         agent.running_subagents.close(&sid);
+        assert!(
+            result.contains("queued"),
+            "idle message is durable: {result}"
+        );
+        assert_eq!(pending, 0, "the host wake incorporated the mailbox event");
+        assert_eq!(input_count, 2, "idle member was woken for turn 2");
+        assert!(carried_message, "turn 2 must carry the message content");
     }
 
     /// A steer cancels the in-flight generation and restarts the member turn,
@@ -4207,7 +4181,11 @@ mod message_delivery_tests {
             coordinator(sessions.path(), runtime.path(), stalling.clone());
         let sid = spawn_one(&mut agent, "read everything").await;
         let member: AgentSessionId = sid.parse().unwrap();
-        wait_until(&stalling.streaming, "the member's first generation to start").await;
+        wait_until(
+            &stalling.streaming,
+            "the member's first generation to start",
+        )
+        .await;
 
         let result = agent
             .handle_swarm_message(&serde_json::json!({
@@ -4240,7 +4218,9 @@ mod message_delivery_tests {
         drop(inputs);
 
         // The typed event is in the member's transcript, not in the mailbox.
-        let subagent_dir = crate::session::blazer_dir().join("sessions").join("subagent");
+        let subagent_dir = crate::session::blazer_dir()
+            .join("sessions")
+            .join("subagent");
         let store = crate::session::SessionStore::new_in_dir(&subagent_dir, &sid).unwrap();
         let entries = store.load().unwrap();
         assert!(
@@ -4347,7 +4327,10 @@ mod message_delivery_tests {
                 "description": "B"
             }))
             .await;
-        assert!(result.contains("\"session_id\""), "swarm_add succeeded: {result}");
+        assert!(
+            result.contains("\"session_id\""),
+            "swarm_add succeeded: {result}"
+        );
         let sid_b = serde_json::from_str::<serde_json::Value>(&result).unwrap()["session_id"]
             .as_str()
             .unwrap()
@@ -4452,7 +4435,11 @@ mod message_delivery_tests {
             sid_a
         );
         assert_eq!(delivery.event().wake_policy, WakePolicy::NeverWake);
-        let correlation = delivery.event().correlation_id.clone().expect("correlation id");
+        let correlation = delivery
+            .event()
+            .correlation_id
+            .clone()
+            .expect("correlation id");
         // Hand it back: the target must still incorporate it at its next turn.
         hub.nack(&member_b, &delivery).unwrap();
 
@@ -4498,30 +4485,58 @@ mod message_delivery_tests {
                 "message": "now follow up",
             }))
             .await;
-        assert!(result.contains("delivered"), "idle member wakes: {result}");
-        wait_for_completion_notification(&mut agent).await;
-        wait_for_pending(&hub, &member_b, 0).await;
-        assert_eq!(hub.pending_for_session(&member_b).unwrap(), 0);
+        agent
+            .running_subagents
+            .get_host_tx(&sid_b)
+            .expect("the local host owns B")
+            .send(HostMessage::MailboxWake)
+            .expect("the targeted supervisor wakes B");
+        let completed = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if provider.inputs.lock().unwrap().len() == 4
+                    && agent.running_subagents.status(&sid_b)
+                        == Some(crate::swarm_registry::MemberStatus::Idle)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        if completed.is_err() {
+            agent.running_subagents.close(&sid_a);
+            agent.running_subagents.close(&sid_b);
+            panic!("the targeted host wake did not complete B's fresh turn");
+        }
+        let pending = hub.pending_for_session(&member_b).unwrap();
         let inputs = provider.inputs.lock().unwrap();
-        assert_eq!(inputs.len(), 4, "B turn 1 + A turn 1 + A turn 2 + B turn 2");
-        assert!(
-            inputs[3]
-                .messages
-                .iter()
-                .any(|m| m.content.contains("handoff from A")),
-            "B's woken turn must carry the typed peer message"
-        );
-        assert!(
-            inputs[3]
-                .messages
-                .iter()
-                .any(|m| m.content.contains("now follow up")),
-            "B's woken turn must carry the waking message too"
-        );
+        let input_count = inputs.len();
+        let carried_peer = inputs[3]
+            .messages
+            .iter()
+            .any(|message| message.content.contains("handoff from A"));
+        let carried_follow_up = inputs[3]
+            .messages
+            .iter()
+            .any(|message| message.content.contains("now follow up"));
         drop(inputs);
 
         agent.running_subagents.close(&sid_a);
         agent.running_subagents.close(&sid_b);
+        assert!(
+            result.contains("queued"),
+            "idle message is durable: {result}"
+        );
+        assert_eq!(pending, 0);
+        assert_eq!(input_count, 4, "B turn 1 + A turn 1 + A turn 2 + B turn 2");
+        assert!(
+            carried_peer,
+            "B's woken turn carries the typed peer message"
+        );
+        assert!(
+            carried_follow_up,
+            "B's woken turn carries the waking message"
+        );
     }
 }
 
@@ -4688,7 +4703,7 @@ mod swarm_ask_tests {
         );
         hub.ack(&member, &reply).unwrap();
 
-        // ...the ask record is resolved... 
+        // ...the ask record is resolved...
         let ask = store
             .get_ask(&request_id.parse::<CoordinatorRequestId>().unwrap())
             .unwrap()
@@ -4696,19 +4711,16 @@ mod swarm_ask_tests {
         assert_eq!(ask.status, AskStatus::Answered);
         assert_eq!(ask.answer.as_deref(), Some("use the streaming API"));
 
-        // ...and the member's turn resumed and completed with its report.
-        let rx = agent
-            .tool_injection_rx
-            .as_mut()
-            .expect("tool injection channel");
-        let notif = tokio::time::timeout(Duration::from_secs(15), rx.recv())
-            .await
-            .expect("member completion notification arrives")
-            .expect("channel open");
-        assert!(notif.contains("used the chosen API"), "got: {notif}");
-        assert_eq!(provider.inputs.lock().unwrap().len(), 2);
-
+        // ...and the member's turn resumed and completed with one typed report.
+        wait_for_pending(&hub, &coordinator_sid, 1).await;
+        let completion = hub.claim_next(&coordinator_sid).unwrap().unwrap();
+        let completion_kind = completion.event().kind.clone();
+        let completion_body = completion.event().body.clone();
+        hub.ack(&coordinator_sid, &completion).unwrap();
         agent.running_subagents.close(&sid);
+        assert_eq!(completion_kind, AgentEventKind::Completion);
+        assert_eq!(completion_body, "used the chosen API");
+        assert_eq!(provider.inputs.lock().unwrap().len(), 2);
     }
 
     /// Two members asking simultaneously produce two individual questions and
@@ -4831,17 +4843,14 @@ mod swarm_ask_tests {
         hub.ack(&member, &reply).unwrap();
 
         // The member unblocked and finished on the user's decision.
-        let rx = agent
-            .tool_injection_rx
-            .as_mut()
-            .expect("tool injection channel");
-        let notif = tokio::time::timeout(Duration::from_secs(15), rx.recv())
-            .await
-            .expect("member completion notification arrives")
-            .expect("channel open");
-        assert!(notif.contains("kept the table"), "got: {notif}");
-
+        wait_for_pending(&hub, &coordinator_id, 1).await;
+        let completion = hub.claim_next(&coordinator_id).unwrap().unwrap();
+        let completion_kind = completion.event().kind.clone();
+        let completion_body = completion.event().body.clone();
+        hub.ack(&coordinator_id, &completion).unwrap();
         agent.running_subagents.close(&sid);
+        assert_eq!(completion_kind, AgentEventKind::Completion);
+        assert_eq!(completion_body, "kept the table as instructed");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4919,21 +4928,15 @@ mod swarm_ask_tests {
             assert!(result.contains("answered"), "{result}");
         }
 
-        // Both members resume and complete.
-        let rx = agent
-            .tool_injection_rx
-            .as_mut()
-            .expect("tool injection channel");
+        // Both members resume and complete with independent typed reports.
+        wait_for_pending(&hub, &coordinator_sid, 2).await;
         let mut reports = Vec::new();
         for _ in 0..2 {
-            let notif = tokio::time::timeout(Duration::from_secs(15), rx.recv())
-                .await
-                .expect("member completion notification arrives")
-                .expect("channel open");
-            reports.push(notif);
+            let completion = hub.claim_next(&coordinator_sid).unwrap().unwrap();
+            assert_eq!(completion.event().kind, AgentEventKind::Completion);
+            reports.push(completion.event().body.clone());
+            hub.ack(&coordinator_sid, &completion).unwrap();
         }
-        assert!(reports.iter().any(|n| n.contains("report one")));
-        assert!(reports.iter().any(|n| n.contains("report two")));
 
         let store = SwarmStore::new(runtime.path()).unwrap();
         for (request_id, body) in &requests {
@@ -4951,6 +4954,8 @@ mod swarm_ask_tests {
         for sid in sids {
             agent.running_subagents.close(&sid);
         }
+        assert!(reports.iter().any(|n| n.contains("report one")));
+        assert!(reports.iter().any(|n| n.contains("report two")));
     }
 
     /// An answer for another swarm/member, or an unknown request, is rejected;
@@ -5323,19 +5328,13 @@ mod swarm_lifecycle_tests {
     }
 
     async fn wait_for_completion_notification(agent: &mut Agent) {
-        let rx = agent
-            .tool_injection_rx
-            .as_mut()
-            .expect("tool injection channel");
-        loop {
-            let msg = tokio::time::timeout(Duration::from_secs(15), rx.recv())
-                .await
-                .expect("member completion notification arrives")
-                .expect("channel open");
-            if msg.contains("completed]") {
-                return;
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while agent.running_subagents.has_running() {
+                tokio::task::yield_now().await;
             }
-        }
+        })
+        .await
+        .expect("member reaches a non-running state");
     }
 
     /// Close during a provider stream: the lifetime cancel aborts the call
@@ -5484,22 +5483,34 @@ mod swarm_lifecycle_tests {
                 "message": "new direction, keep going",
             }))
             .await;
-        assert!(result.contains("delivered"), "retask wakes: {result}");
-        wait_for_completion_notification(&mut agent).await;
-        assert_eq!(
-            agent.running_subagents.status(&sid),
-            Some(crate::swarm_registry::MemberStatus::Idle)
-        );
+        agent
+            .running_subagents
+            .get_host_tx(&sid)
+            .expect("the local host owns the paused member")
+            .send(HostMessage::MailboxWake)
+            .expect("the targeted supervisor wake reaches the member");
+        tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if stalling.calls.load(std::sync::atomic::Ordering::SeqCst) >= 2
+                    && agent.running_subagents.status(&sid)
+                        == Some(crate::swarm_registry::MemberStatus::Idle)
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the host wake starts and completes a fresh turn");
         let record = store.get_member(&member).unwrap().expect("member record");
-        assert_eq!(record.state, AgentLifecycleStatus::Idle);
-        assert!(
-            record.transition_history.iter().any(|t| {
-                t.from.as_ref() == Some(&AgentLifecycleStatus::Running)
-                    && t.to == AgentLifecycleStatus::Paused
-            }),
-            "the persisted history records the pause"
-        );
+        let recorded_pause = record.transition_history.iter().any(|t| {
+            t.from.as_ref() == Some(&AgentLifecycleStatus::Running)
+                && t.to == AgentLifecycleStatus::Paused
+        });
         agent.running_subagents.close(&sid);
+        assert!(result.contains("queued"), "retask is durable: {result}");
+        assert_eq!(record.state, AgentLifecycleStatus::Idle);
+        assert!(recorded_pause, "the persisted history records the pause");
     }
 
     /// Double close is safe: the second call reports the member is gone.
@@ -6123,19 +6134,13 @@ mod swarm_scope_tests {
     }
 
     async fn wait_for_completion_notification(agent: &mut Agent) {
-        let rx = agent
-            .tool_injection_rx
-            .as_mut()
-            .expect("tool injection channel");
-        loop {
-            let msg = tokio::time::timeout(Duration::from_secs(15), rx.recv())
-                .await
-                .expect("member completion notification arrives")
-                .expect("channel open");
-            if msg.contains("completed]") {
-                return;
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while agent.running_subagents.has_running() {
+                tokio::task::yield_now().await;
             }
-        }
+        })
+        .await
+        .expect("member reaches a non-running state");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -6388,7 +6393,7 @@ mod swarm_scope_tests {
         let _blazer_home = blazer_home_guard();
 
         let provider = provider_for(1);
-        let (mut agent, _hub, _coordinator_sid) =
+        let (mut agent, hub, _coordinator_sid) =
             coordinator(sessions.path(), runtime.path(), provider.clone());
         let _members = members_guard(&agent);
         let (swarm_a, sids) = spawn_batch(&mut agent, &["member of A"]).await;
@@ -6416,11 +6421,17 @@ mod swarm_scope_tests {
                 "swarm_id": swarm_a.to_string(),
             }))
             .await;
-        assert!(
-            right.contains("delivered"),
-            "right swarm scope works: {right}"
-        );
-        wait_for_completion_notification(&mut agent).await;
+        let target: AgentSessionId = sids[0].parse().unwrap();
+        let claim = hub
+            .claim_next(&target)
+            .unwrap()
+            .expect("typed scoped message");
+        let delivered_kind = claim.event().kind.clone();
+        let delivered_body = claim.event().body.clone();
+        hub.ack(&target, &claim).unwrap();
+        assert!(right.contains("queued"), "right swarm scope works: {right}");
+        assert_eq!(delivered_kind, AgentEventKind::Message);
+        assert_eq!(delivered_body, "hello");
         agent.running_subagents.close(&sids[0]);
     }
 

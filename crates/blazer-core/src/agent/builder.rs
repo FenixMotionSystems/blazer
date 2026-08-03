@@ -25,7 +25,7 @@ use crate::{AgentDefinition, GenerationConfig, UserAgentGenerationConfig};
 
 use super::helpers::build_profile_listing;
 use super::types::*;
-use super::Agent;
+use super::{Agent, BackgroundAgentEvent};
 
 pub struct AgentBuilder {
     config: AgentConfig,
@@ -47,7 +47,6 @@ pub struct AgentBuilder {
     mcp_summary_hint: Option<String>,
     is_subagent: bool,
     coordinator_session_id: Option<String>,
-    coordinator_injection_tx: Option<mpsc::UnboundedSender<String>>,
     peer_registry: Option<std::sync::Arc<crate::swarm_registry::SwarmRegistry>>,
     agent_definition: Option<AgentDefinition>,
     host_rx: Option<mpsc::UnboundedReceiver<HostMessage>>,
@@ -90,7 +89,6 @@ impl AgentBuilder {
             mcp_summary_hint: None,
             is_subagent: false,
             coordinator_session_id: None,
-            coordinator_injection_tx: None,
             peer_registry: None,
             agent_definition: None,
             host_rx: None,
@@ -386,14 +384,6 @@ impl AgentBuilder {
         self
     }
 
-    /// Sender into the coordinator's injection channel — the same channel the
-    /// member-completion monitor uses to deliver results. Pass the
-    /// coordinator's own `parent_injection_tx` clone here.
-    pub fn coordinator_injection_tx(mut self, tx: Option<mpsc::UnboundedSender<String>>) -> Self {
-        self.coordinator_injection_tx = tx;
-        self
-    }
-
     /// Share the coordinator's member registry so this member can reach its
     /// SIBLINGS. Peer resolution only — see `Agent::peer_registry` for why it is
     /// kept separate from `running_subagents`.
@@ -452,7 +442,6 @@ impl AgentBuilder {
             mcp_summary_hint,
             is_subagent,
             coordinator_session_id,
-            coordinator_injection_tx,
             peer_registry,
             agent_definition,
             host_rx,
@@ -497,7 +486,7 @@ impl AgentBuilder {
             )
         };
         std::fs::create_dir_all(&plans_dir)?;
-        let session =
+        let mut session =
             SessionStore::new_in_dir_with_project(&base_dir, &sid, workspace_dir.as_deref())?;
         // A session id that is not a UUID cannot address a mailbox, and a
         // mailbox root that will not open is a host misconfiguration. Both are
@@ -508,11 +497,19 @@ impl AgentBuilder {
                 let session_id: AgentSessionId = sid.parse().map_err(|_| {
                     anyhow::anyhow!("durable events need a UUID session id, got {sid:?}")
                 })?;
+                if !is_subagent {
+                    let store = crate::swarm_store::SwarmStore::new(&root)?;
+                    let legacy_root = crate::session::blazer_dir()
+                        .join("sessions")
+                        .join("subagent");
+                    store.migrate_legacy_subagent_sidecars(&legacy_root)?;
+                }
                 Some((MailboxHub::for_root(root)?, session_id))
             }
             None => None,
         };
         let tool_timeout = config.tool_timeout_seconds;
+        session.migrate_legacy_swarm_injections()?;
         let entries = session.load()?;
         let mut history = Vec::new();
         // Contracts this session has already read. Not part of the
@@ -526,10 +523,12 @@ impl AgentBuilder {
                     *recorded = (*recorded).max(*version);
                 }
                 SessionEntry::User { content, .. } => {
-                    history.push(ChatMessage::text(
-                        "user",
-                        crate::session::sanitize_user_content(content),
-                    ));
+                    if !crate::session::is_hidden_injected_user_content(content) {
+                        history.push(ChatMessage::text(
+                            "user",
+                            crate::session::sanitize_user_content(content),
+                        ));
+                    }
                 }
                 SessionEntry::Assistant {
                     content, thinking, ..
@@ -566,6 +565,7 @@ impl AgentBuilder {
                 | SessionEntry::Artifact { .. }
                 | SessionEntry::SessionStart { .. }
                 | SessionEntry::SessionMeta { .. }
+                | SessionEntry::Migration { .. }
                 | SessionEntry::CompactionLink { .. } => {}
             }
         }
@@ -694,22 +694,20 @@ impl AgentBuilder {
         }
 
         let system_prompt = if config.skills_enabled {
-            if let Some(skills_prompt) =
-                crate::tools::skills::build_skills_prompt_with_options(
-                    host_capabilities_manifest.as_deref(),
-                    &crate::tools::skills::SkillDiscoveryOptions {
-                        claude_code_skills: config.claude_code_skills_enabled,
-                        builtin_customize: config.builtin_customize_skill,
-                        // Only a session already coordinating carries the
-                        // line. `swarm_spawn` is offered in ordinary modes too
-                        // (behind user approval), and putting the contract in
-                        // every prompt to cover that costs every session for
-                        // the few that spawn — the refusal names the skill, and
-                        // reading it is never gated.
-                        swarm_tools: permission_mode == PermissionMode::Swarm,
-                    },
-                )
-            {
+            if let Some(skills_prompt) = crate::tools::skills::build_skills_prompt_with_options(
+                host_capabilities_manifest.as_deref(),
+                &crate::tools::skills::SkillDiscoveryOptions {
+                    claude_code_skills: config.claude_code_skills_enabled,
+                    builtin_customize: config.builtin_customize_skill,
+                    // Only a session already coordinating carries the
+                    // line. `swarm_spawn` is offered in ordinary modes too
+                    // (behind user approval), and putting the contract in
+                    // every prompt to cover that costs every session for
+                    // the few that spawn — the refusal names the skill, and
+                    // reading it is never gated.
+                    swarm_tools: permission_mode == PermissionMode::Swarm,
+                },
+            ) {
                 format!("{}\n\n{}", system_prompt, skills_prompt)
             } else {
                 system_prompt
@@ -749,7 +747,8 @@ impl AgentBuilder {
         // Create internal channel for tool-generated notifications (background task completions).
         // The builder's external injection_tx (if any) is kept separate for other use cases.
         let (tool_tx, tool_rx) = mpsc::unbounded_channel::<String>();
-        let parent_injection_tx = tool_tx.clone();
+        let (background_event_tx, background_event_rx) =
+            mpsc::unbounded_channel::<BackgroundAgentEvent>();
 
         // Four-layer merge: builtin → user defaults → user per-type → profile override
         let generation = {
@@ -834,12 +833,12 @@ impl AgentBuilder {
             turn_aborted_by_lifetime: false,
             injection_rx,
             tool_injection_rx: Some(tool_rx),
+            background_event_tx,
+            background_event_rx,
             files_read_this_session: std::collections::HashSet::new(),
             oracle_call_count: 0,
             rewind_store: crate::tools::rewind::RewindStore::new(),
-            parent_injection_tx: Some(parent_injection_tx),
             coordinator_session_id,
-            coordinator_injection_tx,
             peer_registry,
             // Member registry: scoped to the COORDINATOR session (stable across
             // turns) for top-level agents, so live members stay reachable after

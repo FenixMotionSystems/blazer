@@ -129,6 +129,60 @@ impl MemberHandle {
             Some("stopped by hand".into()),
         );
     }
+
+    /// Persist a recoverable process stop. Active work becomes `Paused`;
+    /// already idle/paused/waiting and terminal states keep their meaning.
+    /// The live ownership lease is released when it belongs to this process.
+    fn record_application_shutdown(&self) {
+        let Some(root) = self.runtime_root.as_ref() else {
+            return;
+        };
+        let Ok(member_id) = self.session_id.parse::<AgentSessionId>() else {
+            return;
+        };
+        let Ok(store) = SwarmStore::new(root) else {
+            return;
+        };
+        if let Ok(Some(mut record)) = store.get_member(&member_id) {
+            use crate::swarm_event::AgentLifecycleStatus as S;
+            let next = match &record.state {
+                S::Spawning | S::Running => Some(S::Paused),
+                S::Closing => Some(S::Closed),
+                S::Idle
+                | S::WaitingCoordinator
+                | S::Paused
+                | S::Closed
+                | S::ForceClosed
+                | S::Crashed
+                | S::Completed
+                | S::Failed
+                | S::Unknown(_) => None,
+            };
+            if let Some(next) = next {
+                let now = chrono::Utc::now();
+                record
+                    .transition_history
+                    .push(crate::swarm_store::LifecycleTransition {
+                        from: Some(record.state.clone()),
+                        to: next.clone(),
+                        reason: Some("application shutdown; execution can be resumed".into()),
+                        at: now,
+                    });
+                record.state = next;
+                record.last_active_at = now;
+                let _ = store.save_member(&record);
+            }
+        }
+        if let Ok(Some(lease)) = store.read_lease(&member_id) {
+            let identity = store.identity();
+            if lease.host_instance_id == identity.host_instance_id
+                && lease.pid == identity.pid
+                && lease.process_start_marker == identity.process_start_marker
+            {
+                let _ = store.release_lease(&member_id, lease.generation);
+            }
+        }
+    }
     pub fn new_swarm(
         session_id: &str,
         agent_type: &str,
@@ -154,20 +208,12 @@ impl MemberHandle {
 #[derive(Default)]
 pub struct SwarmRegistry {
     members: Mutex<HashMap<String, MemberHandle>>,
-    /// Completion notifications that could not be delivered to a live coordinator
-    /// turn (the coordinator's agent had already closed). Drained by the next
-    /// agent built for the session at run start.
-    pending_wakes: Mutex<Vec<String>>,
-    /// Members that have received queued (do-not-close) messages.
-    queued: Mutex<HashMap<String, bool>>,
 }
 
 impl SwarmRegistry {
     pub fn new() -> Self {
         Self {
             members: Mutex::new(HashMap::new()),
-            pending_wakes: Mutex::new(Vec::new()),
-            queued: Mutex::new(HashMap::new()),
         }
     }
 
@@ -224,7 +270,6 @@ impl SwarmRegistry {
         if let Some(member) = self.lock().remove(session_id) {
             member.cancel.cancel();
         }
-        self.clear_queued(session_id);
     }
 
     /// Begin a graceful close: mark the member `Closing` and hand back its
@@ -259,7 +304,6 @@ impl SwarmRegistry {
             .is_some_and(|m| m.spawn_token == spawn_token)
         {
             members.remove(session_id);
-            self.clear_queued(session_id);
             return true;
         }
         false
@@ -278,7 +322,19 @@ impl SwarmRegistry {
             member.cancel.cancel();
             member.record_force_closed();
         }
-        self.queued.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        members.len()
+    }
+
+    /// Stop every execution handle because the host process is exiting while
+    /// retaining durable teams for a future attach/resume.
+    pub fn shutdown_all(&self) -> usize {
+        // Drain first so monitors finishing because of cancellation cannot
+        // find their old generation and rewrite the state as a crash.
+        let members: Vec<MemberHandle> = self.lock().drain().map(|(_, member)| member).collect();
+        for member in &members {
+            member.record_application_shutdown();
+            member.cancel.cancel();
+        }
         members.len()
     }
 
@@ -337,30 +393,6 @@ impl SwarmRegistry {
         self.lock().values().any(|m| m.status == MemberStatus::Running)
     }
 
-    /// Park a completion notification for the next agent turn of this session.
-    /// Pushed UNCONDITIONALLY on every member completion; whichever delivery
-    /// path lands first (mid-turn injection drain, TUI-wake input, or the
-    /// run-start outbox drain) wins, and the others remove/skip the copy.
-    pub fn push_pending_wake(&self, notification: String) {
-        self.pending_wakes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .push(notification);
-    }
-
-    /// Remove one parked copy of `notification` (dedupe after mid-turn delivery).
-    pub fn remove_pending_wake(&self, notification: &str) {
-        let mut wakes = self.pending_wakes.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = wakes.iter().position(|w| w == notification) {
-            wakes.remove(pos);
-        }
-    }
-
-    /// Take every parked wake notification (leaves the outbox empty).
-    pub fn drain_pending_wakes(&self) -> Vec<String> {
-        std::mem::take(&mut *self.pending_wakes.lock().unwrap_or_else(|e| e.into_inner()))
-    }
-
     /// Resolve a member id by exact match or unique prefix.
     /// Returns the full session id on success, or an error listing candidates.
     pub fn resolve_member_id(&self, id: &str) -> Result<String, String> {
@@ -389,32 +421,6 @@ impl SwarmRegistry {
         }
     }
 
-    /// True if the member has received a queued (do-not-close) message.
-    /// The coordinator must NOT close a member with queued input.
-    pub fn has_queued(&self, session_id: &str) -> bool {
-        self.queued
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(session_id)
-            .copied()
-            .unwrap_or(false)
-    }
-
-    /// Flag a member as having queued input (do-not-close guard).
-    pub fn mark_queued(&self, session_id: &str) {
-        self.queued
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(session_id.to_string(), true);
-    }
-
-    /// Clear the queued flag (e.g. after the member processes the queued input).
-    pub fn clear_queued(&self, session_id: &str) {
-        self.queued
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(session_id);
-    }
 }
 
 /// Process-global store of per-session registries. Keyed by the COORDINATOR
@@ -447,8 +453,9 @@ pub fn discover_persisted_swarms(
     )
 }
 
-/// Close every live member across ALL session registries: cancel their tokens
-/// and empty the maps. Call this on app shutdown — swarm members / async
+/// Stop every live member across ALL session registries: cancel their tokens,
+/// empty the maps, and preserve recoverable durable state. Call this on app
+/// shutdown — swarm members / async
 /// subagents run their live-idle loop on `spawn_blocking` threads parked on the
 /// injection channel, and a multi-thread tokio runtime WAITS for those blocking
 /// threads when it drops. Without closing them first, exiting the TUI hangs
@@ -460,7 +467,10 @@ pub fn close_all_sessions() -> usize {
         return 0;
     };
     let registries = lock.lock().unwrap_or_else(|e| e.into_inner());
-    registries.values().map(|registry| registry.close_all()).sum()
+    registries
+        .values()
+        .map(|registry| registry.shutdown_all())
+        .sum()
 }
 
 /// Read-only peek: does this coordinator session currently have any RUNNING
@@ -592,11 +602,9 @@ mod tests {
         let t2 = CancellationToken::new();
         reg.insert(MemberHandle::new_swarm("a1", "investigate", "x", dummy_tx(), t1.clone(), None));
         reg.insert(MemberHandle::new_swarm("a2", "execute", "y", dummy_tx(), t2.clone(), None));
-        reg.mark_queued("a1");
         assert_eq!(reg.close_all(), 2);
         assert!(t1.is_cancelled() && t2.is_cancelled());
         assert!(reg.list().is_empty());
-        assert!(!reg.has_queued("a1"), "close_all clears queued flags");
     }
 
     #[test]
@@ -645,38 +653,6 @@ mod tests {
         assert!(reg.has_running());
         reg.mark_idle("n1");
         assert!(!reg.has_running(), "a finished subagent must NOT count as running");
-    }
-
-    #[test]
-    fn pending_wakes_roundtrip() {
-        let reg = SwarmRegistry::new();
-        assert!(reg.drain_pending_wakes().is_empty());
-        reg.push_pending_wake("wake-1".to_string());
-        reg.push_pending_wake("wake-2".to_string());
-        // Mid-turn delivery removes its parked copy (dedupe).
-        reg.remove_pending_wake("wake-1");
-        reg.remove_pending_wake("never-parked");
-        assert_eq!(reg.drain_pending_wakes(), vec!["wake-2"]);
-        assert!(reg.drain_pending_wakes().is_empty(), "drain leaves it empty");
-    }
-
-    /// Characterization: pending wakes live only in the in-memory registry.
-    /// Recreating the registry (as a new process would) loses the wake because
-    /// there is no durable mailbox or startup recovery path yet.
-    #[test]
-    fn pending_wake_is_process_local() {
-        let first_process_registry = SwarmRegistry::new();
-        first_process_registry.push_pending_wake("completion-from-member".to_string());
-
-        let new_process_registry = SwarmRegistry::new();
-        assert!(
-            new_process_registry.drain_pending_wakes().is_empty(),
-            "a recreated process has no durable copy of the pending wake"
-        );
-        assert_eq!(
-            first_process_registry.drain_pending_wakes(),
-            vec!["completion-from-member"]
-        );
     }
 
     #[test]
@@ -815,25 +791,78 @@ mod tests {
         );
     }
 
-    // ── Phase 5: messaging + has_queued ──
-
     #[test]
-    fn has_queued_true_after_queue_message() {
-        let reg = SwarmRegistry::new();
-        reg.insert(MemberHandle::new_swarm("m1", "execute", "work", dummy_tx(), CancellationToken::new(), None));
-        assert!(!reg.has_queued("m1"));
-        reg.mark_queued("m1");
-        assert!(reg.has_queued("m1"), "after queue message, has_queued must be true");
-    }
+    fn app_shutdown_pauses_active_work_and_preserves_idle_or_paused_state() {
+        use crate::swarm_store::{MemberRecord, SwarmStore, MEMBER_RECORD_SCHEMA_VERSION};
+        use tempfile::TempDir;
 
-    #[test]
-    fn has_queued_resets_on_close() {
-        let reg = SwarmRegistry::new();
-        reg.insert(MemberHandle::new_swarm("m2", "execute", "work", dummy_tx(), CancellationToken::new(), None));
-        reg.mark_queued("m2");
-        reg.close("m2");
-        // After close, member is gone — has_queued returns false (not found).
-        assert!(!reg.has_queued("m2"));
+        let root = TempDir::new().unwrap();
+        let store = SwarmStore::new(root.path()).unwrap();
+        let registry = SwarmRegistry::new();
+        let cases = [
+            (
+                crate::AgentLifecycleStatus::Running,
+                crate::AgentLifecycleStatus::Paused,
+                MemberStatus::Running,
+            ),
+            (
+                crate::AgentLifecycleStatus::Idle,
+                crate::AgentLifecycleStatus::Idle,
+                MemberStatus::Idle,
+            ),
+            (
+                crate::AgentLifecycleStatus::Paused,
+                crate::AgentLifecycleStatus::Paused,
+                MemberStatus::Paused,
+            ),
+        ];
+        let mut members = Vec::new();
+        for (persisted, expected, live) in cases {
+            let member_id = crate::AgentSessionId::new();
+            store
+                .save_member(&MemberRecord {
+                    schema_version: MEMBER_RECORD_SCHEMA_VERSION,
+                    session_id: member_id.clone(),
+                    swarm_id: None,
+                    original_swarm_id: None,
+                    coordinator_session_id: None,
+                    original_coordinator_session_id: None,
+                    state: persisted,
+                    objective: "survive restart".into(),
+                    last_report: None,
+                    last_error: None,
+                    launch: crate::swarm_store::AgentLaunchSpec::default(),
+                    created_at: chrono::Utc::now(),
+                    last_active_at: chrono::Utc::now(),
+                    resume_count: 0,
+                    transition_history: Vec::new(),
+                })
+                .unwrap();
+            let token = CancellationToken::new();
+            registry.insert(
+                MemberHandle::new_swarm(
+                    member_id.as_str(),
+                    "execute",
+                    "survive restart",
+                    dummy_tx(),
+                    token.clone(),
+                    None,
+                )
+                .with_runtime_root(root.path()),
+            );
+            registry.set_status(member_id.as_str(), live);
+            members.push((member_id, expected, token));
+        }
+
+        assert_eq!(registry.shutdown_all(), 3);
+        assert!(registry.list().is_empty());
+        for (member_id, expected, token) in members {
+            assert!(token.is_cancelled());
+            assert_eq!(
+                store.get_member(&member_id).unwrap().unwrap().state,
+                expected
+            );
+        }
     }
 
     // ── Phase 3 small fix: unique-prefix id resolution ──
