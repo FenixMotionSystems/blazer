@@ -1,46 +1,9 @@
-use blazer_core::{AgentEventEnvelope, AgentSessionId, MailboxWake, WakePolicy};
+pub(crate) use blazer_client::swarm_wake::TargetedWakeQueue;
+use blazer_core::{AgentEventEnvelope, AgentSessionId, WakePolicy};
 use chrono::Utc;
-use std::collections::{HashSet, VecDeque};
+use std::collections::HashSet;
 
 use super::App;
-
-/// Coalesced, session-addressed wake hints for the local TUI host.
-///
-/// The queue intentionally stores no event payload. The durable mailbox is
-/// authoritative; this only remembers which exact session should inspect it.
-#[derive(Default)]
-pub(crate) struct TargetedWakeQueue {
-    queued: HashSet<AgentSessionId>,
-    order: VecDeque<AgentSessionId>,
-}
-
-impl TargetedWakeQueue {
-    pub(crate) fn schedule(&mut self, wake: MailboxWake) -> bool {
-        if matches!(wake.wake_policy, WakePolicy::NeverWake) {
-            return false;
-        }
-        self.schedule_session(wake.target_session_id)
-    }
-
-    pub(crate) fn schedule_session(&mut self, session_id: AgentSessionId) -> bool {
-        if !self.queued.insert(session_id.clone()) {
-            return false;
-        }
-        self.order.push_back(session_id);
-        true
-    }
-
-    pub(crate) fn pop(&mut self) -> Option<AgentSessionId> {
-        let session_id = self.order.pop_front()?;
-        self.queued.remove(&session_id);
-        Some(session_id)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn len(&self) -> usize {
-        self.order.len()
-    }
-}
 
 impl App {
     /// Resolve either the TUI panel key or the canonical persisted Agent id to
