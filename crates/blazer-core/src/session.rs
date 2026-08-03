@@ -35,6 +35,14 @@ pub enum SessionEntry {
         content: String,
         ts: String,
     },
+    /// A versioned contract this session has read. Persisted because the
+    /// `Agent` object is rebuilt for every turn, and a coordinator that had to
+    /// re-read the swarm contract on each one would be paying for it forever.
+    SkillLoaded {
+        name: String,
+        version: u32,
+        ts: String,
+    },
     /// Canonical persisted representation of swarm/runtime activity. This is
     /// intentionally distinct from a user message even when model transport
     /// later projects it through a user-role message.
@@ -1700,6 +1708,8 @@ fn protocol_session_from_entries(
 
     for entry in entries {
         match entry {
+            // Bookkeeping, not a message: nothing to show a client.
+            SessionEntry::SkillLoaded { .. } => {}
             SessionEntry::SessionStart {
                 project_dir: session_project_dir,
                 ts,

@@ -30,6 +30,8 @@ pub fn session_entries_to_context_pairs(entries: &[SessionEntry]) -> Vec<(String
     entries
         .iter()
         .flat_map(|entry| match entry {
+            // Not conversation: it costs no context and must not be counted.
+            SessionEntry::SkillLoaded { .. } => vec![],
             SessionEntry::User { content, .. } => vec![("user".to_string(), content.clone())],
             SessionEntry::Assistant { content, .. } => {
                 vec![("assistant".to_string(), content.clone())]

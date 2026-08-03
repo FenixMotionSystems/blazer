@@ -1085,6 +1085,9 @@ impl ToolExecutor {
                     &skills::SkillDiscoveryOptions {
                         claude_code_skills: self.claude_code_skills,
                         builtin_customize: self.builtin_customize_skill,
+                        // Reading is never gated: a coordinator refused for not
+                        // having read the contract has to be able to reach it.
+                        swarm_tools: true,
                     },
                 )
                 .await

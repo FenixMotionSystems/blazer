@@ -915,6 +915,15 @@ impl Agent {
                             if !self.skills_used_this_turn.iter().any(|s| s == n) {
                                 self.skills_used_this_turn.push(n.to_string());
                             }
+                            // Reading the contract is what opens the gate, and
+                            // it is recorded in the session so the next turn's
+                            // freshly built `Agent` still knows.
+                            if n == crate::tools::skills::SWARM_COORDINATOR_SKILL_NAME {
+                                self.record_skill_loaded(
+                                    n,
+                                    crate::tools::skills::SWARM_COORDINATOR_SKILL_VERSION,
+                                );
+                            }
                         }
                     }
 
@@ -1262,7 +1271,13 @@ impl Agent {
                     } else if tool_type == ToolType::SubAgentResume {
                         self.handle_sub_agent_resume(&call.arguments).await
                     } else if tool_type == ToolType::SwarmSpawn {
-                        self.handle_swarm_spawn(&call.arguments).await
+                        // The gate: a coordinator meets the contract before it
+                        // has a team, not after its first mistake with one.
+                        if self.swarm_contract_loaded() {
+                            self.handle_swarm_spawn(&call.arguments).await
+                        } else {
+                            Self::swarm_contract_refusal("swarm_spawn")
+                        }
                     } else if tool_type == ToolType::SwarmAdd {
                         self.handle_swarm_add(&call.arguments).await
                     } else if tool_type == ToolType::SwarmMessage {
@@ -1281,6 +1296,15 @@ impl Agent {
                         self.handle_swarm_move(&call.arguments).await
                     } else if tool_type == ToolType::SwarmMerge {
                         self.handle_swarm_merge(&call.arguments).await
+                    } else if tool_type == ToolType::SwitchMode
+                        && call
+                            .arguments
+                            .get("mode")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|mode| mode.trim().eq_ignore_ascii_case("swarm"))
+                        && !self.swarm_contract_loaded()
+                    {
+                        Self::swarm_contract_refusal("switch_mode")
                     } else if tool_type == ToolType::SwitchMode {
                         self.handle_switch_mode(&call.arguments).await
                     } else if tool_type == ToolType::ActivateGoal {
@@ -5804,6 +5828,167 @@ mod swarm_lifecycle_tests {
 // persisted identities; listing is store-backed; close(all) is scoped; moves
 // and merges are explicit, audited, and never leave a member in two teams.
 // =============================================================================
+#[cfg(test)]
+mod swarm_skill_gate_tests {
+    use super::*;
+    use crate::agent::run_loop::native_loop_tests::ScriptedProvider;
+    use crate::test_support::blazer_home_guard;
+    use crate::tools::skills::{SWARM_COORDINATOR_SKILL_NAME, SWARM_COORDINATOR_SKILL_VERSION};
+
+    fn coordinator_with(
+        sessions: &std::path::Path,
+        session_id: &str,
+        scripts: Vec<Vec<StreamEvent>>,
+    ) -> Agent {
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        AgentBuilder::new()
+            .main_provider(Arc::new(ScriptedProvider::new(scripts)))
+            .session_store_dir(sessions.to_path_buf())
+            .session_id(session_id.to_string())
+            .workspace_dir(sessions.to_path_buf())
+            .permission_mode(PermissionMode::Swarm)
+            .build(event_tx)
+            .expect("coordinator builds")
+    }
+
+    /// The gate exists so a coordinator meets the contract BEFORE it has a
+    /// team — what a completion is, what closing does, why a member should not
+    /// announce it finished. Learning those from its own mistakes costs a real
+    /// swarm's worth of tokens.
+    ///
+    /// The refusal has to be instructional and change nothing: the model is
+    /// one tool call away from proceeding.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn spawning_without_the_contract_is_refused_with_the_way_forward() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+        let agent = coordinator_with(sessions.path(), "gate-refuses", vec![]);
+
+        assert!(!agent.swarm_contract_loaded());
+        let refusal = Agent::swarm_contract_refusal("swarm_spawn");
+        assert!(refusal.contains(SWARM_COORDINATOR_SKILL_NAME), "{refusal}");
+        assert!(
+            refusal.contains("skill_read"),
+            "names the way to fix it: {refusal}"
+        );
+        assert!(
+            refusal.contains("Nothing was spawned"),
+            "says nothing happened: {refusal}"
+        );
+    }
+
+    /// Reading it opens the gate, and the fact survives the `Agent` being
+    /// rebuilt — which happens every single turn, so a coordinator that forgot
+    /// would re-read the contract forever.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reading_the_contract_opens_the_gate_and_outlives_the_agent() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+        let mut agent = coordinator_with(sessions.path(), "gate-persists", vec![]);
+
+        agent.record_skill_loaded(
+            SWARM_COORDINATOR_SKILL_NAME,
+            SWARM_COORDINATOR_SKILL_VERSION,
+        );
+        assert!(agent.swarm_contract_loaded());
+        drop(agent);
+
+        let next_turn = coordinator_with(sessions.path(), "gate-persists", vec![]);
+        assert!(
+            next_turn.swarm_contract_loaded(),
+            "the contract was recorded in the session, not just in memory"
+        );
+    }
+
+    /// An incompatible contract change asks for one re-read rather than
+    /// silently holding a coordinator to a version it never saw.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_older_recorded_version_does_not_satisfy_the_gate() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+        let mut agent = coordinator_with(sessions.path(), "gate-version", vec![]);
+
+        agent.record_skill_loaded(
+            SWARM_COORDINATOR_SKILL_NAME,
+            SWARM_COORDINATOR_SKILL_VERSION.saturating_sub(1),
+        );
+        assert!(
+            !agent.swarm_contract_loaded(),
+            "a stale version must not pass the gate"
+        );
+
+        agent.record_skill_loaded(
+            SWARM_COORDINATOR_SKILL_NAME,
+            SWARM_COORDINATOR_SKILL_VERSION,
+        );
+        assert!(agent.swarm_contract_loaded());
+    }
+
+    /// A session that never touches a swarm is not affected: no gate, and the
+    /// contract does not take a line in its prompt either.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_non_swarm_session_never_meets_the_gate() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let agent = AgentBuilder::new()
+            .main_provider(Arc::new(ScriptedProvider::new(vec![])))
+            .session_store_dir(sessions.path().to_path_buf())
+            .session_id("no-swarm-here".to_string())
+            .workspace_dir(sessions.path().to_path_buf())
+            .permission_mode(PermissionMode::Default)
+            .build(event_tx)
+            .expect("an ordinary agent builds");
+
+        // An ordinary session CAN spawn — the tool is offered outside swarm
+        // mode too, behind user approval — so the gate is not "swarm mode
+        // only". What must hold is that a session which never calls a swarm
+        // tool pays nothing: no error, and no contract in its prompt.
+        assert!(
+            !agent.swarm_contract_loaded(),
+            "nothing forced it to read a contract it has no use for"
+        );
+        assert!(
+            !agent.system_prompt.contains(SWARM_COORDINATOR_SKILL_NAME),
+            "and the contract does not take a line in an ordinary prompt"
+        );
+        assert!(
+            agent.prompt_tools.contains(&ToolType::ReadFile),
+            "its own tools are untouched"
+        );
+    }
+
+    /// The contract itself must be servable — a coordinator refused for not
+    /// having read it has to be able to reach it, whatever skills the host has
+    /// on disk.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_contract_is_always_readable() {
+        let read = crate::tools::skills::skill_read_with_options(
+            &serde_json::json!({ "name": SWARM_COORDINATOR_SKILL_NAME }),
+            None,
+            &crate::tools::skills::SkillDiscoveryOptions {
+                claude_code_skills: false,
+                builtin_customize: false,
+                swarm_tools: true,
+            },
+        )
+        .await
+        .expect("the built-in contract is served");
+
+        let parsed: serde_json::Value = serde_json::from_str(&read).expect("json");
+        assert_eq!(parsed["version"], SWARM_COORDINATOR_SKILL_VERSION);
+        let body = parsed["body"].as_str().expect("a body");
+        for topic in [
+            "final response",
+            "swarm_ask_coordinator",
+            "swarm_pause",
+            "swarm_close",
+        ] {
+            assert!(body.contains(topic), "the contract covers {topic}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod swarm_scope_tests {
     use super::*;

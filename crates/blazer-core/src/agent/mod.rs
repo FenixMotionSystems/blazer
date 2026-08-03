@@ -81,6 +81,10 @@ pub struct Agent {
     // Communication with host (TUI / server WS handler)
     event_tx: mpsc::Sender<AgentMessage>,
     host_rx: Option<mpsc::UnboundedReceiver<HostMessage>>,
+    /// Versioned contracts this session has read, rebuilt from its log. The
+    /// `Agent` is reconstructed for every turn, so this cannot live only in
+    /// memory or a coordinator would re-read the swarm contract forever.
+    loaded_skills: std::collections::HashMap<String, u32>,
     pending_user_response: Option<String>,
 
     // Conversation & session persistence
@@ -2058,6 +2062,45 @@ impl Agent {
             agent_type,
         )?;
         Ok((profile.system_prompt.clone(), profile.max_iterations, mode))
+    }
+
+    /// Whether this session has read the current swarm contract.
+    fn swarm_contract_loaded(&self) -> bool {
+        self.loaded_skills
+            .get(crate::tools::skills::SWARM_COORDINATOR_SKILL_NAME)
+            .is_some_and(|version| {
+                *version >= crate::tools::skills::SWARM_COORDINATOR_SKILL_VERSION
+            })
+    }
+
+    /// The refusal a gated swarm call gets when the contract has not been read.
+    ///
+    /// Instructional and non-destructive on purpose: the model is one tool call
+    /// away from being able to proceed, and the point of the gate is that it
+    /// arrives at the swarm knowing what a completion is, what closing does and
+    /// why a member should not announce it is finished. A coordinator that
+    /// learns those from its own mistakes learns them expensively.
+    fn swarm_contract_refusal(tool: &str) -> String {
+        format!(
+            "{tool}: read the `{name}` skill first — `skill_read` with name \"{name}\". \
+             It is short, and it covers how members are woken, what counts as delivery, \
+             and what pause and close each do. Nothing was spawned or changed.",
+            name = crate::tools::skills::SWARM_COORDINATOR_SKILL_NAME
+        )
+    }
+
+    /// Record a contract this session has read, in memory and in its log.
+    pub(crate) fn record_skill_loaded(&mut self, name: &str, version: u32) {
+        let recorded = self
+            .loaded_skills
+            .entry(name.to_string())
+            .or_insert(version);
+        *recorded = (*recorded).max(version);
+        let _ = self.append_session_entry(&SessionEntry::SkillLoaded {
+            name: name.to_string(),
+            version,
+            ts: now_ts(),
+        });
     }
 
     /// The permission mode a spawned child runs under, given its agent type

@@ -515,8 +515,16 @@ impl AgentBuilder {
         let tool_timeout = config.tool_timeout_seconds;
         let entries = session.load()?;
         let mut history = Vec::new();
+        // Contracts this session has already read. Not part of the
+        // conversation — a fact about the session that outlives the `Agent`.
+        let mut loaded_skills: std::collections::HashMap<String, u32> =
+            std::collections::HashMap::new();
         for entry in &entries {
             match entry {
+                SessionEntry::SkillLoaded { name, version, .. } => {
+                    let recorded = loaded_skills.entry(name.clone()).or_insert(*version);
+                    *recorded = (*recorded).max(*version);
+                }
                 SessionEntry::User { content, .. } => {
                     history.push(ChatMessage::text(
                         "user",
@@ -692,6 +700,13 @@ impl AgentBuilder {
                     &crate::tools::skills::SkillDiscoveryOptions {
                         claude_code_skills: config.claude_code_skills_enabled,
                         builtin_customize: config.builtin_customize_skill,
+                        // Only a session already coordinating carries the
+                        // line. `swarm_spawn` is offered in ordinary modes too
+                        // (behind user approval), and putting the contract in
+                        // every prompt to cover that costs every session for
+                        // the few that spawn — the refusal names the skill, and
+                        // reading it is never gated.
+                        swarm_tools: permission_mode == PermissionMode::Swarm,
                     },
                 )
             {
@@ -793,6 +808,7 @@ impl AgentBuilder {
             host_rx,
             pending_user_response: None,
             history,
+            loaded_skills,
             system_prompt,
             tool_runtime_hint,
             prompt_tools,

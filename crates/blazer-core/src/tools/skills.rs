@@ -261,6 +261,19 @@ pub async fn skill_read_with_options(
     // Built-in fallback: only when no disk skill (workspace/global/claude)
     // claimed the name — a user skill with the same name always wins.
     let Some(dir) = dir else {
+        // Always available, unlike `customize-blazer`: the swarm tools are
+        // gated on having read it, so a host that could not serve it would
+        // gate a coordinator out of a contract it has no way to reach.
+        if name == SWARM_COORDINATOR_SKILL_NAME {
+            return Ok(serde_json::json!({
+                "skill": name,
+                "version": SWARM_COORDINATOR_SKILL_VERSION,
+                "body": swarm_coordinator_skill_body(),
+                "files": Vec::<String>::new(),
+                "location": BUILTIN_SKILL_LOCATION,
+            })
+            .to_string());
+        }
         if opts.builtin_customize && name == CUSTOMIZE_BLAZER_SKILL_NAME {
             return Ok(serde_json::json!({
                 "skill": name,
@@ -503,6 +516,88 @@ fn read_skills_from_dir(base: &Path) -> Result<Vec<(String, String)>> {
 /// vaccine for blazer's own config schemas (the model invents
 /// blazer-server.toml fields otherwise). TUI-only by default — the server
 /// leaves `SkillDiscoveryOptions::builtin_customize` off.
+/// The swarm operating contract. Fixed and versioned on purpose: it is the
+/// agreement a coordinator is held to, not a note it may rewrite about itself.
+pub const SWARM_COORDINATOR_SKILL_NAME: &str = "swarm-coordinator";
+
+/// Bumped only when the contract changes in a way a coordinator that read the
+/// previous version would get wrong. A session that recorded an older version
+/// is asked to read it again; a session that recorded this one is not.
+pub const SWARM_COORDINATOR_SKILL_VERSION: u32 = 1;
+
+/// One line, because it competes for attention with every other skill in the
+/// index and its whole job is to be read before the first swarm call.
+pub const SWARM_COORDINATOR_SKILL_SUMMARY: &str =
+    "If you are going to run a swarm, read this first: how members are woken, \
+     what counts as delivery, and what closing does.";
+
+pub fn swarm_coordinator_skill_body() -> String {
+    format!(
+        r#"# Running a swarm
+
+Version {SWARM_COORDINATOR_SKILL_VERSION}. Read this before spawning a team.
+
+## A member's final response IS the delivery
+
+When a member finishes its turn, its last assistant message is delivered to
+you automatically, as one typed completion. You do not need to ask for it and
+the member must not announce it.
+
+`swarm_message` is for something you need BEFORE it finishes: a question, a
+blocker, a finding a sibling needs now. A member that sends "I'm done" and
+then finishes has told you twice, and the second one is the real one.
+
+## Members stay alive until you close them
+
+A member that finishes a turn goes idle. It keeps its session, its history and
+its mailbox, and a later message wakes it into a fresh turn. It is not gone,
+and re-tasking it is cheaper than spawning a replacement.
+
+## What each verb does
+
+- `swarm_message` — delivered at the recipient's next safe boundary. If it is
+  idle, this starts a turn; if it is mid-tool, it arrives when that tool ends.
+  It never interrupts.
+- `delivery: reminder` — same, but never wakes an idle member. Context, not an
+  instruction.
+- `delivery: steer` — cuts the member's current model call and restarts its
+  turn with your text. Use it to redirect work that is going wrong, not to
+  pass along information.
+- `swarm_pause` — interrupts the current turn. The member stays a member and a
+  later message starts a fresh turn.
+- `swarm_close` — ends the member. Its work stops, its record stays listable
+  and resumable. Closing a team closes that team only.
+
+Cancellation is cooperative: a member inside a long tool stops when that tool
+returns. It takes no further turns, but do not assume its workspace is quiet
+the instant you close it.
+
+## When a member is stuck
+
+It cannot ask the user, spawn its own crew, or call the oracle — those are
+yours. A member that needs one of them will tell you through
+`swarm_ask_coordinator`, and it waits without spending tokens until you
+answer. Answer it, put the question to the user with `ask_user`, or run the
+tool yourself and reply with the result.
+
+## Who you are talking to
+
+Every event you receive names its sender, its kind, and the request it answers
+when it answers one. Two members asking at once produce two separate requests;
+reply to each by its `request_id`.
+
+## Choosing what to spawn
+
+`agent_type` picks the role and its permissions — `investigate`, `plan`,
+`explore` and `review` cannot write. `profile` picks the runtime: provider,
+model, effort, prompt. A profile may make a worker safer than its base type;
+it may not make a read-only type able to write.
+
+Spawn the cheap model for the wide work and keep the expensive one for
+judgement. That is the entire point of a team."#
+    )
+}
+
 pub const CUSTOMIZE_BLAZER_SKILL_NAME: &str = "customize-blazer";
 
 /// Single source of truth for the built-in skill's description (the
@@ -533,6 +628,10 @@ pub struct SkillDiscoveryOptions {
     /// Register the built-in `customize-blazer` skill. Default false: it is a
     /// TUI-level skill, so the server (web) leaves it off.
     pub builtin_customize: bool,
+    /// Whether this agent can start a swarm at all. Gates only the index
+    /// entry — `skill_read` always serves the contract, because a coordinator
+    /// refused for not having read it must be able to reach it.
+    pub swarm_tools: bool,
 }
 
 impl Default for SkillDiscoveryOptions {
@@ -540,6 +639,7 @@ impl Default for SkillDiscoveryOptions {
         Self {
             claude_code_skills: true,
             builtin_customize: false,
+            swarm_tools: false,
         }
     }
 }
@@ -568,6 +668,17 @@ pub fn build_skills_prompt_with_options(
     let workspace_dir = resolve_scope_dir("workspace", manifest).ok();
 
     let mut skills_map = std::collections::BTreeMap::new();
+
+    // Listed only where the swarm tools exist. A coordinator has to be able to
+    // find the contract it is gated on; a session that could not spawn a team
+    // anyway should not carry the line in its prompt. A disk skill of the same
+    // name still wins, below.
+    if opts.swarm_tools {
+        skills_map.insert(
+            SWARM_COORDINATOR_SKILL_NAME.to_string(),
+            SWARM_COORDINATOR_SKILL_SUMMARY.to_string(),
+        );
+    }
 
     if opts.builtin_customize {
         skills_map.insert(
@@ -1349,6 +1460,7 @@ mod tests {
         SkillDiscoveryOptions {
             claude_code_skills: false,
             builtin_customize,
+            swarm_tools: false,
         }
     }
 
