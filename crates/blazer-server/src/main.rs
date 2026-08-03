@@ -45,10 +45,8 @@ use tracing::{debug, error, info, warn};
 mod agentes;
 mod api_auth;
 mod auth_handlers;
-mod backend;
 mod backend_handlers;
 mod coder;
-mod config;
 mod doc_convert;
 mod file_handlers;
 mod files;
@@ -66,6 +64,8 @@ mod sessions;
 mod skills_api;
 mod sync;
 mod util;
+
+use blazer_server::{backend, config};
 
 use auth_handlers::{
     auth_login_handler, auth_me_handler, auth_refresh_handler, auth_setup_handler,

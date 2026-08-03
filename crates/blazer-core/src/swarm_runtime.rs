@@ -354,7 +354,6 @@ impl MailboxHub {
     }
 }
 
-
 /// How a child's pending `swarm_ask_coordinator` is resolved.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AskResolution {

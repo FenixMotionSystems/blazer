@@ -634,7 +634,7 @@ impl App {
                             thinking: None,
                             tools: vec![],
                             attachments: vec![],
-                            timestamp: event.created_at.into(),
+                            timestamp: event.created_at,
                         });
                     }
                 }

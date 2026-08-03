@@ -577,8 +577,7 @@ mod tests {
         // queues without interrupting, and as a message it wakes if idle.
         let (_reminder_mode, reminder_wake) =
             resolve_delivery_policy(Some("reminder"), None).unwrap();
-        let (_message_mode, message_wake) =
-            resolve_delivery_policy(Some("message"), None).unwrap();
+        let (_message_mode, message_wake) = resolve_delivery_policy(Some("message"), None).unwrap();
         let (_steer_mode, steer_wake) = resolve_delivery_policy(Some("steer"), None).unwrap();
         assert_eq!(reminder_wake, WakePolicy::NeverWake);
         assert_eq!(message_wake, WakePolicy::IfIdleStartTurn);

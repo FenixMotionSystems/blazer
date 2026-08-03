@@ -580,7 +580,6 @@ fn mark_member_crashed_unless_terminal(
 /// coordinator's mailbox and a persisted member state update, emitted BEFORE
 /// the member is marked idle.
 #[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_arguments)]
 fn spawn_member_monitor(
     mut child_rx: mpsc::Receiver<AgentMessage>,
     sid: String,
@@ -4231,7 +4230,7 @@ impl Agent {
         // only when every sender is gone (swarm_close).
         let obj = member.objective.clone();
         let _ = tokio::task::spawn_blocking(move || {
-            let _ = tokio::runtime::Handle::current().block_on(async move {
+            tokio::runtime::Handle::current().block_on(async move {
                 let _ = child.run_autonomous_loop(obj).await;
                 loop {
                     match child.wait_for_next_turn().await {

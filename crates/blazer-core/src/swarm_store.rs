@@ -1506,9 +1506,7 @@ impl SwarmStore {
         validate_session_id("coordinator_session_id", &record.coordinator_session_id)?;
         let mut record = record.clone();
         record.schema_version = ASK_RECORD_SCHEMA_VERSION;
-        let path = self
-            .asks_dir()
-            .join(format!("{}.json", record.request_id));
+        let path = self.asks_dir().join(format!("{}.json", record.request_id));
         write_json_atomic(&path, &record)?;
         Ok(())
     }
@@ -1538,15 +1536,10 @@ impl SwarmStore {
     ) -> Result<Vec<PersistedAsk>, SwarmStoreError> {
         self.ensure_layout()?;
         let mut damaged = Vec::new();
-        let mut asks: Vec<PersistedAsk> = self.read_all(
-            RecordKind::Asks,
-            ASK_RECORD_SCHEMA_VERSION,
-            &mut damaged,
-        )?;
-        asks.retain(|ask| {
-            ask.is_open() && ask.coordinator_session_id == *coordinator_session_id
-        });
-        asks.sort_by(|left, right| right.created_at.cmp(&left.created_at));
+        let mut asks: Vec<PersistedAsk> =
+            self.read_all(RecordKind::Asks, ASK_RECORD_SCHEMA_VERSION, &mut damaged)?;
+        asks.retain(|ask| ask.is_open() && ask.coordinator_session_id == *coordinator_session_id);
+        asks.sort_by_key(|ask| std::cmp::Reverse(ask.created_at));
         Ok(asks)
     }
 
@@ -2254,11 +2247,12 @@ fn validate_request_id(
     field: &'static str,
     id: &CoordinatorRequestId,
 ) -> Result<(), SwarmStoreError> {
-    let parsed = CoordinatorRequestId::from_str(id.as_str())
-        .map_err(|_| SwarmStoreError::InvalidIdentifier {
+    let parsed = CoordinatorRequestId::from_str(id.as_str()).map_err(|_| {
+        SwarmStoreError::InvalidIdentifier {
             field,
             value: id.to_string(),
-        })?;
+        }
+    })?;
     if parsed.as_str() != id.as_str() {
         return Err(SwarmStoreError::InvalidIdentifier {
             field,

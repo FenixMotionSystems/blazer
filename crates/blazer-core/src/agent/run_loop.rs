@@ -3963,7 +3963,7 @@ mod swarm_completion_delivery_tests {
         let registry = std::sync::Arc::clone(&agent.running_subagents);
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
         while std::time::Instant::now() < deadline {
-            if registry.status(&sid) == None {
+            if registry.status(&sid).is_none() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -5731,13 +5731,7 @@ mod swarm_lifecycle_tests {
         let record = store.get_member(&member).unwrap().expect("member record");
         assert_eq!(record.state, AgentLifecycleStatus::Closed);
         // Wait for the member's run task to end so the runtime drops cleanly.
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while store.get_member(&member).is_ok()
-            && std::time::Instant::now() < deadline
-        {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            break;
-        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
 
     /// A non-cooperating runtime becomes a FORCE close after the bounded grace

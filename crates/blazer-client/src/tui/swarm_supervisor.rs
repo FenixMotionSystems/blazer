@@ -3,6 +3,9 @@ use blazer_core::{AgentEventEnvelope, AgentSessionId, WakePolicy};
 use chrono::Utc;
 use std::collections::HashSet;
 
+#[cfg(test)]
+use blazer_core::MailboxWake;
+
 use super::App;
 
 impl App {

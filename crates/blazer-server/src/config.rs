@@ -571,7 +571,8 @@ impl LlmConfig {
 /// Convert a raw options table (`provider_options` / `request_options`) to the
 /// JSON map the lowerer speaks. Values that have no JSON representation
 /// (TOML datetimes) are skipped with a warning rather than failing the load.
-pub(crate) fn toml_options_to_json(
+#[doc(hidden)]
+pub fn toml_options_to_json(
     options: &BTreeMap<String, toml::Value>,
 ) -> blazer_common::provider_options::JsonMap {
     let mut out = blazer_common::provider_options::JsonMap::new();
