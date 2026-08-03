@@ -24,6 +24,7 @@ mod app_command_menu;
 mod commands;
 mod run_loop;
 mod session_handler;
+mod swarm_supervisor;
 
 pub use run_loop::run_app;
 mod app_compaction;
@@ -396,6 +397,11 @@ pub struct App {
         tokio::sync::mpsc::UnboundedReceiver<(String, blazer_core::protocol::AgentMessage)>,
     pub(crate) session_metadata_inflight: std::collections::HashSet<String>,
 
+    /// Durable swarm runtime used by the TUI host. The mailbox owns delivery;
+    /// this handle and queue only schedule the exact addressed session.
+    pub(crate) mailbox_hub: Option<std::sync::Arc<blazer_core::MailboxHub>>,
+    pub(crate) targeted_wakes: swarm_supervisor::TargetedWakeQueue,
+
     /// Receives SuperShell lifecycle events for auto-wakeup (blocking detector, exit)
     supershell_event_rx: tokio::sync::broadcast::Receiver<blazer_core::tools::SuperShellEvent>,
 
@@ -560,6 +566,8 @@ impl Default for App {
             session_events_tx,
             session_events_rx,
             session_metadata_inflight: std::collections::HashSet::new(),
+            mailbox_hub: None,
+            targeted_wakes: swarm_supervisor::TargetedWakeQueue::default(),
             supershell_event_rx: blazer_core::tools::global_shell_registry().subscribe(),
             swarm_mode: false,
             swarm_coordinator_id: None,
@@ -880,6 +888,10 @@ impl App {
     }
 
     async fn handle_submit(&mut self) {
+        self.handle_submit_kind(false).await;
+    }
+
+    async fn handle_submit_kind(&mut self, internal_mailbox_turn: bool) {
         // A message typed into a sub-agent / swarm-member panel is a note to that
         // child — routed to its PARENT via inject — not a new turn on a top-level
         // session. Gating this on swarm_mode meant a plain (non-swarm) sub-agent
@@ -889,18 +901,17 @@ impl App {
         // selección"). Both swarm members and plain sub-agents carry is_subagent +
         // parent_session_id, so gate on that instead. Only route while the parent
         // is a live agent that can receive the inject; otherwise fall through.
-        let subagent_parent = self.active_session_id.clone().and_then(|active_id| {
-            let child = self.sessions.get(&active_id)?;
-            if !child.is_subagent {
-                return None;
-            }
-            let parent_id = child.parent_session_id.clone()?;
-            let parent_live = self
-                .sessions
-                .get(&parent_id)
-                .is_some_and(|p| p.agent_host_tx.is_some());
-            parent_live.then_some((active_id, parent_id))
-        });
+        let subagent_parent = (!internal_mailbox_turn)
+            .then(|| self.active_session_id.clone())
+            .flatten()
+            .and_then(|active_id| {
+                let child = self.sessions.get(&active_id)?;
+                if !child.is_subagent {
+                    return None;
+                }
+                let parent_id = child.parent_session_id.clone()?;
+                Some((active_id, parent_id))
+            });
         if let Some((active_id, parent_id)) = subagent_parent {
             let input = self
                 .active_session()
@@ -913,6 +924,9 @@ impl App {
                     s.input_draft.clear();
                     s.input.clear();
                     s.input_cursor = 0;
+                }
+                if self.enqueue_direct_user_message(&active_id, &parent_id, &input) {
+                    return;
                 }
                 if let Some(parent_state) = self.sessions.get(&parent_id) {
                     if let Some(tx) = &parent_state.agent_host_tx {
@@ -932,10 +946,13 @@ impl App {
         }
 
         // Detect !reminder / !steer prefix and route accordingly
-        let raw = self
-            .active_session()
-            .map(|s| s.input.trim().to_string())
-            .unwrap_or_default();
+        let raw = if internal_mailbox_turn {
+            String::new()
+        } else {
+            self.active_session()
+                .map(|s| s.input.trim().to_string())
+                .unwrap_or_default()
+        };
         if !raw.is_empty() {
             let lower = raw.to_lowercase();
             if lower.starts_with("!reminder ")
@@ -996,7 +1013,9 @@ impl App {
         }
 
         // Stage 1: extract input data from session
-        let (user_input, pending_images) = {
+        let (user_input, pending_images) = if internal_mailbox_turn {
+            (String::new(), Vec::new())
+        } else {
             let s = match self.active_session_mut() {
                 Some(s) => s,
                 None => return,
@@ -1015,7 +1034,7 @@ impl App {
         };
 
         let first_token = user_input.split_whitespace().next().unwrap_or_default();
-        if resolve_command_token(first_token).is_some() {
+        if !internal_mailbox_turn && resolve_command_token(first_token).is_some() {
             self.execute_or_queue_command(user_input);
             return;
         }
@@ -1050,37 +1069,42 @@ impl App {
             return;
         }
 
-        if let Some((level, current_tokens, max_tokens)) = self.should_auto_compact(&user_input) {
-            match self
-                .compact_current_session(Some(current_tokens), Some(max_tokens), Some(level))
-                .await
+        if !internal_mailbox_turn {
+            if let Some((level, current_tokens, max_tokens)) = self.should_auto_compact(&user_input)
             {
-                Ok(_) => {}
-                Err(error) => self.push_system_message(
-                    i18n::t(&self.lang, "compact-failed", &[("error", &error)]).to_string(),
-                ),
+                match self
+                    .compact_current_session(Some(current_tokens), Some(max_tokens), Some(level))
+                    .await
+                {
+                    Ok(_) => {}
+                    Err(error) => self.push_system_message(
+                        i18n::t(&self.lang, "compact-failed", &[("error", &error)]).to_string(),
+                    ),
+                }
             }
         }
 
         // Push user message, including any image attachments for display
-        if let Some(s) = self.active_session_mut() {
-            let mut msg = ChatMessage::new_user(user_input.clone());
-            for img in &pending_images {
-                let name = std::path::Path::new(&img.path)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| img.path.clone());
-                let size = std::fs::metadata(&img.path).map(|m| m.len()).ok();
-                msg.attachments.push(blazer_common::ChatAttachment {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    name,
-                    mime_type: Some(img.mime_type.clone()),
-                    kind: Some("image".to_string()),
-                    relative_path: Some(img.path.clone()),
-                    size_bytes: size,
-                });
+        if !internal_mailbox_turn {
+            if let Some(s) = self.active_session_mut() {
+                let mut msg = ChatMessage::new_user(user_input.clone());
+                for img in &pending_images {
+                    let name = std::path::Path::new(&img.path)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| img.path.clone());
+                    let size = std::fs::metadata(&img.path).map(|m| m.len()).ok();
+                    msg.attachments.push(blazer_common::ChatAttachment {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        name,
+                        mime_type: Some(img.mime_type.clone()),
+                        kind: Some("image".to_string()),
+                        relative_path: Some(img.path.clone()),
+                        size_bytes: size,
+                    });
+                }
+                s.messages.push(msg);
             }
-            s.messages.push(msg);
         }
 
         let session_id = self.ensure_session().id.clone();
@@ -1161,12 +1185,19 @@ impl App {
         let mode_str = self
             .active_session()
             .map_or("chat".to_string(), |s| s.mode.clone());
-        let permission_mode = match mode_str.as_str() {
-            "auto" => PermissionMode::BypassPermissions,
-            "plan" => PermissionMode::Plan,
-            "edit" => PermissionMode::AcceptEdits,
-            "ask" => PermissionMode::Ask,
-            _ => PermissionMode::Default,
+        let canonical_session_id = session_id.clone();
+        let is_swarm_coordinator =
+            self.swarm_coordinator_id.as_deref() == Some(canonical_session_id.as_str());
+        let permission_mode = if is_swarm_coordinator {
+            PermissionMode::Swarm
+        } else {
+            match mode_str.as_str() {
+                "auto" => PermissionMode::BypassPermissions,
+                "plan" => PermissionMode::Plan,
+                "edit" => PermissionMode::AcceptEdits,
+                "ask" => PermissionMode::Ask,
+                _ => PermissionMode::Default,
+            }
         };
         // Set up memory directories
         let global_memory_dir = dirs::home_dir()
@@ -1247,6 +1278,7 @@ impl App {
             .system_prompt(system_prompt)
             .host_capabilities_manifest(local_host_manifest)
             .session_id(session_id.clone())
+            .durable_event_root_opt(self.mailbox_hub.as_ref().map(|hub| hub.runtime_root()))
             .exa_api_key(exa_api_key)
             .model_name(llm.model.clone())
             // Direct mode: tell the agent which provider it is on, and give it
@@ -1314,13 +1346,17 @@ impl App {
         let builder_mode = self
             .active_session()
             .map_or("chat".to_string(), |s| s.mode.clone());
-        builder = match builder_mode.as_str() {
-            "auto" => builder.use_builtin_agent("build"),
-            "plan" => builder.use_builtin_agent("plan"),
-            "edit" => builder.permission_mode(PermissionMode::AcceptEdits),
-            "ask" => builder.permission_mode(PermissionMode::Ask),
-            "chat" | "question" => builder.permission_mode(PermissionMode::Default),
-            _ => builder,
+        builder = if is_swarm_coordinator {
+            builder.permission_mode(PermissionMode::Swarm)
+        } else {
+            match builder_mode.as_str() {
+                "auto" => builder.use_builtin_agent("build"),
+                "plan" => builder.use_builtin_agent("plan"),
+                "edit" => builder.permission_mode(PermissionMode::AcceptEdits),
+                "ask" => builder.permission_mode(PermissionMode::Ask),
+                "chat" | "question" => builder.permission_mode(PermissionMode::Default),
+                _ => builder,
+            }
         };
         if let Some((mcp_manager, mcp_entries, mcp_summary)) = mcp_init {
             builder = builder
@@ -1343,7 +1379,11 @@ impl App {
                 let input = user_input.clone();
                 let images = pending_images.clone();
                 tokio::spawn(async move {
-                    let _ = agent.run_with_images(input, images).await;
+                    if internal_mailbox_turn {
+                        let _ = agent.run_internal_mailbox_turn().await;
+                    } else {
+                        let _ = agent.run_with_images(input, images).await;
+                    }
                 });
                 // Spawn forwarder: agent_rx -> session_events_tx tagged with session_id
                 let events_tx = self.session_events_tx.clone();

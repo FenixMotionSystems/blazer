@@ -2,10 +2,11 @@ use super::*;
 
 impl App {
     pub(crate) fn handle_session_agent_message(&mut self, session_id: &str, msg: AgentMessage) {
-        if !self.sessions.contains_key(session_id) {
+        let Some(session_key) = self.session_key_for_runtime_id(session_id) else {
             tracing::warn!(session_id = %session_id, "received agent event for unknown session, dropping");
             return;
-        }
+        };
+        let session_id = session_key.as_str();
         let is_active = self.active_session_id.as_deref() == Some(session_id);
         tracing::debug!(session_id = %session_id, is_active, msg_type = agent_message_kind(&msg), "agent event received");
 
@@ -28,6 +29,7 @@ impl App {
             if let Some(s) = self.sessions.get_mut(session_id) {
                 if s.is_subagent {
                     s.sub_agent_turn_active = true;
+                    s.swarm_lifecycle = Some(blazer_core::AgentLifecycleStatus::Running);
                 }
             }
         }
@@ -534,6 +536,7 @@ impl App {
                         m.sub_agent_turn_active = false;
                     }
                 }
+                self.schedule_mailbox_follow_up(session_id);
             }
             AgentMessage::SubAgentResult {
                 session_id: child_session_id,
@@ -542,9 +545,6 @@ impl App {
                 tool_name,
             } => {
                 let success = status != "error";
-                // Wake text for the closed-coordinator path, captured before
-                // `output` moves into the rendered tool result below.
-                let wake_text = output.clone();
                 let tool_name = tool_name.unwrap_or_else(|| "sub_agent_result".to_string());
                 let description = if tool_name == "swarm_member_result" {
                     i18n::t_simple(&self.lang, "subagent-swarm-member-result").to_string()
@@ -596,38 +596,8 @@ impl App {
                     });
                 }
                 self.pin_session_to_bottom_unless_reading(session_id);
-                // Wake the coordinator (subagent/swarm redesign): this event came
-                // over the swarm bridge because the parent session's turn had
-                // already closed when the member completed. If that session has no
-                // live agent, enqueue the notification as its next input so a
-                // fresh coordinator turn opens and synthesizes the result. When
-                // the parent is mid-turn this same event is emitted by the parent
-                // itself, but then the session is running and we skip — no double
-                // delivery. Core's run-start outbox drain skips this exact text.
-                let found = self.sessions.get(session_id);
-                let session_idle = found
-                    .map(|s| !s.is_agent_running && s.agent_host_tx.is_none())
-                    .unwrap_or(false);
-                // TRACE(swarm-wake): whether the TUI enqueues a wake for this
-                // completion. `found=false` = the bridge's parent session id does
-                // not match any session key (silent no-wake). `session_idle=false`
-                // while running is expected mid-turn; while the coordinator looks
-                // idle it should be true. `status` is the queue-drain gate.
-                tracing::info!(
-                    target: "swarm_wake",
-                    parent = %session_id,
-                    found = found.is_some(),
-                    is_agent_running = found.map(|s| s.is_agent_running),
-                    has_host_tx = found.map(|s| s.agent_host_tx.is_some()),
-                    session_idle,
-                    app_status = ?self.status,
-                    "SubAgentResult reached TUI; {}",
-                    if session_idle { "ENQUEUEING wake" } else { "NOT waking" }
-                );
-                if session_idle {
-                    self.active_session_id = Some(session_id.to_string());
-                    self.command_queue
-                        .push(QueuedCommand::UserMessage(wake_text), CommandPriority::Normal);
+                if let Some(target) = self.canonical_session_id_for_key(session_id) {
+                    self.targeted_wakes.schedule_session(target);
                 }
             }
             AgentMessage::SwarmNotification {
@@ -672,6 +642,9 @@ impl App {
                 self.pin_session_to_bottom_unless_reading(session_id);
             }
             AgentMessage::SwarmEvent { event, status } => {
+                let addressed_to_panel = self
+                    .canonical_session_id_for_key(session_id)
+                    .is_some_and(|panel_id| panel_id == event.to_session_id);
                 let role = match &event.from.kind {
                     blazer_core::EndpointKind::User => MessageRole::User,
                     blazer_core::EndpointKind::Runtime => MessageRole::System,
@@ -680,17 +653,35 @@ impl App {
                     }
                 };
                 if let Some(s) = self.sessions.get_mut(session_id) {
-                    s.messages.push(ChatMessage {
-                        id: event.event_id.to_string(),
-                        role,
-                        content: format!("[{}]\n{}", status, event.project_for_model()),
-                        thinking: None,
-                        tools: vec![],
-                        attachments: vec![],
-                        timestamp: event.created_at.into(),
+                    s.swarm_lifecycle = Some(status.clone());
+                    s.swarm_lifecycle_reason = event.reason.as_ref().map(|reason| {
+                        reason
+                            .detail
+                            .clone()
+                            .unwrap_or_else(|| reason.code.as_str().to_string())
                     });
+                    s.sub_agent_turn_active = matches!(
+                        status,
+                        blazer_core::AgentLifecycleStatus::Spawning
+                            | blazer_core::AgentLifecycleStatus::Running
+                            | blazer_core::AgentLifecycleStatus::WaitingCoordinator
+                            | blazer_core::AgentLifecycleStatus::Closing
+                    );
+                    if addressed_to_panel {
+                        s.messages.push(ChatMessage {
+                            id: event.event_id.to_string(),
+                            role,
+                            content: format!("[{}]\n{}", status, event.project_for_model()),
+                            thinking: None,
+                            tools: vec![],
+                            attachments: vec![],
+                            timestamp: event.created_at.into(),
+                        });
+                    }
                 }
-                self.pin_session_to_bottom_unless_reading(session_id);
+                if addressed_to_panel {
+                    self.pin_session_to_bottom_unless_reading(session_id);
+                }
             }
             AgentMessage::AskUserQuestion {
                 question,
@@ -755,6 +746,9 @@ impl App {
                     s.pending_user_question = None;
                     s.is_agent_running = false;
                     s.sub_agent_turn_active = false;
+                    if s.is_subagent {
+                        s.swarm_lifecycle = Some(blazer_core::AgentLifecycleStatus::Idle);
+                    }
                     s.current_tool_activity = None;
                     s.completed_at = Some(std::time::Instant::now());
                 }
@@ -821,6 +815,15 @@ impl App {
                         }
                     }
                 }
+                self.schedule_mailbox_follow_up(session_id);
+                if !is_active
+                    && matches!(self.status, AppStatus::Generating)
+                    && self
+                        .active_session()
+                        .is_none_or(|state| !state.is_agent_running && !state.sub_agent_turn_active)
+                {
+                    self.status = AppStatus::Ready;
+                }
             }
             AgentMessage::Error { message } => {
                 if let Some(s) = self.sessions.get_mut(session_id) {
@@ -835,6 +838,7 @@ impl App {
                     s.completed_at = Some(std::time::Instant::now());
                     if s.is_subagent {
                         s.agent_errored = true;
+                        s.swarm_lifecycle = Some(blazer_core::AgentLifecycleStatus::Failed);
                     }
                 }
                 let parent_id = self.sub_agent_parent_session_id();
@@ -865,6 +869,15 @@ impl App {
                         s.active_tool_catalog.clear();
                         s.tool_start_times.clear();
                     }
+                }
+                self.schedule_mailbox_follow_up(session_id);
+                if !is_active
+                    && matches!(self.status, AppStatus::Generating)
+                    && self
+                        .active_session()
+                        .is_none_or(|state| !state.is_agent_running && !state.sub_agent_turn_active)
+                {
+                    self.status = AppStatus::Ready;
                 }
             }
             AgentMessage::SessionMetadataUpdated {
@@ -964,6 +977,7 @@ impl App {
                     // now — mark it live immediately so its panel shows up in
                     // the grid before the first chunk/tool event arrives.
                     child_state.sub_agent_turn_active = true;
+                    child_state.swarm_lifecycle = Some(blazer_core::AgentLifecycleStatus::Spawning);
                     let now = chrono::Utc::now().to_rfc3339();
                     let obj_short: String = objective.chars().take(40).collect();
                     child_state.session = Some(SessionIndexEntry {
@@ -1106,10 +1120,9 @@ mod routing_id_tests {
     }
 
     #[test]
-    fn routing_by_inner_session_id_is_dropped_documenting_the_bug() {
-        // Same setup, but routed by the INNER id (what the bug did) — this
-        // documents exactly why it broke: contains_key() on the outer map
-        // never matches an inner SessionIndexEntry.id.
+    fn routing_by_inner_session_id_reaches_the_outer_panel() {
+        // Runtime/mailbox addressing uses the canonical session id stored in
+        // SessionIndexEntry, while the TUI map may still use an outer panel key.
         let mut app = App::default();
         let outer_key = "outer-map-key-2".to_string();
         let mut state = session_state::TuiSessionState::new(outer_key.clone());
@@ -1134,8 +1147,8 @@ mod routing_id_tests {
             .active_session()
             .is_some_and(|s| s.messages.iter().any(|m| m.content == "hi"));
         assert!(
-            !delivered,
-            "sanity: routing by the inner id is the exact mismatch that caused the bug"
+            delivered,
+            "canonical session ids must route to their TUI panel"
         );
     }
 }
@@ -1347,7 +1360,7 @@ mod swarm_panel_lifecycle_tests {
             "precondition: coordinator is idle"
         );
 
-        let q_before = app.command_queue.len();
+        let q_before = app.targeted_wakes.len();
         app.handle_session_agent_message(
             &coord,
             AgentMessage::SubAgentResult {
@@ -1359,9 +1372,83 @@ mod swarm_panel_lifecycle_tests {
         );
 
         assert!(
-            app.command_queue.len() > q_before,
-            "an idle coordinator must be woken (a wake enqueued) when a member result arrives — \
-             otherwise it strands until the user types"
+            app.targeted_wakes.len() > q_before,
+            "an idle coordinator must receive a session-targeted wake when a member result arrives"
+        );
+    }
+
+    #[test]
+    fn member_result_wake_never_changes_focus() {
+        let mut app = App::default();
+        let coord = app.active_session_id.clone().expect("default session");
+        let focused = "focused-session".to_string();
+        app.sessions.insert(
+            focused.clone(),
+            session_state::TuiSessionState::new(focused.clone()),
+        );
+        app.active_session_id = Some(focused.clone());
+
+        app.handle_session_agent_message(
+            &coord,
+            AgentMessage::SubAgentResult {
+                session_id: "child-1".into(),
+                output: "finished".into(),
+                status: "success".into(),
+                tool_name: Some("swarm_member_result".into()),
+            },
+        );
+
+        assert_eq!(app.active_session_id.as_deref(), Some(focused.as_str()));
+    }
+
+    #[test]
+    fn typed_lifecycle_updates_the_member_without_copying_parent_mail_into_it() {
+        let mut app = App::default();
+        let parent = app.active_session_id.clone().expect("default session");
+        let child = blazer_core::AgentSessionId::new();
+        spawn_member(&mut app, &parent, child.as_str());
+        let before = app.sessions[child.as_str()].messages.len();
+        let parent_id: blazer_core::AgentSessionId = parent.parse().unwrap();
+        let now = chrono::Utc::now();
+        let completion = blazer_core::AgentEventEnvelope {
+            version: 1,
+            event_id: blazer_core::AgentEventId::new(),
+            swarm_id: None,
+            from: blazer_core::AgentEndpoint {
+                kind: blazer_core::EndpointKind::Agent,
+                session_id: Some(child.clone()),
+                display_name: Some("worker".into()),
+                role: Some("execute".into()),
+            },
+            to_session_id: parent_id,
+            kind: blazer_core::AgentEventKind::Completion,
+            body: "final report".into(),
+            description: None,
+            correlation_id: None,
+            reason: None,
+            wake_policy: blazer_core::WakePolicy::IfIdleStartTurn,
+            created_at: now,
+            sequence: 1,
+        };
+
+        app.handle_session_agent_message(
+            child.as_str(),
+            AgentMessage::SwarmEvent {
+                event: completion,
+                status: blazer_core::AgentLifecycleStatus::Idle,
+            },
+        );
+
+        let state = &app.sessions[child.as_str()];
+        assert_eq!(
+            state.swarm_lifecycle,
+            Some(blazer_core::AgentLifecycleStatus::Idle)
+        );
+        assert!(!state.sub_agent_turn_active);
+        assert_eq!(
+            state.messages.len(),
+            before,
+            "the child already streamed its report; parent-addressed mail is lifecycle only here"
         );
     }
 }

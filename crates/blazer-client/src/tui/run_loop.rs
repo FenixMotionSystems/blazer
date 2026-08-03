@@ -35,6 +35,15 @@ where
         }
     }
 
+    // One subscription for the whole local host. Hints are deliberately kept
+    // outside individual Agent objects; a fresh per-turn Agent may disappear,
+    // while the TUI remains responsible for every session it hosts.
+    let mut mailbox_wakes = blazer_core::MailboxHub::shared().ok().map(|hub| {
+        let subscription = hub.subscribe();
+        app.attach_mailbox_hub(hub);
+        subscription
+    });
+
     let start_time = Instant::now();
     let mut last_draw_time = Instant::now();
     let mut last_modal_was_image_preview = false;
@@ -142,6 +151,16 @@ where
             }
         }
 
+        if let Some(subscription) = mailbox_wakes.as_mut() {
+            while let Some(signal) = subscription.try_next() {
+                let closed = matches!(signal, blazer_core::WakeSignal::Closed);
+                app.handle_mailbox_signal(signal);
+                if closed {
+                    break;
+                }
+            }
+        }
+
         // Drain unified session events channel (all running agents)
         {
             let mut tagged: Vec<(String, AgentMessage)> = Vec::new();
@@ -208,6 +227,7 @@ where
             }
         }
 
+        app.process_next_targeted_wake().await;
         let queue_len_before = app.command_queue.len();
         app.process_next_queued_command().await;
         if app.command_queue.len() != queue_len_before {
@@ -724,27 +744,23 @@ where
                                         } else if app
                                             .active_session()
                                             .map_or(false, |s| s.input.is_empty())
-                                            && app.active_session_id.as_deref().map_or(
-                                                false,
-                                                blazer_core::swarm_registry::session_has_running_members,
-                                            )
                                         {
-                                            // "ESC on an already-idle coordinator": the parent turn
-                                            // is done and the input is empty, but this session still
-                                            // has live swarm members. ESC now tears the swarm down
-                                            // (cancels every member) instead of being a no-op — the
-                                            // fix for "el coordinador CREE que se paran y hay que
-                                            // cerrar Blazer entero". With a draft in the box, the
-                                            // branch above clears that first, so stopping the members
-                                            // takes a second ESC (the double-ESC gesture).
-                                            let sid =
-                                                app.active_session_id.clone().unwrap_or_default();
-                                            let n = blazer_core::swarm_registry::close_session_members(
-                                                &sid,
-                                            );
-                                            app.push_system_message(format!(
-                                                "⏹ Swarm detenido — {n} miembro(s) parado(s)."
-                                            ));
+                                            // The second ESC on a swarm-owned turn pauses current
+                                            // work but keeps every member reusable. A graceful close
+                                            // remains an explicit `swarm_close`; ESC never destroys
+                                            // the team or rewrites it as ForceClosed.
+                                            match app.pause_selected_swarm() {
+                                                Some(n) if n > 0 => app.push_system_message(format!(
+                                                    "⏸ Swarm pausado — {n} miembro(s) reutilizable(s)."
+                                                )),
+                                                Some(_) => {}
+                                                None => {
+                                                    if let Some(s) = app.active_session_mut() {
+                                                        s.input.clear();
+                                                        s.input_cursor = 0;
+                                                    }
+                                                }
+                                            }
                                         } else {
                                             if let Some(s) = app.active_session_mut() {
                                                 s.input.clear();

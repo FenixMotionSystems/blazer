@@ -237,6 +237,10 @@ impl MailboxHub {
         self.mailbox(session_id)?.pending_count()
     }
 
+    pub fn has_wakeable_pending(&self, session_id: &AgentSessionId) -> Result<bool, MailboxError> {
+        self.mailbox(session_id)?.has_wakeable_pending()
+    }
+
     /// Take the next durable event for a session, in send order.
     pub fn claim_next(
         &self,
@@ -540,6 +544,21 @@ mod tests {
         );
         // Hinting must not consume: the recipient was busy and claimed nothing.
         assert_eq!(hub.pending_for_session(&target).unwrap(), 1);
+    }
+
+    #[test]
+    fn pending_wakeable_ignores_membership_only_mail() {
+        let root = TempDir::new().unwrap();
+        let hub = MailboxHub::new(root.path()).unwrap();
+        let target = AgentSessionId::new();
+        let mut membership = event_to(&target, 1);
+        membership.wake_policy = WakePolicy::NeverWake;
+        hub.send_event(&membership).unwrap();
+
+        assert!(!hub.has_wakeable_pending(&target).unwrap());
+
+        hub.send_event(&event_to(&target, 2)).unwrap();
+        assert!(hub.has_wakeable_pending(&target).unwrap());
     }
 
     /// Two paths racing to deliver the same event — a retry after a crash

@@ -56,6 +56,11 @@ pub enum HostMessage {
     /// Does not interrupt current generation and is not user-authored content.
     RuntimeContext { text: String },
 
+    /// A durable mailbox has wakeable work for this exact session. The payload
+    /// stays on disk; this is only a targeted scheduling hint and never becomes
+    /// fabricated user text.
+    MailboxWake,
+
     /// Direction change — abort current loop and start a new turn.
     /// Handled TUI-side as Cancel + queued UserMessage; variant exists for server relay.
     Steer { text: String },

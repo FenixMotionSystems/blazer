@@ -3788,7 +3788,11 @@ mod swarm_completion_delivery_tests {
         );
         let sid = spawn_one(&mut agent, "do the impossible").await;
         wait_for_completion_notification(&mut agent).await;
-        agent.running_subagents.close(&sid);
+        assert_eq!(
+            agent.running_subagents.status(&sid),
+            None,
+            "a failed generation is persisted for resume, not left live against a terminal record"
+        );
 
         let claim = hub
             .claim_next(&coordinator_sid)
@@ -3816,8 +3820,9 @@ mod swarm_completion_delivery_tests {
     }
 
     /// A member whose run task dies without ever reporting — a panic or a lost
-    /// channel — must NOT produce a `Completion` (a close is not a report) and
-    /// is recorded `Crashed` in the store, not `Idle`.
+    /// channel — must NOT produce a `Completion`. It produces an individual
+    /// `Failure` alert for the coordinator and is recorded `Crashed`, not
+    /// silently rewritten as `Idle`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_member_that_dies_without_a_terminal_event_never_emits_a_completion() {
         struct PanickingProvider;
@@ -3855,8 +3860,7 @@ mod swarm_completion_delivery_tests {
         let sid = spawn_one(&mut agent, "work that kills the runtime").await;
 
         // Give the dying member a moment to unwind its task and close the
-        // channel. No notification can arrive (nothing ever completed), so we
-        // poll the registry until the monitor's cleanup evicts the member.
+        // channel, then wait for the monitor's cleanup to evict the handle.
         let registry = std::sync::Arc::clone(&agent.running_subagents);
         let deadline = std::time::Instant::now() + Duration::from_secs(15);
         while std::time::Instant::now() < deadline {
@@ -3867,8 +3871,23 @@ mod swarm_completion_delivery_tests {
         }
         assert_eq!(registry.status(&sid), None, "monitor cleaned up the dead member");
 
-        // Nothing was ever delivered: no completion, no failure.
-        assert_eq!(hub.pending_for_session(&coordinator_sid).unwrap(), 0);
+        let claim = hub
+            .claim_next(&coordinator_sid)
+            .unwrap()
+            .expect("the coordinator is told that its member crashed");
+        assert_eq!(claim.event().kind, AgentEventKind::Failure);
+        assert_eq!(
+            claim
+                .event()
+                .from
+                .session_id
+                .as_ref()
+                .expect("crashed sender")
+                .to_string(),
+            sid
+        );
+        assert!(claim.event().body.contains("without a terminal event"));
+        hub.ack(&coordinator_sid, &claim).unwrap();
 
         let store = SwarmStore::new(runtime.path()).unwrap();
         let record = store
@@ -5332,6 +5351,8 @@ mod swarm_lifecycle_tests {
         let cancel_seen = Arc::clone(&stalling.cancel_seen);
         let (mut agent, hub, coordinator_sid) =
             coordinator(sessions.path(), runtime.path(), stalling.clone());
+        let (bridge_tx, mut bridge_rx) = tokio::sync::mpsc::unbounded_channel();
+        agent.swarm_events_tx = Some(bridge_tx);
         let sid = spawn_one(&mut agent, "generate forever").await;
         let member: AgentSessionId = sid.parse().unwrap();
         wait_until(&stalling.streaming, "the member's first generation to start").await;
@@ -5351,6 +5372,20 @@ mod swarm_lifecycle_tests {
         let store = SwarmStore::new(runtime.path()).unwrap();
         let record = store.get_member(&member).unwrap().expect("member record");
         assert_eq!(record.state, AgentLifecycleStatus::Closed);
+        let lifecycle = std::iter::from_fn(|| bridge_rx.try_recv().ok())
+            .filter_map(|(_, message)| match message {
+                AgentMessage::SwarmEvent { status, .. } => Some(status),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            lifecycle.contains(&AgentLifecycleStatus::Closing),
+            "the UI bridge sees Closing before cancellation: {lifecycle:?}"
+        );
+        assert!(
+            lifecycle.contains(&AgentLifecycleStatus::Closed),
+            "the UI bridge sees the clean terminal state: {lifecycle:?}"
+        );
         let history = &record.transition_history;
         assert!(
             history.iter().any(|t| {

@@ -382,6 +382,28 @@ impl SwarmMailbox {
         self.count_valid_locked(MailboxState::Pending)
     }
 
+    /// Whether pending mail contains at least one event whose policy permits
+    /// an idle host to start a turn. Malformed entries are quarantined just as
+    /// they are during a normal claim, so a bad file cannot cause a permanent
+    /// wake loop.
+    pub fn has_wakeable_pending(&self) -> Result<bool, MailboxError> {
+        self.ensure_layout()?;
+        let _lock = self.acquire_lock()?;
+        self.recover_temps_locked(&mut RecoveryReport::default())?;
+        for file_name in self.file_names(&self.pending_dir(), ".json")? {
+            let path = self.pending_dir().join(&file_name);
+            match self.inspect_file(&path, &file_name) {
+                Ok(event) => {
+                    if !matches!(event.wake_policy, crate::swarm_event::WakePolicy::NeverWake) {
+                        return Ok(true);
+                    }
+                }
+                Err(_) => self.quarantine_file(&path, &file_name)?,
+            }
+        }
+        Ok(false)
+    }
+
     fn ensure_layout(&self) -> Result<(), MailboxError> {
         let current_root = fs::canonicalize(&self.runtime_root)?;
         if current_root != self.runtime_root || !current_root.is_dir() {

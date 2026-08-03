@@ -394,6 +394,11 @@ pub(crate) struct MemberTerminalContext {
     pub launch: crate::swarm_store::AgentLaunchSpec,
 }
 
+enum MemberTurnInput {
+    Message(String),
+    DurableWake,
+}
+
 /// Turn a member's finished turn into its typed terminal event and persist the
 /// member's terminal state. Ordering is the whole contract:
 ///
@@ -409,14 +414,14 @@ fn emit_member_terminal_event(
     sequence: &mut u64,
     report: &str,
     is_error: bool,
-) {
+) -> Option<crate::swarm_event::AgentEventEnvelope> {
     let Ok(sender) = sid.parse::<crate::swarm_event::AgentSessionId>() else {
         tracing::warn!(target: "blazer::swarm", member = %sid, "member session id is not a UUID; terminal event not emitted");
-        return;
+        return None;
     };
     let Ok(target) = parent_sid.parse::<crate::swarm_event::AgentSessionId>() else {
         tracing::warn!(target: "blazer::swarm", member = %sid, "coordinator session id is not a UUID; terminal event not emitted");
-        return;
+        return None;
     };
     let role = ctx.launch.builtin_role.clone();
     let body = if report.trim().is_empty() {
@@ -456,11 +461,11 @@ fn emit_member_terminal_event(
             %error,
             "terminal event could not be persisted; member state left unchanged"
         );
-        return;
+        return None;
     }
     let Ok(Some(mut record)) = ctx.store.get_member(&sender) else {
         tracing::warn!(target: "blazer::swarm", member = %sid, "no member record to update after terminal event");
-        return;
+        return None;
     };
     record.state = if is_error {
         crate::swarm_event::AgentLifecycleStatus::Failed
@@ -480,7 +485,9 @@ fn emit_member_terminal_event(
             %error,
             "terminal member state could not be persisted"
         );
+        return None;
     }
+    Some(event)
 }
 
 /// The member's event channel closed without any terminal record: it died, was
@@ -491,10 +498,12 @@ fn emit_member_terminal_event(
 fn mark_member_crashed_unless_terminal(
     ctx: &MemberTerminalContext,
     sid: &str,
+    parent_sid: &str,
+    sequence: &mut u64,
     registry: &crate::swarm_registry::SwarmRegistry,
-) {
+) -> Option<crate::swarm_event::AgentEventEnvelope> {
     let Ok(member_id) = sid.parse::<crate::swarm_event::AgentSessionId>() else {
-        return;
+        return None;
     };
     let still_live = matches!(
         registry.status(sid),
@@ -502,15 +511,47 @@ fn mark_member_crashed_unless_terminal(
             | Some(crate::swarm_registry::MemberStatus::Spawning)
     );
     if !still_live {
-        return;
+        return None;
     }
     let Ok(Some(mut record)) = ctx.store.get_member(&member_id) else {
-        return;
+        return None;
     };
+    let Ok(coordinator_id) = parent_sid.parse::<crate::swarm_event::AgentSessionId>() else {
+        return None;
+    };
+    let detail = "member exited without a terminal event (crash, panic, or lost run task)";
+    let event = crate::swarm_event::AgentEventEnvelope {
+        version: 1,
+        event_id: crate::swarm_event::AgentEventId::new(),
+        swarm_id: ctx.swarm_id.clone(),
+        from: crate::swarm_event::AgentEndpoint {
+            kind: crate::swarm_event::EndpointKind::Agent,
+            session_id: Some(member_id.clone()),
+            display_name: Some(ctx.launch.builtin_role.clone()),
+            role: Some(ctx.launch.builtin_role.clone()),
+        },
+        to_session_id: coordinator_id,
+        kind: crate::swarm_event::AgentEventKind::Failure,
+        body: detail.to_string(),
+        description: Some("member runtime crashed".into()),
+        correlation_id: None,
+        reason: None,
+        wake_policy: crate::swarm_event::WakePolicy::IfIdleStartTurn,
+        created_at: chrono::Utc::now(),
+        sequence: *sequence,
+    };
+    *sequence += 1;
+    if let Err(error) = ctx.hub.send_event(&event) {
+        tracing::warn!(
+            target: "blazer::swarm",
+            member = %sid,
+            %error,
+            "crash event could not be persisted; member state left unchanged"
+        );
+        return None;
+    }
     record.state = crate::swarm_event::AgentLifecycleStatus::Crashed;
-    record.last_error = Some(
-        "member exited without a terminal event (crash, panic, or lost run task)".to_string(),
-    );
+    record.last_error = Some(detail.to_string());
     record.last_active_at = chrono::Utc::now();
     if let Err(error) = ctx.store.save_member(&record) {
         tracing::warn!(
@@ -519,7 +560,9 @@ fn mark_member_crashed_unless_terminal(
             %error,
             "crashed member state could not be persisted"
         );
+        return None;
     }
+    Some(event)
 }
 
 /// Spawn the completion watcher for a freshly spawned member. It forwards the
@@ -568,7 +611,7 @@ fn spawn_member_monitor(
                 }
             };
             if let Some((result, is_error)) = completion {
-                if let Some(ctx) = &terminal {
+                let typed_terminal = terminal.as_ref().and_then(|ctx| {
                     emit_member_terminal_event(
                         ctx,
                         &sid,
@@ -576,11 +619,38 @@ fn spawn_member_monitor(
                         &mut sequence,
                         &result,
                         is_error,
-                    );
+                    )
+                });
+                if let (Some(tx), Some(event)) = (&bridge_tx, typed_terminal) {
+                    let _ = tx.send((
+                        sid.clone(),
+                        AgentMessage::SwarmEvent {
+                            event,
+                            status: if is_error {
+                                crate::swarm_event::AgentLifecycleStatus::Failed
+                            } else {
+                                crate::swarm_event::AgentLifecycleStatus::Idle
+                            },
+                        },
+                    ));
                 }
-                registry.mark_idle(&sid);
+                if is_error {
+                    // `Failed` is terminal for this live generation. Keep the
+                    // durable record resumable, but do not leave an in-memory
+                    // handle that can accept work while its store says it is
+                    // terminal.
+                    registry.close(&sid);
+                } else {
+                    registry.mark_idle(&sid);
+                }
                 notify_member_completion(
-                    &sid, &parent_sid, is_swarm, &registry, &bridge_tx, &parent_tx, result,
+                    &sid,
+                    &parent_sid,
+                    is_swarm,
+                    &registry,
+                    &bridge_tx,
+                    &parent_tx,
+                    result,
                     is_error,
                 );
             }
@@ -589,7 +659,23 @@ fn spawn_member_monitor(
         // A close arrives with the member already evicted from the registry, so
         // a still-live status means the exit was unexpected: record Crashed.
         if let Some(ctx) = &terminal {
-            mark_member_crashed_unless_terminal(ctx, &sid, &registry);
+            if let Some(event) = mark_member_crashed_unless_terminal(
+                ctx,
+                &sid,
+                &parent_sid,
+                &mut sequence,
+                &registry,
+            ) {
+                if let Some(tx) = &bridge_tx {
+                    let _ = tx.send((
+                        sid.clone(),
+                        AgentMessage::SwarmEvent {
+                            event,
+                            status: crate::swarm_event::AgentLifecycleStatus::Crashed,
+                        },
+                    ));
+                }
+            }
         }
         // Signal the run end BEFORE eviction so a graceful closer waiting on
         // it can distinguish a clean close from a forced one.
@@ -1455,8 +1541,52 @@ impl Agent {
     }
 
     pub async fn run_autonomous_loop(&mut self, user_input: String) -> anyhow::Result<()> {
+        self.mark_durable_member_running();
         self.run_autonomous_loop_with_display(user_input.clone(), user_input)
             .await
+    }
+
+    /// Start a host-scheduled turn from durable mailbox content only. No fake
+    /// User entry is appended: `run_loop_from_history` drains typed events into
+    /// the canonical session before the first provider call.
+    pub async fn run_internal_mailbox_turn(&mut self) -> anyhow::Result<()> {
+        self.mark_durable_member_running();
+        self.run_loop_from_history("").await
+    }
+
+    /// A reusable member owns its persisted transition back to `Running` when
+    /// it actually starts a new turn. A successful channel send is only a hint
+    /// and must never be treated as proof that the receiver resumed.
+    fn mark_durable_member_running(&self) {
+        let Some((hub, session_id)) = &self.durable_events else {
+            return;
+        };
+        let Ok(store) = crate::swarm_store::SwarmStore::new(hub.runtime_root()) else {
+            return;
+        };
+        let Ok(Some(record)) = store.get_member(session_id) else {
+            return;
+        };
+        if matches!(
+            record.state,
+            crate::swarm_event::AgentLifecycleStatus::Idle
+                | crate::swarm_event::AgentLifecycleStatus::Paused
+                | crate::swarm_event::AgentLifecycleStatus::WaitingCoordinator
+        ) && store
+            .transition_member(
+                session_id,
+                crate::swarm_event::AgentLifecycleStatus::Running,
+                Some("member accepted a new turn".into()),
+            )
+            .is_ok()
+        {
+            if let Some(registry) = &self.peer_registry {
+                registry.set_status(
+                    self.session.session_id(),
+                    crate::swarm_registry::MemberStatus::Running,
+                );
+            }
+        }
     }
 
     /// Like [`run_autonomous_loop`], but the visible/persisted user turn is `display`
@@ -1520,6 +1650,10 @@ impl Agent {
                     );
                     self.turn_pause_reason = Some(reason);
                     self.turn_token.cancel();
+                }
+                HostMessage::MailboxWake => {
+                    // The durable event itself is consumed immediately below at
+                    // the safe-boundary drain. The hint carries no model text.
                 }
                 _ => {}
             }
@@ -1683,7 +1817,7 @@ impl Agent {
     /// cancelled, or every channel gone). Also watches the host channel so an
     /// IDLE member wakes on `Steer` (new direction = new turn) and dies on
     /// `Cancel`, instead of sleeping through them until the next inject.
-    pub(crate) async fn wait_for_next_injection(&mut self) -> Option<String> {
+    async fn wait_for_next_turn(&mut self) -> Option<MemberTurnInput> {
         if self.injection_rx.is_none() {
             return None;
         }
@@ -1698,7 +1832,7 @@ impl Agent {
                         Some(rx) => rx.recv().await,
                         None => std::future::pending().await,
                     }
-                } => return msg,
+                } => return msg.map(MemberTurnInput::Message),
                 host_msg = async {
                     match host_rx {
                         Some(rx) => rx.recv().await,
@@ -1706,7 +1840,12 @@ impl Agent {
                     }
                 }, if has_host => {
                     match host_msg {
-                        Some(HostMessage::Steer { text }) => return Some(text),
+                        Some(HostMessage::Steer { text }) => {
+                            return Some(MemberTurnInput::Message(text));
+                        }
+                        Some(HostMessage::MailboxWake) => {
+                            return Some(MemberTurnInput::DurableWake);
+                        }
                         Some(HostMessage::Cancel) | None => return None,
                         Some(HostMessage::Reminder { text }) => {
                             // Applies to the NEXT turn, whenever one starts.
@@ -2414,21 +2553,24 @@ impl Agent {
             // Swarm members stay LIVE-IDLE after each turn: the loop parks on the
             // injection channel until the coordinator (or a peer) sends more work,
             // and exits only when every sender is gone (the member was closed).
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = tokio::runtime::Handle::current().block_on(async move {
-                    let mut input = user_message;
-                    loop {
-                        let _ = child.run_autonomous_loop(input).await;
-                        if !is_swarm {
-                            break;
-                        }
-                        match child.wait_for_next_injection().await {
-                            Some(msg) => input = msg,
-                            None => break,
+            drop(tokio::task::spawn_blocking(move || {
+                tokio::runtime::Handle::current().block_on(async move {
+                    let _ = child.run_autonomous_loop(user_message).await;
+                    if is_swarm {
+                        loop {
+                            match child.wait_for_next_turn().await {
+                                Some(MemberTurnInput::Message(message)) => {
+                                    let _ = child.run_autonomous_loop(message).await;
+                                }
+                                Some(MemberTurnInput::DurableWake) => {
+                                    let _ = child.run_internal_mailbox_turn().await;
+                                }
+                                None => break,
+                            }
                         }
                     }
                 });
-            });
+            }));
             format!("{{\"session_id\": \"{}\"}}", session_id)
         } else {
             // Blocking: start child on blocking thread, collect messages concurrently
@@ -2828,15 +2970,18 @@ impl Agent {
         // JoinHandle detaches the task — it outlives this tool call.
         drop(tokio::task::spawn_blocking(move || {
             tokio::runtime::Handle::current().block_on(async move {
-                let mut input = task;
-                loop {
-                    let _ = child.run_autonomous_loop(input).await;
-                    if !is_swarm {
-                        break;
-                    }
-                    match child.wait_for_next_injection().await {
-                        Some(msg) => input = msg,
-                        None => break,
+                let _ = child.run_autonomous_loop(task).await;
+                if is_swarm {
+                    loop {
+                        match child.wait_for_next_turn().await {
+                            Some(MemberTurnInput::Message(message)) => {
+                                let _ = child.run_autonomous_loop(message).await;
+                            }
+                            Some(MemberTurnInput::DurableWake) => {
+                                let _ = child.run_internal_mailbox_turn().await;
+                            }
+                            None => break,
+                        }
                     }
                 }
             });
@@ -3297,6 +3442,50 @@ impl Agent {
             .filter(|swarm| swarm.status == crate::swarm_store::SwarmStatus::Active)
             .max_by_key(|swarm| swarm.updated_at)
             .map(|swarm| swarm.swarm_id.clone())
+    }
+
+    /// Forward an authoritative lifecycle transition to UI hosts. The durable
+    /// source remains `SwarmStore`; this envelope is the typed presentation
+    /// bridge and is deliberately not queued in the member mailbox (a closed
+    /// member must not accumulate mail it can never consume).
+    fn bridge_member_lifecycle(
+        &self,
+        session_id: &str,
+        kind: crate::swarm_event::AgentEventKind,
+        status: crate::swarm_event::AgentLifecycleStatus,
+        reason: crate::swarm_event::AgentStopReason,
+        body: impl Into<String>,
+    ) {
+        let Some(tx) = &self.swarm_events_tx else {
+            return;
+        };
+        let Ok(target) = session_id.parse::<crate::swarm_event::AgentSessionId>() else {
+            return;
+        };
+        let swarm_id = self
+            .swarm_store()
+            .and_then(|store| store.get_member(&target).ok().flatten())
+            .and_then(|member| member.swarm_id);
+        let now = chrono::Utc::now();
+        let event = crate::swarm_event::AgentEventEnvelope {
+            version: 1,
+            event_id: crate::swarm_event::AgentEventId::new(),
+            swarm_id,
+            from: reason.requested_by.clone(),
+            to_session_id: target,
+            kind,
+            body: body.into(),
+            description: Some(format!("member lifecycle: {}", status.as_str())),
+            correlation_id: None,
+            reason: Some(reason),
+            wake_policy: crate::swarm_event::WakePolicy::NeverWake,
+            created_at: now,
+            sequence: now.timestamp_nanos_opt().unwrap_or(0).max(0) as u64,
+        };
+        let _ = tx.send((
+            session_id.to_string(),
+            AgentMessage::SwarmEvent { event, status },
+        ));
     }
 
     async fn handle_swarm_message(&self, args: &serde_json::Value) -> String {
@@ -3944,11 +4133,15 @@ impl Agent {
         let obj = member.objective.clone();
         let _ = tokio::task::spawn_blocking(move || {
             let _ = tokio::runtime::Handle::current().block_on(async move {
-                let mut input = obj;
+                let _ = child.run_autonomous_loop(obj).await;
                 loop {
-                    let _ = child.run_autonomous_loop(input).await;
-                    match child.wait_for_next_injection().await {
-                        Some(msg) => input = msg,
+                    match child.wait_for_next_turn().await {
+                        Some(MemberTurnInput::Message(message)) => {
+                            let _ = child.run_autonomous_loop(message).await;
+                        }
+                        Some(MemberTurnInput::DurableWake) => {
+                            let _ = child.run_internal_mailbox_turn().await;
+                        }
                         None => break,
                     }
                 }
@@ -4241,6 +4434,13 @@ impl Agent {
                 reason: reason.clone(),
             });
         }
+        self.bridge_member_lifecycle(
+            &sid,
+            crate::swarm_event::AgentEventKind::PauseRequested,
+            crate::swarm_event::AgentLifecycleStatus::Paused,
+            reason.clone(),
+            "The coordinator paused this member's current turn.",
+        );
 
         serde_json::json!({
             "status": "paused",
@@ -4290,6 +4490,13 @@ impl Agent {
                 }
             }
         }
+        self.bridge_member_lifecycle(
+            sid,
+            crate::swarm_event::AgentEventKind::Closed,
+            crate::swarm_event::AgentLifecycleStatus::Closing,
+            reason.clone(),
+            "Close requested; cancelling the member runtime.",
+        );
 
         lifetime_cancel.cancel();
         let force = tokio::time::timeout(grace, run_ended.wait_for(|ended| *ended))
@@ -4319,6 +4526,13 @@ impl Agent {
                 }
             }
         }
+        self.bridge_member_lifecycle(
+            sid,
+            crate::swarm_event::AgentEventKind::Closed,
+            crate::swarm_event::AgentLifecycleStatus::Closed,
+            reason.clone(),
+            "Member closed cleanly.",
+        );
         self.running_subagents.remove_if_token(sid, &spawn_token);
         if let Some(ref mut ctx) = self.swarm_context {
             for member in ctx.members.iter_mut() {
@@ -6866,6 +7080,7 @@ mod durable_event_delivery_tests {
         agent: Agent,
         hub: Arc<MailboxHub>,
         session_id: AgentSessionId,
+        _event_rx: mpsc::Receiver<AgentMessage>,
         _sessions: tempfile::TempDir,
         _runtime: tempfile::TempDir,
     }
@@ -6889,6 +7104,7 @@ mod durable_event_delivery_tests {
             agent,
             hub,
             session_id,
+            _event_rx,
             _sessions: sessions,
             _runtime: runtime,
         }
@@ -6939,6 +7155,64 @@ mod durable_event_delivery_tests {
         assert_eq!(
             harness.hub.pending_for_session(&harness.session_id).unwrap(),
             0
+        );
+    }
+
+    /// A host wake is scheduling, not authored chat. The mailbox event is the
+    /// only input persisted for this turn; no empty/synthetic User entry may
+    /// appear merely because the TUI started the idle session.
+    #[tokio::test]
+    async fn an_internal_mailbox_turn_adds_no_fake_user_entry() {
+        let mut harness = harness();
+        let store = crate::swarm_store::SwarmStore::new(harness.hub.runtime_root()).unwrap();
+        let now = chrono::Utc::now();
+        store
+            .save_member(&crate::swarm_store::MemberRecord {
+                schema_version: crate::swarm_store::MEMBER_RECORD_SCHEMA_VERSION,
+                session_id: harness.session_id.clone(),
+                swarm_id: None,
+                original_swarm_id: None,
+                coordinator_session_id: None,
+                original_coordinator_session_id: None,
+                state: crate::swarm_event::AgentLifecycleStatus::Paused,
+                objective: "resume only after accepting durable work".into(),
+                last_report: None,
+                last_error: None,
+                launch: crate::swarm_store::AgentLaunchSpec::default(),
+                created_at: now,
+                last_active_at: now,
+                resume_count: 0,
+                transition_history: Vec::new(),
+            })
+            .unwrap();
+        let event = message_for(&harness.session_id, "wake from the real envelope");
+        harness.hub.send_event(&event).unwrap();
+
+        harness
+            .agent
+            .run_internal_mailbox_turn()
+            .await
+            .expect("internal turn completes");
+
+        let entries = harness.agent.session.load().unwrap();
+        assert!(entries.iter().any(|entry| {
+            matches!(entry, SessionEntry::AgentEvent { event: stored, .. }
+                if stored.event_id == event.event_id)
+        }));
+        assert_eq!(
+            store
+                .get_member(&harness.session_id)
+                .unwrap()
+                .expect("durable member record")
+                .state,
+            crate::swarm_event::AgentLifecycleStatus::Running,
+            "the receiver owns the Running transition when it accepts the turn"
+        );
+        assert!(
+            !entries
+                .iter()
+                .any(|entry| matches!(entry, SessionEntry::User { .. })),
+            "a mailbox wake must never masquerade as user-authored input"
         );
     }
 

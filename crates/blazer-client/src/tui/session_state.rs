@@ -67,6 +67,12 @@ pub struct TuiSessionState {
     /// `is_agent_running`, which feeds main-session behaviors (Esc-cancel
     /// wipes, session-picker spinners) that must not apply to members.
     pub sub_agent_turn_active: bool,
+    /// A wakeable durable event arrived while this session was busy. The host
+    /// rechecks the mailbox after the turn finishes instead of cancelling it.
+    pub mailbox_wake_pending: bool,
+    /// Authoritative lifecycle projection for swarm UI labels.
+    pub swarm_lifecycle: Option<blazer_core::AgentLifecycleStatus>,
+    pub swarm_lifecycle_reason: Option<String>,
 }
 
 impl TuiSessionState {
@@ -109,6 +115,9 @@ impl TuiSessionState {
             agent_errored: false,
             compacting_since: None,
             sub_agent_turn_active: false,
+            mailbox_wake_pending: false,
+            swarm_lifecycle: None,
+            swarm_lifecycle_reason: None,
         }
     }
 

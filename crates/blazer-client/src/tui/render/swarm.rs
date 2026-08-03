@@ -13,10 +13,26 @@ use ratatui::{
 };
 
 fn swarm_status(app: &App, state: &TuiSessionState) -> std::borrow::Cow<'static, str> {
-    if state.is_agent_running || state.streaming_response.is_some() {
-        tr!(app, "swarm-running")
-    } else {
-        tr!(app, "swarm-done")
+    use blazer_core::AgentLifecycleStatus as Status;
+    match state.swarm_lifecycle.as_ref() {
+        Some(Status::Spawning) => "spawning".into(),
+        Some(Status::Running) => tr!(app, "swarm-running"),
+        Some(Status::Idle) | Some(Status::Completed) => "idle".into(),
+        Some(Status::WaitingCoordinator) => "waiting coordinator".into(),
+        Some(Status::Paused) => "paused".into(),
+        Some(Status::Crashed) => "crashed".into(),
+        Some(Status::Closing) => "closing".into(),
+        Some(Status::Closed) | Some(Status::ForceClosed) => state
+            .swarm_lifecycle_reason
+            .as_deref()
+            .map(|reason| format!("closed ({reason})").into())
+            .unwrap_or_else(|| "closed".into()),
+        Some(Status::Failed) => "failed".into(),
+        Some(Status::Unknown(value)) => format!("unknown ({value})").into(),
+        None if state.is_agent_running || state.streaming_response.is_some() => {
+            tr!(app, "swarm-running")
+        }
+        None => tr!(app, "swarm-done"),
     }
 }
 
