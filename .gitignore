@@ -45,6 +45,7 @@ docs/ocr-architecture.md
 
 # Web build output and dev cache
 /web/build/
+/web/static/pyodide/
 /web/.svelte-kit/
 
 # Logs
