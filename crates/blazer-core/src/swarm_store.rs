@@ -501,6 +501,20 @@ impl StoreClock for ManualClock {
     }
 }
 
+/// What one [`SwarmStore::prune_closed`] pass removed.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PruneReport {
+    pub members: usize,
+    pub swarms: usize,
+    pub asks: usize,
+}
+
+impl PruneReport {
+    pub fn is_empty(&self) -> bool {
+        self.members == 0 && self.swarms == 0 && self.asks == 0
+    }
+}
+
 /// What a listing could read, plus what it could not.
 ///
 /// One unreadable file must never hide its healthy siblings: at startup that
@@ -1032,6 +1046,100 @@ impl SwarmStore {
         self.save_swarm(&source)?;
         self.save_swarm(&target)?;
         Ok(moved)
+    }
+
+    /// Drop records for work that finished longer ago than `older_than`.
+    ///
+    /// Bounded and observable: it only ever considers TERMINAL records — a
+    /// closed member, a swarm whose catalog entry says closed, a resolved ask
+    /// — and it reports what it removed. Anything running, idle, paused or
+    /// waiting is untouched however old it looks, because "old" is not
+    /// "finished": a member can sit idle for days and still be somebody's
+    /// worker.
+    ///
+    /// Session history is not touched at all. This prunes the runtime's own
+    /// bookkeeping, not the record of what was said.
+    pub fn prune_closed(&self, older_than: Duration) -> Result<PruneReport, SwarmStoreError> {
+        self.ensure_layout()?;
+        let cutoff = self.clock.now() - older_than;
+        let mut report = PruneReport::default();
+
+        let (members, _damaged) = self.list_members()?.into_parts();
+        // A member that is still on a live swarm's roster stays, whatever its
+        // own state says: the roster is what `swarm_list` counts.
+        let (swarms, _swarm_damage) = self
+            .list_swarms(
+                SwarmScope::All,
+                &SwarmFilter {
+                    include_closed: true,
+                    ..Default::default()
+                },
+            )?
+            .into_parts();
+        let live_rosters: std::collections::HashSet<AgentSessionId> = swarms
+            .iter()
+            .filter(|swarm| swarm.status != SwarmStatus::Closed)
+            .flat_map(|swarm| swarm.member_ids.iter().cloned())
+            .collect();
+
+        for member in &members {
+            let terminal = matches!(
+                member.state,
+                AgentLifecycleStatus::Closed
+                    | AgentLifecycleStatus::ForceClosed
+                    | AgentLifecycleStatus::Completed
+                    | AgentLifecycleStatus::Failed
+            );
+            if !terminal || member.last_active_at > cutoff {
+                continue;
+            }
+            if live_rosters.contains(&member.session_id) {
+                continue;
+            }
+            let path = self
+                .members_dir()
+                .join(format!("{}.json", member.session_id));
+            if fs::remove_file(&path).is_ok() {
+                report.members += 1;
+            }
+        }
+
+        for swarm in &swarms {
+            if swarm.status != SwarmStatus::Closed || swarm.updated_at > cutoff {
+                continue;
+            }
+            // A closed swarm whose members are still on disk stays readable:
+            // dropping the catalog entry first would orphan them.
+            let still_has_members = members
+                .iter()
+                .any(|member| member.swarm_id.as_ref() == Some(&swarm.swarm_id));
+            if still_has_members {
+                continue;
+            }
+            let path = self.swarms_dir().join(format!("{}.json", swarm.swarm_id));
+            if fs::remove_file(&path).is_ok() {
+                report.swarms += 1;
+            }
+        }
+
+        let mut ask_damage = Vec::new();
+        let asks: Vec<PersistedAsk> =
+            self.read_all(RecordKind::Asks, ASK_RECORD_SCHEMA_VERSION, &mut ask_damage)?;
+        for ask in &asks {
+            if ask.status == AskStatus::Open {
+                continue;
+            }
+            let settled = ask.answered_at.unwrap_or(ask.created_at);
+            if settled > cutoff {
+                continue;
+            }
+            let path = self.asks_dir().join(format!("{}.json", ask.request_id));
+            if fs::remove_file(&path).is_ok() {
+                report.asks += 1;
+            }
+        }
+
+        Ok(report)
     }
 
     pub fn save_member(&self, record: &MemberRecord) -> Result<(), SwarmStoreError> {
@@ -2376,6 +2484,85 @@ mod tests {
             )
             .unwrap();
         assert_eq!(attached.records().len(), 2, "both teams are attached to me");
+    }
+
+    /// Pruning is for the runtime's own bookkeeping, and its whole risk is
+    /// deleting something still in use. So it only ever considers TERMINAL
+    /// records, and "old" is never a reason on its own: a member can sit idle
+    /// for days and still be somebody's worker.
+    #[test]
+    fn pruning_removes_finished_work_and_nothing_else() {
+        let root = TempDir::new().unwrap();
+        let coordinator = AgentSessionId::new();
+        let live_swarm = SwarmId::new();
+        let dead_swarm = SwarmId::new();
+        let clock = Arc::new(ManualClock::new(timestamp(100_000)));
+        let store = SwarmStore::with_clock_and_identity(
+            root.path(),
+            clock,
+            LeaseIdentity::new("prune-host", 7, "start-prune"),
+        )
+        .unwrap();
+
+        store
+            .save_swarm(&swarm_record(&coordinator, &live_swarm, timestamp(1_000)))
+            .unwrap();
+        let mut closed_swarm = swarm_record(&coordinator, &dead_swarm, timestamp(1_000));
+        closed_swarm.status = SwarmStatus::Closed;
+        store.save_swarm(&closed_swarm).unwrap();
+
+        // Long finished, on the closed team: prunable.
+        let finished = AgentSessionId::new();
+        let mut record = member_record(
+            &coordinator,
+            &dead_swarm,
+            &finished,
+            AgentLifecycleStatus::Closed,
+        );
+        record.last_active_at = timestamp(1_010);
+        store.save_member(&record).unwrap();
+
+        // Idle since the same moment, but idle is not finished.
+        let idle = AgentSessionId::new();
+        let mut old_idle =
+            member_record(&coordinator, &live_swarm, &idle, AgentLifecycleStatus::Idle);
+        old_idle.last_active_at = timestamp(1_010);
+        store.save_member(&old_idle).unwrap();
+
+        // Finished, but only just: inside the window.
+        let recent = AgentSessionId::new();
+        let mut fresh = member_record(
+            &coordinator,
+            &dead_swarm,
+            &recent,
+            AgentLifecycleStatus::Completed,
+        );
+        fresh.last_active_at = timestamp(99_990);
+        store.save_member(&fresh).unwrap();
+
+        let report = store.prune_closed(Duration::seconds(3_600)).unwrap();
+
+        assert_eq!(report.members, 1, "only the finished, old member went");
+        assert!(
+            store.get_member(&finished).unwrap().is_none(),
+            "the finished member is gone"
+        );
+        assert!(
+            store.get_member(&idle).unwrap().is_some(),
+            "an old IDLE member is not finished work"
+        );
+        assert!(
+            store.get_member(&recent).unwrap().is_some(),
+            "a recently finished member is inside the window"
+        );
+        assert!(
+            store.get_swarm(&live_swarm).unwrap().is_some(),
+            "an active swarm is never pruned"
+        );
+        assert!(
+            store.get_swarm(&dead_swarm).unwrap().is_some(),
+            "and a closed swarm stays while any of its members is still on disk"
+        );
     }
 
     #[test]
