@@ -523,8 +523,21 @@ impl AgentBuilder {
                         crate::session::sanitize_user_content(content),
                     ));
                 }
-                SessionEntry::Assistant { content, .. } => {
-                    history.push(ChatMessage::text("assistant", content.clone()));
+                SessionEntry::Assistant {
+                    content, thinking, ..
+                } => {
+                    // The reasoning is persisted beside the answer, so a
+                    // reloaded turn has to carry it too. Dropping it here made
+                    // the same turn two different things depending on whether
+                    // it came from memory or from disk — and nothing sends the
+                    // field on the wire today, so it went unnoticed. The day
+                    // reasoning travels in its own field (Moonshot asks for it
+                    // by name in multi-turn tool calling), a resumed session
+                    // would quietly send less than a live one, and "sometimes"
+                    // is the one thing a cached prefix cannot survive.
+                    let mut message = ChatMessage::text("assistant", content.clone());
+                    message.thinking = thinking.clone();
+                    history.push(message);
                 }
                 SessionEntry::AgentEvent { event, .. } => {
                     history.push(ChatMessage::text("user", event.project_for_model()));
@@ -899,6 +912,61 @@ mod tests {
             agent.prompt_tools.contains(&ToolType::ReadFile),
             "unrelated tools must remain available, got: {:?}",
             agent.prompt_tools
+        );
+    }
+
+    /// A turn read back from disk must be the same turn that was written.
+    ///
+    /// Reasoning is persisted beside the answer but the rebuild dropped it, so
+    /// a resumed session carried strictly less than the live one it continued.
+    /// Nothing serialises the field on the wire yet, which is exactly why this
+    /// went unnoticed — and exactly why it has to be fixed before anything
+    /// does: a prefix that is complete when live and short after a resume is
+    /// the "sometimes" that costs every cached token.
+    #[test]
+    fn a_reloaded_assistant_turn_keeps_the_reasoning_it_was_saved_with() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let session_id = "reload-keeps-thinking";
+        let mut store = crate::session::SessionStore::new_in_dir(dir.path(), session_id).unwrap();
+        store
+            .append(&SessionEntry::User {
+                content: "why is the build slow?".into(),
+                ts: "1".into(),
+            })
+            .unwrap();
+        store
+            .append(&SessionEntry::Assistant {
+                content: "Because the linker runs twice.".into(),
+                thinking: Some("check the build graph first".into()),
+                ts: "2".into(),
+                input_tokens: Some(10),
+                output_tokens: Some(5),
+                model: Some("test-model".into()),
+                provider: Some("test-provider".into()),
+            })
+            .unwrap();
+
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let agent = AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id(session_id.to_string())
+            .workspace_dir(dir.path().to_path_buf())
+            .build(event_tx)
+            .expect("agent rebuilds from the stored session");
+
+        let assistant = agent
+            .history
+            .iter()
+            .find(|message| message.role == "assistant")
+            .expect("the stored assistant turn is in the rebuilt history");
+        assert_eq!(assistant.content, "Because the linker runs twice.");
+        assert_eq!(
+            assistant.thinking.as_deref(),
+            Some("check the build graph first"),
+            "the reasoning was written to disk and must come back with the turn"
         );
     }
 }
