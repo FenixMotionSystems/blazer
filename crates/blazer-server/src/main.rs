@@ -73,7 +73,7 @@ use auth_handlers::{
 };
 use backend::BackendManager;
 use backend_handlers::{
-    add_provider_handler, backend_complete_handler, backend_handler, backend_title_handler, capabilities_handler, delete_exa_key_handler, get_exa_key_handler,
+    add_provider_handler, backend_complete_handler, backend_handler, backend_title_handler, capabilities_handler, delete_exa_key_handler, diagnostics_handler, get_exa_key_handler,
     health_handler, provider_catalog_handler, provider_models_handler, refresh_models_handler,
     remove_model_handler, remove_provider_handler, select_backend_handler, set_exa_key_handler,
     set_model_context_handler, set_model_output_tokens_handler, set_model_reasoning_effort_handler,
@@ -939,6 +939,7 @@ async fn main() -> Result<()> {
 
     let protected = Router::new()
         .route("/api/capabilities", get(capabilities_handler))
+        .route("/api/diagnostics", get(diagnostics_handler))
         .route("/api/backend", get(backend_handler))
         .route("/api/backend/select", post(select_backend_handler))
         .route("/api/backend/update", post(update_backend_handler))
@@ -3669,6 +3670,7 @@ mod meta_parser_tests {
             vision_supported: false,
             context_size: 4096,
             candidate_models: None,
+            error: None,
         };
         let v = serde_json::to_value(&cap).unwrap();
         assert_eq!(v["providerId"], "granite-fim");

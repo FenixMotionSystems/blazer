@@ -118,6 +118,11 @@ pub(crate) struct WorkloadCapability {
     pub(crate) context_size: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) candidate_models: Option<Vec<CandidateModel>>,
+    /// Present when the workload's dedicated route is configured but its
+    /// provider handle cannot be resolved (e.g. the provider id no longer
+    /// exists). Carries the reason — the workload is broken, not absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) error: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -138,6 +143,23 @@ impl WorkloadCapability {
             vision_supported: handle.config.vision_supported_for_active_model(),
             context_size: handle.config.context_size_for_active_model(),
             candidate_models: None,
+            error: None,
+        }
+    }
+
+    /// A workload whose route is configured but whose provider handle cannot
+    /// be resolved. Deliberately NOT a `from_handle` of anything: the route is
+    /// broken, and a UI must be able to tell this from "not configured" (which
+    /// is simply: no entry at all).
+    pub(crate) fn from_error(error: &str) -> Self {
+        WorkloadCapability {
+            provider_id: String::new(),
+            active_model: None,
+            models: Vec::new(),
+            vision_supported: false,
+            context_size: 0,
+            candidate_models: None,
+            error: Some(error.to_string()),
         }
     }
 
@@ -252,8 +274,17 @@ pub(crate) async fn capabilities_handler(State(state): State<Arc<AppState>>) -> 
         .unwrap_or_else(|| vision.config.provider.clone());
     let oracle_model = oracle.config.model_name.clone();
 
-    let ocr_handle = state.backend.ocr_provider_handle().await.ok();
-    let title_handle = state.backend.title_provider_handle().await.ok();
+    // A workload handle that FAILS to resolve is a broken configuration, not
+    // an absent route — surfacing the error keeps "configured but broken" from
+    // masquerading as "not configured" (which is what `.ok()` used to do).
+    let (ocr_handle, ocr_error) = match state.backend.ocr_provider_handle().await {
+        Ok(handle) => (Some(handle), None),
+        Err(e) => (None, Some(e.to_string())),
+    };
+    let (title_handle, title_error) = match state.backend.title_provider_handle().await {
+        Ok(handle) => (Some(handle), None),
+        Err(e) => (None, Some(e.to_string())),
+    };
     let ocr_model = ocr_handle
         .as_ref()
         .and_then(|h| h.config.model_name.clone());
@@ -295,25 +326,45 @@ pub(crate) async fn capabilities_handler(State(state): State<Arc<AppState>>) -> 
         )
         .unwrap(),
     );
-    if let Ok(ocr) = state.backend.ocr_provider_handle().await {
-        workloads.insert(
-            "ocr".into(),
-            serde_json::to_value(WorkloadCapability::from_handle(&ocr).with_candidate_models(
-                build_candidate_models(&ocr.id, &ocr.config.base_url, false),
-            ))
-            .unwrap(),
-        );
+    match (ocr_handle.as_ref(), ocr_error.as_ref()) {
+        (Some(handle), _) => {
+            workloads.insert(
+                "ocr".into(),
+                serde_json::to_value(
+                    WorkloadCapability::from_handle(handle).with_candidate_models(
+                        build_candidate_models(&handle.id, &handle.config.base_url, false),
+                    ),
+                )
+                .unwrap(),
+            );
+        }
+        (None, Some(error)) => {
+            workloads.insert(
+                "ocr".into(),
+                serde_json::to_value(WorkloadCapability::from_error(error)).unwrap(),
+            );
+        }
+        (None, None) => {}
     }
-    if let Ok(title) = state.backend.title_provider_handle().await {
-        workloads.insert(
-            "title".into(),
-            serde_json::to_value(
-                WorkloadCapability::from_handle(&title).with_candidate_models(
-                    build_candidate_models(&title.id, &title.config.base_url, false),
-                ),
-            )
-            .unwrap(),
-        );
+    match (title_handle.as_ref(), title_error.as_ref()) {
+        (Some(handle), _) => {
+            workloads.insert(
+                "title".into(),
+                serde_json::to_value(
+                    WorkloadCapability::from_handle(handle).with_candidate_models(
+                        build_candidate_models(&handle.id, &handle.config.base_url, false),
+                    ),
+                )
+                .unwrap(),
+            );
+        }
+        (None, Some(error)) => {
+            workloads.insert(
+                "title".into(),
+                serde_json::to_value(WorkloadCapability::from_error(error)).unwrap(),
+            );
+        }
+        (None, None) => {}
     }
 
     axum::Json(serde_json::json!({
@@ -332,8 +383,10 @@ pub(crate) async fn capabilities_handler(State(state): State<Arc<AppState>>) -> 
         "titleModel": title_model,
         "ocrProviderId": ocr_handle.as_ref().map(|h| h.id.clone()),
         "ocrProviderLabel": ocr_handle.as_ref().map(|h| h.config.display_name(&h.id)),
+        "ocrError": ocr_error,
         "titleProviderId": title_handle.as_ref().map(|h| h.id.clone()),
         "titleProviderLabel": title_handle.as_ref().map(|h| h.config.display_name(&h.id)),
+        "titleError": title_error,
         "providerId":  active.id,
         "providerLabel": active.config.display_name(&active.id),
         "fimProviderId": fim.id,
@@ -838,6 +891,170 @@ pub(crate) async fn backend_title_handler(
     )
 }
 
+/// How long one workload health probe may take before it is counted as a
+/// failed probe. A probe result is a REPORT entry, never an error that aborts
+/// the diagnostics response — the timeout exists so a wedged endpoint cannot
+/// hang the endpoint instead.
+pub(crate) const WORKLOAD_PROBE_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(3);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum WorkloadStatus {
+    /// A dedicated route is configured and its endpoint answered the probe
+    /// with a healthy status.
+    Ok,
+    /// A dedicated route is configured but cannot serve: resolution failed
+    /// (misconfigured provider id), the probe errored, timed out, or the
+    /// endpoint answered with a non-ok status (unauth, 5xx, …).
+    Failing,
+    /// No dedicated route is configured for this workload. Not a failure —
+    /// there is simply nothing dedicated to probe. Never conflated with
+    /// `Failing`: absent and broken are different values.
+    NotConfigured,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct WorkloadHealthReport {
+    pub(crate) status: WorkloadStatus,
+    /// The provider currently serving this workload (dedicated route, or the
+    /// fallback when none is configured).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) provider_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) model: Option<String>,
+    /// Present only when `status == Failing`: what exactly went wrong.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) error: Option<String>,
+}
+
+impl WorkloadHealthReport {
+    fn not_configured() -> Self {
+        WorkloadHealthReport {
+            status: WorkloadStatus::NotConfigured,
+            provider_id: None,
+            model: None,
+            error: None,
+        }
+    }
+
+    fn failing(error: String) -> Self {
+        WorkloadHealthReport {
+            status: WorkloadStatus::Failing,
+            provider_id: None,
+            model: None,
+            error: Some(error),
+        }
+    }
+}
+
+/// Probe one provider handle. A probe failure is a RESULT — it downgrades the
+/// report to `Failing` with the reason, it never aborts anything. The timeout
+/// keeps a wedged endpoint (accepts, never answers) from hanging the caller:
+/// the provider's own HTTP client has no total request timeout by design.
+async fn probe_handle(
+    handle: &backend::BackendProviderHandle,
+    timeout: std::time::Duration,
+    report: &mut WorkloadHealthReport,
+) {
+    match tokio::time::timeout(timeout, handle.client.health()).await {
+        Ok(Ok(h)) if h.status == "ok" => {}
+        Ok(Ok(h)) => {
+            report.status = WorkloadStatus::Failing;
+            report.error = Some(format!("endpoint answered the probe with '{}'", h.status));
+        }
+        Ok(Err(e)) => {
+            report.status = WorkloadStatus::Failing;
+            report.error = Some(format!("probe failed: {e}"));
+        }
+        Err(_) => {
+            report.status = WorkloadStatus::Failing;
+            report.error = Some(format!("probe timed out after {}ms", timeout.as_millis()));
+        }
+    }
+}
+
+/// Build the three-state health report for ONE workload route.
+///
+/// `dedicated_route_configured` says whether the operator has wired a
+/// dedicated provider for this workload; `resolve` is the SAME resolver the
+/// production handlers use (resolution semantics are untouched — only the
+/// reporting is). A workload with no dedicated route reports `NotConfigured`
+/// (recording which fallback provider would serve it, without probing it — the
+/// active provider's health is `/health`'s contract). A configured route whose
+/// handle cannot be resolved — a provider id that no longer exists — is
+/// `Failing` with the resolution error, never "not configured".
+pub(crate) async fn workload_health_report<F, Fut>(
+    dedicated_route_configured: bool,
+    probe_timeout: std::time::Duration,
+    resolve: F,
+) -> WorkloadHealthReport
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<backend::BackendProviderHandle>>,
+{
+    let resolved = resolve().await;
+    if !dedicated_route_configured {
+        let mut report = WorkloadHealthReport::not_configured();
+        if let Ok(handle) = resolved {
+            report.provider_id = Some(handle.id);
+            report.model = handle.config.model_name;
+        }
+        return report;
+    }
+
+    let handle = match resolved {
+        Ok(handle) => handle,
+        Err(e) => return WorkloadHealthReport::failing(format!("route cannot be resolved: {e}")),
+    };
+    let mut report = WorkloadHealthReport {
+        status: WorkloadStatus::Ok,
+        provider_id: Some(handle.id.clone()),
+        model: handle.config.model_name.clone(),
+        error: None,
+    };
+    probe_handle(&handle, probe_timeout, &mut report).await;
+    report
+}
+
+pub(crate) async fn diagnostics_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let backend = state.backend.as_ref();
+    // All four probes run concurrently so a wedged endpoint costs one timeout,
+    // not four, and every failure stays a per-workload result.
+    let (title, ocr, vision, embeddings) = tokio::join!(
+        workload_health_report(
+            backend.has_title_provider().await,
+            WORKLOAD_PROBE_TIMEOUT,
+            || backend.title_provider_handle(),
+        ),
+        workload_health_report(
+            backend.has_ocr_provider().await,
+            WORKLOAD_PROBE_TIMEOUT,
+            || backend.ocr_provider_handle(),
+        ),
+        workload_health_report(
+            backend.has_vision_provider().await,
+            WORKLOAD_PROBE_TIMEOUT,
+            || backend.vision_provider_handle(),
+        ),
+        workload_health_report(
+            backend.has_embeddings_provider().await,
+            WORKLOAD_PROBE_TIMEOUT,
+            || backend.embeddings_provider_handle(),
+        ),
+    );
+    axum::Json(serde_json::json!({
+        "workloads": {
+            "title":      title,
+            "ocr":        ocr,
+            "vision":     vision,
+            "embeddings": embeddings,
+        },
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
+}
+
 #[cfg(test)]
 mod candidate_model_tests {
     use super::*;
@@ -907,5 +1124,465 @@ mod candidate_model_tests {
             by_url.len(),
             "the same provider reached two ways offers the same models"
         );
+    }
+}
+
+#[cfg(test)]
+mod diagnostics_tests {
+    use std::ffi::OsString;
+    use std::path::PathBuf;
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Duration;
+
+    use crate::backend::{BackendManager, UpdateBackendRoutesRequest};
+    use crate::config::{Config, LlmConfig};
+
+    use super::*;
+
+    // Serializes env-var mutation across the diagnostics tests in THIS test
+    // binary. (backend.rs's tests are a separate test executable — process
+    // env never crosses binaries, so no shared lock is needed.)
+    fn env_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    struct EnvOverride {
+        name: &'static str,
+        previous: Option<OsString>,
+    }
+
+    impl EnvOverride {
+        fn set(name: &'static str, value: &std::path::Path) -> Self {
+            let previous = std::env::var_os(name);
+            // SAFETY: diagnostics tests serialize env mutation with every other
+            // blazer-server test through the shared `env_lock`.
+            unsafe {
+                std::env::set_var(name, value);
+            }
+            Self { name, previous }
+        }
+    }
+
+    impl Drop for EnvOverride {
+        fn drop(&mut self) {
+            // SAFETY: see EnvOverride::set.
+            unsafe {
+                if let Some(previous) = self.previous.take() {
+                    std::env::set_var(self.name, previous);
+                } else {
+                    std::env::remove_var(self.name);
+                }
+            }
+        }
+    }
+
+    fn unique_temp_path(name: &str) -> PathBuf {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "blazer-diagnostics-test-{}-{}-{}",
+            std::process::id(),
+            now,
+            name
+        ))
+    }
+
+    fn local_provider(label: &str, model: &str) -> LlmConfig {
+        LlmConfig {
+            label: Some(label.into()),
+            base_url: "http://127.0.0.1:9/v1".into(),
+            model_name: Some(model.into()),
+            models: vec![model.into()],
+            ..LlmConfig::default()
+        }
+    }
+
+    fn routes_request(
+        ocr: Option<&str>,
+        title: Option<&str>,
+        vision: Option<&str>,
+    ) -> UpdateBackendRoutesRequest {
+        UpdateBackendRoutesRequest {
+            active_provider_id: None,
+            fim_provider_id: None,
+            vision_provider_id: vision.map(ToOwned::to_owned),
+            oracle_provider_id: None,
+            ocr_provider_id: ocr.map(ToOwned::to_owned),
+            title_provider_id: title.map(ToOwned::to_owned),
+            fim_model: None,
+            vision_model: None,
+            oracle_model: None,
+            ocr_model: None,
+            title_model: None,
+        }
+    }
+
+    /// A URL on a port we just closed: the next connect is refused, which makes
+    /// the probe fail fast and deterministically.
+    async fn dead_http_url() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        format!("http://{addr}/v1")
+    }
+
+    /// A real HTTP endpoint that answers every request (including the health
+    /// probe's GET /v1/models) with 200 OK.
+    async fn spawn_ok_server() -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}",
+                        )
+                        .await;
+                });
+            }
+        });
+        format!("http://{addr}/v1")
+    }
+
+    /// An endpoint that accepts connections and then never answers — the case
+    /// that used to hang a healthcheck forever (no total request timeout on the
+    /// provider HTTP client). The diagnostics probe must time out instead.
+    async fn spawn_hanging_server() -> String {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = sock.read(&mut buf).await;
+                    std::future::pending::<()>().await;
+                });
+            }
+        });
+        format!("http://{addr}/v1")
+    }
+
+    /// Build a manager with `alpha` as the active provider plus the providers
+    /// given, with all writable-store paths pointed at isolated temp files.
+    /// The env overrides live in the fixture for the whole test — dropping them
+    /// early would point the manager at the real ~/.blazer stores.
+    struct ManagerFixture {
+        manager: BackendManager,
+        _providers_env: EnvOverride,
+        _auth_env: EnvOverride,
+        _routes_env: EnvOverride,
+        providers_path: PathBuf,
+        auth_path: PathBuf,
+        routes_path: PathBuf,
+    }
+
+    async fn manager_with(extra: Vec<(&str, LlmConfig)>) -> ManagerFixture {
+        let providers_path = unique_temp_path("providers.json");
+        let auth_path = unique_temp_path("auth.json");
+        let routes_path = unique_temp_path("routes.json");
+        let providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("alpha".into());
+        config
+            .providers
+            .insert("alpha".into(), local_provider("Alpha", "alpha-model"));
+        for (id, llm) in extra {
+            config.providers.insert(id.into(), llm);
+        }
+        let manager = BackendManager::new(&config).unwrap();
+        ManagerFixture {
+            manager,
+            _providers_env: providers_env,
+            _auth_env: auth_env,
+            _routes_env: routes_env,
+            providers_path,
+            auth_path,
+            routes_path,
+        }
+    }
+
+    fn cleanup(fixture: &ManagerFixture) {
+        let _ = std::fs::remove_file(&fixture.providers_path);
+        let _ = std::fs::remove_file(&fixture.auth_path);
+        let _ = std::fs::remove_file(&fixture.routes_path);
+    }
+
+    /// A workload with no dedicated route must report `NotConfigured` — and the
+    /// report records which fallback provider would serve it (except
+    /// embeddings, which has no fallback at all).
+    #[tokio::test]
+    async fn unconfigured_workloads_report_not_configured() {
+        let _guard = env_lock().lock().unwrap();
+        let fixture = manager_with(vec![]).await;
+        let manager = &fixture.manager;
+
+        let title =         workload_health_report(
+            manager.has_title_provider().await,
+            WORKLOAD_PROBE_TIMEOUT,
+            || manager.title_provider_handle(),
+        )
+        .await;
+        assert_eq!(title.status, WorkloadStatus::NotConfigured);
+        assert_eq!(title.provider_id.as_deref(), Some("alpha"));
+
+        let ocr =         workload_health_report(
+            manager.has_ocr_provider().await,
+            WORKLOAD_PROBE_TIMEOUT,
+            || manager.ocr_provider_handle(),
+        )
+        .await;
+        assert_eq!(ocr.status, WorkloadStatus::NotConfigured);
+        assert_eq!(ocr.provider_id.as_deref(), Some("alpha"));
+
+        let vision =         workload_health_report(
+            manager.has_vision_provider().await,
+            WORKLOAD_PROBE_TIMEOUT,
+            || manager.vision_provider_handle(),
+        )
+        .await;
+        assert_eq!(vision.status, WorkloadStatus::NotConfigured);
+
+        let embeddings =         workload_health_report(
+            manager.has_embeddings_provider().await,
+            WORKLOAD_PROBE_TIMEOUT,
+            || manager.embeddings_provider_handle(),
+        )
+        .await;
+        assert_eq!(embeddings.status, WorkloadStatus::NotConfigured);
+        assert!(embeddings.provider_id.is_none());
+        assert!(embeddings.error.is_none());
+
+        cleanup(&fixture);
+    }
+
+    /// The core regression: a configured route whose endpoint is unreachable
+    /// must be reported `Failing` — under no circumstances may it collapse into
+    /// the same value as an unconfigured route. (The old `.ok()` swallow did
+    /// exactly that.)
+    #[tokio::test]
+    async fn configured_but_unreachable_route_reports_failing_never_not_configured() {
+        let _guard = env_lock().lock().unwrap();
+        let mut ocr_provider = local_provider("Ocr", "ocr-model");
+        ocr_provider.base_url = dead_http_url().await;
+        let fixture = manager_with(vec![("ocr", ocr_provider)]).await;
+        let manager = &fixture.manager;
+        manager
+            .update_routes(routes_request(Some("ocr"), None, None))
+            .await
+            .unwrap();
+
+        let report =         workload_health_report(
+            manager.has_ocr_provider().await,
+            WORKLOAD_PROBE_TIMEOUT,
+            || manager.ocr_provider_handle(),
+        )
+        .await;
+
+        assert_eq!(report.status, WorkloadStatus::Failing);
+        assert_ne!(
+            report.status,
+            WorkloadStatus::NotConfigured,
+            "a configured-but-unreachable route must never read as not-configured"
+        );
+        assert!(
+            report.error.is_some(),
+            "the failure must carry the probe error"
+        );
+
+        cleanup(&fixture);
+    }
+
+    /// A dedicated route pointing at a provider id that does not exist in the
+    /// provider map is a misconfiguration, not an absence — resolution errors
+    /// are reported, never swallowed into "not configured". This is the
+    /// hand-edited-route-store path: `update_routes` validates ids, but the
+    /// stored routes file is loaded unvalidated at construction (that is how a
+    /// stale route survives a provider being removed).
+    #[tokio::test]
+    async fn misconfigured_provider_id_reports_failing_never_not_configured() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers.json");
+        let auth_path = unique_temp_path("auth.json");
+        let routes_path = unique_temp_path("routes.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+        blazer_common::routes_store::save_at(
+            &routes_path,
+            &blazer_common::routes_store::RoutesStoreFile {
+                ocr_provider_id: Some("ghost".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("alpha".into());
+        config
+            .providers
+            .insert("alpha".into(), local_provider("Alpha", "alpha-model"));
+        let manager = BackendManager::new(&config).unwrap();
+
+        let report =         workload_health_report(
+            manager.has_ocr_provider().await,
+            WORKLOAD_PROBE_TIMEOUT,
+            || manager.ocr_provider_handle(),
+        )
+        .await;
+
+        assert_eq!(report.status, WorkloadStatus::Failing);
+        assert_ne!(report.status, WorkloadStatus::NotConfigured);
+        assert!(
+            report.error.as_deref().unwrap_or_default().contains("ghost"),
+            "the report must say which provider id failed to resolve: {:?}",
+            report.error
+        );
+
+        let _ = std::fs::remove_file(&providers_path);
+        let _ = std::fs::remove_file(&auth_path);
+        let _ = std::fs::remove_file(&routes_path);
+    }
+
+    /// A configured route whose endpoint actually answers health is `Ok` —
+    /// proving the probe path works end to end and is distinguishable from
+    /// both other states.
+    #[tokio::test]
+    async fn configured_and_reachable_route_reports_ok() {
+        let _guard = env_lock().lock().unwrap();
+        let mut title_provider = local_provider("Title", "title-model");
+        title_provider.base_url = spawn_ok_server().await;
+        let fixture = manager_with(vec![("title", title_provider)]).await;
+        let manager = &fixture.manager;
+        manager
+            .update_routes(routes_request(None, Some("title"), None))
+            .await
+            .unwrap();
+
+        let report =         workload_health_report(
+            manager.has_title_provider().await,
+            WORKLOAD_PROBE_TIMEOUT,
+            || manager.title_provider_handle(),
+        )
+        .await;
+
+        assert_eq!(report.status, WorkloadStatus::Ok);
+        assert_eq!(report.provider_id.as_deref(), Some("title"));
+        assert!(report.error.is_none());
+
+        cleanup(&fixture);
+    }
+
+    /// An endpoint that accepts connections but never answers must not hang
+    /// the diagnostic — the probe timeout turns it into a `Failing` result.
+    #[tokio::test]
+    async fn a_wedged_endpoint_does_not_hang_the_report() {
+        let _guard = env_lock().lock().unwrap();
+        let mut ocr_provider = local_provider("Ocr", "ocr-model");
+        ocr_provider.base_url = spawn_hanging_server().await;
+        let fixture = manager_with(vec![("ocr", ocr_provider)]).await;
+        let manager = &fixture.manager;
+        manager
+            .update_routes(routes_request(Some("ocr"), None, None))
+            .await
+            .unwrap();
+
+        let report =         workload_health_report(
+            manager.has_ocr_provider().await,
+            Duration::from_millis(300),
+            || manager.ocr_provider_handle(),
+        )
+        .await;
+
+        assert_eq!(report.status, WorkloadStatus::Failing);
+        assert!(
+            report.error.as_deref().unwrap_or_default().contains("timed out"),
+            "the wedge must surface as a timeout: {:?}",
+            report.error
+        );
+
+        cleanup(&fixture);
+    }
+
+    /// Embeddings is where the conflation was worst: an unconfigured embedder
+    /// returned the same `None` as a broken one (both made RAG silently degrade
+    /// to the manifest). Configured-but-dead must read `Failing`, and the
+    /// unconfigured mirror must read `NotConfigured` — two different values.
+    #[tokio::test]
+    async fn embeddings_configured_but_broken_is_failing_while_absent_is_not_configured() {
+        let _guard = env_lock().lock().unwrap();
+        let fixture = manager_with(vec![]).await;
+        let manager = &fixture.manager;
+
+        let absent =         workload_health_report(
+            manager.has_embeddings_provider().await,
+            WORKLOAD_PROBE_TIMEOUT,
+            || manager.embeddings_provider_handle(),
+        )
+        .await;
+        assert_eq!(absent.status, WorkloadStatus::NotConfigured);
+        cleanup(&fixture);
+
+        // Fresh manager whose routes store names a dedicated — but dead —
+        // embeddings provider. The routes file must exist BEFORE construction:
+        // the embeddings route is loaded only from the writable store.
+        let providers_path = unique_temp_path("providers.json");
+        let auth_path = unique_temp_path("auth.json");
+        let routes_path = unique_temp_path("routes.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+        blazer_common::routes_store::save_at(
+            &routes_path,
+            &blazer_common::routes_store::RoutesStoreFile {
+                embeddings_provider_id: Some("embed".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("alpha".into());
+        config
+            .providers
+            .insert("alpha".into(), local_provider("Alpha", "alpha-model"));
+        let mut embed = local_provider("Embed", "embed-model");
+        embed.base_url = dead_http_url().await;
+        config.providers.insert("embed".into(), embed);
+        let manager = BackendManager::new(&config).unwrap();
+
+        let broken =         workload_health_report(
+            manager.has_embeddings_provider().await,
+            WORKLOAD_PROBE_TIMEOUT,
+            || manager.embeddings_provider_handle(),
+        )
+        .await;
+        assert_eq!(broken.status, WorkloadStatus::Failing);
+        assert_ne!(
+            broken.status,
+            WorkloadStatus::NotConfigured,
+            "a configured-but-dead embedder must never read as not-configured"
+        );
+        assert!(broken.error.is_some());
+
+        let _ = std::fs::remove_file(&providers_path);
+        let _ = std::fs::remove_file(&auth_path);
+        let _ = std::fs::remove_file(&routes_path);
     }
 }

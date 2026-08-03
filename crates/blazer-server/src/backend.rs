@@ -728,6 +728,25 @@ impl BackendManager {
         self.title_provider_id.read().await.is_some()
     }
 
+    /// True when a dedicated OCR provider is configured (as opposed to OCR
+    /// falling back to the vision/active provider). Read-only configuration
+    /// access for health reporting — resolution is unchanged.
+    pub async fn has_ocr_provider(&self) -> bool {
+        self.ocr_provider_id.read().await.is_some()
+    }
+
+    /// True when a dedicated vision provider is configured (as opposed to
+    /// vision falling back to the active provider).
+    pub async fn has_vision_provider(&self) -> bool {
+        self.vision_provider_id.read().await.is_some()
+    }
+
+    /// True when a dedicated embeddings (RAG) provider is configured.
+    /// Embeddings has no fallback, so this doubles as "the workload exists".
+    pub async fn has_embeddings_provider(&self) -> bool {
+        self.embeddings_provider_id.read().await.is_some()
+    }
+
     pub async fn snapshot(&self) -> Result<BackendStateView> {
         let routes = self.route_handles().await?;
         let active_id = routes.agent.id.clone();
