@@ -1,20 +1,29 @@
 /**
  * ChatGPT-style "Ejecutar" for fenced code blocks — engine side.
  *
- * Two engines, both containment-first:
+ * Two engines, with DELIBERATELY different containment — do not read this as
+ * "both are null-origin", because they are not:
  *
  *  - JavaScript runs in a hidden iframe with `sandbox="allow-scripts"` and NO
- *    allow-same-origin — the same null-origin containment as the canvas
- *    preview. Model-written code cannot reach the app's session, and whatever
- *    it prints comes back only as postMessage text (see parseRunOutput, which
- *    trusts nothing else in the message).
+ *    allow-same-origin: a true null origin, the same containment as the
+ *    canvas preview. Model-written code cannot reach the app's session, and
+ *    whatever it prints comes back only as postMessage text (see
+ *    parseRunOutput, which trusts nothing else in the message).
  *
- *  - Python runs in a Web Worker driving a vendored Pyodide
- *    (web/static/pyodide, ~12 MB, offline like the rest of Blazer). A worker
- *    can be terminated, so an infinite loop does not take the tab with it.
- *    There is no stdin: `input()` raises, exactly like ChatGPT's runner.
- *    Interactive snippets are what the (future) server-side PTY endpoint is
- *    for — see docs/web-run-endpoint-spec.md.
+ *  - Python runs in a Web Worker driving a vendored Pyodide — and a worker
+ *    shares the APP'S origin. That is a real asymmetry with the iframe, not a
+ *    detail. It is not exploitable today: the session token lives in
+ *    localStorage (invisible to workers), the app sets no cookies and uses no
+ *    IndexedDB, and the server rejects tokenless calls outright. But if auth
+ *    ever moves to cookies or anything sensitive lands in IndexedDB, this
+ *    engine must move behind the separate origin first (the one deferred to
+ *    the blazer-server work) — the iframe pattern is the template.
+ *
+ *    What the worker model DOES buy: terminate() always stops a runaway loop,
+ *    and the ~12 MB engine loads lazily on first Python run. There is no
+ *    stdin: `input()` raises, exactly like ChatGPT's runner. Interactive
+ *    snippets are what the (future) server-side PTY endpoint is for — see
+ *    docs/web-run-endpoint-spec.md.
  */
 
 export type RunnableLang = 'js' | 'python';
@@ -93,9 +102,21 @@ export function extractRunnableBlocks(
 export function buildJsReplHtml(): string {
   return `<!DOCTYPE html><html><head><meta charset="utf-8"><script>(function(){
   var lines = 0;
+  var truncated = false;
   function post(kind, text){
-    if (lines >= ${MAX_OUTPUT_LINES}) return;
-    lines++;
+    // The budget applies to bulk output ONLY. Control messages (done, error,
+    // ready) always get through: a 600-line print loop must not swallow the
+    // 'done' that stops the spinner, and a flood followed by a throw must
+    // surface the error — a silent dead panel is the canvas bug all over.
+    if (kind === 'stdout' || kind === 'stderr') {
+      if (lines >= ${MAX_OUTPUT_LINES}) {
+        if (truncated) return;
+        truncated = true;
+        text = '… salida truncada tras ${MAX_OUTPUT_LINES} líneas …';
+      } else {
+        lines++;
+      }
+    }
     try { parent.postMessage({ type: ${JSON.stringify(RUN_MESSAGE_TYPE)}, kind: kind, text: String(text) }, '*'); } catch (e) {}
   }
   function fmt(args){
@@ -119,6 +140,7 @@ export function buildJsReplHtml(): string {
     var d = e.data;
     if (!d || d.type !== ${JSON.stringify(EXEC_MESSAGE_TYPE)} || typeof d.code !== 'string') return;
     lines = 0;
+    truncated = false;
     var t0 = performance.now();
     try { (0, eval)(d.code); }
     catch (err) { post('error', String(err && err.message || err)); }

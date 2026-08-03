@@ -95,6 +95,11 @@ class CodeRunnerStore {
 
   /** Kill the current run and rebuild that env so nothing half-run lingers. */
   stop(): void {
+    // NOTE for JS: there is no "please stop" message. While the eval loops,
+    // the frame's event loop is blocked and will never read a posted stop —
+    // the only kill switch is removing the iframe from the DOM (rebuildEnv).
+    // The worker, by contrast, answers to terminate(). Both paths below end
+    // in env teardown for exactly this reason.
     if (this.status === 'idle') return;
     const engine = this.lastBlock?.engine ?? 'js';
     this.finishRun();

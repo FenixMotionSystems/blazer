@@ -20,9 +20,33 @@
 
 let pyodideReady = null;
 
+// Same output budget as the JS frame: stdout/stderr are capped, control
+// messages never are. Without this, `while True: print(x)` drowns the main
+// thread in postMessage and the Stop button becomes unclickable — terminate()
+// only helps if the UI stays responsive enough to reach it.
+const MAX_OUTPUT_LINES = 500;
+let linesSent = 0;
+let truncated = false;
+
+function postOutput(type, text) {
+  if (type === 'stdout' || type === 'stderr') {
+    if (linesSent >= MAX_OUTPUT_LINES) {
+      if (truncated) return;
+      truncated = true;
+      text = '… salida truncada tras ' + MAX_OUTPUT_LINES + ' líneas …';
+      type = 'stderr';
+    } else {
+      linesSent++;
+    }
+  }
+  postMessage({ type, text });
+}
+
 onmessage = async (event) => {
   const { code } = event.data || {};
   if (typeof code !== 'string') return;
+  linesSent = 0;
+  truncated = false;
   try {
     if (!pyodideReady) {
       postMessage({ type: 'status', text: 'loading' });
@@ -32,8 +56,8 @@ onmessage = async (event) => {
       pyodideReady = loadPyodide({ indexURL: 'pyodide/' });
     }
     const pyodide = await pyodideReady;
-    pyodide.setStdout({ batched: (text) => postMessage({ type: 'stdout', text }) });
-    pyodide.setStderr({ batched: (text) => postMessage({ type: 'stderr', text }) });
+    pyodide.setStdout({ batched: (text) => postOutput('stdout', text) });
+    pyodide.setStderr({ batched: (text) => postOutput('stderr', text) });
     postMessage({ type: 'status', text: 'running' });
     const t0 = performance.now();
     await pyodide.runPythonAsync(code);
