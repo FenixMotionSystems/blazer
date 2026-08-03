@@ -1100,6 +1100,95 @@ short lists is fine). In the SAME turn where you have new or revised fields, cal
 mod tests {
     use super::*;
 
+    fn tool_ids(
+        surface: ClientSurface,
+        workload: PromptWorkload,
+        has_oracle: bool,
+        has_mcp: bool,
+    ) -> Vec<String> {
+        available_host_tools_json(surface, workload, true, true, has_mcp, has_oracle, &[])
+            .iter()
+            .filter_map(|tool| tool["id"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    /// The web-chat tool list is an allowlist, and its whole job is to keep
+    /// the tools that reach outside the sandbox — a shell, the host's git, a
+    /// paid external model, anything that spawns more agents — away from a
+    /// surface anyone can reach with a browser. Nothing else enforces it: add
+    /// a tool to the wrong `vec!` and it is simply exposed.
+    ///
+    /// Stated as "these must be absent" rather than as the exact list, so
+    /// adding a harmless tool does not fail the test while adding a dangerous
+    /// one does.
+    #[test]
+    fn web_chat_is_never_handed_a_tool_that_reaches_past_the_sandbox() {
+        // Asked for with everything the server could possibly offer.
+        let ids = tool_ids(ClientSurface::Web, PromptWorkload::Chat, true, true);
+
+        for forbidden in [
+            ToolType::Bash,
+            ToolType::Git,
+            ToolType::OracleCall,
+            ToolType::SubAgent,
+            ToolType::SubAgentInject,
+            ToolType::SubAgentResume,
+            ToolType::SwarmSpawn,
+            ToolType::SwarmAdd,
+            ToolType::SwarmClose,
+            ToolType::SwitchMode,
+            ToolType::MoveFile,
+            ToolType::CopyFile,
+        ] {
+            assert!(
+                !ids.iter().any(|id| id == forbidden.name()),
+                "web chat was handed `{}`",
+                forbidden.name()
+            );
+        }
+
+        // And it still gets the tools it is supposed to work with, so the
+        // guarantee cannot be met by handing it nothing.
+        for expected in [
+            ToolType::ReadFile,
+            ToolType::WriteFile,
+            ToolType::WorkspaceExec,
+            ToolType::ArtifactPublish,
+        ] {
+            assert!(
+                ids.iter().any(|id| id == expected.name()),
+                "web chat lost `{}`",
+                expected.name()
+            );
+        }
+    }
+
+    /// The same restriction is keyed on BOTH surface and workload: a web
+    /// client doing agent work is a different thing from web chat, and a TUI
+    /// is not restricted at all. Getting either half wrong would silently
+    /// widen or cripple the surface.
+    #[test]
+    fn the_restriction_is_web_chat_only() {
+        let tui = tool_ids(ClientSurface::Tui, PromptWorkload::Chat, true, true);
+        assert!(
+            tui.iter().any(|id| id == ToolType::Bash.name()),
+            "a local TUI keeps its shell"
+        );
+        assert!(
+            tui.iter().any(|id| id == ToolType::OracleCall.name()),
+            "and its oracle when one is configured"
+        );
+    }
+
+    /// Capability gates are AND, not OR: a tool nobody configured stays out
+    /// even on an unrestricted surface.
+    #[test]
+    fn an_unconfigured_capability_is_not_offered() {
+        let without = tool_ids(ClientSurface::Tui, PromptWorkload::Chat, false, false);
+        assert!(!without.iter().any(|id| id == ToolType::OracleCall.name()));
+        assert!(!without.iter().any(|id| id == ToolType::McpCall.name()));
+    }
+
     #[test]
     fn test_build_builder_system_prompt() {
         let base = "base system prompt";
