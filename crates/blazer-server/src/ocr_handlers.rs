@@ -666,6 +666,75 @@ pub(crate) async fn handle_render_pdf_pages_tool(
     )
 }
 
+/// Refuse a runner workspace that no longer belongs to this session's project.
+///
+/// Returns `None` when the request carries no runner binding (nothing to check)
+/// or when the binding is still legitimate. Returns the ready-made refusal
+/// otherwise.
+///
+/// Fail-closed on purpose: if the runner cannot be reached to confirm ownership,
+/// the tool does not run. An unverifiable binding is exactly the case this exists
+/// for, and letting it through would defeat the check.
+async fn deny_stale_runner_workspace(
+    state: &AppState,
+    request: &RemoteToolExecuteRequest,
+) -> Option<(StatusCode, axum::Json<RemoteToolExecuteResponse>)> {
+    let args = request.args.as_object()?;
+    let str_arg = |key: &str| args.get(key).and_then(|v| v.as_str()).unwrap_or("").trim();
+
+    let workspace_id = str_arg("runner_workspace_id");
+    let base_url = str_arg("runner_base_url");
+    let session_id = str_arg("session_id");
+    if workspace_id.is_empty() || base_url.is_empty() || session_id.is_empty() {
+        return None;
+    }
+
+    let scope = crate::runner::project_scope_for_session(&state.config, session_id);
+    let refuse = |reason: String| {
+        Some((
+            StatusCode::FORBIDDEN,
+            axum::Json(RemoteToolExecuteResponse {
+                success: false,
+                output: String::new(),
+                error: Some(reason),
+            }),
+        ))
+    };
+
+    let workspaces = match crate::runner::list_runner_workspaces(base_url).await {
+        Ok((workspaces, _)) => workspaces,
+        Err(e) => {
+            return refuse(format!(
+                "could not confirm this workspace still belongs to the session's project: {e}"
+            ))
+        }
+    };
+
+    let meta = workspaces
+        .iter()
+        .find(|ws| ws.get("id").and_then(|id| id.as_str()) == Some(workspace_id));
+    let allowed = meta
+        .map(|ws| crate::runner::workspace_usable_by_scope(ws, scope.as_deref()))
+        .unwrap_or(false);
+
+    crate::runner::record_workspace_access(
+        &std::path::PathBuf::from(&state.config.storage.worktrees_dir),
+        session_id,
+        scope.as_deref(),
+        workspace_id,
+        &format!("use:{}", request.tool_name),
+        allowed,
+    );
+
+    if allowed {
+        return None;
+    }
+    refuse(format!(
+        "workspace '{workspace_id}' does not belong to this session's project any more — \
+         the session was moved. Start a new turn so the agent picks up its current workspace."
+    ))
+}
+
 /// Build the tool result text for `render_pdf_pages`. Pure so tests can feed the
 /// exact bytes the model receives back into the agent's image extractor.
 ///
@@ -1076,6 +1145,17 @@ pub(crate) async fn remote_tool_execute_handler(
             }),
         );
     };
+
+    // One gate for every runner-bound tool, before any of them branches.
+    //
+    // The manifest bakes `runner_workspace_id` when the agent is built, so a
+    // session moved to another project keeps reaching its old workspace for as
+    // long as that agent lives — listing and attaching resolve the scope fresh
+    // and refuse it, but exec and publish carry the baked id and never asked.
+    // Authorising here, where the workspace is used, is what closes that window.
+    if let Some(denied) = deny_stale_runner_workspace(&state, &request).await {
+        return denied;
+    }
 
     if tool_type == ToolType::WorkspacePutAttachment {
         return handle_put_attachment_tool(&state, &request).await;

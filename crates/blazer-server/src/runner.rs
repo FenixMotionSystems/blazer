@@ -103,6 +103,36 @@ pub fn workspace_visible_to_scope(meta: &Value, owner_scope: Option<&str>) -> bo
         && meta.get("owner_scope").and_then(Value::as_str) == Some(owner_scope)
 }
 
+/// May a session still USE this workspace — execute in it, publish into it?
+///
+/// This is a different question from `workspace_visible_to_scope`, and reusing
+/// that one here would be a bug: it demands `kind == "persistent"`, so every
+/// ephemeral workspace — which is what most sessions actually run in — would be
+/// refused.
+///
+/// Why the check has to exist at all: the host manifest bakes
+/// `runner_workspace_id` when the agent is built. Move the session to another
+/// project afterwards and a *live* agent keeps that binding, because nothing
+/// rebuilds its manifest. Listing and attaching self-correct (they resolve the
+/// scope fresh on every call), so the only paths left reaching the old project's
+/// workspace are the ones that use the baked id: `workspace_exec`,
+/// `artifact_publish` and friends. Authorising where the workspace is USED — not
+/// only where it is offered — is what closes that window. Filtering what is
+/// advertised while leaving execution unchecked is control by ignorance, not
+/// authorisation.
+///
+/// The rule is equality of scope, including the absent case: a session with no
+/// project may use a workspace with no owner, and neither may cross into the
+/// other. Fail closed on a mismatch.
+pub fn workspace_usable_by_scope(meta: &Value, session_scope: Option<&str>) -> bool {
+    fn normalise(value: Option<&str>) -> Option<&str> {
+        value.map(str::trim).filter(|scope| !scope.is_empty())
+    }
+
+    let workspace_scope = normalise(meta.get("owner_scope").and_then(Value::as_str));
+    normalise(session_scope) == workspace_scope
+}
+
 static ACCESS_AUDIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Append an authorization decision for a workspace operation. Audit failures
@@ -940,5 +970,71 @@ mod tests {
         // The same predicate is used by attach-by-id, so project B is denied
         // even when it knows project A's workspace id.
         assert!(!workspace_visible_to_scope(&workspace_a, Some("project-b")));
+    }
+
+    // --- Using a workspace after the session moved project ---
+    //
+    // The manifest bakes runner_workspace_id at agent build time. These pin the
+    // rule that closes the stale-binding window without breaking the common case.
+
+    fn ws(kind: &str, owner_scope: Option<&str>) -> Value {
+        match owner_scope {
+            Some(scope) => serde_json::json!({"kind": kind, "owner_scope": scope}),
+            None => serde_json::json!({"kind": kind}),
+        }
+    }
+
+    #[test]
+    fn an_ephemeral_workspace_of_the_same_project_stays_usable() {
+        // The regression this guards: reusing workspace_visible_to_scope here
+        // would demand kind == "persistent" and refuse every ordinary session.
+        assert!(workspace_usable_by_scope(
+            &ws("ephemeral", Some("project-a")),
+            Some("project-a")
+        ));
+    }
+
+    #[test]
+    fn a_workspace_left_behind_by_a_move_is_refused() {
+        // Session was moved from project-a to project-b; its live agent still
+        // holds project-a's workspace id in its manifest.
+        assert!(!workspace_usable_by_scope(
+            &ws("ephemeral", Some("project-a")),
+            Some("project-b")
+        ));
+        assert!(!workspace_usable_by_scope(
+            &ws("persistent", Some("project-a")),
+            Some("project-b")
+        ));
+    }
+
+    #[test]
+    fn a_loose_session_and_an_unowned_workspace_match() {
+        assert!(workspace_usable_by_scope(&ws("ephemeral", None), None));
+    }
+
+    #[test]
+    fn scope_may_not_be_crossed_in_either_direction() {
+        // A session that gained a project must not keep using an unowned
+        // workspace, and a loose session must not reach into a project's.
+        assert!(!workspace_usable_by_scope(
+            &ws("ephemeral", None),
+            Some("project-a")
+        ));
+        assert!(!workspace_usable_by_scope(
+            &ws("ephemeral", Some("project-a")),
+            None
+        ));
+    }
+
+    #[test]
+    fn blank_scopes_are_treated_as_absent_not_as_a_distinct_value() {
+        // "" arriving from JSON must not accidentally authorise anything, nor
+        // be a scope of its own that only matches another "".
+        assert!(workspace_usable_by_scope(&ws("ephemeral", Some("   ")), None));
+        assert!(!workspace_usable_by_scope(
+            &ws("ephemeral", Some("  ")),
+            Some("project-a")
+        ));
     }
 }
