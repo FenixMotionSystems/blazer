@@ -26,7 +26,7 @@ impl PermissionMode {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct GenerationConfig {
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
@@ -95,6 +95,463 @@ pub struct UserAgentGenerationConfig {
     /// User-defined agent profiles. Key = profile name.
     #[serde(default)]
     pub profiles: BTreeMap<String, UserAgentProfile>,
+}
+
+/// The precedence layer which supplied one resolved child-runtime value.
+///
+/// These values are persisted beside a swarm member's launch spec. They are
+/// intentionally configuration names rather than file paths: a resumed member
+/// must be reconstructible without leaking where a secret-bearing provider
+/// config lived on the spawning host.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuntimeValueSource {
+    #[default]
+    ProviderDefault,
+    ParentTurn,
+    Builtin,
+    AgentDefaults,
+    AgentBase,
+    NamedProfile,
+    SpawnOverride,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct GenerationRuntimeProvenance {
+    pub temperature: RuntimeValueSource,
+    pub top_p: RuntimeValueSource,
+    pub top_k: RuntimeValueSource,
+    pub presence_penalty: RuntimeValueSource,
+    pub min_p: RuntimeValueSource,
+    pub enable_thinking: RuntimeValueSource,
+    pub reasoning_effort: RuntimeValueSource,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct AgentRuntimeProvenance {
+    pub provider_id: RuntimeValueSource,
+    pub model: RuntimeValueSource,
+    pub generation: GenerationRuntimeProvenance,
+    pub system_prompt: RuntimeValueSource,
+    pub max_iterations: RuntimeValueSource,
+    pub permission_mode: RuntimeValueSource,
+    pub tools_blocked: RuntimeValueSource,
+    pub tool_mode: RuntimeValueSource,
+    pub context_window_tokens: RuntimeValueSource,
+    pub output_reserve_tokens: RuntimeValueSource,
+}
+
+/// Per-model metadata which is safe to carry through runtime resolution.
+/// Provider credentials and arbitrary provider headers never enter this type.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ModelRuntimeDefaults {
+    #[serde(default)]
+    pub generation: GenerationConfig,
+    #[serde(default)]
+    pub tool_mode: Option<blazer_common::llm::ToolMode>,
+    #[serde(default)]
+    pub context_window_tokens: Option<usize>,
+    #[serde(default)]
+    pub output_reserve_tokens: Option<usize>,
+}
+
+/// Secret-free defaults for one configured provider.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ProviderRuntimeDefaults {
+    pub provider_id: String,
+    pub default_model: String,
+    #[serde(default)]
+    pub generation: GenerationConfig,
+    #[serde(default)]
+    pub tool_mode: blazer_common::llm::ToolMode,
+    #[serde(default)]
+    pub context_window_tokens: usize,
+    #[serde(default)]
+    pub output_reserve_tokens: usize,
+    #[serde(default)]
+    pub models: BTreeMap<String, ModelRuntimeDefaults>,
+}
+
+/// The parent turn plus the secret-free provider/model catalog visible to it.
+/// Optional fields are genuine turn overrides; the named provider's defaults
+/// are the bottom layer.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ParentAgentRuntime {
+    pub default_provider_id: String,
+    #[serde(default)]
+    pub providers: BTreeMap<String, ProviderRuntimeDefaults>,
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub generation: GenerationConfig,
+    #[serde(default)]
+    pub system_prompt: Option<String>,
+    #[serde(default)]
+    pub max_iterations: Option<usize>,
+    #[serde(default)]
+    pub permission_mode: Option<PermissionMode>,
+    #[serde(default)]
+    pub tools_blocked: Option<Vec<String>>,
+    #[serde(default)]
+    pub tool_mode: Option<blazer_common::llm::ToolMode>,
+    #[serde(default)]
+    pub context_window_tokens: Option<usize>,
+    #[serde(default)]
+    pub output_reserve_tokens: Option<usize>,
+}
+
+/// Overrides attached to this one spawn call. The current tool schemas do not
+/// expose all of these yet, but keeping one complete type makes the final
+/// precedence layer explicit and testable instead of growing parallel ad-hoc
+/// arguments in each spawn path.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct AgentRuntimeOverride {
+    #[serde(default)]
+    pub provider_id: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub generation: GenerationConfig,
+    #[serde(default)]
+    pub system_prompt: Option<String>,
+    #[serde(default)]
+    pub max_iterations: Option<usize>,
+    #[serde(default)]
+    pub permission_mode: Option<PermissionMode>,
+    #[serde(default)]
+    pub tools_blocked: Option<Vec<String>>,
+    #[serde(default)]
+    pub tool_mode: Option<blazer_common::llm::ToolMode>,
+    #[serde(default)]
+    pub context_window_tokens: Option<usize>,
+    #[serde(default)]
+    pub output_reserve_tokens: Option<usize>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct ResolvedAgentRuntime {
+    pub provider_id: String,
+    pub model: String,
+    pub generation: GenerationConfig,
+    pub system_prompt: String,
+    pub max_iterations: usize,
+    pub permission_mode: PermissionMode,
+    pub tools_blocked: Vec<String>,
+    pub tool_mode: blazer_common::llm::ToolMode,
+    pub context_window_tokens: usize,
+    pub output_reserve_tokens: usize,
+    pub provenance: AgentRuntimeProvenance,
+}
+
+fn non_empty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
+}
+
+fn merge_generation_with_source(
+    target: &mut GenerationConfig,
+    provenance: &mut GenerationRuntimeProvenance,
+    incoming: &GenerationConfig,
+    source: RuntimeValueSource,
+) {
+    macro_rules! replace {
+        ($field:ident) => {
+            if incoming.$field.is_some() {
+                target.$field = incoming.$field.clone();
+                provenance.$field = source;
+            }
+        };
+    }
+    replace!(temperature);
+    replace!(top_p);
+    replace!(top_k);
+    replace!(presence_penalty);
+    replace!(min_p);
+    replace!(enable_thinking);
+    replace!(reasoning_effort);
+}
+
+/// Resolve the complete runtime for a child agent without constructing a
+/// provider client or reading process-global configuration.
+///
+/// Precedence is deliberately centralized here:
+/// provider/model defaults → parent turn → builtin → `[agent.defaults]` →
+/// `[agent.<base>]` → named profile → explicit spawn override.
+///
+/// Two protocol-safety exceptions are intentional:
+///
+/// * changing provider without naming a model selects that provider's default
+///   model instead of carrying an unrelated model across providers;
+/// * tool mode and token budgets follow the final provider/model, not the
+///   parent turn, unless the child really kept the parent's provider/model.
+pub fn resolve_agent_runtime(
+    parent: &ParentAgentRuntime,
+    builtin: &AgentDefinition,
+    user_config: Option<&UserAgentGenerationConfig>,
+    profile: Option<(&str, &UserAgentProfile)>,
+    per_spawn_override: Option<&AgentRuntimeOverride>,
+) -> Result<ResolvedAgentRuntime, String> {
+    let default_provider_id = non_empty(Some(parent.default_provider_id.as_str()))
+        .ok_or_else(|| "child runtime has no default provider id".to_string())?;
+
+    let mut provider_id = default_provider_id.to_string();
+    let mut provider_source = RuntimeValueSource::ProviderDefault;
+    if let Some(value) = non_empty(parent.provider_id.as_deref()) {
+        provider_id = value.to_string();
+        provider_source = RuntimeValueSource::ParentTurn;
+    }
+    if let Some((_, profile)) = profile {
+        if let Some(value) = non_empty(profile.provider.as_deref()) {
+            provider_id = value.to_string();
+            provider_source = RuntimeValueSource::NamedProfile;
+        }
+    }
+    if let Some(value) =
+        per_spawn_override.and_then(|overrides| non_empty(overrides.provider_id.as_deref()))
+    {
+        provider_id = value.to_string();
+        provider_source = RuntimeValueSource::SpawnOverride;
+    }
+
+    let provider = parent.providers.get(&provider_id).ok_or_else(|| {
+        format!("provider '{provider_id}' is not available to the parent runtime")
+    })?;
+    let parent_provider_id =
+        non_empty(parent.provider_id.as_deref()).unwrap_or(default_provider_id);
+    let provider_changed = provider_id != parent_provider_id;
+
+    let mut model = provider.default_model.clone();
+    let mut model_source = RuntimeValueSource::ProviderDefault;
+    if !provider_changed {
+        if let Some(value) = non_empty(parent.model.as_deref()) {
+            model = value.to_string();
+            model_source = RuntimeValueSource::ParentTurn;
+        }
+    }
+    if let Some(value) = non_empty(builtin.recommended_model.as_deref()) {
+        model = value.to_string();
+        model_source = RuntimeValueSource::Builtin;
+    }
+    if let Some((_, profile)) = profile {
+        if let Some(value) = non_empty(profile.model.as_deref()) {
+            model = value.to_string();
+            model_source = RuntimeValueSource::NamedProfile;
+        }
+    }
+    if let Some(value) =
+        per_spawn_override.and_then(|overrides| non_empty(overrides.model.as_deref()))
+    {
+        model = value.to_string();
+        model_source = RuntimeValueSource::SpawnOverride;
+    }
+    if model.trim().is_empty() {
+        return Err(format!("provider '{provider_id}' has no default model"));
+    }
+
+    let model_defaults = provider.models.get(&model);
+    let mut generation = provider.generation.clone();
+    let mut generation_source = GenerationRuntimeProvenance::default();
+    if let Some(model_defaults) = model_defaults {
+        merge_generation_with_source(
+            &mut generation,
+            &mut generation_source,
+            &model_defaults.generation,
+            RuntimeValueSource::ProviderDefault,
+        );
+    }
+    merge_generation_with_source(
+        &mut generation,
+        &mut generation_source,
+        &parent.generation,
+        RuntimeValueSource::ParentTurn,
+    );
+    merge_generation_with_source(
+        &mut generation,
+        &mut generation_source,
+        &builtin.generation,
+        RuntimeValueSource::Builtin,
+    );
+    if let Some(config) = user_config {
+        merge_generation_with_source(
+            &mut generation,
+            &mut generation_source,
+            &config.defaults,
+            RuntimeValueSource::AgentDefaults,
+        );
+        if let Some(base) = config.per_type.get(&builtin.name) {
+            merge_generation_with_source(
+                &mut generation,
+                &mut generation_source,
+                base,
+                RuntimeValueSource::AgentBase,
+            );
+        }
+    }
+    if let Some((_, profile)) = profile {
+        merge_generation_with_source(
+            &mut generation,
+            &mut generation_source,
+            &profile.generation,
+            RuntimeValueSource::NamedProfile,
+        );
+    }
+    if let Some(overrides) = per_spawn_override {
+        merge_generation_with_source(
+            &mut generation,
+            &mut generation_source,
+            &overrides.generation,
+            RuntimeValueSource::SpawnOverride,
+        );
+    }
+
+    let mut system_prompt = parent.system_prompt.clone().unwrap_or_default();
+    let mut system_prompt_source = if parent.system_prompt.is_some() {
+        RuntimeValueSource::ParentTurn
+    } else {
+        RuntimeValueSource::ProviderDefault
+    };
+    if !builtin.system_prompt.trim().is_empty() {
+        system_prompt = builtin.system_prompt.clone();
+        system_prompt_source = RuntimeValueSource::Builtin;
+    }
+
+    let mut max_iterations = parent.max_iterations.unwrap_or_default();
+    let mut max_iterations_source = if parent.max_iterations.is_some() {
+        RuntimeValueSource::ParentTurn
+    } else {
+        RuntimeValueSource::ProviderDefault
+    };
+    if let Some(value) = builtin.max_iterations {
+        max_iterations = value;
+        max_iterations_source = RuntimeValueSource::Builtin;
+    }
+
+    let mut permission_mode = builtin.permission_mode.clone();
+    let mut permission_source = RuntimeValueSource::Builtin;
+
+    let mut tools_blocked = builtin.tools_blocked.clone();
+    let mut tools_source = RuntimeValueSource::Builtin;
+
+    if let Some((profile_name, profile)) = profile {
+        if let Some(value) = non_empty(profile.system_prompt.as_deref()) {
+            system_prompt = value.to_string();
+            system_prompt_source = RuntimeValueSource::NamedProfile;
+        }
+        if let Some(value) = profile.max_iterations.filter(|value| *value > 0) {
+            max_iterations = value;
+            max_iterations_source = RuntimeValueSource::NamedProfile;
+        }
+        if let Some(value) = profile.permission_mode.as_ref() {
+            if matches!(builtin.permission_mode, PermissionMode::Plan)
+                && !matches!(value, PermissionMode::Plan)
+            {
+                return Err(format!(
+                    "profile '{profile_name}' cannot widen read-only agent '{}' to '{}'",
+                    builtin.name,
+                    value.as_str()
+                ));
+            }
+            permission_mode = value.clone();
+            permission_source = RuntimeValueSource::NamedProfile;
+        }
+    }
+
+    if let Some(overrides) = per_spawn_override {
+        if let Some(value) = non_empty(overrides.system_prompt.as_deref()) {
+            system_prompt = value.to_string();
+            system_prompt_source = RuntimeValueSource::SpawnOverride;
+        }
+        if let Some(value) = overrides.max_iterations.filter(|value| *value > 0) {
+            max_iterations = value;
+            max_iterations_source = RuntimeValueSource::SpawnOverride;
+        }
+        if let Some(value) = overrides.permission_mode.as_ref() {
+            if matches!(builtin.permission_mode, PermissionMode::Plan)
+                && !matches!(value, PermissionMode::Plan)
+            {
+                return Err(format!(
+                    "spawn override cannot widen read-only agent '{}' to '{}'",
+                    builtin.name,
+                    value.as_str()
+                ));
+            }
+            permission_mode = value.clone();
+            permission_source = RuntimeValueSource::SpawnOverride;
+        }
+        if let Some(value) = overrides.tools_blocked.as_ref() {
+            tools_blocked = value.clone();
+            tools_source = RuntimeValueSource::SpawnOverride;
+        }
+    }
+
+    let same_parent_model =
+        !provider_changed && non_empty(parent.model.as_deref()).is_some_and(|value| value == model);
+    let mut tool_mode = model_defaults
+        .and_then(|defaults| defaults.tool_mode)
+        .unwrap_or(provider.tool_mode);
+    let mut tool_mode_source = RuntimeValueSource::ProviderDefault;
+    let mut context_window_tokens = model_defaults
+        .and_then(|defaults| defaults.context_window_tokens)
+        .unwrap_or(provider.context_window_tokens);
+    let mut context_source = RuntimeValueSource::ProviderDefault;
+    let mut output_reserve_tokens = model_defaults
+        .and_then(|defaults| defaults.output_reserve_tokens)
+        .unwrap_or(provider.output_reserve_tokens);
+    let mut output_source = RuntimeValueSource::ProviderDefault;
+    if same_parent_model {
+        if let Some(value) = parent.tool_mode {
+            tool_mode = value;
+            tool_mode_source = RuntimeValueSource::ParentTurn;
+        }
+        if let Some(value) = parent.context_window_tokens.filter(|value| *value > 0) {
+            context_window_tokens = value;
+            context_source = RuntimeValueSource::ParentTurn;
+        }
+        if let Some(value) = parent.output_reserve_tokens.filter(|value| *value > 0) {
+            output_reserve_tokens = value;
+            output_source = RuntimeValueSource::ParentTurn;
+        }
+    }
+    if let Some(overrides) = per_spawn_override {
+        if let Some(value) = overrides.tool_mode {
+            tool_mode = value;
+            tool_mode_source = RuntimeValueSource::SpawnOverride;
+        }
+        if let Some(value) = overrides.context_window_tokens.filter(|value| *value > 0) {
+            context_window_tokens = value;
+            context_source = RuntimeValueSource::SpawnOverride;
+        }
+        if let Some(value) = overrides.output_reserve_tokens.filter(|value| *value > 0) {
+            output_reserve_tokens = value;
+            output_source = RuntimeValueSource::SpawnOverride;
+        }
+    }
+
+    Ok(ResolvedAgentRuntime {
+        provider_id,
+        model,
+        generation,
+        system_prompt,
+        max_iterations,
+        permission_mode,
+        tools_blocked,
+        tool_mode,
+        context_window_tokens,
+        output_reserve_tokens,
+        provenance: AgentRuntimeProvenance {
+            provider_id: provider_source,
+            model: model_source,
+            generation: generation_source,
+            system_prompt: system_prompt_source,
+            max_iterations: max_iterations_source,
+            permission_mode: permission_source,
+            tools_blocked: tools_source,
+            tool_mode: tool_mode_source,
+            context_window_tokens: context_source,
+            output_reserve_tokens: output_source,
+        },
+    })
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -586,6 +1043,291 @@ provider = "local"
         assert_eq!(
             cfg.profiles["fast-explore"].provider.as_deref(),
             Some("local")
+        );
+    }
+
+    fn runtime_fixture() -> ParentAgentRuntime {
+        let mut providers = BTreeMap::new();
+        providers.insert(
+            "openai".into(),
+            ProviderRuntimeDefaults {
+                provider_id: "openai".into(),
+                default_model: "gpt-5.6-sol".into(),
+                generation: GenerationConfig {
+                    temperature: Some(0.7),
+                    top_p: Some(0.95),
+                    reasoning_effort: Some("xhigh".into()),
+                    ..Default::default()
+                },
+                tool_mode: blazer_common::llm::ToolMode::Native,
+                context_window_tokens: 400_000,
+                output_reserve_tokens: 128_000,
+                models: BTreeMap::from([(
+                    "gpt-5.6-luna".into(),
+                    ModelRuntimeDefaults {
+                        context_window_tokens: Some(400_000),
+                        output_reserve_tokens: Some(128_000),
+                        ..Default::default()
+                    },
+                )]),
+            },
+        );
+        providers.insert(
+            "openrouter".into(),
+            ProviderRuntimeDefaults {
+                provider_id: "openrouter".into(),
+                default_model: "deepseek/deepseek-v3.2".into(),
+                generation: GenerationConfig {
+                    temperature: Some(0.4),
+                    ..Default::default()
+                },
+                tool_mode: blazer_common::llm::ToolMode::Text,
+                context_window_tokens: 164_000,
+                output_reserve_tokens: 32_000,
+                models: BTreeMap::new(),
+            },
+        );
+        providers.insert(
+            "anthropic".into(),
+            ProviderRuntimeDefaults {
+                provider_id: "anthropic".into(),
+                default_model: "claude-opus-4-1".into(),
+                generation: GenerationConfig::default(),
+                tool_mode: blazer_common::llm::ToolMode::Native,
+                context_window_tokens: 200_000,
+                output_reserve_tokens: 32_000,
+                models: BTreeMap::new(),
+            },
+        );
+        providers.insert(
+            "local".into(),
+            ProviderRuntimeDefaults {
+                provider_id: "local".into(),
+                default_model: "qwen3-coder".into(),
+                generation: GenerationConfig::default(),
+                tool_mode: blazer_common::llm::ToolMode::Text,
+                context_window_tokens: 131_072,
+                output_reserve_tokens: 16_384,
+                models: BTreeMap::new(),
+            },
+        );
+        ParentAgentRuntime {
+            default_provider_id: "openai".into(),
+            providers,
+            provider_id: Some("openai".into()),
+            model: Some("gpt-5.6-sol".into()),
+            generation: GenerationConfig {
+                reasoning_effort: Some("high".into()),
+                ..Default::default()
+            },
+            system_prompt: Some("parent prompt".into()),
+            max_iterations: Some(500),
+            permission_mode: Some(PermissionMode::BypassPermissions),
+            tools_blocked: Some(Vec::new()),
+            tool_mode: Some(blazer_common::llm::ToolMode::Native),
+            context_window_tokens: Some(400_000),
+            output_reserve_tokens: Some(128_000),
+        }
+    }
+
+    fn execute_definition() -> AgentDefinition {
+        let mut definition = builtin_agent_definition("execute").unwrap();
+        definition.generation.reasoning_effort = None;
+        definition
+    }
+
+    #[test]
+    fn resolved_runtime_sol_parent_to_luna_low_and_max() {
+        let parent = runtime_fixture();
+        let builtin = execute_definition();
+        for effort in ["low", "max"] {
+            let profile = UserAgentProfile {
+                base: "execute".into(),
+                model: Some("gpt-5.6-luna".into()),
+                generation: GenerationConfig {
+                    reasoning_effort: Some(effort.into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let resolved =
+                resolve_agent_runtime(&parent, &builtin, None, Some(("luna", &profile)), None)
+                    .unwrap();
+            assert_eq!(resolved.provider_id, "openai");
+            assert_eq!(resolved.model, "gpt-5.6-luna");
+            assert_eq!(
+                resolved.generation.reasoning_effort.as_deref(),
+                Some(effort)
+            );
+            assert_eq!(
+                resolved.provenance.generation.reasoning_effort,
+                RuntimeValueSource::NamedProfile
+            );
+        }
+    }
+
+    #[test]
+    fn resolved_runtime_routes_explicit_providers_and_thinking_fields() {
+        let parent = runtime_fixture();
+        let builtin = execute_definition();
+        let cases = [
+            (
+                "openrouter",
+                "deepseek/deepseek-v3.2",
+                Some("max"),
+                Some("max"),
+                None,
+            ),
+            (
+                "anthropic",
+                "claude-opus-4-1",
+                Some("high"),
+                Some("high"),
+                Some(true),
+            ),
+            ("local", "qwen3-coder", None, Some("high"), Some(true)),
+        ];
+        for (provider, model, profile_effort, resolved_effort, thinking) in cases {
+            let profile = UserAgentProfile {
+                base: "execute".into(),
+                provider: Some(provider.into()),
+                model: Some(model.into()),
+                generation: GenerationConfig {
+                    reasoning_effort: profile_effort.map(str::to_string),
+                    enable_thinking: thinking,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let resolved =
+                resolve_agent_runtime(&parent, &builtin, None, Some((provider, &profile)), None)
+                    .unwrap();
+            assert_eq!(resolved.provider_id, provider);
+            assert_eq!(resolved.model, model);
+            assert_eq!(
+                resolved.generation.reasoning_effort.as_deref(),
+                resolved_effort
+            );
+            assert_eq!(
+                resolved.generation.enable_thinking,
+                thinking.or(Some(false))
+            );
+        }
+    }
+
+    #[test]
+    fn resolved_runtime_applies_every_precedence_layer_and_tracks_sources() {
+        let mut parent = runtime_fixture();
+        parent
+            .providers
+            .get_mut("openai")
+            .unwrap()
+            .generation
+            .temperature = Some(0.1);
+        parent.generation.temperature = Some(0.2);
+        let mut builtin = execute_definition();
+        builtin.generation.temperature = Some(0.3);
+        let user = UserAgentGenerationConfig {
+            defaults: GenerationConfig {
+                temperature: Some(0.4),
+                top_p: Some(0.41),
+                ..Default::default()
+            },
+            per_type: BTreeMap::from([(
+                "execute".into(),
+                GenerationConfig {
+                    temperature: Some(0.5),
+                    top_k: Some(50),
+                    ..Default::default()
+                },
+            )]),
+            profiles: BTreeMap::new(),
+        };
+        let profile = UserAgentProfile {
+            base: "execute".into(),
+            model: Some("gpt-5.6-luna".into()),
+            system_prompt: Some("profile prompt".into()),
+            max_iterations: Some(30),
+            generation: GenerationConfig {
+                temperature: Some(0.6),
+                min_p: Some(0.06),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let spawn = AgentRuntimeOverride {
+            generation: GenerationConfig {
+                temperature: Some(0.7),
+                presence_penalty: Some(0.07),
+                ..Default::default()
+            },
+            system_prompt: Some("spawn prompt".into()),
+            max_iterations: Some(7),
+            ..Default::default()
+        };
+        let resolved = resolve_agent_runtime(
+            &parent,
+            &builtin,
+            Some(&user),
+            Some(("luna", &profile)),
+            Some(&spawn),
+        )
+        .unwrap();
+        assert_eq!(resolved.generation.temperature, Some(0.7));
+        assert_eq!(resolved.generation.top_p, Some(0.41));
+        assert_eq!(resolved.generation.top_k, Some(50));
+        assert_eq!(resolved.generation.min_p, Some(0.06));
+        assert_eq!(resolved.generation.presence_penalty, Some(0.07));
+        assert_eq!(resolved.system_prompt, "spawn prompt");
+        assert_eq!(resolved.max_iterations, 7);
+        assert_eq!(
+            resolved.provenance.provider_id,
+            RuntimeValueSource::ParentTurn
+        );
+        assert_eq!(resolved.provenance.model, RuntimeValueSource::NamedProfile);
+        assert_eq!(
+            resolved.provenance.generation.temperature,
+            RuntimeValueSource::SpawnOverride
+        );
+        assert_eq!(
+            resolved.provenance.generation.top_p,
+            RuntimeValueSource::AgentDefaults
+        );
+        assert_eq!(
+            resolved.provenance.generation.top_k,
+            RuntimeValueSource::AgentBase
+        );
+        assert_eq!(
+            resolved.provenance.generation.min_p,
+            RuntimeValueSource::NamedProfile
+        );
+        assert_eq!(
+            resolved.provenance.generation.reasoning_effort,
+            RuntimeValueSource::ParentTurn
+        );
+        assert_eq!(
+            resolved.provenance.generation.enable_thinking,
+            RuntimeValueSource::Builtin
+        );
+        assert_eq!(
+            resolved.provenance.system_prompt,
+            RuntimeValueSource::SpawnOverride
+        );
+        assert_eq!(
+            resolved.provenance.max_iterations,
+            RuntimeValueSource::SpawnOverride
+        );
+        assert_eq!(
+            resolved.provenance.permission_mode,
+            RuntimeValueSource::Builtin
+        );
+        assert_eq!(
+            resolved.provenance.tools_blocked,
+            RuntimeValueSource::Builtin
+        );
+        assert_eq!(
+            resolved.provenance.context_window_tokens,
+            RuntimeValueSource::ProviderDefault
         );
     }
 }

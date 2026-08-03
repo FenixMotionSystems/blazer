@@ -64,6 +64,7 @@ pub struct AgentBuilder {
     swarm_events_tx: Option<mpsc::UnboundedSender<(String, AgentMessage)>>,
     provider_catalog: std::collections::HashMap<String, blazer_common::llm::ProviderConfig>,
     profile_generation_override: Option<GenerationConfig>,
+    resolved_generation: Option<GenerationConfig>,
     tool_mode: Option<blazer_common::llm::ToolMode>,
 }
 
@@ -106,6 +107,7 @@ impl AgentBuilder {
             swarm_events_tx: None,
             provider_catalog: std::collections::HashMap::new(),
             profile_generation_override: None,
+            resolved_generation: None,
             tool_mode: None,
         }
     }
@@ -413,6 +415,32 @@ impl AgentBuilder {
         self
     }
 
+    /// Apply a complete result from `resolve_agent_runtime`. Call after
+    /// `use_builtin_agent` so the resolved prompt/limits/tool restrictions
+    /// replace that definition instead of being merged a second time.
+    pub fn resolved_runtime(mut self, runtime: &crate::ResolvedAgentRuntime) -> Self {
+        if let Some(definition) = self.agent_definition.as_mut() {
+            definition.system_prompt = runtime.system_prompt.clone();
+            definition.max_iterations = Some(runtime.max_iterations);
+            definition.permission_mode = runtime.permission_mode.clone();
+            definition.tools_blocked = runtime.tools_blocked.clone();
+            definition.generation = runtime.generation.clone();
+        }
+        self.config.max_iterations = runtime.max_iterations;
+        self.config.permission_mode = runtime.permission_mode.clone();
+        self.resolved_generation = Some(runtime.generation.clone());
+        self.model_name = Some(runtime.model.clone());
+        self.provider_id = Some(runtime.provider_id.clone());
+        self.tool_mode = Some(runtime.tool_mode);
+        if runtime.context_window_tokens > 0 {
+            self.compaction_config.max_context_tokens = runtime.context_window_tokens;
+        }
+        if runtime.output_reserve_tokens > 0 {
+            self.compaction_config.max_output_tokens = runtime.output_reserve_tokens;
+        }
+        self
+    }
+
     /// Tool-calling mode resolved by the surface for (provider, model).
     /// Defaults to the text protocol when unset and the provider catalog
     /// carries no mode for `provider_id`.
@@ -459,6 +487,7 @@ impl AgentBuilder {
             swarm_events_tx,
             provider_catalog,
             profile_generation_override,
+            resolved_generation,
             tool_mode,
         } = self;
         let main_provider =
@@ -751,7 +780,9 @@ impl AgentBuilder {
             mpsc::unbounded_channel::<BackgroundAgentEvent>();
 
         // Four-layer merge: builtin → user defaults → user per-type → profile override
-        let generation = {
+        let generation = if let Some(generation) = resolved_generation {
+            generation
+        } else {
             let builtin = agent_definition
                 .as_ref()
                 .map(|d| d.generation.clone())
@@ -857,10 +888,7 @@ impl AgentBuilder {
             history_len_at_turn_start: 0,
             native_turn_tail: Vec::new(),
             generation,
-            user_profiles: user_generation
-                .as_ref()
-                .map(|ucfg| ucfg.profiles.clone())
-                .unwrap_or_default(),
+            user_generation: user_generation.clone().unwrap_or_default(),
             provider_catalog,
             cached_context_token_estimate: current_tokens,
             recent_toolcall_signatures: std::collections::VecDeque::with_capacity(3),

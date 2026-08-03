@@ -1,7 +1,7 @@
 use crate::session::blazer_dir;
 use crate::{
-    AgentLifecycleStatus, AgentSessionId, CoordinatorRequestId, OwnershipGeneration,
-    PermissionMode, SwarmId,
+    AgentLifecycleStatus, AgentRuntimeProvenance, AgentSessionId, CoordinatorRequestId,
+    OwnershipGeneration, PermissionMode, ResolvedAgentRuntime, SwarmId,
 };
 use blazer_common::llm::ToolMode;
 use chrono::{DateTime, Duration, Utc};
@@ -17,7 +17,7 @@ use std::sync::{Arc, Mutex};
 pub const SWARM_STORE_SCHEMA_VERSION: u32 = 1;
 pub const SWARM_RECORD_SCHEMA_VERSION: u32 = 1;
 pub const MEMBER_RECORD_SCHEMA_VERSION: u32 = 1;
-pub const AGENT_LAUNCH_SPEC_SCHEMA_VERSION: u32 = 1;
+pub const AGENT_LAUNCH_SPEC_SCHEMA_VERSION: u32 = 2;
 pub const LEASE_SCHEMA_VERSION: u32 = 1;
 pub const ASK_RECORD_SCHEMA_VERSION: u32 = 1;
 pub const LEGACY_UNKNOWN_RUNTIME_VALUE: &str = "legacy_unknown";
@@ -141,6 +141,10 @@ pub struct AgentLaunchSpec {
     #[serde(default)]
     pub max_iterations: usize,
     #[serde(default)]
+    pub tools_blocked: Vec<String>,
+    #[serde(default)]
+    pub provenance: AgentRuntimeProvenance,
+    #[serde(default)]
     pub workspace_path: PathBuf,
     #[serde(default)]
     pub session_store_path: PathBuf,
@@ -171,11 +175,42 @@ impl Default for AgentLaunchSpec {
             output_reserve_tokens: 0,
             permission_mode: PermissionMode::default(),
             max_iterations: 0,
+            tools_blocked: Vec::new(),
+            provenance: AgentRuntimeProvenance::default(),
             workspace_path: PathBuf::new(),
             session_store_path: PathBuf::new(),
             parent_session_id: None,
             coordinator_session_id: None,
             swarm_id: None,
+        }
+    }
+}
+
+impl AgentLaunchSpec {
+    /// Rehydrate the secret-free, operational part of a persisted launch spec.
+    /// Provider credentials remain host-owned and are looked up by provider ID
+    /// when the member is resumed.
+    pub fn resolved_runtime(&self) -> ResolvedAgentRuntime {
+        ResolvedAgentRuntime {
+            provider_id: self.provider_id.clone(),
+            model: self.model.clone(),
+            generation: crate::GenerationConfig {
+                temperature: self.generation.temperature,
+                top_p: self.generation.top_p,
+                top_k: self.generation.top_k,
+                presence_penalty: self.generation.presence_penalty,
+                min_p: self.generation.min_p,
+                enable_thinking: self.generation.enable_thinking,
+                reasoning_effort: self.generation.reasoning_effort.clone(),
+            },
+            system_prompt: self.system_prompt.clone(),
+            max_iterations: self.max_iterations,
+            permission_mode: self.permission_mode.clone(),
+            tools_blocked: self.tools_blocked.clone(),
+            tool_mode: self.tool_mode,
+            context_window_tokens: self.context_window_tokens,
+            output_reserve_tokens: self.output_reserve_tokens,
+            provenance: self.provenance.clone(),
         }
     }
 }
@@ -1010,6 +1045,8 @@ impl SwarmStore {
                     output_reserve_tokens: 0,
                     permission_mode: PermissionMode::default(),
                     max_iterations: 0,
+                    tools_blocked: Vec::new(),
+                    provenance: AgentRuntimeProvenance::default(),
                     workspace_path,
                     session_store_path: legacy_root.to_path_buf(),
                     parent_session_id: None,
@@ -2670,6 +2707,8 @@ mod tests {
             output_reserve_tokens: 16_000,
             permission_mode: PermissionMode::Swarm,
             max_iterations: 400,
+            tools_blocked: vec!["dangerous_tool".into()],
+            provenance: AgentRuntimeProvenance::default(),
             workspace_path: PathBuf::from("/workspace/project"),
             session_store_path: PathBuf::from("/sessions/member"),
             parent_session_id: Some(coordinator.clone()),

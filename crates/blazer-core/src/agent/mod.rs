@@ -198,8 +198,10 @@ pub struct Agent {
     // Final merged generation config (builtin + user defaults + user per-type).
     generation: GenerationConfig,
 
-    // User-defined agent profiles available to this agent.
-    user_profiles: BTreeMap<String, crate::UserAgentProfile>,
+    // Complete user agent configuration. Child runtime resolution needs the
+    // defaults and per-base layers as well as the named profile itself.
+    user_generation: crate::UserAgentGenerationConfig,
+
     // Provider configs keyed by provider ID for profile-based routing.
     provider_catalog: std::collections::HashMap<String, blazer_common::llm::ProviderConfig>,
 
@@ -751,18 +753,32 @@ fn write_subagent_meta_sidecar(
     session_id: &str,
     agent_type: &str,
     objective: &str,
+    launch: Option<&crate::swarm_store::AgentLaunchSpec>,
 ) {
     let dir = subagent_dir.join(session_id);
-    let meta = serde_json::json!({
+    let mut meta = serde_json::json!({
         "agent_type": agent_type,
         "objective": objective,
     });
+    if let Some(launch) = launch {
+        meta["launch"] = serde_json::to_value(launch).unwrap_or(serde_json::Value::Null);
+    }
     if std::fs::create_dir_all(&dir).is_ok() {
         let _ = std::fs::write(
             dir.join("agent.json"),
             serde_json::to_string_pretty(&meta).unwrap_or_default(),
         );
     }
+}
+
+fn read_subagent_launch_sidecar(
+    subagent_dir: &std::path::Path,
+    session_id: &str,
+) -> Option<crate::swarm_store::AgentLaunchSpec> {
+    let path = subagent_dir.join(session_id).join("agent.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let value = serde_json::from_str::<serde_json::Value>(&raw).ok()?;
+    serde_json::from_value(value.get("launch")?.clone()).ok()
 }
 
 /// Read the spawn sidecar, if present. Returns (agent_type, objective).
@@ -2144,51 +2160,6 @@ impl Agent {
     // SubAgent — spawn a focused child agent session
     // -------------------------------------------------------------------------
 
-    /// Resolve the `LlmProvider` a spawned profile should run on, applying the
-    /// profile's pinned `model` (V3) as an override on top of the catalog entry's
-    /// default model. Shared by `handle_subagent_call` and `handle_swarm_spawn` —
-    /// both had this match duplicated verbatim.
-    ///
-    /// `model` only takes effect when the profile also names an explicit
-    /// `provider`: with no provider the child inherits the coordinator's already-
-    /// built `Arc<dyn LlmProvider>`, which has no `ProviderConfig` left to patch.
-    fn resolve_profile_provider(
-        &self,
-        profile: &crate::UserAgentProfile,
-    ) -> Result<Arc<dyn LlmProvider>, String> {
-        match Self::resolve_child_provider_config(
-            profile,
-            self.provider_id.as_deref(),
-            &self.provider_catalog,
-        )? {
-            Some(cfg) => Ok(blazer_common::llm::create_provider(cfg)),
-            None => Ok(Arc::clone(&self.main_provider)),
-        }
-    }
-
-    /// Resolve the prompt / iteration / permission overrides a profile carries,
-    /// or the plain agent-type defaults when there is no profile. Shared by
-    /// every spawn path so a profile means the same thing wherever it is used.
-    fn child_profile_overrides(
-        &self,
-        profile_name: Option<&str>,
-        agent_type: &str,
-    ) -> Result<(Option<String>, Option<usize>, PermissionMode), String> {
-        let base = crate::agent_profile::builtin_agent_definition(agent_type)
-            .map(|definition| definition.permission_mode)
-            .unwrap_or(PermissionMode::Plan);
-        let Some(profile) = profile_name.and_then(|name| self.user_profiles.get(name)) else {
-            return Ok((None, None, base));
-        };
-        let mode = Self::resolve_child_permission_mode(
-            &base,
-            profile.permission_mode.as_ref(),
-            profile_name.unwrap_or_default(),
-            agent_type,
-        )?;
-        Ok((profile.system_prompt.clone(), profile.max_iterations, mode))
-    }
-
     /// Whether this session has read the current swarm contract.
     fn swarm_contract_loaded(&self) -> bool {
         self.loaded_skills
@@ -2243,6 +2214,7 @@ impl Agent {
     /// The contradiction is a configuration mistake, so it is reported rather
     /// than reinterpreted: a writing worker with an investigator's prompt is
     /// `base = "execute"` plus a `system_prompt`.
+    #[cfg(test)]
     fn resolve_child_permission_mode(
         base: &PermissionMode,
         requested: Option<&PermissionMode>,
@@ -2275,6 +2247,7 @@ impl Agent {
     ///
     /// `None` means the child genuinely should reuse the parent's client, which
     /// is only true when the profile pins neither provider nor model.
+    #[cfg(test)]
     fn resolve_child_provider_config(
         profile: &crate::UserAgentProfile,
         parent_provider_id: Option<&str>,
@@ -2311,31 +2284,13 @@ impl Agent {
         Ok(Some(cfg))
     }
 
-    /// Resolve a child agent's context window. When the child runs a DIFFERENT
-    /// model (a profile with its own provider), read THAT model's real window from
-    /// the models.dev catalog (a COMMON lookup — works in server mode and in
-    /// TUI/FenixPad direct mode) instead of the parent's: they can differ by 4x+
-    /// (e.g. a MiMo parent spawning a local qwen). Falls back to the parent's
-    /// window when the child inherits the parent's model or the size is unknown.
-    fn resolve_child_context_window(&self, profile: Option<&crate::UserAgentProfile>) -> usize {
-        let parent = self.compaction_config.max_context_tokens;
-        let Some(profile) = profile else {
-            return parent;
-        };
-        let resolved = Self::resolve_child_provider_config(
-            profile,
-            self.provider_id.as_deref(),
-            &self.provider_catalog,
-        );
-        Self::child_context_window(parent, resolved.ok().flatten().as_ref())
-    }
-
     /// The window a child actually has, given the config it will run on.
     ///
     /// Keyed on the resolved MODEL rather than on a provider name, because a
     /// profile that pins only a model still changes the window — and the two
     /// can differ by an order of magnitude. A child told it has the parent's
     /// window compacts far too late and overflows the real one.
+    #[cfg(test)]
     fn child_context_window(
         parent: usize,
         resolved: Option<&blazer_common::llm::ProviderConfig>,
@@ -2349,36 +2304,284 @@ impl Agent {
             .unwrap_or(parent)
     }
 
+    fn model_runtime_defaults(
+        provider_id: &str,
+        model: &str,
+        fallback_context: usize,
+        fallback_output: usize,
+    ) -> crate::ModelRuntimeDefaults {
+        let catalog = blazer_common::models_dev::baked_snapshot();
+        let entry = catalog
+            .iter()
+            .find(|entry| entry.id == provider_id && entry.models.iter().any(|item| item == model))
+            .or_else(|| {
+                catalog
+                    .iter()
+                    .find(|entry| entry.models.iter().any(|item| item == model))
+            });
+        crate::ModelRuntimeDefaults {
+            tool_mode: entry.and_then(|entry| entry.model_tool_modes.get(model).copied()),
+            context_window_tokens: entry
+                .and_then(|entry| entry.model_context_sizes.get(model).copied())
+                .map(|value| value as usize)
+                .or_else(|| (fallback_context > 0).then_some(fallback_context)),
+            output_reserve_tokens: entry
+                .and_then(|entry| entry.model_output_tokens.get(model).copied())
+                .map(|value| value as usize)
+                .or_else(|| (fallback_output > 0).then_some(fallback_output)),
+            ..Default::default()
+        }
+    }
+
+    /// Build the secret-free input to the pure child resolver. Provider
+    /// clients/keys remain in `provider_catalog`; only IDs, model metadata and
+    /// request defaults cross this boundary.
+    fn parent_agent_runtime(&self) -> crate::ParentAgentRuntime {
+        let current_provider_id = self
+            .provider_id
+            .clone()
+            .unwrap_or_else(|| crate::swarm_store::LEGACY_UNKNOWN_RUNTIME_VALUE.to_string());
+        let current_model = self
+            .model_name
+            .clone()
+            .unwrap_or_else(|| crate::swarm_store::LEGACY_UNKNOWN_RUNTIME_VALUE.to_string());
+        let mut providers = BTreeMap::new();
+        for (provider_id, config) in &self.provider_catalog {
+            let default_model = config.model_name.clone().unwrap_or_default();
+            let context = if provider_id == &current_provider_id && default_model == current_model {
+                self.compaction_config.max_context_tokens
+            } else {
+                blazer_common::models_dev::context_window_for_model(&default_model)
+                    .map(|value| value as usize)
+                    .unwrap_or(self.compaction_config.max_context_tokens)
+            };
+            let output = config
+                .max_tokens
+                .map(|value| value as usize)
+                .unwrap_or(self.compaction_config.max_output_tokens);
+            let model_defaults =
+                Self::model_runtime_defaults(provider_id, &default_model, context, output);
+            providers.insert(
+                provider_id.clone(),
+                crate::ProviderRuntimeDefaults {
+                    provider_id: provider_id.clone(),
+                    default_model: default_model.clone(),
+                    generation: GenerationConfig {
+                        temperature: Some(config.temperature),
+                        top_p: Some(config.top_p),
+                        reasoning_effort: config.reasoning_effort.clone(),
+                        ..Default::default()
+                    },
+                    tool_mode: config.tool_mode.unwrap_or_default(),
+                    context_window_tokens: context,
+                    output_reserve_tokens: output,
+                    models: BTreeMap::from([(default_model, model_defaults)]),
+                },
+            );
+        }
+
+        // Unit-test providers and old hosts may not carry a provider catalog.
+        // Keep their current live provider representable; a model/provider
+        // override still fails because no real catalog entry can instantiate it.
+        providers
+            .entry(current_provider_id.clone())
+            .or_insert_with(|| crate::ProviderRuntimeDefaults {
+                provider_id: current_provider_id.clone(),
+                default_model: current_model.clone(),
+                generation: self.generation.clone(),
+                tool_mode: self.tool_mode,
+                context_window_tokens: self.compaction_config.max_context_tokens,
+                output_reserve_tokens: self.compaction_config.max_output_tokens,
+                models: BTreeMap::new(),
+            });
+
+        // A named profile can pin a non-default model. Add its baked model
+        // budgets without copying any secret-bearing provider configuration.
+        for profile in self.user_generation.profiles.values() {
+            let provider_id = profile
+                .provider
+                .as_deref()
+                .unwrap_or(current_provider_id.as_str());
+            let Some(model) = profile.model.as_deref() else {
+                continue;
+            };
+            if let Some(provider) = providers.get_mut(provider_id) {
+                provider.models.entry(model.to_string()).or_insert_with(|| {
+                    Self::model_runtime_defaults(
+                        provider_id,
+                        model,
+                        provider.context_window_tokens,
+                        provider.output_reserve_tokens,
+                    )
+                });
+            }
+        }
+
+        crate::ParentAgentRuntime {
+            default_provider_id: current_provider_id.clone(),
+            providers,
+            provider_id: Some(current_provider_id),
+            model: Some(current_model),
+            generation: self.generation.clone(),
+            system_prompt: Some(self.system_prompt.clone()),
+            max_iterations: Some(self.config.max_iterations),
+            permission_mode: Some(self.permission_mode.clone()),
+            tools_blocked: self
+                .agent_definition
+                .as_ref()
+                .map(|definition| definition.tools_blocked.clone()),
+            tool_mode: Some(self.tool_mode),
+            context_window_tokens: Some(self.compaction_config.max_context_tokens),
+            output_reserve_tokens: Some(self.compaction_config.max_output_tokens),
+        }
+    }
+
+    fn resolve_child_runtime(
+        &self,
+        profile_name: Option<&str>,
+        agent_type: &str,
+        per_spawn_override: Option<&crate::AgentRuntimeOverride>,
+    ) -> Result<crate::ResolvedAgentRuntime, String> {
+        let builtin = crate::builtin_agent_definition(agent_type)
+            .ok_or_else(|| format!("unknown agent type '{agent_type}'"))?;
+        let profile = match profile_name {
+            Some(name) => Some((
+                name,
+                self.user_generation
+                    .profiles
+                    .get(name)
+                    .ok_or_else(|| format!("unknown profile '{name}'"))?,
+            )),
+            None => None,
+        };
+        crate::resolve_agent_runtime(
+            &self.parent_agent_runtime(),
+            &builtin,
+            Some(&self.user_generation),
+            profile,
+            per_spawn_override,
+        )
+    }
+
+    fn provider_for_runtime(
+        &self,
+        runtime: &crate::ResolvedAgentRuntime,
+    ) -> Result<
+        (
+            Arc<dyn LlmProvider>,
+            Option<blazer_common::llm::ProviderConfig>,
+        ),
+        String,
+    > {
+        let same_provider = self.provider_id.as_deref() == Some(runtime.provider_id.as_str())
+            || (self.provider_id.is_none()
+                && runtime.provider_id == crate::swarm_store::LEGACY_UNKNOWN_RUNTIME_VALUE);
+        let same_model = self.model_name.as_deref() == Some(runtime.model.as_str())
+            || (self.model_name.is_none()
+                && runtime.model == crate::swarm_store::LEGACY_UNKNOWN_RUNTIME_VALUE);
+        if same_provider && same_model {
+            return Ok((Arc::clone(&self.main_provider), None));
+        }
+        let mut config = self
+            .provider_catalog
+            .get(&runtime.provider_id)
+            .cloned()
+            .ok_or_else(|| {
+                format!(
+                    "provider '{}' is unavailable on this host; cannot launch model '{}'",
+                    runtime.provider_id, runtime.model
+                )
+            })?;
+        config.model_name = Some(runtime.model.clone());
+        let provider = blazer_common::llm::create_provider(config.clone());
+        Ok((provider, Some(config)))
+    }
+
+    fn provider_wire_identity(
+        config: Option<&blazer_common::llm::ProviderConfig>,
+    ) -> (&'static str, &'static str) {
+        match config.map(|config| &config.provider) {
+            Some(blazer_common::llm::ProviderKind::AnthropicCompat) => {
+                ("anthropic_compat", "messages")
+            }
+            Some(blazer_common::llm::ProviderKind::OpenAiResponses) => {
+                ("openai_responses", "responses")
+            }
+            _ => ("openai_compat", "chat_completions"),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn launch_spec_for_runtime(
+        &self,
+        runtime: &crate::ResolvedAgentRuntime,
+        provider_config: Option<&blazer_common::llm::ProviderConfig>,
+        builtin_role: &str,
+        profile_name: Option<&str>,
+        workspace: PathBuf,
+        session_store_path: PathBuf,
+        swarm_id: Option<crate::swarm_event::SwarmId>,
+    ) -> crate::swarm_store::AgentLaunchSpec {
+        let (provider_kind, api_format) = Self::provider_wire_identity(provider_config);
+        crate::swarm_store::AgentLaunchSpec {
+            builtin_role: builtin_role.to_string(),
+            profile_name: profile_name.map(str::to_string),
+            system_prompt: runtime.system_prompt.clone(),
+            system_prompt_version: "resolved-runtime-v1".to_string(),
+            provider_id: runtime.provider_id.clone(),
+            provider_kind: provider_kind.to_string(),
+            api_format: api_format.to_string(),
+            // Stable and secret-free. A base URL can contain user-info or
+            // query credentials; provider ID is sufficient to rebind it.
+            endpoint_identity: runtime.provider_id.clone(),
+            model: runtime.model.clone(),
+            generation: crate::swarm_store::LaunchGenerationConfig {
+                temperature: runtime.generation.temperature,
+                top_p: runtime.generation.top_p,
+                top_k: runtime.generation.top_k,
+                presence_penalty: runtime.generation.presence_penalty,
+                min_p: runtime.generation.min_p,
+                enable_thinking: runtime.generation.enable_thinking,
+                reasoning_effort: runtime.generation.reasoning_effort.clone(),
+            },
+            tool_mode: runtime.tool_mode,
+            context_window_tokens: runtime.context_window_tokens,
+            output_reserve_tokens: runtime.output_reserve_tokens,
+            permission_mode: runtime.permission_mode.clone(),
+            max_iterations: runtime.max_iterations,
+            tools_blocked: runtime.tools_blocked.clone(),
+            provenance: runtime.provenance.clone(),
+            workspace_path: workspace,
+            session_store_path,
+            parent_session_id: self.session.session_id().parse().ok(),
+            coordinator_session_id: self.session.session_id().parse().ok(),
+            swarm_id,
+            ..Default::default()
+        }
+    }
+
     async fn handle_subagent_call(&self, args: &serde_json::Value) -> String {
         let profile_name = args.get("profile").and_then(|v| v.as_str());
-        let (agent_type_str, child_provider, profile_gen_override): (
-            String,
-            Arc<dyn LlmProvider>,
-            Option<GenerationConfig>,
-        ) = if let Some(pname) = profile_name {
-            match self.user_profiles.get(pname) {
+        let agent_type_str = if let Some(pname) = profile_name {
+            match self.user_generation.profiles.get(pname) {
                 None => return format!("sub_agent: unknown profile '{pname}'"),
-                Some(profile) => {
-                    let provider = match self.resolve_profile_provider(profile) {
-                        Ok(p) => p,
-                        Err(e) => return format!("sub_agent: {e} (profile '{pname}')"),
-                    };
-                    (
-                        profile.base.clone(),
-                        provider,
-                        Some(profile.generation.clone()),
-                    )
-                }
+                Some(profile) => profile.base.clone(),
             }
         } else {
-            let t = args
-                .get("type")
+            args.get("type")
                 .and_then(|v| v.as_str())
                 .unwrap_or("execute")
-                .to_string();
-            (t, Arc::clone(&self.main_provider), None)
+                .to_string()
         };
         let agent_type = agent_type_str.as_str();
+        let runtime = match self.resolve_child_runtime(profile_name, agent_type, None) {
+            Ok(runtime) => runtime,
+            Err(error) => return format!("sub_agent: {error}"),
+        };
+        let (child_provider, child_provider_config) = match self.provider_for_runtime(&runtime) {
+            Ok(provider) => provider,
+            Err(error) => return format!("sub_agent: {error}"),
+        };
 
         let task = args
             .get("task")
@@ -2412,8 +2615,6 @@ impl Agent {
         // Persist lightweight spawn metadata next to the session file so the
         // CLOSED session can later be listed (swarm_list) and faithfully
         // resumed (sub_agent_resume) without parsing the whole history.
-        write_subagent_meta_sidecar(&subagent_dir, &session_id, agent_type, &task);
-
         let (child_tx, mut child_rx) = tokio::sync::mpsc::channel::<AgentMessage>(64);
         let (inject_tx, inject_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         // Host channel into the member: carries Steer (cuts the in-flight
@@ -2427,33 +2628,29 @@ impl Agent {
             .workspace_dir
             .clone()
             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-        let _main_provider = Arc::clone(&self.main_provider);
+        let launch = self.launch_spec_for_runtime(
+            &runtime,
+            child_provider_config
+                .as_ref()
+                .or_else(|| self.provider_catalog.get(runtime.provider_id.as_str())),
+            agent_type,
+            profile_name,
+            workspace.clone(),
+            subagent_dir.clone(),
+            self.current_swarm_id(),
+        );
+        write_subagent_meta_sidecar(&subagent_dir, &session_id, agent_type, &task, Some(&launch));
 
-        // The child inherits the parent's mode, unless its profile routes it to
-        // a provider with its own resolved mode in the catalog.
-        let child_tool_mode = profile_name
-            .and_then(|pn| self.user_profiles.get(pn))
-            .and_then(|p| p.provider.as_deref())
-            .and_then(|pid| self.provider_catalog.get(pid))
-            .and_then(|cfg| cfg.tool_mode)
-            .unwrap_or(self.tool_mode);
-
-        let (profile_prompt, profile_iterations, profile_mode) =
-            match self.child_profile_overrides(profile_name, agent_type) {
-                Ok(resolved) => resolved,
-                Err(error) => return format!("sub_agent: {error}"),
-            };
-        let mut builder = AgentBuilder::new()
+        let builder = AgentBuilder::new()
             .main_provider(child_provider)
-            .session_store_dir(subagent_dir)
+            .session_store_dir(&subagent_dir)
             .session_id(session_id.clone())
             .workspace_dir(workspace)
             .is_subagent(true)
             .coordinator_session_id(self.session.session_id().to_string())
             .peer_registry(std::sync::Arc::clone(&self.running_subagents))
             .use_builtin_agent(agent_type)
-            .profile_overrides(profile_prompt.as_deref(), profile_iterations)
-            .permission_mode(profile_mode.clone())
+            .resolved_runtime(&runtime)
             // The child's permission mode comes from its agent-type definition:
             // read-only types (investigate/plan/explore/review → Plan) get
             // writes/bash HARD-BLOCKED, while execute runs full-access
@@ -2467,17 +2664,9 @@ impl Agent {
             .host_message_receiver(member_host_rx)
             .native_vision_supported(self.native_vision_supported.unwrap_or(false))
             .provider_catalog(self.provider_catalog.clone())
-            .tool_mode(child_tool_mode)
-            // Give the child its model's REAL context window (read from the
-            // models.dev catalog when it runs a different model; the parent's
-            // otherwise). Fixes the 32k default that produced a bogus "context near
-            // full" at ~29k and stopped subagents far too early.
-            .context_window_tokens(self.resolve_child_context_window(
-                profile_name.and_then(|pn| self.user_profiles.get(pn)),
-            ));
-        if let Some(gen) = profile_gen_override {
-            builder = builder.profile_generation_override(gen);
-        }
+            .tool_mode(runtime.tool_mode)
+            .context_window_tokens(runtime.context_window_tokens)
+            .output_reserve_tokens(runtime.output_reserve_tokens);
         let child = builder.build(child_tx);
 
         let mut child = match child {
@@ -2730,9 +2919,27 @@ impl Agent {
         // The sidecar written at spawn time remembers the member's type, so
         // the resume keeps the same specialist definition (system prompt).
         // Older sessions without a sidecar fall back to `execute`.
-        let (agent_type_sidecar, _objective) = read_subagent_meta_sidecar(&subagent_dir, &session_id);
-        let agent_type = agent_type_sidecar.unwrap_or_else(|| "execute".to_string());
-        let agent_type = agent_type.as_str();
+        let (agent_type_sidecar, _objective) =
+            read_subagent_meta_sidecar(&subagent_dir, &session_id);
+        let member_id = session_id
+            .parse::<crate::swarm_event::AgentSessionId>()
+            .ok();
+        let persisted_record = self.swarm_store().and_then(|store| {
+            member_id
+                .as_ref()
+                .and_then(|member_id| store.get_member(member_id).ok().flatten())
+        });
+        let persisted_launch = persisted_record
+            .as_ref()
+            .map(|record| record.launch.clone())
+            .or_else(|| read_subagent_launch_sidecar(&subagent_dir, &session_id));
+        let mut agent_type = persisted_launch
+            .as_ref()
+            .map(|launch| launch.builtin_role.trim())
+            .filter(|role| !role.is_empty())
+            .map(str::to_string)
+            .or(agent_type_sidecar)
+            .unwrap_or_else(|| "execute".to_string());
 
         // Task 9: attach mode decides swarm membership and the live-idle
         // lifecycle of the resumed member. `standalone` resumes without a
@@ -2783,15 +2990,9 @@ impl Agent {
                 }
             },
             // "existing" (default): the member's stored swarm, if any.
-            _ => self
-                .swarm_store()
-                .and_then(|store| {
-                    session_id
-                        .parse::<crate::swarm_event::AgentSessionId>()
-                        .ok()
-                        .and_then(|member_id| store.get_member(&member_id).ok().flatten())
-                })
-                .and_then(|record| record.swarm_id),
+            _ => persisted_record
+                .as_ref()
+                .and_then(|record| record.swarm_id.clone()),
         };
         let swarm_id = explicit_swarm.or(resolved_swarm);
         // A swarm member stays live-idle after its turn; an ordinary subagent
@@ -2799,8 +3000,8 @@ impl Agent {
         // applies to a plain `sub_agent_resume` too, and reading it as "swarm"
         // leaves every resumed subagent parked forever with nobody holding a
         // handle to close it. What makes a member is belonging to a team.
-        let is_swarm = attach != "standalone"
-            && (swarm_id.is_some() || self.swarm_context.is_some());
+        let is_swarm =
+            attach != "standalone" && (swarm_id.is_some() || self.swarm_context.is_some());
 
         // Ownership lease + member record for the resumed session, checked
         // BEFORE anything spawns: a member with a live owner cannot be resumed
@@ -2842,14 +3043,6 @@ impl Agent {
                     }
                 }
             }
-            if let Ok(Some(mut record)) = store.get_member(&member_id) {
-                record.swarm_id = swarm_id.clone();
-                record.state = crate::swarm_event::AgentLifecycleStatus::Running;
-                record.launch.swarm_id = swarm_id.clone();
-                record.last_active_at = chrono::Utc::now();
-                record.resume_count = record.resume_count.saturating_add(1);
-                let _ = store.save_member(&record);
-            }
         }
 
         let (child_tx, child_rx) = tokio::sync::mpsc::channel::<AgentMessage>(64);
@@ -2857,41 +3050,157 @@ impl Agent {
         let (member_host_tx, member_host_rx) =
             tokio::sync::mpsc::unbounded_channel::<HostMessage>();
 
-        let workspace = self
-            .workspace_dir
-            .clone()
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+        let re_resolve = args
+            .get("re_resolve")
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false);
+        let launch_is_complete = |launch: &crate::swarm_store::AgentLaunchSpec| {
+            !launch.provider_id.trim().is_empty()
+                && launch.provider_id != crate::swarm_store::LEGACY_UNKNOWN_RUNTIME_VALUE
+                && !launch.model.trim().is_empty()
+                && launch.model != crate::swarm_store::LEGACY_UNKNOWN_RUNTIME_VALUE
+                && !launch.builtin_role.trim().is_empty()
+        };
+        let (runtime, mut launch) =
+            if !re_resolve && persisted_launch.as_ref().is_some_and(launch_is_complete) {
+                let launch = persisted_launch.clone().unwrap_or_default();
+                agent_type = launch.builtin_role.clone();
+                (launch.resolved_runtime(), launch)
+            } else {
+                let profile_name = persisted_launch
+                    .as_ref()
+                    .and_then(|launch| launch.profile_name.as_deref());
+                let runtime = match self.resolve_child_runtime(profile_name, &agent_type, None) {
+                    Ok(runtime) => runtime,
+                    Err(error) => {
+                        return format!("sub_agent_resume: could not resolve runtime: {error}")
+                    }
+                };
+                let workspace = self
+                    .workspace_dir
+                    .clone()
+                    .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+                let provider_config = self.provider_catalog.get(runtime.provider_id.as_str());
+                let launch = self.launch_spec_for_runtime(
+                    &runtime,
+                    provider_config,
+                    &agent_type,
+                    profile_name,
+                    workspace,
+                    subagent_dir.clone(),
+                    swarm_id.clone(),
+                );
+                (runtime, launch)
+            };
+        let (child_provider, child_provider_config) = match self.provider_for_runtime(&runtime) {
+            Ok(provider) => provider,
+            Err(error) => return format!("sub_agent_resume: {error}"),
+        };
+        let workspace = if launch.workspace_path.as_os_str().is_empty() {
+            self.workspace_dir
+                .clone()
+                .unwrap_or_else(|| std::env::current_dir().unwrap_or_default())
+        } else {
+            launch.workspace_path.clone()
+        };
+        launch.workspace_path = workspace.clone();
+        launch.session_store_path = subagent_dir.clone();
+        launch.parent_session_id = self.session.session_id().parse().ok();
+        launch.coordinator_session_id = self.session.session_id().parse().ok();
+        launch.swarm_id = swarm_id.clone();
+        if re_resolve {
+            let (provider_kind, api_format) = Self::provider_wire_identity(
+                child_provider_config
+                    .as_ref()
+                    .or_else(|| self.provider_catalog.get(runtime.provider_id.as_str())),
+            );
+            launch.provider_kind = provider_kind.to_string();
+            launch.api_format = api_format.to_string();
+        }
+        write_subagent_meta_sidecar(
+            &subagent_dir,
+            &session_id,
+            &agent_type,
+            &task,
+            Some(&launch),
+        );
 
-        // Same builder as handle_subagent_call — but with the EXISTING session
-        // id, so build() loads the persisted history. Children always run
-        // autonomous (bypass-permissions): the gate is the parent's decision
-        // to resume, same as the spawn approval.
+        // The existing session id reloads the complete history; the resolved
+        // runtime is either the persisted launch verbatim (default) or a fresh
+        // explicit resolution (`re_resolve=true`).
         let builder = AgentBuilder::new()
-            .main_provider(Arc::clone(&self.main_provider))
-            .session_store_dir(subagent_dir)
+            .main_provider(child_provider)
+            .session_store_dir(&subagent_dir)
             .session_id(session_id.clone())
             .workspace_dir(workspace)
             .is_subagent(true)
             .coordinator_session_id(self.session.session_id().to_string())
             .peer_registry(std::sync::Arc::clone(&self.running_subagents))
-            .use_builtin_agent(agent_type)
-            // Permission mode comes from the agent-type definition (read-only
-            // types stay read-only; execute runs full-access). Autonomy is
-            // is_subagent auto-approve, not Bypass — see handle_subagent_call.
+            .use_builtin_agent(&agent_type)
+            .resolved_runtime(&runtime)
             .injection_receiver(inject_rx)
             .host_message_receiver(member_host_rx)
             .native_vision_supported(self.native_vision_supported.unwrap_or(false))
             .provider_catalog(self.provider_catalog.clone())
-            .tool_mode(self.tool_mode)
-            // No profile on resume → the child runs the parent's model, so it
-            // inherits the parent's context window (resolve_child_context_window
-            // with no profile provider).
-            .context_window_tokens(self.compaction_config.max_context_tokens);
+            .tool_mode(runtime.tool_mode)
+            .context_window_tokens(runtime.context_window_tokens)
+            .output_reserve_tokens(runtime.output_reserve_tokens);
         let mut child = match builder.build(child_tx) {
             Ok(c) => c,
             Err(e) => return format!("sub_agent_resume: failed to rebuild agent: {e}"),
         };
         let child_cancel = child.cancellation_token();
+
+        if let (Some(store), Some(member_id)) = (self.swarm_store(), member_id.as_ref()) {
+            if persisted_record.is_some() || swarm_id.is_some() {
+                let now = chrono::Utc::now();
+                let mut record =
+                    persisted_record
+                        .clone()
+                        .unwrap_or_else(|| crate::swarm_store::MemberRecord {
+                            schema_version: crate::swarm_store::MEMBER_RECORD_SCHEMA_VERSION,
+                            session_id: member_id.clone(),
+                            swarm_id: swarm_id.clone(),
+                            original_swarm_id: swarm_id.clone(),
+                            coordinator_session_id: self.session.session_id().parse().ok(),
+                            original_coordinator_session_id: None,
+                            state: crate::swarm_event::AgentLifecycleStatus::Running,
+                            objective: task.clone(),
+                            last_report: None,
+                            last_error: None,
+                            launch: launch.clone(),
+                            created_at: now,
+                            last_active_at: now,
+                            resume_count: 0,
+                            transition_history: Vec::new(),
+                        });
+                record.swarm_id = swarm_id.clone();
+                record.coordinator_session_id = self.session.session_id().parse().ok();
+                record.state = crate::swarm_event::AgentLifecycleStatus::Running;
+                record.objective = task.clone();
+                record.launch = launch.clone();
+                record.last_active_at = now;
+                record.resume_count = record.resume_count.saturating_add(1);
+                if let Err(error) = store.save_member(&record) {
+                    return format!("sub_agent_resume: could not persist resumed launch: {error}");
+                }
+            }
+        }
+
+        let terminal = if is_swarm {
+            self.durable_events.as_ref().map(|(hub, _)| {
+                let store = crate::swarm_store::SwarmStore::new(hub.runtime_root())
+                    .expect("swarm store at the mailbox runtime root");
+                MemberTerminalContext {
+                    hub: std::sync::Arc::clone(hub),
+                    store: std::sync::Arc::new(store),
+                    swarm_id: swarm_id.clone(),
+                    launch: launch.clone(),
+                }
+            })
+        } else {
+            None
+        };
 
         let _ = self
             .event_tx
@@ -2909,7 +3218,7 @@ impl Agent {
             let handle = if is_swarm {
                 self.with_runtime_root(crate::swarm_registry::MemberHandle::new_swarm(
                     &session_id,
-                    agent_type,
+                    &agent_type,
                     &task,
                     inject_tx,
                     child_cancel,
@@ -2918,7 +3227,7 @@ impl Agent {
             } else {
                 crate::swarm_registry::MemberHandle::new_subagent(
                     &session_id,
-                    agent_type,
+                    &agent_type,
                     &task,
                     inject_tx,
                     child_cancel,
@@ -2932,7 +3241,7 @@ impl Agent {
         // A resumed swarm member's history predates its (never persisted)
         // original swarm briefing — reseed it so it wakes knowing the team.
         if is_swarm {
-            let briefing = self.swarm_briefing(&session_id, agent_type, &[]);
+            let briefing = self.swarm_briefing(&session_id, &agent_type, &[]);
             child.pending_system_reminders.push(briefing);
         }
         spawn_member_monitor(
@@ -2944,7 +3253,7 @@ impl Agent {
             self.swarm_events_tx.clone(),
             self.background_event_tx.clone(),
             spawn_token,
-            None,
+            terminal,
             None,
         );
         // Agent is !Send so we run it on a blocking thread with block_on
@@ -3729,35 +4038,20 @@ impl Agent {
         swarm_id: Option<crate::swarm_event::SwarmId>,
     ) -> Result<(), String> {
         let profile_name = member.profile.as_deref();
-        let (agent_type_str, child_provider, profile_gen_override): (
-            String,
-            Arc<dyn LlmProvider>,
-            Option<GenerationConfig>,
-        ) = if let Some(pname) = profile_name {
-            match self.user_profiles.get(pname) {
+        let agent_type_str = if let Some(pname) = profile_name {
+            match self.user_generation.profiles.get(pname) {
                 None => return Err(format!("unknown profile '{pname}'")),
-                Some(profile) => {
-                    let provider = self
-                        .resolve_profile_provider(profile)
-                        .map_err(|e| format!("{e} (profile '{pname}')"))?;
-                    (
-                        profile.base.clone(),
-                        provider,
-                        Some(profile.generation.clone()),
-                    )
-                }
+                Some(profile) => profile.base.clone(),
             }
         } else {
-            (
-                member
-                    .agent_type
-                    .clone()
-                    .unwrap_or_else(|| "execute".to_string()),
-                Arc::clone(&self.main_provider),
-                None,
-            )
+            member
+                .agent_type
+                .clone()
+                .unwrap_or_else(|| "execute".to_string())
         };
         let agent_type = agent_type_str.as_str();
+        let runtime = self.resolve_child_runtime(profile_name, agent_type, None)?;
+        let (child_provider, child_provider_config) = self.provider_for_runtime(&runtime)?;
 
         let workspace = member
             .workspace
@@ -3773,10 +4067,24 @@ impl Agent {
             return Err(format!("could not create session dir: {e}"));
         }
 
-        // Persist lightweight spawn metadata next to the session file so the
-        // CLOSED session can later be listed (swarm_list) and faithfully
-        // resumed (sub_agent_resume) without parsing the whole history.
-        write_subagent_meta_sidecar(&subagent_dir, &session_id, agent_type, &member.objective);
+        let launch = self.launch_spec_for_runtime(
+            &runtime,
+            child_provider_config
+                .as_ref()
+                .or_else(|| self.provider_catalog.get(runtime.provider_id.as_str())),
+            agent_type,
+            profile_name,
+            workspace.clone(),
+            subagent_dir.clone(),
+            swarm_id.clone(),
+        );
+        write_subagent_meta_sidecar(
+            &subagent_dir,
+            &session_id,
+            agent_type,
+            &member.objective,
+            Some(&launch),
+        );
 
         let (child_tx, child_rx) = tokio::sync::mpsc::channel::<AgentMessage>(64);
         let (inject_tx, inject_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -3785,18 +4093,7 @@ impl Agent {
         let (member_host_tx, member_host_rx) =
             tokio::sync::mpsc::unbounded_channel::<HostMessage>();
 
-        // The child inherits the parent's mode, unless its profile routes it to
-        // a provider with its own resolved mode in the catalog.
-        let child_tool_mode = profile_name
-            .and_then(|pn| self.user_profiles.get(pn))
-            .and_then(|p| p.provider.as_deref())
-            .and_then(|pid| self.provider_catalog.get(pid))
-            .and_then(|cfg| cfg.tool_mode)
-            .unwrap_or(self.tool_mode);
-        let (profile_prompt, profile_iterations, profile_mode) =
-            self.child_profile_overrides(profile_name, agent_type)?;
-
-        let mut builder = AgentBuilder::new()
+        let builder = AgentBuilder::new()
             .main_provider(child_provider)
             .session_store_dir(&subagent_dir)
             .session_id(session_id.clone())
@@ -3805,8 +4102,7 @@ impl Agent {
             .coordinator_session_id(self.session.session_id().to_string())
             .peer_registry(std::sync::Arc::clone(&self.running_subagents))
             .use_builtin_agent(agent_type)
-            .profile_overrides(profile_prompt.as_deref(), profile_iterations)
-            .permission_mode(profile_mode.clone())
+            .resolved_runtime(&runtime)
             // The member shares the host's durable runtime when the host opted
             // in: its own mailbox receives typed events addressed to it, and
             // its `swarm_message` sends carry the same typed protocol.
@@ -3824,17 +4120,9 @@ impl Agent {
             .host_message_receiver(member_host_rx)
             .native_vision_supported(self.native_vision_supported.unwrap_or(false))
             .provider_catalog(self.provider_catalog.clone())
-            .tool_mode(child_tool_mode)
-            // Give the child its model's REAL context window (read from the
-            // models.dev catalog when it runs a different model; the parent's
-            // otherwise). Fixes the 32k default that produced a bogus "context near
-            // full" at ~29k and stopped subagents far too early.
-            .context_window_tokens(self.resolve_child_context_window(
-                profile_name.and_then(|pn| self.user_profiles.get(pn)),
-            ));
-        if let Some(gen) = profile_gen_override {
-            builder = builder.profile_generation_override(gen);
-        }
+            .tool_mode(runtime.tool_mode)
+            .context_window_tokens(runtime.context_window_tokens)
+            .output_reserve_tokens(runtime.output_reserve_tokens);
         let mut child = match builder.build(child_tx) {
             Ok(c) => c,
             Err(e) => return Err(format!("failed to build agent: {e}")),
@@ -3883,57 +4171,7 @@ impl Agent {
         // outcomes become typed events in the coordinator's mailbox and its
         // state is persisted in the swarm store. The store lives under the same
         // runtime root as the mailboxes so one root is the whole runtime.
-        let child_system_prompt = child.combined_system_prompt();
-        let child_permission_mode = child.permission_mode.clone();
-        // What the child actually runs, not what its coordinator runs. This is
-        // the record `swarm_list` reads and the spec a resume rebuilds from, so
-        // recording the parent's provider here would both describe every worker
-        // as the coordinator's model and relaunch it as one.
-        let child_runtime = profile_name
-            .and_then(|pname| self.user_profiles.get(pname))
-            .and_then(|profile| {
-                Self::resolve_child_provider_config(
-                    profile,
-                    self.provider_id.as_deref(),
-                    &self.provider_catalog,
-                )
-                .ok()
-                .flatten()
-            });
-        let child_provider_id = profile_name
-            .and_then(|pname| self.user_profiles.get(pname))
-            .and_then(|profile| profile.provider.clone())
-            .or_else(|| self.provider_id.clone())
-            .unwrap_or_default();
-        let child_model = child_runtime
-            .as_ref()
-            .and_then(|cfg| cfg.model_name.clone())
-            .or_else(|| self.model_name.clone())
-            .unwrap_or_default();
-        let child_max_iterations = child
-            .agent_definition
-            .as_ref()
-            .and_then(|definition| definition.max_iterations)
-            .unwrap_or(0);
         let terminal = self.durable_events.as_ref().map(|(hub, _)| {
-            let launch = crate::swarm_store::AgentLaunchSpec {
-                builtin_role: agent_type.to_string(),
-                profile_name: profile_name.map(str::to_string),
-                system_prompt: child_system_prompt,
-                system_prompt_version: "builtin".to_string(),
-                provider_id: child_provider_id.clone(),
-                model: child_model.clone(),
-                generation: crate::swarm_store::LaunchGenerationConfig::default(),
-                tool_mode: child_tool_mode,
-                permission_mode: child_permission_mode,
-                max_iterations: child_max_iterations,
-                workspace_path: workspace.clone(),
-                session_store_path: subagent_dir.clone(),
-                parent_session_id: self.session.session_id().parse().ok(),
-                coordinator_session_id: self.session.session_id().parse().ok(),
-                swarm_id: swarm_id.clone(),
-                ..crate::swarm_store::AgentLaunchSpec::default()
-            };
             let store = crate::swarm_store::SwarmStore::new(hub.runtime_root())
                 .expect("swarm store at the mailbox runtime root");
             let ctx = MemberTerminalContext {

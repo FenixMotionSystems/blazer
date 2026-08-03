@@ -3103,6 +3103,145 @@ mod native_loop_tests {
         drop(inputs);
     }
 
+    /// A persisted launch is an execution contract, not a hint. Changing the
+    /// current profile after a member closed must not silently move its resume
+    /// to another model/effort; that only happens with `re_resolve=true`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn sub_agent_resume_keeps_exact_launch_unless_reresolve_is_explicit() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+        let subagent_dir = crate::session::blazer_dir()
+            .join("sessions")
+            .join("subagent");
+        std::fs::create_dir_all(&subagent_dir).unwrap();
+
+        let mut provider_catalog = std::collections::HashMap::new();
+        provider_catalog.insert(
+            "openrouter".to_string(),
+            blazer_common::llm::ProviderConfig {
+                provider: blazer_common::llm::ProviderKind::OpenAiCompat,
+                base_url: "http://127.0.0.1:1".into(),
+                model_name: Some("new-model".into()),
+                tool_mode: Some(blazer_common::llm::ToolMode::Native),
+                ..Default::default()
+            },
+        );
+        let profiles = std::collections::BTreeMap::from([(
+            "worker".to_string(),
+            crate::UserAgentProfile {
+                base: "execute".into(),
+                provider: Some("openrouter".into()),
+                model: Some("new-model".into()),
+                generation: crate::GenerationConfig {
+                    reasoning_effort: Some("low".into()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )]);
+        let provider = Arc::new(ScriptedProvider::new(Vec::new()));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(sessions.path())
+            .session_id(uuid::Uuid::new_v4().to_string())
+            .workspace_dir(sessions.path())
+            .provider_id("openai".into())
+            .model_name("gpt-5.6-sol".into())
+            .provider_catalog(provider_catalog)
+            .user_generation(crate::UserAgentGenerationConfig {
+                profiles,
+                ..Default::default()
+            })
+            .build(event_tx)
+            .unwrap();
+
+        let make_closed = |session_id: &str| {
+            let mut history =
+                crate::session::SessionStore::new_in_dir(&subagent_dir, session_id).unwrap();
+            history
+                .append(&crate::session::SessionEntry::User {
+                    content: "prior task".into(),
+                    ts: crate::session::now_ts(),
+                })
+                .unwrap();
+            let launch = crate::swarm_store::AgentLaunchSpec {
+                builtin_role: "execute".into(),
+                profile_name: Some("worker".into()),
+                system_prompt: "persisted prompt".into(),
+                system_prompt_version: "resolved-runtime-v1".into(),
+                provider_id: "openrouter".into(),
+                provider_kind: "openai_compat".into(),
+                api_format: "chat_completions".into(),
+                endpoint_identity: "openrouter".into(),
+                model: "old-model".into(),
+                generation: crate::swarm_store::LaunchGenerationConfig {
+                    reasoning_effort: Some("max".into()),
+                    ..Default::default()
+                },
+                tool_mode: blazer_common::llm::ToolMode::Text,
+                context_window_tokens: 77_000,
+                output_reserve_tokens: 7_000,
+                permission_mode: PermissionMode::Plan,
+                max_iterations: 17,
+                provenance: crate::AgentRuntimeProvenance {
+                    model: crate::RuntimeValueSource::NamedProfile,
+                    ..Default::default()
+                },
+                workspace_path: sessions.path().to_path_buf(),
+                session_store_path: subagent_dir.clone(),
+                ..Default::default()
+            };
+            super::write_subagent_meta_sidecar(
+                &subagent_dir,
+                session_id,
+                "execute",
+                "prior task",
+                Some(&launch),
+            );
+        };
+
+        let exact_id = uuid::Uuid::new_v4().to_string();
+        make_closed(&exact_id);
+        let exact = agent
+            .handle_sub_agent_resume(&serde_json::json!({
+                "session_id": exact_id,
+                "task": "continue exactly",
+                "attach": "standalone"
+            }))
+            .await;
+        assert!(exact.contains("\"resumed\":true"), "{exact}");
+        let exact_launch = super::read_subagent_launch_sidecar(&subagent_dir, &exact_id).unwrap();
+        assert_eq!(exact_launch.model, "old-model");
+        assert_eq!(
+            exact_launch.generation.reasoning_effort.as_deref(),
+            Some("max")
+        );
+        assert_eq!(exact_launch.context_window_tokens, 77_000);
+        assert_eq!(exact_launch.permission_mode, PermissionMode::Plan);
+        agent.running_subagents.close(&exact_id);
+
+        let refreshed_id = uuid::Uuid::new_v4().to_string();
+        make_closed(&refreshed_id);
+        let refreshed = agent
+            .handle_sub_agent_resume(&serde_json::json!({
+                "session_id": refreshed_id,
+                "task": "use current defaults",
+                "attach": "standalone",
+                "re_resolve": true
+            }))
+            .await;
+        assert!(refreshed.contains("\"resumed\":true"), "{refreshed}");
+        let refreshed_launch =
+            super::read_subagent_launch_sidecar(&subagent_dir, &refreshed_id).unwrap();
+        assert_eq!(refreshed_launch.model, "new-model");
+        assert_eq!(
+            refreshed_launch.generation.reasoning_effort.as_deref(),
+            Some("low")
+        );
+        agent.running_subagents.close(&refreshed_id);
+    }
+
     /// `sub_agent_resume` on a LIVE member is an error that points at
     /// sub_agent_inject — also when using the short id shown by swarm_list.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -6874,7 +7013,9 @@ mod swarm_scope_tests {
                 provider: blazer_common::llm::ProviderKind::OpenAiCompat,
                 base_url: "http://127.0.0.1:1".into(),
                 model_name: Some("kimi-k2.7-code".into()),
-                api_key: Some("sk-live-must-never-be-persisted".into()),
+                api_key: Some("test-secret-must-never-be-persisted".into()),
+                max_tokens: Some(24_000),
+                tool_mode: Some(blazer_common::llm::ToolMode::Native),
                 ..blazer_common::llm::ProviderConfig::default()
             },
         );
@@ -6888,7 +7029,12 @@ mod swarm_scope_tests {
                 system_prompt: None,
                 max_iterations: None,
                 permission_mode: None,
-                generation: Default::default(),
+                generation: crate::GenerationConfig {
+                    temperature: Some(0.2),
+                    enable_thinking: Some(true),
+                    reasoning_effort: Some("max".into()),
+                    ..Default::default()
+                },
             },
         );
 
@@ -6947,6 +7093,24 @@ mod swarm_scope_tests {
             "the model the profile pinned, not the coordinator's"
         );
         assert_eq!(record.launch.profile_name.as_deref(), Some("cheap"));
+        assert_eq!(record.launch.generation.temperature, Some(0.2));
+        assert_eq!(record.launch.generation.enable_thinking, Some(true));
+        assert_eq!(
+            record.launch.generation.reasoning_effort.as_deref(),
+            Some("max")
+        );
+        assert_eq!(
+            record.launch.tool_mode,
+            blazer_common::llm::ToolMode::Native
+        );
+        assert!(record.launch.context_window_tokens > 0);
+        assert!(record.launch.output_reserve_tokens > 0);
+        assert_eq!(record.launch.system_prompt_version, "resolved-runtime-v1");
+        assert_eq!(record.launch.endpoint_identity, "moonshot");
+        assert_eq!(
+            record.launch.provenance.model,
+            crate::RuntimeValueSource::NamedProfile
+        );
 
         // The launch spec is written to disk and read back by anything that
         // lists or resumes this member. A credential that reached it would be
@@ -6956,7 +7120,7 @@ mod swarm_scope_tests {
             std::fs::read_to_string(runtime.path().join("members").join(format!("{sid}.json")))
                 .expect("the member record is on disk");
         assert!(
-            !persisted.contains("sk-live-must-never-be-persisted"),
+            !persisted.contains("test-secret-must-never-be-persisted"),
             "the provider key reached the member record"
         );
 

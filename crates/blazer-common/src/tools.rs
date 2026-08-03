@@ -1475,6 +1475,10 @@ impl ToolType {
                     "takeover": {
                         "type": "boolean",
                         "description": "Explicitly take ownership from a stale prior host. A live owner still blocks duplicate execution."
+                    },
+                    "re_resolve": {
+                        "type": "boolean",
+                        "description": "False by default: rebuild the exact persisted provider/model/generation/prompt/budgets. Set true only to deliberately resolve the named profile and current defaults again."
                     }
                 },
                 "required": ["session_id", "task"]
@@ -3032,7 +3036,7 @@ impl ToolType {
             Self::ImageAnalysis => "prompt: str, file_id?: str",
            Self::SubAgent => "type: str, task: str, mode: str, profile?: str, context?: str",
             Self::SubAgentInject => "session_id: str, message: str, method?: message|reminder|steer, wake?: auto|never|if_idle|always",
-            Self::SubAgentResume => "session_id: str, task: str, description?: str, attach?: existing|current_swarm|new_swarm|standalone, swarm_id?: str, takeover?: bool",
+            Self::SubAgentResume => "session_id: str, task: str, description?: str, attach?: existing|current_swarm|new_swarm|standalone, swarm_id?: str, takeover?: bool, re_resolve?: bool",
             Self::Lsp => "action: str, path: str, line?: int",
             Self::AskUser => "question: str, options?: [str] (use ['none'] for freeform-only)",
             Self::OracleCall => "stuck_on: str, question: str",
@@ -3134,7 +3138,7 @@ impl ToolType {
             Self::ImageAnalysis => "prompt: str, file_id?: str, image_path?: str",
           Self::SubAgent => "type: plan|investigate|explore|review|execute, task: str, mode: blocking|async, profile?: str, context?: str",
             Self::SubAgentInject => "session_id: str, message: str, method?: message|reminder|steer (steer interrupts the in-flight generation), wake?: auto|never|if_idle|always",
-            Self::SubAgentResume => "session_id: str (closed session, see swarm_list), task: str, description?: str, attach?: existing|current_swarm|new_swarm|standalone, swarm_id?: str, takeover?: bool",
+            Self::SubAgentResume => "session_id: str (closed session, see swarm_list), task: str, description?: str, attach?: existing|current_swarm|new_swarm|standalone, swarm_id?: str, takeover?: bool, re_resolve?: bool",
             Self::Lsp => "action: str, path: str, line?: int, column?: int",
             Self::AskUser => "question: str, options?: [str], allow_freeform?: bool (typed input is always available; use ['none'] for freeform-only)",
             Self::OracleCall => {
@@ -3420,6 +3424,7 @@ mod tests {
         assert!(props.contains_key("session_id"));
         assert!(props.contains_key("task"));
         assert!(props.contains_key("description"));
+        assert!(props.contains_key("re_resolve"));
         let required = schema["required"].as_array().unwrap();
         assert!(required.iter().any(|v| v == "session_id"));
         assert!(required.iter().any(|v| v == "task"));
