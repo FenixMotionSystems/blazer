@@ -328,6 +328,10 @@ impl App {
             }
         }
 
+        let reasoning_effort = {
+            let text = modal.reasoning_effort.trim();
+            (!text.is_empty()).then(|| text.to_string())
+        };
         let new = NewProfile {
             name: name.clone(),
             base,
@@ -336,6 +340,7 @@ impl App {
             description,
             system_prompt,
             max_iterations,
+            reasoning_effort,
         };
         let write_result = match editing.as_deref() {
             Some(orig) => update_profile_in_path(&path, orig, &new),
@@ -494,6 +499,8 @@ mod tests {
         assert_eq!(m.focused_field, AgentFormField::Description);
         m.focus_next();
         assert_eq!(m.focused_field, AgentFormField::SystemPrompt);
+        m.focus_next();
+        assert_eq!(m.focused_field, AgentFormField::ReasoningEffort);
         m.focus_next();
         assert_eq!(m.focused_field, AgentFormField::MaxIterations);
         m.focus_next();
@@ -667,11 +674,19 @@ mod tests {
             description: None,
             system_prompt: None,
             max_iterations: Some(10),
+            reasoning_effort: Some("max".into()),
         };
         append_profile_to_path(&path, &new).unwrap();
         let profiles = load_profiles_from_path(&path).unwrap();
         assert_eq!(profiles.len(), 1);
         assert_eq!(profiles[0].name, "ok_profile");
+        let round_tripped =
+            crate::tui::agents_config_io::load_profile_full(&path, "ok_profile").unwrap();
+        assert_eq!(
+            round_tripped.reasoning_effort.as_deref(),
+            Some("max"),
+            "the effort a profile was created with comes back when it is reopened"
+        );
     }
 
     #[test]

@@ -36,6 +36,11 @@ pub struct NewProfile {
     pub description: Option<String>,
     pub system_prompt: Option<String>,
     pub max_iterations: Option<usize>,
+    /// `low` / `medium` / `high` / `max`, or whatever the provider accepts.
+    /// The reason to define two profiles on the same model is usually this
+    /// one field, so an editor that could not set it left the interesting
+    /// half of a profile to hand-editing.
+    pub reasoning_effort: Option<String>,
 }
 
 #[derive(Debug)]
@@ -272,6 +277,10 @@ pub fn load_profile_full(path: &Path, name: &str) -> Result<NewProfile, AgentsCo
         .get("max_iterations")
         .and_then(|i| i.as_integer())
         .map(|n| n as usize);
+    let reasoning_effort = table
+        .get("reasoning_effort")
+        .and_then(|i| i.as_str())
+        .map(|s| s.to_string());
     Ok(NewProfile {
         name: name.to_string(),
         base,
@@ -280,6 +289,7 @@ pub fn load_profile_full(path: &Path, name: &str) -> Result<NewProfile, AgentsCo
         description,
         system_prompt,
         max_iterations,
+        reasoning_effort,
     })
 }
 
@@ -308,10 +318,51 @@ fn build_profile_table(profile: &NewProfile) -> Table {
             profile_table.insert("system_prompt", value(sp.clone()));
         }
     }
+    if let Some(effort) = profile.reasoning_effort.as_ref() {
+        if !effort.trim().is_empty() {
+            profile_table.insert("reasoning_effort", value(effort.clone()));
+        }
+    }
     if let Some(mx) = profile.max_iterations {
         profile_table.insert("max_iterations", value(mx as i64));
     }
     profile_table
+}
+
+/// Write the editor's fields onto a profile table, leaving everything else
+/// exactly as it was.
+///
+/// A field the editor models and the user cleared is REMOVED rather than left
+/// behind: without that, a profile could never go back to inheriting a default
+/// once it had been set once.
+fn apply_profile_edits(table: &mut Table, profile: &NewProfile) {
+    table.insert("base", value(profile.base.clone()));
+
+    let mut set_or_clear = |key: &str, new_value: Option<&str>| match new_value
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        Some(text) => {
+            table.insert(key, value(text.to_string()));
+        }
+        None => {
+            table.remove(key);
+        }
+    };
+    set_or_clear("provider", profile.provider.as_deref());
+    set_or_clear("model", profile.model.as_deref());
+    set_or_clear("description", profile.description.as_deref());
+    set_or_clear("system_prompt", profile.system_prompt.as_deref());
+    set_or_clear("reasoning_effort", profile.reasoning_effort.as_deref());
+
+    match profile.max_iterations {
+        Some(max) => {
+            table.insert("max_iterations", value(max as i64));
+        }
+        None => {
+            table.remove("max_iterations");
+        }
+    }
 }
 
 pub fn append_profile_to_path(path: &Path, profile: &NewProfile) -> Result<(), AgentsConfigError> {
@@ -392,10 +443,17 @@ pub fn update_profile_in_path(
     let agents = doc["agents"]
         .as_table_mut()
         .expect("agents table must exist: original_name was found in profiles_from_doc above");
-    if profile.name != original_name {
-        agents.remove(original_name);
-    }
-    agents.insert(&profile.name, Item::Table(build_profile_table(profile)));
+
+    // Patch the existing table rather than replacing it. `NewProfile` models a
+    // handful of fields; a real profile can carry generation settings, an
+    // effort, comments — and rebuilding from the struct silently deleted every
+    // one of them the moment somebody opened the profile to change its model.
+    let mut table = match agents.remove(original_name) {
+        Some(Item::Table(existing)) => existing,
+        _ => Table::new(),
+    };
+    apply_profile_edits(&mut table, profile);
+    agents.insert(&profile.name, Item::Table(table));
 
     write_atomic(path, &doc.to_string())?;
     Ok(())
@@ -496,6 +554,7 @@ provider = "minimax"
             description: Some("extra".into()),
             system_prompt: None,
             max_iterations: Some(12),
+            reasoning_effort: None,
         };
         append_profile_to_path(&path, &new).unwrap();
 
@@ -558,6 +617,7 @@ provider = "minimax"
             description: Some("Updated description".into()),
             system_prompt: Some("Be terse.".into()),
             max_iterations: Some(30),
+            reasoning_effort: None,
         };
         update_profile_in_path(&path, "oracle_deepseek", &updated).unwrap();
 
@@ -579,6 +639,103 @@ provider = "minimax"
         let after = std::fs::read_to_string(&path).unwrap();
         assert!(after.contains("swarm_minimax"));
         assert!(after.contains("[server]"));
+    }
+
+    /// Editing a profile from the TUI must PATCH it, not rebuild it.
+    ///
+    /// `NewProfile` models a handful of fields; a real profile can carry
+    /// generation settings, an effort, comments — none of which the editor
+    /// knows about. Replacing the table wholesale meant opening a profile to
+    /// change its model and silently deleting everything the user had tuned by
+    /// hand, with the file rewritten before they could notice.
+    #[test]
+    fn editing_a_profile_keeps_the_keys_the_editor_does_not_know_about() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("blazer-server.toml");
+        std::fs::write(
+            &path,
+            r#"[agents.worker]
+base = "execute"
+model = "old-model"
+# hand-tuned for long refactors
+temperature = 0.2
+reasoning_effort = "max"
+enable_thinking = true
+top_p = 0.8
+"#,
+        )
+        .unwrap();
+
+        // The editor DOES model the effort, so it carries it through; what it
+        // must not touch is everything else.
+        let edited = NewProfile {
+            name: "worker".into(),
+            base: "execute".into(),
+            provider: None,
+            model: Some("new-model".into()),
+            description: None,
+            system_prompt: None,
+            max_iterations: None,
+            reasoning_effort: Some("max".into()),
+        };
+        update_profile_in_path(&path, "worker", &edited).expect("the edit applies");
+
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(after.contains("new-model"), "the edit landed: {after}");
+        for kept in [
+            "temperature = 0.2",
+            "reasoning_effort = \"max\"",
+            "enable_thinking = true",
+            "top_p = 0.8",
+        ] {
+            assert!(
+                after.contains(kept),
+                "the editor destroyed `{kept}`:\n{after}"
+            );
+        }
+        assert!(
+            after.contains("# hand-tuned for long refactors"),
+            "and the user's comment:\n{after}"
+        );
+    }
+
+    /// Clearing a field the editor DOES model has to remove it, or a profile
+    /// could never go back to inheriting a default once it had been set.
+    #[test]
+    fn clearing_a_known_field_removes_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("blazer-server.toml");
+        std::fs::write(
+            &path,
+            "[agents.worker]\nbase = \"execute\"\nmodel = \"pinned\"\nmax_iterations = 7\n",
+        )
+        .unwrap();
+
+        let cleared = NewProfile {
+            name: "worker".into(),
+            base: "execute".into(),
+            provider: None,
+            model: None,
+            description: None,
+            system_prompt: None,
+            max_iterations: None,
+            reasoning_effort: None,
+        };
+        update_profile_in_path(&path, "worker", &cleared).expect("the edit applies");
+
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !after.contains("pinned"),
+            "a cleared model is removed:\n{after}"
+        );
+        assert!(
+            !after.contains("max_iterations"),
+            "a cleared limit is removed:\n{after}"
+        );
+        assert!(
+            after.contains("base = \"execute\""),
+            "base survives:\n{after}"
+        );
     }
 
     #[test]

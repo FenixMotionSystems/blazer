@@ -154,6 +154,9 @@ pub enum AgentFormField {
     Model,
     Description,
     SystemPrompt,
+    /// `low` / `medium` / `high` / `max`. The usual reason to keep two
+    /// profiles on the same model is exactly this field.
+    ReasoningEffort,
     MaxIterations,
 }
 
@@ -165,6 +168,7 @@ impl AgentFormField {
         AgentFormField::Model,
         AgentFormField::Description,
         AgentFormField::SystemPrompt,
+        AgentFormField::ReasoningEffort,
         AgentFormField::MaxIterations,
     ];
 
@@ -237,6 +241,7 @@ pub struct AgentNewModal {
     pub model_text: String,
     pub description: String,
     pub system_prompt: String,
+    pub reasoning_effort: String,
     pub max_iterations: String,
     pub error: Option<String>,
     /// `Some(original_name)` when this modal is editing an existing profile
@@ -267,6 +272,7 @@ impl AgentNewModal {
             model_text: String::new(),
             description: String::new(),
             system_prompt: String::new(),
+            reasoning_effort: String::new(),
             max_iterations: String::new(),
             error: None,
             editing: None,
@@ -310,6 +316,7 @@ impl AgentNewModal {
         }
         m.description = existing.description.clone().unwrap_or_default();
         m.system_prompt = existing.system_prompt.clone().unwrap_or_default();
+        m.reasoning_effort = existing.reasoning_effort.clone().unwrap_or_default();
         m.max_iterations = existing
             .max_iterations
             .map(|n| n.to_string())
@@ -385,6 +392,7 @@ impl AgentNewModal {
             }
             AgentFormField::Description => self.description.push(c),
             AgentFormField::SystemPrompt => self.system_prompt.push(c),
+            AgentFormField::ReasoningEffort => self.reasoning_effort.push(c),
             AgentFormField::MaxIterations => {
                 if c.is_ascii_digit() {
                     self.max_iterations.push(c);
@@ -411,6 +419,9 @@ impl AgentNewModal {
             }
             AgentFormField::SystemPrompt => {
                 self.system_prompt.pop();
+            }
+            AgentFormField::ReasoningEffort => {
+                self.reasoning_effort.pop();
             }
             AgentFormField::MaxIterations => {
                 self.max_iterations.pop();
@@ -2869,6 +2880,7 @@ pub fn render_agent_new_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
             Constraint::Length(3), // Model
             Constraint::Length(3), // Description
             Constraint::Length(5), // System prompt (taller)
+            Constraint::Length(3), // Reasoning effort
             Constraint::Length(3), // Max iterations
             Constraint::Length(2), // Error
             Constraint::Length(1), // Footer
@@ -2979,6 +2991,19 @@ pub fn render_agent_new_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         chunks[5],
     );
 
+    // Reasoning effort
+    let effort_focus = modal.focused_field == AgentFormField::ReasoningEffort;
+    f.render_widget(
+        Paragraph::new(modal.reasoning_effort.as_str())
+            .block(field_block(
+                "Reasoning effort (optional: low, medium, high, max)",
+                effort_focus,
+                theme,
+            ))
+            .style(Style::default().fg(theme.fg)),
+        chunks[6],
+    );
+
     // Max iterations
     let mx_focus = modal.focused_field == AgentFormField::MaxIterations;
     f.render_widget(
@@ -2989,20 +3014,20 @@ pub fn render_agent_new_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
                 theme,
             ))
             .style(Style::default().fg(theme.fg)),
-        chunks[6],
+        chunks[7],
     );
 
     if let Some(err) = modal.error.as_ref() {
         f.render_widget(
             Paragraph::new(err.clone()).style(Style::default().fg(theme.error)),
-            chunks[7],
+            chunks[8],
         );
     }
 
     f.render_widget(
         Paragraph::new("[Tab] next  [Shift+Tab] prev  [Enter] save  [Esc] cancel")
             .style(Style::default().fg(theme.fg_dim)),
-        chunks[8],
+        chunks[9],
     );
 }
 
