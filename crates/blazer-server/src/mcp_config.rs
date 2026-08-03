@@ -22,7 +22,11 @@ impl McpConfig {
         Ok(path)
     }
 
-    fn normalize(&mut self) {
+    /// The map key is the server's identity, so it wins over whatever `name`
+    /// the JSON carries: a config saying `{"docs": {"name": "code"}}` must
+    /// administer `docs`, not silently address another server. An unset type
+    /// means stdio, which is what every hand-written config omits.
+    pub(crate) fn normalize(&mut self) {
         for (name, cfg) in self.mcp_servers.iter_mut() {
             cfg.name = name.to_string();
             if cfg.server_type.is_empty() {
@@ -58,5 +62,105 @@ impl McpConfig {
         let content = serde_json::to_string_pretty(self)?;
         std::fs::write(&path, content)?;
         Ok(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(json: &str) -> McpConfig {
+        let mut config: McpConfig = serde_json::from_str(json).expect("valid config");
+        config.normalize();
+        config
+    }
+
+    /// Everything that edits, removes or connects to a server looks it up by
+    /// the map key. A `name` field that disagrees would have the UI showing
+    /// one server while the runtime talked to another.
+    #[test]
+    fn the_map_key_is_the_name_whatever_the_body_says() {
+        let config = parse(
+            r#"{"mcpServers": {
+                "docs": {"name": "something-else", "type": "stdio", "command": "docs-server"}
+            }}"#,
+        );
+        assert_eq!(config.mcp_servers["docs"].name, "docs");
+    }
+
+    #[test]
+    fn a_missing_name_is_filled_from_the_key() {
+        let config =
+            parse(r#"{"mcpServers": {"kicad": {"type": "stdio", "command": "kicad-mcp"}}}"#);
+        assert_eq!(config.mcp_servers["kicad"].name, "kicad");
+    }
+
+    /// Hand-written configs leave the type out; stdio is what they mean.
+    #[test]
+    fn an_absent_type_means_stdio() {
+        let config = parse(r#"{"mcpServers": {"local": {"command": "run-me"}}}"#);
+        assert_eq!(config.mcp_servers["local"].server_type, "stdio");
+    }
+
+    #[test]
+    fn a_declared_type_is_left_alone() {
+        let config =
+            parse(r#"{"mcpServers": {"remote": {"type": "http", "url": "https://mcp.test"}}}"#);
+        assert_eq!(config.mcp_servers["remote"].server_type, "http");
+    }
+
+    /// The shape every MCP server's README tells you to paste: named by key,
+    /// `type` rather than `server_type`, nothing else. It used to fail to
+    /// parse, so pasting a working config from anywhere else produced a
+    /// load error and no servers.
+    #[test]
+    fn the_config_shape_the_rest_of_the_ecosystem_writes_loads() {
+        let config = parse(
+            r#"{"mcpServers": {
+                "filesystem": {
+                    "command": "npx",
+                    "args": ["-y", "@modelcontextprotocol/server-filesystem", "/tmp"]
+                },
+                "remote-docs": {"type": "sse", "url": "https://docs.test/sse"}
+            }}"#,
+        );
+
+        let fs = &config.mcp_servers["filesystem"];
+        assert_eq!(fs.name, "filesystem");
+        assert_eq!(fs.server_type, "stdio");
+        assert_eq!(fs.command.as_deref(), Some("npx"));
+        assert_eq!(fs.args.len(), 3);
+
+        let remote = &config.mcp_servers["remote-docs"];
+        assert_eq!(remote.name, "remote-docs");
+        assert_eq!(remote.server_type, "sse");
+        assert_eq!(remote.url.as_deref(), Some("https://docs.test/sse"));
+    }
+
+    /// And what Blazer itself has been writing still loads, so an existing
+    /// `~/.blazer/mcp.json` is not invalidated by accepting the other shape.
+    #[test]
+    fn the_shape_blazer_writes_still_loads() {
+        let config = parse(
+            r#"{"mcpServers": {"kicad": {
+                "name": "kicad", "server_type": "stdio",
+                "command": "kicad-mcp", "args": [], "env": {}, "url": null
+            }}}"#,
+        );
+        assert_eq!(config.mcp_servers["kicad"].server_type, "stdio");
+        assert_eq!(
+            config.mcp_servers["kicad"].command.as_deref(),
+            Some("kicad-mcp")
+        );
+    }
+
+    /// Normalising is idempotent — it runs on load AND on save, so a config
+    /// that round-trips through both must not drift.
+    #[test]
+    fn normalising_twice_changes_nothing() {
+        let mut once = parse(r#"{"mcpServers": {"docs": {"command": "docs-server"}}}"#);
+        let first = serde_json::to_string(&once).unwrap();
+        once.normalize();
+        assert_eq!(serde_json::to_string(&once).unwrap(), first);
     }
 }
