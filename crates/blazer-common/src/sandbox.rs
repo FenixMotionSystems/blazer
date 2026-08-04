@@ -168,6 +168,25 @@ pub fn bubblewrap_supported() -> bool {
         .unwrap_or(false)
 }
 
+/// Optional hardening for the jail. `Default` reproduces the legacy behaviour
+/// exactly (shared network, unsized tmpfs, seccomp gated by env); the snippet
+/// runner opts into the strict profile.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SandboxOptions {
+    /// `--unshare-net` instead of `--share-net`. The agent's workspace exec
+    /// needs the network (npm/pip/cargo); a snippet written by a model that
+    /// reads web pages must NOT egress from inside the host network.
+    pub no_net: bool,
+    /// Size limit (bytes) for the `/tmp` tmpfs. bwrap applies `--size` to the
+    /// tmpfs mounted right after it. None = unlimited (half the RAM) — the
+    /// legacy behaviour.
+    pub tmpfs_bytes: Option<u64>,
+    /// Attach the existing seccomp filter even when BLAZER_RUNNER_SECCOMP is
+    /// not set. Turns the filter ON for this profile; it does not design a
+    /// new one.
+    pub force_seccomp: bool,
+}
+
 pub fn build_bwrap_command(
     command: &str,
     cwd: &Path,
@@ -175,6 +194,26 @@ pub fn build_bwrap_command(
     scratch_home: &Path,
     scratch_tmp: &Path,
     profile: &str,
+) -> std::process::Command {
+    build_bwrap_command_with_options(
+        command,
+        cwd,
+        manifest,
+        scratch_home,
+        scratch_tmp,
+        profile,
+        SandboxOptions::default(),
+    )
+}
+
+pub fn build_bwrap_command_with_options(
+    command: &str,
+    cwd: &Path,
+    manifest: &WorkspaceManifest,
+    scratch_home: &Path,
+    scratch_tmp: &Path,
+    profile: &str,
+    options: SandboxOptions,
 ) -> std::process::Command {
     let shell = ShellKind::detect();
     let mut cmd = std::process::Command::new("bwrap");
@@ -195,13 +234,21 @@ pub fn build_bwrap_command(
         .arg("--unshare-user-try")
         .arg("--unshare-ipc")
         .arg("--unshare-uts")
-        .arg("--unshare-cgroup-try")
-        .arg("--share-net") // allow npm/pip/cargo to fetch packages
-        .arg("--proc")
+        .arg("--unshare-cgroup-try");
+    if options.no_net {
+        cmd.arg("--unshare-net");
+    } else {
+        cmd.arg("--share-net"); // allow npm/pip/cargo to fetch packages
+    }
+    cmd.arg("--proc")
         .arg("/proc")
         .arg("--dev")
-        .arg("/dev")
-        .arg("--tmpfs")
+        .arg("/dev");
+    if let Some(bytes) = options.tmpfs_bytes {
+        // `--size` applies to the tmpfs mounted right after it.
+        cmd.arg("--size").arg(bytes.to_string());
+    }
+    cmd.arg("--tmpfs")
         .arg("/tmp")
         .arg("--dir")
         .arg("/run");
@@ -292,10 +339,16 @@ pub fn build_bwrap_command(
         .arg("BLAZER_WORKSPACE_EXEC_PROFILE")
         .arg(profile);
 
-    // seccomp filter: best-effort, only when BLAZER_RUNNER_SECCOMP=1
+    // seccomp filter: best-effort; gated by BLAZER_RUNNER_SECCOMP unless the
+    // caller forces it on (snippet profile).
     #[cfg(target_os = "linux")]
     {
-        if let Some(fd) = create_seccomp_fd() {
+        let fd = if options.force_seccomp {
+            create_seccomp_fd_inner()
+        } else {
+            create_seccomp_fd()
+        };
+        if let Some(fd) = fd {
             cmd.arg("--seccomp").arg(fd.to_string());
         }
     }
@@ -397,6 +450,7 @@ pub fn build_seccomp_filter() -> anyhow::Result<Vec<u8>> {
 
 /// Attempt to create a memfd containing the seccomp BPF program and return
 /// its file descriptor. Returns None if seccomp setup fails (best-effort).
+/// Gated on BLAZER_RUNNER_SECCOMP; `create_seccomp_fd_inner` skips the gate.
 #[cfg(target_os = "linux")]
 pub fn create_seccomp_fd() -> Option<i32> {
     if !std::env::var("BLAZER_RUNNER_SECCOMP")
@@ -405,7 +459,14 @@ pub fn create_seccomp_fd() -> Option<i32> {
     {
         return None;
     }
+    create_seccomp_fd_inner()
+}
 
+/// The ungated half of `create_seccomp_fd`: compiles the existing filter and
+/// hands bwrap a memfd with the BPF program. Best-effort: any failure logs a
+/// warning and yields None (the jail still runs, just without the filter).
+#[cfg(target_os = "linux")]
+pub fn create_seccomp_fd_inner() -> Option<i32> {
     let bpf_bytes = match build_seccomp_filter() {
         Ok(bytes) => bytes,
         Err(e) => {
@@ -429,6 +490,15 @@ pub fn create_seccomp_fd() -> Option<i32> {
         let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
         if let Err(e) = std::io::Write::write_all(&mut file, &bpf_bytes) {
             tracing::warn!("Failed to write seccomp BPF to memfd: {}", e);
+            return None;
+        }
+        // bwrap reads the filter from the fd's CURRENT offset: rewind after
+        // the write or it reads zero bytes and prctl(PR_SET_SECCOMP) fails
+        // with EINVAL. This bug made the whole filter a no-op from day one —
+        // invisible because the only test compiled the filter without ever
+        // handing it to bwrap. (Regression test: tests/seccomp_bwrap.rs.)
+        if unsafe { libc::lseek(fd, 0, libc::SEEK_SET) } != 0 {
+            tracing::warn!("Failed to rewind seccomp memfd");
             return None;
         }
         // Leak the fd so it survives; bwrap will read it via --seccomp
@@ -554,5 +624,115 @@ mod tests {
         );
         let bpf = result.unwrap();
         assert!(!bpf.is_empty(), "BPF program should not be empty");
+    }
+
+    // --- Snippet profile options (runner de snippets: sin red, tmpfs con tope,
+    //     seccomp forzado). Los tests inspeccionan los flags REALES del comando,
+    //     no que "se llamó a una función". ---
+
+    fn args_of(cmd: &std::process::Command) -> Vec<String> {
+        cmd.get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn default_profile_keeps_shared_net_and_unsized_tmpfs() {
+        let root = PathBuf::from("/workspaces/abc");
+        let m = manifest(&root);
+        let cmd = build_bwrap_command(
+            "echo hi",
+            &root,
+            &m,
+            &root.join("scratch"),
+            &root.join("scratch/tmp"),
+            "general",
+        );
+        let args = args_of(&cmd);
+        assert!(args.iter().any(|a| a == "--share-net"));
+        assert!(!args.iter().any(|a| a == "--unshare-net"));
+        assert!(!args.iter().any(|a| a == "--size"));
+    }
+
+    #[test]
+    fn snippet_options_drop_network_size_the_tmpfs_and_force_seccomp() {
+        let root = PathBuf::from("/workspaces/abc");
+        let m = manifest(&root);
+        let cmd = build_bwrap_command_with_options(
+            "echo hi",
+            &root,
+            &m,
+            &root.join("scratch"),
+            &root.join("scratch/tmp"),
+            "snippet",
+            SandboxOptions {
+                no_net: true,
+                tmpfs_bytes: Some(64 * 1024 * 1024),
+                force_seccomp: true,
+            },
+        );
+        let args = args_of(&cmd);
+        assert!(
+            args.iter().any(|a| a == "--unshare-net"),
+            "snippet jail must unshare the network namespace"
+        );
+        assert!(
+            !args.iter().any(|a| a == "--share-net"),
+            "snippet jail must NOT share the host network"
+        );
+        let size_at = args.iter().position(|a| a == "--size");
+        let tmpfs_at = args.iter().position(|a| a == "--tmpfs");
+        assert!(
+            matches!(size_at, Some(i) if args.get(i + 1).map(String::as_str) == Some("67108864"))
+                && matches!(tmpfs_at, Some(t) if size_at.map(|i| i + 2) == Some(t)),
+            "--size 67108864 must immediately precede --tmpfs, got: {args:?}"
+        );
+        #[cfg(target_os = "linux")]
+        assert!(
+            args.iter().any(|a| a == "--seccomp"),
+            "force_seccomp must attach the existing seccomp filter regardless of the env gate"
+        );
+    }
+
+    #[test]
+    fn snippet_options_default_is_identical_to_legacy_builder() {
+        let root = PathBuf::from("/workspaces/abc");
+        let m = manifest(&root);
+        let legacy = args_of(&build_bwrap_command(
+            "echo hi",
+            &root,
+            &m,
+            &root.join("scratch"),
+            &root.join("scratch/tmp"),
+            "general",
+        ));
+        let via_options = args_of(&build_bwrap_command_with_options(
+            "echo hi",
+            &root,
+            &m,
+            &root.join("scratch"),
+            &root.join("scratch/tmp"),
+            "general",
+            SandboxOptions::default(),
+        ));
+        // seccomp may or may not attach depending on the env gate; compare the
+        // args with any --seccomp <fd> pair removed from both.
+        fn without_seccomp(args: Vec<String>) -> Vec<String> {
+            let mut out = Vec::new();
+            let mut skip = false;
+            for a in args {
+                if skip {
+                    skip = false;
+                    continue;
+                }
+                if a == "--seccomp" {
+                    skip = true;
+                    continue;
+                }
+                out.push(a);
+            }
+            out
+        }
+        assert_eq!(without_seccomp(legacy), without_seccomp(via_options));
     }
 }

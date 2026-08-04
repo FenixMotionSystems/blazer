@@ -13,6 +13,7 @@ mod clone;
 mod exec;
 mod profiles;
 mod recipes;
+mod snippets;
 mod workspace;
 
 /// If BLAZER_RUNNER_TOKEN is set, every non-health request must carry
@@ -138,6 +139,10 @@ fn build_app(state: workspace::Store, token: Option<String>) -> Router {
         .route("/recipes", get(api::list_recipes))
         .route("/clone", axum::routing::post(api::clone_repo))
         .route("/exec", axum::routing::post(api::exec))
+        .route("/snippet/exec", axum::routing::post(snippets::exec))
+        .route("/snippet/stdin", axum::routing::post(snippets::stdin))
+        .route("/snippet/stop", axum::routing::post(snippets::stop))
+        .route("/snippet/langs", get(snippets::langs))
         .layer(middleware::from_fn(move |req, next| {
             require_token(token.clone(), req, next)
         }))

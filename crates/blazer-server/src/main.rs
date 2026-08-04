@@ -65,7 +65,7 @@ mod skills_api;
 mod sync;
 mod util;
 
-use blazer_server::{backend, config};
+use blazer_server::{backend, config, run_snippets};
 
 use auth_handlers::{
     auth_login_handler, auth_me_handler, auth_refresh_handler, auth_setup_handler,
@@ -1232,6 +1232,12 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<WsMessage>();
 
+    // Snippet runner (run.* message family): per-connection registry and the
+    // langs announcement. Everything else lives in run_snippets.
+    let run_cfg = run_snippets::SnippetRunConfig::from_env();
+    let mut run_registry = run_snippets::RunRegistry::default();
+    run_snippets::send_langs(&run_cfg, &tx).await;
+
     // Per-connection state for server relay architecture
     let mut client_executes_tools = false;
     let mut ephemeral_sessions = HashSet::<(PathBuf, String)>::new();
@@ -1266,7 +1272,9 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     while let Some(msg) = receiver.next().await {
         match msg {
             Ok(WsMessage::Text(text)) => {
-                if let Ok(client_msg) = serde_json::from_str::<ClientMessage>(&text) {
+                if run_snippets::is_run_message(&text) {
+                    run_snippets::handle(&text, &run_cfg, &mut run_registry, &tx).await;
+                } else if let Ok(client_msg) = serde_json::from_str::<ClientMessage>(&text) {
                     if let Err(e) = handle_client_message(
                         &state,
                         client_msg,
@@ -1300,6 +1308,7 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
         }
     }
 
+    run_snippets::shutdown(run_registry).await;
     cleanup_connection_ephemeral_sessions(&state, ephemeral_sessions).await;
 }
 
