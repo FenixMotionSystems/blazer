@@ -453,7 +453,6 @@ pub async fn langs() -> Json<Value> {
 mod tests {
     use super::*;
     use blazer_common::sandbox::bubblewrap_supported;
-    use std::path::PathBuf;
     use std::time::Duration;
 
     fn args_of(cmd: &std::process::Command) -> Vec<String> {
@@ -556,16 +555,11 @@ mod tests {
     ) -> Vec<SnippetEvent> {
         let mut events = Vec::new();
         let deadline = tokio::time::Instant::now() + budget;
-        loop {
-            match tokio::time::timeout_at(deadline, rx.recv()).await {
-                Ok(Some(ev)) => {
-                    let done = matches!(ev, SnippetEvent::Exit { .. });
-                    events.push(ev);
-                    if done {
-                        break;
-                    }
-                }
-                _ => break,
+        while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, rx.recv()).await {
+            let done = matches!(ev, SnippetEvent::Exit { .. });
+            events.push(ev);
+            if done {
+                break;
             }
         }
         events
