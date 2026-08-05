@@ -184,6 +184,27 @@ pub fn global_memory_dir(base_dir: &Path) -> PathBuf {
     base_dir.join("memory").join("global")
 }
 
+
+/// The path a client uses to fetch a stored asset, relative to the worktrees
+/// root.
+///
+/// Derived from the directory the bytes actually went to — never rebuilt from a
+/// literal. This used to be hardcoded as `workspaces/<id>/assets/<name>` in two
+/// separate places; once uploads became project-scoped those strings pointed at
+/// a file that is not there, and touching one site without the other would have
+/// broken downloads silently for half the callers.
+fn asset_relative_path(base_dir: &Path, file_path: &Path) -> String {
+    let name = file_path
+        .file_name()
+        .and_then(|v| v.to_str())
+        .unwrap_or_default();
+    file_path
+        .parent()
+        .and_then(|dir| dir.strip_prefix(base_dir).ok())
+        .map(|dir| format!("{}/{}", dir.display(), name).replace('\\', "/"))
+        .unwrap_or_else(|| format!("workspaces/{}/assets/{}", current_workspace_id(), name))
+}
+
 pub async fn ensure_session_workspace(
     base_dir: &Path,
     session_id: &str,
@@ -219,7 +240,7 @@ pub async fn save_uploads(
         if field.name() != Some("file") {
             continue;
         }
-        files.push(save_field(&attach_dir, session_id, field).await?);
+        files.push(save_field(base_dir, &attach_dir, session_id, field).await?);
     }
 
     Ok(UploadResponse {
@@ -245,7 +266,7 @@ pub async fn save_base64_uploads(
     let mut files = Vec::new();
 
     for data_url in attachments {
-        files.push(save_base64_item(&attach_dir, session_id, &data_url).await?);
+        files.push(save_base64_item(base_dir, &attach_dir, session_id, &data_url).await?);
     }
 
     Ok(UploadResponse {
@@ -261,6 +282,7 @@ pub async fn save_base64_uploads(
 }
 
 async fn save_base64_item(
+    base_dir: &Path,
     attachments_dir: &Path,
     session_id: &str,
     data_url: &str,
@@ -304,14 +326,7 @@ async fn save_base64_item(
         session_id: session_id.to_string(),
         original_name,
         stored_name,
-        relative_path: format!(
-            "workspaces/{}/assets/{}",
-            current_workspace_id(),
-            file_path
-                .file_name()
-                .and_then(|v| v.to_str())
-                .unwrap_or_default()
-        ),
+        relative_path: asset_relative_path(base_dir, &file_path),
         absolute_path: file_path.display().to_string(),
         mime_type: mime_type.to_string(),
         kind: kind.as_str().to_string(),
@@ -997,6 +1012,7 @@ async fn find_by_content(
 }
 
 async fn save_field(
+    base_dir: &Path,
     attachments_dir: &Path,
     session_id: &str,
     field: Field<'_>,
@@ -1054,14 +1070,7 @@ async fn save_field(
         session_id: session_id.to_string(),
         original_name,
         stored_name,
-        relative_path: format!(
-            "workspaces/{}/assets/{}",
-            current_workspace_id(),
-            file_path
-                .file_name()
-                .and_then(|value| value.to_str())
-                .unwrap_or_default()
-        ),
+        relative_path: asset_relative_path(base_dir, &file_path),
         absolute_path: file_path.display().to_string(),
         mime_type,
         kind: kind.as_str().to_string(),
@@ -1410,6 +1419,28 @@ mod tests {
     }
 
     #[test]
+    fn the_download_path_follows_the_pile_the_bytes_went_to() {
+        // The regression this guards: relative_path was a hardcoded
+        // "workspaces/<id>/assets/<name>" literal in two separate places. Once
+        // uploads became project-scoped that string named a file that is not
+        // there, and fixing one site without the other breaks downloads for
+        // half the callers with no error anywhere.
+        let base = Path::new("/tmp/blazer-test");
+
+        let loose = project_assets_dir(base, None).join("abc-doc.pdf");
+        assert_eq!(
+            asset_relative_path(base, &loose),
+            format!("workspaces/{}/assets/abc-doc.pdf", current_workspace_id())
+        );
+
+        let scoped = project_assets_dir(base, Some("fenixmixer-surfaces")).join("abc-doc.pdf");
+        assert_eq!(
+            asset_relative_path(base, &scoped),
+            "projects/fenixmixer-surfaces/assets/abc-doc.pdf"
+        );
+    }
+
+    #[test]
     fn a_loose_session_keeps_the_shared_workspace_pile() {
         // Was `project_assets_dir_is_workspace_level`, which pinned the old
         // behaviour of ONE global pile for everything. The shared pile is still
@@ -1462,6 +1493,7 @@ mod tests {
         // Upload a file to project_assets_dir
         let bytes = b"hello project asset";
         let record = save_base64_item(
+            base,
             &project_assets_dir(base, None),
             session_id,
             "data:text/plain;name=test.txt;base64,aGVsbG8gcHJvamVjdCBhc3NldA==",
@@ -1483,6 +1515,7 @@ mod tests {
 
         // Create a legacy file directly in session attachments_dir
         let legacy_record = save_base64_item(
+            base,
             &attachments_dir(base, session_id),
             session_id,
             "data:text/plain;name=legacy.txt;base64,aGVsbG8gbGVnYWN5",
@@ -1570,6 +1603,7 @@ mod tests {
         // everything".
         std::fs::create_dir_all(attachments_dir(&base, "session123")).unwrap();
         let record = save_base64_item(
+            &base,
             &attachments_dir(&base, "session123"),
             "session123",
             "data:text/plain;name=ok.txt;base64,b2s=",
@@ -1596,7 +1630,7 @@ mod tests {
             "data:{};name={};base64,{}",
             mime, name, B64.encode(body)
         );
-        let rec = save_base64_item(&attach_dir, session, &data_url).await.unwrap();
+        let rec = save_base64_item(base, &attach_dir, session, &data_url).await.unwrap();
         rec.id
     }
 
