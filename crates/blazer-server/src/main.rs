@@ -928,6 +928,28 @@ async fn main() -> Result<()> {
     // configured (its ingestion was silently skipped). Runs in the background so
     // it never delays the server accepting connections.
     {
+        // Give pre-scoping uploads a home in their project's pile before anything
+        // lists them. Copies only, idempotent, so it is safe on every boot; see
+        // files::migrate_shared_assets_into_projects for why it never deletes.
+        let state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let worktrees = PathBuf::from(&state.config.storage.worktrees_dir);
+            let sessions = sessions_dir(&state.config);
+            match files::migrate_shared_assets_into_projects(&worktrees, &sessions).await {
+                Ok(report) if report.copied > 0 || report.failed > 0 => tracing::info!(
+                    copied = report.copied,
+                    already_present = report.already_present,
+                    left_shared = report.left_shared,
+                    failed = report.failed,
+                    "moved pre-scoping uploads into their projects"
+                ),
+                Ok(_) => {}
+                Err(e) => tracing::warn!("asset migration skipped: {e}"),
+            }
+        });
+    }
+
+    {
         let state = Arc::clone(&state);
         tokio::spawn(async move {
             agentes::backfill_knowledge_ingestion(&state).await;

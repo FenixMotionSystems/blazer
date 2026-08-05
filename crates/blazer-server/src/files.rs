@@ -205,6 +205,127 @@ fn asset_relative_path(base_dir: &Path, file_path: &Path) -> String {
         .unwrap_or_else(|| format!("workspaces/{}/assets/{}", current_workspace_id(), name))
 }
 
+
+/// How many assets a migration pass moved, and how many it could not.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct AssetMigrationReport {
+    pub copied: usize,
+    pub already_present: usize,
+    pub left_shared: usize,
+    pub failed: usize,
+}
+
+/// Give every pre-scoping upload a home in its project's pile.
+///
+/// Before uploads were scoped (cf609aff) everything landed in one shared pile.
+/// A session that belongs to a project now lists only its project's pile, so
+/// without this pass a user's existing attachments would silently vanish from
+/// the catalogue on the first run after the upgrade — still openable by id
+/// through the read fallback, but invisible, which is the same thing as gone
+/// for anyone using the UI.
+///
+/// COPIES; never deletes. The shared pile keeps every record, because loose
+/// sessions may still reference the same ids and because a migration that
+/// destroys the only copy of a user's document has no acceptable failure mode.
+/// The duplicated bytes are the price of the isolation decision, and they are
+/// exactly what the design already accepted: a file used by two projects is
+/// stored twice.
+///
+/// Idempotent: a record already present in the target pile is counted and
+/// skipped, so this can run on every boot.
+pub async fn migrate_shared_assets_into_projects(
+    base_dir: &Path,
+    sessions_dir: &Path,
+) -> Result<AssetMigrationReport> {
+    let mut report = AssetMigrationReport::default();
+
+    let shared = project_assets_dir(base_dir, None);
+    if !shared.exists() {
+        return Ok(report);
+    }
+
+    let project_of: std::collections::HashMap<String, String> =
+        blazer_core::load_session_index_in_dir(sessions_dir)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|entry| {
+                let slug = entry.project_dir?;
+                let slug = slug.trim().to_string();
+                (!slug.is_empty()).then_some((entry.id, slug))
+            })
+            .collect();
+
+    let mut entries = fs::read_dir(&shared).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        let meta_path = entry.path();
+        if meta_path.extension().and_then(|v| v.to_str()) != Some("json") {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(&meta_path).await else {
+            report.failed += 1;
+            continue;
+        };
+        let Ok(record) = serde_json::from_str::<SessionFileRecord>(&text) else {
+            report.failed += 1;
+            continue;
+        };
+
+        // No project means the shared pile is already the right home.
+        let Some(slug) = project_of.get(&record.session_id) else {
+            report.left_shared += 1;
+            continue;
+        };
+        // A slug reaching a path join is validated first, whatever wrote the index.
+        if !crate::sync::is_safe_slug(slug) {
+            report.failed += 1;
+            continue;
+        }
+
+        let target_dir = project_assets_dir(base_dir, Some(slug));
+        let target_meta = target_dir.join(format!("{}.json", record.id));
+        if target_meta.exists() {
+            report.already_present += 1;
+            continue;
+        }
+        if fs::create_dir_all(&target_dir).await.is_err() {
+            report.failed += 1;
+            continue;
+        }
+
+        // Bytes first: a record pointing at a file that is not there yet is a
+        // broken attachment, while an orphan blob is only wasted space.
+        let source_blob = shared.join(&record.stored_name);
+        let target_blob = target_dir.join(&record.stored_name);
+        if source_blob.exists() && fs::copy(&source_blob, &target_blob).await.is_err() {
+            report.failed += 1;
+            continue;
+        }
+
+        // The OCR sidecar rides along, or the next read re-runs OCR for nothing.
+        let source_sidecar = source_blob.with_extension("ocr.md");
+        if source_sidecar.exists() {
+            let _ = fs::copy(&source_sidecar, target_blob.with_extension("ocr.md")).await;
+        }
+
+        let moved = SessionFileRecord {
+            relative_path: asset_relative_path(base_dir, &target_blob),
+            absolute_path: target_blob.display().to_string(),
+            ..record
+        };
+        let written = match serde_json::to_string_pretty(&moved) {
+            Ok(json) => fs::write(&target_meta, json).await.is_ok(),
+            Err(_) => false,
+        };
+        if written {
+            report.copied += 1;
+        } else {
+            report.failed += 1;
+        }
+    }
+
+    Ok(report)
+}
+
 pub async fn ensure_session_workspace(
     base_dir: &Path,
     session_id: &str,
@@ -1416,6 +1537,154 @@ mod tests {
         );
         assert_eq!(status, "pdf_stored");
         assert!(preview.is_some());
+    }
+
+    // --- Migrating pre-scoping uploads into their project's pile ---
+
+    /// A session index with one entry, so the migration can resolve a project.
+    fn write_index(sessions_dir: &Path, session_id: &str, project: Option<&str>) {
+        std::fs::create_dir_all(sessions_dir).unwrap();
+        // Built from the real type, not hand-written JSON: load_session_index_in_dir
+        // swallows a parse failure with unwrap_or_default(), so a drifting fixture
+        // silently becomes an empty index and every assertion here would pass for
+        // the wrong reason. (It did, the first time.)
+        let entry = blazer_core::SessionIndexEntry {
+            id: session_id.to_string(),
+            title: None,
+            preview: None,
+            project_dir: project.map(str::to_string),
+            agent_slug: None,
+            parent_session_id: None,
+            created_at: "2026-08-04T00:00:00Z".to_string(),
+            last_updated: "2026-08-04T00:00:00Z".to_string(),
+        };
+        std::fs::write(
+            sessions_dir.join("index.json"),
+            serde_json::to_string(&vec![entry]).unwrap(),
+        )
+        .unwrap();
+    }
+
+    async fn seed_shared_asset(base: &Path, session_id: &str) -> SessionFileRecord {
+        let shared = project_assets_dir(base, None);
+        std::fs::create_dir_all(&shared).unwrap();
+        save_base64_item(
+            base,
+            &shared,
+            session_id,
+            "data:text/plain;name=notes.txt;base64,aGVsbG8=",
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_upload_from_a_project_session_gains_a_copy_in_its_project() {
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let sessions = base.join("sessions").join("web");
+        let record = seed_shared_asset(base, "session-a").await;
+        write_index(&sessions, "session-a", Some("hypercar"));
+
+        let report = migrate_shared_assets_into_projects(base, &sessions)
+            .await
+            .unwrap();
+        assert_eq!(report.copied, 1);
+
+        // Record AND bytes, or the attachment is broken rather than moved.
+        let target = project_assets_dir(base, Some("hypercar"));
+        assert!(target.join(format!("{}.json", record.id)).exists());
+        assert!(target.join(&record.stored_name).exists());
+
+        // And the copy advertises where it now lives.
+        let moved: SessionFileRecord = serde_json::from_str(
+            &std::fs::read_to_string(target.join(format!("{}.json", record.id))).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            moved.relative_path,
+            format!("projects/hypercar/assets/{}", record.stored_name)
+        );
+    }
+
+    #[tokio::test]
+    async fn the_shared_pile_is_never_emptied() {
+        // Copy, never move: loose sessions may still reference the same ids, and
+        // a migration that destroys the only copy of a document has no
+        // acceptable failure mode.
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let sessions = base.join("sessions").join("web");
+        let record = seed_shared_asset(base, "session-a").await;
+        write_index(&sessions, "session-a", Some("hypercar"));
+
+        migrate_shared_assets_into_projects(base, &sessions)
+            .await
+            .unwrap();
+
+        let shared = project_assets_dir(base, None);
+        assert!(shared.join(format!("{}.json", record.id)).exists());
+        assert!(shared.join(&record.stored_name).exists());
+    }
+
+    #[tokio::test]
+    async fn a_loose_session_is_left_where_it_is() {
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let sessions = base.join("sessions").join("web");
+        seed_shared_asset(base, "session-a").await;
+        write_index(&sessions, "session-a", None);
+
+        let report = migrate_shared_assets_into_projects(base, &sessions)
+            .await
+            .unwrap();
+        assert_eq!(report.copied, 0);
+        assert_eq!(report.left_shared, 1);
+
+        // Guard against passing for the wrong reason: prove the very same index
+        // DOES drive a copy once the session has a project. Without this, an
+        // index that fails to parse looks exactly like "no project".
+        write_index(&sessions, "session-a", Some("hypercar"));
+        let with_project = migrate_shared_assets_into_projects(base, &sessions)
+            .await
+            .unwrap();
+        assert_eq!(with_project.copied, 1);
+    }
+
+    #[tokio::test]
+    async fn running_twice_copies_once() {
+        // It runs on every boot, so a second pass must be a no-op rather than a
+        // duplicate or an error.
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let sessions = base.join("sessions").join("web");
+        seed_shared_asset(base, "session-a").await;
+        write_index(&sessions, "session-a", Some("hypercar"));
+
+        let first = migrate_shared_assets_into_projects(base, &sessions)
+            .await
+            .unwrap();
+        let second = migrate_shared_assets_into_projects(base, &sessions)
+            .await
+            .unwrap();
+        assert_eq!(first.copied, 1);
+        assert_eq!(second.copied, 0);
+        assert_eq!(second.already_present, 1);
+    }
+
+    #[tokio::test]
+    async fn a_slug_that_could_escape_the_root_is_refused() {
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let sessions = base.join("sessions").join("web");
+        seed_shared_asset(base, "session-a").await;
+        write_index(&sessions, "session-a", Some("../../etc"));
+
+        let report = migrate_shared_assets_into_projects(base, &sessions)
+            .await
+            .unwrap();
+        assert_eq!(report.copied, 0);
+        assert_eq!(report.failed, 1);
     }
 
     #[test]
