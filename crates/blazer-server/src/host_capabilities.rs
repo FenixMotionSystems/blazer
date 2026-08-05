@@ -473,7 +473,7 @@ pub fn build_host_capabilities_manifest(
                 // read_file on the very attachment the user had just given it.
                 // One source of truth — the upload path and this must never
                 // diverge again.
-                "attachmentsDir": project_assets_dir(&storage_root).display().to_string(),
+                "attachmentsDir": project_assets_dir(&storage_root, session_project_scope.as_deref()).display().to_string(),
                 "artifactsDir": artifacts_dir(&storage_root, sid).display().to_string(),
                 "scratchDir": scratch_dir(&storage_root, sid).display().to_string(),
                 "logsDir": logs_dir(&storage_root, sid).display().to_string(),

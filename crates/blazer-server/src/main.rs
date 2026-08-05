@@ -358,7 +358,8 @@ async fn ensure_autonomous_repo_context(
     }
 
     let storage_root = PathBuf::from(&config.storage.worktrees_dir);
-    let _ = ensure_session_workspace(&storage_root, session_id).await?;
+    // Session dirs only; the assets pile is not this path's concern.
+    let _ = ensure_session_workspace(&storage_root, session_id, None).await?;
     let repo_dir = repo_worktree_dir(&storage_root, session_id);
 
     if is_git_repo(&repo_dir) {
@@ -1719,6 +1720,8 @@ async fn handle_client_message(
                     if let Some(note) = attachment_context_note(
                         &worktrees_root,
                         &session_id,
+                        crate::runner::project_scope_for_session(&state.config, &session_id)
+                            .as_deref(),
                         &attachment_ids,
                         crate::runner::get_binding(&worktrees_root, &session_id).is_some(),
                     )
@@ -2054,7 +2057,8 @@ async fn handle_client_message(
                 let worktrees_root = PathBuf::from(&state.config.storage.worktrees_dir);
                 for attachment_id in &attachment_ids {
                     if let Ok(record) =
-                        files::load_session_file(&worktrees_root, &session_id, attachment_id).await
+                        files::load_session_file(&worktrees_root, &session_id,
+                            crate::runner::project_scope_for_session(&state.config, &session_id).as_deref(), attachment_id).await
                     {
                         if let Ok(bytes) = std::fs::read(&record.absolute_path) {
                             let converted = doc_convert::convert(&bytes, &record.original_name);
@@ -2540,7 +2544,8 @@ async fn handle_client_message(
                 let mut promoted_to_native_vision = false;
                 if agent_has_native_vision_early {
                     if let Ok(record) =
-                        load_session_file(&worktrees_root, &session_id, &attachment_id).await
+                        load_session_file(&worktrees_root, &session_id,
+                            crate::runner::project_scope_for_session(&state.config, &session_id).as_deref(), &attachment_id).await
                     {
                         if record.kind == "image" {
                             native_vision_images.push(blazer_common::llm::ImageAttachment {
@@ -2557,7 +2562,7 @@ async fn handle_client_message(
             }
             if !attachments.is_empty() {
                 let upload_res =
-                    save_base64_uploads(&worktrees_root, &session_id, attachments).await?;
+                    save_base64_uploads(&worktrees_root, &session_id, crate::runner::project_scope_for_session(&state.config, &session_id).as_deref(), attachments).await?;
                 for att in upload_res.files {
                     if agent_has_native_vision_early && att.kind == "image" {
                         // Embed directly in the LLM message; skip the attachment_context_note path.
@@ -2591,7 +2596,7 @@ async fn handle_client_message(
             let session_workspace_root =
                 crate::files::session_workspace_dir(&worktrees_root, &session_id);
             // Ensure workspace subdirectories (attachments, artifacts, scratch, logs) exist
-            let _ = crate::files::ensure_session_workspace(&worktrees_root, &session_id).await;
+            let _ = crate::files::ensure_session_workspace(&worktrees_root, &session_id, crate::runner::project_scope_for_session(&state.config, &session_id).as_deref()).await;
             let restrict_web_chat = matches!(resolved_surface, ClientSurface::Web)
                 && matches!(resolved_workload, PromptWorkload::Chat);
             let prompt_workspace_root = if restrict_web_chat {
@@ -2663,7 +2668,7 @@ async fn handle_client_message(
             // workspace is active (the model needs it to call workspace_put_attachment).
             let attachments_catalog = if runner_workspace.is_some() {
                 let worktrees_dir = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
-                let atts = list_session_files(&worktrees_dir, &session_id)
+                let atts = list_session_files(&worktrees_dir, &session_id, crate::runner::project_scope_for_session(&state.config, &session_id).as_deref())
                     .await
                     .unwrap_or_default();
                 let catalog: Vec<serde_json::Value> = atts
@@ -2951,6 +2956,7 @@ async fn handle_client_message(
                 if let Some(note) = attachment_context_note(
                     &worktrees_root,
                     &session_id,
+                    crate::runner::project_scope_for_session(&state.config, &session_id).as_deref(),
                     &effective_attachment_ids,
                     runner_workspace.is_some(),
                 )

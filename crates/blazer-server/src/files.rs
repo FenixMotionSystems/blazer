@@ -121,8 +121,27 @@ pub fn workspace_root_dir(base_dir: &Path) -> PathBuf {
     base_dir.join("workspaces").join(current_workspace_id())
 }
 
-pub fn project_assets_dir(base_dir: &Path) -> PathBuf {
-    workspace_root_dir(base_dir).join("assets")
+/// Where a session's uploads live.
+///
+/// A session that belongs to a project gets its own pile under that project,
+/// beside its `memory/`; a loose session keeps the shared workspace-level pile.
+///
+/// The isolation is real, not a view. The same document uploaded into two
+/// projects is stored twice, on purpose: deleting a project then takes its
+/// uploads with it without having to ask which other project still points at
+/// them, and no project can lose a file because another one deleted it. A few
+/// duplicated MB is a cheap price for that.
+///
+/// This used to be one global bucket for every session on the server, which
+/// meant two projects listed each other's uploads through the attachment
+/// catalogue.
+pub fn project_assets_dir(base_dir: &Path, project: Option<&str>) -> PathBuf {
+    match project.map(str::trim).filter(|slug| !slug.is_empty()) {
+        // Same parent as `projects/<slug>/memory` (agentes::projects_root), so a
+        // project keeps everything it owns under one root.
+        Some(slug) => base_dir.join("projects").join(slug).join("assets"),
+        None => workspace_root_dir(base_dir).join("assets"),
+    }
 }
 
 pub fn workspace_sessions_dir(base_dir: &Path) -> PathBuf {
@@ -165,7 +184,11 @@ pub fn global_memory_dir(base_dir: &Path) -> PathBuf {
     base_dir.join("memory").join("global")
 }
 
-pub async fn ensure_session_workspace(base_dir: &Path, session_id: &str) -> Result<PathBuf> {
+pub async fn ensure_session_workspace(
+    base_dir: &Path,
+    session_id: &str,
+    project: Option<&str>,
+) -> Result<PathBuf> {
     // session_id reaches here from the upload endpoint's URL path param; reject
     // traversal before it is joined onto base_dir and used for file writes.
     if !blazer_core::is_safe_session_id(session_id) {
@@ -178,17 +201,18 @@ pub async fn ensure_session_workspace(base_dir: &Path, session_id: &str) -> Resu
     fs::create_dir_all(root.join("logs")).await?;
     fs::create_dir_all(workspace_memory_dir(base_dir)).await?;
     fs::create_dir_all(global_memory_dir(base_dir)).await?;
-    fs::create_dir_all(project_assets_dir(base_dir)).await?;
+    fs::create_dir_all(project_assets_dir(base_dir, project)).await?;
     Ok(root)
 }
 
 pub async fn save_uploads(
     base_dir: &Path,
     session_id: &str,
+    project: Option<&str>,
     mut multipart: Multipart,
 ) -> Result<UploadResponse> {
-    let workspace_dir = ensure_session_workspace(base_dir, session_id).await?;
-    let attach_dir = project_assets_dir(base_dir);
+    let workspace_dir = ensure_session_workspace(base_dir, session_id, project).await?;
+    let attach_dir = project_assets_dir(base_dir, project);
     let mut files = Vec::new();
 
     while let Some(field) = multipart.next_field().await? {
@@ -213,10 +237,11 @@ pub async fn save_uploads(
 pub async fn save_base64_uploads(
     base_dir: &Path,
     session_id: &str,
+    project: Option<&str>,
     attachments: Vec<String>,
 ) -> Result<UploadResponse> {
-    let workspace_dir = ensure_session_workspace(base_dir, session_id).await?;
-    let attach_dir = project_assets_dir(base_dir);
+    let workspace_dir = ensure_session_workspace(base_dir, session_id, project).await?;
+    let attach_dir = project_assets_dir(base_dir, project);
     let mut files = Vec::new();
 
     for data_url in attachments {
@@ -305,6 +330,7 @@ async fn save_base64_item(
 pub async fn load_session_file(
     base_dir: &Path,
     session_id: &str,
+    project: Option<&str>,
     file_id: &str,
 ) -> Result<SessionFileRecord> {
     // Both reach here from client input (attachment ids in WS messages / the
@@ -316,12 +342,26 @@ pub async fn load_session_file(
     if !blazer_core::is_safe_session_id(file_id) {
         anyhow::bail!("invalid attachment id: {file_id}");
     }
-    let project_path = project_assets_dir(base_dir).join(format!("{}.json", file_id));
-    let path = if project_path.exists() {
-        project_path
-    } else {
-        attachments_dir(base_dir, session_id).join(format!("{}.json", file_id))
-    };
+    // Scope pile first, then the shared pile, then the session's own dir.
+    //
+    // The shared step is a READ fallback, deliberately not mirrored in
+    // `list_session_files`. Everything uploaded before assets were scoped lives
+    // in the shared pile, and sessions already reference those ids — opening one
+    // must keep working. Listing is the opposite case: if a project's catalogue
+    // also advertised the shared pile, every project would go on seeing every
+    // other one's uploads, which is the leak this scoping exists to close. So a
+    // file you already have a reference to still opens; nobody discovers new
+    // ones across the boundary.
+    let candidates = [
+        project_assets_dir(base_dir, project).join(format!("{}.json", file_id)),
+        project_assets_dir(base_dir, None).join(format!("{}.json", file_id)),
+        attachments_dir(base_dir, session_id).join(format!("{}.json", file_id)),
+    ];
+    let path = candidates
+        .iter()
+        .find(|candidate| candidate.exists())
+        .cloned()
+        .unwrap_or_else(|| candidates[candidates.len() - 1].clone());
     let content = fs::read_to_string(&path)
         .await
         .with_context(|| format!("Attachment metadata not found: {}", path.display()))?;
@@ -331,6 +371,7 @@ pub async fn load_session_file(
 pub async fn list_session_files(
     base_dir: &Path,
     session_id: &str,
+    project: Option<&str>,
 ) -> Result<Vec<SessionFileRecord>> {
     if !blazer_core::is_safe_session_id(session_id) {
         anyhow::bail!("invalid session id: {session_id}");
@@ -338,7 +379,10 @@ pub async fn list_session_files(
     let mut files = Vec::new();
     let mut seen_ids = std::collections::HashSet::new();
 
-    let project_dir = project_assets_dir(base_dir);
+    // Only this scope's pile — no shared fallback here on purpose; see the note
+    // in `load_session_file`. A loose session passes `None`, so for it this IS
+    // the shared pile, which is the intended behaviour for work with no project.
+    let project_dir = project_assets_dir(base_dir, project);
     if project_dir.exists() {
         let mut entries = fs::read_dir(&project_dir).await?;
         while let Some(entry) = entries.next_entry().await? {
@@ -385,7 +429,8 @@ pub async fn publish_artifact(
     label: Option<&str>,
     move_source: bool,
 ) -> Result<SessionArtifactRecord> {
-    let session_root = ensure_session_workspace(base_dir, session_id).await?;
+    // Artifacts live under the session, not in the assets pile: no project needed.
+    let session_root = ensure_session_workspace(base_dir, session_id, None).await?;
     let artifacts_root = artifacts_dir(base_dir, session_id);
     let requested = source_path.trim();
     if requested.is_empty() {
@@ -465,7 +510,8 @@ pub async fn publish_artifact_from_bytes(
     if !blazer_core::is_safe_session_id(session_id) {
         anyhow::bail!("invalid session id: {session_id}");
     }
-    ensure_session_workspace(base_dir, session_id).await?;
+    // As in publish_artifact: this only needs the session's own dirs.
+    ensure_session_workspace(base_dir, session_id, None).await?;
 
     // Basename only — the runner-supplied name must never carry a directory part.
     let base = Path::new(file_name)
@@ -594,6 +640,7 @@ pub async fn load_session_artifact(
 pub async fn attachment_context_note(
     base_dir: &Path,
     session_id: &str,
+    project: Option<&str>,
     attachment_ids: &[String],
     runner_backed: bool,
 ) -> Result<Option<String>> {
@@ -615,7 +662,7 @@ pub async fn attachment_context_note(
     let intro_len = lines.len();
 
     for attachment_id in attachment_ids {
-        let record = match load_session_file(base_dir, session_id, attachment_id).await {
+        let record = match load_session_file(base_dir, session_id, project, attachment_id).await {
             Ok(record) => record,
             Err(_) => continue,
         };
@@ -1363,14 +1410,42 @@ mod tests {
     }
 
     #[test]
-    fn project_assets_dir_is_workspace_level() {
+    fn a_loose_session_keeps_the_shared_workspace_pile() {
+        // Was `project_assets_dir_is_workspace_level`, which pinned the old
+        // behaviour of ONE global pile for everything. The shared pile is still
+        // right for a session with no project — it is no longer right for all.
         let base = Path::new("/tmp/blazer-test");
-        let assets = project_assets_dir(base);
         assert_eq!(
-            assets,
+            project_assets_dir(base, None),
             base.join("workspaces")
                 .join(current_workspace_id())
                 .join("assets")
+        );
+    }
+
+    #[test]
+    fn a_project_session_gets_its_own_pile_beside_its_memory() {
+        // Same parent as `projects/<slug>/memory`, so deleting the project takes
+        // its uploads with it — no fourth tree for the same slug.
+        let base = Path::new("/tmp/blazer-test");
+        assert_eq!(
+            project_assets_dir(base, Some("fenixmixer-surfaces")),
+            base.join("projects").join("fenixmixer-surfaces").join("assets")
+        );
+    }
+
+    #[test]
+    fn two_projects_never_resolve_to_the_same_pile() {
+        // The isolation this whole change exists for: today both would land in
+        // the single workspace-level bucket and see each other's uploads.
+        let base = Path::new("/tmp/blazer-test");
+        assert_ne!(
+            project_assets_dir(base, Some("project-a")),
+            project_assets_dir(base, Some("project-b"))
+        );
+        assert_ne!(
+            project_assets_dir(base, Some("project-a")),
+            project_assets_dir(base, None)
         );
     }
 
@@ -1381,13 +1456,13 @@ mod tests {
         let session_id = "session123";
 
         // Create directories
-        std::fs::create_dir_all(project_assets_dir(base)).unwrap();
+        std::fs::create_dir_all(project_assets_dir(base, None)).unwrap();
         std::fs::create_dir_all(attachments_dir(base, session_id)).unwrap();
 
         // Upload a file to project_assets_dir
         let bytes = b"hello project asset";
         let record = save_base64_item(
-            &project_assets_dir(base),
+            &project_assets_dir(base, None),
             session_id,
             "data:text/plain;name=test.txt;base64,aGVsbG8gcHJvamVjdCBhc3NldA==",
         )
@@ -1395,14 +1470,14 @@ mod tests {
         .unwrap();
 
         // Load should find it in project_assets_dir
-        let loaded = load_session_file(base, session_id, &record.id)
+        let loaded = load_session_file(base, session_id, None, &record.id)
             .await
             .unwrap();
         assert_eq!(loaded.id, record.id);
         assert_eq!(loaded.original_name, "test.txt");
 
         // List should include it
-        let list = list_session_files(base, session_id).await.unwrap();
+        let list = list_session_files(base, session_id, None).await.unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].id, record.id);
 
@@ -1416,13 +1491,13 @@ mod tests {
         .unwrap();
 
         // Load should fallback to attachments_dir
-        let loaded_legacy = load_session_file(base, session_id, &legacy_record.id)
+        let loaded_legacy = load_session_file(base, session_id, None, &legacy_record.id)
             .await
             .unwrap();
         assert_eq!(loaded_legacy.id, legacy_record.id);
 
         // List should include both project-scoped and legacy files
-        let list_both = list_session_files(base, session_id).await.unwrap();
+        let list_both = list_session_files(base, session_id, None).await.unwrap();
         assert_eq!(list_both.len(), 2);
     }
 
@@ -1458,7 +1533,7 @@ mod tests {
             "sess/../../..",
             "sess\\..\\..",
         ] {
-            let by_session = load_session_file(&base, escape, "stolen").await;
+            let by_session = load_session_file(&base, escape, None, "stolen").await;
             assert!(
                 by_session.is_err(),
                 "session id {escape:?} must be refused, got {by_session:?}"
@@ -1471,13 +1546,13 @@ mod tests {
                 "refused for the right reason: {escape:?}"
             );
 
-            let listed = list_session_files(&base, escape).await;
+            let listed = list_session_files(&base, escape, None).await;
             assert!(listed.is_err(), "listing {escape:?} must be refused");
         }
 
         // And the same for the attachment id, which is joined onto the path too.
         for escape in ["../../secrets/stolen", "..", "a/b"] {
-            let by_file = load_session_file(&base, "session123", escape).await;
+            let by_file = load_session_file(&base, "session123", None, escape).await;
             assert!(
                 by_file.is_err(),
                 "attachment id {escape:?} must be refused, got {by_file:?}"
@@ -1501,7 +1576,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(load_session_file(&base, "session123", &record.id)
+        assert!(load_session_file(&base, "session123", None, &record.id)
             .await
             .is_ok());
     }
@@ -1515,7 +1590,7 @@ mod tests {
     async fn write_test_attachment_bytes(
         base: &Path, session: &str, name: &str, mime: &str, body: &[u8],
     ) -> String {
-        let attach_dir = project_assets_dir(base);
+        let attach_dir = project_assets_dir(base, None);
         fs::create_dir_all(&attach_dir).await.unwrap();
         let data_url = format!(
             "data:{};name={};base64,{}",
@@ -1534,7 +1609,7 @@ mod tests {
         let body = "LINEA UNO ".repeat(60); // ~600 chars, well over the 400-char preview cap
         let id = write_test_attachment(base, session, "notas.md", "text/markdown", &body).await;
 
-        let note = attachment_context_note(base, session, &[id.clone()], true)
+        let note = attachment_context_note(base, session, None, &[id.clone()], true)
             .await
             .unwrap()
             .expect("note");
@@ -1552,12 +1627,12 @@ mod tests {
         let session = "22222222-2222-4222-8222-222222222222";
         let id = write_test_attachment(base, session, "a.txt", "text/plain", "hello world").await;
 
-        let note = attachment_context_note(base, session, &[id.clone()], false)
+        let note = attachment_context_note(base, session, None, &[id.clone()], false)
             .await
             .unwrap()
             .expect("note");
 
-        let record = load_session_file(base, session, &id).await.unwrap();
+        let record = load_session_file(base, session, None, &id).await.unwrap();
         assert!(
             note.contains(&format!(" at {}", record.absolute_path)),
             "local (non-runner) note must print the absolute path: {note}"
@@ -1573,7 +1648,7 @@ mod tests {
         let body: String = (0..500).map(|i| format!("linea-{i}\n")).collect();
         let id = write_test_attachment(base, session, "temario.md", "text/markdown", &body).await;
 
-        let note = attachment_context_note(base, session, &[id], true)
+        let note = attachment_context_note(base, session, None, &[id], true)
             .await
             .unwrap()
             .expect("note");
@@ -1591,7 +1666,7 @@ mod tests {
         let body = "x".repeat(20_000); // over the 12k cap
         let id = write_test_attachment(base, session, "big.txt", "text/plain", &body).await;
 
-        let note = attachment_context_note(base, session, &[id], true)
+        let note = attachment_context_note(base, session, None, &[id], true)
             .await
             .unwrap()
             .expect("note");
@@ -1628,11 +1703,11 @@ startxref
         let id = write_test_attachment_bytes(base, session, "scan.pdf", "application/pdf", pdf_bytes).await;
 
         // Seed the OCR sidecar at the SAME path the code reads.
-        let record = load_session_file(base, session, &id).await.unwrap();
+        let record = load_session_file(base, session, None, &id).await.unwrap();
         let sidecar = std::path::Path::new(&record.absolute_path).with_extension("ocr.md");
         tokio::fs::write(&sidecar, "OCR-CACHED-CONTENT").await.unwrap();
 
-        let note = attachment_context_note(base, session, &[id], true).await.unwrap().expect("note");
+        let note = attachment_context_note(base, session, None, &[id], true).await.unwrap().expect("note");
         assert!(note.contains("OCR-CACHED-CONTENT"), "must use the cached OCR sidecar: {note}");
     }
 }

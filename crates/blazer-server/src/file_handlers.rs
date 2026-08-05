@@ -29,12 +29,15 @@ pub(crate) async fn upload_files_handler(
     }
 
     let worktrees_dir = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
-    match crate::files::save_uploads(&worktrees_dir, &session_id, multipart).await {
+    // Uploads land in — and are listed from — the pile of the project this
+    // session belongs to. Resolved fresh here, never taken from the request.
+    let project = crate::runner::project_scope_for_session(&state.config, session_id.trim());
+    match crate::files::save_uploads(&worktrees_dir, &session_id, project.as_deref(), multipart).await {
         Ok(result) => {
             if let Ok(mut store) =
                 SessionStore::new_in_dir(sessions_dir(&state.config), &session_id)
             {
-                let _ = crate::files::ensure_session_workspace(&worktrees_dir, &session_id).await;
+                let _ = crate::files::ensure_session_workspace(&worktrees_dir, &session_id, project.as_deref()).await;
                 for file in &result.files {
                     let _ = store.append(&blazer_core::SessionEntry::Attachment {
                         file_id: file.id.clone(),
@@ -62,7 +65,10 @@ pub(crate) async fn list_files_handler(
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
     let worktrees_dir = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
-    match crate::files::list_session_files(&worktrees_dir, session_id.trim()).await {
+    // Uploads land in — and are listed from — the pile of the project this
+    // session belongs to. Resolved fresh here, never taken from the request.
+    let project = crate::runner::project_scope_for_session(&state.config, session_id.trim());
+    match crate::files::list_session_files(&worktrees_dir, session_id.trim(), project.as_deref()).await {
         Ok(files) => (
             StatusCode::OK,
             axum::Json(serde_json::json!({ "files": files })),
@@ -79,7 +85,10 @@ pub(crate) async fn download_file_handler(
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
     let worktrees_dir = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
-    match crate::files::load_session_file(&worktrees_dir, session_id.trim(), file_id.trim()).await {
+    // Uploads land in — and are listed from — the pile of the project this
+    // session belongs to. Resolved fresh here, never taken from the request.
+    let project = crate::runner::project_scope_for_session(&state.config, session_id.trim());
+    match crate::files::load_session_file(&worktrees_dir, session_id.trim(), project.as_deref(), file_id.trim()).await {
         Ok(record) => match tokio::fs::read(&record.absolute_path).await {
             Ok(bytes) => {
                 let headers = [
@@ -110,6 +119,9 @@ pub(crate) async fn list_artifacts_handler(
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
     let worktrees_dir = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
+    // Uploads land in — and are listed from — the pile of the project this
+    // session belongs to. Resolved fresh here, never taken from the request.
+    let project = crate::runner::project_scope_for_session(&state.config, session_id.trim());
     match crate::files::list_session_artifacts(&worktrees_dir, session_id.trim()).await {
         Ok(artifacts) => (
             StatusCode::OK,
@@ -136,6 +148,9 @@ pub(crate) async fn publish_artifact_handler(
     }
 
     let worktrees_dir = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
+    // Uploads land in — and are listed from — the pile of the project this
+    // session belongs to. Resolved fresh here, never taken from the request.
+    let project = crate::runner::project_scope_for_session(&state.config, session_id.trim());
     match crate::files::publish_artifact(
         &worktrees_dir,
         &session_id,
@@ -149,7 +164,7 @@ pub(crate) async fn publish_artifact_handler(
             if let Ok(mut store) =
                 SessionStore::new_in_dir(sessions_dir(&state.config), &session_id)
             {
-                let _ = crate::files::ensure_session_workspace(&worktrees_dir, &session_id).await;
+                let _ = crate::files::ensure_session_workspace(&worktrees_dir, &session_id, project.as_deref()).await;
                 let _ = store.append(&blazer_core::SessionEntry::Artifact {
                     artifact_id: record.id.clone(),
                     original_name: record.original_name.clone(),
@@ -177,6 +192,9 @@ pub(crate) async fn download_artifact_handler(
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
     let worktrees_dir = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
+    // Uploads land in — and are listed from — the pile of the project this
+    // session belongs to. Resolved fresh here, never taken from the request.
+    let project = crate::runner::project_scope_for_session(&state.config, session_id.trim());
     match crate::files::load_session_artifact(&worktrees_dir, session_id.trim(), artifact_id.trim())
         .await
     {

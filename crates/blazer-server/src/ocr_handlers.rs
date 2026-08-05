@@ -305,7 +305,7 @@ pub(crate) async fn handle_put_attachment_tool(
     };
 
     let worktrees_dir = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
-    match crate::files::load_session_file(&worktrees_dir, session_id, attachment_id).await {
+    match crate::files::load_session_file(&worktrees_dir, session_id, crate::runner::project_scope_for_session(&state.config, session_id).as_deref(), attachment_id).await {
         Ok(record) => {
             match crate::runner::put_attachment(
                 &ws,
@@ -368,7 +368,7 @@ pub(crate) async fn handle_ocr_tool(
     }
     let worktrees_dir = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
     let record =
-        match crate::files::load_session_file(&worktrees_dir, session_id, attachment_id).await {
+        match crate::files::load_session_file(&worktrees_dir, session_id, crate::runner::project_scope_for_session(&state.config, session_id).as_deref(), attachment_id).await {
             Ok(r) => r,
             Err(e) => {
                 return (
@@ -564,7 +564,7 @@ pub(crate) async fn handle_render_pdf_pages_tool(
 
     let worktrees_dir = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
     let record =
-        match crate::files::load_session_file(&worktrees_dir, session_id, attachment_id).await {
+        match crate::files::load_session_file(&worktrees_dir, session_id, crate::runner::project_scope_for_session(&state.config, session_id).as_deref(), attachment_id).await {
             Ok(r) => r,
             Err(e) => return fail(StatusCode::NOT_FOUND, format!("attachment not found: {e}")),
         };
