@@ -12,8 +12,10 @@
   import CapabilitiesSection from './sections/CapabilitiesSection.svelte';
   import RoutingSection from './sections/RoutingSection.svelte';
   import ApiKeysSection from './sections/ApiKeysSection.svelte';
+  import AssetsSection from './sections/AssetsSection.svelte';
   import {
     settingsData,
+    fetchAssets,
     fetchMemoryIndex,
     fetchSkills,
     fetchMcpOverview,
@@ -80,7 +82,7 @@
 
   const isServerMode = $derived(isServerConnectionMode(conn.config));
 
-  type SettingsSection = 'connection' | 'account' | 'providers' | 'routing' | 'capabilities' | 'general' | 'memory' | 'skills' | 'mcp';
+  type SettingsSection = 'connection' | 'account' | 'providers' | 'routing' | 'capabilities' | 'general' | 'memory' | 'skills' | 'mcp' | 'assets';
   let activeSection = $state<SettingsSection>('connection');
 
   const NAV_SECTIONS = $derived(
@@ -91,6 +93,7 @@
       { id: 'providers'   as SettingsSection, label: copy.providers },
       { id: 'routing'     as SettingsSection, label: copy.routing },
       { id: 'capabilities' as SettingsSection, label: copy.capabilities },
+      { id: 'assets'      as SettingsSection, label: 'Archivos' },
       { id: 'memory'      as SettingsSection, label: 'Memoria' },
       { id: 'skills'      as SettingsSection, label: 'Skills' },
       { id: 'mcp'         as SettingsSection, label: 'MCP' },
@@ -105,6 +108,12 @@
 
   // Lazy-load real server data the first time each section is opened, rather
   // than hardcoded placeholder text (block-a-config R3).
+  $effect(() => {
+    if (activeSection === 'assets' && isServerMode && !settingsData.assetsFetched && !settingsData.assetsLoading) {
+      fetchAssets();
+    }
+  });
+
   $effect(() => {
     if (activeSection === 'memory' && isServerMode && !settingsData.memoryFetched && !settingsData.memoryLoading) {
       fetchMemoryIndex();
@@ -177,6 +186,14 @@
             <button class="preset-btn" class:active-pill={app.locale === 'en'} onclick={() => app.locale = 'en'}>English</button>
           </div>
         </div>
+      </section>
+    {/if}
+
+    {#if activeSection === 'assets' && isServerMode}
+      <section class="card">
+        <div class="card-label">Archivos</div>
+        <p class="hint-box" style="margin:0">Todo lo guardado en el servidor: lo que subes tú y lo que publica el agente. Cada proyecto aparece plegado en una fila; al entrar sólo verás lo suyo.</p>
+        <AssetsSection />
       </section>
     {/if}
 

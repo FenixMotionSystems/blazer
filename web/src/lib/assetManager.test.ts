@@ -1,0 +1,114 @@
+import { describe, test, expect } from 'bun:test';
+import {
+  buildAssetRows,
+  describeDeleteImpact,
+  describeProject,
+  formatSize,
+  type AssetFile,
+  type ProjectAssetSummary,
+} from './assetManager';
+
+function file(over: Partial<AssetFile> = {}): AssetFile {
+  return {
+    id: 'f1',
+    sessionId: 's1',
+    originalName: 'informe.pdf',
+    storedName: 'f1-informe.pdf',
+    sizeBytes: 1024,
+    createdAt: '2026-08-04T10:00:00Z',
+    mimeType: 'application/pdf',
+    kind: 'pdf',
+    ...over,
+  };
+}
+
+function project(over: Partial<ProjectAssetSummary> = {}): ProjectAssetSummary {
+  return {
+    slug: 'hypercar',
+    fileCount: 2,
+    artifactCount: 1,
+    sizeBytes: 5_000_000,
+    newestAt: '2026-08-04T09:00:00Z',
+    ...over,
+  };
+}
+
+describe('formatSize', () => {
+  test('keeps a decimal below ten so 1.4 GB is not read as 1 GB', () => {
+    expect(formatSize(1.4 * 1024 ** 3)).toBe('1.4 GB');
+    expect(formatSize(512)).toBe('512 B');
+    expect(formatSize(20 * 1024 ** 2)).toBe('20 MB');
+  });
+
+  test('nonsense sizes do not render as a number', () => {
+    expect(formatSize(Number.NaN)).toBe('—');
+    expect(formatSize(-1)).toBe('—');
+  });
+});
+
+describe('buildAssetRows', () => {
+  test('a project competes with loose files instead of sitting in its own block', () => {
+    // The whole point of the collapsed row: activity inside a project surfaces
+    // in the global list without expanding it.
+    const rows = buildAssetRows(
+      [file({ id: 'old', createdAt: '2026-08-01T00:00:00Z' })],
+      [project({ newestAt: '2026-08-04T23:00:00Z' })],
+    );
+    expect(rows[0].type).toBe('project');
+    expect(rows[1].type).toBe('file');
+  });
+
+  test('sorting by size answers the question the screen exists for', () => {
+    const rows = buildAssetRows(
+      [file({ id: 'small', sizeBytes: 10 })],
+      [project({ sizeBytes: 900_000 })],
+      'largest',
+    );
+    expect(rows[0].name).toBe('hypercar');
+  });
+
+  test('an empty project sinks under recency rather than leading the list', () => {
+    // No timestamp must not sort as "newest"; an empty group is not news.
+    const rows = buildAssetRows(
+      [file({ createdAt: '2026-01-01T00:00:00Z' })],
+      [project({ newestAt: null })],
+    );
+    expect(rows[0].type).toBe('file');
+  });
+
+  test('a file with no original name still has something to click', () => {
+    const rows = buildAssetRows([file({ originalName: '', storedName: 'f1-x.bin' })], []);
+    expect(rows[0].name).toBe('f1-x.bin');
+  });
+});
+
+describe('describeProject', () => {
+  test('names both origins so the row says what is inside', () => {
+    expect(describeProject(project())).toBe('2 tuyos · 1 del agente');
+  });
+
+  test('omits an origin that has nothing rather than printing a zero', () => {
+    expect(describeProject(project({ artifactCount: 0 }))).toBe('2 tuyos');
+    expect(describeProject(project({ fileCount: 0, artifactCount: 0 }))).toBe('vacío');
+  });
+});
+
+describe('describeDeleteImpact', () => {
+  test('says plainly when this is the last reference', () => {
+    expect(describeDeleteImpact([file({ id: 'f1' })], 'f1')).toContain('se borrará');
+  });
+
+  test('says the file survives when others hold it — or nobody dares press it', () => {
+    const refs = [file({ id: 'f1', sessionId: 's1' }), file({ id: 'f2', sessionId: 's2' })];
+    expect(describeDeleteImpact(refs, 'f1')).toContain('se conserva');
+  });
+
+  test('counts sessions, not records, so two refs from one session read as one', () => {
+    const refs = [
+      file({ id: 'f1', sessionId: 's1' }),
+      file({ id: 'f2', sessionId: 's2' }),
+      file({ id: 'f3', sessionId: 's2' }),
+    ];
+    expect(describeDeleteImpact(refs, 'f1')).toContain('Otra sesión');
+  });
+});

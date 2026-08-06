@@ -2,6 +2,7 @@
 // follow-up to block-a-config: those sections used to show fixed placeholder
 // text instead of what the server actually has).
 import { serverFetch } from '$lib/stores/connection.svelte';
+import type { AssetFile, ProjectAssetSummary } from '$lib/assetManager';
 
 export interface MemoryIndexEntry {
   scope: string;
@@ -48,7 +49,91 @@ export const settingsData = $state({
   mcpLoading: false,
   mcpFetched: false,
   mcpError: null as string | null,
+
+  // Asset manager. `assetsScope` is null for the global view and a slug once the
+  // user drills into a project — the modal never changes the app's active
+  // project, so this is the only place that knows where they are.
+  assetsShared: [] as AssetFile[],
+  assetsProjects: [] as ProjectAssetSummary[],
+  assetsScope: null as string | null,
+  assetsScopeFiles: [] as AssetFile[],
+  assetsScopeArtifacts: [] as AssetFile[],
+  assetsLoading: false,
+  assetsFetched: false,
+  assetsError: null as string | null,
 });
+
+/** GET /api/assets — loose files plus one collapsed row per project. */
+export async function fetchAssets(): Promise<void> {
+  settingsData.assetsLoading = true;
+  settingsData.assetsError = null;
+  try {
+    const res = await serverFetch('/api/assets');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    settingsData.assetsShared = Array.isArray(data?.shared?.files) ? data.shared.files : [];
+    settingsData.assetsProjects = Array.isArray(data?.projects) ? data.projects : [];
+    settingsData.assetsScope = null;
+  } catch (e) {
+    settingsData.assetsShared = [];
+    settingsData.assetsProjects = [];
+    settingsData.assetsError = String(e);
+  } finally {
+    settingsData.assetsLoading = false;
+    settingsData.assetsFetched = true;
+  }
+}
+
+/** GET /api/assets/project/{slug} — drill in, without moving the app. */
+export async function fetchProjectAssets(slug: string): Promise<void> {
+  settingsData.assetsLoading = true;
+  settingsData.assetsError = null;
+  try {
+    const res = await serverFetch(`/api/assets/project/${encodeURIComponent(slug)}`);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    settingsData.assetsScopeFiles = Array.isArray(data?.files) ? data.files : [];
+    settingsData.assetsScopeArtifacts = Array.isArray(data?.artifacts) ? data.artifacts : [];
+    settingsData.assetsScope = slug;
+  } catch (e) {
+    settingsData.assetsScopeFiles = [];
+    settingsData.assetsScopeArtifacts = [];
+    settingsData.assetsError = String(e);
+  } finally {
+    settingsData.assetsLoading = false;
+  }
+}
+
+/** GET /api/assets/file/{id}/references — who else holds these bytes. */
+export async function fetchAssetReferences(
+  fileId: string,
+  project: string | null,
+): Promise<AssetFile[]> {
+  const scope = project ? `?project=${encodeURIComponent(project)}` : '';
+  const res = await serverFetch(`/api/assets/file/${encodeURIComponent(fileId)}/references${scope}`);
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const data = await res.json();
+  return Array.isArray(data?.references) ? data.references : [];
+}
+
+/**
+ * DELETE /api/assets/file/{id} — drop one reference.
+ *
+ * The server removes the bytes only with the last one, so this can never break
+ * another session that still points at the same blob.
+ */
+export async function deleteAsset(fileId: string, project: string | null): Promise<void> {
+  const scope = project ? `?project=${encodeURIComponent(project)}` : '';
+  const res = await serverFetch(`/api/assets/file/${encodeURIComponent(fileId)}${scope}`, {
+    method: 'DELETE',
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  if (settingsData.assetsScope) {
+    await fetchProjectAssets(settingsData.assetsScope);
+  } else {
+    await fetchAssets();
+  }
+}
 
 /** GET /api/memory — see crates/blazer-server/src/memory_api.rs:72. */
 export async function fetchMemoryIndex(): Promise<void> {

@@ -1,0 +1,132 @@
+/**
+ * The asset manager's list: loose files and collapsed project rows, together.
+ *
+ * The screen exists so someone can see what is filling the disk and remove it.
+ * Two consequences shape everything here:
+ *
+ *  - **A project is one row, not a section.** It competes for position with the
+ *    loose files instead of sitting in its own block, so touching a project
+ *    lifts its row to the top without expanding the list. The global view stays
+ *    short while still saying openly that there is more inside — which is what
+ *    keeps hard per-project isolation from leaving you blind about the total.
+ *  - **Size is the headline, not the count.** "10 artefactos" cannot tell you
+ *    whether opening it is worth the click: ten can be 500 MB and forty can be
+ *    2 MB. Counts are the secondary line.
+ *
+ * Server side: `GET /api/assets` (crates/blazer-server/src/file_handlers.rs).
+ */
+
+export interface AssetFile {
+  id: string;
+  sessionId: string;
+  originalName: string;
+  storedName: string;
+  sizeBytes: number;
+  createdAt: string;
+  mimeType: string;
+  kind: string;
+}
+
+export interface ProjectAssetSummary {
+  slug: string;
+  fileCount: number;
+  artifactCount: number;
+  sizeBytes: number;
+  newestAt: string | null;
+}
+
+export type AssetRow =
+  | { type: 'file'; key: string; name: string; sizeBytes: number; at: string; file: AssetFile }
+  | {
+      type: 'project';
+      key: string;
+      name: string;
+      sizeBytes: number;
+      at: string;
+      summary: ProjectAssetSummary;
+    };
+
+export type AssetSort = 'recent' | 'largest';
+
+/** Human size. Bytes are what the user is trying to reclaim, so never hide them. */
+export function formatSize(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes < 0) return '—';
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ['kB', 'MB', 'GB', 'TB'];
+  let value = bytes / 1024;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit++;
+  }
+  // One decimal below 10 so 1.4 GB does not read as 1 GB.
+  return `${value < 10 ? value.toFixed(1) : Math.round(value)} ${units[unit]}`;
+}
+
+/**
+ * One list from the two shapes the endpoint returns.
+ *
+ * A project with no timestamp (nothing in it yet) sorts last under `recent`
+ * rather than first: an empty group is not news.
+ */
+export function buildAssetRows(
+  files: AssetFile[],
+  projects: ProjectAssetSummary[],
+  sort: AssetSort = 'recent',
+): AssetRow[] {
+  const rows: AssetRow[] = [
+    ...files.map(
+      (file): AssetRow => ({
+        type: 'file',
+        key: `file:${file.id}`,
+        name: file.originalName || file.storedName || file.id,
+        sizeBytes: file.sizeBytes ?? 0,
+        at: file.createdAt ?? '',
+        file,
+      }),
+    ),
+    ...projects.map(
+      (summary): AssetRow => ({
+        type: 'project',
+        key: `project:${summary.slug}`,
+        name: summary.slug,
+        sizeBytes: summary.sizeBytes ?? 0,
+        at: summary.newestAt ?? '',
+        summary,
+      }),
+    ),
+  ];
+
+  rows.sort((a, b) =>
+    sort === 'largest' ? b.sizeBytes - a.sizeBytes : b.at.localeCompare(a.at),
+  );
+  return rows;
+}
+
+/** What a project row says under its name. */
+export function describeProject(summary: ProjectAssetSummary): string {
+  const parts: string[] = [];
+  if (summary.fileCount) parts.push(`${summary.fileCount} tuyos`);
+  if (summary.artifactCount) parts.push(`${summary.artifactCount} del agente`);
+  return parts.join(' · ') || 'vacío';
+}
+
+/**
+ * The sentence shown before confirming a delete.
+ *
+ * Naming the sessions is the point: a delete whose consequences you cannot see
+ * is one people either avoid or regret. When several hold the same bytes, say
+ * that the file survives — otherwise the warning reads as "this destroys it"
+ * and nobody dares press it.
+ */
+export function describeDeleteImpact(references: AssetFile[], currentId: string): string {
+  const others = references.filter((ref) => ref.id !== currentId);
+  if (others.length === 0) {
+    return 'Nada más lo enlaza: se borrará el fichero.';
+  }
+  const sessions = new Set(others.map((ref) => ref.sessionId));
+  const count = sessions.size;
+  return count === 1
+    ? 'Otra sesión lo sigue enlazando, así que el fichero se conserva.'
+    : `Otras ${count} sesiones lo siguen enlazando, así que el fichero se conserva.`;
+}
