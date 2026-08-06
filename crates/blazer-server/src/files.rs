@@ -251,7 +251,16 @@ pub async fn migrate_shared_assets_into_projects(
             .filter_map(|entry| {
                 let slug = entry.project_dir?;
                 let slug = slug.trim().to_string();
-                (!slug.is_empty()).then_some((entry.id, slug))
+                // `project_dir` has three historical shapes: a real slug, an
+                // empty/"." sentinel, and — from before projects existed — a
+                // full filesystem path. Only the first is a project. Mirroring
+                // what `project_scope_for_session` already does keeps a legacy
+                // value meaning "no project" here too, instead of arriving at
+                // the slug check and being counted as a failure: `failed` has to
+                // mean something went wrong, or nobody will look at it when it
+                // does.
+                (!slug.is_empty() && crate::sync::is_safe_slug(&slug))
+                    .then_some((entry.id, slug))
             })
             .collect();
 
@@ -2151,6 +2160,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_legacy_filesystem_path_counts_as_no_project_not_as_a_failure() {
+        // Sessions from before projects existed store a full path in
+        // `project_dir`. Live data on the deployment had seven such values, and
+        // treating them as slugs turned "there is nothing to migrate here" into
+        // "3 failed" — a number someone would act on, hiding real failures if
+        // they ever appeared.
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let sessions = base.join("sessions").join("web");
+        seed_shared_asset(base, "session-a").await;
+        write_index(
+            &sessions,
+            "session-a",
+            Some("/opt/blazer/data/worktrees/workspaces/opt-blazer/sessions/d48e07bc"),
+        );
+
+        let report = migrate_shared_assets_into_projects(base, &sessions)
+            .await
+            .unwrap();
+        assert_eq!(report.failed, 0, "a legacy path is not a failure");
+        assert_eq!(report.left_shared, 1, "it simply has no project");
+    }
+
+    #[tokio::test]
     async fn a_slug_that_could_escape_the_root_is_refused() {
         let dir = tempdir().unwrap();
         let base = dir.path();
@@ -2161,8 +2194,14 @@ mod tests {
         let report = migrate_shared_assets_into_projects(base, &sessions)
             .await
             .unwrap();
+
+        // What matters is that nothing was written outside the root — not which
+        // counter it landed in. A traversal attempt is now discarded while
+        // reading the index, so it never reaches a path join at all; asserting
+        // `failed == 1` would have pinned the weaker of the two behaviours.
         assert_eq!(report.copied, 0);
-        assert_eq!(report.failed, 1);
+        assert!(!base.join("etc").exists());
+        assert!(!base.parent().unwrap().join("etc").exists());
     }
 
     #[test]
