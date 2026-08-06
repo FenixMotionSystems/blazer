@@ -326,6 +326,153 @@ pub async fn migrate_shared_assets_into_projects(
     Ok(report)
 }
 
+
+/// What the manager shows for one project without expanding it.
+///
+/// Size, not just counts. The screen exists so someone can free disk, and
+/// "10 artefactos" says nothing about that — ten can be 500 MB and forty can be
+/// 2 MB. Counts stay as the secondary breakdown.
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectAssetSummary {
+    pub slug: String,
+    pub file_count: usize,
+    pub artifact_count: usize,
+    pub size_bytes: u64,
+    /// Newest `created_at` in the group, so the row can compete for position in
+    /// a list sorted by recency instead of sinking to the bottom forever.
+    pub newest_at: Option<String>,
+}
+
+/// Every session that belongs to a project, from the session index.
+fn sessions_of_project(sessions_dir: &Path, slug: &str) -> Vec<String> {
+    blazer_core::load_session_index_in_dir(sessions_dir)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|entry| entry.project_dir.as_deref().map(str::trim) == Some(slug))
+        .map(|entry| entry.id)
+        .collect()
+}
+
+/// Uploads live in one pile per scope; artifacts live per session. Collecting a
+/// project's artifacts therefore means walking its sessions — there is no
+/// per-project artifact directory, and inventing one would be a fourth tree for
+/// the same slug.
+pub async fn collect_project_assets(
+    base_dir: &Path,
+    sessions_dir: &Path,
+    slug: &str,
+) -> Result<(Vec<SessionFileRecord>, Vec<SessionArtifactRecord>)> {
+    if !crate::sync::is_safe_slug(slug) {
+        anyhow::bail!("invalid project slug: {slug}");
+    }
+
+    let mut files = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let pile = project_assets_dir(base_dir, Some(slug));
+    if pile.exists() {
+        let mut entries = fs::read_dir(&pile).await?;
+        while let Some(entry) = entries.next_entry().await? {
+            let path = entry.path();
+            if path.extension().and_then(|v| v.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(text) = fs::read_to_string(&path).await {
+                if let Ok(record) = serde_json::from_str::<SessionFileRecord>(&text) {
+                    if seen.insert(record.id.clone()) {
+                        files.push(record);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut artifacts = Vec::new();
+    for session_id in sessions_of_project(sessions_dir, slug) {
+        if let Ok(mut found) = list_session_artifacts(base_dir, &session_id).await {
+            artifacts.append(&mut found);
+        }
+    }
+
+    Ok((files, artifacts))
+}
+
+/// One collapsed row per project, for the global view.
+pub async fn summarise_projects(
+    base_dir: &Path,
+    sessions_dir: &Path,
+) -> Result<Vec<ProjectAssetSummary>> {
+    let projects_root = base_dir.join("projects");
+    if !projects_root.exists() {
+        return Ok(Vec::new());
+    }
+
+    let mut summaries = Vec::new();
+    let mut entries = fs::read_dir(&projects_root).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        if !entry.file_type().await.map(|t| t.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let Some(slug) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if !crate::sync::is_safe_slug(&slug) {
+            continue;
+        }
+
+        let (files, artifacts) = collect_project_assets(base_dir, sessions_dir, &slug).await?;
+        let size_bytes = files.iter().map(|f| f.size_bytes).sum::<u64>()
+            + artifacts.iter().map(|a| a.size_bytes).sum::<u64>();
+        let newest_at = files
+            .iter()
+            .map(|f| f.created_at.clone())
+            .chain(artifacts.iter().map(|a| a.created_at.clone()))
+            .max();
+
+        // A project with nothing in it is not a row worth showing.
+        if files.is_empty() && artifacts.is_empty() {
+            continue;
+        }
+        summaries.push(ProjectAssetSummary {
+            slug,
+            file_count: files.len(),
+            artifact_count: artifacts.len(),
+            size_bytes,
+            newest_at,
+        });
+    }
+
+    summaries.sort_by(|a, b| b.newest_at.cmp(&a.newest_at));
+    Ok(summaries)
+}
+
+
+/// The loose pile: uploads from sessions with no project.
+pub async fn collect_shared_assets(base_dir: &Path) -> Result<Vec<SessionFileRecord>> {
+    let mut files = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let pile = project_assets_dir(base_dir, None);
+    if !pile.exists() {
+        return Ok(files);
+    }
+    let mut entries = fs::read_dir(&pile).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        let path = entry.path();
+        if path.extension().and_then(|v| v.to_str()) != Some("json") {
+            continue;
+        }
+        if let Ok(text) = fs::read_to_string(&path).await {
+            if let Ok(record) = serde_json::from_str::<SessionFileRecord>(&text) {
+                if seen.insert(record.id.clone()) {
+                    files.push(record);
+                }
+            }
+        }
+    }
+    files.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+    Ok(files)
+}
+
 pub async fn ensure_session_workspace(
     base_dir: &Path,
     session_id: &str,
@@ -1537,6 +1684,97 @@ mod tests {
         );
         assert_eq!(status, "pdf_stored");
         assert!(preview.is_some());
+    }
+
+    // --- The manager's listing: collapsed rows and per-project drill-in ---
+
+    async fn seed_project_asset(base: &Path, slug: &str, session_id: &str) -> SessionFileRecord {
+        let pile = project_assets_dir(base, Some(slug));
+        std::fs::create_dir_all(&pile).unwrap();
+        save_base64_item(
+            base,
+            &pile,
+            session_id,
+            "data:text/plain;name=notes.txt;base64,aGVsbG8=",
+        )
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_project_row_carries_size_not_just_counts() {
+        // The screen exists to free disk. A row that only says "1 fichero"
+        // cannot tell you whether it is worth opening.
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let sessions = base.join("sessions").join("web");
+        write_index(&sessions, "session-a", Some("hypercar"));
+        let record = seed_project_asset(base, "hypercar", "session-a").await;
+
+        let rows = summarise_projects(base, &sessions).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].slug, "hypercar");
+        assert_eq!(rows[0].file_count, 1);
+        assert_eq!(rows[0].size_bytes, record.size_bytes);
+        assert!(rows[0].size_bytes > 0);
+    }
+
+    #[tokio::test]
+    async fn a_project_never_shows_another_ones_files() {
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let sessions = base.join("sessions").join("web");
+        write_index(&sessions, "session-a", Some("hypercar"));
+        seed_project_asset(base, "hypercar", "session-a").await;
+        seed_project_asset(base, "film-making", "session-b").await;
+
+        let (files, _) = collect_project_assets(base, &sessions, "hypercar")
+            .await
+            .unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(files.iter().all(|f| f.session_id == "session-a"));
+    }
+
+    #[tokio::test]
+    async fn rows_are_ordered_by_recency_so_activity_surfaces() {
+        // The collapsed row has to be able to climb: touch a project and it
+        // rises, without the list expanding.
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let sessions = base.join("sessions").join("web");
+        write_index(&sessions, "session-a", Some("older"));
+        let mut older = seed_project_asset(base, "older", "session-a").await;
+        older.created_at = "2020-01-01T00:00:00Z".to_string();
+        let pile = project_assets_dir(base, Some("older"));
+        std::fs::write(
+            pile.join(format!("{}.json", older.id)),
+            serde_json::to_string(&older).unwrap(),
+        )
+        .unwrap();
+        seed_project_asset(base, "newer", "session-a").await;
+
+        let rows = summarise_projects(base, &sessions).await.unwrap();
+        assert_eq!(rows.first().map(|r| r.slug.as_str()), Some("newer"));
+    }
+
+    #[tokio::test]
+    async fn an_empty_project_is_not_a_row() {
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let sessions = base.join("sessions").join("web");
+        std::fs::create_dir_all(base.join("projects").join("empty")).unwrap();
+
+        assert!(summarise_projects(base, &sessions).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_slug_that_could_escape_is_refused_by_the_drill_in() {
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let sessions = base.join("sessions").join("web");
+        assert!(collect_project_assets(base, &sessions, "../../etc")
+            .await
+            .is_err());
     }
 
     // --- Migrating pre-scoping uploads into their project's pile ---

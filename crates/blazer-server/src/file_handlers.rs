@@ -119,9 +119,6 @@ pub(crate) async fn list_artifacts_handler(
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
     let worktrees_dir = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
-    // Uploads land in — and are listed from — the pile of the project this
-    // session belongs to. Resolved fresh here, never taken from the request.
-    let project = crate::runner::project_scope_for_session(&state.config, session_id.trim());
     match crate::files::list_session_artifacts(&worktrees_dir, session_id.trim()).await {
         Ok(artifacts) => (
             StatusCode::OK,
@@ -192,9 +189,6 @@ pub(crate) async fn download_artifact_handler(
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
     let worktrees_dir = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
-    // Uploads land in — and are listed from — the pile of the project this
-    // session belongs to. Resolved fresh here, never taken from the request.
-    let project = crate::runner::project_scope_for_session(&state.config, session_id.trim());
     match crate::files::load_session_artifact(&worktrees_dir, session_id.trim(), artifact_id.trim())
         .await
     {
@@ -228,5 +222,57 @@ pub(crate) async fn download_artifact_handler(
             axum::Json(serde_json::json!({ "error": error.to_string() })),
         )
             .into_response(),
+    }
+}
+
+/// GET /api/assets — the manager's global view.
+///
+/// Loose sessions' uploads listed in full, and every project collapsed into one
+/// summary row. The rows carry size and a newest-timestamp so the caller can sort
+/// them into the same list as the loose files: touching a project lifts its row
+/// without expanding it, and the global view stays short while still saying
+/// openly that there is more inside.
+pub(crate) async fn list_assets_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    let worktrees_dir = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
+    let sessions = sessions_dir(&state.config);
+
+    let shared = crate::files::collect_shared_assets(&worktrees_dir)
+        .await
+        .unwrap_or_default();
+    match crate::files::summarise_projects(&worktrees_dir, &sessions).await {
+        Ok(projects) => (
+            StatusCode::OK,
+            axum::Json(serde_json::json!({
+                "shared": { "files": shared },
+                "projects": projects,
+            })),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+/// GET /api/assets/{slug} — drill into one project.
+pub(crate) async fn list_project_assets_handler(
+    axum::extract::Path(slug): axum::extract::Path<String>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let worktrees_dir = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
+    let sessions = sessions_dir(&state.config);
+    match crate::files::collect_project_assets(&worktrees_dir, &sessions, slug.trim()).await {
+        Ok((files, artifacts)) => (
+            StatusCode::OK,
+            axum::Json(serde_json::json!({
+                "slug": slug.trim(),
+                "files": files,
+                "artifacts": artifacts,
+            })),
+        ),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({ "error": e.to_string() })),
+        ),
     }
 }
