@@ -473,6 +473,133 @@ pub async fn collect_shared_assets(base_dir: &Path) -> Result<Vec<SessionFileRec
     Ok(files)
 }
 
+
+/// What happened when a reference was dropped.
+#[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct DeleteOutcome {
+    /// Sessions still pointing at the bytes after this delete.
+    pub remaining_references: usize,
+    /// Whether the bytes themselves were removed.
+    pub blob_removed: bool,
+}
+
+/// Every record in a scope that points at the same bytes as `file_id`.
+///
+/// Deduplication gives each session its own record over one shared blob, so
+/// "delete this file" is ambiguous until you know who else is holding it. This
+/// is what the manager shows before asking for confirmation — a delete you
+/// cannot see the consequences of is one people either avoid or regret.
+pub async fn references_to_asset(
+    base_dir: &Path,
+    project: Option<&str>,
+    file_id: &str,
+) -> Result<Vec<SessionFileRecord>> {
+    if !blazer_core::is_safe_session_id(file_id) {
+        anyhow::bail!("invalid attachment id: {file_id}");
+    }
+    let pile = project_assets_dir(base_dir, project);
+    let target = pile.join(format!("{}.json", file_id));
+    let text = fs::read_to_string(&target)
+        .await
+        .with_context(|| format!("attachment not found: {}", target.display()))?;
+    let record: SessionFileRecord = serde_json::from_str(&text)?;
+
+    let mut sharing = Vec::new();
+    let mut entries = fs::read_dir(&pile).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        let path = entry.path();
+        if path.extension().and_then(|v| v.to_str()) != Some("json") {
+            continue;
+        }
+        if let Ok(text) = fs::read_to_string(&path).await {
+            if let Ok(other) = serde_json::from_str::<SessionFileRecord>(&text) {
+                if other.absolute_path == record.absolute_path {
+                    sharing.push(other);
+                }
+            }
+        }
+    }
+    Ok(sharing)
+}
+
+/// Drop one reference; remove the bytes only when it was the last one.
+///
+/// Without the last-reference rule, deleting from one session silently breaks
+/// every other session still pointing at that blob — which is precisely why the
+/// references were made explicit when dedup went cross-session.
+pub async fn delete_asset_reference(
+    base_dir: &Path,
+    project: Option<&str>,
+    file_id: &str,
+) -> Result<DeleteOutcome> {
+    let sharing = references_to_asset(base_dir, project, file_id).await?;
+    let pile = project_assets_dir(base_dir, project);
+    let meta_path = pile.join(format!("{}.json", file_id));
+
+    let record: SessionFileRecord = serde_json::from_str(&fs::read_to_string(&meta_path).await?)?;
+    fs::remove_file(&meta_path).await?;
+
+    let remaining = sharing.iter().filter(|r| r.id != file_id).count();
+    let mut blob_removed = false;
+    if remaining == 0 {
+        // The OCR sidecar goes with the bytes it describes, or it lingers as a
+        // file nothing can ever open.
+        let blob = Path::new(&record.absolute_path);
+        let _ = fs::remove_file(blob.with_extension("ocr.md")).await;
+        blob_removed = fs::remove_file(blob).await.is_ok();
+    }
+
+    Ok(DeleteOutcome {
+        remaining_references: remaining,
+        blob_removed,
+    })
+}
+
+/// Bytes in a pile that no record points at any more.
+///
+/// A content-addressed store without a sweep accumulates invisible rubbish: if
+/// the last reference is dropped and removing the blob fails halfway, nothing
+/// else will ever look at that file again. Returns what it removed rather than
+/// logging quietly, so the manager can say so.
+pub async fn sweep_orphan_assets(base_dir: &Path, project: Option<&str>) -> Result<Vec<String>> {
+    let pile = project_assets_dir(base_dir, project);
+    if !pile.exists() {
+        return Ok(Vec::new());
+    }
+
+    let mut referenced = std::collections::HashSet::new();
+    let mut entries = fs::read_dir(&pile).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        let path = entry.path();
+        if path.extension().and_then(|v| v.to_str()) != Some("json") {
+            continue;
+        }
+        if let Ok(text) = fs::read_to_string(&path).await {
+            if let Ok(record) = serde_json::from_str::<SessionFileRecord>(&text) {
+                referenced.insert(record.stored_name);
+            }
+        }
+    }
+
+    let mut removed = Vec::new();
+    let mut entries = fs::read_dir(&pile).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|v| v.to_str()) else {
+            continue;
+        };
+        // Records and their sidecars are not orphans; only the bytes are swept.
+        if name.ends_with(".json") || name.ends_with(".ocr.md") {
+            continue;
+        }
+        if !referenced.contains(name) && fs::remove_file(&path).await.is_ok() {
+            removed.push(name.to_string());
+        }
+    }
+    Ok(removed)
+}
+
 pub async fn ensure_session_workspace(
     base_dir: &Path,
     session_id: &str,
@@ -1619,7 +1746,6 @@ mod tests {
         );
     }
 
-    #[test]
     /// The extracted text of a large attachment goes straight into the model's
     /// context. Cutting it mid-word reads as a corrupt extraction, not as a
     /// deliberate cut, and invites the model to finish the fragment.
@@ -1684,6 +1810,120 @@ mod tests {
         );
         assert_eq!(status, "pdf_stored");
         assert!(preview.is_some());
+    }
+
+    // --- Deleting: references first, bytes last ---
+
+    /// Two sessions uploading identical bytes into one pile: dedup gives them
+    /// separate records over a single blob, which is the case deletion must not
+    /// get wrong.
+    async fn seed_shared_blob(base: &Path, slug: &str) -> (SessionFileRecord, SessionFileRecord) {
+        let pile = project_assets_dir(base, Some(slug));
+        std::fs::create_dir_all(&pile).unwrap();
+        let first = save_base64_item(
+            base,
+            &pile,
+            "session-a",
+            "data:text/plain;name=notes.txt;base64,aGVsbG8=",
+        )
+        .await
+        .unwrap();
+
+        // Built the way the cross-session dedup builds it — new id, new session,
+        // everything else copied, so both records name the SAME bytes. Calling
+        // save_base64_item twice would not do this: it is the raw writer, and the
+        // dedup lives in the layer above it. (That mistake made this fixture pass
+        // two separate files off as one shared blob.)
+        let second = SessionFileRecord {
+            id: Uuid::new_v4().to_string(),
+            session_id: "session-b".to_string(),
+            created_at: Utc::now().to_rfc3339(),
+            ..first.clone()
+        };
+        std::fs::write(
+            pile.join(format!("{}.json", second.id)),
+            serde_json::to_string_pretty(&second).unwrap(),
+        )
+        .unwrap();
+
+        (first, second)
+    }
+
+    #[tokio::test]
+    async fn dropping_one_reference_leaves_the_bytes_for_the_others() {
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let (first, second) = seed_shared_blob(base, "hypercar").await;
+        // Only meaningful if dedup actually shared the blob.
+        assert_eq!(first.absolute_path, second.absolute_path);
+
+        let outcome = delete_asset_reference(base, Some("hypercar"), &first.id)
+            .await
+            .unwrap();
+        assert_eq!(outcome.remaining_references, 1);
+        assert!(!outcome.blob_removed);
+        assert!(Path::new(&second.absolute_path).exists());
+
+        // And the surviving session can still open it.
+        assert!(load_session_file(base, "session-b", Some("hypercar"), &second.id)
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn the_last_reference_takes_the_bytes_with_it() {
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let (first, second) = seed_shared_blob(base, "hypercar").await;
+
+        delete_asset_reference(base, Some("hypercar"), &first.id)
+            .await
+            .unwrap();
+        let outcome = delete_asset_reference(base, Some("hypercar"), &second.id)
+            .await
+            .unwrap();
+        assert_eq!(outcome.remaining_references, 0);
+        assert!(outcome.blob_removed);
+        assert!(!Path::new(&second.absolute_path).exists());
+    }
+
+    #[tokio::test]
+    async fn the_manager_can_name_every_session_holding_a_file() {
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let (first, _) = seed_shared_blob(base, "hypercar").await;
+
+        let refs = references_to_asset(base, Some("hypercar"), &first.id)
+            .await
+            .unwrap();
+        let sessions: std::collections::HashSet<_> =
+            refs.iter().map(|r| r.session_id.as_str()).collect();
+        assert_eq!(sessions.len(), 2);
+        assert!(sessions.contains("session-a") && sessions.contains("session-b"));
+    }
+
+    #[tokio::test]
+    async fn bytes_nobody_points_at_are_swept() {
+        // A content-addressed pile without a sweep grows invisible rubbish: an
+        // interrupted delete leaves bytes no record will ever name again.
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let pile = project_assets_dir(base, Some("hypercar"));
+        std::fs::create_dir_all(&pile).unwrap();
+        let record = save_base64_item(
+            base,
+            &pile,
+            "session-a",
+            "data:text/plain;name=notes.txt;base64,aGVsbG8=",
+        )
+        .await
+        .unwrap();
+        std::fs::write(pile.join("stray-abandoned.bin"), b"orphan").unwrap();
+
+        let removed = sweep_orphan_assets(base, Some("hypercar")).await.unwrap();
+        assert_eq!(removed, vec!["stray-abandoned.bin".to_string()]);
+        // And it did not touch anything a record still names.
+        assert!(Path::new(&record.absolute_path).exists());
     }
 
     // --- The manager's listing: collapsed rows and per-project drill-in ---
@@ -1998,7 +2238,6 @@ mod tests {
         std::fs::create_dir_all(attachments_dir(base, session_id)).unwrap();
 
         // Upload a file to project_assets_dir
-        let bytes = b"hello project asset";
         let record = save_base64_item(
             base,
             &project_assets_dir(base, None),

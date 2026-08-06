@@ -276,3 +276,66 @@ pub(crate) async fn list_project_assets_handler(
         ),
     }
 }
+
+#[derive(serde::Deserialize)]
+pub(crate) struct AssetScopeQuery {
+    /// Absent means the loose pile. A project slug scopes the lookup, and the
+    /// scope is never inferred from the id: two piles may hold records with the
+    /// same bytes, and guessing which one the caller meant is how you delete the
+    /// wrong project's reference.
+    #[serde(default)]
+    project: Option<String>,
+}
+
+/// GET /api/assets/file/{file_id}/references — who is holding these bytes.
+///
+/// The manager asks this before confirming a delete. A delete whose consequences
+/// you cannot see is one people either avoid or regret.
+pub(crate) async fn asset_references_handler(
+    axum::extract::Path(file_id): axum::extract::Path<String>,
+    axum::extract::Query(scope): axum::extract::Query<AssetScopeQuery>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let worktrees_dir = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
+    match crate::files::references_to_asset(
+        &worktrees_dir,
+        scope.project.as_deref(),
+        file_id.trim(),
+    )
+    .await
+    {
+        Ok(references) => (
+            StatusCode::OK,
+            axum::Json(serde_json::json!({ "references": references })),
+        ),
+        Err(e) => (
+            StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}
+
+/// DELETE /api/assets/file/{file_id} — drop one reference.
+///
+/// The bytes go only with the last one, so deleting from one session can never
+/// break another that still points at the same blob.
+pub(crate) async fn delete_asset_handler(
+    axum::extract::Path(file_id): axum::extract::Path<String>,
+    axum::extract::Query(scope): axum::extract::Query<AssetScopeQuery>,
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let worktrees_dir = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
+    match crate::files::delete_asset_reference(
+        &worktrees_dir,
+        scope.project.as_deref(),
+        file_id.trim(),
+    )
+    .await
+    {
+        Ok(outcome) => (StatusCode::OK, axum::Json(serde_json::json!(outcome))),
+        Err(e) => (
+            StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({ "error": e.to_string() })),
+        ),
+    }
+}

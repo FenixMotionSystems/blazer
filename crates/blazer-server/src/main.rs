@@ -84,7 +84,8 @@ use blazer_mcp::McpDetectionHook;
 use config::Config;
 use file_handlers::{
     download_artifact_handler, download_file_handler, list_artifacts_handler,
-    list_assets_handler, list_files_handler, list_project_assets_handler,
+    asset_references_handler, delete_asset_handler, list_assets_handler, list_files_handler,
+    list_project_assets_handler,
     publish_artifact_handler, upload_files_handler,
 };
 use files::{
@@ -1060,7 +1061,14 @@ async fn main() -> Result<()> {
             post(upload_files_handler).layer(DefaultBodyLimit::max(128 * 1024 * 1024)),
         )
         .route("/api/assets", get(list_assets_handler))
-        .route("/api/assets/{slug}", get(list_project_assets_handler))
+        // Fixed segments before the variable so a project literally named
+        // "file" cannot shadow the per-file routes.
+        .route("/api/assets/project/{slug}", get(list_project_assets_handler))
+        .route(
+            "/api/assets/file/{file_id}/references",
+            get(asset_references_handler),
+        )
+        .route("/api/assets/file/{file_id}", delete(delete_asset_handler))
         .route("/api/files/{session_id}", get(list_files_handler))
         .route(
             "/api/files/download/{session_id}/{file_id}",
