@@ -19,8 +19,47 @@ pub fn pdf_to_text(bytes: &[u8]) -> ConvertOutcome {
     match extracted {
         Ok(Some(text)) if !text.trim().is_empty() => ConvertOutcome::Text(text.trim().to_string()),
         // No text layer, a parse error, or a panic → let OCR try.
-        _ => ConvertOutcome::NeedsOcr,
+        _ => {
+            report_silent_extraction_failure(bytes);
+            ConvertOutcome::NeedsOcr
+        }
     }
+}
+
+/// Say something when a PDF that *does* have text produces none.
+///
+/// The classification is advisory and deliberately CANNOT veto extraction. That
+/// direction is the dangerous one: calling a digital document "scanned" sends it
+/// to OCR, which is precisely the failure `pdf_oxide` was adopted to end — the
+/// ESP32-P4 datasheet looked like a scan because the old parser panicked, and
+/// the agent got nothing while OCR timed out.
+///
+/// Used the other way round it is free information. If the classifier says the
+/// document is text-based and extraction still came back empty, that is not a
+/// scan needing OCR: it is our parser failing on a file it should have handled,
+/// and today that is indistinguishable from a legitimate scan. Nobody would ever
+/// find out, because the fallback quietly produces a plausible answer.
+fn report_silent_extraction_failure(bytes: &[u8]) {
+    let Ok(classification) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        pdf_inspector::classify_pdf_mem(bytes)
+    })) else {
+        return;
+    };
+    let Ok(classification) = classification else {
+        return;
+    };
+
+    let kind = format!("{:?}", classification.pdf_type);
+    // Scanned/Image are the honest OCR path; only a text-bearing document
+    // reaching here is a problem worth a operator's attention.
+    if kind.contains("Scanned") || kind.contains("Image") {
+        return;
+    }
+    tracing::warn!(
+        classification = %kind,
+        "a PDF the classifier calls text-bearing extracted to nothing — routed to \
+         OCR, but this looks like an extraction failure rather than a scan"
+    );
 }
 
 /// Concatenate every page's text. A page that fails to extract is skipped rather
@@ -99,5 +138,38 @@ startxref
             ),
             other => panic!("expected Text for a digital PDF, got {other:?}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod classification_tests {
+    use super::*;
+
+    /// The classifier runs on the failure path, so it is handed the very bytes
+    /// the parser already choked on. Feeding a third-party crate hostile input
+    /// and letting it unwind would turn a graceful fallback into a crash in the
+    /// upload handler — worse than the problem it reports on.
+    #[test]
+    fn hostile_bytes_reach_the_classifier_without_unwinding() {
+        for bytes in [
+            b"%PDF-1.4".as_slice(),
+            b"%PDF-1.7\n1 0 obj\n<< /Type /Catalog >>\nendobj\ntrailer".as_slice(),
+            &[0x25, 0x50, 0x44, 0x46, 0x00, 0xff, 0xfe],
+        ] {
+            report_silent_extraction_failure(bytes);
+        }
+    }
+
+    #[test]
+    fn a_malformed_pdf_still_falls_back_instead_of_panicking() {
+        // The classifier runs on the failure path, so it gets fed the same
+        // untrusted bytes the parser choked on. It must not turn a fallback
+        // into a crash.
+        assert!(matches!(
+            pdf_to_text(b"%PDF-1.4 not really a pdf at all"),
+            ConvertOutcome::NeedsOcr
+        ));
+        assert!(matches!(pdf_to_text(&[]), ConvertOutcome::NeedsOcr));
+        assert!(matches!(pdf_to_text(&[0xff; 4096]), ConvertOutcome::NeedsOcr));
     }
 }

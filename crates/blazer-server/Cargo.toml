@@ -57,6 +57,7 @@ zstd = "0.13.3"
 # Rust (no native lib to ship, memory-safe parsing of untrusted input) and
 # MIT/Apache licensed.
 pdf_oxide = "0.3"
+pdf-inspector = "0.1"
 sha2.workspace = true
 dirs = "6.0.0"
 csv = "1"
