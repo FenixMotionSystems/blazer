@@ -38,6 +38,9 @@ services:
       # bubblewrap jail. Unset BLAZER_RUNNER_URL to fall back to local execution.
       # The token (if any) is read here and forwarded by blazer-core, never placed
       # in the model-visible host-capabilities manifest.
+      # The web run button talks to the dedicated snippet instance, never to
+      # the agent runner above.
+      BLAZER_SNIPPET_RUNNER_URL: http://blazer-snippet-runner:5100
       BLAZER_RUNNER_URL: http://blazer-runner:5100
       BLAZER_RUNNER_TOKEN: ${BLAZER_RUNNER_TOKEN:-}
       BLAZER_OCR_FULL_URL: http://glmocr:5002
@@ -93,6 +96,17 @@ services:
       # Idle-TTL garbage collection for *ephemeral* workspaces (compile/throwaway).
       # Persistent workspaces are never reaped. Optional size cap evicts ephemeral
       # workspaces over N MB on disk (unset = no size cap).
+      # The seccomp filter (mount/ptrace/unshare/bpf/perf_event_open and friends)
+      # never actually applied until the memfd offset fix, so switching it on is
+      # a real change rather than a formality. Verified before enabling: nothing
+      # in Blazer calls those syscalls; bwrap applies the filter to the CHILD,
+      # after building the jail, so sandbox construction is untouched; there is
+      # no nested bwrap; `apt` already cannot run because /usr is read-only; and
+      # none of gdb/strace/ltrace/valgrind/perf/docker/podman/buildah/fuse are in
+      # the image. Exercised on the deployment through the snippet runner, which
+      # shares this image with the filter on: python venv, gcc compile+run, git
+      # init+commit, node, and subprocess spawning all pass.
+      BLAZER_RUNNER_SECCOMP: "1"
       BLAZER_RUNNER_EPHEMERAL_TTL_SECS: "86400"
       BLAZER_RUNNER_MAX_WORKSPACE_MB: ${BLAZER_RUNNER_MAX_WORKSPACE_MB:-}
     volumes:
@@ -103,7 +117,46 @@ services:
     networks:
       - default
 
+  # Snippet runner: the SAME binary as blazer-runner, a second instance with a
+  # different job. The web "Ejecutar" button talks only to this one; the agent
+  # keeps its own. Two surfaces, deliberately: the agent's toolbox does not grow
+  # because of snippets, and snippets never reach the agent's workspaces or
+  # artifacts.
+  blazer-snippet-runner:
+    image: blazer/blazer-runner:latest
+    container_name: blazer-snippet-runner
+    restart: unless-stopped
+    # Same reason as blazer-runner: bwrap needs to build namespaces inside the
+    # container.
+    cap_add:
+      - SYS_ADMIN
+    security_opt:
+      - seccomp:unconfined
+      - apparmor:unconfined
+    # Tighter than the agent's runner: a snippet is small by definition. The
+    # per-run cgroup already caps 512M/1cpu/64pids; this is the backstop for the
+    # container as a whole.
+    pids_limit: 256
+    mem_limit: 1g
+    cpus: 1.0
+    environment:
+      BLAZER_RUNNER_TOKEN: ${BLAZER_RUNNER_TOKEN:-}
+      # ON here, and now also on the agent's runner below. The filter denies mount/ptrace/
+      # unshare/bpf and friends; it silently never applied until the memfd
+      # offset fix, and this is the surface it was written for.
+      BLAZER_RUNNER_SECCOMP: "1"
+      # Deliberately NO BLAZER_SERVER_URL: snippets have no callbacks into the
+      # server API. That is the agent's tooling, and this instance must not have
+      # it.
+    volumes:
+      # Its own disk. A snippet run must never share a volume with the agent's
+      # workspaces.
+      - blazer-snippet-workspaces:/workspaces
+    networks:
+      - default
+
 volumes:
+  blazer-snippet-workspaces:
   blazer-sessions:
     external: true
     name: blazer_blazer-sessions
