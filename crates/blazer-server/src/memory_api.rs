@@ -28,15 +28,69 @@ pub struct MemoryContent {
 /// Returns an error if the scope is unknown.
 fn scope_dir(state: &crate::AppState, scope: &str) -> Result<PathBuf, StatusCode> {
     let base_dir = PathBuf::from(&state.config.storage.worktrees_dir);
+    scope_dir_in(&base_dir, state.config.agent.default_surface.as_str(), scope)
+}
+
+/// The path half of `scope_dir`, free of `AppState` so it can be tested for what
+/// it actually decides: which directory a scope names, and which strings are
+/// refused before they reach a path join.
+fn scope_dir_in(
+    base_dir: &std::path::Path,
+    platform: &str,
+    scope: &str,
+) -> Result<PathBuf, StatusCode> {
     match scope {
-        "workspace" => Ok(workspace_memory_dir(&base_dir)),
-        "platform" => {
-            let platform = &state.config.agent.default_surface;
-            Ok(platform_memory_dir(&base_dir, platform.as_str()))
-        }
-        "global" => Ok(global_memory_dir(&base_dir)),
-        _ => Err(StatusCode::NOT_FOUND),
+        "workspace" => Ok(workspace_memory_dir(base_dir)),
+        "platform" => Ok(platform_memory_dir(base_dir, platform)),
+        "global" => Ok(global_memory_dir(base_dir)),
+        // `project:<slug>` — where the agent's own memory tool writes.
+        //
+        // Not `projects/<slug>/memory/`, which is what this API used to look at
+        // and what `project_memory_dir` still returns. The tool's project scope
+        // resolves to the project ROOT (memory.rs: "Project → <project_root>/",
+        // the directory the AGENTS.md/CLAUDE.md loader scans), so everything an
+        // agent ever saved to a project landed one level above where this
+        // endpoint was looking. The panel was not showing stale data — it was
+        // reading an empty directory, every time, by construction.
+        other => match other.strip_prefix("project:") {
+            Some(slug) if crate::sync::is_safe_slug(slug) => {
+                Ok(base_dir.join("projects").join(slug))
+            }
+            _ => Err(StatusCode::NOT_FOUND),
+        },
     }
+}
+
+/// Files that live in a memory directory without being memories.
+///
+/// `MEMORY.md` is the generated index of the others; `SKILLS.md` is the skills
+/// catalogue, which happens to sit in the same directory; `AGENTS.md` and
+/// `CLAUDE.md` are instruction files the loader reads from a project root.
+/// Listing any of them as a memory is how the Memoria panel came to show two
+/// SKILLS.md entries and nothing else.
+fn is_memory_file(name: &str) -> bool {
+    !matches!(name, "MEMORY.md" | "SKILLS.md" | "AGENTS.md" | "CLAUDE.md")
+}
+
+/// Every scope worth listing, including one per project that has memory.
+fn all_scopes(state: &crate::AppState) -> Vec<String> {
+    let mut scopes: Vec<String> = ["workspace", "platform", "global"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+
+    let projects = PathBuf::from(&state.config.storage.worktrees_dir).join("projects");
+    if let Ok(read_dir) = std::fs::read_dir(projects) {
+        let mut slugs: Vec<String> = read_dir
+            .flatten()
+            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+            .filter_map(|e| e.file_name().to_str().map(str::to_string))
+            .filter(|slug| crate::sync::is_safe_slug(slug))
+            .collect();
+        slugs.sort();
+        scopes.extend(slugs.into_iter().map(|slug| format!("project:{slug}")));
+    }
+    scopes
 }
 
 /// Validates that a name is safe (no traversal, no absolute paths, must end with .md).
@@ -73,7 +127,8 @@ pub(crate) fn extract_title(content: &str) -> Option<String> {
 pub async fn index_handler(State(state): State<Arc<crate::AppState>>) -> impl IntoResponse {
     let mut entries = Vec::new();
 
-    for scope in &["workspace", "platform", "global"] {
+    for scope in all_scopes(&state) {
+        let scope = scope.as_str();
         if let Ok(dir) = scope_dir(&state, scope) {
             if let Ok(read_dir) = std::fs::read_dir(&dir) {
                 for entry in read_dir.flatten() {
@@ -84,6 +139,9 @@ pub async fn index_handler(State(state): State<Arc<crate::AppState>>) -> impl In
                             .and_then(|n| n.to_str())
                             .unwrap_or("")
                             .to_string();
+                        if !is_memory_file(&name) {
+                            continue;
+                        }
 
                         let title = std::fs::read_to_string(&path)
                             .ok()
@@ -228,5 +286,48 @@ mod tests {
         assert!(safe_name("test.txt").is_err());
         assert!(safe_name("test.json").is_err());
         assert!(safe_name("test.md").is_ok());
+    }
+
+    // --- What counts as a memory, and where a project's memory lives ---
+
+    #[test]
+    fn the_index_and_the_skills_catalogue_are_not_memories() {
+        // The Memoria panel showed two SKILLS.md entries and nothing else: the
+        // skills index sits in the same directory and was being listed as if a
+        // user had saved it. MEMORY.md is the generated index of the others.
+        assert!(!is_memory_file("SKILLS.md"));
+        assert!(!is_memory_file("MEMORY.md"));
+        // Instruction files a project root carries are not memories either.
+        assert!(!is_memory_file("AGENTS.md"));
+        assert!(!is_memory_file("CLAUDE.md"));
+        // And an actual saved memory still is one.
+        assert!(is_memory_file("powerlab-classd-handoff.md"));
+    }
+
+    #[test]
+    fn a_project_scope_resolves_to_the_root_the_agent_writes_to() {
+        // memory.rs maps the tool's project scope to <project_root>/, NOT to
+        // <project_root>/memory. Pointing this endpoint at the latter is why a
+        // project's memory was invisible: the directory it read was empty by
+        // construction, so the panel was correct and useless at the same time.
+        let base = std::path::Path::new("/tmp/blazer-memtest");
+        assert_eq!(
+            scope_dir_in(base, "web", "project:power-amp-1-5kw").unwrap(),
+            std::path::Path::new("/tmp/blazer-memtest/projects/power-amp-1-5kw")
+        );
+    }
+
+    #[test]
+    fn a_project_scope_cannot_escape_the_projects_root() {
+        let base = std::path::Path::new("/tmp/blazer-memtest");
+        assert!(scope_dir_in(base, "web", "project:../../etc").is_err());
+        assert!(scope_dir_in(base, "web", "project:").is_err());
+        assert!(scope_dir_in(base, "web", "project").is_err());
+    }
+
+    #[test]
+    fn an_unknown_scope_is_still_refused() {
+        let base = std::path::Path::new("/tmp/blazer-memtest");
+        assert!(scope_dir_in(base, "web", "invented").is_err());
     }
 }

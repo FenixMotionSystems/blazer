@@ -213,7 +213,14 @@
             <div class="memory-scopes">
               {#each memoryByScope as [scope, entries] (scope)}
                 <div class="memory-scope-group">
-                  <div class="memory-scope-name">{MEMORY_SCOPE_LABELS[scope] ?? scope}</div>
+                  <!-- `project:<slug>` names one project's own memory. The
+                       fallback keeps any scope the server invents readable
+                       instead of printing a raw key. -->
+                  <div class="memory-scope-name">
+                    {scope.startsWith('project:')
+                      ? `Proyecto · ${scope.slice('project:'.length)}`
+                      : (MEMORY_SCOPE_LABELS[scope] ?? scope)}
+                  </div>
                   <div class="memory-scope-files">
                     {#each entries as entry (entry.name)}
                       <div class="memory-file-row">
