@@ -69,7 +69,13 @@
     lastAutoRunId = last.id;
     const blocks = extractRunnableBlocks(last.content);
     const newest = blocks[blocks.length - 1];
-    if (newest) codeRunner.runBlock(newest.engine, newest.code);
+    // Auto-run stays in the browser, always. Executing model-written code
+    // without a click is a footgun even sandboxed; doing it on the server, in a
+    // real interpreter with a filesystem, is a different order of thing. The
+    // runner only ever starts from a deliberate press.
+    if (newest && codeRunner.targetFor(newest.engine) === 'browser') {
+      codeRunner.runBlock(newest.engine, newest.code);
+    }
   });
 
   // Code blocks are injected via {@html}, so their copy/run buttons can't use

@@ -7,6 +7,7 @@
   }
 
   let transcriptEl = $state<HTMLElement | null>(null);
+  let stdinText = $state('');
 
   // Follow the transcript as lines arrive.
   $effect(() => {
@@ -57,6 +58,29 @@
           {/each}
         {/if}
       </div>
+
+      {#if codeRunner.acceptsStdin}
+        <!-- Only for runner runs: a browser engine has no stdin to write to,
+             and `input()` raises there. Showing the field when nothing can read
+             it would invite typing into a void. -->
+        <form
+          class="run-stdin"
+          onsubmit={(e) => {
+            e.preventDefault();
+            if (!stdinText.trim()) return;
+            codeRunner.sendStdin(stdinText);
+            stdinText = '';
+          }}
+        >
+          <input
+            class="stdin-input"
+            bind:value={stdinText}
+            placeholder="Escribe y pulsa Enter para responder al programa…"
+            autocomplete="off"
+          />
+          <button class="run-btn" type="submit" disabled={!stdinText.trim()}>Enviar</button>
+        </form>
+      {/if}
 
       <div class="run-actions">
         <button
@@ -136,6 +160,17 @@
     font-size: 18px; line-height: 1;
   }
   .run-close:hover { background: var(--surface-2); color: var(--text); }
+
+  .run-stdin {
+    display: flex; gap: 6px; padding: 6px 0 0;
+  }
+  .stdin-input {
+    flex: 1; min-width: 0;
+    background: var(--bg); border: 1px solid var(--border);
+    border-radius: var(--r-sm); padding: 6px 10px;
+    color: var(--text); font-size: 12px; font-family: var(--font-mono);
+  }
+  .stdin-input:focus { outline: none; border-color: var(--border-2); }
 
   .run-transcript {
     flex: 1; overflow-y: auto;

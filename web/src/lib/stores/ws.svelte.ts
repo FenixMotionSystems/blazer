@@ -1,3 +1,5 @@
+import { parseRunEvent } from '$lib/runnerProtocol';
+import { codeRunner } from '$lib/codeRunner.svelte';
 import type { Attachment, ChatMessage, CanvasState } from '$lib/types';
 import { CanvasParser, type ParsedCanvasEditState, type ParsedCanvasState } from '$lib/canvas-parser';
 import {
@@ -1020,6 +1022,15 @@ async function sendDirectChatMessage(content: string, attachments: Attachment[])
 }
 
 function handleMessage(msg: Record<string, unknown>): void {
+  // run.* rides this same authenticated socket rather than one of its own.
+  // Peeled off first and returned on: these frames carry no session_id, so the
+  // foreground/background routing below would treat them as another chat's.
+  const runEvent = parseRunEvent(msg);
+  if (runEvent) {
+    codeRunner.handleRunEvent(runEvent);
+    return;
+  }
+
   const msgSessionId = msg.session_id as string | undefined;
   const isBuilderSession = msgSessionId && msgSessionId === ws.builderSessionId;
   // A message is "foreground" if it belongs to the chat the user is currently
