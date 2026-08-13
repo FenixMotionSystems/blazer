@@ -300,7 +300,7 @@ mod tests {
     }
 
     #[test]
-    fn a_project_scope_resolves_to_the_root_the_agent_writes_to() {
+    fn a_project_scope_resolves_to_the_dir_the_agent_writes_to() {
         // Both sides name the same directory now: the tool writes here (see
         // memory.rs local_scope_dir) and this endpoint reads it. They disagreed
         // by exactly one level, which is why a project's memory was invisible.
