@@ -28,6 +28,11 @@ pub(crate) struct BackendCompleteRequest {
     max_tokens: Option<u32>,
     #[serde(default)]
     temperature: Option<f32>,
+    /// The model the CALLER wants, resolved against the server's providers by
+    /// `provider_handle_for_model`. Absent — every pre-2026-08 caller — keeps
+    /// the configured route exactly as it was.
+    #[serde(default)]
+    model: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -42,6 +47,18 @@ pub(crate) struct BackendCompleteResponse {
 #[serde(rename_all = "camelCase")]
 pub(crate) struct BackendTitleRequest {
     message: String,
+    /// The model the CALLER wants, resolved against the server's providers by
+    /// `provider_handle_for_model`. Absent — every pre-2026-08 caller — keeps
+    /// the configured title route exactly as it was.
+    #[serde(default)]
+    model: Option<String>,
+}
+
+/// A requested model, or `None` when the caller did not really ask for one.
+/// Blank strings arrive from UIs that write an empty field; treating them as a
+/// model name means one failed resolution per request, forever.
+fn requested_model(model: Option<&str>) -> Option<&str> {
+    model.map(str::trim).filter(|value| !value.is_empty())
 }
 
 #[derive(serde::Deserialize)]
@@ -805,14 +822,34 @@ pub(crate) async fn backend_complete_handler(
         );
     }
 
-    let active = match state.backend.active_provider_handle().await {
-        Ok(active) => active,
-        Err(e) => {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                axum::Json(serde_json::json!({ "error": e.to_string() })),
-            );
-        }
+    let active = match requested_model(request.model.as_deref()) {
+        Some(model) => match state.backend.provider_handle_for_model(model).await {
+            Ok(handle) => handle,
+            // Asking for a model nobody serves must not cost the caller their
+            // completion — but it must not silently pretend either, which is
+            // what the reported provider/model in the response is for.
+            Err(error) => {
+                tracing::warn!(target: "blazer::backend", %model, %error, "requested model unavailable, using the configured route");
+                match state.backend.active_provider_handle().await {
+                    Ok(active) => active,
+                    Err(e) => {
+                        return (
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            axum::Json(serde_json::json!({ "error": e.to_string() })),
+                        );
+                    }
+                }
+            }
+        },
+        None => match state.backend.active_provider_handle().await {
+            Ok(active) => active,
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(serde_json::json!({ "error": e.to_string() })),
+                );
+            }
+        },
     };
 
     let mut config = active.config.to_provider_config_for(&active.id);
@@ -881,14 +918,25 @@ pub(crate) async fn backend_title_handler(
             axum::Json(serde_json::json!({ "error": "message cannot be empty" })),
         );
     }
-    let title = match super::generate_title(state.clone(), message).await {
-        Some(t) => t,
-        None => fallback_session_title(message),
-    };
-    (
-        StatusCode::OK,
-        axum::Json(serde_json::json!({ "title": title })),
-    )
+    let requested = requested_model(request.model.as_deref());
+    match super::generate_title(state.clone(), message, requested).await {
+        Some(generated) if requested.is_some() => (
+            StatusCode::OK,
+            axum::Json(serde_json::json!({
+                "title": generated.title,
+                "providerId": generated.provider_id,
+                "model": generated.model,
+            })),
+        ),
+        Some(generated) => (
+            StatusCode::OK,
+            axum::Json(serde_json::json!({ "title": generated.title })),
+        ),
+        None => (
+            StatusCode::OK,
+            axum::Json(serde_json::json!({ "title": fallback_session_title(message) })),
+        ),
+    }
 }
 
 /// How long one workload health probe may take before it is counted as a
@@ -1124,6 +1172,50 @@ mod candidate_model_tests {
             by_url.len(),
             "the same provider reached two ways offers the same models"
         );
+    }
+}
+
+#[cfg(test)]
+mod request_model_tests {
+    use super::*;
+
+    #[test]
+    fn a_title_request_without_a_model_still_parses() {
+        // Every existing caller — the web, FenixPad, today's TUI — sends exactly
+        // this. Adding a field must not make them a 422.
+        let parsed: BackendTitleRequest =
+            serde_json::from_value(serde_json::json!({ "message": "hola" })).unwrap();
+        assert_eq!(parsed.message, "hola");
+        assert!(parsed.model.is_none());
+    }
+
+    #[test]
+    fn a_title_request_may_name_the_model_it_wants() {
+        let parsed: BackendTitleRequest =
+            serde_json::from_value(serde_json::json!({ "message": "hola", "model": "qwen3.6-4b" }))
+                .unwrap();
+        assert_eq!(parsed.model.as_deref(), Some("qwen3.6-4b"));
+    }
+
+    #[test]
+    fn a_complete_request_may_name_the_model_it_wants() {
+        let parsed: BackendCompleteRequest = serde_json::from_value(serde_json::json!({
+            "system": "s",
+            "prompt": "p",
+            "model": "qwen3.6-4b"
+        }))
+        .unwrap();
+        assert_eq!(parsed.model.as_deref(), Some("qwen3.6-4b"));
+    }
+
+    #[test]
+    fn a_blank_requested_model_is_the_same_as_not_asking() {
+        // A modal that writes an empty string must not be read as "the model named
+        // empty string", which resolves to nothing and would fall back anyway —
+        // but noisily, once per title.
+        let parsed: BackendTitleRequest =
+            serde_json::from_value(serde_json::json!({ "message": "hola", "model": "  " })).unwrap();
+        assert!(requested_model(parsed.model.as_deref()).is_none());
     }
 }
 

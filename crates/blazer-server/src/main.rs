@@ -529,16 +529,45 @@ fn looks_like_title(value: &str) -> bool {
     words <= 10 && chars <= 70
 }
 
+/// What answered a title request, so the caller can tell whether it got the
+/// model it asked for or a substitute.
+pub(crate) struct GeneratedTitle {
+    pub(crate) title: String,
+    pub(crate) provider_id: String,
+    pub(crate) model: Option<String>,
+}
+
 /// Generate a session title for `user_message` using the dedicated title
-/// provider (OpenCode prompt + guard). Returns `None` when no title provider is
+/// provider (OpenCode prompt + guard) — or, when the caller names a model,
+/// whatever provider serves it. Returns `None` when no title provider is
 /// configured or the result doesn't look like a title — callers then fall back
 /// to the qwen `<META>` flow. The title provider is a separate, configurable
 /// endpoint, so this call runs in parallel with the main agent turn.
-async fn generate_title(state: Arc<AppState>, user_message: &str) -> Option<String> {
-    if !state.backend.has_title_provider().await {
-        return None;
-    }
-    let handle = state.backend.title_provider_handle().await.ok()?;
+pub(crate) async fn generate_title(
+    state: Arc<AppState>,
+    user_message: &str,
+    requested_model: Option<&str>,
+) -> Option<GeneratedTitle> {
+    let handle = match requested_model {
+        Some(model) => match state.backend.provider_handle_for_model(model).await {
+            Ok(handle) => handle,
+            // Asking for a model nobody serves must not cost the caller their
+            // title — but it must not silently pretend either, which is what
+            // the reported provider/model in the response is for.
+            Err(error) => {
+                tracing::warn!(target: "blazer::backend", %model, %error, "requested model unavailable, using the configured title route");
+                state.backend.title_provider_handle().await.ok()?
+            }
+        },
+        None => {
+            if !state.backend.has_title_provider().await {
+                return None;
+            }
+            state.backend.title_provider_handle().await.ok()?
+        }
+    };
+    let provider_id = handle.id.clone();
+    let model = handle.config.model_name.clone();
     let raw = complete_with_handle(
         handle,
         OPENCODE_TITLE_PROMPT.to_string(),
@@ -550,7 +579,7 @@ async fn generate_title(state: Arc<AppState>, user_message: &str) -> Option<Stri
     .ok()?;
     let candidate = raw.lines().next().unwrap_or("").trim().to_string();
     if looks_like_title(&candidate) {
-        sanitize_session_title(&candidate)
+        sanitize_session_title(&candidate).map(|title| GeneratedTitle { title, provider_id, model })
     } else {
         None
     }
@@ -612,7 +641,9 @@ async fn ensure_session_metadata(
     }
 
     // Preferred path: the dedicated title route (separate, parallel endpoint).
-    let mut title = generate_title(state.clone(), representative_user).await;
+    let mut title = generate_title(state.clone(), representative_user, None)
+        .await
+        .map(|generated| generated.title);
     // The title model emits no summary; use a heuristic preview on the happy path.
     let mut preview = title.as_ref().map(|_| truncate_inline(last_assistant, 90));
 
