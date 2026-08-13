@@ -21,7 +21,7 @@ use crate::tui::modals::{
     render_mcp_action_picker_modal, render_mcp_registry_picker_modal,
     render_model_picker_modal, render_provider_custom_modal, render_provider_picker_modal,
     render_revert_picker_modal, render_session_picker_modal, render_sync_modal,
-    render_theme_picker_modal,
+    render_task_models_modal, render_theme_picker_modal,
 };
 use crate::tui::tools_ui::render_tool_modal;
 use crate::tui::{App, SubAgentView};
@@ -393,6 +393,9 @@ fn render_modals(f: &mut Frame, app: &mut App, theme: &crate::tui::theme::Theme)
         }
         Some(AppModal::ThemePicker(_)) => {
             render_theme_picker_modal(f, app, &theme);
+        }
+        Some(AppModal::TaskModels(_)) => {
+            render_task_models_modal(f, app, &theme);
         }
         None => {}
     }

@@ -3,6 +3,7 @@
 //! `docs/specs/2026-08-13-tui-per-task-models-design.md`.
 
 use super::models::{BlazerClientTomlWorkloads, TaskModelPref};
+use blazer_common::llm::DirectProviderCatalogEntry;
 use blazer_common::workload::WorkloadBinding;
 
 /// A task this TUI asks a model for.
@@ -89,6 +90,82 @@ pub fn title_request_body(message: &str, binding: Option<&WorkloadBinding>) -> s
         body["model"] = serde_json::Value::String(model.to_string());
     }
     body
+}
+
+/// Whether `model` can see, model-level data winning over the provider-wide
+/// flag — the same precedence `llm.rs` already applies when building a config.
+fn model_sees(entry: &DirectProviderCatalogEntry, model: &str) -> bool {
+    entry
+        .model_vision_support
+        .get(model)
+        .copied()
+        .or(entry.vision_supported)
+        .unwrap_or(false)
+}
+
+/// The option lists behind one row of the per-task model modal: `(heredado)`
+/// plus the provider ids this mode can actually dial, and per-provider model
+/// lists. The vision row filters by vision capability — title and web-filter
+/// filter nothing (spec §6.1). Mirrors `agent_form_options` in purpose: the
+/// modal receives lists and never learns which mode produced them.
+///
+/// `server_providers` is `(id, models, vision_capable_models)` — the server
+/// view carries no per-model vision data (`vision_capable` is provider-wide),
+/// so the caller approximates the third element: the full model list when the
+/// provider is vision-capable, empty when it is known not to be.
+pub fn task_model_options(
+    slot: TaskSlot,
+    is_server: bool,
+    server_providers: &[(String, Vec<String>, Vec<String>)],
+    direct_catalog: &[DirectProviderCatalogEntry],
+) -> (Vec<String>, Vec<(String, Vec<String>)>) {
+    let mut providers = vec!["(heredado)".to_string()];
+    let mut models_by_provider: Vec<(String, Vec<String>)> = vec![];
+    if is_server {
+        for (id, models, vision_capable_models) in server_providers {
+            // A provider known to have nothing that sees drops out of the vision
+            // row — but only when it HAS a cached model list; an empty list just
+            // means "never refreshed", which falls back to free text, not to
+            // invisibility.
+            if slot == TaskSlot::Vision
+                && vision_capable_models.is_empty()
+                && !models.is_empty()
+            {
+                continue;
+            }
+            let list = if slot == TaskSlot::Vision {
+                vision_capable_models.clone()
+            } else {
+                models.clone()
+            };
+            providers.push(id.clone());
+            models_by_provider.push((id.clone(), list));
+        }
+    } else {
+        for entry in direct_catalog {
+            // Same exclusion as the agents modal: models.dev describes models
+            // that exist in the world, not endpoints this machine can call.
+            if entry.source.as_deref() == Some("models.dev") {
+                continue;
+            }
+            let list: Vec<String> = if slot == TaskSlot::Vision {
+                entry
+                    .models
+                    .iter()
+                    .filter(|model| model_sees(entry, model))
+                    .cloned()
+                    .collect()
+            } else {
+                entry.models.clone()
+            };
+            if slot == TaskSlot::Vision && list.is_empty() {
+                continue;
+            }
+            providers.push(entry.id.clone());
+            models_by_provider.push((entry.id.clone(), list));
+        }
+    }
+    (providers, models_by_provider)
 }
 
 impl super::App {
@@ -283,5 +360,128 @@ mod tests {
             chosen,
             serde_json::json!({ "message": "hola", "model": "qwen3.6-4b" })
         );
+    }
+
+    fn server_fixture() -> Vec<(String, Vec<String>, Vec<String>)> {
+        vec![
+            (
+                "local".to_string(),
+                vec!["qwen3.6-4b".to_string(), "qwen3-vl".to_string()],
+                vec!["qwen3-vl".to_string()],
+            ),
+            (
+                "text-only".to_string(),
+                vec!["small-chat".to_string()],
+                vec![],
+            ),
+        ]
+    }
+
+    fn direct_fixture() -> Vec<blazer_common::llm::DirectProviderCatalogEntry> {
+        let mut lmstudio = blazer_common::llm::DirectProviderCatalogEntry {
+            id: "lmstudio".into(),
+            base_url: "http://localhost:1234/v1".into(),
+            ..Default::default()
+        };
+        lmstudio.models = vec!["qwen3-vl".to_string(), "qwen3.6-4b".to_string()];
+        lmstudio
+            .model_vision_support
+            .insert("qwen3-vl".to_string(), true);
+        let mut text_only = blazer_common::llm::DirectProviderCatalogEntry {
+            id: "text-only".into(),
+            base_url: "http://localhost:1235/v1".into(),
+            ..Default::default()
+        };
+        text_only.models = vec!["small-chat".to_string()];
+        let mut mixed = blazer_common::llm::DirectProviderCatalogEntry {
+            id: "mixed".into(),
+            base_url: "http://localhost:1236/v1".into(),
+            ..Default::default()
+        };
+        mixed.models = vec!["sees".to_string(), "blind".to_string()];
+        mixed.vision_supported = Some(false);
+        mixed.model_vision_support.insert("sees".to_string(), true);
+        let models_dev = blazer_common::llm::DirectProviderCatalogEntry {
+            id: "302ai".into(),
+            base_url: "https://api.302.ai/v1".into(),
+            source: Some("models.dev".into()),
+            ..Default::default()
+        };
+        vec![lmstudio, text_only, mixed, models_dev]
+    }
+
+    fn fixture_options() -> Vec<(Vec<String>, Vec<(String, Vec<String>)>)> {
+        TaskSlot::ALL
+            .iter()
+            .map(|slot| task_model_options(*slot, false, &[], &direct_fixture()))
+            .collect()
+    }
+
+    #[test]
+    fn the_inherit_sentinel_is_always_the_first_option() {
+        // Index 0 means "no preference", so a freshly opened modal changes nothing.
+        // AgentNewModal already establishes this convention with "(inherit)".
+        let (providers, _) = task_model_options(TaskSlot::Title, true, &server_fixture(), &[]);
+        assert_eq!(providers.first().map(String::as_str), Some("(heredado)"));
+    }
+
+    #[test]
+    fn server_mode_offers_the_servers_providers_and_direct_mode_the_local_catalog() {
+        let (server_side, _) = task_model_options(TaskSlot::Title, true, &server_fixture(), &direct_fixture());
+        assert!(server_side.contains(&"local".to_string()));
+        assert!(!server_side.contains(&"lmstudio".to_string()));
+
+        let (direct_side, _) = task_model_options(TaskSlot::Title, false, &server_fixture(), &direct_fixture());
+        assert!(direct_side.contains(&"lmstudio".to_string()));
+        assert!(!direct_side.contains(&"local".to_string()));
+    }
+
+    #[test]
+    fn the_direct_catalog_hides_models_dev_entries() {
+        // Same reason as the agents modal: models.dev describes models that exist
+        // in the world, not endpoints this machine can actually call.
+        let (direct_side, _) = task_model_options(TaskSlot::Title, false, &[], &direct_fixture());
+        assert!(!direct_side.iter().any(|id| id == "302ai"));
+    }
+
+    #[test]
+    fn the_vision_row_offers_only_models_that_can_see() {
+        // Per MODEL, not per provider: a provider with twenty models of which two
+        // have vision must show those two.
+        let (_, models) = task_model_options(TaskSlot::Vision, false, &[], &direct_fixture());
+        let lmstudio = models.iter().find(|(id, _)| id == "lmstudio").expect("lmstudio offered");
+        assert_eq!(lmstudio.1, vec!["qwen3-vl".to_string()]);
+    }
+
+    #[test]
+    fn a_provider_with_nothing_that_sees_drops_out_of_the_vision_row_entirely() {
+        let (providers, _) = task_model_options(TaskSlot::Vision, false, &[], &direct_fixture());
+        assert!(!providers.contains(&"text-only".to_string()));
+        // …but it is still a fine choice for titles.
+        let (title_providers, _) = task_model_options(TaskSlot::Title, false, &[], &direct_fixture());
+        assert!(title_providers.contains(&"text-only".to_string()));
+    }
+
+    #[test]
+    fn per_model_vision_support_beats_the_provider_wide_flag() {
+        // Mirrors llm.rs's precedence — the model-level map wins, the provider flag is
+        // the fallback for entries that have no per-model data.
+        let (_, models) = task_model_options(TaskSlot::Vision, false, &[], &direct_fixture());
+        let mixed = models.iter().find(|(id, _)| id == "mixed").expect("mixed offered");
+        assert_eq!(mixed.1, vec!["sees".to_string()]);
+    }
+
+    #[test]
+    fn clearing_a_row_returns_it_to_inherited() {
+        let mut modal = super::super::modals::TaskModelsModal::new(
+            true,
+            "pidiendo a Aura".into(),
+            fixture_options(),
+        );
+        modal.selected = 0;
+        modal.provider_index[0] = 2;
+        modal.clear_selected_row();
+        assert_eq!(modal.provider_index[0], 0);
+        assert!(modal.model_text[0].is_empty());
     }
 }

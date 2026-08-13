@@ -37,6 +37,7 @@ pub enum AppModal {
     Sync(crate::tui::app_sync_modal::SyncModal),
     Help(HelpModal),
     ThemePicker(ThemePickerModal),
+    TaskModels(TaskModelsModal),
 }
 
 /// P13 — theme picker with live preview. Themes themselves live in
@@ -486,6 +487,200 @@ impl AgentNewModal {
             } else {
                 Some(t.to_string())
             }
+        }
+    }
+}
+
+/// The `/models` per-task modal: three rows (Título, Filtro web, Visión), two
+/// columns (provider, model). Which mode the modal was opened in is carried as
+/// a bool plus a header string — the option lists arrive prebuilt
+/// (`task_model_options`), so this struct never learns where they came from.
+#[derive(Clone, Debug)]
+pub struct TaskModelsModal {
+    pub rows: Vec<crate::tui::task_models::TaskSlot>,
+    pub selected: usize,
+    /// Per-row index into `provider_options[row]`; 0 is `"(heredado)"` (unset).
+    pub provider_index: Vec<usize>,
+    /// Per-row index into the dropdown model list; only used when the selected
+    /// provider has a cached model list (see `model_is_dropdown_mode`).
+    pub model_index: Vec<usize>,
+    /// Per-row free-typed model name, used when the selected provider has no
+    /// known model list — same fallback as `AgentNewModal`.
+    pub model_text: Vec<String>,
+    pub provider_options: Vec<Vec<String>>,
+    pub models_by_provider: Vec<Vec<(String, Vec<String>)>>,
+    pub is_server: bool,
+    pub header: String,
+    pub error: Option<String>,
+}
+
+impl TaskModelsModal {
+    pub fn new(
+        is_server: bool,
+        header: String,
+        options: Vec<(Vec<String>, Vec<(String, Vec<String>)>)>,
+    ) -> Self {
+        let rows = crate::tui::task_models::TaskSlot::ALL.to_vec();
+        let mut provider_options = Vec::with_capacity(rows.len());
+        let mut models_by_provider = Vec::with_capacity(rows.len());
+        for i in 0..rows.len() {
+            let (providers, models) = options
+                .get(i)
+                .cloned()
+                .unwrap_or_else(|| (vec!["(heredado)".to_string()], vec![]));
+            provider_options.push(providers);
+            models_by_provider.push(models);
+        }
+        let n = rows.len();
+        Self {
+            rows,
+            selected: 0,
+            provider_index: vec![0; n],
+            model_index: vec![0; n],
+            model_text: vec![String::new(); n],
+            provider_options,
+            models_by_provider,
+            is_server,
+            header,
+            error: None,
+        }
+    }
+
+    pub fn select_previous(&mut self) {
+        if !self.rows.is_empty() {
+            self.selected = (self.selected + self.rows.len() - 1) % self.rows.len();
+        }
+    }
+
+    pub fn select_next(&mut self) {
+        if !self.rows.is_empty() {
+            self.selected = (self.selected + 1) % self.rows.len();
+        }
+    }
+
+    pub fn cycle_provider(&mut self, delta: i32) {
+        let Some(options) = self.provider_options.get(self.selected) else {
+            return;
+        };
+        if options.is_empty() {
+            return;
+        }
+        let n = options.len() as i32;
+        let new = (self.provider_index[self.selected] as i32 + delta).rem_euclid(n) as usize;
+        self.provider_index[self.selected] = new;
+        // The model dropdown depends on the selected provider — reset it so a
+        // stale index from the previous provider's list can't silently point at
+        // an unrelated model (same reasoning as `AgentNewModal::cycle_dropdown`).
+        self.model_index[self.selected] = 0;
+        self.model_text[self.selected].clear();
+    }
+
+    /// Enter on the model cell: cycle the dropdown when the provider has a
+    /// cached model list, nothing when it does not — a provider that was never
+    /// refreshed falls back to free text (`type_char`), same as the agents modal.
+    pub fn cycle_or_edit_model(&mut self) {
+        let options = self.current_model_options();
+        if options.len() > 1 {
+            let n = options.len();
+            self.model_index[self.selected] = (self.model_index[self.selected] + 1) % n;
+        }
+    }
+
+    /// Backspace on a row: back to `(heredado)` — nothing is destroyed, the
+    /// row simply stops asking (and saving removes the stored key entirely).
+    pub fn clear_selected_row(&mut self) {
+        self.provider_index[self.selected] = 0;
+        self.model_index[self.selected] = 0;
+        self.model_text[self.selected].clear();
+    }
+
+    /// Type into the model cell, only when the selected provider has no cached
+    /// model list (free-text mode).
+    pub fn type_char(&mut self, c: char) {
+        if !self.model_is_dropdown_mode() {
+            self.model_text[self.selected].push(c);
+        }
+    }
+
+    /// The selected provider id for a row, `None` for index 0 (`"(heredado)"`).
+    pub fn provider_for(&self, row: usize) -> Option<String> {
+        self.provider_options
+            .get(row)?
+            .get(self.provider_index[row])
+            .filter(|id| id.as_str() != "(heredado)")
+            .cloned()
+    }
+
+    /// The selected provider id for the highlighted row.
+    pub fn selected_provider(&self) -> Option<String> {
+        self.provider_for(self.selected)
+    }
+
+    pub fn current_model_options_for(&self, row: usize) -> Vec<String> {
+        let mut out = vec!["(heredado)".to_string()];
+        if let Some(provider) = self.provider_for(row) {
+            if let Some(options) = self.models_by_provider.get(row) {
+                if let Some((_, models)) = options.iter().find(|(id, _)| id == &provider) {
+                    out.extend(models.iter().cloned());
+                }
+            }
+        }
+        out
+    }
+
+    pub fn current_model_options(&self) -> Vec<String> {
+        self.current_model_options_for(self.selected)
+    }
+
+    pub fn model_is_dropdown_mode_for(&self, row: usize) -> bool {
+        self.current_model_options_for(row).len() > 1
+    }
+
+    pub fn model_is_dropdown_mode(&self) -> bool {
+        self.model_is_dropdown_mode_for(self.selected)
+    }
+
+    /// The chosen model for a row: the dropdown slot when there is one, else
+    /// the free text. `None` means "no preference" (inherited).
+    pub fn selected_model_for(&self, row: usize) -> Option<String> {
+        if self.model_is_dropdown_mode_for(row) {
+            let options = self.current_model_options_for(row);
+            let model = options.get(self.model_index[row])?;
+            if model == "(heredado)" {
+                None
+            } else {
+                Some(model.clone())
+            }
+        } else {
+            let text = self.model_text[row].trim();
+            if text.is_empty() {
+                None
+            } else {
+                Some(text.to_string())
+            }
+        }
+    }
+
+    /// The chosen model for the highlighted row.
+    pub fn selected_model(&self) -> Option<String> {
+        self.selected_model_for(self.selected)
+    }
+
+    /// What the model cell of a row displays: the picked value, or a dash when
+    /// the row inherits.
+    pub fn model_cell(&self, row: usize) -> String {
+        if self.provider_index[row] == 0 {
+            return "—".to_string();
+        }
+        if self.model_is_dropdown_mode_for(row) {
+            self.current_model_options_for(row)
+                .get(self.model_index[row])
+                .cloned()
+                .unwrap_or_else(|| "—".to_string())
+        } else if self.model_text[row].trim().is_empty() {
+            "—".to_string()
+        } else {
+            self.model_text[row].trim().to_string()
         }
     }
 }
@@ -3029,6 +3224,110 @@ pub fn render_agent_new_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
             .style(Style::default().fg(theme.fg_dim)),
         chunks[9],
     );
+}
+
+pub fn render_task_models_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
+    let area = centered_rect(64, 40, f.area());
+    app.modal_rendered_area = Some(area);
+
+    let modal = match app.modal.as_mut() {
+        Some(AppModal::TaskModels(m)) => m,
+        _ => return,
+    };
+
+    f.render_widget(Clear, area);
+
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .title(" Modelos por tarea ")
+        .border_style(Style::default().fg(theme.primary));
+    f.render_widget(block, area);
+
+    let inner = area.inner(ratatui::layout::Margin {
+        vertical: 1,
+        horizontal: 2,
+    });
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1), // Header (mode-dependent)
+            Constraint::Length(1), // Gap
+            Constraint::Length(3), // Título
+            Constraint::Length(3), // Filtro web
+            Constraint::Length(3), // Visión
+            Constraint::Length(1), // Gap
+            Constraint::Length(1), // Footnote (mode-dependent)
+            Constraint::Length(1), // Key hints
+            Constraint::Length(2), // Error
+        ])
+        .split(inner);
+
+    f.render_widget(
+        Paragraph::new(modal.header.as_str()).style(Style::default().fg(theme.fg_dim)),
+        chunks[0],
+    );
+
+    fn row_label(slot: crate::tui::task_models::TaskSlot) -> &'static str {
+        match slot {
+            crate::tui::task_models::TaskSlot::Title => "Título",
+            crate::tui::task_models::TaskSlot::WebFilter => "Filtro web",
+            crate::tui::task_models::TaskSlot::Vision => "Visión",
+        }
+    }
+
+    for (i, slot) in modal.rows.iter().enumerate() {
+        let selected = i == modal.selected;
+        let style = if selected {
+            Style::default()
+                .fg(theme.primary)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.fg)
+        };
+        let marker = if selected { "> " } else { "  " };
+        let provider = modal
+            .provider_options
+            .get(i)
+            .and_then(|options| options.get(modal.provider_index[i]))
+            .cloned()
+            .unwrap_or_else(|| "(heredado)".to_string());
+        let model = modal.model_cell(i);
+        let text = format!(
+            "{}{:<12} {:<16} {}",
+            marker,
+            row_label(*slot),
+            provider,
+            model,
+        );
+        f.render_widget(Paragraph::new(text).style(style), chunks[2 + i]);
+    }
+
+    // The header and footnote are the only mode-dependent strings: server mode
+    // asks Aura, direct mode edits what this TUI dials itself.
+    let footnote = if modal.is_server {
+        "(heredado) = lo que decida Aura"
+    } else {
+        "(heredado) = el modelo principal"
+    };
+    f.render_widget(
+        Paragraph::new(footnote).style(Style::default().fg(theme.fg_dim)),
+        chunks[6],
+    );
+
+    f.render_widget(
+        Paragraph::new("↑↓ tarea   ←→ cambiar   ⏎ modelo   ⌫ limpiar   esc salir")
+            .style(Style::default().fg(theme.fg_dim)),
+        chunks[7],
+    );
+
+    if let Some(err) = modal.error.clone() {
+        f.render_widget(
+            Paragraph::new(err).style(Style::default().fg(theme.error)),
+            chunks[8],
+        );
+    }
 }
 
 pub fn render_agent_delete_confirm_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
