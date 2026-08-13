@@ -74,6 +74,7 @@ These extras are additive. Prefer local tools for all file and workspace operati
                 }),
                 workspace: None,
                 ui: None,
+                workloads: None,
             }
         };
         Ok((path, config))

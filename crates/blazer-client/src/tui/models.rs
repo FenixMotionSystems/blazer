@@ -83,6 +83,40 @@ pub struct BlazerClientToml {
     pub connection: Option<BlazerClientTomlConnection>,
     pub workspace: Option<BlazerClientTomlWorkspace>,
     pub ui: Option<BlazerClientTomlUi>,
+    /// Absent on every config written before this feature; absent means unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workloads: Option<BlazerClientTomlWorkloads>,
+}
+
+/// `[workloads]` — which model this TUI asks for, per task.
+///
+/// Split by connection mode because a provider id is only meaningful inside
+/// its own catalog: `"local"` names a server-side provider, `"lmstudio"` a
+/// direct-catalog entry. One shared table would silently point at nothing the
+/// first time the user switched modes. Both live in this one file because
+/// `[connection]` already holds both modes' settings together — a second file
+/// would express the same idea by a contradicting rule.
+///
+/// Keys are task names (`"title"`, `"vision"`, `"web_filter"`). Deliberately
+/// stringly-typed: `web_filter` becomes a `Workload` variant only when the
+/// deep-research work lands, and a preference file must tolerate a key it does
+/// not recognise rather than refuse to load.
+#[derive(Default, Clone, Serialize, Deserialize)]
+pub struct BlazerClientTomlWorkloads {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub server: BTreeMap<String, TaskModelPref>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub direct: BTreeMap<String, TaskModelPref>,
+}
+
+/// One task's preference. Either half may be absent — a provider with no model
+/// is an incomplete entry, which resolves to "unset" rather than to a guess.
+#[derive(Default, Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TaskModelPref {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 /// `[ui]` preferences (lang, theme). Unknown keys (mouse, max_scroll_lines,
@@ -614,6 +648,85 @@ max_context_tokens = 262144
 "#;
         let parsed: super::BlazerClientToml = toml::from_str(toml).expect("legacy config must load");
         assert!(parsed.connection.is_some());
+    }
+
+    #[test]
+    fn workloads_parse_per_mode_and_survive_a_round_trip() {
+        // The two modes are separate because a provider id is only meaningful in
+        // its own catalog: "local" is a server-side provider, "lmstudio" is a
+        // direct-catalog entry. Sharing one table would break on every mode switch.
+        let toml_text = r#"
+[connection]
+mode = "server"
+
+[workloads.server.title]
+provider = "local"
+model = "qwen3.6-4b"
+
+[workloads.direct.vision]
+provider = "lmstudio"
+model = "qwen3-vl"
+"#;
+        let parsed: super::BlazerClientToml = toml::from_str(toml_text).unwrap();
+        let workloads = parsed.workloads.clone().expect("workloads table");
+        assert_eq!(
+            workloads.server.get("title").and_then(|p| p.model.clone()),
+            Some("qwen3.6-4b".to_string())
+        );
+        assert_eq!(
+            workloads.direct.get("vision").and_then(|p| p.provider.clone()),
+            Some("lmstudio".to_string())
+        );
+        // Server mode must not see the direct entry, and vice versa.
+        assert!(workloads.server.get("vision").is_none());
+        assert!(workloads.direct.get("title").is_none());
+
+        let rendered = toml::to_string_pretty(&parsed).unwrap();
+        let reparsed: super::BlazerClientToml = toml::from_str(&rendered).unwrap();
+        assert_eq!(reparsed.workloads.unwrap().server.get("title").unwrap().model.as_deref(), Some("qwen3.6-4b"));
+    }
+
+    #[test]
+    fn a_config_with_no_workloads_table_still_parses() {
+        // Every existing install is this case. Absent means "unset", which means
+        // today's behaviour — not an error and not a default to argue with.
+        let parsed: super::BlazerClientToml = toml::from_str("[connection]\nmode = \"direct\"\n").unwrap();
+        assert!(parsed.workloads.is_none());
+    }
+
+    #[test]
+    fn an_empty_workloads_table_is_not_written_back_out() {
+        // Saving must not litter every user's config with empty scaffolding the
+        // first time they open an unrelated setting.
+        let parsed: super::BlazerClientToml = toml::from_str("[connection]\nmode = \"direct\"\n").unwrap();
+        let rendered = toml::to_string_pretty(&parsed).unwrap();
+        assert!(!rendered.contains("workloads"), "rendered:\n{rendered}");
+    }
+
+    #[test]
+    fn an_unknown_task_name_does_not_stop_the_config_loading() {
+        // This is a preference file. A key from a newer build, or a typo, must
+        // cost the user a preference — never their TUI. Unknown keys are carried
+        // as data and simply never resolved (no TaskSlot matches them).
+        let toml_text = r#"
+[workloads.server.title]
+model = "qwen3.6-4b"
+
+[workloads.server.telepathy]
+model = "nope"
+"#;
+        let parsed: super::BlazerClientToml = toml::from_str(toml_text).unwrap();
+        let workloads = parsed.workloads.expect("workloads table");
+        assert_eq!(workloads.server.get("title").unwrap().model.as_deref(), Some("qwen3.6-4b"));
+        assert!(workloads.server.contains_key("telepathy"));
+    }
+
+    #[test]
+    fn a_malformed_entry_is_a_load_error_the_caller_can_swallow_not_a_panic() {
+        // `load_client_toml_for_write` already surfaces parse failures as Err.
+        // What must never happen is a panic on the way in.
+        let toml_text = "[workloads.server.title]\nmodel = 42\n";
+        assert!(toml::from_str::<super::BlazerClientToml>(toml_text).is_err());
     }
 
     #[test]
