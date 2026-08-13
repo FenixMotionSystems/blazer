@@ -50,6 +50,7 @@ mod app_sync_modal;
 mod app_theme;
 mod app_tool_approval;
 mod app_undo_redo;
+mod task_models;
 pub mod chrome;
 mod clipboard;
 mod config_paths;
