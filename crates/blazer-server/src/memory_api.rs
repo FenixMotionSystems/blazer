@@ -43,18 +43,13 @@ fn scope_dir_in(
         "workspace" => Ok(workspace_memory_dir(base_dir)),
         "platform" => Ok(platform_memory_dir(base_dir, platform)),
         "global" => Ok(global_memory_dir(base_dir)),
-        // `project:<slug>` — where the agent's own memory tool writes.
-        //
-        // Not `projects/<slug>/memory/`, which is what this API used to look at
-        // and what `project_memory_dir` still returns. The tool's project scope
-        // resolves to the project ROOT (memory.rs: "Project → <project_root>/",
-        // the directory the AGENTS.md/CLAUDE.md loader scans), so everything an
-        // agent ever saved to a project landed one level above where this
-        // endpoint was looking. The panel was not showing stale data — it was
-        // reading an empty directory, every time, by construction.
+        // `project:<slug>` — one project's own memory, beside its assets and
+        // `.blazer/` rather than loose in the project root. This endpoint always
+        // read `<project>/memory/`; what changed is that the agent's memory tool
+        // now writes there too, so the two finally name the same directory.
         other => match other.strip_prefix("project:") {
             Some(slug) if crate::sync::is_safe_slug(slug) => {
-                Ok(base_dir.join("projects").join(slug))
+                Ok(base_dir.join("projects").join(slug).join("memory"))
             }
             _ => Err(StatusCode::NOT_FOUND),
         },
@@ -306,14 +301,13 @@ mod tests {
 
     #[test]
     fn a_project_scope_resolves_to_the_root_the_agent_writes_to() {
-        // memory.rs maps the tool's project scope to <project_root>/, NOT to
-        // <project_root>/memory. Pointing this endpoint at the latter is why a
-        // project's memory was invisible: the directory it read was empty by
-        // construction, so the panel was correct and useless at the same time.
+        // Both sides name the same directory now: the tool writes here (see
+        // memory.rs local_scope_dir) and this endpoint reads it. They disagreed
+        // by exactly one level, which is why a project's memory was invisible.
         let base = std::path::Path::new("/tmp/blazer-memtest");
         assert_eq!(
             scope_dir_in(base, "web", "project:power-amp-1-5kw").unwrap(),
-            std::path::Path::new("/tmp/blazer-memtest/projects/power-amp-1-5kw")
+            std::path::Path::new("/tmp/blazer-memtest/projects/power-amp-1-5kw/memory")
         );
     }
 

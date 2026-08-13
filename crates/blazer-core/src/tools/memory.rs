@@ -147,13 +147,23 @@ pub fn remote_memory_from_manifest(manifest: Option<&str>) -> Option<RemoteMemor
     Some(RemoteMemory { base_url, scopes })
 }
 
-/// Return the directory the loader (`crates/blazer-common/src/agentsmd.rs`)
-/// reads from for a given local scope.
+/// Where the memory TOOL reads and writes for a given local scope.
 ///
-/// Conventions (see `load_all_memory_files_from`):
-///   * User    → `~/.blazer/`        (loader scans AGENTS.md / CLAUDE.md there)
-///   * Project → `<project_root>/`   (loader scans AGENTS.md / CLAUDE.md there)
+///   * User    → `~/.blazer/`
+///   * Project → `<project_root>/memory/`
 ///   * Local   → `<project_root>/.blazer/`
+///
+/// Project memory used to be the project root itself. It is a subdirectory now,
+/// for two reasons. Saved memories sat loose among the project's own files, next
+/// to `AGENTS.md` and `assets/` and `.blazer/`, with nothing marking them as a
+/// separate kind of thing; and the server's memory API reads
+/// `<project_root>/memory/`, so everything an agent saved to a project was
+/// invisible from the UI — the panel read an empty directory every time.
+///
+/// This does NOT move where instruction files are found. The loader in
+/// `blazer-common/src/agentsmd.rs` computes its own project root and scans it
+/// for `AGENTS.md`/`CLAUDE.md` directly; it never calls this function. Those
+/// stay at the root, which is their convention, and saved memory moves below.
 fn local_scope_dir(scope: &str, project_root: Option<&Path>) -> Result<PathBuf> {
     match scope {
         "user" => {
@@ -164,7 +174,7 @@ fn local_scope_dir(scope: &str, project_root: Option<&Path>) -> Result<PathBuf> 
             Ok(home.join(".blazer"))
         }
         "project" => project_root
-            .map(|root| root.to_path_buf())
+            .map(|root| root.join("memory"))
             .ok_or_else(|| anyhow::anyhow!("project memory dir not available: no project_root")),
         "local" => project_root
             .map(|root| root.join(".blazer"))
@@ -906,8 +916,16 @@ mod tests {
             .await
             .expect("memory_save project should succeed");
 
-        let written = project_root.join("conventions.md");
+        // Under `memory/`, not loose in the project root. Saved memories belong
+        // beside the project's other machinery, and the server's memory API
+        // reads exactly this path — while it was the root, everything an agent
+        // saved to a project was invisible from the UI.
+        let written = project_root.join("memory").join("conventions.md");
         assert!(written.is_file(), "expected {}", written.display());
+        assert!(
+            !project_root.join("conventions.md").exists(),
+            "project memory must not be written loose in the project root"
+        );
         let body = fs::read_to_string(&written).unwrap();
         assert!(body.contains("Use tabs."));
         assert!(msg.contains("[project]"));
@@ -1086,5 +1104,42 @@ mod tests {
     fn is_remote_scope_returns_none_without_remote() {
         assert!(!is_remote_scope("workspace", &None));
         assert!(!is_remote_scope("global", &None));
+    }
+}
+#[cfg(test)]
+mod project_scope_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn project_memory_lives_in_its_own_subdirectory() {
+        // Not the project root. Saved memories belong beside the project's other
+        // machinery — assets/, .blazer/ — rather than loose among its files, and
+        // the server's memory API reads exactly this path.
+        let root = Path::new("/tmp/p/projects/amp");
+        assert_eq!(
+            local_scope_dir("project", Some(root)).unwrap(),
+            root.join("memory")
+        );
+    }
+
+    #[test]
+    fn local_scope_is_unchanged_and_still_distinct_from_project() {
+        // `.blazer/` is a different scope with a different meaning; moving
+        // project memory must not have collapsed the two.
+        let root = Path::new("/tmp/p/projects/amp");
+        assert_eq!(
+            local_scope_dir("local", Some(root)).unwrap(),
+            root.join(".blazer")
+        );
+        assert_ne!(
+            local_scope_dir("local", Some(root)).unwrap(),
+            local_scope_dir("project", Some(root)).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_project_scope_without_a_project_is_an_error_not_a_guess() {
+        assert!(local_scope_dir("project", None).is_err());
     }
 }
