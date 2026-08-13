@@ -80,6 +80,42 @@ pub fn resolve_task_binding(
     Some(WorkloadBinding::Direct { endpoint, auth, model: model.to_string() })
 }
 
+/// The JSON body for `POST /api/backend/title`. The `model` key is omitted
+/// entirely when nothing was chosen — a server predating this feature ignores
+/// unknown keys, but omitting is still the honest wire shape for "no opinion".
+pub fn title_request_body(message: &str, binding: Option<&WorkloadBinding>) -> serde_json::Value {
+    let mut body = serde_json::json!({ "message": message });
+    if let Some(model) = binding.map(WorkloadBinding::model) {
+        body["model"] = serde_json::Value::String(model.to_string());
+    }
+    body
+}
+
+impl super::App {
+    /// This TUI's chosen model for `slot`, resolved against the current mode.
+    /// `None` means "no preference" — callers must fall back to exactly what
+    /// they did before this feature existed. Associated rather than taking
+    /// `&self`: the title/metadata paths run in spawned tasks without an
+    /// `App` in scope, and resolution reads config, not instance state.
+    pub(super) fn task_binding(slot: TaskSlot) -> Option<WorkloadBinding> {
+        let (_, config) = Self::load_client_toml_for_write().ok()?;
+        let cwd = std::env::current_dir().ok();
+        let catalog = blazer_common::llm::load_direct_provider_catalog(cwd.as_deref());
+        resolve_task_binding(
+            config.workloads.as_ref(),
+            slot,
+            &Self::resolved_connection_mode(),
+            &Self::resolved_server_url(),
+            Self::server_api_token().as_deref(),
+            |id| {
+                catalog.iter().find(|entry| entry.id == id).map(|entry| {
+                    (entry.base_url.clone(), entry.api_key.clone())
+                })
+            },
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,5 +262,26 @@ mod tests {
             assert_eq!(TaskSlot::from_str(slot.as_str()), Some(slot));
         }
         assert_eq!(TaskSlot::from_str("compaction"), None);
+    }
+
+    #[test]
+    fn a_title_request_body_carries_the_model_only_when_one_was_chosen() {
+        // Sending `"model": null` would be harmless but noisy; sending nothing is
+        // what every server before this change expects.
+        let plain = title_request_body("hola", None);
+        assert_eq!(plain, serde_json::json!({ "message": "hola" }));
+
+        let chosen = title_request_body(
+            "hola",
+            Some(&WorkloadBinding::Server {
+                ip: "http://server:8181".into(),
+                auth: None,
+                model: "qwen3.6-4b".into(),
+            }),
+        );
+        assert_eq!(
+            chosen,
+            serde_json::json!({ "message": "hola", "model": "qwen3.6-4b" })
+        );
     }
 }

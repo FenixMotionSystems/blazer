@@ -1,4 +1,5 @@
 use super::*;
+use super::task_models::TaskSlot;
 
 impl App {
     pub(super) fn normalize_mode_value(mode: &str) -> String {
@@ -284,9 +285,14 @@ impl App {
         // Confirmed live in ~/.blazer/tui.log 2026-06-29: a session sat in
         // "skip: already inflight" for 6 minutes straight after exactly this drop.
         let routing_id = self.active_session_id.clone().unwrap_or_default();
+        // The metadata call names the title model when one was chosen; computed
+        // before the spawn so nothing borrows `self` inside the async block.
+        let requested_model = Self::task_binding(TaskSlot::Title)
+            .map(|binding| binding.model().to_string());
 
         tokio::spawn(async move {
-            let backend_result = Self::backend_complete(system, prompt, 512).await;
+            let backend_result =
+                Self::backend_complete(system, prompt, 512, requested_model).await;
             match &backend_result {
                 Ok(value) => {
                     tracing::warn!(target: "blazer::naming", session_id = %session_id, len = value.len(), "backend_complete OK")

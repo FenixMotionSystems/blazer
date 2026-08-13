@@ -1,10 +1,19 @@
 use super::*;
+use super::task_models::{title_request_body, TaskSlot};
+use blazer_common::workload::WorkloadBinding;
+
+/// Title-generation prompt for direct mode — the server-side route has its own
+/// full prompt (OPENCODE_TITLE_PROMPT), but the direct branch dials the chosen
+/// endpoint itself, so it needs a self-contained one with the same core rules
+/// (one line, short, same language as the user message).
+const DIRECT_TITLE_PROMPT: &str = "/no_think You are a title generator. Output ONLY a thread title: one line, ≤50 characters, in the same language as the user message. Nothing else.";
 
 impl App {
     pub(super) async fn backend_complete(
         system: String,
         prompt: String,
         max_tokens: u32,
+        requested_model: Option<String>,
     ) -> std::result::Result<String, String> {
         match Self::resolved_connection_mode().as_str() {
             "server" => {
@@ -16,12 +25,17 @@ impl App {
                     .timeout(std::time::Duration::from_secs(45))
                     .build()
                     .map_err(|error| error.to_string())?;
-                let body = serde_json::json!({
+                let mut body = serde_json::json!({
                     "system": system,
                     "prompt": prompt,
                     "maxTokens": max_tokens,
                     "temperature": 0.2,
                 });
+                // Only the metadata call names a model — compaction passes
+                // `None` and stays on the server's active route (spec §8).
+                if let Some(model) = requested_model {
+                    body["model"] = serde_json::Value::String(model);
+                }
                 // /api/backend/complete is behind the API-token middleware; this
                 // path builds its own client (for the 45s timeout) so it must add
                 // the bearer token itself or it 401s once BLAZER_API_TOKEN is set
@@ -66,6 +80,7 @@ impl App {
     }
 
     pub(super) async fn backend_title(message: String) -> std::result::Result<String, String> {
+        let binding = Self::task_binding(TaskSlot::Title);
         match Self::resolved_connection_mode().as_str() {
             "server" => {
                 let base = Self::server_http_base_url(&Self::resolved_server_url());
@@ -73,7 +88,7 @@ impl App {
                     .timeout(std::time::Duration::from_secs(45))
                     .build()
                     .map_err(|error| error.to_string())?;
-                let body = serde_json::json!({ "message": message });
+                let body = title_request_body(&message, binding.as_ref());
                 let url = format!("{}/api/backend/title", base);
                 let response =
                     backend_post_with_retry(&client, &url, &body, Self::server_api_token()).await?;
@@ -85,7 +100,43 @@ impl App {
                     .map(|s| s.to_string())
                     .ok_or_else(|| "missing title in response".to_string())
             }
-            _ => Err("title route requires server mode".to_string()),
+            _ => {
+                // A direct-mode preference dials the chosen endpoint itself;
+                // without one, the title route stays server-only as before.
+                let Some(WorkloadBinding::Direct { endpoint, auth, model }) = binding else {
+                    return Err("title route requires server mode".to_string());
+                };
+                let config = ProviderConfig {
+                    base_url: endpoint,
+                    api_key: auth,
+                    model_name: Some(model),
+                    ..ProviderConfig::default()
+                };
+                let provider = create_provider(config);
+                let input = ChatInput {
+                    system: DIRECT_TITLE_PROMPT.to_string(),
+                    messages: vec![LlmChatMessage::text(
+                        "user",
+                        truncate_inline(&message, 500),
+                    )],
+                    ..Default::default()
+                };
+                let cancel = CancellationToken::new();
+                let mut rx = provider.stream_completion(input, cancel);
+                let mut content = String::new();
+                while let Some(event) = rx.recv().await {
+                    match event {
+                        StreamEvent::Token { content: chunk } => content.push_str(&chunk),
+                        StreamEvent::Done { .. } => break,
+                        StreamEvent::Error { message } => return Err(message),
+                        // Text protocol here — title generation never requests native tool calls.
+                        StreamEvent::ToolCalls(_) => {}
+                    }
+                }
+                let candidate = content.lines().next().unwrap_or("").trim().to_string();
+                blazer_core::sanitize_session_title(&candidate)
+                    .ok_or_else(|| "title rejected by sanitizer".to_string())
+            }
         }
     }
 
@@ -139,6 +190,7 @@ impl App {
             COMPACTION_PROMPT.to_string(),
             prompt,
             COMPACTION_RESPONSE_MAX_TOKENS,
+            None,
         )
         .await?;
         // Strip <think>...</think> blocks — local models include reasoning traces.
@@ -472,7 +524,9 @@ mod compaction_retry_tests {
 
 #[cfg(test)]
 mod compaction_token_counter_tests {
-    use super::*;
+use super::*;
+use super::task_models::{title_request_body, TaskSlot};
+use blazer_common::workload::WorkloadBinding;
 
     fn msg(role: MessageRole, content: &str) -> ChatMessage {
         ChatMessage {
