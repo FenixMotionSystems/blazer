@@ -64,6 +64,8 @@ pub(super) fn slash_command_is_ui_only(command: &str) -> bool {
             | "/p"
             | "/agents"
             | "/ag"
+            | "/models"
+            | "/mods"
             | "/matrix"
             | "/mx"
     )
@@ -1296,8 +1298,8 @@ mod routing_tests {
         // `/provider` sat "En cola" instead of opening its picker. Pure-UI
         // commands must execute immediately while the agent works.
         for cmd in [
-            "/provider", "/p", "/model", "/lm", "/agents", "/ag", "/help", "/h", "/mode", "/m",
-            "/effort", "/e", "/clear", "/c", "/sessions", "/ls",
+            "/provider", "/p", "/model", "/lm", "/agents", "/ag", "/models", "/mods",
+            "/help", "/h", "/mode", "/m", "/effort", "/e", "/clear", "/c", "/sessions", "/ls",
         ] {
             assert!(slash_command_is_ui_only(cmd), "{cmd} must be UI-only");
         }

@@ -679,6 +679,8 @@ where
                                             if !app.close_help_detail() {
                                                 app.modal = None;
                                             }
+                                        } else if app.handle_task_models_key(key) {
+                                            // TaskModels Esc: save and close.
                                         } else {
                                             app.close_modal();
                                         }
@@ -873,6 +875,9 @@ where
                                 }
                                 (KeyCode::Enter, KeyModifiers::NONE) => {
                                     if app.modal.is_some() && app.startup_complete {
+                                        if app.handle_task_models_key(key) {
+                                            continue;
+                                        }
                                         if let Some(AppModal::ImagePreview(ref path)) = app.modal.clone() {
                                             open_image_externally(path);
                                             continue;
@@ -1127,6 +1132,10 @@ where
                                             app.agent_new_type_char(c);
                                             continue;
                                         }
+                                        if matches!(app.modal.as_ref(), Some(AppModal::TaskModels(_))) {
+                                            app.task_models_type_char(c);
+                                            continue;
+                                        }
                                         // Sync modal: P/p = Push, U/u = Pull, Space = toggle
                                         // session selection on the Sessions screen. Any other
                                         // printable char types into the "nuevo" slug name field
@@ -1270,6 +1279,9 @@ where
                                     word_delete_left(&mut app);
                                 }
                                 (KeyCode::Backspace, _) => {
+                                    if app.handle_task_models_key(key) {
+                                        continue;
+                                    }
                                     if app.provider_custom_backspace() {
                                         continue;
                                     }
@@ -1459,6 +1471,9 @@ where
                                     app.set_input_cursor(new_cursor, true);
                                 }
                                 (KeyCode::Left, KeyModifiers::NONE) => {
+                                    if app.handle_task_models_key(key) {
+                                        continue;
+                                    }
                                     if app.provider_custom_cycle_option(-1) {
                                         continue;
                                     }
@@ -1705,6 +1720,9 @@ where
                                     app.set_input_cursor(new_cursor, true);
                                 }
                                 (KeyCode::Right, KeyModifiers::NONE) => {
+                                    if app.handle_task_models_key(key) {
+                                        continue;
+                                    }
                                     if app.provider_custom_cycle_option(1) {
                                         continue;
                                     }
@@ -1749,6 +1767,9 @@ where
                                     );
                                 }
                                 (KeyCode::Up, _) => {
+                                    if app.handle_task_models_key(key) {
+                                        continue;
+                                    }
                                     if app.move_swarm_spawn_cursor(-1) {
                                         continue;
                                     } else if app.move_model_picker_selection(-1) {
@@ -1849,6 +1870,9 @@ where
                                     }
                                 }
                                 (KeyCode::Down, _) => {
+                                    if app.handle_task_models_key(key) {
+                                        continue;
+                                    }
                                     if app.move_swarm_spawn_cursor(1) {
                                         continue;
                                     } else if app.move_model_picker_selection(1) {

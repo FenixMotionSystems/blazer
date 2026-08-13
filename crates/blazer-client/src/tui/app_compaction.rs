@@ -525,8 +525,6 @@ mod compaction_retry_tests {
 #[cfg(test)]
 mod compaction_token_counter_tests {
 use super::*;
-use super::task_models::{title_request_body, TaskSlot};
-use blazer_common::workload::WorkloadBinding;
 
     fn msg(role: MessageRole, content: &str) -> ChatMessage {
         ChatMessage {

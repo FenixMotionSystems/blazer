@@ -2,7 +2,7 @@
 //! current connection mode. See
 //! `docs/specs/2026-08-13-tui-per-task-models-design.md`.
 
-use super::models::{BlazerClientTomlWorkloads, TaskModelPref};
+use super::models::BlazerClientTomlWorkloads;
 use blazer_common::llm::DirectProviderCatalogEntry;
 use blazer_common::workload::WorkloadBinding;
 
@@ -195,6 +195,7 @@ impl super::App {
 
 #[cfg(test)]
 mod tests {
+    use super::super::models::TaskModelPref;
     use super::*;
     use std::collections::BTreeMap;
 

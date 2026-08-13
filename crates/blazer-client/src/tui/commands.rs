@@ -938,6 +938,9 @@ impl App {
                     self.push_system_message(error);
                 }
             }
+            "/models" | "/mods" => {
+                self.open_task_models_modal();
+            }
             "/agents" | "/ag" => match (parts.get(1).copied(), parts.get(2).copied()) {
                 (Some("new"), _) => {
                     self.open_agents_list();
