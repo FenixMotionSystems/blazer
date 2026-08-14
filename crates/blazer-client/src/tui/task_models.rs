@@ -31,6 +31,10 @@ impl TaskSlot {
         }
     }
 
+    // Only the round-trip tests exercise this today; the config keys are read
+    // by `as_str`. It is the inverse of `as_str` and will be needed the moment
+    // anything resolves a key back to a slot.
+    #[allow(dead_code)]
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(value: &str) -> Option<TaskSlot> {
         TaskSlot::ALL.into_iter().find(|slot| slot.as_str() == value)

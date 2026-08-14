@@ -108,6 +108,7 @@ use text_utils::{
     agent_message_kind, delete_range, next_char_boundary, next_word_boundary, prev_char_boundary,
     previous_word_boundary,
 };
+use task_models::TaskSlot;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_util::sync::CancellationToken;
 use unic_langid::LanguageIdentifier;
@@ -1232,6 +1233,7 @@ impl App {
             .filter(|url| !url.trim().is_empty());
 
         let session_store_dir = Self::sessions_dir_for_workspace(&workspace_dir);
+        let vision_configured = Self::task_binding(TaskSlot::Vision).is_some();
         let local_host_manifest = build_local_host_manifest(
             &workspace_dir,
             &global_memory_dir,
@@ -1239,6 +1241,7 @@ impl App {
             &session_id,
             &pending_images,
             native_vision_supported,
+            vision_configured,
         );
         let workspace_root = session_store_dir
             .parent()
@@ -1323,6 +1326,24 @@ impl App {
             )))
             .with_hook(LspDiagnosticsHook::new(lsp_hook_dir, 3, 3000))
             .with_hook(Arc::new(user_hooks));
+        // A model that cannot see delegates to a vision helper: when the
+        // vision row resolves, install the runtime so the builder's
+        // `filter_image_analysis_tool` gate (helper configured + model blind)
+        // can expose image_analysis at all.
+        if let Some(binding) = Self::task_binding(TaskSlot::Vision) {
+            let mut config = ProviderConfig {
+                base_url: binding.resolve_endpoint(blazer_common::workload::Workload::Vision),
+                api_key: binding.auth().map(str::to_string),
+                model_name: Some(binding.model().to_string()),
+                ..ProviderConfig::default()
+            };
+            config.vision_supported = true;
+            builder = builder.image_analysis_runtime(blazer_core::tools::image::ImageAnalysisRuntime {
+                provider: create_provider(config),
+                provider_label: binding.model().to_string(),
+                model_name: Some(binding.model().to_string()),
+            });
+        }
         if let Some(url) = server_tool_base_url {
             builder = builder.tool_runtime_hint(format!(
                 "Current local TUI workspace/project root: {}. Treat this as the default directory for file, bash, git, memory, and sub-agent work unless the user explicitly gives another path. When connected in server mode, web_search and web_fetch execute on the remote blazer-server runtime at {}. Other tools continue using the local runtime unless a tool description says otherwise.",
@@ -1476,6 +1497,18 @@ fn word_delete_left(app: &mut App) {
 /// content when the configured provider can see images. Keep image_analysis out
 /// of the advertised tool inventory so the model does not waste a turn looking
 /// for a redundant vision helper.
+/// Whether the local manifest should advertise `image_analysis`.
+///
+/// This file used to withhold it unconditionally, on the reasoning that the
+/// TUI sends images as native content when the provider can see them, so a
+/// separate helper would only cost the model a wasted turn. That reasoning is
+/// right for a model that sees and wrong for one that does not — where the
+/// helper is the only path to understanding the image at all. Same two inputs
+/// the agent builder already gates on (`filter_image_analysis_tool`).
+fn should_advertise_image_analysis(vision_configured: bool, native_vision_supported: bool) -> bool {
+    vision_configured && !native_vision_supported
+}
+
 fn build_local_host_manifest(
     workspace_dir: &std::path::Path,
     global_memory_dir: &std::path::Path,
@@ -1483,6 +1516,7 @@ fn build_local_host_manifest(
     session_id: &str,
     pending_images: &[blazer_common::llm::ImageAttachment],
     native_vision_supported: bool,
+    vision_configured: bool,
 ) -> String {
     let workspace_memory = blazer_core::blazer_workspaces_dir()
         .join(blazer_core::workspace_id_from_path(workspace_dir))
@@ -1509,13 +1543,17 @@ fn build_local_host_manifest(
             })
         })
         .collect::<Vec<_>>();
+    let advertise_image_analysis = should_advertise_image_analysis(vision_configured, native_vision_supported);
     let available_tools = ToolType::all()
         .iter()
         .filter(|tool| {
-            !matches!(
-                tool,
-                ToolType::ImageAnalysis | ToolType::Canvas | ToolType::CanvasEdit
-            )
+            // The vision helper is advertised only when it is both configured
+            // AND needed — a model that sees natively needs no helper (and a
+            // helper that is not configured must not be offered).
+            if **tool == ToolType::ImageAnalysis {
+                return advertise_image_analysis;
+            }
+            !matches!(tool, ToolType::Canvas | ToolType::CanvasEdit)
         })
         .map(|tool| {
             serde_json::json!({
@@ -1536,7 +1574,11 @@ fn build_local_host_manifest(
             "workload": "coding",
             "projectRoot": workspace_dir.display().to_string(),
             "availableTopics": ["summary", "runtime", "workspace", "storage", "attachments", "tools", "memory", "multimodal", "policy", "git", "mcp"],
-            "callForDetails": "Call host_capabilities(topic) with one of: workspace, storage, attachments, tools, memory, multimodal, policy, git, mcp. Current-turn image attachments are delivered directly to native vision models; image_analysis is not advertised in the TUI."
+            "callForDetails": if advertise_image_analysis {
+                "Call host_capabilities(topic) with one of: workspace, storage, attachments, tools, memory, multimodal, policy, git, mcp. Current-turn image attachments are delivered directly to native vision models; image_analysis is advertised because the main model cannot see natively."
+            } else {
+                "Call host_capabilities(topic) with one of: workspace, storage, attachments, tools, memory, multimodal, policy, git, mcp. Current-turn image attachments are delivered directly to native vision models."
+            }
         },
         "runtime": {
             "executionMode": "local",
@@ -1578,7 +1620,7 @@ fn build_local_host_manifest(
             },
             "notes": [
                 if native_vision_supported {
-                    "Current-turn images are already visible to the model as native image content. Do not call image_analysis for them."
+                    "Current-turn images are already visible to the model as native image content. Do not call the vision helper for them."
                 } else {
                     "The current provider is not marked vision-capable, so image attachments are displayed in the TUI but not sent as native image content."
                 },
@@ -1588,7 +1630,11 @@ fn build_local_host_manifest(
         "tools": {
             "available": available_tools,
             "notes": [
-                "image_analysis is intentionally not exposed in the TUI when native image input is the expected path.",
+                if advertise_image_analysis {
+                    "image_analysis is advertised because a vision helper is configured and the main model cannot see natively."
+                } else {
+                    "Vision helper tools are not exposed in the TUI when native image input is the expected path or no vision helper is configured."
+                },
                 "Use host_capabilities('multimodal') or host_capabilities('attachments') for image-delivery details."
             ]
         },
@@ -1601,10 +1647,14 @@ fn build_local_host_manifest(
         "multimodal": {
             "nativeVisionInput": native_vision_supported,
             "imageInput": native_vision_supported,
-            "imageAnalysisTool": false,
+            "imageAnalysisTool": advertise_image_analysis,
             "notes": [
                 "When nativeVisionInput is true, attached images are in the prompt as image content blocks.",
-                "The separate image_analysis tool is disabled for this local TUI turn to avoid redundant tool calls."
+                if advertise_image_analysis {
+                    "The image_analysis tool is available for images the main model cannot see natively."
+                } else {
+                    "The separate vision helper tool is disabled for this local TUI turn to avoid redundant tool calls."
+                }
             ]
         },
         "policy": {
@@ -2293,6 +2343,59 @@ mod swarm_panel_visibility_tests {
 
 #[cfg(test)]
 mod memory_manifest_tests {
+    fn build_local_host_manifest_for_test(
+        vision_configured: bool,
+        native_vision: bool,
+    ) -> String {
+        super::build_local_host_manifest(
+            std::path::Path::new("/tmp/workspace"),
+            std::path::Path::new("/tmp/global_memory"),
+            std::path::Path::new("/tmp/sessions"),
+            "session-123",
+            &[],
+            native_vision,
+            vision_configured,
+        )
+    }
+
+    #[test]
+    fn image_analysis_is_advertised_only_when_it_is_both_configured_and_needed() {
+        // Three of four cases withhold it. The one that advertises is the whole
+        // point of the feature: a model that cannot see, plus a helper that can.
+        assert!(!super::should_advertise_image_analysis(false, false), "no helper, no native vision: nothing to offer");
+        assert!(!super::should_advertise_image_analysis(false, true), "native vision, no helper");
+        assert!(!super::should_advertise_image_analysis(true, true), "native vision makes the helper redundant");
+        assert!(super::should_advertise_image_analysis(true, false), "helper configured and the model cannot see");
+    }
+
+    #[test]
+    fn the_manifest_lists_image_analysis_only_in_that_one_case() {
+        // The plan's raw `contains("image_analysis")` check cannot work: the
+        // render_pdf_pages tool's description (from blazer-core) mentions the
+        // helper by name, so the string appears even when the tool is not
+        // offered. What the spec's gate (§6.2/§7) actually requires is that
+        // image_analysis is ADVERTISED — present in the tool inventory — only
+        // in that one case.
+        fn advertised_ids(manifest: &str) -> Vec<String> {
+            let v: serde_json::Value = serde_json::from_str(manifest).unwrap();
+            v["tools"]["available"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|entry| entry["id"].as_str().map(str::to_string))
+                .collect()
+        }
+        let advertised = advertised_ids(&build_local_host_manifest_for_test(true, false));
+        assert!(advertised.iter().any(|id| id == "image_analysis"));
+        for (configured, native) in [(false, false), (false, true), (true, true)] {
+            let ids = advertised_ids(&build_local_host_manifest_for_test(configured, native));
+            assert!(
+                !ids.iter().any(|id| id == "image_analysis"),
+                "configured={configured} native={native} must not advertise image_analysis"
+            );
+        }
+    }
+
     #[test]
     fn build_local_host_manifest_json_has_memory_and_attachments_sections() {
         let manifest = super::build_local_host_manifest(
@@ -2304,6 +2407,7 @@ mod memory_manifest_tests {
                 "/tmp/screen.png",
             )],
             true,
+            false,
         );
         let v: serde_json::Value = serde_json::from_str(&manifest).unwrap();
         assert!(v.get("memory").is_some());
