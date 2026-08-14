@@ -103,14 +103,14 @@ impl App {
             _ => {
                 // A direct-mode preference dials the chosen endpoint itself;
                 // without one, the title route stays server-only as before.
-                let Some(WorkloadBinding::Direct { endpoint, auth, model }) = binding else {
+                //
+                // Through `task_provider_config` rather than assembled here: the
+                // catalog's config carries the provider KIND and the
+                // namespace-resolved key, and a hand-built one carries neither —
+                // which sent OpenAI-shaped requests to Anthropic endpoints and no
+                // key at all to every `api_key_env` provider.
+                let Some(config) = Self::task_provider_config(TaskSlot::Title) else {
                     return Err("title route requires server mode".to_string());
-                };
-                let config = ProviderConfig {
-                    base_url: endpoint,
-                    api_key: auth,
-                    model_name: Some(model),
-                    ..ProviderConfig::default()
                 };
                 let provider = create_provider(config);
                 let input = ChatInput {

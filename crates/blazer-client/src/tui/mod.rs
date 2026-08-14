@@ -1330,18 +1330,19 @@ impl App {
         // vision row resolves, install the runtime so the builder's
         // `filter_image_analysis_tool` gate (helper configured + model blind)
         // can expose image_analysis at all.
-        if let Some(binding) = Self::task_binding(TaskSlot::Vision) {
-            let mut config = ProviderConfig {
-                base_url: binding.resolve_endpoint(blazer_common::workload::Workload::Vision),
-                api_key: binding.auth().map(str::to_string),
-                model_name: Some(binding.model().to_string()),
-                ..ProviderConfig::default()
-            };
+        // Everything awkward — the provider kind, the namespace-resolved key,
+        // and the fact that `/api/vision` does not exist so server mode has to
+        // go through the relay — lives in `task_provider_config`. Assembling it
+        // here is what pointed this at a route nothing serves.
+        if let Some(mut config) = Self::task_provider_config(TaskSlot::Vision) {
+            // The helper is chosen precisely because it can see; say so, rather
+            // than inheriting whatever the catalog guessed for the main model.
             config.vision_supported = true;
+            let model_name = config.model_name.clone();
             builder = builder.image_analysis_runtime(blazer_core::tools::image::ImageAnalysisRuntime {
                 provider: create_provider(config),
-                provider_label: binding.model().to_string(),
-                model_name: Some(binding.model().to_string()),
+                provider_label: model_name.clone().unwrap_or_else(|| "vision".to_string()),
+                model_name,
             });
         }
         if let Some(url) = server_tool_base_url {

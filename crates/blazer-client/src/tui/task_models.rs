@@ -3,7 +3,7 @@
 //! `docs/specs/2026-08-13-tui-per-task-models-design.md`.
 
 use super::models::BlazerClientTomlWorkloads;
-use blazer_common::llm::DirectProviderCatalogEntry;
+use blazer_common::llm::{DirectProviderCatalogEntry, ProviderConfig};
 use blazer_common::workload::WorkloadBinding;
 
 /// A task this TUI asks a model for.
@@ -172,6 +172,34 @@ pub fn task_model_options(
     (providers, models_by_provider)
 }
 
+/// The provider config for asking the SERVER for one specific model.
+///
+/// `server_base` must be the server ROOT. `OpenAiCompatClient::chat_completions_url`
+/// appends `/v1/chat/completions` to whatever `base_url` holds (or just
+/// `/chat/completions` when it already ends in `/v1`), so a full path here is
+/// emitted twice and every request 404s.
+///
+/// This is the relay for every task except the title, which has its own route
+/// carrying a `model` field. In particular it is the path for VISION: the
+/// canonical `Workload::Vision.server_path()` is `/api/vision` and **no such
+/// route exists** — nothing in blazer-server mounts it. A vision call is an
+/// ordinary chat completion carrying an image block, and the relay already
+/// resolves a bare model name to whichever provider serves it.
+fn relay_provider_config(
+    server_base: &str,
+    provider: blazer_common::llm::ProviderKind,
+    auth: Option<String>,
+    model: String,
+) -> ProviderConfig {
+    ProviderConfig {
+        provider,
+        base_url: server_base.trim_end_matches('/').to_string(),
+        api_key: auth,
+        model_name: Some(model),
+        ..ProviderConfig::default()
+    }
+}
+
 impl super::App {
     /// This TUI's chosen model for `slot`, resolved against the current mode.
     /// `None` means "no preference" — callers must fall back to exactly what
@@ -180,8 +208,13 @@ impl super::App {
     /// `App` in scope, and resolution reads config, not instance state.
     pub(super) fn task_binding(slot: TaskSlot) -> Option<WorkloadBinding> {
         let (_, config) = Self::load_client_toml_for_write().ok()?;
-        let cwd = std::env::current_dir().ok();
-        let catalog = blazer_common::llm::load_direct_provider_catalog(cwd.as_deref());
+        // `direct_provider_catalog()`, NOT the raw `load_direct_provider_catalog`.
+        // The raw catalog describes what COULD be configured — presets and
+        // models.dev entries the user never set up — and its `api_key` is empty
+        // for every provider that keys from `api_key_env`, which is most of the
+        // remote ones. The App helper filters to providers.json and resolves the
+        // key namespace-aware, which is the host's job by design.
+        let catalog = Self::direct_provider_catalog();
         resolve_task_binding(
             config.workloads.as_ref(),
             slot,
@@ -189,11 +222,55 @@ impl super::App {
             &Self::resolved_server_url(),
             Self::server_api_token().as_deref(),
             |id| {
-                catalog.iter().find(|entry| entry.id == id).map(|entry| {
-                    (entry.base_url.clone(), entry.api_key.clone())
-                })
+                catalog
+                    .get(id)
+                    .map(|config| (config.base_url.clone(), config.api_key.clone()))
             },
         )
+    }
+
+    /// A ready-to-use provider config for `slot` — for the call sites that must
+    /// build a client (the direct-mode title, the vision helper) rather than
+    /// just name a model for the server to resolve.
+    ///
+    /// Two things here are easy to get wrong and are the reason this is not
+    /// assembled at the call sites:
+    ///
+    /// * **Direct mode clones the catalog's config** instead of building one
+    ///   from an endpoint and a key. That carries the provider KIND along —
+    ///   assembling by hand leaves every provider on the OpenAI shape, so an
+    ///   Anthropic endpoint receives a request it cannot parse — and it carries
+    ///   the namespace-resolved key, which `entry.api_key` does not hold for
+    ///   any `api_key_env` provider.
+    /// * **Server mode points at the relay root**, not at a workload path.
+    ///   `Workload::Vision.server_path()` is `/api/vision` and that route does
+    ///   not exist — nothing in blazer-server mounts it. A vision call is an
+    ///   ordinary chat completion carrying an image block, and the relay already
+    ///   resolves a bare model name to whichever provider serves it. It must be
+    ///   the ROOT: `chat_completions_url()` appends `/v1/chat/completions` to
+    ///   whatever it is given, so handing it a full path doubles the suffix.
+    pub(super) fn task_provider_config(slot: TaskSlot) -> Option<ProviderConfig> {
+        match Self::task_binding(slot)? {
+            WorkloadBinding::Server { auth, model, .. } => Some(relay_provider_config(
+                &Self::server_http_base_url(&Self::resolved_server_url()),
+                Self::resolved_provider_kind(),
+                auth,
+                model,
+            )),
+            WorkloadBinding::Direct { model, .. } => {
+                let (_, config) = Self::load_client_toml_for_write().ok()?;
+                let provider_id = config
+                    .workloads
+                    .as_ref()?
+                    .direct
+                    .get(slot.as_str())?
+                    .provider
+                    .clone()?;
+                let mut resolved = Self::direct_provider_catalog().get(&provider_id)?.clone();
+                resolved.model_name = Some(model);
+                Some(resolved)
+            }
+        }
     }
 }
 
@@ -336,6 +413,38 @@ mod tests {
             no_direct_providers,
         )
         .is_none());
+    }
+
+    #[test]
+    fn the_relay_config_points_at_the_server_root_not_at_a_workload_path() {
+        // The bug this guards: building the config from
+        // `resolve_endpoint(Workload::Vision)` gave `{server}/api/vision`, and
+        // no such route exists — nothing in blazer-server mounts it, so every
+        // image_analysis call in server mode 404'd. Using the LLM path instead
+        // is equally wrong here, because `chat_completions_url()` appends the
+        // suffix itself and would emit it twice.
+        let config = relay_provider_config(
+            "http://server:8181",
+            blazer_common::llm::ProviderKind::OpenAiCompat,
+            Some("tok".into()),
+            "qwen3-vl".into(),
+        );
+        assert_eq!(config.base_url, "http://server:8181");
+        assert!(!config.base_url.contains("chat/completions"));
+        assert!(!config.base_url.contains("/api/vision"));
+        assert_eq!(config.model_name.as_deref(), Some("qwen3-vl"));
+        assert_eq!(config.api_key.as_deref(), Some("tok"));
+    }
+
+    #[test]
+    fn a_trailing_slash_on_the_server_url_does_not_become_a_double_slash() {
+        let config = relay_provider_config(
+            "http://server:8181/",
+            blazer_common::llm::ProviderKind::OpenAiCompat,
+            None,
+            "m".into(),
+        );
+        assert_eq!(config.base_url, "http://server:8181");
     }
 
     #[test]
