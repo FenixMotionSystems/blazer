@@ -51,6 +51,32 @@ pub fn run_dir(sessions_dir: &Path, session_id: &str, run_id: &str) -> PathBuf {
     run_root(sessions_dir, session_id).join(run_id)
 }
 
+/// The run dir for ids that came from a CLIENT, or `None` when either is unsafe
+/// to put in a path.
+///
+/// `is_safe_session_id` documents that callers handling external ids must gate
+/// on it before building paths, and the remote tool handler was joining the
+/// request's `session_id` and `research_run` straight onto the sessions root
+/// without doing so. Validating inside the constructor rather than at the call
+/// site is the difference between a rule someone has to remember and one they
+/// cannot skip.
+///
+/// Rejects rather than sanitises: silently rewriting `../../etc` into something
+/// safe would hand back a path the caller never asked for, and a request with a
+/// traversing id is not a request worth guessing at.
+pub fn run_dir_for_client_ids(
+    sessions_dir: &Path,
+    session_id: &str,
+    run_id: &str,
+) -> Option<PathBuf> {
+    if !blazer_core::session::is_safe_session_id(session_id)
+        || !blazer_core::session::is_safe_session_id(run_id)
+    {
+        return None;
+    }
+    Some(run_dir(sessions_dir, session_id, run_id))
+}
+
 /// Web cache dir for non-research server-side fetches (Zone A).
 pub fn web_cache_dir(sessions_dir: &Path, session_id: &str) -> PathBuf {
     sessions_dir.join(session_id).join("web_cache")
@@ -113,6 +139,41 @@ pub fn append_log(dir: &Path, entry: &serde_json::Value) {
         use std::io::Write;
         let _ = file.write_all(line.as_bytes());
     }
+}
+
+/// Build one raw-log entry for a web tool call.
+///
+/// The log is the run's living reference: the curator compacts from it at
+/// snapshot time and the final curation writes the report from it, because by
+/// then the context has been compacted several times and no longer holds the
+/// findings. So it has to carry **what was found**, not a description of it.
+///
+/// It used to store `output_chars` — a character count — which meant the
+/// curator was compacting source names and tallies rather than evidence, and
+/// the report was a summary of a summary. The `goal` rides along because the
+/// curator needs to know what the search was *for*, and errors are recorded in
+/// full: a failed search is a finding too ("no public source for this"), and it
+/// is the signal the gap check needs to tell a hole worth chasing from one that
+/// more searching cannot close.
+pub fn web_log_entry(
+    tool: &str,
+    args: Option<&serde_json::Value>,
+    goal: Option<&str>,
+    output: &str,
+    success: bool,
+) -> serde_json::Value {
+    let mut entry = serde_json::json!({
+        "tool": tool,
+        "success": success,
+        "output": output,
+    });
+    if let Some(args) = args {
+        entry["args"] = args.clone();
+    }
+    if let Some(goal) = goal.map(str::trim).filter(|g| !g.is_empty()) {
+        entry["goal"] = serde_json::Value::String(goal.to_string());
+    }
+    entry
 }
 
 /// Specialist prompts — static, version-controlled (Phase 3 may surface them
@@ -803,6 +864,72 @@ pub fn save_settings_store(store: &ResearchSettingsStoreFile) -> std::io::Result
 mod tests {
     use super::*;
     use toml::from_str;
+
+    #[test]
+    fn a_traversing_client_id_gets_no_path_at_all() {
+        // These two ids arrive in the remote-tool request body, and were being
+        // joined onto the sessions root unvalidated. `..` escapes it.
+        let root = Path::new("/tmp/blazer-sessions");
+        assert!(run_dir_for_client_ids(root, "../../etc", "run-1").is_none());
+        assert!(run_dir_for_client_ids(root, "s1", "../../../etc/passwd").is_none());
+        assert!(run_dir_for_client_ids(root, "s1/nested", "run-1").is_none());
+        assert!(run_dir_for_client_ids(root, "", "run-1").is_none());
+    }
+
+    #[test]
+    fn ordinary_ids_still_resolve() {
+        let root = Path::new("/tmp/blazer-sessions");
+        assert_eq!(
+            run_dir_for_client_ids(root, "s1", "run-20260816-01"),
+            Some(run_dir(root, "s1", "run-20260816-01"))
+        );
+    }
+
+    #[test]
+    fn the_raw_log_keeps_what_was_found_not_how_much_of_it() {
+        // The curator and the final curation both read this file rather than the
+        // context, which by then has been compacted several times. A character
+        // count tells them nothing, and that is what was stored: `output_chars`.
+        let entry = web_log_entry(
+            "web_search",
+            Some(&serde_json::json!({"query": "clase D bridge"})),
+            Some("find the bridge topology"),
+            "Result 1: half-bridge vs full-bridge, efficiency at 400W…",
+            true,
+        );
+        let output = entry["output"].as_str().expect("the output is text");
+        assert!(
+            output.contains("half-bridge"),
+            "the finding itself must be in the log: {output}"
+        );
+        assert_eq!(entry["goal"], "find the bridge topology");
+        assert_eq!(entry["args"]["query"], "clase D bridge");
+        assert!(
+            entry.get("output_chars").is_none(),
+            "a count is not evidence"
+        );
+    }
+
+    #[test]
+    fn a_failed_search_records_the_error_because_that_is_a_finding_too() {
+        // "No public source for this" is exactly what the gap check needs to
+        // tell a hole worth chasing from one more searching cannot close.
+        let entry = web_log_entry(
+            "web_fetch",
+            None,
+            None,
+            "HTTP 403 from example.com — paywalled",
+            false,
+        );
+        assert_eq!(entry["success"], false);
+        assert!(entry["output"].as_str().unwrap().contains("403"));
+    }
+
+    #[test]
+    fn an_absent_goal_is_omitted_rather_than_written_empty() {
+        let entry = web_log_entry("web_search", None, Some("   "), "out", true);
+        assert!(entry.get("goal").is_none());
+    }
 
     fn temp_root() -> PathBuf {
         std::env::temp_dir().join(format!("blazer-research-test-{}", uuid::Uuid::new_v4()))

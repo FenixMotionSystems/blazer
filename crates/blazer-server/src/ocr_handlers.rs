@@ -1225,7 +1225,21 @@ pub(crate) async fn remote_tool_execute_handler(
     let research_ctx = match (&request.session_id, &request.research_run) {
         (Some(session_id), Some(run_id)) => {
             let root = crate::sessions_dir_for_surface(&state.config, Some(ClientSurface::Web));
-            let dir = crate::research::run_dir(&root, session_id, run_id);
+            // Both ids come from the request body. Unsafe ones get no path.
+            let Some(dir) = crate::research::run_dir_for_client_ids(&root, session_id, run_id)
+            else {
+                tracing::warn!(
+                    session_id, run_id, "unsafe research ids in request; refusing to build a path"
+                );
+                return (
+                    StatusCode::BAD_REQUEST,
+                    axum::Json(RemoteToolExecuteResponse {
+                        success: false,
+                        output: String::new(),
+                        error: Some("invalid session or research run id".to_string()),
+                    }),
+                );
+            };
             if dir.is_dir() {
                 Some((session_id.clone(), run_id.clone(), dir))
             } else {
@@ -1277,9 +1291,34 @@ pub(crate) async fn remote_tool_execute_handler(
 
     // The run's raw log: web tool I/O is the research traffic. Snapshot the
     // args before they move into the executor.
-    let search_log_args = (tool_type == ToolType::WebSearch && research_ctx.is_some())
-        .then(|| request.args.get("query").or(request.args.get("queries")).cloned())
+    // Both web tools are logged, not just search: a fetched page is evidence,
+    // and the curator reads this file rather than the context.
+    let is_web_tool = matches!(tool_type, ToolType::WebSearch | ToolType::WebFetch);
+    let search_log_args = (is_web_tool && research_ctx.is_some())
+        .then(|| {
+            request
+                .args
+                .get("query")
+                .or(request.args.get("queries"))
+                .or(request.args.get("url"))
+                .or(request.args.get("urls"))
+                .cloned()
+        })
         .flatten();
+    let search_log_goal = (is_web_tool && research_ctx.is_some())
+        .then(|| {
+            request
+                .args
+                .get("goal")
+                .and_then(|g| g.as_str())
+                .map(str::to_string)
+        })
+        .flatten();
+    let log_tool_name = if tool_type == ToolType::WebFetch {
+        "web_fetch"
+    } else {
+        "web_search"
+    };
 
     match executor.execute(tool_type, request.args).await {
         Ok(result) => {
@@ -1288,12 +1327,13 @@ pub(crate) async fn remote_tool_execute_handler(
             {
                 crate::research::append_log(
                     run_dir,
-                    &serde_json::json!({
-                        "tool": "web_search",
-                        "args": args,
-                        "success": result.success,
-                        "output_chars": result.output.chars().count(),
-                    }),
+                    &crate::research::web_log_entry(
+                        log_tool_name,
+                        Some(args),
+                        search_log_goal.as_deref(),
+                        &result.output,
+                        result.success,
+                    ),
                 );
             }
             (
