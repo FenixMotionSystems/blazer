@@ -524,6 +524,16 @@ pub(crate) fn blazer_tmp_path() -> anyhow::Result<PathBuf> {
 }
 
 /// Clean up temp files in ~/.blazer/tmp older than 7 days.
+///
+/// Descends one level, because not everything writing here writes flat:
+/// direct-mode `web_fetch` spills whole pages into `tmp/web_fetch/`, and a
+/// sweep that only looked at the top level never touched them. The retention
+/// that path documents — "the existing 7-day sweep, no new code" — did not
+/// exist for it; the files accumulated forever.
+///
+/// One level, not a full walk: everything here is written by Blazer itself in a
+/// known shape, and an unbounded recursive delete under a path derived from
+/// `$HOME` is a much worse thing to get wrong than a stale file.
 pub fn cleanup_old_tmp_files() {
     crate::tools::task_registry::global_registry().evict_completed(3600);
 
@@ -532,13 +542,29 @@ pub fn cleanup_old_tmp_files() {
     };
     let tmp = home.join(".blazer").join("tmp");
     let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(7 * 24 * 3600);
+    sweep_dir_older_than(&tmp, cutoff);
     if let Ok(entries) = std::fs::read_dir(&tmp) {
         for entry in entries.flatten() {
-            if let Ok(meta) = entry.metadata() {
-                if meta.modified().map(|t| t < cutoff).unwrap_or(false) {
-                    let _ = std::fs::remove_file(entry.path());
-                }
+            if entry.metadata().map(|m| m.is_dir()).unwrap_or(false) {
+                sweep_dir_older_than(&entry.path(), cutoff);
             }
+        }
+    }
+}
+
+/// Delete the FILES directly inside `dir` older than `cutoff`. Subdirectories
+/// are left alone — the caller decides how deep to go.
+fn sweep_dir_older_than(dir: &std::path::Path, cutoff: std::time::SystemTime) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else { continue };
+        if meta.is_dir() {
+            continue;
+        }
+        if meta.modified().map(|t| t < cutoff).unwrap_or(false) {
+            let _ = std::fs::remove_file(entry.path());
         }
     }
 }
@@ -656,6 +682,43 @@ impl PersistentShell {
 mod tests {
     use super::*;
     use blazer_common::tools::{BashConfig, BashPermission};
+
+    #[test]
+    fn the_sweep_reaches_files_one_level_down() {
+        // Direct-mode web_fetch writes whole pages into tmp/web_fetch/. The
+        // sweep only read the top level, so the retention that path claims to
+        // rely on did not exist for it and the pages piled up forever.
+        let root = tempfile::tempdir().unwrap();
+        let nested = root.path().join("web_fetch");
+        std::fs::create_dir_all(&nested).unwrap();
+
+        let old_top = root.path().join("old.txt");
+        let old_nested = nested.join("page.md");
+        let fresh_nested = nested.join("today.md");
+        for path in [&old_top, &old_nested, &fresh_nested] {
+            std::fs::write(path, "x").unwrap();
+        }
+
+        // Only the two "old" files are backdated past the cutoff.
+        let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(7 * 24 * 3600);
+        let stale = std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 24 * 3600);
+        for path in [&old_top, &old_nested] {
+            let file = std::fs::File::options().write(true).open(path).unwrap();
+            file.set_modified(stale).unwrap();
+        }
+
+        sweep_dir_older_than(root.path(), cutoff);
+        for entry in std::fs::read_dir(root.path()).unwrap().flatten() {
+            if entry.metadata().map(|m| m.is_dir()).unwrap_or(false) {
+                sweep_dir_older_than(&entry.path(), cutoff);
+            }
+        }
+
+        assert!(!old_top.exists(), "a stale file at the top level goes");
+        assert!(!old_nested.exists(), "and so does one a level down");
+        assert!(fresh_nested.exists(), "a recent file stays, wherever it is");
+        assert!(nested.is_dir(), "the directory itself is never removed");
+    }
 
     #[tokio::test]
     async fn bash_args_deserializes_all_fields() {
