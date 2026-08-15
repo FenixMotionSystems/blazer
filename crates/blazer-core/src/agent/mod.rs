@@ -1989,6 +1989,9 @@ impl Agent {
                 }
                 // Text protocol here — compaction never requests native tool calls.
                 StreamEvent::ToolCalls(_) => {}
+                // One-shot call: the summary is the product, and there is no
+                // next turn to replay reasoning into.
+                StreamEvent::Reasoning(_) => {}
             }
         }
 
@@ -3429,6 +3432,8 @@ impl Agent {
                 }
                 // Text protocol here — the oracle never requests native tool calls.
                 blazer_common::llm::StreamEvent::ToolCalls(_) => {}
+                // One-shot call: no next turn, nothing to preserve it for.
+                blazer_common::llm::StreamEvent::Reasoning(_) => {}
             }
         }
 

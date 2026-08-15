@@ -71,6 +71,9 @@ These extras are additive. Prefer local tools for all file and workspace operati
                     sync_slug: None,
                     model_context_sizes: BTreeMap::new(),
                     model_output_tokens: BTreeMap::new(),
+                    preserve_reasoning: current
+                        .as_ref()
+                        .and_then(|cfg| cfg.preserve_reasoning),
                 }),
                 workspace: None,
                 ui: None,

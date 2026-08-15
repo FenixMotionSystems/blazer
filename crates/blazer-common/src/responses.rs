@@ -72,22 +72,33 @@ impl OpenAiResponsesClient {
     /// Conversation turns as Responses input items. Assistant turns use
     /// `output_text`, everything else `input_text` — the API rejects the wrong
     /// one for the role.
-    fn build_input(input: &ChatInput) -> Vec<Value> {
-        input
-            .messages
-            .iter()
-            .map(|message| {
-                let content_type = if message.role == "assistant" {
-                    "output_text"
-                } else {
-                    "input_text"
-                };
-                json!({
-                    "role": message.role,
-                    "content": [{"type": content_type, "text": message.content}],
-                })
-            })
-            .collect()
+    ///
+    /// `preserve_reasoning` gates the round-trip: when on, a prior assistant
+    /// turn's encrypted reasoning items are appended AFTER the output_text item
+    /// they belong to, VERBATIM. They are opaque — parsing them to re-serialize
+    /// is how they stop decrypting on the other side. When off, the items do
+    /// not travel: each one is prompt tokens, and the toggle governs cost.
+    fn build_input(input: &ChatInput, preserve_reasoning: bool) -> Vec<Value> {
+        let mut items = Vec::new();
+        for message in &input.messages {
+            let content_type = if message.role == "assistant" {
+                "output_text"
+            } else {
+                "input_text"
+            };
+            items.push(json!({
+                "role": message.role,
+                "content": [{"type": content_type, "text": message.content}],
+            }));
+            if preserve_reasoning {
+                if let Some(crate::llm::ReasoningTrace::Encrypted { items: encrypted }) =
+                    message.reasoning_trace.as_ref()
+                {
+                    items.extend(encrypted.iter().cloned());
+                }
+            }
+        }
+        items
     }
 
     /// Tools in the Responses shape: flat, not wrapped in `{type: "function",
@@ -153,6 +164,7 @@ impl LlmProvider for OpenAiResponsesClient {
         let url = self.responses_url();
         let http = self.http.clone();
         let api_key = self.config.api_key.clone().unwrap_or_default();
+        let preserve_reasoning = self.config.preserve_reasoning;
         // Raw passthrough layers (see llm::merge_extra_body).
         let input_extra_body = input.extra_body.clone();
         let config_extra_body = self.config.extra_body.clone();
@@ -170,7 +182,7 @@ impl LlmProvider for OpenAiResponsesClient {
             let start = Instant::now();
             let mut body = json!({
                 "model": model,
-                "input": Self::build_input(&input),
+                "input": Self::build_input(&input, preserve_reasoning),
                 "stream": true,
                 // Blazer keeps the transcript itself; letting the server also
                 // retain it would fork the source of truth and leave data behind
@@ -199,6 +211,10 @@ impl LlmProvider for OpenAiResponsesClient {
                         "effort": level,
                         "summary": "auto",
                     });
+                    // Without this ask the reasoning items never arrive, and
+                    // with `store: false` they are the ONLY way reasoning
+                    // survives a turn — so the round-trip depends on it.
+                    body["include"] = json!(["reasoning.encrypted_content"]);
                 }
                 _ => {
                     body["temperature"] = json!(temperature);
@@ -245,6 +261,11 @@ impl LlmProvider for OpenAiResponsesClient {
             let mut byte_carry: Vec<u8> = Vec::new();
             let mut reasoning_open = false;
             let mut calls: BTreeMap<u64, PendingCall> = BTreeMap::new();
+            // Reasoning items exactly as the API sent them, for the round-trip.
+            // Opaque on purpose: `encrypted_content` is server-side encrypted,
+            // and any rewrite breaks it. Each item is kept whole — type, id,
+            // summary, content, everything.
+            let mut encrypted_items: Vec<Value> = Vec::new();
             let mut tok_pred = 0usize;
             let mut tok_eval = 0usize;
             let mut finish_reason: Option<String> = None;
@@ -320,6 +341,17 @@ impl LlmProvider for OpenAiResponsesClient {
                                                 }
                                             }
                                         }
+                                        // Reasoning items are captured whole for
+                                        // replay, never read into a typed shape.
+                                        if item
+                                            .and_then(|i| i.get("type"))
+                                            .and_then(Value::as_str)
+                                            == Some("reasoning")
+                                        {
+                                            if let Some(item) = item.cloned() {
+                                                encrypted_items.push(item);
+                                            }
+                                        }
                                     }
                                     "response.function_call_arguments.delta" => {
                                         let index = event
@@ -386,6 +418,16 @@ impl LlmProvider for OpenAiResponsesClient {
                     .send(StreamEvent::Token {
                         content: "</think>".into(),
                     })
+                    .await;
+            }
+
+            // The reasoning items lead the replay: the agent stores them on the
+            // assistant message and the next request hands them back.
+            if !encrypted_items.is_empty() {
+                let _ = tx
+                    .send(StreamEvent::Reasoning(crate::llm::ReasoningTrace::Encrypted {
+                        items: encrypted_items,
+                    }))
                     .await;
             }
 

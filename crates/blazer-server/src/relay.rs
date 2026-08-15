@@ -70,6 +70,12 @@ pub(crate) struct OpenAiChatRequest {
 struct OpenAiChatMessage {
     role: String,
     content: Option<OpenAiContent>,
+    /// Prior-turn reasoning sent back by a Chat Completions client (the
+    /// OpenAI-compatible name for the field the provider emitted). Ignored by
+    /// clients that never set it; lifted into the upstream request by
+    /// `split_messages`.
+    #[serde(default)]
+    reasoning_content: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -163,11 +169,17 @@ pub async fn relay_chat_completions(
                 return None;
             }
 
-            let payload = match sse_payload_for_event(rx.recv().await, &mut had_tool_calls) {
-                SsePayload::Chunk(chunk) => chunk,
-                SsePayload::Terminal(chunk) => {
-                    finished = true;
-                    chunk
+            let payload = loop {
+                // `Skip` means "this event puts nothing on the wire" — draw the
+                // next one rather than emitting an empty frame or ending the
+                // stream, either of which the client would notice.
+                match sse_payload_for_event(rx.recv().await, &mut had_tool_calls) {
+                    SsePayload::Skip => continue,
+                    SsePayload::Chunk(chunk) => break chunk,
+                    SsePayload::Terminal(chunk) => {
+                        finished = true;
+                        break chunk;
+                    }
                 }
             };
 
@@ -395,6 +407,10 @@ fn native_call_to_openai_tool_call(call: &blazer_common::llm::NativeToolCall) ->
 enum SsePayload {
     Chunk(String),
     Terminal(String),
+    /// Nothing goes on the wire for this event. An empty chunk is NOT the same
+    /// thing — clients count frames, and a delta carrying no content is a
+    /// visible artefact rather than silence.
+    Skip,
 }
 
 /// Map one provider stream event to its SSE chunk. `had_tool_calls` flips the
@@ -412,6 +428,20 @@ fn sse_payload_for_event(event: Option<StreamEvent>, had_tool_calls: &mut bool) 
             });
             SsePayload::Chunk(format!("data: {chunk}\n\n"))
         }
+        // No reasoning goes out on this wire, of any variant.
+        //
+        // Not because it is unwanted, but because it is already there: the
+        // upstream client renders plain reasoning into `<think>` tokens as it
+        // accumulates the trace, and those tokens are forwarded above as
+        // `delta.content`. Adding a `reasoning_content` delta would deliver the
+        // same text twice, and a client reading both — the TUI in server mode
+        // uses this very same OpenAI-compatible client — re-wraps the second
+        // copy in `<think>` and renders the thinking twice, nested.
+        //
+        // Signed and Encrypted traces stay off for a different reason: they
+        // cannot be expressed as Chat Completions text at all, and flattening
+        // a signature is what invalidates it.
+        Some(StreamEvent::Reasoning(_)) => SsePayload::Skip,
         Some(StreamEvent::ToolCalls(calls)) => {
             *had_tool_calls = true;
             let tool_calls: Vec<serde_json::Value> = calls
@@ -475,11 +505,14 @@ async fn aggregate_completion(mut rx: mpsc::Receiver<StreamEvent>) -> Response {
     let mut tool_calls: Vec<blazer_common::llm::NativeToolCall> = Vec::new();
     let mut prompt_tokens = 0usize;
     let mut completion_tokens = 0usize;
-
     while let Some(event) = rx.recv().await {
         match event {
             StreamEvent::Token { content: chunk } => content.push_str(&chunk),
             StreamEvent::ToolCalls(calls) => tool_calls.extend(calls),
+            // Same rule as the streaming path: no reasoning on this wire,
+            // because plain reasoning is already inside `content` as `<think>`
+            // tokens and a `reasoning_content` field would be its second copy.
+            StreamEvent::Reasoning(_) => {}
             StreamEvent::Done {
                 tokens_predicted,
                 tokens_evaluated,
@@ -654,6 +687,17 @@ fn split_messages(messages: Vec<OpenAiChatMessage>) -> (String, Vec<ChatMessage>
 
     for message in messages {
         let role = message.role;
+        // A prior assistant turn's reasoning, sent back by a Chat Completions
+        // client as `reasoning_content`, rides upstream as a Plain trace on
+        // that same message. It must stay text and stay on the assistant
+        // message it arrived on — the provider reads it from there.
+        let reasoning = message
+            .reasoning_content
+            .filter(|text| !text.trim().is_empty())
+            .map(|text| blazer_common::llm::ReasoningTrace::Plain { text });
+        let lift = |msg: &mut ChatMessage| {
+            msg.reasoning_trace = reasoning.clone();
+        };
         match message.content {
             None => {}
             Some(OpenAiContent::Text(text)) => {
@@ -662,7 +706,9 @@ fn split_messages(messages: Vec<OpenAiChatMessage>) -> (String, Vec<ChatMessage>
                         system_parts.push(text);
                     }
                 } else {
-                    turns.push(ChatMessage::text(role, text));
+                    let mut msg = ChatMessage::text(role, text);
+                    lift(&mut msg);
+                    turns.push(msg);
                 }
             }
             Some(OpenAiContent::Parts(parts)) => {
@@ -698,9 +744,13 @@ fn split_messages(messages: Vec<OpenAiChatMessage>) -> (String, Vec<ChatMessage>
                         system_parts.push(content);
                     }
                 } else if images.is_empty() {
-                    turns.push(ChatMessage::text(role, content));
+                    let mut msg = ChatMessage::text(role, content);
+                    lift(&mut msg);
+                    turns.push(msg);
                 } else {
-                    turns.push(ChatMessage::with_images(role, content, images));
+                    let mut msg = ChatMessage::with_images(role, content, images);
+                    lift(&mut msg);
+                    turns.push(msg);
                 }
             }
         }
@@ -777,6 +827,7 @@ mod tests {
         ) {
             SsePayload::Chunk(c) => c,
             SsePayload::Terminal(_) => panic!("token must be a plain chunk"),
+            SsePayload::Skip => panic!("this event must put something on the wire"),
         };
         assert!(chunk.contains("\"delta\":{\"content\":\"hi\"}"));
         assert!(!had_tool_calls);
@@ -795,6 +846,7 @@ mod tests {
         ) {
             SsePayload::Chunk(c) => c,
             SsePayload::Terminal(_) => panic!("tool calls must be a plain chunk"),
+            SsePayload::Skip => panic!("this event must put something on the wire"),
         };
         let payload: serde_json::Value =
             serde_json::from_str(chunk.trim_start_matches("data:").trim()).unwrap();
@@ -822,6 +874,7 @@ mod tests {
         ) {
             SsePayload::Terminal(c) => c,
             SsePayload::Chunk(_) => panic!("done must be terminal"),
+            SsePayload::Skip => panic!("this event must put something on the wire"),
         };
         assert!(terminal.contains("\"finish_reason\":\"tool_calls\""));
         assert!(terminal.contains("\"prompt_tokens\":42"));
@@ -842,13 +895,107 @@ mod tests {
         ) {
             SsePayload::Terminal(c) => c,
             SsePayload::Chunk(_) => panic!("done must be terminal"),
+            SsePayload::Skip => panic!("this event must put something on the wire"),
         };
         assert!(terminal.contains("\"finish_reason\":\"stop\""));
         // And a closed channel maps to a bare [DONE] marker.
         match sse_payload_for_event(None, &mut had_tool_calls) {
             SsePayload::Terminal(c) => assert_eq!(c, "data: [DONE]\n\n"),
             SsePayload::Chunk(_) => panic!("closed stream must be terminal"),
+            SsePayload::Skip => panic!("this event must put something on the wire"),
         }
+    }
+
+    #[test]
+    fn reasoning_reaches_the_client_by_exactly_one_route() {
+        // The reasoning is ALREADY on its way to the client: the upstream
+        // Chat Completions client wraps it in `<think>` tokens (llm.rs, where
+        // `plain_reasoning` accumulates and `reasoning_open` opens the tag at
+        // the same time), and the relay forwards those as `delta.content`.
+        //
+        // Emitting `delta.reasoning_content` as well sends it twice. A client
+        // of this relay — the TUI in server mode — reads `reasoning_content`
+        // with that same OpenAI-compatible client, which wraps it in `<think>`
+        // again, so the user sees the thinking rendered twice, once nested.
+        //
+        // So the trace stays off this wire. It is not lost; it is already
+        // inline. This test asserts the ONE route, which is what the previous
+        // version of it missed by checking the new delta in isolation.
+        let mut had_tool_calls = false;
+        assert!(
+            matches!(
+                sse_payload_for_event(
+                    Some(StreamEvent::Reasoning(
+                        blazer_common::llm::ReasoningTrace::Plain {
+                            text: "check the cache first".into(),
+                        }
+                    )),
+                    &mut had_tool_calls,
+                ),
+                SsePayload::Skip
+            ),
+            "plain reasoning already travels inline as <think> content; a \
+             reasoning_content delta would be the second copy"
+        );
+    }
+
+    #[test]
+    fn non_plain_reasoning_stays_off_the_relay_wire() {
+        // Signed Anthropic blocks and encrypted Responses items cannot be
+        // expressed as Chat Completions text — flattening them is how the
+        // signature gets dropped. They stay silent here.
+        let mut had_tool_calls = false;
+        match sse_payload_for_event(
+            Some(StreamEvent::Reasoning(blazer_common::llm::ReasoningTrace::Signed {
+                blocks: Vec::new(),
+            })),
+            &mut had_tool_calls,
+        ) {
+            SsePayload::Skip => {}
+            SsePayload::Chunk(c) => panic!("non-plain reasoning must stay silent, got a chunk: {c}"),
+            SsePayload::Terminal(c) => {
+                panic!("non-plain reasoning must stay silent, got a terminal: {c}")
+            }
+        }
+    }
+
+    #[test]
+    fn relay_lifts_reasoning_content_from_incoming_assistant_messages() {
+        // A client that preserved a prior turn's reasoning sends it back as
+        // `reasoning_content`; the relay hands it upstream on that same
+        // message, as a Plain trace, and never touches the text.
+        let (system, turns) = split_messages(vec![
+            OpenAiChatMessage {
+                role: "user".into(),
+                content: Some(OpenAiContent::Text("hi".into())),
+                reasoning_content: None,
+            },
+            OpenAiChatMessage {
+                role: "assistant".into(),
+                content: Some(OpenAiContent::Text("hello".into())),
+                reasoning_content: Some("the plan is to check the cache".into()),
+            },
+        ]);
+        assert_eq!(system, "");
+        assert_eq!(turns.len(), 2);
+        assert_eq!(
+            turns[1].reasoning_trace,
+            Some(blazer_common::llm::ReasoningTrace::Plain {
+                text: "the plan is to check the cache".into()
+            })
+        );
+        assert_eq!(turns[1].content, "hello");
+    }
+
+    #[test]
+    fn relay_without_reasoning_content_builds_untraced_messages() {
+        let (_, turns) = split_messages(vec![OpenAiChatMessage {
+            role: "assistant".into(),
+            content: Some(OpenAiContent::Text("hello".into())),
+            reasoning_content: None,
+        }]);
+        assert_eq!(turns.len(), 1);
+        assert!(turns[0].reasoning_trace.is_none());
     }
 
     #[test]

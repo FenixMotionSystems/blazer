@@ -225,6 +225,14 @@ impl Agent {
                 let mut full_response = String::new();
                 let mut full_thinking = String::new();
                 let mut native_calls: Vec<blazer_common::llm::NativeToolCall> = Vec::new();
+                // This iteration's reasoning, in the shape the provider will
+                // accept back: signed Anthropic blocks, encrypted Responses
+                // items, or Chat Completions reasoning_content. Attached to the
+                // assistant message this iteration produces, so the next
+                // request (and the next iteration of a native tool turn) can
+                // replay it. Per-iteration: each assistant message carries only
+                // the thinking that produced IT.
+                let mut iteration_reasoning: Option<blazer_common::llm::ReasoningTrace> = None;
                 let mut parser = ThinkingParser::new();
                 // Take host_rx so we can poll it for Cancel during streaming.
                 let mut host_rx = self.host_rx.take();
@@ -325,6 +333,13 @@ impl Agent {
                     };
 
                     match event {
+                        // The trace arrives once, just before `Done`. It rides
+                        // on the assistant message this iteration produces, in
+                        // the provider-native shape — signed blocks, encrypted
+                        // items or plain text — never as rendered text.
+                        StreamEvent::Reasoning(trace) => {
+                            iteration_reasoning = Some(trace);
+                        }
                         StreamEvent::Token { content } => {
                             full_response.push_str(&content);
                             for msg in parser.feed(&content) {
@@ -663,13 +678,21 @@ impl Agent {
                 });
                 let mut history_msg = ChatMessage::text("assistant", &canonical_response);
                 history_msg.thinking = thinking_opt;
+                history_msg.reasoning_trace = iteration_reasoning.clone();
                 self.history.push(history_msg);
                 // Native wire tail: the assistant turn carrying its native calls.
+                // The trace rides on BOTH — the canonical history message is
+                // what the next TURN sends, and this tail is what the next
+                // ITERATION of the same turn sends (on Anthropic the thinking
+                // blocks must lead every native assistant message or the API
+                // refuses the request).
                 if native && !effective_native_calls.is_empty() {
-                    self.native_turn_tail.push(ChatMessage::assistant_tool_calls(
+                    let mut tail_msg = ChatMessage::assistant_tool_calls(
                         full_response.clone(),
                         effective_native_calls.clone(),
-                    ));
+                    );
+                    tail_msg.reasoning_trace = iteration_reasoning;
+                    self.native_turn_tail.push(tail_msg);
                 }
 
                 // 4b. Output-limit truncation: a non-empty reply with NO tool
@@ -1978,6 +2001,121 @@ mod native_loop_tests {
         assert_eq!(calls[0].input.messages[0].content, "route this");
     }
 
+    /// A turn whose stream carried reasoning puts the trace on the assistant
+    /// history message, and the NEXT request carries it back to the provider.
+    /// The capture arm is the part of the round-trip that lives here: the
+    /// provider emits the trace, and this loop is the only thing between the
+    /// wire and the history the next request is built from.
+    #[tokio::test]
+    async fn reasoning_trace_is_captured_and_replayed_on_the_next_request() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let trace = blazer_common::llm::ReasoningTrace::Signed {
+            blocks: vec![blazer_common::llm::SignedThinkingBlock {
+                thinking: "the file is probably cached".into(),
+                signature: "sig-bytes-==".into(),
+                redacted_data: None,
+            }],
+        };
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::Token {
+                    content: "checking the cache".into(),
+                },
+                StreamEvent::Reasoning(trace.clone()),
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "cache miss, re-reading".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("reasoning-capture".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+
+        agent
+            .run_with_images("check the cache".into(), vec![])
+            .await
+            .expect("first turn completes");
+        agent
+            .run_with_images("now what?".into(), vec![])
+            .await
+            .expect("second turn completes");
+
+        // History: the assistant turn that carried the reasoning keeps the trace.
+        let in_history = agent
+            .history
+            .iter()
+            .find(|m| m.role == "assistant" && m.content == "checking the cache")
+            .expect("assistant turn in history");
+        assert_eq!(
+            in_history.reasoning_trace.as_ref(),
+            Some(&trace),
+            "the history message must carry the captured trace"
+        );
+
+        // Wire: the next request includes it, on the same assistant message.
+        let inputs = provider.inputs.lock().unwrap();
+        assert_eq!(inputs.len(), 2, "one call per turn");
+        let replayed = inputs[1]
+            .messages
+            .iter()
+            .find(|m| m.role == "assistant" && m.content == "checking the cache")
+            .expect("assistant turn on the second wire");
+        assert_eq!(
+            replayed.reasoning_trace.as_ref(),
+            Some(&trace),
+            "the next request must send the trace back"
+        );
+    }
+
+    /// A turn without reasoning leaves no trace behind — the regression guard.
+    /// (Separate test: `reasoning_trace_is_captured_and_replayed_on_the_next_request`.)
+    #[tokio::test]
+    async fn a_turn_without_reasoning_leaves_the_history_untouched() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: "plain answer".into(),
+            },
+            done(),
+        ]]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("no-reasoning".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+
+        agent
+            .run_with_images("hello".into(), vec![])
+            .await
+            .expect("turn completes");
+
+        let assistant = agent
+            .history
+            .iter()
+            .find(|m| m.role == "assistant")
+            .expect("assistant turn in history");
+        let expected = ChatMessage::text("assistant", "plain answer");
+        assert_eq!(assistant.role, expected.role);
+        assert_eq!(assistant.content, expected.content);
+        assert_eq!(assistant.thinking, expected.thinking);
+        assert_eq!(assistant.reasoning_trace, expected.reasoning_trace);
+        assert_eq!(assistant.images.len(), expected.images.len());
+        assert!(assistant.tool_calls.is_none());
+        assert!(assistant.tool_call_id.is_none());
+    }
+
     /// Native mode end-to-end: the model answers with a native tool call, the
     /// agent runs it through the regular pipeline (ToolRequest/ToolCompleted),
     /// persists the canonical text rendering, and wires the next iteration
@@ -2085,6 +2223,71 @@ mod native_loop_tests {
         assert!(events
             .iter()
             .any(|msg| matches!(msg, AgentMessage::ResponseComplete { .. })));
+    }
+
+    /// In native mode the trace rides on the NATIVE wire tail as well as on
+    /// the canonical history message: the next iteration of the same turn
+    /// sends the tail, and on Anthropic the thinking blocks must lead every
+    /// native assistant message or the API refuses the request. This pins the
+    /// connection between the capture and the wall.
+    #[tokio::test]
+    async fn native_iterations_carry_the_trace_on_the_native_wire_tail() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let trace = blazer_common::llm::ReasoningTrace::Signed {
+            blocks: vec![blazer_common::llm::SignedThinkingBlock {
+                thinking: "need the file contents".into(),
+                signature: "sig-native-==".into(),
+                redacted_data: None,
+            }],
+        };
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::Token {
+                    content: "Reading the file.".into(),
+                },
+                StreamEvent::Reasoning(trace.clone()),
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "call_1".into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": "/tmp/x"}),
+                }]),
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "Done.".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("native-trace".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("agent builds");
+
+        agent
+            .run_with_images("read /tmp/x".into(), vec![])
+            .await
+            .expect("turn completes");
+
+        let inputs = provider.inputs.lock().unwrap();
+        assert_eq!(inputs.len(), 2, "one tool round-trip expected");
+        let assistant = inputs[1]
+            .messages
+            .iter()
+            .find(|m| m.role == "assistant" && m.tool_calls.is_some())
+            .expect("native assistant turn on the second wire");
+        assert_eq!(
+            assistant.reasoning_trace.as_ref(),
+            Some(&trace),
+            "the native tool-call message must carry the trace for replay"
+        );
+        drop(inputs);
     }
 
     /// Native mode with a prose-only answer: no tool calls, turn closes after

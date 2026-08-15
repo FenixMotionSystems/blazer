@@ -252,6 +252,9 @@ pub async fn analyze(
             }
             // Text protocol here — vision analysis never requests native tool calls.
             StreamEvent::ToolCalls(_) => {}
+            // One-shot helper call: the description is the product, and there is
+            // no next turn to replay reasoning into.
+            StreamEvent::Reasoning(_) => {}
         }
     }
 

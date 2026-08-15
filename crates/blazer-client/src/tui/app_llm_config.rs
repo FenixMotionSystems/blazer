@@ -57,6 +57,7 @@ impl App {
             model,
             api_key: Self::resolve_api_key(None, Some("tui"), llm.api_key, llm.api_key_env),
             reasoning_effort,
+            preserve_reasoning: llm.preserve_reasoning,
         })
     }
 
@@ -125,6 +126,7 @@ impl App {
                 provider.api_key_env.clone(),
             ),
             reasoning_effort,
+            preserve_reasoning: provider.preserve_reasoning,
         })
     }
 
@@ -196,6 +198,7 @@ impl App {
                 }),
             ),
             reasoning_effort,
+            preserve_reasoning: connection.preserve_reasoning,
         })
     }
 
@@ -246,6 +249,7 @@ impl App {
                 model: String::new(),
                 api_key: None,
                 reasoning_effort: None,
+                preserve_reasoning: None,
             });
 
             if let Some(ep) = endpoint {
@@ -285,6 +289,7 @@ impl App {
             model,
             api_key: Self::server_api_token(),
             reasoning_effort: None,
+            preserve_reasoning: None,
         })
     }
 

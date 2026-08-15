@@ -1,6 +1,6 @@
 use super::*;
 use super::task_models::{title_request_body, TaskSlot};
-use blazer_common::workload::WorkloadBinding;
+
 
 /// Title-generation prompt for direct mode — the server-side route has its own
 /// full prompt (OPENCODE_TITLE_PROMPT), but the direct branch dials the chosen
@@ -72,6 +72,8 @@ impl App {
                         StreamEvent::Error { message } => return Err(message),
                         // Text protocol here — title/summary never requests native tool calls.
                         StreamEvent::ToolCalls(_) => {}
+                        // One-shot helper: no next turn to replay reasoning into.
+                        StreamEvent::Reasoning(_) => {}
                     }
                 }
                 Ok(content)
@@ -131,6 +133,8 @@ impl App {
                         StreamEvent::Error { message } => return Err(message),
                         // Text protocol here — title generation never requests native tool calls.
                         StreamEvent::ToolCalls(_) => {}
+                        // One-shot helper: no next turn to replay reasoning into.
+                        StreamEvent::Reasoning(_) => {}
                     }
                 }
                 let candidate = content.lines().next().unwrap_or("").trim().to_string();
@@ -334,6 +338,7 @@ impl App {
                 api_key: llm.api_key,
                 model_name: Some(llm.model.clone()),
                 reasoning_effort: llm.reasoning_effort,
+                preserve_reasoning: llm.preserve_reasoning.unwrap_or(true),
                 max_tokens: Self::resolved_max_output_tokens(&llm.model),
                 ..ProviderConfig::default()
             }

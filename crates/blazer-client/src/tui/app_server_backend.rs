@@ -355,6 +355,7 @@ impl App {
             api_key: llm.api_key,
             model_name: Some(llm.model),
             reasoning_effort: llm.reasoning_effort,
+            preserve_reasoning: llm.preserve_reasoning.unwrap_or(true),
             ..ProviderConfig::default()
         })
     }

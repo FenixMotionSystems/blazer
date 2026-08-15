@@ -70,6 +70,12 @@ pub struct BlazerServerTomlLlm {
     /// with its own effort). Looked up by the active model, same as context sizes.
     #[serde(default)]
     pub model_reasoning_efforts: BTreeMap<String, String>,
+    /// Whether prior-turn reasoning is sent back to this provider on the next
+    /// request. Absent = on (the round-trip is the default). The one hard
+    /// exception is server-side: on Anthropic with native tools, off still
+    /// sends, because off means the API refuses the turn.
+    #[serde(default)]
+    pub preserve_reasoning: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -168,6 +174,10 @@ pub struct BlazerClientTomlConnection {
     /// `maxTokens`; empty/absent means "fall back to catalog, then 4096".
     #[serde(default)]
     pub model_output_tokens: BTreeMap<String, u32>,
+    /// Whether prior-turn reasoning is sent back to the direct provider on the
+    /// next request. Absent = on.
+    #[serde(default)]
+    pub preserve_reasoning: Option<bool>,
 }
 
 #[derive(Default, Clone, Serialize, Deserialize)]
@@ -179,6 +189,9 @@ pub struct ResolvedLlmConfig {
     pub model: String,
     pub api_key: Option<String>,
     pub reasoning_effort: Option<String>,
+    /// Round-trip toggle, absent = on. `None` also covers every config file
+    /// written before the feature existed.
+    pub preserve_reasoning: Option<bool>,
 }
 
 #[derive(Clone, Deserialize, Debug)]

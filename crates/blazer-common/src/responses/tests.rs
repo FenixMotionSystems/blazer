@@ -1,5 +1,5 @@
 use super::*;
-use crate::llm::{ChatMessage, NativeToolDef, ProviderKind};
+use crate::llm::{ChatMessage, NativeToolDef, ProviderKind, ReasoningTrace};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn config(base_url: &str) -> ProviderConfig {
@@ -51,7 +51,7 @@ fn url_appends_the_endpoint_but_never_doubles_it() {
 fn assistant_turns_use_output_text_and_the_rest_input_text() {
     // The API rejects the wrong content type for the role, which is easy to get
     // backwards because Chat Completions has no such distinction.
-    let items = OpenAiResponsesClient::build_input(&chat_input());
+    let items = OpenAiResponsesClient::build_input(&chat_input(), true);
     assert_eq!(items[0]["role"], "user");
     assert_eq!(items[0]["content"][0]["type"], "input_text");
     assert_eq!(items[1]["role"], "assistant");
@@ -75,6 +75,54 @@ fn tools_are_flat_not_nested_under_function() {
     let mut empty = chat_input();
     empty.tools = Some(vec![]);
     assert!(OpenAiResponsesClient::build_tools(&empty).is_none());
+}
+
+#[test]
+fn encrypted_reasoning_items_are_echoed_back_verbatim() {
+    // The whole point of the Responses half of the round-trip: Blazer sends
+    // `store: false`, so the server keeps nothing and the encrypted items are
+    // the ONLY way reasoning survives a turn. They come back opaque — never
+    // inspected, never rebuilt — or they stop decrypting on the other side.
+    let item = serde_json::json!({
+        "type": "reasoning",
+        "id": "rs_abc123",
+        "encrypted_content": "gAAAAABm7dQ...opaque-bytes...",
+        "summary": [{"type": "summary_text", "text": "checking the cache"}],
+    });
+    let mut input = chat_input();
+    input.messages[1].reasoning_trace = Some(ReasoningTrace::Encrypted {
+        items: vec![item.clone()],
+    });
+
+    let items = OpenAiResponsesClient::build_input(&input, true);
+    // The reasoning item travels after the assistant turn it belongs to.
+    assert_eq!(items.len(), 3);
+    assert_eq!(items[1]["role"], "assistant");
+    assert_eq!(items[1]["content"][0]["type"], "output_text");
+    assert_eq!(items[2], item, "the encrypted item is handed back byte-identical");
+}
+
+#[test]
+fn without_a_trace_the_input_shape_is_unchanged() {
+    // Regression guard for everyone who does not use reasoning: the input
+    // items must be exactly what they were before the round-trip existed.
+    let items = OpenAiResponsesClient::build_input(&chat_input(), true);
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["role"], "user");
+    assert_eq!(items[1]["role"], "assistant");
+    assert!(items[1].get("encrypted_content").is_none());
+}
+
+#[test]
+fn preserve_off_never_appends_encrypted_items() {
+    // The toggle governs cost: off means the encrypted items do not travel
+    // (each one is prompt tokens the model must pay for again).
+    let mut input = chat_input();
+    input.messages[1].reasoning_trace = Some(ReasoningTrace::Encrypted {
+        items: vec![serde_json::json!({"type": "reasoning", "encrypted_content": "x"})],
+    });
+    let items = OpenAiResponsesClient::build_input(&input, false);
+    assert_eq!(items.len(), 2, "off: no reasoning items on the wire");
 }
 
 /// One-shot server that replies to the first POST with `sse` and hands back the
@@ -145,6 +193,10 @@ async fn streams_text_reasoning_and_tool_calls() {
                 tokens_evaluated,
                 ..
             } => done = Some((tokens_predicted, tokens_evaluated)),
+            // Responses carries reasoning as encrypted items, not signed blocks.
+            // This helper only collects text and calls, so the trace is ignored
+            // here — the round-trip has its own tests.
+            StreamEvent::Reasoning(_) => {}
             StreamEvent::Error { message } => panic!("unexpected error: {message}"),
         }
     }
@@ -227,4 +279,77 @@ async fn reasoning_effort_replaces_temperature() {
     assert_eq!(body["reasoning"]["summary"], "auto");
     // Reasoning requests reject `temperature`.
     assert!(body.get("temperature").is_none());
+}
+
+#[tokio::test]
+async fn a_reasoning_request_asks_for_the_encrypted_items() {
+    // The `include` ask is what makes the reasoning items arrive at all: the
+    // API omits them by default, and with `store: false` the items are the only
+    // way reasoning survives a turn.
+    let (base, server) = spawn_sse_server(
+        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n",
+    )
+    .await;
+    let mut input = chat_input();
+    input.reasoning_effort = Some("high".into());
+    let client = OpenAiResponsesClient::new(config(&base));
+
+    let mut rx = client.stream_completion(input, CancellationToken::new());
+    while rx.recv().await.is_some() {}
+
+    let body: serde_json::Value = serde_json::from_str(&server.await.unwrap()).unwrap();
+    assert_eq!(
+        body["include"],
+        serde_json::json!(["reasoning.encrypted_content"]),
+        "the encrypted items must be asked for"
+    );
+}
+
+#[tokio::test]
+async fn a_non_reasoning_request_does_not_ask_for_the_items() {
+    let (base, server) = spawn_sse_server(
+        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n",
+    )
+    .await;
+    let client = OpenAiResponsesClient::new(config(&base));
+
+    let mut rx = client.stream_completion(chat_input(), CancellationToken::new());
+    while rx.recv().await.is_some() {}
+
+    let body: serde_json::Value = serde_json::from_str(&server.await.unwrap()).unwrap();
+    assert!(
+        body.get("include").is_none(),
+        "no reasoning on the request, no include ask"
+    );
+}
+
+#[tokio::test]
+async fn reasoning_items_from_the_stream_are_captured_verbatim() {
+    const ITEM_SSE: &str = concat!(
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"encrypted_content\":\"gAAAAABm-opaque-\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"checking\"}]}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n",
+    );
+    let (base, _server) = spawn_sse_server(ITEM_SSE).await;
+    let mut input = chat_input();
+    input.reasoning_effort = Some("high".into());
+    let client = OpenAiResponsesClient::new(config(&base));
+
+    let mut rx = client.stream_completion(input, CancellationToken::new());
+    let mut captured: Option<ReasoningTrace> = None;
+    while let Some(event) = rx.recv().await {
+        if let StreamEvent::Reasoning(trace) = event {
+            captured = Some(trace);
+        }
+    }
+
+    let ReasoningTrace::Encrypted { items } = captured.expect("reasoning item captured") else {
+        panic!("the captured trace must be the Encrypted variant");
+    };
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["type"], "reasoning");
+    assert_eq!(items[0]["id"], "rs_1");
+    assert_eq!(
+        items[0]["encrypted_content"], "gAAAAABm-opaque-",
+        "the encrypted blob is not inspected or rewritten"
+    );
 }

@@ -147,6 +147,45 @@ impl ImageAttachment {
     }
 }
 
+/// One Anthropic thinking block, kept in the shape the API will take back.
+///
+/// The `signature` is cryptographic. Anthropic refuses a message whose thinking
+/// blocks were modified ("Invalid signature in thinking block"), so this is
+/// carried and replayed verbatim — never trimmed, re-encoded, or passed through
+/// any sanitising step.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SignedThinkingBlock {
+    pub thinking: String,
+    pub signature: String,
+    /// Present for `redacted_thinking` blocks, where the chain is withheld and
+    /// only an opaque payload comes back. Still has to be echoed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redacted_data: Option<String>,
+}
+
+/// A prior turn's reasoning, in the shape its provider will accept back.
+///
+/// Three variants because "preserve thinking" is three unrelated wire
+/// mechanisms wearing one name, and only one of them is plain text:
+///
+/// * `Signed` — Anthropic. Must be replayed FIRST in the assistant turn, with
+///   signatures intact. Omitting it is a 400; altering it is also a 400.
+/// * `Encrypted` — OpenAI Responses. Opaque blobs, handed back untouched. With
+///   `store: false` (what Blazer sends) this is the only way reasoning survives
+///   a turn at all.
+/// * `Plain` — Chat Completions and local runtimes: `reasoning_content` text.
+///
+/// **Do not flatten these into a single `String`.** It reads like a
+/// simplification and it is how the signature gets dropped: the text survives,
+/// the proof does not, and the request is refused while looking correct.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ReasoningTrace {
+    Signed { blocks: Vec<SignedThinkingBlock> },
+    Encrypted { items: Vec<serde_json::Value> },
+    Plain { text: String },
+}
+
 /// A single turn in the conversation (text + optional image attachments).
 #[derive(Clone, Debug)]
 pub struct ChatMessage {
@@ -154,8 +193,14 @@ pub struct ChatMessage {
     pub role: String,
     /// Main text content.
     pub content: String,
-    /// Reasoning / "thinking" content (assistant only).
+    /// Reasoning / "thinking" content (assistant only), for display.
     pub thinking: Option<String>,
+    /// The same reasoning in the form its provider will accept BACK on the next
+    /// turn. Separate from `thinking` because that one is text for a human to
+    /// read, and this one may be a signature or an encrypted blob that must not
+    /// be touched. `None` on every message built before this existed, which is
+    /// every existing call site.
+    pub reasoning_trace: Option<ReasoningTrace>,
     /// Images attached to this message (empty for most turns).
     pub images: Vec<ImageAttachment>,
     /// Native tool calls requested by the assistant (native function-calling mode only).
@@ -171,6 +216,7 @@ impl ChatMessage {
             role: role.into(),
             content: content.into(),
             thinking: None,
+            reasoning_trace: None,
             images: vec![],
             tool_calls: None,
             tool_call_id: None,
@@ -187,6 +233,7 @@ impl ChatMessage {
             role: role.into(),
             content: content.into(),
             thinking: None,
+            reasoning_trace: None,
             images,
             tool_calls: None,
             tool_call_id: None,
@@ -202,6 +249,7 @@ impl ChatMessage {
             role: "assistant".into(),
             content: content.into(),
             thinking: None,
+            reasoning_trace: None,
             images: vec![],
             tool_calls: Some(tool_calls),
             tool_call_id: None,
@@ -214,6 +262,7 @@ impl ChatMessage {
             role: "tool".into(),
             content: content.into(),
             thinking: None,
+            reasoning_trace: None,
             images: vec![],
             tool_calls: None,
             tool_call_id: Some(tool_call_id.into()),
@@ -345,6 +394,14 @@ pub enum StreamEvent {
     /// Native tool calls requested by the model (function-calling mode).
     /// Emitted right before `Done` when the model answered with tool calls.
     ToolCalls(Vec<NativeToolCall>),
+    /// This turn's reasoning in the form the provider will take BACK next turn.
+    /// Emitted right before `Done`, and only when there is one — a turn without
+    /// reasoning produces exactly the event sequence it always did.
+    ///
+    /// Distinct from the `<think>` tokens on the `Token` stream: those are for a
+    /// human to read, this is the replayable artefact (a signature, an encrypted
+    /// blob) that must reach the next request untouched.
+    Reasoning(ReasoningTrace),
     Done {
         tokens_predicted: usize,
         tokens_evaluated: usize,
@@ -440,6 +497,13 @@ pub struct ProviderConfig {
     /// Tool-calling mode for this provider. `None` behaves as `ToolMode::Text`
     /// (the current text protocol); native mode must be opted into.
     pub tool_mode: Option<ToolMode>,
+    /// Whether this provider's prior-turn reasoning is sent back to it on the
+    /// next request (signed Anthropic thinking blocks, encrypted Responses
+    /// items, `reasoning_content` on Chat Completions). Default ON. The toggle
+    /// governs cost — every replayed token is paid for again. One hard
+    /// exception lives in the Anthropic client: with native tools ON, off is
+    /// not an option, because the API refuses the turn without the blocks.
+    pub preserve_reasoning: bool,
     /// Extra HTTP headers from the provider channel of `provider_options`
     /// (everything the lowering produced except the auth header, which is
     /// carried by `api_key`). Applied verbatim to every request; the headers
@@ -797,6 +861,17 @@ pub fn writable_routes_path() -> Option<PathBuf> {
     writable_providers_path().map(|p| p.with_file_name("routes.json"))
 }
 
+/// The path the Deep Research settings (`[research]` + `[tools.web]` runtime
+/// overrides) write to: sits beside `providers.json`/`routes.json` in the same
+/// writable directory. `BLAZER_RESEARCH_SETTINGS_FILE` env override takes
+/// priority; otherwise derives from the providers path.
+pub fn writable_research_settings_path() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("BLAZER_RESEARCH_SETTINGS_FILE") {
+        return Some(PathBuf::from(explicit));
+    }
+    writable_providers_path().map(|p| p.with_file_name("research-settings.json"))
+}
+
 fn seed_direct_provider_catalog() -> Vec<DirectProviderCatalogEntry> {
     DIRECT_PROVIDER_PRESETS
         .iter()
@@ -1083,6 +1158,7 @@ impl Default for ProviderConfig {
             reasoning_effort: None,
             vision_supported: true,
             tool_mode: None,
+            preserve_reasoning: true,
             extra_headers: Vec::new(),
             extra_body: None,
         }
@@ -1740,6 +1816,9 @@ impl LlmProvider for OpenAiCompatClient {
         let input_extra_body = input.extra_body.clone();
         let config_extra_body = self.config.extra_body.clone();
         let extra_headers = self.config.extra_headers.clone();
+        // The round-trip toggle for this provider (see ProviderConfig). Copied
+        // out of `self` before the spawn: the task must not borrow the client.
+        let preserve_reasoning = self.config.preserve_reasoning;
 
         tokio::spawn(async move {
             let start = Instant::now();
@@ -1748,19 +1827,19 @@ impl LlmProvider for OpenAiCompatClient {
             // When the server provides usage counts we trust those and stop counting manually.
             let mut got_server_usage = false;
 
-            let reasoning_caps = caps_cell
-                .get_or_init(|| async {
-                    match caps_http.get(&caps_props_url).send().await {
-                        Ok(resp) => match resp.text().await {
-                            Ok(b) => crate::reasoning::parse_props_caps(&b),
-                            Err(_) => crate::reasoning::ReasoningCaps::default(),
-                        },
+        let reasoning_caps = caps_cell
+            .get_or_init(|| async {
+                match caps_http.get(&caps_props_url).send().await {
+                    Ok(resp) => match resp.text().await {
+                        Ok(b) => crate::reasoning::parse_props_caps(&b),
                         Err(_) => crate::reasoning::ReasoningCaps::default(),
-                    }
-                })
-                .await
-                .clone();
-            let reasoning_style = crate::reasoning::style_for_openai_compat(&reasoning_caps);
+                    },
+                    Err(_) => crate::reasoning::ReasoningCaps::default(),
+                }
+            })
+            .await
+            .clone();
+        let reasoning_style = crate::reasoning::style_for_openai_compat(&reasoning_caps);
 
             let res: Result<Option<String>, String> = async {
                 // vision_flag may be flipped to false mid-session if the backend
@@ -1849,6 +1928,44 @@ impl LlmProvider for OpenAiCompatClient {
                                     && message.get("content").is_none()
                                 {
                                     message["content"] = serde_json::Value::Null;
+                                }
+                            }
+                        }
+                    }
+                    // The Chat Completions half of the round-trip: a prior
+                    // assistant turn's reasoning rides back as
+                    // `reasoning_content`. Alignment is by role scan, not by
+                    // index — `build_messages` can skip a message whose builder
+                    // failed, and prepends the system message.
+                    if crate::reasoning::plain_replay_allowed(
+                        preserve_reasoning,
+                        reasoning_style,
+                        &reasoning_caps,
+                    ) {
+                        if let Some(messages) =
+                            body.get_mut("messages").and_then(|m| m.as_array_mut())
+                        {
+                            let mut body_idx =
+                                if input.system.trim().is_empty() { 0 } else { 1 };
+                            for msg in &input.messages {
+                                if msg.role == "assistant" {
+                                    while let Some(message) = messages.get(body_idx) {
+                                        if message.get("role").and_then(serde_json::Value::as_str)
+                                            == Some("assistant")
+                                        {
+                                            break;
+                                        }
+                                        body_idx += 1;
+                                    }
+                                    if let Some(ReasoningTrace::Plain { text }) =
+                                        msg.reasoning_trace.as_ref()
+                                    {
+                                        if let Some(message) = messages.get_mut(body_idx) {
+                                            message["reasoning_content"] =
+                                                serde_json::json!(text);
+                                        }
+                                    }
+                                    body_idx += 1;
                                 }
                             }
                         }
@@ -1973,6 +2090,10 @@ impl LlmProvider for OpenAiCompatClient {
                 let mut buf = String::new();
                 let mut byte_carry: Vec<u8> = Vec::new();
                 let mut reasoning_open = false;
+                // Accumulated `reasoning_content` for the round-trip: the same
+                // deltas rendered as `<think>` tokens above, stored whole for
+                // the next request to send back on this assistant message.
+                let mut plain_reasoning = String::new();
                 let mut done = false;
                 let mut finish_reason: Option<String> = None;
                 let mut saw_data_frame = false;
@@ -2044,6 +2165,7 @@ impl LlmProvider for OpenAiCompatClient {
                                                 .filter(|text| !text.is_empty());
                                             if let Some(reasoning) = reasoning {
                                                 saw_visible_delta = true;
+                                                plain_reasoning.push_str(reasoning);
                                                 if !reasoning_open {
                                                     let _ = tx.send(StreamEvent::Token { content: "<think>".into() }).await;
                                                     reasoning_open = true;
@@ -2132,6 +2254,15 @@ impl LlmProvider for OpenAiCompatClient {
                 }
                 if reasoning_open {
                     let _ = tx.send(StreamEvent::Token { content: "</think>".into() }).await;
+                }
+                // The captured reasoning rides on the assistant message this
+                // call produces, ready for the next request to send back.
+                if !plain_reasoning.is_empty() {
+                    let _ = tx
+                        .send(StreamEvent::Reasoning(ReasoningTrace::Plain {
+                            text: plain_reasoning,
+                        }))
+                        .await;
                 }
                 if !tool_calls_acc.is_empty() {
                     // Native tool calls are emitted right before `Done`.
@@ -2328,6 +2459,7 @@ mod openai_compat_tests {
         let toggle = ReasoningCaps {
             is_llamacpp: true,
             supports_enable_thinking: true,
+            supports_preserve_reasoning: true,
         };
         let (efforts, label) = valid_efforts_with_caps("local", "ornith-1.0-35b", &toggle);
         assert_eq!(efforts, &["none"], "on/off, no tiers in between");
@@ -2337,6 +2469,7 @@ mod openai_compat_tests {
         let no_toggle = ReasoningCaps {
             is_llamacpp: true,
             supports_enable_thinking: false,
+            supports_preserve_reasoning: false,
         };
         assert!(valid_efforts_with_caps("local", "whatever", &no_toggle)
             .0
@@ -2600,6 +2733,10 @@ struct AnthropicDelta {
     kind: String,
     text: Option<String>,
     thinking: Option<String>,
+    // signature_delta carries the cryptographic signature of a thinking block.
+    // It arrives AFTER the thinking text, as its own delta type, so it cannot be
+    // read off content_block_start — which is why it used to be dropped.
+    signature: Option<String>,
     // input_json_delta carries a fragment of a tool_use input JSON string.
     partial_json: Option<String>,
 }
@@ -2653,7 +2790,43 @@ struct AnthropicMessage<'a> {
 /// Build the Anthropic `content` value for one outgoing message. Plain turns
 /// keep the bare string form; native tool turns become content-block arrays:
 /// assistant tool calls → `tool_use` blocks, tool results → `tool_result`.
-fn anthropic_message_content(msg: &ChatMessage) -> serde_json::Value {
+/// The signed thinking blocks to replay at the head of an assistant turn, if
+/// this message carries any.
+///
+/// Only `Signed` traces belong on the Anthropic wire — an `Encrypted` or
+/// `Plain` trace came from another wire format, and emitting it here would
+/// produce a block Anthropic cannot verify. Blocks go out **verbatim**: the
+/// signature is cryptographic, so re-encoding the text is itself a 400.
+///
+/// `emit_signed` is the `preserve_reasoning` toggle — with ONE hard exception
+/// folded in at the call site: on Anthropic with native tools, off is not an
+/// option, because the API refuses an assistant turn that lacks the blocks.
+fn anthropic_thinking_blocks(msg: &ChatMessage, emit_signed: bool) -> Vec<serde_json::Value> {
+    if !emit_signed {
+        return Vec::new();
+    }
+    let Some(ReasoningTrace::Signed { blocks }) = msg.reasoning_trace.as_ref() else {
+        return Vec::new();
+    };
+    blocks
+        .iter()
+        .map(|block| match block.redacted_data.as_ref() {
+            // Anthropic withheld the chain; only the opaque payload comes back,
+            // under a different block type and a different key.
+            Some(data) => serde_json::json!({
+                "type": "redacted_thinking",
+                "data": data,
+            }),
+            None => serde_json::json!({
+                "type": "thinking",
+                "thinking": block.thinking,
+                "signature": block.signature,
+            }),
+        })
+        .collect()
+}
+
+fn anthropic_message_content(msg: &ChatMessage, emit_signed: bool) -> serde_json::Value {
     if msg.role == "tool" {
         return serde_json::json!([{
             "type": "tool_result",
@@ -2661,8 +2834,11 @@ fn anthropic_message_content(msg: &ChatMessage) -> serde_json::Value {
             "content": msg.content,
         }]);
     }
+    // Thinking blocks lead the turn — Anthropic rejects an assistant message
+    // that starts with anything else once extended thinking is on.
+    let thinking = anthropic_thinking_blocks(msg, emit_signed);
     if let Some(calls) = msg.tool_calls.as_ref().filter(|c| !c.is_empty()) {
-        let mut blocks = Vec::new();
+        let mut blocks = thinking;
         if !msg.content.is_empty() {
             blocks.push(serde_json::json!({ "type": "text", "text": msg.content }));
         }
@@ -2673,6 +2849,17 @@ fn anthropic_message_content(msg: &ChatMessage) -> serde_json::Value {
                 "name": call.name,
                 "input": call.arguments,
             }));
+        }
+        return serde_json::Value::Array(blocks);
+    }
+    // A signed turn has to use the block form even with no tool calls, because
+    // the thinking block cannot be expressed as a bare string. Without a trace
+    // the bare string stays — which is what every text-protocol user sends
+    // today, unchanged.
+    if !thinking.is_empty() {
+        let mut blocks = thinking;
+        if !msg.content.is_empty() {
+            blocks.push(serde_json::json!({ "type": "text", "text": msg.content }));
         }
         return serde_json::Value::Array(blocks);
     }
@@ -2740,6 +2927,26 @@ impl LlmProvider for AnthropicCompatClient {
             .clone()
             .filter(|effort| !effort.trim().is_empty())
             .or_else(|| self.config.reasoning_effort.clone());
+        // The round-trip toggle, with its one hard exception: on Anthropic
+        // with native tools, `preserve_reasoning` is NOT a toggle, because
+        // "off" means the API refuses the turn — every assistant message must
+        // begin with its thinking blocks when extended thinking is on. There
+        // is no cost saving in a mode that refuses to run.
+        let native_tools = input.tools.as_ref().is_some_and(|tools| !tools.is_empty());
+        let emit_signed = self.config.preserve_reasoning || native_tools;
+        if !self.config.preserve_reasoning
+            && native_tools
+            && input
+                .messages
+                .iter()
+                .any(|m| matches!(m.reasoning_trace, Some(ReasoningTrace::Signed { .. })))
+        {
+            warn!(
+                "preserve_reasoning is off, but this is an Anthropic native-tools \
+                 request: the signed thinking blocks are sent anyway, because \
+                 omitting them is an HTTP 400, not a cost saving"
+            );
+        }
 
         tokio::spawn(async move {
             let start = Instant::now();
@@ -2757,7 +2964,7 @@ impl LlmProvider for AnthropicCompatClient {
                     // Anthropic has no "tool" role: tool results travel as a
                     // user message carrying tool_result content blocks.
                     role: if m.role == "tool" { "user" } else { &m.role },
-                    content: anthropic_message_content(m),
+                    content: anthropic_message_content(m, emit_signed),
                 })
                 .collect();
 
@@ -2840,6 +3047,12 @@ impl LlmProvider for AnthropicCompatClient {
                 // In-progress native tool_use blocks: index → (id, name, input JSON).
                 let mut tool_blocks: std::collections::HashMap<u32, (String, String, String)> =
                     std::collections::HashMap::new();
+                // Thinking blocks being accumulated for REPLAY (text + signature),
+                // keyed by block index. BTreeMap, not HashMap: Anthropic requires
+                // the blocks back in the order it sent them, and a HashMap would
+                // reorder them at random.
+                let mut thinking_blocks: std::collections::BTreeMap<u32, SignedThinkingBlock> =
+                    std::collections::BTreeMap::new();
                 let mut tool_calls: Vec<NativeToolCall> = Vec::new();
                 let mut tok_out: u64 = 0;
                 let mut tok_in: u64 = 0;
@@ -2911,6 +3124,18 @@ impl LlmProvider for AnthropicCompatClient {
                                             (event.index, event.content_block)
                                         {
                                             block_types.insert(idx, block.kind.clone());
+                                            if block.kind == "thinking"
+                                                || block.kind == "redacted_thinking"
+                                            {
+                                                thinking_blocks.insert(
+                                                    idx,
+                                                    SignedThinkingBlock {
+                                                        thinking: String::new(),
+                                                        signature: String::new(),
+                                                        redacted_data: None,
+                                                    },
+                                                );
+                                            }
                                             if block.kind == "thinking" {
                                                 let _ = tx
                                                     .send(StreamEvent::Token {
@@ -2947,11 +3172,36 @@ impl LlmProvider for AnthropicCompatClient {
                                                 "thinking_delta" => {
                                                     if let Some(text) = delta.thinking {
                                                         if !text.is_empty() {
+                                                            // Accumulate for replay as well as
+                                                            // render: the block must go back
+                                                            // whole, and the rendered stream is
+                                                            // interleaved with everything else.
+                                                            if let Some(idx) = index {
+                                                                if let Some(block) =
+                                                                    thinking_blocks.get_mut(&idx)
+                                                                {
+                                                                    block.thinking.push_str(&text);
+                                                                }
+                                                            }
                                                             let _ = tx
                                                                 .send(StreamEvent::Token {
                                                                     content: text,
                                                                 })
                                                                 .await;
+                                                        }
+                                                    }
+                                                }
+                                                "signature_delta" => {
+                                                    // Never rendered — this is the proof the
+                                                    // block is Claude's own, and it goes
+                                                    // straight to the replay buffer.
+                                                    if let (Some(idx), Some(signature)) =
+                                                        (index, delta.signature)
+                                                    {
+                                                        if let Some(block) =
+                                                            thinking_blocks.get_mut(&idx)
+                                                        {
+                                                            block.signature.push_str(&signature);
                                                         }
                                                     }
                                                 }
@@ -3005,6 +3255,21 @@ impl LlmProvider for AnthropicCompatClient {
                 }
 
                 let dur = start.elapsed().as_millis() as u64;
+                // Only blocks that actually carry a signature are replayable, and
+                // an unsigned one would be rejected — so a stream that produced
+                // thinking text without a signature emits nothing here rather
+                // than something Anthropic will refuse.
+                let signed: Vec<SignedThinkingBlock> = thinking_blocks
+                    .into_values()
+                    .filter(|block| !block.signature.is_empty())
+                    .collect();
+                if !signed.is_empty() {
+                    let _ = tx
+                        .send(StreamEvent::Reasoning(ReasoningTrace::Signed {
+                            blocks: signed,
+                        }))
+                        .await;
+                }
                 if !tool_calls.is_empty() {
                     // Native tool calls are emitted right before `Done`.
                     let _ = tx.send(StreamEvent::ToolCalls(tool_calls)).await;
@@ -3335,6 +3600,231 @@ mod native_tool_tests {
     }
 
     #[test]
+    fn a_replayed_assistant_turn_starts_with_its_signed_thinking_block() {
+        // Anthropic requires that an assistant message BEGIN with a thinking or
+        // redacted_thinking block when extended thinking is on, and that the
+        // blocks come back when tool results do. Missing them is a 400;
+        // altering them is a 400 too, because the signature is cryptographic.
+        let mut msg = ChatMessage::assistant_tool_calls(
+            "Reading it now.",
+            vec![NativeToolCall {
+                id: "toolu_1".into(),
+                name: "read_file".into(),
+                arguments: serde_json::json!({"path": "/a"}),
+            }],
+        );
+        msg.reasoning_trace = Some(ReasoningTrace::Signed {
+            blocks: vec![SignedThinkingBlock {
+                thinking: "I should read the file.".into(),
+                signature: "sig-abc==".into(),
+                redacted_data: None,
+            }],
+        });
+
+        let content = anthropic_message_content(&msg, true);
+        let blocks = content.as_array().expect("a tool turn is a block array");
+        assert_eq!(blocks[0]["type"], "thinking", "thinking must come FIRST");
+        assert_eq!(blocks[0]["thinking"], "I should read the file.");
+        assert_eq!(blocks[0]["signature"], "sig-abc==");
+        // …and the rest of the turn is unchanged, in order.
+        assert_eq!(blocks[1]["type"], "text");
+        assert_eq!(blocks[2]["type"], "tool_use");
+    }
+
+    #[test]
+    fn a_redacted_block_is_replayed_as_redacted_thinking() {
+        let mut msg = ChatMessage::text("assistant", "Done.");
+        msg.reasoning_trace = Some(ReasoningTrace::Signed {
+            blocks: vec![SignedThinkingBlock {
+                thinking: String::new(),
+                signature: "sig".into(),
+                redacted_data: Some("opaque-payload".into()),
+            }],
+        });
+        let content = anthropic_message_content(&msg, true);
+        let blocks = content.as_array().expect("a trace forces the block form");
+        assert_eq!(blocks[0]["type"], "redacted_thinking");
+        assert_eq!(blocks[0]["data"], "opaque-payload");
+    }
+
+    #[test]
+    fn a_turn_without_a_trace_keeps_exactly_todays_shape() {
+        // The regression guard that matters most: everyone is on the text tool
+        // protocol today, and their request must not change by one byte.
+        let plain = ChatMessage::text("assistant", "Hello.");
+        assert_eq!(
+            anthropic_message_content(&plain, true),
+            serde_json::Value::String("Hello.".into()),
+            "a plain turn stays a bare string, not a block array"
+        );
+
+        let with_tools = ChatMessage::assistant_tool_calls(
+            "Sure.",
+            vec![NativeToolCall {
+                id: "toolu_1".into(),
+                name: "read_file".into(),
+                arguments: serde_json::json!({"path": "/a"}),
+            }],
+        );
+        let blocks = anthropic_message_content(&with_tools, true);
+        let blocks = blocks.as_array().unwrap();
+        assert_eq!(blocks.len(), 2, "text + tool_use, no thinking block");
+        assert_eq!(blocks[0]["type"], "text");
+        assert_eq!(blocks[1]["type"], "tool_use");
+    }
+
+    #[test]
+    fn preserve_off_drops_the_thinking_blocks() {
+        // The toggle governs cost: off means the signed blocks do not travel.
+        let mut msg = ChatMessage::text("assistant", "Hello.");
+        msg.reasoning_trace = Some(ReasoningTrace::Signed {
+            blocks: vec![SignedThinkingBlock {
+                thinking: "I should check first.".into(),
+                signature: "sig-abc==".into(),
+                redacted_data: None,
+            }],
+        });
+        // Off + no native tools → the turn goes back to the bare string, even
+        // though a trace is present.
+        assert_eq!(
+            anthropic_message_content(&msg, false),
+            serde_json::Value::String("Hello.".into()),
+            "off: the signed blocks must not travel"
+        );
+    }
+
+    #[test]
+    fn preserve_off_still_emits_blocks_on_a_native_tool_turn() {
+        // The hard exception: with native tools, "off" means 400 — the API
+        // refuses an assistant tool_use message that lacks the thinking
+        // blocks. The exception is applied at the request level (the client
+        // passes emit_signed=true for native-tools requests), and this test
+        // pins the message-level contract it depends on.
+        let mut msg = ChatMessage::assistant_tool_calls(
+            "Reading it.",
+            vec![NativeToolCall {
+                id: "toolu_1".into(),
+                name: "read_file".into(),
+                arguments: serde_json::json!({"path": "/a"}),
+            }],
+        );
+        msg.reasoning_trace = Some(ReasoningTrace::Signed {
+            blocks: vec![SignedThinkingBlock {
+                thinking: "I should read the file.".into(),
+                signature: "sig-abc==".into(),
+                redacted_data: None,
+            }],
+        });
+
+        // `emit_signed` is true because native tools are active — what the
+        // client computes for a native-tools request.
+        let content = anthropic_message_content(&msg, true);
+        let blocks = content.as_array().expect("a tool turn is a block array");
+        assert_eq!(blocks[0]["type"], "thinking");
+        assert_eq!(blocks[0]["signature"], "sig-abc==");
+        assert_eq!(blocks[1]["type"], "text");
+        assert_eq!(blocks[2]["type"], "tool_use");
+    }
+
+    #[test]
+    fn a_non_anthropic_trace_is_not_replayed_as_thinking_blocks() {
+        // An Encrypted or Plain trace belongs to another wire format. Emitting
+        // it here would produce a block Anthropic cannot verify.
+        let mut msg = ChatMessage::text("assistant", "Hello.");
+        msg.reasoning_trace = Some(ReasoningTrace::Plain {
+            text: "some reasoning".into(),
+        });
+        assert_eq!(
+            anthropic_message_content(&msg, true),
+            serde_json::Value::String("Hello.".into())
+        );
+    }
+
+    #[test]
+    fn a_signed_trace_survives_serde_with_its_signature_byte_for_byte() {
+        // Anthropic's signature is cryptographic: anything that re-encodes the
+        // block invalidates it and the API answers 400 "Invalid signature in
+        // thinking block". So the round trip has to be exact, not merely
+        // equivalent.
+        let trace = ReasoningTrace::Signed {
+            blocks: vec![SignedThinkingBlock {
+                thinking: "Let me check the file first.".to_string(),
+                signature: "ErUBCkYIBRgCIkDx7+sig+bytes/that==".to_string(),
+                redacted_data: None,
+            }],
+        };
+        let json = serde_json::to_string(&trace).unwrap();
+        let back: ReasoningTrace = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, trace);
+    }
+
+    #[test]
+    fn a_signature_cannot_survive_being_flattened_to_text() {
+        // This test exists to stop a refactor, not to prove a feature. Collapsing
+        // the three variants into one `String` looks like a tidy-up and is
+        // exactly what breaks Anthropic: the thinking text survives, the
+        // signature does not, and the request is refused while looking correct.
+        let signed = ReasoningTrace::Signed {
+            blocks: vec![SignedThinkingBlock {
+                thinking: "same words".to_string(),
+                signature: "the-part-that-matters".to_string(),
+                redacted_data: None,
+            }],
+        };
+        let plain = ReasoningTrace::Plain {
+            text: "same words".to_string(),
+        };
+        assert_ne!(
+            signed, plain,
+            "a signed trace and its text are not interchangeable; if this ever \
+             passes, the signature has been dropped somewhere"
+        );
+    }
+
+    #[test]
+    fn a_redacted_block_keeps_its_opaque_data_instead_of_text() {
+        // Anthropic returns `redacted_thinking` when it will not show the chain.
+        // It still has to be echoed back, and there is no readable text to carry.
+        let trace = ReasoningTrace::Signed {
+            blocks: vec![SignedThinkingBlock {
+                thinking: String::new(),
+                signature: "sig".to_string(),
+                redacted_data: Some("EroBCkYIBRgCKkBopaque".to_string()),
+            }],
+        };
+        let back: ReasoningTrace =
+            serde_json::from_str(&serde_json::to_string(&trace).unwrap()).unwrap();
+        assert_eq!(back, trace);
+    }
+
+    #[test]
+    fn encrypted_items_are_carried_opaquely_and_never_inspected() {
+        // Responses reasoning items are encrypted blobs. Blazer's only job is to
+        // hand them back unchanged; parsing them into a typed shape would mean
+        // re-serialising, and re-serialising an opaque blob is how it stops
+        // decrypting on the other side.
+        let items = vec![serde_json::json!({
+            "type": "reasoning",
+            "id": "rs_abc",
+            "encrypted_content": "gAAAAABm...opaque..."
+        })];
+        let trace = ReasoningTrace::Encrypted {
+            items: items.clone(),
+        };
+        let back: ReasoningTrace =
+            serde_json::from_str(&serde_json::to_string(&trace).unwrap()).unwrap();
+        assert_eq!(back, ReasoningTrace::Encrypted { items });
+    }
+
+    #[test]
+    fn a_fresh_chat_message_carries_no_trace() {
+        // Every existing call site builds messages this way, and none of them
+        // knows about reasoning. Absent must stay the default.
+        let msg = ChatMessage::text("user", "hola");
+        assert!(msg.reasoning_trace.is_none());
+    }
+
+    #[test]
     fn resolve_tool_mode_auto_needs_the_catalog_flag() {
         // Auto + flag true → Native.
         assert_eq!(
@@ -3638,6 +4128,153 @@ mod native_tool_tests {
     }
 
     #[tokio::test]
+    async fn reasoning_content_rides_back_on_prior_assistant_messages() {
+        // The Chat Completions half of the round-trip: a prior assistant turn
+        // that carried reasoning sends it back as `reasoning_content` on that
+        // same message. Servers that do not know the field ignore it.
+        let (base_url, server) = spawn_sse_server(OPENAI_PLAIN_SSE).await;
+        let mut traced = ChatMessage::text("assistant", "hello");
+        traced.reasoning_trace = Some(ReasoningTrace::Plain {
+            text: "the plan is to check the cache first".into(),
+        });
+        let input = ChatInput {
+            messages: vec![
+                ChatMessage::text("user", "hi"),
+                traced,
+                ChatMessage::text("user", "again"),
+            ],
+            ..Default::default()
+        };
+        let client = OpenAiCompatClient::new(test_config(base_url));
+        let events =
+            collect_events(client.stream_completion(input, CancellationToken::new())).await;
+        assert!(matches!(events.last(), Some(StreamEvent::Done { .. })));
+
+        let body = captured_body(server).await;
+        let messages = body["messages"].as_array().unwrap();
+        assert_eq!(messages[1]["role"], "assistant");
+        assert_eq!(
+            messages[1]["reasoning_content"],
+            "the plan is to check the cache first"
+        );
+        // The other messages are untouched.
+        assert!(messages[0].get("reasoning_content").is_none());
+        assert!(messages[2].get("reasoning_content").is_none());
+    }
+
+    #[tokio::test]
+    async fn without_a_trace_no_reasoning_content_key_appears() {
+        // Regression guard: a request with no reasoning anywhere must be
+        // byte-identical to what it was before the round-trip existed.
+        let (base_url, server) = spawn_sse_server(OPENAI_PLAIN_SSE).await;
+        let input = ChatInput {
+            messages: vec![
+                ChatMessage::text("user", "hi"),
+                ChatMessage::text("assistant", "hello"),
+                ChatMessage::text("user", "again"),
+            ],
+            ..Default::default()
+        };
+        let client = OpenAiCompatClient::new(test_config(base_url));
+        let events =
+            collect_events(client.stream_completion(input, CancellationToken::new())).await;
+        assert!(matches!(events.last(), Some(StreamEvent::Done { .. })));
+
+        let body = captured_body(server).await;
+        for message in body["messages"].as_array().unwrap() {
+            assert!(
+                message.get("reasoning_content").is_none(),
+                "no reasoning_content without a trace: {message}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn preserve_off_keeps_reasoning_content_off_the_wire() {
+        // The toggle governs cost: off means the prior reasoning is not sent
+        // back in ANY of the three wire formats.
+        let (base_url, server) = spawn_sse_server(OPENAI_PLAIN_SSE).await;
+        let mut traced = ChatMessage::text("assistant", "hello");
+        traced.reasoning_trace = Some(ReasoningTrace::Plain {
+            text: "secret plan".into(),
+        });
+        let input = ChatInput {
+            messages: vec![
+                ChatMessage::text("user", "hi"),
+                traced,
+                ChatMessage::text("user", "again"),
+            ],
+            ..Default::default()
+        };
+        let client = OpenAiCompatClient::new(ProviderConfig {
+            preserve_reasoning: false,
+            ..test_config(base_url)
+        });
+        let events =
+            collect_events(client.stream_completion(input, CancellationToken::new())).await;
+        assert!(matches!(events.last(), Some(StreamEvent::Done { .. })));
+
+        let body = captured_body(server).await;
+        for message in body["messages"].as_array().unwrap() {
+            assert!(message.get("reasoning_content").is_none());
+        }
+    }
+
+    const OPENAI_REASONING_SSE: &str = concat!(
+        r#"data: {"choices":[{"index":0,"delta":{"reasoning_content":"check the "}}]}"#,
+        "\n\n",
+        r#"data: {"choices":[{"index":0,"delta":{"reasoning_content":"cache first"}}]}"#,
+        "\n\n",
+        r#"data: {"choices":[{"index":0,"delta":{"content":"Answer"}}]}"#,
+        "\n\n",
+        r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+        "\n\n",
+        "data: [DONE]\n\n",
+    );
+
+    #[tokio::test]
+    async fn reasoning_deltas_are_captured_as_a_plain_trace() {
+        // The capture side of the Chat Completions round-trip: the same deltas
+        // rendered as `<think>` tokens are accumulated whole, and the trace
+        // arrives just before Done — ready for the run loop to store on the
+        // assistant message.
+        let (base_url, _server) = spawn_sse_server(OPENAI_REASONING_SSE).await;
+        let client = OpenAiCompatClient::new(test_config(base_url));
+        let input = ChatInput {
+            messages: vec![ChatMessage::text("user", "hi")],
+            ..Default::default()
+        };
+        let events =
+            collect_events(client.stream_completion(input, CancellationToken::new())).await;
+
+        // Tokens render exactly as before.
+        let tokens: String = events
+            .iter()
+            .filter_map(|event| match event {
+                StreamEvent::Token { content } => Some(content.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("");
+        assert_eq!(tokens, "<think>check the cache first</think>Answer");
+
+        // And the trace carries the whole reasoning text, not the markup.
+        let trace = events
+            .iter()
+            .find_map(|event| match event {
+                StreamEvent::Reasoning(trace) => Some(trace.clone()),
+                _ => None,
+            })
+            .expect("a Plain trace is emitted");
+        assert_eq!(
+            trace,
+            ReasoningTrace::Plain {
+                text: "check the cache first".into()
+            }
+        );
+    }
+
+    #[tokio::test]
     async fn chat_completions_preserves_gpt_5_6_max_effort_on_the_wire() {
         let (base_url, server) = spawn_sse_server(OPENAI_PLAIN_SSE).await;
         let input = ChatInput {
@@ -3765,6 +4402,102 @@ mod native_tool_tests {
         r#"data: {"type":"message_stop"}"#,
         "\n\n",
     );
+
+    /// A thinking block with its `signature_delta`, then a normal text block.
+    /// The signature arrives as its own delta type, AFTER the thinking text —
+    /// which is why it cannot simply be read off `content_block_start`.
+    const ANTHROPIC_THINKING_SSE: &str = concat!(
+        "event: message_start\n",
+        r#"data: {"type":"message_start","message":{"usage":{"input_tokens":10}}}"#,
+        "\n\n",
+        "event: content_block_start\n",
+        r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}"#,
+        "\n\n",
+        "event: content_block_delta\n",
+        r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Check the file first."}}"#,
+        "\n\n",
+        "event: content_block_delta\n",
+        r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"ErUBCkYIBRgCIkDsig=="}}"#,
+        "\n\n",
+        "event: content_block_stop\n",
+        r#"data: {"type":"content_block_stop","index":0}"#,
+        "\n\n",
+        "event: content_block_start\n",
+        r#"data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}"#,
+        "\n\n",
+        "event: content_block_delta\n",
+        r#"data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Here you go."}}"#,
+        "\n\n",
+        "event: content_block_stop\n",
+        r#"data: {"type":"content_block_stop","index":1}"#,
+        "\n\n",
+        "event: message_delta\n",
+        r#"data: {"type":"message_delta","usage":{"output_tokens":7}}"#,
+        "\n\n",
+        "event: message_stop\n",
+        r#"data: {"type":"message_stop"}"#,
+        "\n\n",
+    );
+
+    #[tokio::test]
+    async fn anthropic_thinking_signature_is_captured_not_dropped() {
+        // Without the signature there is no way to replay the block, and
+        // Anthropic refuses an assistant turn whose thinking blocks are missing
+        // or altered. The parser used to render the thinking text and throw the
+        // signature away, which made native tool calling on Claude a 400 on the
+        // second turn.
+        let (base_url, server) = spawn_sse_server(ANTHROPIC_THINKING_SSE).await;
+        let input = ChatInput {
+            system: "sys".into(),
+            messages: vec![ChatMessage::text("user", "hi")],
+            ..Default::default()
+        };
+        let client = AnthropicCompatClient::new(test_config(base_url));
+        let events =
+            collect_events(client.stream_completion(input, CancellationToken::new())).await;
+        server.abort();
+
+        let trace = events
+            .iter()
+            .find_map(|event| match event {
+                StreamEvent::Reasoning(trace) => Some(trace.clone()),
+                _ => None,
+            })
+            .expect("a thinking block must produce a reasoning trace");
+
+        match trace {
+            ReasoningTrace::Signed { blocks } => {
+                assert_eq!(blocks.len(), 1);
+                assert_eq!(blocks[0].thinking, "Check the file first.");
+                // Byte for byte. Any re-encoding invalidates it.
+                assert_eq!(blocks[0].signature, "ErUBCkYIBRgCIkDsig==");
+            }
+            other => panic!("expected a Signed trace, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_with_no_thinking_emits_no_reasoning_event() {
+        // The regression guard: every user on the text tool protocol, and every
+        // model with thinking off, must see exactly today's event sequence.
+        let (base_url, server) = spawn_sse_server(ANTHROPIC_PLAIN_SSE).await;
+        let input = ChatInput {
+            system: "sys".into(),
+            messages: vec![ChatMessage::text("user", "hi")],
+            ..Default::default()
+        };
+        let client = AnthropicCompatClient::new(test_config(base_url));
+        let events =
+            collect_events(client.stream_completion(input, CancellationToken::new())).await;
+        server.abort();
+
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, StreamEvent::Reasoning(_))),
+            "no thinking block means no reasoning event: {events:?}"
+        );
+    }
 
     const ANTHROPIC_PLAIN_SSE: &str = concat!(
         "event: message_start\n",
@@ -3935,6 +4668,85 @@ mod native_tool_tests {
         assert!(
             body.get("max_tokens").is_none(),
             "max_tokens key must be omitted when nothing declares it: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn anthropic_preserve_off_still_sends_blocks_on_a_native_tools_request() {
+        // The hard exception, request-level: with native tools, preserve off is
+        // NOT an option — the API refuses an assistant tool_use message that
+        // lacks its thinking blocks. The blocks travel anyway.
+        let (base_url, server) = spawn_sse_server(ANTHROPIC_PLAIN_SSE).await;
+        let mut traced = ChatMessage::assistant_tool_calls(
+            "Reading it.",
+            vec![NativeToolCall {
+                id: "toolu_1".into(),
+                name: "read_file".into(),
+                arguments: serde_json::json!({"path": "/a"}),
+            }],
+        );
+        traced.reasoning_trace = Some(ReasoningTrace::Signed {
+            blocks: vec![SignedThinkingBlock {
+                thinking: "I should read the file.".into(),
+                signature: "sig-abc==".into(),
+                redacted_data: None,
+            }],
+        });
+        let input = ChatInput {
+            messages: vec![traced],
+            tools: Some(sample_tools()),
+            ..Default::default()
+        };
+        let client = AnthropicCompatClient::new(ProviderConfig {
+            preserve_reasoning: false,
+            ..test_config(base_url)
+        });
+        let events =
+            collect_events(client.stream_completion(input, CancellationToken::new())).await;
+        assert!(matches!(events.last(), Some(StreamEvent::Done { .. })));
+
+        let body = captured_body(server).await;
+        assert_eq!(body["tools"].as_array().unwrap().len(), 2);
+        let blocks = body["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(blocks[0]["type"], "thinking", "blocks must lead the turn");
+        assert_eq!(blocks[0]["thinking"], "I should read the file.");
+        assert_eq!(
+            blocks[0]["signature"], "sig-abc==",
+            "the signature travels byte-identical even with preserve off"
+        );
+        assert_eq!(blocks[1]["type"], "text");
+        assert_eq!(blocks[2]["type"], "tool_use");
+    }
+
+    #[tokio::test]
+    async fn anthropic_preserve_off_without_tools_drops_the_blocks() {
+        // The cost saving actually exists where the exception does not apply:
+        // text-tool (or tool-less) Anthropic turns skip the replay entirely.
+        let (base_url, server) = spawn_sse_server(ANTHROPIC_PLAIN_SSE).await;
+        let mut traced = ChatMessage::text("assistant", "Hello.");
+        traced.reasoning_trace = Some(ReasoningTrace::Signed {
+            blocks: vec![SignedThinkingBlock {
+                thinking: "I should check first.".into(),
+                signature: "sig-abc==".into(),
+                redacted_data: None,
+            }],
+        });
+        let input = ChatInput {
+            messages: vec![traced],
+            ..Default::default()
+        };
+        let client = AnthropicCompatClient::new(ProviderConfig {
+            preserve_reasoning: false,
+            ..test_config(base_url)
+        });
+        let events =
+            collect_events(client.stream_completion(input, CancellationToken::new())).await;
+        assert!(matches!(events.last(), Some(StreamEvent::Done { .. })));
+
+        let body = captured_body(server).await;
+        assert_eq!(
+            body["messages"][0]["content"], "Hello.",
+            "off: the turn goes back to the bare string"
         );
     }
 

@@ -206,6 +206,34 @@ pub struct ReasoningCaps {
     pub is_llamacpp: bool,
     /// The model's chat template supports an `enable_thinking` toggle.
     pub supports_enable_thinking: bool,
+    /// The model's chat template advertises `supports_preserve_reasoning`:
+    /// sending `reasoning_content` back on prior assistant messages is
+    /// meaningful, not just ignored. Asked of the endpoint, never guessed.
+    pub supports_preserve_reasoning: bool,
+}
+
+/// Whether a prior turn's plain reasoning may be sent back as
+/// `reasoning_content` on this request.
+///
+/// `preserve_reasoning` is the cost toggle: off means nothing travels. On
+/// OpenAI-compatible servers the field is safe unconditionally — servers that
+/// do not know it ignore it. A llama.cpp endpoint is different: its template
+/// only consumes the field when it advertises `supports_preserve_reasoning`
+/// in `/props`, and sending it anyway just pays the tokens again for nothing
+/// (PENDING_FIXES documents zero KV-cache reuse on the MI50, so every token
+/// is re-processed on every turn). The capability is ASKED, not guessed.
+pub fn plain_replay_allowed(
+    preserve_reasoning: bool,
+    style: ReasoningStyle,
+    caps: &ReasoningCaps,
+) -> bool {
+    if !preserve_reasoning {
+        return false;
+    }
+    if style == ReasoningStyle::Llamacpp && !caps.supports_preserve_reasoning {
+        return false;
+    }
+    true
 }
 
 /// True when `effort` means "disable reasoning".
@@ -473,6 +501,7 @@ pub fn parse_props_caps(props_json: &str) -> ReasoningCaps {
     ReasoningCaps {
         is_llamacpp: true,
         supports_enable_thinking: template_has_thinking || caps_preserve,
+        supports_preserve_reasoning: caps_preserve,
     }
 }
 
@@ -496,6 +525,7 @@ mod tests {
         ReasoningCaps {
             is_llamacpp: true,
             supports_enable_thinking: true,
+            supports_preserve_reasoning: true,
         }
     }
 
@@ -571,12 +601,61 @@ mod tests {
         assert_eq!(body["chat_template_kwargs"]["enable_thinking"], json!(true));
     }
 
+    fn caps_preserve(yes: bool) -> ReasoningCaps {
+        ReasoningCaps {
+            is_llamacpp: true,
+            supports_enable_thinking: true,
+            supports_preserve_reasoning: yes,
+        }
+    }
+
+    #[test]
+    fn plain_replay_off_never_travels() {
+        // The toggle governs cost: off means no reasoning_content on ANY
+        // format, local or remote.
+        assert!(!plain_replay_allowed(false, ReasoningStyle::OpenAi, &ReasoningCaps::default()));
+        assert!(!plain_replay_allowed(false, ReasoningStyle::Llamacpp, &caps_preserve(true)));
+    }
+
+    #[test]
+    fn plain_replay_on_openai_is_unconditional() {
+        // OpenAI-compatible servers that do not know `reasoning_content`
+        // ignore it — nothing to ask, nothing to gate.
+        assert!(plain_replay_allowed(true, ReasoningStyle::OpenAi, &ReasoningCaps::default()));
+    }
+
+    #[test]
+    fn plain_replay_on_llamacpp_asks_the_endpoint() {
+        // The froggeric template advertises `supports_preserve_reasoning` in
+        // /props; a template that does not ignores the field, so sending it
+        // just re-pays the tokens (with zero KV-cache reuse, every token is
+        // reprocessed on every turn). Asked, not guessed.
+        assert!(plain_replay_allowed(true, ReasoningStyle::Llamacpp, &caps_preserve(true)));
+        assert!(!plain_replay_allowed(true, ReasoningStyle::Llamacpp, &caps_preserve(false)));
+    }
+
+    #[test]
+    fn props_probe_reads_the_preserve_capability_separately() {
+        // `supports_enable_thinking` is about the toggle; the preserve
+        // round-trip is a separate capability the template must advertise.
+        let caps = parse_props_caps(
+            r#"{"chat_template_caps": {"supports_preserve_reasoning": true, "supports_tools": true}}"#,
+        );
+        assert!(caps.is_llamacpp);
+        assert!(caps.supports_preserve_reasoning);
+
+        let without = parse_props_caps(r#"{"chat_template_caps": {"supports_tools": true}}"#);
+        assert!(without.is_llamacpp);
+        assert!(!without.supports_preserve_reasoning);
+    }
+
     #[test]
     fn llamacpp_noop_when_template_lacks_thinking() {
         // Model with no enable_thinking support: do nothing (no key added).
         let caps = ReasoningCaps {
             is_llamacpp: true,
             supports_enable_thinking: false,
+            supports_preserve_reasoning: false,
         };
         let mut body = json!({"model": "x"});
         apply_reasoning(
@@ -726,6 +805,7 @@ mod tests {
         let caps = ReasoningCaps {
             is_llamacpp: true,
             supports_enable_thinking: true,
+            supports_preserve_reasoning: true,
         };
         let style = style_for_openai_compat(&caps);
         let mut body = json!({"model": "qwen"});
