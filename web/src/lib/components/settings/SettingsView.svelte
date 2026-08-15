@@ -13,6 +13,7 @@
   import RoutingSection from './sections/RoutingSection.svelte';
   import ApiKeysSection from './sections/ApiKeysSection.svelte';
   import AssetsSection from './sections/AssetsSection.svelte';
+  import ResearchSection from './sections/ResearchSection.svelte';
   import {
     settingsData,
     fetchAssets,
@@ -82,7 +83,7 @@
 
   const isServerMode = $derived(isServerConnectionMode(conn.config));
 
-  type SettingsSection = 'connection' | 'account' | 'providers' | 'routing' | 'capabilities' | 'general' | 'memory' | 'skills' | 'mcp' | 'assets';
+  type SettingsSection = 'connection' | 'account' | 'providers' | 'routing' | 'research' | 'capabilities' | 'general' | 'memory' | 'skills' | 'mcp' | 'assets';
   let activeSection = $state<SettingsSection>('connection');
 
   const NAV_SECTIONS = $derived(
@@ -92,6 +93,7 @@
       { id: 'account'     as SettingsSection, label: copy.account },
       { id: 'providers'   as SettingsSection, label: copy.providers },
       { id: 'routing'     as SettingsSection, label: copy.routing },
+      { id: 'research'    as SettingsSection, label: copy.researchSettingsTitle },
       { id: 'capabilities' as SettingsSection, label: copy.capabilities },
       { id: 'assets'      as SettingsSection, label: 'Archivos' },
       { id: 'memory'      as SettingsSection, label: 'Memoria' },
@@ -163,6 +165,10 @@
 
     {#if activeSection === 'routing' && isServerMode}
       <RoutingSection />
+    {/if}
+
+    {#if activeSection === 'research' && isServerMode}
+      <ResearchSection />
     {/if}
 
     {#if activeSection === 'capabilities' && isServerMode}

@@ -1,9 +1,10 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { fly } from 'svelte/transition';
   import { copyFor } from '$lib/i18n';
   import AttachPopover      from '$lib/components/ui/AttachPopover.svelte';
   import { sendChatMessage, stopGeneration } from '$lib/stores/ws.svelte';
-  import { app, ensureCanvasState, requestChatSearchFocus, ensureActiveChatSessionId, updateActiveChatSession } from '$lib/stores/app.svelte';
+  import { app, ensureCanvasState, requestChatSearchFocus, ensureActiveChatSessionId, updateActiveChatSession, toggleDeepResearch } from '$lib/stores/app.svelte';
   import { conn, serverAssetUrl, serverFetch, effectiveServerUrl } from '$lib/stores/connection.svelte';
   import type { AttachType, Attachment } from '$lib/types';
 
@@ -29,6 +30,42 @@
   let uploadError = $state<string | null>(null);
   /** An attachment without a server id yet can't be sent. */
   const uploadInFlight = $derived(pending.some((att) => att.uploading));
+
+  // Mobile (≤768px): the whole toolbar (Adjuntar / Canvas / Investigar)
+  // collapses into a single dropdown (spec §B1 "UX decision").
+  let mobileToolsOpen = $state(false);
+
+  function toggleCanvas() {
+    const canvas = ensureCanvasState();
+    if (canvas.active) {
+      canvas.active = false;
+      canvas.userClosed = true;
+    } else {
+      // Reopen last canvas or create empty state
+      if (canvas.canvases.length > 0 && !canvas.activeCanvasId) {
+        canvas.activeCanvasId = canvas.canvases[canvas.canvases.length - 1].id;
+      }
+      canvas.active = true;
+      canvas.userClosed = false;
+    }
+  }
+
+  function pickFilesAnyType() {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.multiple = true;
+    input.accept = '*/*';
+    input.onchange = (e) => {
+      const files = (e.target as HTMLInputElement).files;
+      if (!files || files.length === 0) return;
+      void uploadFiles(Array.from(files));
+    };
+    input.click();
+  }
+
+  function onDocClickMobileTools() {
+    mobileToolsOpen = false;
+  }
 
   // "Type anywhere" — when a printable key is pressed while no input/textarea/
   // contenteditable has focus, redirect focus to the chat input.
@@ -267,6 +304,8 @@
   const copy = $derived(copyFor(app.locale));
 </script>
 
+<svelte:document onclick={onDocClickMobileTools} />
+
 <div class="input-zone">
   <div
     class="input-card"
@@ -286,27 +325,16 @@
     <!-- Toolbar -->
     <div class="toolbar">
       {#if showAttachments}
-        <AttachPopover onFiles={uploadFiles} />
+        <span class="desktop-tool">
+          <AttachPopover onFiles={uploadFiles} />
+        </span>
       {/if}
       <button
         type="button"
-        class="canvas-btn"
+        class="canvas-btn desktop-tool"
         class:active={app.canvas?.active ?? false}
-        title="Canvas — editor en vivo con preview"
-        onclick={() => {
-          const canvas = ensureCanvasState();
-          if (canvas.active) {
-            canvas.active = false;
-            canvas.userClosed = true;
-          } else {
-            // Reopen last canvas or create empty state
-            if (canvas.canvases.length > 0 && !canvas.activeCanvasId) {
-              canvas.activeCanvasId = canvas.canvases[canvas.canvases.length - 1].id;
-            }
-            canvas.active = true;
-            canvas.userClosed = false;
-          }
-        }}
+        title={copy.canvasEditor}
+        onclick={toggleCanvas}
       >
         <svg viewBox="0 0 16 16" fill="currentColor">
           <rect x="2" y="2" width="5" height="5" rx="1" />
@@ -314,8 +342,74 @@
           <rect x="2" y="9" width="5" height="5" rx="1" />
           <rect x="9" y="9" width="5" height="5" rx="1" />
         </svg>
-        Canvas
+        {copy.canvas}
       </button>
+      <button
+        type="button"
+        class="canvas-btn research-btn desktop-tool"
+        class:active={app.deepResearch}
+        title={copy.deepResearchDesc}
+        onclick={toggleDeepResearch}
+      >
+        <svg viewBox="0 0 16 16" fill="currentColor">
+          <path d="M11.742 10.344a6.5 6.5 0 1 0-1.397 1.398h-.001q.044.06.098.115l3.85 3.85a1 1 0 0 0 1.415-1.414l-3.85-3.85a1 1 0 0 0-.115-.1zM12 6.5a5.5 5.5 0 1 1-11 0 5.5 5.5 0 0 1 11 0"/>
+        </svg>
+        {copy.deepResearch}
+      </button>
+
+      <!-- Mobile (≤768px): Adjuntar / Canvas / Investigar collapse here -->
+      <div class="mobile-tools">
+        <button
+          type="button"
+          class="canvas-btn"
+          title={copy.moreTools}
+          onclick={(event) => {
+            event.stopPropagation();
+            mobileToolsOpen = !mobileToolsOpen;
+          }}
+        >
+          <svg viewBox="0 0 16 16" fill="currentColor">
+            <circle cx="8" cy="2.5" r="1.5" />
+            <circle cx="8" cy="8" r="1.5" />
+            <circle cx="8" cy="13.5" r="1.5" />
+          </svg>
+        </button>
+        {#if mobileToolsOpen}
+          <div class="mobile-tools-pop" transition:fly={{ y: 8, duration: 200 }}>
+            {#if showAttachments}
+              <button class="mobile-tool-item" onclick={() => { mobileToolsOpen = false; pickFilesAnyType(); }}>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"></path>
+                </svg>
+                {copy.attach}
+              </button>
+            {/if}
+            <button
+              class="mobile-tool-item"
+              class:active={app.canvas?.active ?? false}
+              onclick={() => { mobileToolsOpen = false; toggleCanvas(); }}
+            >
+              <svg viewBox="0 0 16 16" fill="currentColor">
+                <rect x="2" y="2" width="5" height="5" rx="1" />
+                <rect x="9" y="2" width="5" height="5" rx="1" />
+                <rect x="2" y="9" width="5" height="5" rx="1" />
+                <rect x="9" y="9" width="5" height="5" rx="1" />
+              </svg>
+              {copy.canvas}
+            </button>
+            <button
+              class="mobile-tool-item"
+              class:active={app.deepResearch}
+              onclick={() => { mobileToolsOpen = false; toggleDeepResearch(); }}
+            >
+              <svg viewBox="0 0 16 16" fill="currentColor">
+                <path d="M11.742 10.344a6.5 6.5 0 1 0-1.397 1.398h-.001q.044.06.098.115l3.85 3.85a1 1 0 0 0 1.415-1.414l-3.85-3.85a1 1 0 0 0-.115-.1zM12 6.5a5.5 5.5 0 1 1-11 0 5.5 5.5 0 0 1 11 0"/>
+              </svg>
+              {copy.deepResearch}
+            </button>
+          </div>
+        {/if}
+      </div>
     </div>
 
     <!-- Pending attachments -->
@@ -483,6 +577,43 @@
   color: var(--accent);
 }
 .sep { width: 1px; height: 13px; background: var(--border); margin: 0 2px; }
+/* Deep Research toggle — same family as .canvas-btn, accent when on. */
+.research-btn.active {
+  background: rgba(155,135,255,0.14);
+  border-color: rgba(155,135,255,0.35);
+  color: var(--accent);
+}
+.desktop-tool { display: inline-flex; }
+
+/* Mobile toolbar dropdown — hidden on desktop (unifying desktop into the
+   dropdown is deferred on purpose, spec §B1). */
+.mobile-tools { display: none; position: relative; }
+.mobile-tools-pop {
+  position: absolute;
+  top: calc(100% + 10px); left: 0;
+  background: color-mix(in srgb, var(--surface) 92%, transparent);
+  backdrop-filter: blur(28px) saturate(180%);
+  -webkit-backdrop-filter: blur(28px) saturate(180%);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 14px;
+  padding: 6px; min-width: 190px;
+  box-shadow:
+    0 20px 50px rgba(0,0,0,0.3),
+    0 0 0 1px rgba(255,255,255,0.05) inset;
+  z-index: 1000;
+  display: flex; flex-direction: column; gap: 2px;
+}
+.mobile-tool-item {
+  display: flex; align-items: center; gap: 10px;
+  width: 100%; padding: 10px 12px; border-radius: 10px;
+  background: transparent; border: none; cursor: pointer;
+  color: var(--text-2); font-size: 13.5px; font-weight: 500;
+  font-family: inherit; text-align: left;
+  transition: all 0.15s;
+}
+.mobile-tool-item svg { width: 15px; height: 15px; opacity: 0.85; flex-shrink: 0; }
+.mobile-tool-item:hover { background: rgba(255, 255, 255, 0.04); color: var(--text); }
+.mobile-tool-item.active { color: var(--accent); background: rgba(155,135,255,0.12); }
 .tool-btn {
   display: flex; align-items: center; gap: 4px;
   padding: 4px 8px; border-radius: 5px;
@@ -580,6 +711,15 @@ textarea::placeholder { color: var(--text-3); }
 @media (max-width: 768px) {
   .input-zone { padding: 8px 12px calc(12px + env(safe-area-inset-bottom, 0px)); }
   .input-card { border-radius: 14px; }
+  /* The toolbar collapses into the single dropdown (spec §B1). */
+  .desktop-tool { display: none; }
+  .mobile-tools { display: inline-flex; }
+  .mobile-tools > .canvas-btn {
+    min-height: 44px;
+    padding: 8px 14px;
+    font-size: 13.5px;
+    border-radius: 10px;
+  }
   .canvas-btn {
     min-height: 44px;
     padding: 8px 14px;

@@ -13,12 +13,14 @@ import {
   removeChatSession,
   setChatSessionMetadata,
   updateActiveChatSession,
+  syncResearchCanvas,
 } from './app.svelte';
 import { conn, directBaseUrl, isServerMode as isServerConnectionMode, openAiCompatUrl, serverFetch, serverWebSocketUrl, effectiveServerUrl } from './connection.svelte';
 import { buildPromptProfile } from '$lib/promptProfiles';
 import { splitThinkingChunk } from '$lib/thinkStream';
 import { projectSlugFromWorkspace } from '$lib/projectBinding';
 import { copyFor } from '$lib/i18n';
+import type { ResearchCardData } from '$lib/types';
 
 export type WsStatus = 'idle' | 'connecting' | 'connected' | 'error' | 'closed';
 
@@ -43,6 +45,9 @@ export const ws = $state({
   agentDrafts: [] as Array<{ id: string; form: any; messages: ChatMessage[]; sessionId: string }>,
   builderGenerating: false,
   onUpdateAgentDraft: null as ((args: any) => boolean) | null,
+  /// True while the in-flight turn was sent with the Deep Research toggle on.
+  /// Drives the "Investigando…" affordance on the pending message (spec §B1).
+  pendingDeepResearch: false,
 });
 
 let _socket: WebSocket | null = null;
@@ -584,6 +589,20 @@ export function answerCoderQuestion(sessionId: string, answer: string): void {
   sendSocketMessage({ type: 'answer_coder_question', session_id: sessionId, answer });
 }
 
+/** Answer the research plan gate (Aceptar/Rechazar) over the ask channel. */
+export function answerResearchGate(answer: string): void {
+  const card = app.researchCard;
+  if (!card?.askId || card.state !== 'plan') return;
+  const trimmed = answer.trim();
+  if (!trimmed) return;
+  sendSocketMessage({
+    type: 'answer_user_question',
+    session_id: app.activeChatId ?? '',
+    id: card.askId,
+    answer: trimmed,
+  });
+}
+
 export function requestSessionList(): void {
   sendSocketMessage({ type: 'list_sessions', surface: 'web' });
 }
@@ -860,9 +879,14 @@ export function sendChatMessage(content: string, attachments: Attachment[] = [])
     // Which of the project's agents this NEW session talks to (picked via
     // the Sidebar's agent picker when the project has 2+ agents).
     agent_slug:  app.pendingAgentSlug ?? undefined,
+    // Deep Research: flat per-turn flag (spec §B1); absent when off.
+    deep_research: app.deepResearch || undefined,
   }));
   app.pendingAgentSlug = null;
   app.isGenerating = true;
+  // Affordance on the pending message ("Investigando…") rides on the flag the
+  // turn was sent with — toggling off mid-run doesn't flip it.
+  ws.pendingDeepResearch = app.deepResearch;
 }
 
 // ── Internal helpers ──────────────────────────────────────────────────
@@ -1344,6 +1368,44 @@ function handleMessage(msg: Record<string, unknown>): void {
         done: true,
         kind: 'skill_notice',
       } as any);
+      break;
+    }
+
+    case 'research_card': {
+      // Deep Research card event (spec §B5): plan gate / running / done.
+      // Only the ACTIVE session's card drives the UI; others are dropped
+      // (one run per session, and the card is transient).
+      const sid = msgSessionId;
+      if (!sid || sid !== app.activeChatId) break;
+      const rawState = String(msg.state ?? 'running');
+      const card: ResearchCardData = {
+        session_id: sid,
+        state: (rawState === 'plan' || rawState === 'done' ? rawState : 'running') as ResearchCardData['state'],
+        canvasRef: String(msg.canvasRef ?? ''),
+        planSummary: (msg.planSummary as string | null) ?? null,
+        askId: (msg.askId as string | null) ?? null,
+        reportTitle: (msg.reportTitle as string | null) ?? null,
+        takeaway: (msg.takeaway as string | null) ?? null,
+        phases: Array.isArray(msg.phases)
+          ? (msg.phases as any[]).map((p) => ({
+              icon: String(p.icon ?? '•'),
+              label: String(p.label ?? ''),
+              summary: String(p.summary ?? ''),
+              elapsedS: Number(p.elapsedS ?? 0),
+              status: (p.status === 'active' ? 'active' : 'done') as 'active' | 'done',
+            }))
+          : [],
+        stats: {
+          toolCalls: Number((msg.stats as Record<string, unknown> | undefined)?.toolCalls ?? 0),
+          budget: Number((msg.stats as Record<string, unknown> | undefined)?.budget ?? 0),
+          sources: Number((msg.stats as Record<string, unknown> | undefined)?.sources ?? 0),
+        },
+      };
+      app.researchCard = card;
+      // Keep the run's reserved canvas document streaming the timeline.
+      syncResearchCanvas(card);
+      // The run is over — the pending "Investigando…" affordance is too.
+      if (card.state === 'done') ws.pendingDeepResearch = false;
       break;
     }
 

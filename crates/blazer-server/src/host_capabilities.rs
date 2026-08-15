@@ -162,6 +162,7 @@ fn available_host_tools_json(
     has_mcp: bool,
     has_oracle: bool,
     blocked_tools: &[String],
+    research_turn: bool,
 ) -> Vec<Value> {
     let restrict_web_chat =
         matches!(surface, ClientSurface::Web) && workload == PromptWorkload::Chat;
@@ -173,7 +174,7 @@ fn available_host_tools_json(
         // so write_file/edit_file give a direct, structured way to create and
         // patch workspace files without going through bash heredocs in
         // workspace_exec. Mirror: system_prompt.rs `should_expose_in_prompt`.
-        vec![
+        let mut tools = vec![
             ToolType::ReadFile,
             ToolType::WriteFile,
             ToolType::EditFile,
@@ -204,7 +205,19 @@ fn available_host_tools_json(
             ToolType::KnowledgeRead,
             ToolType::Ocr,
             ToolType::RenderPdfPages,
-        ]
+        ];
+        // Deep Research turns (spec §B3): the plan tools ARE the research plan
+        // and its approval gate, so they are admitted here (the `research`
+        // agent definition does NOT block them, unlike `investigate`).
+        if research_turn {
+            tools.extend([
+                ToolType::PlanList,
+                ToolType::PlanRead,
+                ToolType::PlanWrite,
+                ToolType::PlanEdit,
+            ]);
+        }
+        tools
     } else {
         let is_tui_or_fenixpad = matches!(surface, ClientSurface::Tui | ClientSurface::FenixPad);
         let mut tools = vec![
@@ -373,6 +386,12 @@ pub fn build_host_capabilities_manifest(
     // knows what files it can pull with workspace_put_attachment.
     available_attachments: Option<Value>,
     blocked_tools: &[String],
+    // Deep Research turn flag: admits the plan tools + flags the runtime.
+    research_turn: bool,
+    // (run_id, run_dir) when the run dir exists — confines file tools to it
+    // and echoes the run id on server-tool requests. None = research turn
+    // with degraded storage (run creation failed).
+    research_run: Option<(&str, &std::path::Path)>,
 ) -> Value {
     let backend = &routes.agent;
     let fim_backend = &routes.fim;
@@ -454,7 +473,7 @@ pub fn build_host_capabilities_manifest(
     } else {
         session_id.map(|sid| {
             let root = session_workspace_dir(&storage_root, sid);
-            json!({
+            let mut json = json!({
                 "workspaceId": workspace_id,
                 "sessionId": sid,
                 "sessionBound": true,
@@ -487,7 +506,19 @@ pub fn build_host_capabilities_manifest(
                         .map(|path| Value::String(path.display().to_string()))
                         .unwrap_or(Value::Null)
                 },
-            })
+            });
+            // Deep Research: advertise the run so core confines file tools to
+            // it (read-only) and echoes the run id on server-tool requests.
+            if let Some((run_id, run_dir)) = research_run {
+                if let Some(obj) = json.as_object_mut() {
+                    obj.insert("researchRun".to_string(), Value::String(run_id.to_string()));
+                    obj.insert(
+                        "researchDir".to_string(),
+                        Value::String(run_dir.display().to_string()),
+                    );
+                }
+            }
+            json
         })
         .unwrap_or_else(|| json!({
             "workspaceId": workspace_id,
@@ -535,6 +566,7 @@ pub fn build_host_capabilities_manifest(
         has_mcp,
         has_oracle,
         blocked_tools,
+        research_turn,
     );
 
     let mut manifest = json!({
@@ -554,6 +586,7 @@ pub fn build_host_capabilities_manifest(
             "executionMode": "server",
             "surface": surface.as_str(),
             "workload": workload.as_str(),
+            "research": research_turn,
             "assistantName": config.agent.assistant_name,
             "serverPlatform": server_platform,
             "recommendedServerPlatform": "linux",
@@ -1106,7 +1139,7 @@ mod tests {
         has_oracle: bool,
         has_mcp: bool,
     ) -> Vec<String> {
-        available_host_tools_json(surface, workload, true, true, has_mcp, has_oracle, &[])
+        available_host_tools_json(surface, workload, true, true, has_mcp, has_oracle, &[], false)
             .iter()
             .filter_map(|tool| tool["id"].as_str().map(str::to_string))
             .collect()
@@ -1180,6 +1213,74 @@ mod tests {
         );
     }
 
+    /// Deep Research turns admit the plan tools (spec §B3) — the research
+    /// plan IS a plan file, and its approval gate runs on plan_write/
+    /// plan_edit. Regular web chat must NOT get them, and research must not
+    /// get anything else the sandbox rule forbids.
+    #[test]
+    fn research_turns_admit_plan_tools_and_only_plan_tools() {
+        let research_ids: Vec<String> = available_host_tools_json(
+            ClientSurface::Web,
+            PromptWorkload::Chat,
+            true,
+            true,
+            true,
+            true,
+            &[],
+            true,
+        )
+        .iter()
+        .filter_map(|tool| tool["id"].as_str().map(str::to_string))
+        .collect();
+
+        for expected in [
+            ToolType::PlanList,
+            ToolType::PlanRead,
+            ToolType::PlanWrite,
+            ToolType::PlanEdit,
+        ] {
+            assert!(
+                research_ids.iter().any(|id| id == expected.name()),
+                "research turn lost `{}`",
+                expected.name()
+            );
+        }
+
+        // Still never: anything that reaches past the sandbox.
+        for forbidden in [
+            ToolType::Bash,
+            ToolType::Git,
+            ToolType::OracleCall,
+            ToolType::SubAgent,
+            ToolType::SwarmSpawn,
+            ToolType::SwitchMode,
+        ] {
+            assert!(
+                !research_ids.iter().any(|id| id == forbidden.name()),
+                "research turn was handed `{}`",
+                forbidden.name()
+            );
+        }
+
+        // Regression: the SAME call without the research flag is a plain web
+        // chat turn — no plan tools.
+        let plain_ids: Vec<String> = available_host_tools_json(
+            ClientSurface::Web,
+            PromptWorkload::Chat,
+            true,
+            true,
+            true,
+            true,
+            &[],
+            false,
+        )
+        .iter()
+        .filter_map(|tool| tool["id"].as_str().map(str::to_string))
+        .collect();
+        assert!(!plain_ids.iter().any(|id| id == ToolType::PlanWrite.name()));
+        assert!(!plain_ids.iter().any(|id| id == ToolType::PlanEdit.name()));
+    }
+
     /// Capability gates are AND, not OR: a tool nobody configured stays out
     /// even on an unrestricted surface.
     #[test]
@@ -1217,6 +1318,7 @@ mod tests {
             false, // has_mcp
             false, // has_oracle
             &blocked,
+            false,
         );
 
         for tool in tools {
@@ -1245,6 +1347,7 @@ mod tests {
             false,
             false,
             &[],
+            false,
         );
         assert!(
             tools
@@ -1274,6 +1377,7 @@ mod tests {
             false, // has_mcp
             false, // has_oracle
             &[],
+            false,
         );
         assert!(
             !has(&no_vision, "render_pdf_pages"),
@@ -1293,6 +1397,7 @@ mod tests {
             false,
             false,
             &[],
+            false,
         );
         assert!(
             has(&with_vision, "render_pdf_pages"),
@@ -1310,6 +1415,7 @@ mod tests {
             false,
             false,
             &[],
+            false,
         );
         assert!(
             tools

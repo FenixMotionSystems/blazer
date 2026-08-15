@@ -428,6 +428,8 @@ async fn run_coder_job_pipeline(
         None,
         None,
         &[],
+        false,
+        None,
     );
     // The manifest sets repoDir to `/workspaces/<id>/repo` (the parent); the repo
     // was cloned into `repo/<name>`. Point repoDir at the ACTUAL repo so the agent

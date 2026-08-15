@@ -1,4 +1,4 @@
-import type { Mode, ChatSession, CoderJob, ChatMessage, GitHubAccount, CanvasSnapshot, CanvasState, CanvasType } from '$lib/types';
+import type { Mode, ChatSession, CoderJob, ChatMessage, GitHubAccount, CanvasSnapshot, CanvasState, CanvasType, ResearchCardData } from '$lib/types';
 import { createEmptyCanvas } from '$lib/types';
 import { APP_HOST } from '$lib/runtime';
 import { serverFetch } from '$lib/stores/connection.svelte';
@@ -43,6 +43,7 @@ interface PersistedChatSession extends ChatSession {
 const CHAT_STORAGE_KEY = 'blazer_chat_sessions_v1';
 const ACTIVE_CHAT_STORAGE_KEY = 'blazer_active_chat_id_v1';
 const LOCALE_STORAGE_KEY = 'blazer_locale_v1';
+const DEEP_RESEARCH_STORAGE_KEY = 'blazer_deep_research_v1';
 const SERVER_BACKED_CHAT_STATE = APP_HOST === 'web';
 
 function cloneMessages(messages: ChatMessage[]): ChatMessage[] {
@@ -66,6 +67,11 @@ function loadLocale(): Locale {
   if (typeof localStorage === 'undefined') return 'es';
   const value = localStorage.getItem(LOCALE_STORAGE_KEY);
   return value === 'en' ? 'en' : 'es';
+}
+
+function loadDeepResearch(): boolean {
+  if (typeof localStorage === 'undefined') return false;
+  return localStorage.getItem(DEEP_RESEARCH_STORAGE_KEY) === '1';
 }
 
 function loadActiveChatId(records: PersistedChatSession[]): string | null {
@@ -120,6 +126,12 @@ export const app = $state({
   generatingSessions: new Set<string>(),
   compactingSessions: new Set<string>(),
   incognito:     false,
+  // Deep Research: per-chat toggle, localStorage-persisted, rides on every
+  // message while on (spec §B1). Toggling off mid-run does not kill the run.
+  deepResearch:  loadDeepResearch(),
+  // The live research card of the ACTIVE session (plan gate / running / done),
+  // fed by research_card WS events (spec §B5). One run per session at a time.
+  researchCard:  null as ResearchCardData | null,
 
   // Coder
   coderState:  'idle' as 'idle' | 'running',
@@ -274,6 +286,84 @@ function rebuildCanvasFromMessages(messages: ChatMessage[]): CanvasState {
 function persistLocale(): void {
   if (typeof localStorage === 'undefined') return;
   localStorage.setItem(LOCALE_STORAGE_KEY, app.locale);
+}
+
+function persistDeepResearch(): void {
+  if (typeof localStorage === 'undefined') return;
+  localStorage.setItem(DEEP_RESEARCH_STORAGE_KEY, app.deepResearch ? '1' : '0');
+}
+
+export function toggleDeepResearch(): void {
+  app.deepResearch = !app.deepResearch;
+  persistDeepResearch();
+}
+
+// ---- Deep Research card + canvas (spec §B5) ----
+
+function researchTimelineMarkdown(card: ResearchCardData): string {
+  const lines = card.phases
+    .filter((phase) => phase.summary.trim().length > 0)
+    .map((phase) => `${phase.icon} **${phase.label}** (${phase.elapsedS}s) — ${phase.summary}`);
+  if (lines.length === 0) return 'Sin fases todavía…';
+  return lines.join('\n\n');
+}
+
+function researchDetailMarkdown(card: ResearchCardData): string {
+  const header = `# Investigación en curso\n\n- Llamadas: ${card.stats.toolCalls}/${card.stats.budget}\n- Fuentes: ${card.stats.sources}\n`;
+  return `${header}\n## Fases\n\n${researchTimelineMarkdown(card)}`;
+}
+
+/**
+ * The run's reserved canvas document (`research:{run_id}`): the full timeline
+ * streams there while running, the report lands when done (spec §B5.3).
+ * Returns true when the document is ready to open.
+ */
+export function syncResearchCanvas(card: ResearchCardData): CanvasSnapshot | null {
+  const canvas = ensureCanvasState();
+  const id = card.canvasRef; // "research:{run_id}" — stable across events
+  const existing = canvas.canvases.find((entry) => entry.id === id);
+  const isDone = card.state === 'done';
+  const report = reportFromMessages();
+
+  const content = isDone && report
+    ? report
+    : researchDetailMarkdown(card);
+  const title = isDone
+    ? (card.reportTitle || 'Informe de investigación')
+    : 'Investigación en curso';
+
+  if (existing) {
+    existing.content = content;
+    existing.title = title;
+    return existing;
+  }
+  const created: CanvasSnapshot = {
+    id,
+    title,
+    type: 'markdown',
+    content,
+    createdAt: Date.now(),
+  };
+  canvas.canvases.push(created);
+  return created;
+}
+
+/** Open the research canvas document in the existing canvas panel (mobile:
+ *  the full-screen toggle) — no new panel component. */
+export function openResearchCanvas(card: ResearchCardData): void {
+  const canvas = ensureCanvasState();
+  const doc = syncResearchCanvas(card);
+  if (!doc) return;
+  canvas.activeCanvasId = doc.id;
+  canvas.viewMode = 'preview';
+  canvas.active = true;
+  canvas.userClosed = false;
+}
+
+/** The report is the run's final chat message — the .md download source. */
+export function reportFromMessages(): string | null {
+  const last = [...app.messages].reverse().find((message) => message.role === 'assistant');
+  return last && last.content?.trim() ? last.content.trim() : null;
 }
 
 function persistActiveChatId(): void {
@@ -537,6 +627,7 @@ export function hydrateServerChatSession(session: ChatSession, messages: ChatMes
   app.chatMessages[session.id] = cloneMessages(hydrated);
   app.messages = cloneMessages(hydrated);
   app.canvas = rebuildCanvasFromMessages(app.messages);
+  app.researchCard = null;
   app.activeChatId = session.id;
   app.incognito = Boolean(session.ephemeral);
   if (session.ephemeral) {
@@ -592,6 +683,7 @@ export function loadChatSession(id: string): void {
   app.incognito = Boolean(app.chatSessions.find((session) => session.id === id)?.ephemeral);
   app.messages = cloneMessages(messages);
   app.canvas = rebuildCanvasFromMessages(app.messages);
+  app.researchCard = null;
   app.isGenerating = false;
   app.mode = 'chat';
   persistActiveChatId();
@@ -608,6 +700,7 @@ export function startNewChat(): void {
   app.messages = [];
   app.activeChatId = null;
   app.isGenerating = false;
+  app.researchCard = null;
   app.canvas = createEmptyCanvas() as CanvasState;
   app.mode = 'chat';
   app.pendingAgentSlug = null;

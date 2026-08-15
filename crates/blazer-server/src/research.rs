@@ -1,0 +1,1205 @@
+//! Deep Research run directories, evidence store, and retention sweep.
+//!
+//! One run dir per research turn (`sessions/{id}/research/{run_id}/`) holding
+//! the run's raw material: fetched pages, the append-only tool log, the
+//! citation evidence store, and the compacted state. Disk is the memory;
+//! context is the workspace. The raw material is EPHEMERAL — swept past
+//! `retention_hours` — while `report.md` and `plan.md` survive so the chat
+//! message's download link outlives the sweep.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+use crate::backend::BackendManager;
+use crate::config::{Config, ResearchConfig, ToolsWebConfig};
+
+/// Sweep cadence: hourly — retention is measured in hours.
+const SWEEP_INTERVAL_SECS: u64 = 3600;
+
+/// Citation card, registered in `evidence.json` at fetch time. Numbering is
+/// fixed at first touch: the final writer can only reference existing `[n]`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvidenceCard {
+    pub n: u64,
+    pub url: String,
+    pub title: Option<String>,
+    pub path: String,
+}
+
+/// File names inside a run dir.
+const LOG_FILE: &str = "log.jsonl";
+const EVIDENCE_FILE: &str = "evidence.json";
+const STATE_FILE: &str = "state.md";
+const PLAN_FILE: &str = "plan.md";
+const REPORT_FILE: &str = "report.md";
+const PAGES_DIR: &str = "pages";
+
+/// Everything swept after the TTL. `report.md` + `plan.md` survive.
+const EPHEMERALS: [&str; 4] = [LOG_FILE, EVIDENCE_FILE, STATE_FILE, PAGES_DIR];
+
+/// Serializes evidence mutations so concurrent web_fetch calls (batched
+/// pages land in parallel) never clobber each other's appends.
+static EVIDENCE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub fn run_root(sessions_dir: &Path, session_id: &str) -> PathBuf {
+    sessions_dir.join(session_id).join("research")
+}
+
+pub fn run_dir(sessions_dir: &Path, session_id: &str, run_id: &str) -> PathBuf {
+    run_root(sessions_dir, session_id).join(run_id)
+}
+
+/// Web cache dir for non-research server-side fetches (Zone A).
+pub fn web_cache_dir(sessions_dir: &Path, session_id: &str) -> PathBuf {
+    sessions_dir.join(session_id).join("web_cache")
+}
+
+/// Create a fresh research run dir (new turn) — `pages/` plus the two base
+/// stores. Returns the run id.
+pub fn create_run(sessions_dir: &Path, session_id: &str) -> anyhow::Result<String> {
+    let run_id = uuid::Uuid::new_v4().to_string();
+    let dir = run_dir(sessions_dir, session_id, &run_id);
+    std::fs::create_dir_all(dir.join(PAGES_DIR))?;
+    std::fs::write(dir.join(LOG_FILE), "")?;
+    write_evidence(&dir, &[])?;
+    Ok(run_id)
+}
+
+/// Load the evidence cards of a run, in citation order.
+pub fn load_evidence(dir: &Path) -> Vec<EvidenceCard> {
+    let raw = std::fs::read_to_string(dir.join(EVIDENCE_FILE)).unwrap_or_default();
+    serde_json::from_str(&raw).unwrap_or_default()
+}
+
+fn write_evidence(dir: &Path, cards: &[EvidenceCard]) -> anyhow::Result<()> {
+    let text = serde_json::to_string_pretty(cards)?;
+    std::fs::write(dir.join(EVIDENCE_FILE), text)?;
+    Ok(())
+}
+
+/// Register a citation at fetch time — numbering fixed at first touch.
+/// Returns the card (including the assigned `n`).
+pub fn register_evidence(dir: &Path, url: &str, title: Option<&str>, path: &str) -> anyhow::Result<EvidenceCard> {
+    let _guard = EVIDENCE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut cards = load_evidence(dir);
+    let n = cards.len() as u64 + 1;
+    let card = EvidenceCard {
+        n,
+        url: url.to_string(),
+        title: title.map(str::to_string),
+        path: path.to_string(),
+    };
+    cards.push(card.clone());
+    write_evidence(dir, &cards)?;
+    Ok(card)
+}
+
+/// Next citation number (1-based), without registering.
+pub fn next_evidence_index(dir: &Path) -> u64 {
+    let _guard = EVIDENCE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    load_evidence(dir).len() as u64 + 1
+}
+
+/// Append one raw tool I/O entry to the run's living log.
+pub fn append_log(dir: &Path, entry: &serde_json::Value) {
+    let line = format!("{}\n", serde_json::to_string(entry).unwrap_or_default());
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join(LOG_FILE));
+    if let Ok(file) = file.as_mut() {
+        use std::io::Write;
+        let _ = file.write_all(line.as_bytes());
+    }
+}
+
+/// Specialist prompts — static, version-controlled (Phase 3 may surface them
+/// as user-editable skills). Each helper call carries its dedicated file.
+pub mod prompts {
+    /// Query planning: topic/plan → batched, broad→narrow query sets.
+    pub const SEARCHER: &str = include_str!("../../../prompts/research/searcher.md");
+    /// Snapshot compaction + final curation: raw findings → state.md.
+    pub const CURATOR: &str = include_str!("../../../prompts/research/curator.md");
+    /// Coverage critique: question + plan + state digest → gaps.
+    pub const REVIEWER: &str = include_str!("../../../prompts/research/reviewer.md");
+}
+
+/// Helper role identifiers for the feature-only specialists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Searcher,
+    Curator,
+    Reviewer,
+}
+
+/// Resolved per-run research settings (spec §B6).
+#[derive(Debug, Clone)]
+pub struct ResearchSettings {
+    pub searcher_model: String,
+    pub curator_model: String,
+    pub reviewer_model: String,
+    pub reviewer_enabled: bool,
+    pub max_tool_calls: usize,
+    pub max_searches_per_topic: usize,
+    pub snapshot_context_pct: u32,
+    pub retention_hours: u64,
+}
+
+impl ResearchSettings {
+    pub fn from_config(config: &Config) -> Self {
+        Self::from_research(&config.research)
+    }
+
+    pub fn from_research(research: &ResearchConfig) -> Self {
+        Self {
+            searcher_model: research.searcher_model.clone(),
+            curator_model: research.curator_model.clone(),
+            reviewer_model: research.reviewer_model.clone(),
+            reviewer_enabled: research.reviewer_enabled,
+            max_tool_calls: research.max_tool_calls,
+            max_searches_per_topic: research.max_searches_per_topic,
+            snapshot_context_pct: research.snapshot_context_pct,
+            retention_hours: research.retention_hours,
+        }
+    }
+
+    /// The role's model spec: `None`/`"session"` → the session's provider and
+    /// model; `"provider_id"` or `"provider_id/model"` → a dedicated route.
+    pub fn role_spec(&self, role: Role) -> Option<&str> {
+        let value = match role {
+            Role::Searcher => &self.searcher_model,
+            Role::Curator => &self.curator_model,
+            Role::Reviewer => &self.reviewer_model,
+        };
+        let trimmed = value.trim();
+        (trimmed != "session" && !trimmed.is_empty()).then_some(trimmed)
+    }
+}
+
+/// Resolve a helper role's provider handle. `None` spec (session) → the
+/// session's own handle, so a local-model user configures nothing and every
+/// helper runs on their model. Resolution failure is the CALLER's problem —
+/// helper callers degrade gracefully (filter → truncation; curator/reviewer
+/// → skip with a logged warning) rather than failing the run.
+pub async fn resolve_helper_handle(
+    backend: &BackendManager,
+    spec: Option<&str>,
+    session_handle: &crate::backend::BackendProviderHandle,
+) -> anyhow::Result<crate::backend::BackendProviderHandle> {
+    match spec {
+        None => Ok(session_handle.clone()),
+        Some(spec) => {
+            let (pid, model_override) = match spec.split_once('/') {
+                Some((p, rest)) if !rest.is_empty() => (p, Some(rest)),
+                _ => (spec, None),
+            };
+            backend.provider_handle_for(pid, model_override).await
+        }
+    }
+}
+
+/// Run one helper completion with the role's dedicated prompt file. Callers
+/// substitute their placeholders before calling; this only owns transport +
+/// token cap. Errors propagate — callers decide how to degrade.
+pub async fn helper_completion(
+    handle: crate::backend::BackendProviderHandle,
+    system_prompt: &str,
+    user_prompt: String,
+    max_tokens: u32,
+) -> anyhow::Result<String> {
+    crate::complete_with_handle(handle, system_prompt.to_string(), user_prompt, max_tokens, 0.2)
+        .await
+}
+
+// ---------------------------------------------------------------------------
+// Live run state → ResearchCard events (spec §B5)
+// ---------------------------------------------------------------------------
+
+use blazer_common::protocol::{ResearchCard, ResearchPhase, ResearchStats};
+use blazer_common::ServerMessage;
+
+/// Live state of one research run, fed by the agent-message forwarding loop.
+/// All status events derive from the run's tool traffic — no extra model cost.
+pub struct RunTracker {
+    pub run_id: String,
+    pub run_dir: PathBuf,
+    pub settings: ResearchSettings,
+    started: std::time::Instant,
+    tool_calls: u64,
+    /// The plan proposal has been seen (plan_write landed) — the gate is
+    /// pending until the user answers accept/reject.
+    plan_seen: bool,
+    /// The gate ask has been emitted with its id.
+    gate_sent: bool,
+    phases: Vec<ResearchPhase>,
+    /// tool_id → name for in-flight calls.
+    pending: std::collections::HashMap<String, String>,
+    /// Text of the response currently streaming.
+    response_buf: String,
+    /// The last COMPLETED response — the report if no newer response exists.
+    last_response: String,
+    /// The user's research question — reviewer input (spec §B9).
+    question: String,
+    /// The approved plan's content (last plan_write/plan_edit) — reviewer +
+    /// curator input.
+    plan: String,
+    /// web_search calls completed since the last gap-check review.
+    searches_since_review: u64,
+    /// A reviewer call has been fired for the current round.
+    review_in_flight: bool,
+    /// A snapshot (curator compaction) has been fired for this run.
+    snapshot_fired: bool,
+}
+
+fn elapsed_s(started: &std::time::Instant) -> u64 {
+    started.elapsed().as_secs()
+}
+
+/// First meaningful line of a tool output, as the phase's one-liner.
+fn first_line_summary(output: &str, max: usize) -> String {
+    let line = output
+        .lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty()
+                && !line.starts_with('#')
+                && !line.starts_with("- ")
+                && !line.starts_with("- URL:")
+        })
+        .next()
+        .unwrap_or("");
+    let mut summary: String = line.chars().take(max).collect();
+    if line.chars().count() > max {
+        summary.push('…');
+    }
+    summary
+}
+
+fn phase_for_tool(name: &str, output: &str) -> Option<(String, String, String)> {
+    match name {
+        "plan_write" => Some(("📝".into(), "Plan".into(), first_line_summary(output, 90))),
+        "web_search" => Some(("🔎".into(), "Búsqueda".into(), first_line_summary(output, 90))),
+        "web_fetch" | "read_file" | "grep" => {
+            Some(("📖".into(), "Lectura".into(), first_line_summary(output, 90)))
+        }
+        "artifact_publish" => Some(("📦".into(), "Informe".into(), first_line_summary(output, 90))),
+        _ => None,
+    }
+}
+
+impl RunTracker {
+    pub fn new(run_id: String, run_dir: PathBuf, settings: ResearchSettings) -> Self {
+        Self {
+            run_id,
+            run_dir,
+            settings,
+            started: std::time::Instant::now(),
+            tool_calls: 0,
+            plan_seen: false,
+            gate_sent: false,
+            phases: Vec::new(),
+            pending: std::collections::HashMap::new(),
+            response_buf: String::new(),
+            last_response: String::new(),
+            question: String::new(),
+            plan: String::new(),
+            searches_since_review: 0,
+            review_in_flight: false,
+            snapshot_fired: false,
+        }
+    }
+
+    /// The user's question — kept as reviewer input.
+    pub fn set_question(&mut self, question: &str) {
+        self.question = question.trim().to_string();
+    }
+
+    fn sources(&self) -> u64 {
+        load_evidence(&self.run_dir).len() as u64
+    }
+
+    fn card(&self, state: &str, extra: impl FnOnce(&mut ResearchCard)) -> ServerMessage {
+        let mut card = ResearchCard {
+            session_id: String::new(),
+            state: state.to_string(),
+            canvas_ref: format!("research:{}", self.run_id),
+            plan_summary: None,
+            ask_id: None,
+            report_title: None,
+            takeaway: None,
+            phases: self.phases.clone(),
+            stats: ResearchStats {
+                tool_calls: self.tool_calls,
+                budget: self.settings.max_tool_calls as u64,
+                sources: self.sources(),
+            },
+        };
+        extra(&mut card);
+        ServerMessage::ResearchCard(card)
+    }
+
+    /// A tool call went out. Tracks in-flight names, opens a phase for the
+    /// meaningful tools, and — on the first plan_write — emits the plan card.
+    pub fn on_tool_request(
+        &mut self,
+        tool_id: &str,
+        name: &str,
+        args: &serde_json::Value,
+    ) -> Vec<ServerMessage> {
+        let mut events = Vec::new();
+        self.pending.insert(tool_id.to_string(), name.to_string());
+        self.tool_calls += 1;
+
+        if name == "plan_write" && !self.plan_seen {
+            self.plan_seen = true;
+            // 1–2 line summary from the plan content (title or first lines).
+            let summary = args
+                .get("title")
+                .and_then(|value| value.as_str())
+                .map(str::to_string)
+                .or_else(|| {
+                    args.get("content").and_then(|value| value.as_str()).map(|content| {
+                        content
+                            .lines()
+                            .filter(|line| !line.trim().is_empty())
+                            .take(2)
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                })
+                .unwrap_or_else(|| "Plan de investigación propuesto".to_string());
+            let mut summary: String = summary.chars().take(160).collect();
+            if summary.len() > 159 {
+                summary.push('…');
+            }
+            events.push(self.card("plan", |card| {
+                card.plan_summary = Some(summary);
+            }));
+        }
+
+        // Track the plan content (plan_write/plan_edit) — reviewer + curator
+        // input, persisted to plan.md at run end.
+        if matches!(name, "plan_write" | "plan_edit") {
+            if let Some(content) = args.get("content").and_then(|value| value.as_str()) {
+                self.plan = content.trim().to_string();
+            } else if name == "plan_write" {
+                if let Some(title) = args.get("title").and_then(|value| value.as_str()) {
+                    self.plan = title.trim().to_string();
+                }
+            }
+        }
+
+        if let Some((icon, label, _)) = phase_for_tool(name, "") {
+            self.phases.push(ResearchPhase {
+                icon,
+                label,
+                summary: String::new(),
+                elapsed_s: elapsed_s(&self.started),
+                status: "active".to_string(),
+            });
+            events.push(self.card("running", |_| {}));
+        }
+        events
+    }
+
+    /// A tool call finished: closes its phase with a 1-line summary and
+    /// emits the running card with fresh stats.
+    pub fn on_tool_completed(&mut self, tool_id: &str, output: &str) -> Vec<ServerMessage> {
+        let name = self.pending.remove(tool_id);
+        if let Some(name) = name {
+            if name == "web_search" {
+                self.searches_since_review += 1;
+            }
+            if let Some((icon, label, summary)) = phase_for_tool(&name, output) {
+                if let Some(phase) = self
+                    .phases
+                    .iter_mut()
+                    .rev()
+                    .find(|phase| phase.icon == icon && phase.label == label && phase.status == "active")
+                {
+                    phase.summary = summary;
+                    phase.elapsed_s = elapsed_s(&self.started);
+                    phase.status = "done".to_string();
+                }
+            }
+        }
+        vec![self.card("running", |_| {})]
+    }
+
+    /// Gap-check trigger (spec §B9): a round of searches has completed since
+    /// the last review. Only true when the reviewer is enabled; the caller
+    /// fires the call once and then marks it via [`mark_review_fired`].
+    pub fn reviewer_due(&self) -> bool {
+        self.settings.reviewer_enabled
+            && !self.review_in_flight
+            && self.searches_since_review >= self.settings.max_searches_per_topic.max(1) as u64
+    }
+
+    pub fn mark_review_fired(&mut self) {
+        self.review_in_flight = true;
+        self.searches_since_review = 0;
+    }
+
+    /// Budget exhaustion is near (spec §B8): a curator snapshot is due once.
+    pub fn snapshot_due(&self) -> bool {
+        !self.snapshot_fired
+            && self.tool_calls as f32
+                >= self.settings.max_tool_calls.max(1) as f32 * 0.85
+    }
+
+    pub fn mark_snapshot_fired(&mut self) {
+        self.snapshot_fired = true;
+    }
+
+    /// Reviewer input snapshot: (question, plan, run_dir).
+    pub fn reviewer_input(&self) -> (&str, &str, &Path) {
+        (&self.question, &self.plan, &self.run_dir)
+    }
+
+    /// The agent asked a question. During the plan gate the options are
+    /// reshaped to Aceptar/Rechazar (the gate IS an ask, spec §B5.2) and the
+    /// card carries the ask id so the client's buttons answer it.
+    pub fn on_ask(&mut self, question: &str, options: &[String]) -> (Vec<String>, Vec<ServerMessage>) {
+        if self.plan_seen && !self.gate_sent {
+            self.gate_sent = true;
+            let reshaped = vec!["Aceptar".to_string(), "Rechazar".to_string()];
+            let ask_id = uuid::Uuid::new_v4().to_string();
+            let summary = question
+                .lines()
+                .next()
+                .map(str::to_string)
+                .unwrap_or_else(|| "Plan propuesto — revísalo antes de continuar".to_string());
+            let event = self.card("plan", |card| {
+                card.plan_summary = Some(summary);
+                card.ask_id = Some(ask_id);
+            });
+            (reshaped, vec![event])
+        } else {
+            (options.to_vec(), Vec::new())
+        }
+    }
+
+    /// Streamed response text — the buffer is what the run ends with.
+    pub fn on_chunk(&mut self, content: &str) {
+        self.response_buf.push_str(content);
+    }
+
+    /// One model response finished (more turns may follow) — snapshot it as
+    /// the latest completed response and reset the stream buffer.
+    pub fn on_response_complete(&mut self) {
+        self.last_response = std::mem::take(&mut self.response_buf);
+    }
+
+    /// The run ended: persist the report to `report.md` (survives the sweep),
+    /// derive title + takeaway, and emit the done card. The report is the
+    /// final response — the stream buffer if anything arrived after the last
+    /// ResponseComplete, else the last completed one.
+    pub fn on_done(&mut self, session_id: &str) -> Vec<ServerMessage> {
+        let report = if self.response_buf.trim().is_empty() {
+            self.last_response.trim()
+        } else {
+            self.response_buf.trim()
+        }
+        .to_string();
+        if !report.is_empty() {
+            if let Err(error) = std::fs::write(self.run_dir.join(REPORT_FILE), &report) {
+                tracing::warn!(error = %error, "research report.md write failed");
+            }
+        }
+        let title = report
+            .lines()
+            .find(|line| line.starts_with('#') || !line.trim().is_empty())
+            .map(|line| line.trim_start_matches('#').trim().to_string())
+            .filter(|line| !line.is_empty());
+        let takeaway = report
+            .lines()
+            .skip(1)
+            .find(|line| !line.trim().is_empty() && !line.starts_with('#'))
+            .map(|line| {
+                let mut line = line.trim().to_string();
+                if line.chars().count() > 120 {
+                    line.truncate(120);
+                    line.push('…');
+                }
+                line
+            });
+        // Ensure no phase is left "active".
+        for phase in &mut self.phases {
+            phase.status = "done".to_string();
+        }
+        // The approved plan survives the sweep (spec §B3).
+        if !self.plan.is_empty() {
+            if let Err(error) = std::fs::write(self.run_dir.join(PLAN_FILE), &self.plan) {
+                tracing::warn!(error = %error, "research plan.md write failed");
+            }
+        }
+        vec![self.card("done", |card| {
+            card.session_id = session_id.to_string();
+            card.report_title = title;
+            card.takeaway = takeaway;
+        })]
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reviewer (gap-check) + curator (snapshot) helper calls — spec §B8/§B9
+// ---------------------------------------------------------------------------
+
+/// A digest of the run's evidence cards, for helper prompts.
+fn evidence_digest(run_dir: &Path) -> String {
+    let cards = load_evidence(run_dir);
+    if cards.is_empty() {
+        return "(ninguna fuente todavía)".to_string();
+    }
+    cards
+        .iter()
+        .map(|card| {
+            format!(
+                "[{}] {} — {}{}",
+                card.n,
+                card.title.as_deref().unwrap_or("(sin título)"),
+                card.url,
+                card.path
+                    .as_str()
+                    .strip_prefix("pages/")
+                    .map(|p| format!(" ({p})"))
+                    .unwrap_or_default()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The tail of the raw log — the "living reference" the helpers read.
+fn log_tail(run_dir: &Path) -> String {
+    let raw = std::fs::read_to_string(run_dir.join(LOG_FILE)).unwrap_or_default();
+    let lines: Vec<&str> = raw.lines().collect();
+    let start = lines.len().saturating_sub(40);
+    lines[start..].join("\n")
+}
+
+/// The reviewer's user prompt: question + plan + state digest (pure — the
+/// spec's `{question, plan, state}` triple).
+pub fn reviewer_prompt(question: &str, plan: &str, run_dir: &Path) -> String {
+    let state = format!(
+        "Fuentes registradas:\n{}\n\nÚltimas entradas del log:\n{}",
+        evidence_digest(run_dir),
+        log_tail(run_dir)
+    );
+    prompts::REVIEWER
+        .replace("{question}", question)
+        .replace("{plan}", plan)
+        .replace("{state}", &state)
+}
+
+/// The curator's user prompt: raw findings + evidence + plan progress.
+pub fn curator_prompt(plan: &str, run_dir: &Path) -> String {
+    prompts::CURATOR
+        .replace("{findings}", &log_tail(run_dir))
+        .replace("{evidence}", &evidence_digest(run_dir))
+        .replace("{plan_progress}", plan)
+}
+
+/// Coverage critique at a gap-check (spec §B9). `None` when the reviewer is
+/// disabled, no helper model is resolvable, or the call fails — the run
+/// continues either way (never a hard failure).
+pub async fn run_reviewer(
+    backend: &BackendManager,
+    settings: &ResearchSettings,
+    session_handle: &crate::backend::BackendProviderHandle,
+    question: &str,
+    plan: &str,
+    run_dir: &Path,
+) -> Option<String> {
+    if !settings.reviewer_enabled {
+        return None;
+    }
+    let handle = resolve_helper_handle(backend, settings.role_spec(Role::Reviewer), session_handle)
+        .await
+        .ok()?;
+    match helper_completion(
+        handle,
+        "You are a research coverage reviewer.",
+        reviewer_prompt(question, plan, run_dir),
+        256,
+    )
+    .await
+    {
+        Ok(text) if !text.trim().is_empty() => Some(text.trim().to_string()),
+        Ok(_) => None,
+        Err(error) => {
+            tracing::warn!(error = %error, "reviewer helper call failed; run continues");
+            None
+        }
+    }
+}
+
+/// Snapshot compaction (spec §B8): the curator writes `state.md` from the raw
+/// findings + evidence + plan progress. `None` on any failure — the loop keeps
+/// its own context; the snapshot only organizes disk state.
+pub async fn run_curator_snapshot(
+    backend: &BackendManager,
+    settings: &ResearchSettings,
+    session_handle: &crate::backend::BackendProviderHandle,
+    plan: &str,
+    run_dir: &Path,
+) -> Option<String> {
+    let handle = resolve_helper_handle(backend, settings.role_spec(Role::Curator), session_handle)
+        .await
+        .ok()?;
+    match helper_completion(
+        handle,
+        "You are a research curator.",
+        curator_prompt(plan, run_dir),
+        1024,
+    )
+    .await
+    {
+        Ok(text) if !text.trim().is_empty() => {
+            let state = text.trim().to_string();
+            if let Err(error) = std::fs::write(run_dir.join(STATE_FILE), &state) {
+                tracing::warn!(error = %error, "state.md write failed");
+                return None;
+            }
+            Some(state)
+        }
+        Ok(_) => None,
+        Err(error) => {
+            tracing::warn!(error = %error, "curator helper call failed; run continues");
+            None
+        }
+    }
+}
+
+/// Sweep one run dir: past the TTL, delete the ephemerals
+/// (pages/, log, evidence, state) and spare report.md/plan.md.
+/// A run inside its TTL is untouched — the resume-with-changes window.
+fn sweep_run(dir: &Path, retention_hours: u64) {
+    let Ok(meta) = std::fs::metadata(dir) else { return };
+    let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+    // `modified` is not the same as age-since-creation, but it is what the
+    // existing 7-day tmp sweep keys on and it matches "no activity = stale".
+    let age = std::time::SystemTime::now()
+        .duration_since(modified)
+        .unwrap_or_default();
+    if age.as_secs() < retention_hours * 3600 {
+        return;
+    }
+
+    for name in EPHEMERALS {
+        let path = dir.join(name);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&path);
+    }
+}
+
+/// Sweep research run dirs and `web_cache/` dirs across every session.
+/// Returns the number of run dirs visited.
+pub fn sweep(
+    sessions_dir: &Path,
+    retention_hours: u64,
+) -> u64 {
+    let Ok(entries) = std::fs::read_dir(sessions_dir) else {
+        return 0;
+    };
+    let mut visited = 0u64;
+    for entry in entries.flatten() {
+        let session_dir = entry.path();
+        for run in std::fs::read_dir(session_dir.join("research")).into_iter().flatten().flatten() {
+            sweep_run(&run.path(), retention_hours);
+            visited += 1;
+        }
+        // Zone A server fetches outside research runs land in web_cache/ and
+        // share the same TTL (spec §A2 retention column).
+        let cache = session_dir.join("web_cache");
+        if let Ok(entries) = std::fs::read_dir(&cache) {
+            for file in entries.flatten() {
+                let path = file.path();
+                let stale = std::fs::metadata(&path)
+                    .and_then(|meta| meta.modified())
+                    .map(|modified| {
+                        std::time::SystemTime::now()
+                            .duration_since(modified)
+                            .map(|age| age.as_secs() >= retention_hours * 3600)
+                            .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+                if stale {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+    }
+    visited
+}
+
+/// Startup + periodic sweep task. Runs once immediately, then hourly.
+/// Reads `retention_hours` from the live settings each pass so runtime edits
+/// (the Deep Research settings tab) take effect without a restart.
+pub(crate) fn spawn_sweep_task(
+    sessions_dir: PathBuf,
+    research_config: Arc<tokio::sync::RwLock<ResearchConfig>>,
+) {
+    tokio::spawn(async move {
+        let mut first = true;
+        loop {
+            if !first {
+                tokio::time::sleep(std::time::Duration::from_secs(SWEEP_INTERVAL_SECS)).await;
+            }
+            first = false;
+            let retention_hours = research_config.read().await.retention_hours;
+            let dir = sessions_dir.clone();
+            let visited = tokio::task::spawn_blocking(move || sweep(&dir, retention_hours))
+                .await
+                .unwrap_or(0);
+            if visited > 0 {
+                tracing::info!(visited, "research retention sweep");
+            }
+        }
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Writable settings store ([research] + [tools.web] runtime overrides)
+// ---------------------------------------------------------------------------
+
+/// Persisted runtime overrides for `[research]` + `[tools.web]` — full
+/// snapshots (defaults filled), written beside routes.json in the writable
+/// config dir, the same backend-config update path every other setting uses.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ResearchSettingsStoreFile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub research: Option<ResearchConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tools_web: Option<ToolsWebConfig>,
+}
+
+pub fn load_settings_store() -> ResearchSettingsStoreFile {
+    let Some(path) = blazer_common::llm::writable_research_settings_path() else {
+        return ResearchSettingsStoreFile::default();
+    };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return ResearchSettingsStoreFile::default();
+    };
+    serde_json::from_str(&text).unwrap_or_default()
+}
+
+pub fn save_settings_store(store: &ResearchSettingsStoreFile) -> std::io::Result<()> {
+    let Some(path) = blazer_common::llm::writable_research_settings_path() else {
+        return Ok(());
+    };
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let text = serde_json::to_string_pretty(store).map_err(std::io::Error::other)?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, &path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use toml::from_str;
+
+    fn temp_root() -> PathBuf {
+        std::env::temp_dir().join(format!("blazer-research-test-{}", uuid::Uuid::new_v4()))
+    }
+
+    #[test]
+    fn citation_ids_are_fixed_in_first_touch_order() {
+        let root = temp_root();
+        let run = create_run(&root, "sess-1").unwrap();
+        let dir = run_dir(&root, "sess-1", &run);
+
+        let a = register_evidence(&dir, "https://a", Some("A"), "pages/001-a.md").unwrap();
+        let b = register_evidence(&dir, "https://b", None, "pages/002-b.md").unwrap();
+        assert_eq!(a.n, 1);
+        assert_eq!(b.n, 2);
+        assert_eq!(next_evidence_index(&dir), 3);
+
+        let loaded = load_evidence(&dir);
+        assert_eq!(loaded.len(), 2);
+        assert_eq!(loaded[0].url, "https://a");
+        assert_eq!(loaded[1].n, 2);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn evidence_survives_reload_and_keeps_order() {
+        let root = temp_root();
+        let run = create_run(&root, "s").unwrap();
+        let dir = run_dir(&root, "s", &run);
+        register_evidence(&dir, "https://x", None, "pages/001-x.md").unwrap();
+        // Reload from disk (drop caches — load_evidence always reads disk).
+        let loaded = load_evidence(&dir);
+        assert_eq!(loaded[0].n, 1);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn run_dir_layout_has_pages_log_and_evidence() {
+        let root = temp_root();
+        let run = create_run(&root, "s").unwrap();
+        let dir = run_dir(&root, "s", &run);
+        assert!(dir.join(PAGES_DIR).is_dir());
+        assert!(dir.join(LOG_FILE).is_file());
+        assert!(dir.join(EVIDENCE_FILE).is_file());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn sweep_deletes_ephemerals_but_spares_report_and_plan() {
+        let root = temp_root();
+        let run = create_run(&root, "s").unwrap();
+        let dir = run_dir(&root, "s", &run);
+        std::fs::write(dir.join("pages/001-x.md"), "page").unwrap();
+        std::fs::write(dir.join(REPORT_FILE), "final").unwrap();
+        std::fs::write(dir.join(PLAN_FILE), "plan").unwrap();
+        std::fs::write(dir.join(STATE_FILE), "state").unwrap();
+
+        // Force the run to look old: 0 retention means everything is stale.
+        sweep(&root, 0);
+
+        assert!(dir.join(REPORT_FILE).is_file(), "report.md survives");
+        assert!(dir.join(PLAN_FILE).is_file(), "plan.md survives");
+        assert!(!dir.join(STATE_FILE).exists());
+        assert!(!dir.join(EVIDENCE_FILE).exists());
+        assert!(!dir.join(LOG_FILE).exists());
+        assert!(!dir.join(PAGES_DIR).exists());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn sweep_never_touches_a_run_inside_its_ttl() {
+        let root = temp_root();
+        let run = create_run(&root, "s").unwrap();
+        let dir = run_dir(&root, "s", &run);
+        std::fs::write(dir.join("pages/001-x.md"), "page").unwrap();
+        std::fs::write(dir.join(STATE_FILE), "state").unwrap();
+
+        // Huge TTL → nothing stale.
+        sweep(&root, 24 * 365);
+
+        assert!(dir.join("pages/001-x.md").is_file());
+        assert!(dir.join(STATE_FILE).is_file());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn sweep_cleans_stale_web_cache_files() {
+        let root = temp_root();
+        let cache = web_cache_dir(&root, "s");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("old.md"), "x").unwrap();
+
+        sweep(&root, 0);
+        assert!(!cache.join("old.md").exists());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn append_log_writes_jsonl_lines() {
+        let root = temp_root();
+        let run = create_run(&root, "s").unwrap();
+        let dir = run_dir(&root, "s", &run);
+        append_log(&dir, &serde_json::json!({"tool": "web_search", "ok": true}));
+        append_log(&dir, &serde_json::json!({"tool": "web_fetch", "ok": false}));
+        let raw = std::fs::read_to_string(dir.join(LOG_FILE)).unwrap();
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert_eq!(serde_json::from_str::<serde_json::Value>(lines[0]).unwrap()["tool"], "web_search");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    // ---- [research] settings + helper-role resolution ----
+
+    #[test]
+    fn research_settings_default_everything_to_session() {
+        let settings = ResearchSettings::from_config(&Config::default());
+        assert_eq!(settings.searcher_model, "session");
+        assert_eq!(settings.curator_model, "session");
+        assert_eq!(settings.reviewer_model, "session");
+        assert!(settings.reviewer_enabled);
+        assert_eq!(settings.max_tool_calls, 40);
+        assert_eq!(settings.max_searches_per_topic, 5);
+        assert_eq!(settings.snapshot_context_pct, 85);
+        assert_eq!(settings.retention_hours, 24);
+
+        assert_eq!(settings.role_spec(Role::Searcher), None);
+        assert_eq!(settings.role_spec(Role::Curator), None);
+        assert_eq!(settings.role_spec(Role::Reviewer), None);
+    }
+
+    #[test]
+    fn research_settings_resolve_role_specs_and_toggles() {
+        let config: Config = toml::from_str(
+            r#"
+[research]
+searcher_model = "cheap/qwen3-4b"
+curator_model = "session"
+reviewer_model = "curator"
+reviewer_enabled = false
+max_tool_calls = 12
+max_searches_per_topic = 3
+snapshot_context_pct = 70
+retention_hours = 6
+"#,
+        )
+        .unwrap();
+        let settings = ResearchSettings::from_config(&config);
+        assert_eq!(settings.role_spec(Role::Searcher), Some("cheap/qwen3-4b"));
+        assert_eq!(settings.role_spec(Role::Curator), None);
+        assert_eq!(settings.role_spec(Role::Reviewer), Some("curator"));
+        assert!(!settings.reviewer_enabled);
+        assert_eq!(settings.max_tool_calls, 12);
+        assert_eq!(settings.max_searches_per_topic, 3);
+        assert_eq!(settings.snapshot_context_pct, 70);
+        assert_eq!(settings.retention_hours, 6);
+    }
+
+    #[test]
+    fn research_settings_partial_section_merges_with_defaults() {
+        let config: Config = toml::from_str(
+            r#"
+[research]
+max_tool_calls = 7
+"#,
+        )
+        .unwrap();
+        let settings = ResearchSettings::from_config(&config);
+        assert_eq!(settings.max_tool_calls, 7);
+        assert_eq!(settings.max_searches_per_topic, 5);
+        assert_eq!(settings.retention_hours, 24);
+        assert!(settings.reviewer_enabled);
+    }
+
+    /// Every helper call carries its dedicated prompt file (spec §B4): the
+    /// role prompts are embedded, non-empty, and named for their role.
+    #[test]
+    fn specialist_prompts_are_embedded_and_distinct() {
+        assert!(prompts::SEARCHER.contains("Query Planner"));
+        assert!(prompts::CURATOR.contains("Research Curator"));
+        assert!(prompts::REVIEWER.contains("Research Reviewer"));
+        assert!(prompts::SEARCHER.contains("{topic}"));
+        assert!(prompts::CURATOR.contains("{findings}"));
+        assert!(prompts::CURATOR.contains("{evidence}"));
+        assert!(prompts::REVIEWER.contains("{question}"));
+    }
+
+    // ---- RunTracker: the card lifecycle (spec §B5) ----
+
+    fn tracker_with_run() -> (RunTracker, PathBuf, PathBuf) {
+        let root = temp_root();
+        let run = create_run(&root, "sess-1").unwrap();
+        let dir = run_dir(&root, "sess-1", &run);
+        let tracker = RunTracker::new(
+            run,
+            dir.clone(),
+            ResearchSettings::from_config(&Config::default()),
+        );
+        (tracker, dir, root)
+    }
+
+    fn card_of(events: &[ServerMessage]) -> Option<ResearchCard> {
+        for event in events {
+            if let ServerMessage::ResearchCard(card) = event {
+                return Some(card.clone());
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn plan_write_emits_plan_card_with_summary() {
+        let (mut tracker, _dir, root) = tracker_with_run();
+        let events = tracker.on_tool_request(
+            "t1",
+            "plan_write",
+            &serde_json::json!({"title": "Plan: fuentes de energía", "content": "1. hidro\n2. solar"}),
+        );
+        let card = card_of(&events).expect("plan card");
+        assert_eq!(card.state, "plan");
+        assert_eq!(card.canvas_ref, format!("research:{}", tracker.run_id));
+        assert!(card.plan_summary.as_deref().unwrap_or_default().contains("Plan: fuentes"));
+        assert!(card.ask_id.is_none(), "the gate ask comes later");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn gate_ask_is_reshaped_to_accept_reject_exactly_once() {
+        let (mut tracker, _dir, root) = tracker_with_run();
+        tracker.on_tool_request("t1", "plan_write", &serde_json::json!({}));
+        let (options, events) = tracker.on_ask("¿Apruebas el plan?", &["Sí".into(), "No".into()]);
+        assert_eq!(options, vec!["Aceptar", "Rechazar"]);
+        let card = card_of(&events).expect("plan card with ask id");
+        assert!(card.ask_id.is_some());
+
+        // A second ask (e.g. a later clarification) is NOT reshaped.
+        let (options, events) = tracker.on_ask("¿Otra cosa?", &["Sí".into()]);
+        assert_eq!(options, vec!["Sí"]);
+        assert!(events.is_empty());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn tool_traffic_builds_phases_and_stats() {
+        let (mut tracker, dir, root) = tracker_with_run();
+        tracker.on_tool_request("t1", "web_search", &serde_json::json!({"query": "x"}));
+        let events = tracker.on_tool_completed("t1", "# WebSearch\n- Provider: exa\n- Query: x\n\n1. T\n   URL: https://u\n");
+        let card = card_of(&events).unwrap();
+        assert_eq!(card.state, "running");
+        assert_eq!(card.stats.tool_calls, 1);
+        assert_eq!(card.stats.budget, 40);
+        let phase = card.phases.iter().find(|p| p.label == "Búsqueda").unwrap();
+        assert_eq!(phase.status, "done");
+        assert!(phase.summary.contains("T"));
+
+        // Sources count comes from the evidence store.
+        register_evidence(&dir, "https://u", None, "pages/001-u.md").unwrap();
+        let events = tracker.on_tool_completed("t9", "# WebFetch\n- URL: https://u\n- Saved: pages/001-u.md (3 chars)\n");
+        let card = card_of(&events).unwrap();
+        assert_eq!(card.stats.sources, 1);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn done_writes_report_md_and_emits_done_card() {
+        let (mut tracker, dir, root) = tracker_with_run();
+        tracker.on_chunk("# Energía renovable en 2030\n\nLa eólica lidera. [1]\n\n### Sources\n[1] T — https://u\n");
+        let events = tracker.on_done("sess-1");
+        let card = card_of(&events).expect("done card");
+        assert_eq!(card.state, "done");
+        assert!(card.report_title.as_deref().unwrap_or_default().contains("Energía renovable"));
+        assert!(card.takeaway.as_deref().unwrap_or_default().contains("eólica"));
+
+        let saved = std::fs::read_to_string(dir.join(REPORT_FILE)).unwrap();
+        assert!(saved.contains("### Sources"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn intermediate_responses_do_not_become_the_report() {
+        let (mut tracker, dir, root) = tracker_with_run();
+        tracker.on_chunk("planning…");
+        tracker.on_response_complete(); // intermediate answer ends
+        tracker.on_chunk("# Informe final\n\nContenido.\n");
+        tracker.on_done("sess-1");
+        let saved = std::fs::read_to_string(dir.join(REPORT_FILE)).unwrap();
+        assert!(saved.contains("Informe final"));
+        assert!(!saved.contains("planning…"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    // ---- Reviewer at gap-check + curator snapshot (spec §B8/§B9) ----
+
+    #[test]
+    fn reviewer_is_due_only_after_a_full_search_round_and_when_enabled() {
+        let (mut tracker, _dir, root) = tracker_with_run();
+        assert!(!tracker.reviewer_due(), "no searches yet");
+
+        for i in 0..4 {
+            tracker.on_tool_request(&format!("t{i}"), "web_search", &serde_json::json!({}));
+            tracker.on_tool_completed(&format!("t{i}"), "# WebSearch\n");
+        }
+        assert!(!tracker.reviewer_due(), "4 searches < round of 5");
+
+        tracker.on_tool_request("t5", "web_search", &serde_json::json!({}));
+        tracker.on_tool_completed("t5", "# WebSearch\n");
+        assert!(tracker.reviewer_due(), "5 searches complete the round");
+
+        tracker.mark_review_fired();
+        assert!(!tracker.reviewer_due(), "one review per round");
+        assert_eq!(tracker.searches_since_review, 0);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn disabled_reviewer_is_never_due() {
+        let mut config = Config::default();
+        config.research.reviewer_enabled = false;
+        let root = temp_root();
+        let run = create_run(&root, "s").unwrap();
+        let dir = run_dir(&root, "s", &run);
+        let mut tracker = RunTracker::new(run, dir, ResearchSettings::from_config(&config));
+        for i in 0..10 {
+            tracker.on_tool_request(&format!("t{i}"), "web_search", &serde_json::json!({}));
+            tracker.on_tool_completed(&format!("t{i}"), "# WebSearch\n");
+        }
+        assert!(!tracker.reviewer_due());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn snapshot_fires_once_near_budget_exhaustion() {
+        let mut config = Config::default();
+        config.research.max_tool_calls = 10;
+        let root = temp_root();
+        let run = create_run(&root, "s").unwrap();
+        let dir = run_dir(&root, "s", &run);
+        let mut tracker = RunTracker::new(run, dir, ResearchSettings::from_config(&config));
+
+        assert!(!tracker.snapshot_due());
+        for i in 0..6 {
+            tracker.on_tool_request(&format!("t{i}"), "web_search", &serde_json::json!({}));
+            tracker.on_tool_completed(&format!("t{i}"), "# WebSearch\n");
+        }
+        assert!(!tracker.snapshot_due(), "6/10 is under the 85% line");
+
+        for i in 6..9 {
+            tracker.on_tool_request(&format!("t{i}"), "web_search", &serde_json::json!({}));
+            tracker.on_tool_completed(&format!("t{i}"), "# WebSearch\n");
+        }
+        assert!(tracker.snapshot_due(), "9/10 trips the snapshot threshold");
+        tracker.mark_snapshot_fired();
+        assert!(!tracker.snapshot_due(), "one snapshot per run");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Snapshot compaction rebuilds the helper's input from disk: question +
+    /// plan + evidence + raw log — the spec's "question + approved plan +
+    /// state.md" reconstruction sources.
+    #[test]
+    fn reviewer_and_curator_prompts_carry_question_plan_and_evidence() {
+        let root = temp_root();
+        let run = create_run(&root, "s").unwrap();
+        let dir = run_dir(&root, "s", &run);
+        register_evidence(&dir, "https://u", Some("T"), "pages/001-u.md").unwrap();
+        append_log(&dir, &serde_json::json!({"tool": "web_search", "ok": true}));
+
+        let question = "¿Cuánta energía renovable habrá en 2030?";
+        let plan = "1. Capacidad eólica\n2. Solar fotovoltaica";
+
+        let reviewer = reviewer_prompt(question, plan, &dir);
+        assert!(reviewer.contains(question), "{reviewer}");
+        assert!(reviewer.contains("Capacidad eólica"), "{reviewer}");
+        assert!(reviewer.contains("[1] T — https://u"), "{reviewer}");
+        assert!(!reviewer.contains("{question}"));
+        assert!(!reviewer.contains("{state}"));
+
+        let curator = curator_prompt(plan, &dir);
+        assert!(curator.contains("Capacidad eólica"), "{curator}");
+        assert!(curator.contains("[1] T — https://u"), "{curator}");
+        assert!(curator.contains("\"tool\":\"web_search\""), "{curator}");
+        assert!(!curator.contains("{findings}"));
+        assert!(!curator.contains("{evidence}"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn done_persists_plan_md_when_a_plan_was_written() {
+        let (mut tracker, dir, root) = tracker_with_run();
+        tracker.on_tool_request(
+            "t1",
+            "plan_write",
+            &serde_json::json!({"title": "Plan", "content": "1. Ángulo A\n2. Ángulo B"}),
+        );
+        tracker.on_chunk("# Informe\n\nListo.\n");
+        tracker.on_done("sess-1");
+        let plan = std::fs::read_to_string(dir.join(PLAN_FILE)).unwrap();
+        assert!(plan.contains("Ángulo A"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+}

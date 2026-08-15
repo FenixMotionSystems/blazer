@@ -124,6 +124,12 @@ pub enum ClientMessage {
         /// the model for everyone. None keeps the model-wide setting.
         #[serde(default)]
         reasoning_effort: Option<String>,
+        /// Deep Research for THIS turn (web-only, per-chat toggle): the turn
+        /// runs as a research run — plan → approval gate → search/read loop →
+        /// cited report. None = normal turn. Sticky per chat, not persisted on
+        /// the message; the client re-sends it on every message.
+        #[serde(default)]
+        deep_research: Option<bool>,
     },
 
     /// Inject a user message into an already-running agent session.
@@ -451,6 +457,74 @@ pub enum ServerMessage {
         options: Vec<String>,
         allow_freeform: bool,
     },
+
+    /// Deep Research run status (spec §B5): the compact card in the chat flow
+    /// and, via `canvas_ref`, the full-size detail in the canvas panel.
+    ResearchCard(ResearchCard),
+}
+
+/// Deep Research card payload (spec §B5). `canvas_ref` = the reserved canvas
+/// document id (`research:{run_id}`) the full timeline/report streams into.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResearchCard {
+    /// Snake_case on the wire, deliberately, while the rest of this struct is
+    /// camelCase.
+    ///
+    /// `session_id` is an ENVELOPE field, not payload: the web client routes
+    /// every incoming frame by `msg.session_id` (`ws.svelte.ts`) before it ever
+    /// looks at what kind of message it is, and every other `ServerMessage`
+    /// variant spells it that way. Letting `rename_all` camelise it emitted
+    /// `sessionId`, the router read `undefined`, and the entire feature was dead
+    /// on arrival — no card, no gate buttons, no canvas stream.
+    ///
+    /// Fixed here rather than by teaching the router `sessionId ?? session_id`:
+    /// the router is generic, and a per-message exception would leave the same
+    /// trap armed for the next camelCase payload struct.
+    #[serde(rename = "session_id")]
+    pub session_id: String,
+    /// `"plan"` (proposal awaiting approval) | `"running"` | `"done"`.
+    pub state: String,
+    /// The run's reserved canvas document: `research:{run_id}`.
+    pub canvas_ref: String,
+    /// One/two-line plan summary (state=plan) — the card's gate copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_summary: Option<String>,
+    /// The gate ask's id (state=plan) — accept/reject answers reuse the
+    /// AnswerUserQuestion channel.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ask_id: Option<String>,
+    /// Report title (state=done).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_title: Option<String>,
+    /// One-line takeaway (state=done).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub takeaway: Option<String>,
+    /// Accumulating phase timeline; the card shows the tail, the canvas the
+    /// full list.
+    pub phases: Vec<ResearchPhase>,
+    pub stats: ResearchStats,
+}
+
+/// One phase line of the research timeline: a 1–2 line summary of what the
+/// phase accomplished (e.g. "🔎 6 fuentes sobre X — clave: …").
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResearchPhase {
+    pub icon: String,
+    pub label: String,
+    pub summary: String,
+    pub elapsed_s: u64,
+    /// `"active"` | `"done"`.
+    pub status: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResearchStats {
+    pub tool_calls: u64,
+    pub budget: u64,
+    pub sources: u64,
 }
 
 /// Lightweight view of a stored GitHub account sent to the UI.
@@ -753,6 +827,103 @@ mod tests {
                 assert_eq!(project_slug, None);
             }
             other => panic!("expected MoveSessionToProject, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn message_deep_research_flag_roundtrips() {
+        let msg = ClientMessage::Message {
+            content: "investiga X".to_string(),
+            session_id: Some("s1".to_string()),
+            mode: None,
+            attachments: vec![],
+            attachment_ids: vec![],
+            surface: Some(ClientSurface::Web),
+            workload: None,
+            ephemeral: false,
+            client_context: None,
+            provider_id: None,
+            model: None,
+            builder_mode: false,
+            agent_draft: None,
+            project: None,
+            agent_slug: None,
+            reasoning_effort: None,
+            deep_research: Some(true),
+        };
+        let json = serde_json::to_value(&msg).unwrap();
+        assert_eq!(json["deep_research"], true);
+        let back: ClientMessage = serde_json::from_value(json).unwrap();
+        match back {
+            ClientMessage::Message { deep_research, .. } => {
+                assert_eq!(deep_research, Some(true));
+            }
+            other => panic!("expected Message, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn message_deep_research_flag_defaults_to_none() {
+        // A client that never heard of deep research sends no field: it must
+        // parse as None, not error.
+        let json = r#"{"type":"message","content":"hola","session_id":"s1","ephemeral":false,"builder_mode":false}"#;
+        let back: ClientMessage = serde_json::from_str(json).unwrap();
+        match back {
+            ClientMessage::Message { deep_research, .. } => {
+                assert_eq!(deep_research, None);
+            }
+            other => panic!("expected Message, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn research_card_roundtrips_with_camelcase_wire_shape() {
+        let msg = ServerMessage::ResearchCard(ResearchCard {
+            session_id: "s1".to_string(),
+            state: "running".to_string(),
+            canvas_ref: "research:run-9".to_string(),
+            plan_summary: None,
+            ask_id: None,
+            report_title: None,
+            takeaway: None,
+            phases: vec![ResearchPhase {
+                icon: "🔎".to_string(),
+                label: "Búsqueda".to_string(),
+                summary: "6 fuentes sobre X".to_string(),
+                elapsed_s: 12,
+                status: "done".to_string(),
+            }],
+            stats: ResearchStats {
+                tool_calls: 3,
+                budget: 40,
+                sources: 6,
+            },
+        });
+        let value = serde_json::to_value(&msg).unwrap();
+        assert_eq!(value["type"], "research_card");
+        assert_eq!(value["state"], "running");
+        // The routing key. The web client filters EVERY frame on `session_id`
+        // before dispatching on type, so this one field must stay snake_case
+        // even though the rest of the card is camelCase. It was `sessionId`
+        // once and the whole feature silently never rendered; nothing else in
+        // the suite noticed, because nothing pinned this key.
+        assert_eq!(value["session_id"], "s1");
+        assert!(
+            value.get("sessionId").is_none(),
+            "camelCase session key would make the client's router drop the frame: {value}"
+        );
+        assert_eq!(value["canvasRef"], "research:run-9");
+        assert_eq!(value["stats"]["toolCalls"], 3);
+        assert_eq!(value["phases"][0]["summary"], "6 fuentes sobre X");
+
+        let back: ServerMessage = serde_json::from_value(value).unwrap();
+        match back {
+            ServerMessage::ResearchCard(card) => {
+                assert_eq!(card.canvas_ref, "research:run-9");
+                assert_eq!(card.stats.budget, 40);
+                assert_eq!(card.phases.len(), 1);
+            }
+            other => panic!("expected ResearchCard, got {:?}", other),
         }
     }
 }

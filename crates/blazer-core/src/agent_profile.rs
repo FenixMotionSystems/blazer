@@ -802,6 +802,33 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
         },
     );
 
+    // Deep Research (web, per-turn toggle) — a methodology switch, not a model
+    // switch: same loop discipline on any model. Read-only (Plan), long budget,
+    // plan tools ALLOWED (the plan IS the research plan and its approval gate).
+    // NOT `investigate`: that def is codebase-oriented, 15 iterations, and
+    // blocks the plan tools this loop depends on.
+    defs.insert(
+        "research".into(),
+        AgentDefinition {
+            name: "research".into(),
+            description: "Deep Research methodology: plans, searches, reads and writes a cited report — plan first, user approves, evidence-grounded loop.".into(),
+            system_prompt: include_str!("../../../prompts/modes/deep_research.md").into(),
+            permission_mode: PermissionMode::Plan,
+            max_iterations: Some(60),
+            generation: GenerationConfig {
+                temperature: Some(0.6),
+                presence_penalty: Some(0.0),
+                enable_thinking: Some(true),
+                ..Default::default()
+            },
+            recommended_model: None,
+            tools_blocked: vec![],
+            conversation_starters: vec![],
+            knowledge: vec![],
+            mcp: vec![],
+        },
+    );
+
     defs.insert(
         "swarm".into(),
         AgentDefinition {
@@ -855,6 +882,36 @@ mod tests {
         assert!(builtin_agent_definition("execute").is_some());
         assert!(builtin_agent_definition("investigate").is_some());
         assert!(builtin_agent_definition("plan").is_some());
+        assert!(builtin_agent_definition("research").is_some());
+    }
+
+    /// The Deep Research agent (spec §B4): read-only plan mode, long budget,
+    /// deterministic temperature, thinking on — and the plan tools OPEN, since
+    /// plan_write/plan_edit ARE the research plan and its approval gate.
+    #[test]
+    fn research_definition_has_sane_budgets_and_plan_tools_unblocked() {
+        let def = builtin_agent_definition("research").expect("research definition exists");
+        assert_eq!(def.permission_mode, PermissionMode::Plan);
+        assert_eq!(def.max_iterations, Some(60));
+        assert_eq!(def.generation.temperature, Some(0.6));
+        assert_eq!(def.generation.enable_thinking, Some(true));
+        assert!(
+            !def.tools_blocked.iter().any(|t| t == "plan_write"),
+            "`research` must NOT block plan_write"
+        );
+        assert!(
+            !def.tools_blocked.iter().any(|t| t == "plan_edit"),
+            "`research` must NOT block plan_edit"
+        );
+        assert!(
+            def.system_prompt.contains("RESEARCH agent"),
+            "the methodology prompt must be embedded: {}",
+            def.system_prompt
+        );
+        assert!(
+            def.system_prompt.contains("{max_tool_calls}"),
+            "the budget placeholder must survive for run-time substitution"
+        );
     }
 
     /// The three read-only reporter roles must have both plan tools in

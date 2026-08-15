@@ -1,9 +1,17 @@
 use serde_json::Value;
 use std::net::IpAddr;
 
+use futures::future::BoxFuture;
+
 const MAX_RESPONSE_BYTES: usize = 5 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 const MAX_TIMEOUT_MS: u64 = 120_000;
+const MAX_BATCHED_QUERIES: usize = 5;
+const DEFAULT_FILTER_MIN_RESULTS: usize = 8;
+const DEFAULT_FILTER_KEEP: usize = 8;
+const MAX_BATCHED_URLS: usize = 4;
+const AUTO_TO_FILE_CHARS: usize = 8_000;
+const TO_FILE_HEAD_LINES: usize = 40;
 const BROWSER_UA: &str =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36";
 const HONEST_UA: &str = "Blazer/0.1";
@@ -25,27 +33,6 @@ fn is_blocked_host_ip(ip: IpAddr) -> bool {
                 || v6.is_unique_local() // fc00::/7 (ULA)
         }
     }
-}
-
-fn outbound_url(args: &Value) -> anyhow::Result<reqwest::Url> {
-    let url = args
-        .get("url")
-        .or_else(|| args.get("query_url"))
-        .and_then(|value| value.as_str())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("Missing 'url' argument"))?;
-
-    let parsed = reqwest::Url::parse(url)
-        .map_err(|error| anyhow::anyhow!("Invalid URL '{}': {}", url, error))?;
-    let scheme = parsed.scheme();
-    if scheme != "http" && scheme != "https" {
-        return Err(anyhow::anyhow!(
-            "Unsupported URL scheme '{}'. Use http:// or https://",
-            scheme
-        ));
-    }
-    Ok(parsed)
 }
 
 /// Check whether a URL targets a blocked host (SSRF guard).
@@ -107,7 +94,7 @@ fn extract_title(html: &str) -> Option<String> {
 /// `chars().take(n)` ending mid-word reads as a broken fetch rather than a
 /// shortened one. The budget stays in characters — the byte offset of the
 /// character cap is what the boundary search is given.
-pub(crate) fn truncate_chars(value: String, max_chars: usize) -> String {
+pub fn truncate_chars(value: String, max_chars: usize) -> String {
     if max_chars == 0 || value.chars().count() <= max_chars {
         return value;
     }
@@ -165,7 +152,66 @@ struct ExaSearchResult {
     highlights: Option<Vec<String>>,
 }
 
-async fn search_exa_rest(query: &str, max_results: usize, api_key: &str) -> anyhow::Result<String> {
+/// Dedicated prompt for the `web_filter` workload (Zone A filter pass).
+/// Version-controlled with the code; Phase 3 may surface it as a skill.
+pub const SEARCH_FILTER_PROMPT: &str =
+    include_str!("../../../../prompts/research/search_filter.md");
+
+/// One search hit, normalized for merging and (optionally) the filter pass.
+#[derive(Debug, Clone)]
+pub struct WebSearchHit {
+    pub title: String,
+    pub url: String,
+    pub published: Option<String>,
+    pub highlights: Vec<String>,
+}
+
+/// One entry of the filter pass answer: which merged hit to keep, and why.
+#[derive(Debug, Clone)]
+pub struct FilteredHit {
+    pub index: usize,
+    pub note: String,
+}
+
+/// Zone A filter-pass settings (config `[tools.web]`). When `enabled` and the
+/// merged result set exceeds `min_results`, a helper call to the `web_filter`
+/// workload picks the top `keep` hits. No callable filter → deterministic
+/// truncation, never a hard failure.
+#[derive(Debug, Clone)]
+pub struct WebSearchFilterConfig {
+    pub enabled: bool,
+    pub min_results: usize,
+    pub keep: usize,
+}
+
+impl Default for WebSearchFilterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            min_results: DEFAULT_FILTER_MIN_RESULTS,
+            keep: DEFAULT_FILTER_KEEP,
+        }
+    }
+}
+
+/// Helper-model hook used by the filter pass. Implemented by the host
+/// (blazer-server resolves the `web_filter` workload). `filter` receives the
+/// caller's goal, the merged results, and the top-k target; it returns the
+/// indices to keep with a one-line relevance note each, in ranking order.
+pub trait WebSearchFilterCall: Send + Sync {
+    fn filter<'a>(
+        &'a self,
+        goal: Option<&'a str>,
+        results: &'a [WebSearchHit],
+        keep: usize,
+    ) -> BoxFuture<'a, anyhow::Result<Vec<FilteredHit>>>;
+}
+
+async fn search_exa_rest_hits(
+    query: &str,
+    max_results: usize,
+    api_key: &str,
+) -> anyhow::Result<Vec<WebSearchHit>> {
     let client = reqwest::Client::new();
     let body = serde_json::json!({
         "query": query,
@@ -195,57 +241,183 @@ async fn search_exa_rest(query: &str, max_results: usize, api_key: &str) -> anyh
     }
 
     let json: ExaSearchResponse = response.json().await?;
-    let mut output = format!("# WebSearch\n- Provider: exa\n- Query: {}\n\n", query);
+    Ok(json
+        .results
+        .into_iter()
+        .map(|result| WebSearchHit {
+            title: result
+                .title
+                .map(|title| title.trim().to_string())
+                .filter(|title| !title.is_empty() && title != "(No title)")
+                .unwrap_or_else(|| {
+                    result
+                        .url
+                        .split("://")
+                        .nth(1)
+                        .unwrap_or(&result.url)
+                        .split('/')
+                        .next()
+                        .unwrap_or("(No title)")
+                        .to_string()
+                }),
+            url: result.url,
+            published: result
+                .published_date
+                .map(|date| date.trim().to_string())
+                .filter(|date| !date.is_empty()),
+            highlights: result
+                .highlights
+                .unwrap_or_default()
+                .into_iter()
+                .map(|highlight| highlight.trim().to_string())
+                .filter(|highlight| !highlight.is_empty())
+                .collect(),
+        })
+        .collect())
+}
 
-    for (index, result) in json.results.iter().enumerate() {
-        let title = result.title.as_deref().unwrap_or("(No title)").trim();
-        if title.is_empty() || title == "(No title)" {
-            let title_from_url = result
-                .url
-                .split("://")
-                .nth(1)
-                .unwrap_or(&result.url)
-                .split('/')
-                .next()
-                .unwrap_or("(No title)");
-            output.push_str(&format!(
-                "{}. {}\n   URL: {}\n",
-                index + 1,
-                title_from_url,
-                result.url
-            ));
+/// Render merged hits into the web_search output. `notes[i]` is the filter
+/// pass's relevance line for hit `i`, if any.
+fn render_search_output(
+    queries: &[String],
+    hits: &[(WebSearchHit, Option<String>)],
+) -> String {
+    let mut output = String::new();
+    output.push_str("# WebSearch\n- Provider: exa\n");
+    for query in queries {
+        output.push_str(&format!("- Query: {}\n", query));
+    }
+    output.push('\n');
+
+    if hits.is_empty() {
+        if queries.len() > 1 {
+            output.push_str(
+                "No search results found. Try broader queries, or fewer distinct ones.",
+            );
         } else {
-            output.push_str(&format!(
-                "{}. {}\n   URL: {}\n",
-                index + 1,
-                title,
-                result.url
-            ));
+            output.push_str("No search results found.");
         }
+        return output;
+    }
 
-        if let Some(published_date) = result.published_date.as_deref() {
-            let trimmed = published_date.trim();
-            if !trimmed.is_empty() {
-                output.push_str(&format!("   Published: {}\n", trimmed));
-            }
+    for (index, (hit, note)) in hits.iter().enumerate() {
+        output.push_str(&format!(
+            "{}. {}\n   URL: {}\n",
+            index + 1,
+            hit.title,
+            hit.url
+        ));
+        if let Some(published) = &hit.published {
+            output.push_str(&format!("   Published: {}\n", published));
         }
-
-        if let Some(highlights) = &result.highlights {
-            for highlight in highlights.iter().take(2) {
-                let trimmed = highlight.trim();
-                if !trimmed.is_empty() {
-                    output.push_str(&format!("   {}\n", trimmed));
-                }
-            }
+        for highlight in hit.highlights.iter().take(2) {
+            output.push_str(&format!("   {}\n", highlight));
+        }
+        if let Some(note) = note {
+            output.push_str(&format!("   Relevance: {}\n", note));
         }
         output.push('\n');
     }
 
-    if json.results.is_empty() {
-        output.push_str("No search results found.");
+    output
+}
+
+/// Deterministic fallback: keep the first `keep` hits, no notes.
+fn truncate_filter_pass(hits: &[WebSearchHit], keep: usize) -> Vec<FilteredHit> {
+    hits.iter()
+        .take(keep)
+        .enumerate()
+        .map(|(index, _)| FilteredHit {
+            index,
+            note: String::new(),
+        })
+        .collect()
+}
+
+/// Zone A filter pass: helper call to the `web_filter` workload when
+/// configured, deterministic truncation otherwise. Never hard-fails.
+async fn apply_filter_pass(
+    goal: Option<&str>,
+    hits: &[WebSearchHit],
+    config: &WebSearchFilterConfig,
+    call: Option<&dyn WebSearchFilterCall>,
+) -> Vec<(WebSearchHit, Option<String>)> {
+    let chosen = match call {
+        Some(call) => match call.filter(goal, hits, config.keep).await {
+            Ok(kept) if !kept.is_empty() => kept,
+            Ok(empty) => {
+                tracing::warn!("web_filter returned no results; falling back to truncation");
+                let _ = empty;
+                truncate_filter_pass(hits, config.keep)
+            }
+            Err(error) => {
+                tracing::warn!("web_filter helper call failed; falling back to truncation: {}", error);
+                truncate_filter_pass(hits, config.keep)
+            }
+        },
+        None => truncate_filter_pass(hits, config.keep),
+    };
+
+    chosen
+        .into_iter()
+        .filter(|kept| kept.index < hits.len())
+        .map(|kept| (hits[kept.index].clone(), Some(kept.note).filter(|n| !n.is_empty())))
+        .collect()
+}
+
+/// Extend `merged` with `incoming` hits. On the batched path, results are
+/// deduped by URL (first occurrence wins); the legacy single-query path keeps
+/// hits verbatim so its output stays byte-identical.
+fn extend_merged(batched: bool, merged: &mut Vec<WebSearchHit>, incoming: Vec<WebSearchHit>) {
+    for hit in incoming {
+        if batched && merged.iter().any(|kept| kept.url == hit.url) {
+            continue;
+        }
+        merged.push(hit);
+    }
+}
+
+/// Parse the query/queries arguments of a web_search call.
+///
+/// Accepts legacy `query` (single string), new batched `queries` (≤
+/// MAX_BATCHED_QUERIES), or both merged. Blank entries are rejected — rigid
+/// budgets, coaching errors.
+fn parse_search_queries(args: &Value) -> anyhow::Result<Vec<String>> {
+    let mut queries: Vec<String> = Vec::new();
+
+    if let Some(query) = args
+        .get("query")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        queries.push(query.to_string());
     }
 
-    Ok(output)
+    if let Some(batch) = args.get("queries").and_then(|value| value.as_array()) {
+        if batch.len() > MAX_BATCHED_QUERIES {
+            return Err(anyhow::anyhow!(
+                "web_search accepts at most {} queries per call (got {}); split the batch",
+                MAX_BATCHED_QUERIES,
+                batch.len()
+            ));
+        }
+        for value in batch {
+            match value.as_str().map(str::trim).filter(|v| !v.is_empty()) {
+                Some(query) => queries.push(query.to_string()),
+                None => {
+                    return Err(anyhow::anyhow!(
+                        "web_search 'queries' must be non-empty strings"
+                    ))
+                }
+            }
+        }
+    }
+
+    if queries.is_empty() {
+        return Err(anyhow::anyhow!("Missing 'query' argument"));
+    }
+    Ok(queries)
 }
 
 #[derive(serde::Deserialize, Debug)]
@@ -260,7 +432,10 @@ struct ExaContentResult {
     text: Option<String>,
 }
 
-async fn fetch_exa_contents(url: &str, api_key: &str) -> anyhow::Result<String> {
+async fn fetch_exa_contents(
+    url: &str,
+    api_key: &str,
+) -> anyhow::Result<(String, Option<String>, String)> {
     let client = reqwest::Client::new();
     let body = serde_json::json!({
         "urls": [url],
@@ -294,15 +469,8 @@ async fn fetch_exa_contents(url: &str, api_key: &str) -> anyhow::Result<String> 
                 .as_deref()
                 .unwrap_or(result.url.as_str())
                 .trim();
-            let mut output = String::new();
-            output.push_str("# WebFetch\n");
-            output.push_str(&format!("- URL: {}\n", result.url));
-            if !title.is_empty() && title != result.url {
-                output.push_str(&format!("- Title: {}\n", title));
-            }
-            output.push_str("\n");
-            output.push_str(text.trim());
-            return Ok(output);
+            let title = (!title.is_empty() && title != result.url).then(|| title.to_string());
+            return Ok((result.url.clone(), title, text.trim().to_string()));
         }
     }
 
@@ -315,21 +483,125 @@ async fn fetch_exa_contents(url: &str, api_key: &str) -> anyhow::Result<String> 
 // Public API
 // =============================================================================
 
-pub async fn web_fetch(args: &Value, exa_key: Option<&str>) -> anyhow::Result<String> {
-    let url = outbound_url(args)?;
-    check_ssrf(&url)?;
-    let max_chars = args
-        .get("max_chars")
-        .and_then(|value| value.as_u64())
-        .map(|value| value as usize)
-        .unwrap_or(10_000)
-        .clamp(512, 100_000);
+/// Where fetched page text goes (config `[tools.web] fetch_mode`).
+///
+/// - `Context`: legacy — content returned in the tool result (default).
+/// - `Auto`: to-file when the rendered page exceeds ~8K chars.
+/// - `File`: always to-file, returning path + head lines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WebFetchMode {
+    Context,
+    Auto,
+    File,
+}
+
+impl WebFetchMode {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_lowercase().as_str() {
+            "context" => Some(Self::Context),
+            "auto" => Some(Self::Auto),
+            "file" => Some(Self::File),
+            _ => None,
+        }
+    }
+}
+
+/// To-file write target for web_fetch, supplied by the host. Direct mode
+/// (TUI) writes `{uuid}-slug.md` under `~/.blazer/tmp/web_fetch/` (covered by
+/// the existing 7-day tmp sweep); the server resolves session-relative dirs
+/// (`web_cache/`, research run `pages/`) itself.
+pub struct WebFetchToFile<'a> {
+    pub dir: &'a std::path::Path,
+    /// Optional explicit base name (e.g. the research run's `NNN-slug`);
+    /// `None` → `{uuid}-slug.md`.
+    pub file_name: Option<&'a str>,
+}
+
+/// One fetched page, normalized across providers (Exa vs direct HTTP).
+pub struct FetchedPage {
+    pub url: String,
+    pub title: Option<String>,
+    /// None on the Exa path; Exa output has no Content-Type line.
+    pub content_type: Option<String>,
+    pub rendered: String,
+}
+
+fn parse_outbound_url(raw: &str) -> anyhow::Result<reqwest::Url> {
+    let parsed = reqwest::Url::parse(raw)
+        .map_err(|error| anyhow::anyhow!("Invalid URL '{}': {}", raw, error))?;
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err(anyhow::anyhow!(
+            "Unsupported URL scheme '{}'. Use http:// or https://",
+            scheme
+        ));
+    }
+    Ok(parsed)
+}
+
+/// Parse the url/urls arguments of a web_fetch call: legacy `url` (single
+/// string) or batched `urls` (≤ MAX_BATCHED_URLS), or both merged.
+pub fn parse_fetch_urls(args: &Value) -> anyhow::Result<Vec<reqwest::Url>> {
+    let mut raw: Vec<&str> = Vec::new();
+
+    if let Some(url) = args
+        .get("url")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        raw.push(url);
+    }
+
+    if let Some(urls) = args.get("urls").and_then(|value| value.as_array()) {
+        if urls.len() > MAX_BATCHED_URLS {
+            return Err(anyhow::anyhow!(
+                "web_fetch accepts at most {} URLs per call (got {}); split the batch",
+                MAX_BATCHED_URLS,
+                urls.len()
+            ));
+        }
+        for value in urls {
+            match value.as_str().map(str::trim).filter(|v| !v.is_empty()) {
+                Some(url) => raw.push(url),
+                None => {
+                    return Err(anyhow::anyhow!("web_fetch 'urls' must be non-empty strings"))
+                }
+            }
+        }
+    }
+
+    if raw.is_empty() {
+        return Err(anyhow::anyhow!("Missing 'url' argument"));
+    }
+
+    raw.into_iter()
+        .map(|url| {
+            let parsed = parse_outbound_url(url)?;
+            check_ssrf(&parsed)?;
+            Ok(parsed)
+        })
+        .collect()
+}
+
+/// Fetch one page: Exa contents when keyed, else direct HTTP + HTML→text.
+pub async fn fetch_page(
+    args: &Value,
+    url: &reqwest::Url,
+    exa_key: Option<&str>,
+) -> anyhow::Result<FetchedPage> {
+    let url_str = url.to_string();
 
     // If Exa key available, use Exa contents API for clean extraction
     if let Some(key) = exa_key {
-        match fetch_exa_contents(&url.to_string(), key).await {
-            Ok(text) => {
-                return Ok(truncate_chars(text, max_chars));
+        match fetch_exa_contents(&url_str, key).await {
+            Ok((page_url, title, text)) => {
+                return Ok(FetchedPage {
+                    url: page_url,
+                    title,
+                    content_type: None,
+                    rendered: text,
+                });
             }
             Err(e) => {
                 // Fall through to direct fetch if Exa fails
@@ -357,7 +629,7 @@ pub async fn web_fetch(args: &Value, exa_key: Option<&str>) -> anyhow::Result<St
         .timeout(std::time::Duration::from_millis(timeout_ms))
         .build()?;
 
-    let initial = send_fetch_request(&client, &url, format, BROWSER_UA).await?;
+    let initial = send_fetch_request(&client, url, format, BROWSER_UA).await?;
     let response = if initial.status() == reqwest::StatusCode::FORBIDDEN
         && initial
             .headers()
@@ -365,7 +637,7 @@ pub async fn web_fetch(args: &Value, exa_key: Option<&str>) -> anyhow::Result<St
             .and_then(|value| value.to_str().ok())
             == Some("challenge")
     {
-        send_fetch_request(&client, &url, format, HONEST_UA).await?
+        send_fetch_request(&client, url, format, HONEST_UA).await?
     } else {
         initial
     };
@@ -421,7 +693,9 @@ pub async fn web_fetch(args: &Value, exa_key: Option<&str>) -> anyhow::Result<St
     }
 
     let text = String::from_utf8_lossy(&bytes).to_string();
-    let title = extract_title(&text);
+    let title = extract_title(&text)
+        .map(|title| title.trim().to_string())
+        .filter(|title| !title.is_empty());
 
     let rendered = if content_type.contains("text/html") {
         match format {
@@ -438,26 +712,222 @@ pub async fn web_fetch(args: &Value, exa_key: Option<&str>) -> anyhow::Result<St
         text.clone()
     };
 
-    let rendered = truncate_chars(rendered, max_chars);
+    Ok(FetchedPage {
+        url: url_str,
+        title,
+        content_type: Some(content_type),
+        rendered,
+    })
+}
+
+/// Legacy context-mode output — byte-identical to the pre-Zone-A format when
+/// no `goal` is supplied (the Exa path truncates the whole block; the direct
+/// path truncates the rendered text only).
+pub fn render_context_output(page: &FetchedPage, max_chars: usize, goal: Option<&str>) -> String {
+    if page.content_type.is_none() {
+        let mut output = String::new();
+        output.push_str("# WebFetch\n");
+        output.push_str(&format!("- URL: {}\n", page.url));
+        if let Some(title) = &page.title {
+            output.push_str(&format!("- Title: {}\n", title));
+        }
+        if let Some(goal) = goal {
+            output.push_str(&format!("- Goal: {}\n", goal));
+        }
+        output.push_str("\n");
+        output.push_str(&page.rendered);
+        return truncate_chars(output, max_chars);
+    }
+
+    let rendered = truncate_chars(page.rendered.clone(), max_chars);
     let mut output = String::new();
     output.push_str("# WebFetch\n");
-    output.push_str(&format!("- URL: {}\n", url));
-    output.push_str(&format!("- Content-Type: {}\n", content_type));
-    if let Some(title) = title.filter(|value| !value.trim().is_empty()) {
-        output.push_str(&format!("- Title: {}\n", title.trim()));
+    output.push_str(&format!("- URL: {}\n", page.url));
+    output.push_str(&format!(
+        "- Content-Type: {}\n",
+        page.content_type.as_deref().unwrap_or("")
+    ));
+    if let Some(title) = &page.title {
+        output.push_str(&format!("- Title: {}\n", title));
+    }
+    if let Some(goal) = goal {
+        output.push_str(&format!("- Goal: {}\n", goal));
     }
     output.push_str("\n");
     output.push_str(&rendered);
-    Ok(output)
+    output
 }
 
-pub async fn web_search(args: &Value, exa_key: Option<&str>) -> anyhow::Result<String> {
-    let query = args
-        .get("query")
+pub fn sanitize_slug(input: &str) -> String {
+    let mut out: String = input
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    while out.contains("--") {
+        out = out.replace("--", "-");
+    }
+    out.trim_matches('-').to_string()
+}
+
+/// File-name slug from the URL's last path segment (extension stripped),
+/// capped at 40 chars — collision safety comes from the uuid prefix.
+pub fn slug_from_url(url: &str) -> String {
+    let segment = url
+        .rsplit('/')
+        .find(|s| !s.is_empty())
+        .and_then(|s| s.split(['#', '?']).next())
+        .unwrap_or("");
+    let segment = segment.rsplit('.').nth(1).unwrap_or(segment);
+    let mut slug = sanitize_slug(segment);
+    if slug.is_empty() {
+        slug = "page".to_string();
+    }
+    slug.chars().take(40).collect()
+}
+
+/// Save a fetched page to `dir` as markdown (title/URL/goal header + text).
+/// Collision-safe: uuid names by default; an explicit name that already
+/// exists gets a short uuid suffix instead of being overwritten.
+pub fn save_page_to_file(
+    dir: &std::path::Path,
+    file_name: Option<&str>,
+    page: &FetchedPage,
+    goal: Option<&str>,
+) -> anyhow::Result<std::path::PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let path = match file_name {
+        Some(name) if !name.trim().is_empty() => {
+            let name = sanitize_slug(name.trim());
+            let candidate = dir.join(format!("{name}.md"));
+            if candidate.exists() {
+                let suffix = &uuid::Uuid::new_v4().to_string()[..8];
+                dir.join(format!("{name}-{suffix}.md"))
+            } else {
+                candidate
+            }
+        }
+        _ => dir.join(format!("{}-{}.md", uuid::Uuid::new_v4(), slug_from_url(&page.url))),
+    };
+
+    let mut content = String::new();
+    if let Some(title) = &page.title {
+        content.push_str(&format!("# {}\n", title));
+    }
+    content.push_str(&format!("URL: {}\n", page.url));
+    if let Some(goal) = goal {
+        content.push_str(&format!("Goal: {}\n", goal));
+    }
+    content.push('\n');
+    content.push_str(&page.rendered);
+    std::fs::write(&path, content)?;
+    Ok(path)
+}
+
+/// To-file mode result: path + char count + the first ~40 lines.
+pub fn render_to_file_summary(
+    page: &FetchedPage,
+    path: &std::path::Path,
+    chars: usize,
+    goal: Option<&str>,
+) -> String {
+    let lines: Vec<&str> = page.rendered.lines().collect();
+    let mut output = String::new();
+    output.push_str("# WebFetch\n");
+    output.push_str(&format!("- URL: {}\n", page.url));
+    output.push_str(&format!("- Saved: {} ({} chars)\n", path.display(), chars));
+    if let Some(title) = &page.title {
+        output.push_str(&format!("- Title: {}\n", title));
+    }
+    if let Some(goal) = goal {
+        output.push_str(&format!("- Goal: {}\n", goal));
+    }
+    output.push('\n');
+    let head = lines
+        .iter()
+        .take(TO_FILE_HEAD_LINES)
+        .copied()
+        .collect::<Vec<_>>()
+        .join("\n");
+    output.push_str(&head);
+    if lines.len() > TO_FILE_HEAD_LINES {
+        output.push_str(&format!(
+            "\n... [{} more lines] — full page saved to {}; read it with read_file (line ranges) or grep.",
+            lines.len() - TO_FILE_HEAD_LINES,
+            path.display()
+        ));
+    }
+    output
+}
+
+pub async fn web_fetch(
+    args: &Value,
+    exa_key: Option<&str>,
+    mode: &WebFetchMode,
+    to_file: Option<WebFetchToFile<'_>>,
+) -> anyhow::Result<String> {
+    let urls = parse_fetch_urls(args)?;
+    let max_chars = args
+        .get("max_chars")
+        .and_then(|value| value.as_u64())
+        .map(|value| value as usize)
+        .unwrap_or(10_000)
+        .clamp(512, 100_000);
+    let explicit_max_chars = args.get("max_chars").is_some();
+    let goal = args
+        .get("goal")
         .and_then(|value| value.as_str())
         .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("Missing 'query' argument"))?;
+        .filter(|value| !value.is_empty());
+
+    let mut outputs: Vec<String> = Vec::new();
+    for url in &urls {
+        let mut page = fetch_page(args, url, exa_key).await?;
+
+        let spill = match mode {
+            WebFetchMode::Context => false,
+            WebFetchMode::File => true,
+            WebFetchMode::Auto => page.rendered.chars().count() > AUTO_TO_FILE_CHARS,
+        };
+
+        if spill {
+            if let Some(target) = &to_file {
+                // Explicit max_chars caps what lands on disk; otherwise the
+                // full rendered page is saved (the context stays small).
+                if explicit_max_chars {
+                    page.rendered = truncate_chars(page.rendered, max_chars);
+                }
+                let path = save_page_to_file(target.dir, target.file_name, &page, goal)?;
+                outputs.push(render_to_file_summary(
+                    &page,
+                    &path,
+                    page.rendered.chars().count(),
+                    goal,
+                ));
+                continue;
+            }
+            // No write target resolvable — fall back to context rendering,
+            // never hard-fail.
+        }
+
+        outputs.push(render_context_output(&page, max_chars, goal));
+    }
+
+    Ok(outputs.join("\n---\n"))
+}
+
+pub async fn web_search(
+    args: &Value,
+    exa_key: Option<&str>,
+    filter: Option<(&WebSearchFilterConfig, Option<&dyn WebSearchFilterCall>)>,
+) -> anyhow::Result<String> {
+    let queries = parse_search_queries(args)?;
+    let batched = queries.len() > 1;
 
     let max_results = args
         .get("max_results")
@@ -467,13 +937,42 @@ pub async fn web_search(args: &Value, exa_key: Option<&str>) -> anyhow::Result<S
         .unwrap_or(5)
         .clamp(1, 10);
 
+    let goal = args
+        .get("goal")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+
     if exa_key.is_none() {
         return Err(anyhow::anyhow!(
             "WebSearch requires exa_api_key — add it to [tools] in config"
         ));
     }
+    let api_key = exa_key.unwrap();
 
-    search_exa_rest(query, max_results, exa_key.unwrap()).await
+    // Run each query, merge in order. Dedupe by URL only on the batched path —
+    // the legacy single-query path stays byte-identical.
+    let mut merged: Vec<WebSearchHit> = Vec::new();
+    for query in &queries {
+        let hits = search_exa_rest_hits(query, max_results, api_key).await?;
+        extend_merged(batched, &mut merged, hits);
+    }
+
+    // Zone A filter pass: helper call when enabled and the merged set is big
+    // enough; deterministic truncation otherwise. Never hard-fails.
+    let chosen: Vec<(WebSearchHit, Option<String>)> = match filter {
+        Some((config, call))
+            if config.enabled && merged.len() > config.min_results && !merged.is_empty() =>
+        {
+            apply_filter_pass(goal.as_deref(), &merged, config, call).await
+        }
+        _ => merged
+            .into_iter()
+            .map(|hit| (hit, None))
+            .collect(),
+    };
+
+    Ok(render_search_output(&queries, &chosen))
 }
 
 #[cfg(test)]
@@ -558,5 +1057,434 @@ mod tests {
     #[test]
     fn truncate_chars_zero_means_unlimited() {
         assert_eq!(truncate_chars("abcdefghij".to_string(), 0), "abcdefghij");
+    }
+
+    // ---- Zone A: batched queries + filter pass ----
+
+    fn hit(title: &str, url: &str) -> WebSearchHit {
+        WebSearchHit {
+            title: title.to_string(),
+            url: url.to_string(),
+            published: None,
+            highlights: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn parse_search_queries_legacy_single_query() {
+        let args = serde_json::json!({ "query": "rust async" });
+        assert_eq!(parse_search_queries(&args).unwrap(), vec!["rust async"]);
+    }
+
+    #[test]
+    fn parse_search_queries_batched() {
+        let args = serde_json::json!({ "queries": ["a", "b", "c"] });
+        assert_eq!(
+            parse_search_queries(&args).unwrap(),
+            vec!["a", "b", "c"]
+        );
+    }
+
+    #[test]
+    fn parse_search_queries_query_and_batch_merged() {
+        let args = serde_json::json!({ "query": "first", "queries": ["second", "third"] });
+        assert_eq!(
+            parse_search_queries(&args).unwrap(),
+            vec!["first", "second", "third"]
+        );
+    }
+
+    #[test]
+    fn parse_search_queries_trims_blank_singles() {
+        let args = serde_json::json!({ "query": "   " });
+        assert!(parse_search_queries(&args)
+            .unwrap_err()
+            .to_string()
+            .contains("Missing 'query'"));
+    }
+
+    #[test]
+    fn parse_search_queries_rejects_blank_batch_entries() {
+        let args = serde_json::json!({ "queries": ["ok", "   "] });
+        assert!(parse_search_queries(&args)
+            .unwrap_err()
+            .to_string()
+            .contains("non-empty strings"));
+    }
+
+    #[test]
+    fn parse_search_queries_rejects_more_than_five() {
+        let args = serde_json::json!({ "queries": ["1", "2", "3", "4", "5", "6"] });
+        assert!(parse_search_queries(&args)
+            .unwrap_err()
+            .to_string()
+            .contains("at most 5"));
+    }
+
+    #[test]
+    fn batched_merge_dedupes_by_url_first_occurrence_wins() {
+        let mut merged = vec![hit("A", "https://a.com")];
+        extend_merged(
+            true,
+            &mut merged,
+            vec![hit("A dup", "https://a.com"), hit("B", "https://b.com")],
+        );
+        assert_eq!(merged.len(), 2);
+        assert_eq!(merged[0].title, "A");
+        assert_eq!(merged[1].url, "https://b.com");
+    }
+
+    #[test]
+    fn legacy_single_query_merge_keeps_duplicates() {
+        let mut merged = vec![hit("A", "https://a.com")];
+        extend_merged(false, &mut merged, vec![hit("A dup", "https://a.com")]);
+        assert_eq!(merged.len(), 2);
+    }
+
+    #[test]
+    fn render_legacy_single_query_format() {
+        let hits = vec![(
+            WebSearchHit {
+                title: "T".to_string(),
+                url: "https://u".to_string(),
+                published: None,
+                highlights: Vec::new(),
+            },
+            None,
+        )];
+        assert_eq!(
+            render_search_output(&["q".to_string()], &hits),
+            "# WebSearch\n- Provider: exa\n- Query: q\n\n1. T\n   URL: https://u\n\n"
+        );
+    }
+
+    #[test]
+    fn render_empty_single_query_keeps_coaching_string() {
+        assert_eq!(
+            render_search_output(&["q".to_string()], &[]),
+            "# WebSearch\n- Provider: exa\n- Query: q\n\nNo search results found."
+        );
+    }
+
+    #[test]
+    fn render_empty_batched_coaches_broader_query() {
+        let out = render_search_output(&["q1".to_string(), "q2".to_string()], &[]);
+        assert!(out.contains("Try broader queries"), "{out}");
+    }
+
+    #[test]
+    fn truncate_filter_pass_keeps_first_k() {
+        let hits = vec![
+            hit("1", "https://1"),
+            hit("2", "https://2"),
+            hit("3", "https://3"),
+        ];
+        let kept = truncate_filter_pass(&hits, 2);
+        assert_eq!(kept.len(), 2);
+        assert_eq!(kept[0].index, 0);
+        assert_eq!(kept[1].index, 1);
+        assert!(kept.iter().all(|k| k.note.is_empty()));
+    }
+
+    struct MockFilterCall {
+        result: std::sync::Mutex<Option<anyhow::Result<Vec<FilteredHit>>>>,
+    }
+
+    impl WebSearchFilterCall for MockFilterCall {
+        fn filter<'a>(
+            &'a self,
+            _goal: Option<&'a str>,
+            _results: &'a [WebSearchHit],
+            _keep: usize,
+        ) -> BoxFuture<'a, anyhow::Result<Vec<FilteredHit>>> {
+            Box::pin(async move {
+                self.result
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .expect("mock result already consumed")
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn filter_pass_uses_helper_ranking_and_notes() {
+        let hits = vec![hit("1", "https://1"), hit("2", "https://2")];
+        let call = MockFilterCall {
+            result: std::sync::Mutex::new(Some(Ok(vec![FilteredHit {
+                index: 1,
+                note: "most relevant".into(),
+            }]))),
+        };
+        let config = WebSearchFilterConfig {
+            enabled: true,
+            min_results: 1,
+            keep: 8,
+        };
+        let chosen = apply_filter_pass(Some("goal"), &hits, &config, Some(&call)).await;
+        assert_eq!(chosen.len(), 1);
+        assert_eq!(chosen[0].0.url, "https://2");
+        assert_eq!(chosen[0].1.as_deref(), Some("most relevant"));
+    }
+
+    #[tokio::test]
+    async fn filter_pass_falls_back_to_truncation_without_call() {
+        let hits = vec![hit("1", "https://1"), hit("2", "https://2")];
+        let config = WebSearchFilterConfig {
+            enabled: true,
+            min_results: 1,
+            keep: 1,
+        };
+        let chosen = apply_filter_pass(None, &hits, &config, None).await;
+        assert_eq!(chosen.len(), 1);
+        assert_eq!(chosen[0].0.url, "https://1");
+    }
+
+    #[tokio::test]
+    async fn filter_pass_falls_back_to_truncation_on_error() {
+        let hits = vec![hit("1", "https://1"), hit("2", "https://2")];
+        let call = MockFilterCall {
+            result: std::sync::Mutex::new(Some(Err(anyhow::anyhow!("boom")))),
+        };
+        let config = WebSearchFilterConfig {
+            enabled: true,
+            min_results: 1,
+            keep: 1,
+        };
+        let chosen = apply_filter_pass(None, &hits, &config, Some(&call)).await;
+        assert_eq!(chosen.len(), 1);
+        assert_eq!(chosen[0].0.url, "https://1");
+        assert!(chosen[0].1.is_none());
+    }
+
+    #[tokio::test]
+    async fn filter_pass_falls_back_on_empty_helper_answer() {
+        let hits = vec![hit("1", "https://1"), hit("2", "https://2")];
+        let call = MockFilterCall {
+            result: std::sync::Mutex::new(Some(Ok(vec![]))),
+        };
+        let config = WebSearchFilterConfig {
+            enabled: true,
+            min_results: 1,
+            keep: 1,
+        };
+        let chosen = apply_filter_pass(None, &hits, &config, Some(&call)).await;
+        assert_eq!(chosen.len(), 1);
+        assert_eq!(chosen[0].0.url, "https://1");
+    }
+
+    #[tokio::test]
+    async fn filter_pass_ignores_out_of_bounds_indices() {
+        let hits = vec![hit("1", "https://1")];
+        let call = MockFilterCall {
+            result: std::sync::Mutex::new(Some(Ok(vec![
+                FilteredHit {
+                    index: 42,
+                    note: "bad".into(),
+                },
+                FilteredHit {
+                    index: 0,
+                    note: "ok".into(),
+                },
+            ]))),
+        };
+        let config = WebSearchFilterConfig {
+            enabled: true,
+            min_results: 0,
+            keep: 8,
+        };
+        let chosen = apply_filter_pass(None, &hits, &config, Some(&call)).await;
+        assert_eq!(chosen.len(), 1);
+        assert_eq!(chosen[0].0.url, "https://1");
+        assert_eq!(chosen[0].1.as_deref(), Some("ok"));
+    }
+
+    // ---- Zone A: web_fetch modes + write locations ----
+
+    fn page(url: &str, rendered: &str) -> FetchedPage {
+        FetchedPage {
+            url: url.to_string(),
+            title: Some("Title".to_string()),
+            content_type: Some("text/html".to_string()),
+            rendered: rendered.to_string(),
+        }
+    }
+
+    #[test]
+    fn fetch_mode_parses_all_variants() {
+        assert_eq!(WebFetchMode::parse("context"), Some(WebFetchMode::Context));
+        assert_eq!(WebFetchMode::parse("auto"), Some(WebFetchMode::Auto));
+        assert_eq!(WebFetchMode::parse("file"), Some(WebFetchMode::File));
+        assert_eq!(WebFetchMode::parse("  FILE "), Some(WebFetchMode::File));
+        assert_eq!(WebFetchMode::parse("bogus"), None);
+    }
+
+    #[test]
+    fn parse_fetch_urls_legacy_single() {
+        let args = serde_json::json!({ "url": "https://example.com/a" });
+        let urls = parse_fetch_urls(&args).unwrap();
+        assert_eq!(urls.len(), 1);
+        assert_eq!(urls[0].as_str(), "https://example.com/a");
+    }
+
+    #[test]
+    fn parse_fetch_urls_batched_and_merged() {
+        let args = serde_json::json!({
+            "url": "https://example.com/a",
+            "urls": ["https://example.com/b", "https://example.com/c"]
+        });
+        let urls = parse_fetch_urls(&args).unwrap();
+        assert_eq!(urls.len(), 3);
+    }
+
+    #[test]
+    fn parse_fetch_urls_rejects_more_than_four() {
+        let args = serde_json::json!({ "urls": ["1", "2", "3", "4", "5"] });
+        assert!(parse_fetch_urls(&args)
+            .unwrap_err()
+            .to_string()
+            .contains("at most 4"));
+    }
+
+    #[test]
+    fn parse_fetch_urls_rejects_blank_entries() {
+        let args = serde_json::json!({ "urls": ["https://example.com", "  "] });
+        assert!(parse_fetch_urls(&args)
+            .unwrap_err()
+            .to_string()
+            .contains("non-empty strings"));
+    }
+
+    #[test]
+    fn parse_fetch_urls_rejects_non_http_scheme() {
+        let args = serde_json::json!({ "url": "ftp://example.com/x" });
+        assert!(parse_fetch_urls(&args)
+            .unwrap_err()
+            .to_string()
+            .contains("Unsupported URL scheme"));
+    }
+
+    #[test]
+    fn parse_fetch_urls_missing_keeps_legacy_error() {
+        let args = serde_json::json!({});
+        assert!(parse_fetch_urls(&args)
+            .unwrap_err()
+            .to_string()
+            .contains("Missing 'url' argument"));
+    }
+
+    #[test]
+    fn slug_from_url_strips_extension_and_query() {
+        assert_eq!(
+            slug_from_url("https://example.com/posts/hello-world.html?utm=x"),
+            "hello-world"
+        );
+        assert_eq!(slug_from_url("https://example.com/rust"), "rust");
+        assert_eq!(slug_from_url("https://example.com/"), "example");
+        assert_eq!(
+            slug_from_url("https://example.com/some/long-name"),
+            "long-name"
+        );
+    }
+
+    #[test]
+    fn slug_from_url_sanitizes_unsafe_chars() {
+        assert_eq!(
+            slug_from_url("https://example.com/a%20b/c%2Fd"),
+            "c-2Fd"
+        );
+    }
+
+    #[test]
+    fn legacy_context_mode_exa_output_byte_identical() {
+        let page = FetchedPage {
+            url: "https://example.com/a".into(),
+            title: Some("A Title".into()),
+            content_type: None,
+            rendered: "body text".into(),
+        };
+        assert_eq!(
+            render_context_output(&page, 10_000, None),
+            "# WebFetch\n- URL: https://example.com/a\n- Title: A Title\n\nbody text"
+        );
+    }
+
+    #[test]
+    fn legacy_context_mode_direct_output_byte_identical() {
+        let page = FetchedPage {
+            url: "https://example.com/a".into(),
+            title: Some("A Title".into()),
+            content_type: Some("text/html".into()),
+            rendered: "body text".into(),
+        };
+        assert_eq!(
+            render_context_output(&page, 10_000, None),
+            "# WebFetch\n- URL: https://example.com/a\n- Content-Type: text/html\n- Title: A Title\n\nbody text"
+        );
+    }
+
+    #[test]
+    fn context_mode_adds_goal_line_only_when_present() {
+        let page = page("https://example.com/a", "body");
+        let out = render_context_output(&page, 10_000, Some("goal here"));
+        assert!(out.contains("- Goal: goal here\n"));
+        assert!(!render_context_output(&page, 10_000, None).contains("Goal:"));
+    }
+
+    #[test]
+    fn save_page_to_file_uuid_name_and_head_summary() {
+        let dir = std::env::temp_dir().join(format!("blazer-webfetch-test-{}", uuid::Uuid::new_v4()));
+        let page = page("https://example.com/docs/hello-world.html", "line1\nline2\nline3");
+        let path = save_page_to_file(&dir, None, &page, None).unwrap();
+        assert!(path.starts_with(&dir));
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        assert!(name.ends_with("-hello-world.md"), "{name}");
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.contains("# Title\n"), "{saved}");
+        assert!(saved.contains("URL: https://example.com/docs/hello-world.html\n"));
+        assert!(saved.contains("line1\nline2\nline3"));
+
+        let summary = render_to_file_summary(&page, &path, 17, None);
+        assert!(summary.contains("- Saved: "));
+        assert!(summary.contains("(17 chars)"));
+        assert!(summary.contains("line1\nline2\nline3"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn save_page_to_file_explicit_name_and_collision_safety() {
+        let dir = std::env::temp_dir().join(format!("blazer-webfetch-test-{}", uuid::Uuid::new_v4()));
+        let page = page("https://example.com/x", "text");
+        let first = save_page_to_file(&dir, Some("003-article"), &page, None).unwrap();
+        assert_eq!(first.file_name().unwrap().to_str().unwrap(), "003-article.md");
+        // Same explicit name again → suffixed, not overwritten.
+        let second = save_page_to_file(&dir, Some("003-article"), &page, None).unwrap();
+        assert_ne!(first, second);
+        assert!(second
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .starts_with("003-article-"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn to_file_summary_caps_head_lines() {
+        let rendered = (1..=100).map(|i| format!("line{i}")).collect::<Vec<_>>().join("\n");
+        let page = page("https://example.com/big", &rendered);
+        let path = std::path::PathBuf::from("/tmp/x.md");
+        let summary = render_to_file_summary(&page, &path, rendered.chars().count(), None);
+        assert!(summary.contains("line1\n"));
+        assert!(!summary.contains("line100"));
+        assert!(summary.contains("more lines]"), "{summary}");
+    }
+
+    #[test]
+    fn auto_mode_threshold_is_8k_chars() {
+        let small = page("https://example.com/s", "short");
+        assert!(small.rendered.chars().count() <= AUTO_TO_FILE_CHARS);
+        let big = page("https://example.com/b", &"x".repeat(AUTO_TO_FILE_CHARS + 1));
+        assert!(big.rendered.chars().count() > AUTO_TO_FILE_CHARS);
     }
 }

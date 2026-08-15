@@ -46,7 +46,7 @@ const BROWSER_USE_SKILL: &str = include_str!("prompts/browser-use.md");
 fn default_prompt_tools(surface: Option<&str>, workload: Option<PromptWorkload>) -> Vec<ToolType> {
     ToolType::all()
         .iter()
-        .filter(|tool| should_expose_in_prompt(tool, surface, workload))
+        .filter(|tool| should_expose_in_prompt(tool, surface, workload, false))
         .filter(|tool| !is_computer_use_tool(tool) || is_computer_use_enabled())
         .filter(|tool| !is_browser_tool(tool) || is_browser_enabled())
         // Offering a tool that can only answer "this runtime has no RAG" wastes
@@ -66,6 +66,7 @@ fn should_expose_in_prompt(
     tool: &ToolType,
     surface: Option<&str>,
     workload: Option<PromptWorkload>,
+    research_turn: bool,
 ) -> bool {
     if surface == Some("tui") && is_canvas_tool(tool) {
         return false;
@@ -79,6 +80,53 @@ fn should_expose_in_prompt(
         // silently dropped every manifest-advertised call it didn't cover
         // (workspace_exec/artifact_publish "did nothing" from web chat).
         // Update BOTH lists together when the web toolset changes.
+        //
+        // Deep Research turns (manifest `runtime.research: true`) additionally
+        // admit the plan tools — the research plan IS a plan file, and its
+        // approval gate runs on plan_write/plan_edit. Mirrored in
+        // host_capabilities.rs `available_host_tools_json` (research_turn).
+        if research_turn {
+            return matches!(
+                tool,
+                ToolType::HostCapabilities
+                    | ToolType::ToolSearch
+                    | ToolType::WebFetch
+                    | ToolType::WebSearch
+                    | ToolType::ImageAnalysis
+                    | ToolType::Canvas
+                    | ToolType::CanvasEdit
+                    | ToolType::UpdateAgentDraft
+                    | ToolType::ReadFile
+                    | ToolType::WriteFile
+                    | ToolType::EditFile
+                    | ToolType::ListDir
+                    | ToolType::Grep
+                    | ToolType::Glob
+                    | ToolType::WorkspaceExec
+                    | ToolType::WorkspacePersist
+                    | ToolType::WorkspaceManage
+                    | ToolType::ArtifactList
+                    | ToolType::ArtifactRead
+                    | ToolType::ArtifactPublish
+                    | ToolType::AskUser
+                    | ToolType::MemoryIndex
+                    | ToolType::MemoryRead
+                    | ToolType::MemorySave
+                    | ToolType::SkillIndex
+                    | ToolType::SkillRead
+                    | ToolType::SkillWrite
+                    | ToolType::SkillRefine
+                    | ToolType::KnowledgeSearch
+                    | ToolType::KnowledgeRead
+                    | ToolType::Ocr
+                    | ToolType::RenderPdfPages
+                    | ToolType::PlanList
+                    | ToolType::PlanRead
+                    | ToolType::PlanWrite
+                    | ToolType::PlanEdit
+            );
+        }
+
         return matches!(
             tool,
             ToolType::HostCapabilities
@@ -229,6 +277,16 @@ fn workload_from_host_manifest(manifest: &str) -> Option<PromptWorkload> {
         })
 }
 
+/// True when the manifest flags a Deep Research turn (`runtime.research`).
+fn research_from_host_manifest(manifest: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(manifest)
+        .ok()
+        .and_then(|value| value.get("runtime").cloned())
+        .and_then(|value| value.get("research").cloned())
+        .and_then(|value| value.as_bool())
+        .unwrap_or(false)
+}
+
 pub fn prompt_tools_from_host_manifest(manifest: Option<&str>) -> Vec<ToolType> {
     let Some(manifest) = manifest else {
         return default_prompt_tools(None, None);
@@ -236,6 +294,7 @@ pub fn prompt_tools_from_host_manifest(manifest: Option<&str>) -> Vec<ToolType> 
 
     let surface = surface_from_host_manifest(manifest);
     let workload = workload_from_host_manifest(manifest);
+    let research_turn = research_from_host_manifest(manifest);
 
     let parsed = serde_json::from_str::<serde_json::Value>(manifest)
         .ok()
@@ -252,7 +311,7 @@ pub fn prompt_tools_from_host_manifest(manifest: Option<&str>) -> Vec<ToolType> 
                 .and_then(|value| value.as_str())
                 .and_then(ToolType::from_name)
         })
-        .filter(|tool| should_expose_in_prompt(tool, surface.as_deref(), workload))
+        .filter(|tool| should_expose_in_prompt(tool, surface.as_deref(), workload, research_turn))
         .filter(|tool| !is_computer_use_tool(tool) || is_computer_use_enabled())
         .filter(|tool| !is_browser_tool(tool) || is_browser_enabled())
         // Offering a tool that can only answer "this runtime has no RAG" wastes
@@ -704,8 +763,56 @@ mod tests {
         assert!(should_expose_in_prompt(
             &ToolType::Ocr,
             Some("web"),
-            Some(PromptWorkload::Chat)
+            Some(PromptWorkload::Chat),
+            false
         ));
+    }
+
+    /// Mirror of host_capabilities.rs `research_turns_admit_plan_tools`: the
+    /// prompt filter must NOT strip the plan tools the research manifest
+    /// advertises, or the parser allowlist silently drops the calls the
+    /// methodology prompt tells the model to make (plan_write gate).
+    #[test]
+    fn research_manifest_admits_plan_tools_but_plain_web_chat_does_not() {
+        assert!(should_expose_in_prompt(
+            &ToolType::PlanWrite,
+            Some("web"),
+            Some(PromptWorkload::Chat),
+            true
+        ));
+        assert!(should_expose_in_prompt(
+            &ToolType::PlanEdit,
+            Some("web"),
+            Some(PromptWorkload::Chat),
+            true
+        ));
+        assert!(!should_expose_in_prompt(
+            &ToolType::PlanWrite,
+            Some("web"),
+            Some(PromptWorkload::Chat),
+            false
+        ));
+
+        let research_manifest = r#"{
+            "runtime": { "surface": "web", "workload": "chat", "research": true },
+            "tools": { "available": [
+                {"id": "plan_write"}, {"id": "plan_edit"}, {"id": "web_search"}, {"id": "read_file"}
+            ] }
+        }"#;
+        let tools = prompt_tools_from_host_manifest(Some(research_manifest));
+        assert!(tools.contains(&ToolType::PlanWrite), "{tools:?}");
+        assert!(tools.contains(&ToolType::PlanEdit), "{tools:?}");
+        assert!(tools.contains(&ToolType::WebSearch), "{tools:?}");
+
+        let plain_manifest = r#"{
+            "runtime": { "surface": "web", "workload": "chat" },
+            "tools": { "available": [
+                {"id": "plan_write"}, {"id": "web_search"}
+            ] }
+        }"#;
+        let plain = prompt_tools_from_host_manifest(Some(plain_manifest));
+        assert!(!plain.contains(&ToolType::PlanWrite), "{plain:?}");
+        assert!(plain.contains(&ToolType::WebSearch), "{plain:?}");
     }
 
     #[test]
@@ -715,7 +822,8 @@ mod tests {
         assert!(should_expose_in_prompt(
             &ToolType::RenderPdfPages,
             Some("web"),
-            Some(PromptWorkload::Chat)
+            Some(PromptWorkload::Chat),
+            false
         ));
     }
 
@@ -752,25 +860,27 @@ mod tests {
 
     #[test]
     fn swarm_tools_exposed_in_prompt() {
-        assert!(should_expose_in_prompt(&ToolType::SwarmSpawn, None, None));
-        assert!(should_expose_in_prompt(&ToolType::SwarmAdd, None, None));
-        assert!(should_expose_in_prompt(&ToolType::SwarmMessage, None, None));
-        assert!(should_expose_in_prompt(&ToolType::SwitchMode, None, None));
+        assert!(should_expose_in_prompt(&ToolType::SwarmSpawn, None, None, false));
+        assert!(should_expose_in_prompt(&ToolType::SwarmAdd, None, None, false));
+        assert!(should_expose_in_prompt(&ToolType::SwarmMessage, None, None, false));
+        assert!(should_expose_in_prompt(&ToolType::SwitchMode, None, None, false));
     }
 
     #[test]
     fn plan_edit_exposed_in_prompt_but_hidden_from_web() {
         // Same exposure as plan_write: visible on local surfaces, hidden on web.
-        assert!(should_expose_in_prompt(&ToolType::PlanEdit, None, None));
+        assert!(should_expose_in_prompt(&ToolType::PlanEdit, None, None, false));
         assert!(!should_expose_in_prompt(
             &ToolType::PlanEdit,
             Some("web"),
-            None
+            None,
+            false
         ));
         assert!(!should_expose_in_prompt(
             &ToolType::PlanWrite,
             Some("web"),
-            None
+            None,
+            false
         ));
     }
 
@@ -828,7 +938,8 @@ mod tests {
         assert!(should_expose_in_prompt(
             &ToolType::SubAgentResume,
             None,
-            None
+            None,
+            false
         ));
     }
 

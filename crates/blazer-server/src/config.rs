@@ -34,6 +34,12 @@ pub struct Config {
     #[serde(default)]
     pub tools: ToolsConfig,
 
+    /// Deep Research feature config (§B6 of the deep-research spec). All
+    /// helper roles default to "session" — the session's own provider/model —
+    /// so a local-model user configures nothing.
+    #[serde(default)]
+    pub research: ResearchConfig,
+
     /// User-defined agent profiles. Key = profile name.
     /// After parsing, merged into `agent.generation.profiles`.
     #[serde(default)]
@@ -53,6 +59,127 @@ pub struct ToolsConfig {
     /// Env var name whose value is the Exa API key.
     #[serde(default)]
     pub exa_api_key_env: Option<String>,
+    /// Zone A toggles for the web tools themselves (§A3 of the deep-research
+    /// spec). Global — every surface's web_search/web_fetch honors these.
+    #[serde(default)]
+    pub web: ToolsWebConfig,
+}
+
+/// `[tools.web]` — Zone A config for `web_search` / `web_fetch`.
+///
+/// All defaults keep today's behavior (legacy mode): the filter pass off and
+/// `web_fetch` returning content in context. Deep Research runs force these
+/// on for the run without changing the global config.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ToolsWebConfig {
+    /// When true (and the merged result set exceeds `filter_min_results`),
+    /// a helper call to the `web_filter` workload ranks the search results
+    /// down to `filter_keep` before they enter the agent context.
+    #[serde(default)]
+    pub search_filter_enabled: bool,
+    /// Merged result count that triggers the filter pass.
+    #[serde(default = "ToolsWebConfig::default_filter_min_results")]
+    pub filter_min_results: usize,
+    /// Number of results the filter keeps.
+    #[serde(default = "ToolsWebConfig::default_filter_keep")]
+    pub filter_keep: usize,
+    /// `"context"` (legacy) | `"auto"` (to-file over ~8K chars) | `"file"`.
+    #[serde(default = "ToolsWebConfig::default_fetch_mode")]
+    pub fetch_mode: String,
+}
+
+impl ToolsWebConfig {
+    fn default_filter_min_results() -> usize {
+        8
+    }
+    fn default_filter_keep() -> usize {
+        8
+    }
+    fn default_fetch_mode() -> String {
+        "context".into()
+    }
+}
+
+impl Default for ToolsWebConfig {
+    fn default() -> Self {
+        Self {
+            search_filter_enabled: false,
+            filter_min_results: Self::default_filter_min_results(),
+            filter_keep: Self::default_filter_keep(),
+            fetch_mode: Self::default_fetch_mode(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+
+/// `[research]` — Deep Research budgets and helper roles (§B6).
+///
+/// Helper role values are model specs resolved at run time: `"session"`
+/// (default) = the session's own provider/model; `"provider_id"` = that
+/// provider's default model; `"provider_id/model"` = a specific model.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ResearchConfig {
+    /// Query planning (feature-only specialist).
+    #[serde(default = "ResearchConfig::default_role")]
+    pub searcher_model: String,
+    /// Snapshot compaction + final curation.
+    #[serde(default = "ResearchConfig::default_role")]
+    pub curator_model: String,
+    /// Coverage critique.
+    #[serde(default = "ResearchConfig::default_role")]
+    pub reviewer_model: String,
+    /// false = precision→economy switch (skip the reviewer).
+    #[serde(default = "ResearchConfig::default_reviewer_enabled")]
+    pub reviewer_enabled: bool,
+    /// Hard cap on tool calls per run.
+    #[serde(default = "ResearchConfig::default_max_tool_calls")]
+    pub max_tool_calls: usize,
+    /// Hard cap on searches per sub-question.
+    #[serde(default = "ResearchConfig::default_max_searches_per_topic")]
+    pub max_searches_per_topic: usize,
+    /// Assembled-prompt % of the model's context that triggers compaction.
+    #[serde(default = "ResearchConfig::default_snapshot_context_pct")]
+    pub snapshot_context_pct: u32,
+    /// TTL (hours) for run-dir ephemerals (pages/log/evidence/state).
+    #[serde(default = "ResearchConfig::default_retention_hours")]
+    pub retention_hours: u64,
+}
+
+impl ResearchConfig {
+    fn default_role() -> String {
+        "session".into()
+    }
+    fn default_reviewer_enabled() -> bool {
+        true
+    }
+    fn default_max_tool_calls() -> usize {
+        40
+    }
+    fn default_max_searches_per_topic() -> usize {
+        5
+    }
+    fn default_snapshot_context_pct() -> u32 {
+        85
+    }
+    fn default_retention_hours() -> u64 {
+        24
+    }
+}
+
+impl Default for ResearchConfig {
+    fn default() -> Self {
+        Self {
+            searcher_model: Self::default_role(),
+            curator_model: Self::default_role(),
+            reviewer_model: Self::default_role(),
+            reviewer_enabled: Self::default_reviewer_enabled(),
+            max_tool_calls: Self::default_max_tool_calls(),
+            max_searches_per_topic: Self::default_max_searches_per_topic(),
+            snapshot_context_pct: Self::default_snapshot_context_pct(),
+            retention_hours: Self::default_retention_hours(),
+        }
+    }
 }
 
 /// Resolve the Exa key with precedence: a runtime-stored key (from `AuthStore`)
@@ -174,6 +301,15 @@ pub struct LlmConfig {
     /// `model_context_sizes` rather than being one flat provider-wide value.
     #[serde(default)]
     pub model_reasoning_efforts: BTreeMap<String, String>,
+    /// Whether prior-turn reasoning is sent back to this provider on the next
+    /// request (signed Anthropic thinking blocks, encrypted Responses items,
+    /// `reasoning_content` on Chat Completions). Default ON (`None` = on):
+    /// the toggle governs cost, and the default is the mode that makes the
+    /// round-trip work. One hard exception: on Anthropic with native tools it
+    /// is NOT a toggle — off means the API refuses the turn, so the blocks
+    /// travel regardless (with a warning).
+    #[serde(default)]
+    pub preserve_reasoning: Option<bool>,
     /// Set true for vision-capable models (GLM-4V, Gemma3n, Qwen-VL…)
     #[serde(default)]
     pub vision_supported: bool,
@@ -430,6 +566,7 @@ impl LlmConfig {
             reasoning_effort: self.reasoning_effort_for_active_model(),
             vision_supported: self.vision_supported_for_active_model(),
             tool_mode: Some(self.tool_mode_for_active_model()),
+            preserve_reasoning: self.preserve_reasoning.unwrap_or(true),
             extra_headers,
             extra_body,
         }
@@ -657,6 +794,7 @@ impl Default for LlmConfig {
             tool_mode: None,
             model_tool_modes: BTreeMap::new(),
             model_tool_call: BTreeMap::new(),
+            preserve_reasoning: None,
             provider_options: BTreeMap::new(),
             request_options: BTreeMap::new(),
         }
@@ -736,6 +874,10 @@ pub struct BackendConfig {
     /// model). Falls back to the active provider when unset.
     #[serde(default)]
     pub title_provider: Option<String>,
+    /// Dedicated provider for the Zone A web_search filter pass (the
+    /// `web_filter` workload). Falls back to the active provider when unset.
+    #[serde(default)]
+    pub web_filter_provider: Option<String>,
     /// Per-workload model overrides — when set, the workload targets this
     /// specific model on the routed provider instead of the provider's default.
     #[serde(default)]
@@ -748,6 +890,8 @@ pub struct BackendConfig {
     pub ocr_model: Option<String>,
     #[serde(default)]
     pub title_model: Option<String>,
+    #[serde(default)]
+    pub web_filter_model: Option<String>,
     /// Credential namespace used in `~/.blazer/auth.json`.
     #[serde(default)]
     pub auth_namespace: Option<String>,
@@ -765,11 +909,13 @@ impl Default for BackendConfig {
             oracle_provider: None,
             ocr_provider: None,
             title_provider: None,
+            web_filter_provider: None,
             fim_model: None,
             vision_model: None,
             oracle_model: None,
             ocr_model: None,
             title_model: None,
+            web_filter_model: None,
             auth_namespace: Some("server".into()),
             allow_outbound_api: false,
         }
@@ -1087,6 +1233,10 @@ impl Config {
         self.resolve_provider_id(self.backend.title_provider.as_deref())
     }
 
+    pub fn web_filter_provider_id(&self) -> Option<String> {
+        self.resolve_provider_id(self.backend.web_filter_provider.as_deref())
+    }
+
     pub fn vision_model(&self) -> Option<String> {
         self.backend.vision_model.clone()
     }
@@ -1101,6 +1251,9 @@ impl Config {
     }
     pub fn title_model(&self) -> Option<String> {
         self.backend.title_model.clone()
+    }
+    pub fn web_filter_model(&self) -> Option<String> {
+        self.backend.web_filter_model.clone()
     }
 
     pub fn auth_namespaces(&self) -> Vec<String> {
@@ -1220,6 +1373,7 @@ impl Default for Config {
             storage: StorageConfig::default(),
             agent: AgentConfig::default(),
             tools: ToolsConfig::default(),
+            research: ResearchConfig::default(),
             agents: BTreeMap::new(),
             config_dir: None,
         }
@@ -1235,6 +1389,7 @@ mod tests {
         let tools = ToolsConfig {
             exa_api_key: Some("inline-key".into()),
             exa_api_key_env: None,
+            ..Default::default()
         };
         assert_eq!(
             pick_exa_key(Some("stored-key".into()), &tools),
@@ -1247,6 +1402,7 @@ mod tests {
         let tools = ToolsConfig {
             exa_api_key: Some("inline-key".into()),
             exa_api_key_env: None,
+            ..Default::default()
         };
         assert_eq!(pick_exa_key(None, &tools), Some("inline-key".into()));
     }
@@ -1256,6 +1412,7 @@ mod tests {
         let tools = ToolsConfig {
             exa_api_key: Some("inline-key".into()),
             exa_api_key_env: None,
+            ..Default::default()
         };
         assert_eq!(
             pick_exa_key(Some("   ".into()), &tools),
@@ -1268,6 +1425,7 @@ mod tests {
         let tools = ToolsConfig {
             exa_api_key: None,
             exa_api_key_env: None,
+            ..Default::default()
         };
         assert_eq!(pick_exa_key(None, &tools), None);
     }
@@ -1398,6 +1556,41 @@ model_output_tokens = { m1 = 65536, m2 = 8192 }
         assert_eq!(cfg.model_output_tokens.get("m1"), Some(&65_536));
         assert_eq!(cfg.max_output_tokens_for_active_model(), Some(65_536));
         assert_eq!(cfg.to_provider_config().max_tokens, Some(65_536));
+    }
+
+    #[test]
+    fn preserve_reasoning_defaults_on_and_parses_from_toml() {
+        // Absent = on: the round-trip is the default, so every config written
+        // before the toggle existed behaves exactly as it does now.
+        let absent: LlmConfig = toml::from_str(
+            r#"
+base_url = "http://localhost:8081"
+context_size = 8192
+temperature = 0.2
+top_p = 0.95
+stop_sequences = []
+model_name = "m1"
+"#,
+        )
+        .unwrap();
+        assert!(absent.preserve_reasoning.is_none());
+        assert!(absent.to_provider_config().preserve_reasoning);
+
+        // Explicit off reaches the wire clients.
+        let off: LlmConfig = toml::from_str(
+            r#"
+base_url = "http://localhost:8081"
+context_size = 8192
+temperature = 0.2
+top_p = 0.95
+stop_sequences = []
+model_name = "m1"
+preserve_reasoning = false
+"#,
+        )
+        .unwrap();
+        assert_eq!(off.preserve_reasoning, Some(false));
+        assert!(!off.to_provider_config().preserve_reasoning);
     }
 
     #[test]
@@ -1837,5 +2030,87 @@ nested = true
             resolved.extra_body,
             Some(serde_json::json!({"vendorField": {"nested": true}}))
         );
+    }
+
+    // ---- Zone A: [tools.web] + web_filter workload ----
+
+    #[test]
+    fn tools_web_missing_section_yields_legacy_defaults() {
+        let config: Config = toml::from_str(r#"
+[llm]
+base_url = "http://localhost:8081"
+context_size = 16384
+temperature = 0.2
+max_tokens = 8192
+top_p = 0.95
+stop_sequences = []
+"#)
+        .unwrap();
+        assert!(!config.tools.web.search_filter_enabled);
+        assert_eq!(config.tools.web.filter_min_results, 8);
+        assert_eq!(config.tools.web.filter_keep, 8);
+        assert_eq!(config.tools.web.fetch_mode, "context");
+    }
+
+    #[test]
+    fn tools_web_partial_section_merges_with_defaults() {
+        let config: Config = toml::from_str(r#"
+[tools.web]
+filter_keep = 5
+"#)
+        .unwrap();
+        assert!(!config.tools.web.search_filter_enabled);
+        assert_eq!(config.tools.web.filter_min_results, 8);
+        assert_eq!(config.tools.web.filter_keep, 5);
+        assert_eq!(config.tools.web.fetch_mode, "context");
+    }
+
+    #[test]
+    fn tools_web_full_section_parses_every_key() {
+        let config: Config = toml::from_str(r#"
+[tools.web]
+search_filter_enabled = true
+filter_min_results = 12
+filter_keep = 6
+fetch_mode = "file"
+"#)
+        .unwrap();
+        assert!(config.tools.web.search_filter_enabled);
+        assert_eq!(config.tools.web.filter_min_results, 12);
+        assert_eq!(config.tools.web.filter_keep, 6);
+        assert_eq!(config.tools.web.fetch_mode, "file");
+    }
+
+    #[test]
+    fn backend_web_filter_workload_parses_and_resolves() {
+        let config: Config = toml::from_str(r#"
+[backend]
+web_filter_provider = "cheap"
+web_filter_model = "qwen3-4b"
+
+[providers.cheap]
+provider = "openai_compat"
+base_url = "http://localhost:9000"
+context_size = 8192
+temperature = 0.2
+max_tokens = 2048
+top_p = 0.95
+stop_sequences = []
+"#)
+        .unwrap();
+        assert_eq!(config.web_filter_provider_id().as_deref(), Some("cheap"));
+        assert_eq!(config.web_filter_model().as_deref(), Some("qwen3-4b"));
+        assert!(config.title_provider_id().is_none());
+    }
+
+    #[test]
+    fn backend_web_filter_unconfigured_is_none() {
+        let config: Config = toml::from_str(r#"
+[backend]
+active_provider = "main"
+"#)
+        .unwrap();
+        assert!(config.web_filter_provider_id().is_none());
+        assert!(config.web_filter_model().is_none());
     }
 }

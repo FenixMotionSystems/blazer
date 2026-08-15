@@ -87,11 +87,13 @@ export interface BackendState {
   configuredOracleProviderId?: string;
   configuredOcrProviderId?:  string;
   configuredTitleProviderId?: string;
+  configuredWebFilterProviderId?: string;
   configuredFimModel?:       string;
   configuredVisionModel?:    string;
   configuredOracleModel?:    string;
   configuredOcrModel?:       string;
   configuredTitleModel?:     string;
+  configuredWebFilterModel?: string;
   providers:                 BackendProvider[];
 }
 
@@ -229,6 +231,39 @@ export function createEmptyCanvas(): CanvasState {
 
 export function activeCanvas(cs: CanvasState): CanvasSnapshot | null {
   return cs.canvases.find(c => c.id === cs.activeCanvasId) ?? null;
+}
+
+// ── Deep Research (spec §B5) ───────────────────────────────────────────
+
+export interface ResearchPhase {
+  icon: string;
+  label: string;
+  summary: string;
+  elapsedS: number;
+  status: 'active' | 'done';
+}
+
+export interface ResearchStats {
+  toolCalls: number;
+  budget: number;
+  sources: number;
+}
+
+export interface ResearchCardData {
+  /** Snake_case while the rest of this shape is camelCase, and deliberately so:
+   *  the socket router filters every frame on `msg.session_id` before it looks
+   *  at the message type, so this is an envelope field wearing a payload's
+   *  clothes. Declared `sessionId` once, which matched the server's camelCase
+   *  serialisation and meant the router dropped every card silently. */
+  session_id: string;
+  state: 'plan' | 'running' | 'done';
+  canvasRef: string;
+  planSummary?: string | null;
+  askId?: string | null;
+  reportTitle?: string | null;
+  takeaway?: string | null;
+  phases: ResearchPhase[];
+  stats: ResearchStats;
 }
 
 export interface AgentSession {

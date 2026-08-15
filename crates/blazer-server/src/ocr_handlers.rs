@@ -11,6 +11,7 @@ use super::{
     ChatInput, FimInfillRequest, ImageAttachment, LlmChatMessage, OcrPageOut, OcrRequest,
     OcrResponse, RemoteToolExecuteRequest, RemoteToolExecuteResponse, StreamEvent, ToolType,
 };
+use blazer_common::ClientSurface;
 
 pub(crate) fn glmocr_base_url() -> String {
     std::env::var("BLAZER_OCR_FULL_URL").unwrap_or_else(|_| "http://glmocr:5002".to_string())
@@ -240,6 +241,8 @@ pub(crate) async fn ocr_handler(
                 }
                 // Text protocol here — OCR never requests native tool calls.
                 Some(StreamEvent::ToolCalls(_)) => {}
+                // One-shot helper: no next turn to replay reasoning into.
+                Some(StreamEvent::Reasoning(_)) => {}
             }
         }
         pages.push(OcrPageOut {
@@ -1215,15 +1218,93 @@ pub(crate) async fn remote_tool_execute_handler(
     let executor = blazer_core::ToolExecutor::new(state.config.agent.tool_timeout_seconds);
     executor.set_exa_api_key(state.backend.resolve_exa_api_key(&state.config.tools));
 
+    // Deep Research run context: the manifest's run id resolved against the
+    // session's research dir. Valid only when the run dir exists (created at
+    // turn start); otherwise the call degrades to the plain web path — never
+    // a hard failure.
+    let research_ctx = match (&request.session_id, &request.research_run) {
+        (Some(session_id), Some(run_id)) => {
+            let root = crate::sessions_dir_for_surface(&state.config, Some(ClientSurface::Web));
+            let dir = crate::research::run_dir(&root, session_id, run_id);
+            if dir.is_dir() {
+                Some((session_id.clone(), run_id.clone(), dir))
+            } else {
+                tracing::warn!(
+                    session_id, run_id, "research run dir missing; web call degrades to the plain path"
+                );
+                None
+            }
+        }
+        _ => None,
+    };
+
+    // Research web_fetch: per-URL numbered pages + evidence cards at fetch
+    // time (spec §B3) — bypasses the generic executor path so citation
+    // numbering stays fixed at first touch even for batched calls.
+    if tool_type == ToolType::WebFetch {
+        if let Some((_session_id, _run_id, run_dir)) = &research_ctx {
+            return research_web_fetch(&state, &request, run_dir).await;
+        }
+        // Non-research server fetch: `[tools.web] fetch_mode` (live-editable)
+        // from config; pages land in the session's web_cache/ (Zone A
+        // write-location matrix). No session context → direct-mode default.
+        let web = state.tools_web_config.read().await.clone();
+        if let Some(mode) = blazer_core::tools::web::WebFetchMode::parse(&web.fetch_mode) {
+            executor.set_web_fetch_mode(mode);
+        }
+        if let Some(session_id) = &request.session_id {
+            let root =
+                crate::sessions_dir_for_surface(&state.config, Some(ClientSurface::Web));
+            executor.set_web_fetch_dir(Some(crate::research::web_cache_dir(&root, session_id)));
+        }
+    }
+
+    // Zone A wiring: `[tools.web]` spills/filters apply to every server-side
+    // web tool call, regardless of surface. The web_filter helper model
+    // resolves through the workload (dedicated route → active provider).
+    // Research runs force the filter pass on (spec §B2.3).
+    let web = state.tools_web_config.read().await.clone();
+    let filter_config = blazer_core::tools::web::WebSearchFilterConfig {
+        enabled: web.search_filter_enabled || research_ctx.is_some(),
+        min_results: web.filter_min_results,
+        keep: web.filter_keep,
+    };
+    let filter_call: Arc<dyn blazer_core::tools::web::WebSearchFilterCall> =
+        Arc::new(ServerWebFilter {
+            backend: state.backend.clone(),
+        });
+    executor.set_web_search_filter(Some(filter_config), Some(filter_call));
+
+    // The run's raw log: web tool I/O is the research traffic. Snapshot the
+    // args before they move into the executor.
+    let search_log_args = (tool_type == ToolType::WebSearch && research_ctx.is_some())
+        .then(|| request.args.get("query").or(request.args.get("queries")).cloned())
+        .flatten();
+
     match executor.execute(tool_type, request.args).await {
-        Ok(result) => (
-            StatusCode::OK,
-            axum::Json(RemoteToolExecuteResponse {
-                success: result.success,
-                output: result.output,
-                error: result.error,
-            }),
-        ),
+        Ok(result) => {
+            if let (Some((_session_id, _run_id, run_dir)), Some(args)) =
+                (&research_ctx, &search_log_args)
+            {
+                crate::research::append_log(
+                    run_dir,
+                    &serde_json::json!({
+                        "tool": "web_search",
+                        "args": args,
+                        "success": result.success,
+                        "output_chars": result.output.chars().count(),
+                    }),
+                );
+            }
+            (
+                StatusCode::OK,
+                axum::Json(RemoteToolExecuteResponse {
+                    success: result.success,
+                    output: result.output,
+                    error: result.error,
+                }),
+            )
+        }
         Err(error) => (
             StatusCode::BAD_GATEWAY,
             axum::Json(RemoteToolExecuteResponse {
@@ -1233,6 +1314,241 @@ pub(crate) async fn remote_tool_execute_handler(
             }),
         ),
     }
+}
+
+/// Research-mode web_fetch: one numbered page per URL, evidence registered at
+/// fetch time, raw I/O appended to the run log. Batches keep citation order.
+async fn research_web_fetch(
+    state: &AppState,
+    request: &RemoteToolExecuteRequest,
+    run_dir: &std::path::Path,
+) -> (StatusCode, axum::Json<RemoteToolExecuteResponse>) {
+    let exa_key = state.backend.resolve_exa_api_key(&state.config.tools);
+    let urls = match blazer_core::tools::web::parse_fetch_urls(&request.args) {
+        Ok(urls) => urls,
+        Err(error) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                axum::Json(RemoteToolExecuteResponse {
+                    success: false,
+                    output: String::new(),
+                    error: Some(error.to_string()),
+                }),
+            )
+        }
+    };
+    let goal = request
+        .args
+        .get("goal")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let explicit_max_chars = request
+        .args
+        .get("max_chars")
+        .and_then(|value| value.as_u64())
+        .map(|value| value as usize)
+        .filter(|value| *value > 0);
+    let pages_dir = run_dir.join("pages");
+
+    let mut outputs: Vec<String> = Vec::new();
+    for url in &urls {
+        match blazer_core::tools::web::fetch_page(&request.args, url, exa_key.as_deref()).await {
+            Ok(mut page) => {
+                if let Some(max_chars) = explicit_max_chars {
+                    page.rendered = blazer_core::tools::web::truncate_chars(page.rendered, max_chars);
+                }
+                let n = crate::research::next_evidence_index(run_dir);
+                let slug = blazer_core::tools::web::slug_from_url(&page.url);
+                let file_name = format!("{:03}-{}", n, blazer_core::tools::web::sanitize_slug(&slug));
+                let path = blazer_core::tools::web::save_page_to_file(
+                    &pages_dir,
+                    Some(&file_name),
+                    &page,
+                    goal,
+                );
+                let chars = page.rendered.chars().count();
+                match path {
+                    Ok(path) => {
+                        let rel = format!(
+                            "pages/{}",
+                            path.file_name().unwrap_or_default().to_string_lossy()
+                        );
+                        let card = crate::research::register_evidence(
+                            run_dir,
+                            &page.url,
+                            page.title.as_deref(),
+                            &rel,
+                        );
+                        match card {
+                            Ok(card) => {
+                                crate::research::append_log(
+                                    run_dir,
+                                    &serde_json::json!({
+                                        "tool": "web_fetch",
+                                        "url": page.url,
+                                        "evidence": card.n,
+                                        "path": rel,
+                                        "chars": chars,
+                                    }),
+                                );
+                                outputs.push(blazer_core::tools::web::render_to_file_summary(
+                                    &page, &path, chars, goal,
+                                ));
+                            }
+                            Err(error) => {
+                                tracing::warn!(error = %error, "evidence registration failed");
+                                outputs.push(blazer_core::tools::web::render_to_file_summary(
+                                    &page, &path, chars, goal,
+                                ));
+                            }
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(error = %error, "research page save failed");
+                        crate::research::append_log(
+                            run_dir,
+                            &serde_json::json!({
+                                "tool": "web_fetch",
+                                "url": page.url,
+                                "error": error.to_string(),
+                            }),
+                        );
+                        outputs.push(format!(
+                            "# WebFetch\n- URL: {}\n- Error: {}\n",
+                            page.url, error
+                        ));
+                    }
+                }
+            }
+            Err(error) => {
+                crate::research::append_log(
+                    run_dir,
+                    &serde_json::json!({
+                        "tool": "web_fetch",
+                        "url": url.to_string(),
+                        "error": error.to_string(),
+                    }),
+                );
+                outputs.push(format!(
+                    "# WebFetch\n- URL: {}\n- Error: {}\n",
+                    url, error
+                ));
+            }
+        }
+    }
+
+    (
+        StatusCode::OK,
+        axum::Json(RemoteToolExecuteResponse {
+            success: true,
+            output: outputs.join("\n---\n"),
+            error: None,
+        }),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Zone A: the `web_filter` workload hook for the web_search filter pass
+// ---------------------------------------------------------------------------
+
+/// Server-side implementation of the `web_filter` workload: resolves the
+/// dedicated provider (or the active provider — the unconfigured fallback),
+/// runs the version-controlled filter prompt, and parses the top-k answer.
+struct ServerWebFilter {
+    backend: Arc<crate::backend::BackendManager>,
+}
+
+impl blazer_core::tools::web::WebSearchFilterCall for ServerWebFilter {
+    fn filter<'a>(
+        &'a self,
+        goal: Option<&'a str>,
+        results: &'a [blazer_core::tools::web::WebSearchHit],
+        keep: usize,
+    ) -> futures::future::BoxFuture<
+        'a,
+        anyhow::Result<Vec<blazer_core::tools::web::FilteredHit>>,
+    > {
+        Box::pin(async move {
+            let handle = self.backend.web_filter_provider_handle().await?;
+            let prompt = build_search_filter_prompt(goal, results, keep);
+            let raw = crate::complete_with_handle(
+                handle,
+                SEARCH_FILTER_SYSTEM.to_string(),
+                prompt,
+                512,
+                0.2,
+            )
+            .await?;
+            parse_filter_answer(&raw, results.len(), keep)
+        })
+    }
+}
+
+const SEARCH_FILTER_SYSTEM: &str = "You are a web search result filter for a research agent. Answer with strict JSON only: {\"kept\": [{\"index\": <int>, \"note\": \"<one-line relevance note>\"}]}.";
+
+/// Render `{goal, results[]}` into the dedicated filter prompt
+/// (`prompts/research/search_filter.md`).
+fn build_search_filter_prompt(
+    goal: Option<&str>,
+    results: &[blazer_core::tools::web::WebSearchHit],
+    keep: usize,
+) -> String {
+    let mut listing = String::new();
+    for (index, hit) in results.iter().enumerate() {
+        listing.push_str(&format!("{}. {}\n   URL: {}\n", index, hit.title, hit.url));
+        if let Some(highlight) = hit.highlights.first() {
+            listing.push_str(&format!("   {}\n", highlight));
+        }
+    }
+    blazer_core::tools::web::SEARCH_FILTER_PROMPT
+        .replace("{keep}", &keep.to_string())
+        .replace("{goal}", goal.unwrap_or("(the goal was not specified)"))
+        .replace("{results}", &listing)
+}
+
+/// Parse the helper's JSON answer. Lenient about code fences and prose —
+/// any unparseable answer is an error the caller degrades to truncation.
+fn parse_filter_answer(
+    raw: &str,
+    total: usize,
+    keep: usize,
+) -> anyhow::Result<Vec<blazer_core::tools::web::FilteredHit>> {
+    let raw = raw.trim();
+    let json_start = raw
+        .find('{')
+        .ok_or_else(|| anyhow::anyhow!("web_filter answer has no JSON object"))?;
+    let json_end = raw
+        .rfind('}')
+        .ok_or_else(|| anyhow::anyhow!("web_filter answer has no JSON object"))?;
+    let parsed: serde_json::Value = serde_json::from_str(&raw[json_start..=json_end])?;
+    let kept = parsed
+        .get("kept")
+        .and_then(|value| value.as_array())
+        .ok_or_else(|| anyhow::anyhow!("web_filter answer has no 'kept' array"))?;
+
+    let mut hits = Vec::new();
+    for entry in kept {
+        let index = entry
+            .get("index")
+            .and_then(|value| value.as_u64())
+            .map(|value| value as usize)
+            .ok_or_else(|| anyhow::anyhow!("web_filter entry has no numeric 'index'"))?;
+        if index >= total {
+            continue;
+        }
+        let note = entry
+            .get("note")
+            .and_then(|value| value.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        hits.push(blazer_core::tools::web::FilteredHit { index, note });
+        if hits.len() >= keep {
+            break;
+        }
+    }
+    Ok(hits)
 }
 
 async fn handle_knowledge_search_tool(

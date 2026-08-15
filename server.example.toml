@@ -16,6 +16,10 @@ active_provider = "${BLAZER_ACTIVE_PROVIDER:-p100-local}"
 # - vision falls back to fim_provider, then active_provider.
 # fim_provider = "${BLAZER_FIM_PROVIDER:-openrouter}"
 # vision_provider = "${BLAZER_VISION_PROVIDER:-openrouter}"
+# Web-search result filter (the `web_filter` workload): falls back to
+# active_provider when unset — a local-model user configures nothing.
+# web_filter_provider = "openrouter"
+# web_filter_model = "qwen3-4b"
 allow_outbound_api = true
 auth_namespace = "server"
 
@@ -83,3 +87,23 @@ assistant_name = "Blazer"
 default_surface = "web"
 default_workload = "chat"
 # system_prompt = "Extra host instructions appended after the generated prompt profile."
+
+# Zone A: upgrades to the web tools themselves (any surface). Defaults are
+# the legacy behavior; Deep Research runs force these on per-run.
+[tools.web]
+search_filter_enabled = false   # helper-model filter pass on big result sets
+filter_min_results = 8          # merged result count that triggers the filter
+filter_keep = 8                 # how many results the filter keeps
+fetch_mode = "context"          # "context" (legacy) | "auto" | "file"
+
+# Deep Research: budgets + helper roles. "session" = the session's own
+# provider/model (default — a local-model user configures nothing).
+[research]
+searcher_model = "session"      # query planning
+curator_model = "session"       # snapshot compaction + final curation
+reviewer_model = "session"      # coverage critique
+reviewer_enabled = true         # false = precision → economy
+max_tool_calls = 40             # hard cap on tool calls per run
+max_searches_per_topic = 5      # hard cap on searches per sub-question
+snapshot_context_pct = 85       # context % that triggers compaction
+retention_hours = 24            # TTL for pages/log/evidence/state

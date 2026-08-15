@@ -1332,6 +1332,12 @@ impl ToolType {
                         "type": "string",
                         "description": "URL to fetch (http:// or https://)"
                     },
+                    "urls": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "maxItems": 4,
+                        "description": "Batch up to 4 URLs in one call"
+                    },
                     "format": {
                         "type": "string",
                         "enum": ["text", "markdown", "html"],
@@ -1347,12 +1353,19 @@ impl ToolType {
                         "description": "Maximum number of characters to return after extraction",
                         "default": 16000
                     },
+                    "goal": {
+                        "type": "string",
+                        "description": "Optional research goal: what information this page should provide. Logged with the fetch and used by the curator at snapshot time."
+                    },
                     "prompt": {
                         "type": "string",
                         "description": "Optional hint about what information matters most on the page"
                     }
                 },
-                "required": ["url"]
+                "anyOf": [
+                    { "required": ["url"] },
+                    { "required": ["urls"] }
+                ]
             }),
 
             Self::WebSearch => serde_json::json!({
@@ -1362,17 +1375,30 @@ impl ToolType {
                         "type": "string",
                         "description": "Search query"
                     },
+                    "queries": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "maxItems": 5,
+                        "description": "Batch up to 5 queries in one call; results are merged and deduplicated by URL"
+                    },
                     "max_results": {
                         "type": "integer",
                         "description": "Maximum number of results to return",
                         "default": 5
+                    },
+                    "goal": {
+                        "type": "string",
+                        "description": "Optional research goal used by the result filter to rank relevance"
                     },
                     "provider": {
                         "type": "string",
                         "description": "Optional search backend hint such as brave or auto"
                     }
                 },
-                "required": ["query"]
+                "anyOf": [
+                    { "required": ["query"] },
+                    { "required": ["queries"] }
+                ]
             }),
 
             Self::ImageAnalysis => serde_json::json!({
@@ -2780,25 +2806,29 @@ impl ToolType {
             Self::WebFetch => serde_json::json!({
                 "summary": "Fetch and clean a web page for research or documentation lookup.",
                 "whenToUse": [
-                    "Read docs, specs, blog posts, changelogs, or API references."
+                    "Read docs, specs, blog posts, changelogs, or API references.",
+                    "Batch up to 4 URLs with 'urls'; always pass 'goal' when researching so fetches stay purposeful."
                 ],
                 "avoidWhen": [
                     "You need search results first; use web_search."
                 ],
                 "examples": [
-                    { "url": "https://example.com/docs", "format": "markdown", "max_chars": 12000 }
+                    { "url": "https://example.com/docs", "format": "markdown", "max_chars": 12000 },
+                    { "urls": ["https://a.example/one", "https://b.example/two"], "goal": "API rate limits" }
                 ]
             }),
             Self::WebSearch => serde_json::json!({
                 "summary": "Search the web and return structured results.",
                 "whenToUse": [
-                    "Research current docs, packages, product pages, or troubleshooting references."
+                    "Research current docs, packages, product pages, or troubleshooting references.",
+                    "Batch up to 5 related queries with 'queries' in one call; results are merged and deduplicated by URL."
                 ],
                 "avoidWhen": [
                     "You already have the exact page URL; use web_fetch."
                 ],
                 "examples": [
-                    { "query": "MiniMax OpenAI compatible API base URL", "max_results": 5 }
+                    { "query": "MiniMax OpenAI compatible API base URL", "max_results": 5 },
+                    { "queries": ["rust async runtime comparison", "tokio vs async-std benchmarks"], "goal": "which async runtime to pick" }
                 ]
             }),
             Self::AskUser => serde_json::json!({
@@ -3031,8 +3061,8 @@ impl ToolType {
             Self::ArtifactList => "path_prefix?: str, kind?: str",
             Self::ArtifactRead => "path: str, offset?: int, limit?: int",
             Self::ArtifactPublish => "source_path: str, label?: str",
-            Self::WebFetch => "url: str, format?: str, max_chars?: int",
-            Self::WebSearch => "query: str, max_results?: int",
+            Self::WebFetch => "url?: str, urls?: str[], format?: str, max_chars?: int, goal?: str",
+            Self::WebSearch => "query?: str, queries?: str[], max_results?: int, goal?: str",
             Self::ImageAnalysis => "prompt: str, file_id?: str",
            Self::SubAgent => "type: str, task: str, mode: str, profile?: str, context?: str",
             Self::SubAgentInject => "session_id: str, message: str, method?: message|reminder|steer, wake?: auto|never|if_idle|always",
@@ -3133,8 +3163,8 @@ impl ToolType {
             Self::ArtifactList => "path_prefix?: str, kind?: str, limit?: int",
             Self::ArtifactRead => "path: str, offset?: int, limit?: int",
             Self::ArtifactPublish => "source_path: str, label?: str, move_source?: bool",
-              Self::WebFetch => "url: str, max_chars?: int",
-            Self::WebSearch => "query: str, max_results?: int",
+              Self::WebFetch => "url?: str, urls?: str[], max_chars?: int, goal?: str",
+            Self::WebSearch => "query?: str, queries?: str[], max_results?: int, goal?: str",
             Self::ImageAnalysis => "prompt: str, file_id?: str, image_path?: str",
           Self::SubAgent => "type: plan|investigate|explore|review|execute, task: str, mode: blocking|async, profile?: str, context?: str",
             Self::SubAgentInject => "session_id: str, message: str, method?: message|reminder|steer (steer interrupts the in-flight generation), wake?: auto|never|if_idle|always",

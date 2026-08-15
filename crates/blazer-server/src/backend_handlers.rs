@@ -302,10 +302,17 @@ pub(crate) async fn capabilities_handler(State(state): State<Arc<AppState>>) -> 
         Ok(handle) => (Some(handle), None),
         Err(e) => (None, Some(e.to_string())),
     };
+    let (web_filter_handle, web_filter_error) = match state.backend.web_filter_provider_handle().await {
+        Ok(handle) => (Some(handle), None),
+        Err(e) => (None, Some(e.to_string())),
+    };
     let ocr_model = ocr_handle
         .as_ref()
         .and_then(|h| h.config.model_name.clone());
     let title_model = title_handle
+        .as_ref()
+        .and_then(|h| h.config.model_name.clone());
+    let web_filter_model = web_filter_handle
         .as_ref()
         .and_then(|h| h.config.model_name.clone());
 
@@ -383,6 +390,26 @@ pub(crate) async fn capabilities_handler(State(state): State<Arc<AppState>>) -> 
         }
         (None, None) => {}
     }
+    match (web_filter_handle.as_ref(), web_filter_error.as_ref()) {
+        (Some(handle), _) => {
+            workloads.insert(
+                "webFilter".into(),
+                serde_json::to_value(
+                    WorkloadCapability::from_handle(handle).with_candidate_models(
+                        build_candidate_models(&handle.id, &handle.config.base_url, false),
+                    ),
+                )
+                .unwrap(),
+            );
+        }
+        (None, Some(error)) => {
+            workloads.insert(
+                "webFilter".into(),
+                serde_json::to_value(WorkloadCapability::from_error(error)).unwrap(),
+            );
+        }
+        (None, None) => {}
+    }
 
     axum::Json(serde_json::json!({
         "chat":        true,
@@ -404,6 +431,10 @@ pub(crate) async fn capabilities_handler(State(state): State<Arc<AppState>>) -> 
         "titleProviderId": title_handle.as_ref().map(|h| h.id.clone()),
         "titleProviderLabel": title_handle.as_ref().map(|h| h.config.display_name(&h.id)),
         "titleError": title_error,
+        "webFilterProviderId": web_filter_handle.as_ref().map(|h| h.id.clone()),
+        "webFilterProviderLabel": web_filter_handle.as_ref().map(|h| h.config.display_name(&h.id)),
+        "webFilterModel": web_filter_model,
+        "webFilterError": web_filter_error,
         "providerId":  active.id,
         "providerLabel": active.config.display_name(&active.id),
         "fimProviderId": fim.id,
@@ -811,6 +842,46 @@ pub(crate) async fn update_backend_routes_handler(
     }
 }
 
+/// Deep Research settings (`[research]` + `[tools.web]`): live-editable via
+/// the same backend-config update path, persisted to the writable store.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ResearchSettingsUpdateRequest {
+    #[serde(default)]
+    pub research: Option<crate::config::ResearchConfig>,
+    #[serde(default)]
+    pub tools_web: Option<crate::config::ToolsWebConfig>,
+}
+
+pub(crate) async fn research_settings_get_handler(
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let research = state.research_config.read().await.clone();
+    let tools_web = state.tools_web_config.read().await.clone();
+    axum::Json(serde_json::json!({ "research": research, "toolsWeb": tools_web }))
+}
+
+pub(crate) async fn research_settings_update_handler(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<ResearchSettingsUpdateRequest>,
+) -> impl IntoResponse {
+    let mut store = crate::research::load_settings_store();
+    if let Some(research) = request.research {
+        *state.research_config.write().await = research.clone();
+        store.research = Some(research);
+    }
+    if let Some(tools_web) = request.tools_web {
+        *state.tools_web_config.write().await = tools_web.clone();
+        store.tools_web = Some(tools_web);
+    }
+    if let Err(error) = crate::research::save_settings_store(&store) {
+        tracing::warn!(error = %error, "research settings store write failed");
+    }
+    let research = state.research_config.read().await.clone();
+    let tools_web = state.tools_web_config.read().await.clone();
+    axum::Json(serde_json::json!({ "research": research, "toolsWeb": tools_web }))
+}
+
 pub(crate) async fn backend_complete_handler(
     State(state): State<Arc<AppState>>,
     Json(request): Json<BackendCompleteRequest>,
@@ -894,6 +965,8 @@ pub(crate) async fn backend_complete_handler(
             }
             // Text protocol here — backend_complete never requests native tool calls.
             StreamEvent::ToolCalls(_) => {}
+            // One-shot helper: no next turn to replay reasoning into.
+            StreamEvent::Reasoning(_) => {}
         }
     }
 
@@ -1068,9 +1141,9 @@ where
 
 pub(crate) async fn diagnostics_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     let backend = state.backend.as_ref();
-    // All four probes run concurrently so a wedged endpoint costs one timeout,
-    // not four, and every failure stays a per-workload result.
-    let (title, ocr, vision, embeddings) = tokio::join!(
+    // All five probes run concurrently so a wedged endpoint costs one timeout,
+    // not five, and every failure stays a per-workload result.
+    let (title, ocr, vision, embeddings, web_filter) = tokio::join!(
         workload_health_report(
             backend.has_title_provider().await,
             WORKLOAD_PROBE_TIMEOUT,
@@ -1091,6 +1164,11 @@ pub(crate) async fn diagnostics_handler(State(state): State<Arc<AppState>>) -> i
             WORKLOAD_PROBE_TIMEOUT,
             || backend.embeddings_provider_handle(),
         ),
+        workload_health_report(
+            backend.has_web_filter_provider().await,
+            WORKLOAD_PROBE_TIMEOUT,
+            || backend.web_filter_provider_handle(),
+        ),
     );
     axum::Json(serde_json::json!({
         "workloads": {
@@ -1098,6 +1176,7 @@ pub(crate) async fn diagnostics_handler(State(state): State<Arc<AppState>>) -> i
             "ocr":        ocr,
             "vision":     vision,
             "embeddings": embeddings,
+            "webFilter":  web_filter,
         },
         "version": env!("CARGO_PKG_VERSION"),
     }))
@@ -1304,11 +1383,13 @@ mod diagnostics_tests {
             oracle_provider_id: None,
             ocr_provider_id: ocr.map(ToOwned::to_owned),
             title_provider_id: title.map(ToOwned::to_owned),
+            web_filter_provider_id: None,
             fim_model: None,
             vision_model: None,
             oracle_model: None,
             ocr_model: None,
             title_model: None,
+            web_filter_model: None,
         }
     }
 
@@ -1443,6 +1524,19 @@ mod diagnostics_tests {
         assert_eq!(ocr.status, WorkloadStatus::NotConfigured);
         assert_eq!(ocr.provider_id.as_deref(), Some("alpha"));
 
+        let web_filter =         workload_health_report(
+            manager.has_web_filter_provider().await,
+            WORKLOAD_PROBE_TIMEOUT,
+            || manager.web_filter_provider_handle(),
+        )
+        .await;
+        assert_eq!(web_filter.status, WorkloadStatus::NotConfigured);
+        assert_eq!(
+            web_filter.provider_id.as_deref(),
+            Some("alpha"),
+            "an unconfigured web_filter workload records the active-provider fallback"
+        );
+
         let vision =         workload_health_report(
             manager.has_vision_provider().await,
             WORKLOAD_PROBE_TIMEOUT,
@@ -1576,6 +1670,43 @@ mod diagnostics_tests {
 
         assert_eq!(report.status, WorkloadStatus::Ok);
         assert_eq!(report.provider_id.as_deref(), Some("title"));
+        assert!(report.error.is_none());
+
+        cleanup(&fixture);
+    }
+
+    /// The `web_filter` workload resolves like title: a dedicated route wins,
+    /// and a reachable endpoint reports `Ok` — the Zone A filter pass can rely
+    /// on this handle.
+    #[tokio::test]
+    async fn web_filter_route_reports_ok_when_configured_and_reachable() {
+        let _guard = env_lock().lock().unwrap();
+        let mut filter_provider = local_provider("Filter", "filter-model");
+        filter_provider.base_url = spawn_ok_server().await;
+        let fixture = manager_with(vec![("filter", filter_provider)]).await;
+        let manager = &fixture.manager;
+        manager
+            .update_routes(UpdateBackendRoutesRequest {
+                web_filter_provider_id: Some("filter".to_string()),
+                web_filter_model: Some("tiny-filter".to_string()),
+                ..UpdateBackendRoutesRequest::default()
+            })
+            .await
+            .unwrap();
+
+        let handle = manager.web_filter_provider_handle().await.unwrap();
+        assert_eq!(handle.id, "filter");
+        assert_eq!(handle.config.model_name.as_deref(), Some("tiny-filter"));
+
+        let report = workload_health_report(
+            manager.has_web_filter_provider().await,
+            WORKLOAD_PROBE_TIMEOUT,
+            || manager.web_filter_provider_handle(),
+        )
+        .await;
+
+        assert_eq!(report.status, WorkloadStatus::Ok);
+        assert_eq!(report.provider_id.as_deref(), Some("filter"));
         assert!(report.error.is_none());
 
         cleanup(&fixture);

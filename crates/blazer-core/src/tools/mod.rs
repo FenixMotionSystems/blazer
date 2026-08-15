@@ -148,6 +148,15 @@ pub struct ToolExecutor {
     persistent_shell: Mutex<Option<PersistentShell>>,
     exa_api_key: std::sync::Mutex<Option<String>>,
     server_tool_base_url: std::sync::Mutex<Option<String>>,
+    /// Zone A `web_fetch` spill mode (`[tools.web] fetch_mode`). Context = legacy.
+    web_fetch_mode: std::sync::Mutex<web::WebFetchMode>,
+    /// Where spilled pages land; None → direct-mode `~/.blazer/tmp/web_fetch/`.
+    web_fetch_dir: std::sync::Mutex<Option<std::path::PathBuf>>,
+    /// Zone A filter pass for web_search: config from `[tools.web]` plus the
+    /// `web_filter` workload hook (set by the host). None → legacy behavior.
+    web_search_filter: std::sync::Mutex<
+        Option<(web::WebSearchFilterConfig, Option<std::sync::Arc<dyn web::WebSearchFilterCall>>)>,
+    >,
     knowledge_search: std::sync::Mutex<Option<Arc<dyn KnowledgeSearch>>>,
     project_slug: std::sync::Mutex<Option<String>>,
     mcp_tools: Vec<McpToolEntry>,
@@ -163,6 +172,15 @@ struct HostPathPolicy {
     artifacts_dir: Option<PathBuf>,
     scratch_dir: Option<PathBuf>,
     logs_dir: Option<PathBuf>,
+    /// Session id advertised by the host manifest — echoed back to the server
+    /// on remote tool calls so server-side handlers can resolve session-scoped
+    /// paths (web_cache, research run dirs).
+    session_id: Option<String>,
+    /// Deep Research run id (manifest `workspace.researchRun`).
+    research_run: Option<String>,
+    /// Deep Research run dir (manifest `workspace.researchDir`) — file tools
+    /// are confined to it (read-only) during research turns.
+    research_dir: Option<PathBuf>,
 }
 
 impl HostPathPolicy {
@@ -209,6 +227,21 @@ impl HostPathPolicy {
                 .and_then(|value| value.as_str())
                 .map(PathBuf::from)
                 .filter(|path| !path.as_os_str().is_empty()),
+            session_id: workspace
+                .get("sessionId")
+                .and_then(|value| value.as_str())
+                .map(str::to_string)
+                .filter(|value| !value.is_empty()),
+            research_run: workspace
+                .get("researchRun")
+                .and_then(|value| value.as_str())
+                .map(str::to_string)
+                .filter(|value| !value.is_empty()),
+            research_dir: workspace
+                .get("researchDir")
+                .and_then(|value| value.as_str())
+                .map(PathBuf::from)
+                .filter(|path| !path.as_os_str().is_empty()),
         })
     }
 
@@ -223,6 +256,7 @@ impl HostPathPolicy {
             self.artifacts_dir.clone(),
             self.scratch_dir.clone(),
             self.logs_dir.clone(),
+            self.research_dir.clone(),
         ]
         .into_iter()
         .flatten()
@@ -526,6 +560,9 @@ impl ToolExecutor {
             persistent_shell: Mutex::new(None),
             exa_api_key: std::sync::Mutex::new(None),
             server_tool_base_url: std::sync::Mutex::new(None),
+            web_fetch_mode: std::sync::Mutex::new(web::WebFetchMode::Context),
+            web_fetch_dir: std::sync::Mutex::new(None),
+            web_search_filter: std::sync::Mutex::new(None),
             knowledge_search: std::sync::Mutex::new(None),
             project_slug: std::sync::Mutex::new(None),
             mcp_tools: Vec::new(),
@@ -548,6 +585,9 @@ impl ToolExecutor {
             persistent_shell: Mutex::new(None),
             exa_api_key: std::sync::Mutex::new(None),
             server_tool_base_url: std::sync::Mutex::new(None),
+            web_fetch_mode: std::sync::Mutex::new(web::WebFetchMode::Context),
+            web_fetch_dir: std::sync::Mutex::new(None),
+            web_search_filter: std::sync::Mutex::new(None),
             knowledge_search: std::sync::Mutex::new(None),
             project_slug: std::sync::Mutex::new(None),
             mcp_tools: Vec::new(),
@@ -573,6 +613,28 @@ impl ToolExecutor {
 
     pub fn set_exa_api_key(&self, key: Option<String>) {
         *self.exa_api_key.lock().unwrap() = key;
+    }
+
+    /// Zone A: set the web_fetch spill mode (`[tools.web] fetch_mode`).
+    /// Default `Context` keeps the legacy behavior.
+    pub fn set_web_fetch_mode(&self, mode: web::WebFetchMode) {
+        *self.web_fetch_mode.lock().unwrap() = mode;
+    }
+
+    /// Zone A: override where spilled pages land. Default (None) = direct-mode
+    /// `~/.blazer/tmp/web_fetch/`; the server points this at session storage.
+    pub fn set_web_fetch_dir(&self, dir: Option<std::path::PathBuf>) {
+        *self.web_fetch_dir.lock().unwrap() = dir;
+    }
+
+    /// Zone A: attach the web_search filter pass (config + `web_filter`
+    /// workload hook). A missing hook → deterministic truncation fallback.
+    pub fn set_web_search_filter(
+        &self,
+        config: Option<web::WebSearchFilterConfig>,
+        call: Option<Arc<dyn web::WebSearchFilterCall>>,
+    ) {
+        *self.web_search_filter.lock().unwrap() = config.map(|config| (config, call));
     }
 
     pub fn set_claude_code_skills(&mut self, enabled: bool) {
@@ -711,6 +773,14 @@ impl ToolExecutor {
             /// route to the right project instead of falling back to "default".
             #[serde(skip_serializing_if = "Option::is_none")]
             project: Option<String>,
+            /// Session context from the host manifest — lets server-side tools
+            /// resolve session-scoped storage (web_cache, research run dirs).
+            #[serde(skip_serializing_if = "Option::is_none")]
+            session_id: Option<String>,
+            /// Deep Research run id (manifest `workspace.researchRun`) — forces
+            /// the Zone A research behaviors for this call.
+            #[serde(skip_serializing_if = "Option::is_none")]
+            research_run: Option<String>,
         }
 
         #[derive(serde::Deserialize)]
@@ -733,12 +803,15 @@ impl ToolExecutor {
                 )
             })?;
         let url = format!("{}/api/tools/execute", base_url);
+        let policy = HostPathPolicy::from_manifest(self.host_capabilities_manifest.as_deref());
         let mut request = reqwest::Client::new()
             .post(url)
             .json(&RemoteToolExecuteRequest {
                 tool_name: tool.name(),
                 args,
                 project: self.project_slug.lock().unwrap().clone(),
+                session_id: policy.as_ref().and_then(|p| p.session_id.clone()),
+                research_run: policy.as_ref().and_then(|p| p.research_run.clone()),
             });
         if let Some(token) = internal_server_token() {
             request = request.bearer_auth(token);
@@ -953,7 +1026,22 @@ impl ToolExecutor {
                     self.execute_server_side_via_remote(&tool, &args).await
                 } else if self.outbound_api_allowed() {
                     let key = self.exa_api_key.lock().unwrap().clone();
-                    web::web_fetch(&args, key.as_deref()).await
+                    let mode = *self.web_fetch_mode.lock().unwrap();
+                    // Direct mode default: ~/.blazer/tmp/web_fetch/ (covered by
+                    // the existing 7-day cleanup_old_tmp_files sweep); the host
+                    // may override (server → session web_cache / research pages).
+                    let dir = self
+                        .web_fetch_dir
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .unwrap_or_else(|| bash::blazer_tmp_dir().join("web_fetch"));
+                    let target = (mode != web::WebFetchMode::Context)
+                        .then_some(web::WebFetchToFile {
+                            dir: &dir,
+                            file_name: None,
+                        });
+                    web::web_fetch(&args, key.as_deref(), &mode, target).await
                 } else {
                     Err(anyhow::anyhow!(
                         "WebFetch is disabled in this runtime because outbound API/network tools are not allowed"
@@ -966,7 +1054,11 @@ impl ToolExecutor {
                     self.execute_server_side_via_remote(&tool, &args).await
                 } else if self.outbound_api_allowed() {
                     let key = self.exa_api_key.lock().unwrap().clone();
-                    web::web_search(&args, key.as_deref()).await
+                    let filter = self.web_search_filter.lock().unwrap().clone();
+                    let filter_ref = filter
+                        .as_ref()
+                        .map(|(config, call)| (config, call.as_deref()));
+                    web::web_search(&args, key.as_deref(), filter_ref).await
                 } else {
                     Err(anyhow::anyhow!(
                         "WebSearch is disabled in this runtime because outbound API/network tools are not allowed"
@@ -1460,7 +1552,36 @@ mod path_policy_symlink_tests {
             artifacts_dir: None,
             scratch_dir: None,
             logs_dir: None,
+            session_id: None,
+            research_run: None,
+            research_dir: None,
         }
+    }
+
+    /// Research manifests confine file tools to the run dir (spec §B3):
+    /// read_roots must include researchDir, and the session/run ids must be
+    /// parsed so remote tool calls can carry them back to the server.
+    #[test]
+    fn research_manifest_exposes_run_dir_and_ids() {
+        let manifest = r#"{
+            "runtime": { "surface": "web", "workload": "chat", "research": true },
+            "workspace": {
+                "root": "/w",
+                "sessionId": "sess-1",
+                "researchRun": "run-9",
+                "researchDir": "/sessions/web/sess-1/research/run-9"
+            }
+        }"#;
+        let policy = HostPathPolicy::from_manifest(Some(manifest)).unwrap();
+        assert_eq!(policy.session_id.as_deref(), Some("sess-1"));
+        assert_eq!(policy.research_run.as_deref(), Some("run-9"));
+        assert_eq!(
+            policy.research_dir.as_deref(),
+            Some(std::path::Path::new("/sessions/web/sess-1/research/run-9"))
+        );
+        assert!(policy
+            .read_roots()
+            .contains(&std::path::PathBuf::from("/sessions/web/sess-1/research/run-9")));
     }
 
     #[cfg(unix)]

@@ -185,11 +185,13 @@ pub struct BackendStateView {
     pub configured_oracle_provider_id: Option<String>,
     pub configured_ocr_provider_id: Option<String>,
     pub configured_title_provider_id: Option<String>,
+    pub configured_web_filter_provider_id: Option<String>,
     pub configured_fim_model: Option<String>,
     pub configured_vision_model: Option<String>,
     pub configured_oracle_model: Option<String>,
     pub configured_ocr_model: Option<String>,
     pub configured_title_model: Option<String>,
+    pub configured_web_filter_model: Option<String>,
     pub routes: BackendRoutesView,
     pub providers: Vec<BackendProviderView>,
 }
@@ -263,7 +265,7 @@ where
     Ok(value.as_deref().and_then(ProviderSource::from_hint))
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateBackendRoutesRequest {
     #[serde(default)]
@@ -279,6 +281,8 @@ pub struct UpdateBackendRoutesRequest {
     #[serde(default)]
     pub title_provider_id: Option<String>,
     #[serde(default)]
+    pub web_filter_provider_id: Option<String>,
+    #[serde(default)]
     pub fim_model: Option<String>,
     #[serde(default)]
     pub vision_model: Option<String>,
@@ -288,6 +292,8 @@ pub struct UpdateBackendRoutesRequest {
     pub ocr_model: Option<String>,
     #[serde(default)]
     pub title_model: Option<String>,
+    #[serde(default)]
+    pub web_filter_model: Option<String>,
 }
 
 pub struct BackendManager {
@@ -302,11 +308,13 @@ pub struct BackendManager {
     oracle_provider_id: RwLock<Option<String>>,
     ocr_provider_id: RwLock<Option<String>>,
     title_provider_id: RwLock<Option<String>>,
+    web_filter_provider_id: RwLock<Option<String>>,
     fim_model: RwLock<Option<String>>,
     vision_model: RwLock<Option<String>>,
     oracle_model: RwLock<Option<String>>,
     ocr_model: RwLock<Option<String>>,
     title_model: RwLock<Option<String>>,
+    web_filter_model: RwLock<Option<String>>,
     embeddings_provider_id: RwLock<Option<String>>,
     embeddings_model: RwLock<Option<String>>,
     configured_provider_ids: RwLock<HashSet<String>>,
@@ -336,6 +344,7 @@ impl BackendManager {
         configured_provider_ids.extend(config.oracle_provider_id());
         configured_provider_ids.extend(config.ocr_provider_id());
         configured_provider_ids.extend(config.title_provider_id());
+        configured_provider_ids.extend(config.web_filter_provider_id());
         let auth_namespaces = config.auth_namespaces();
         let auth_primary_namespace = config
             .backend
@@ -400,6 +409,12 @@ impl BackendManager {
                     .clone()
                     .or_else(|| config.title_provider_id()),
             ),
+            web_filter_provider_id: RwLock::new(
+                stored_routes
+                    .web_filter_provider_id
+                    .clone()
+                    .or_else(|| config.web_filter_provider_id()),
+            ),
             fim_model: RwLock::new(
                 stored_routes
                     .fim_model
@@ -429,6 +444,12 @@ impl BackendManager {
                     .title_model
                     .clone()
                     .or_else(|| config.title_model()),
+            ),
+            web_filter_model: RwLock::new(
+                stored_routes
+                    .web_filter_model
+                    .clone()
+                    .or_else(|| config.web_filter_model()),
             ),
             // Embeddings (RAG) route comes from the writable routes store only —
             // an embeddings endpoint is a distinct service from the chat LLM and
@@ -728,6 +749,27 @@ impl BackendManager {
         self.title_provider_id.read().await.is_some()
     }
 
+    /// Resolve the provider used by the Zone A web_search filter pass: the
+    /// dedicated `web_filter_provider` if set, otherwise the active provider.
+    pub async fn web_filter_provider_handle(&self) -> Result<BackendProviderHandle> {
+        let active_id = self.active_provider_id.read().await.clone();
+        let configured = self.web_filter_provider_id.read().await.clone();
+        let model = self.web_filter_model.read().await.clone();
+        let resolved = configured.unwrap_or(active_id);
+        let providers = self.providers.read().await;
+        let mut handle = Self::provider_handle_from_map(&providers, &resolved)?;
+        if let Some(model) = model.filter(|m| !m.is_empty()) {
+            handle.config.model_name = Some(model);
+        }
+        Ok(handle)
+    }
+
+    /// True when a dedicated web_filter provider is configured (as opposed to
+    /// the filter workload falling back to the active provider).
+    pub async fn has_web_filter_provider(&self) -> bool {
+        self.web_filter_provider_id.read().await.is_some()
+    }
+
     /// True when a dedicated OCR provider is configured (as opposed to OCR
     /// falling back to the vision/active provider). Read-only configuration
     /// access for health reporting — resolution is unchanged.
@@ -755,11 +797,13 @@ impl BackendManager {
         let configured_ids = self.configured_provider_ids.read().await;
         let configured_ocr_provider_id = self.ocr_provider_id.read().await.clone();
         let configured_title_provider_id = self.title_provider_id.read().await.clone();
+        let configured_web_filter_provider_id = self.web_filter_provider_id.read().await.clone();
         let configured_fim_model = self.fim_model.read().await.clone();
         let configured_vision_model = self.vision_model.read().await.clone();
         let configured_oracle_model = self.oracle_model.read().await.clone();
         let configured_ocr_model = self.ocr_model.read().await.clone();
         let configured_title_model = self.title_model.read().await.clone();
+        let configured_web_filter_model = self.web_filter_model.read().await.clone();
 
         let views = providers
             .iter()
@@ -823,7 +867,6 @@ impl BackendManager {
                 Self::route_view("embeddings", configured_embeddings_provider_id.clone(), h)
             }),
         };
-
         let views = chat_selectable_providers(views, &routes_view);
 
         Ok(BackendStateView {
@@ -837,11 +880,13 @@ impl BackendManager {
             configured_oracle_provider_id: routes.configured_oracle_provider_id.clone(),
             configured_ocr_provider_id,
             configured_title_provider_id,
+            configured_web_filter_provider_id,
             configured_fim_model,
             configured_vision_model,
             configured_oracle_model,
             configured_ocr_model,
             configured_title_model,
+            configured_web_filter_model,
             routes: routes_view,
             providers: views,
         })
@@ -1052,6 +1097,7 @@ impl BackendManager {
         let current_oracle_provider_id = self.oracle_provider_id.read().await.clone();
         let current_ocr_provider_id = self.ocr_provider_id.read().await.clone();
         let current_title_provider_id = self.title_provider_id.read().await.clone();
+        let current_web_filter_provider_id = self.web_filter_provider_id.read().await.clone();
         let providers = self.providers.read().await;
 
         let next_active_provider_id = match request.active_provider_id {
@@ -1143,6 +1189,21 @@ impl BackendManager {
             None => current_title_provider_id,
         };
 
+        let next_web_filter_provider_id = match request.web_filter_provider_id {
+            Some(value) => {
+                let trimmed = value.trim().to_string();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    if !providers.contains_key(&trimmed) {
+                        return Err(anyhow!("provider '{}' is not configured", trimmed));
+                    }
+                    Some(trimmed)
+                }
+            }
+            None => current_web_filter_provider_id,
+        };
+
         drop(providers);
 
         if let Some(active_provider_id) = next_active_provider_id {
@@ -1153,6 +1214,7 @@ impl BackendManager {
         *self.oracle_provider_id.write().await = next_oracle_provider_id;
         *self.ocr_provider_id.write().await = next_ocr_provider_id;
         *self.title_provider_id.write().await = next_title_provider_id;
+        *self.web_filter_provider_id.write().await = next_web_filter_provider_id;
 
         // Apply per-workload model overrides.
         // Some("") means clear (None), Some("value") means set, None means leave unchanged.
@@ -1176,6 +1238,10 @@ impl BackendManager {
             let trimmed = value.trim().to_string();
             *self.title_model.write().await = (!trimmed.is_empty()).then_some(trimmed);
         }
+        if let Some(value) = request.web_filter_model {
+            let trimmed = value.trim().to_string();
+            *self.web_filter_model.write().await = (!trimmed.is_empty()).then_some(trimmed);
+        }
 
         // Persist the updated routes to the writable store so they survive restarts.
         if let Some(ref routes_path) = self.routes_path {
@@ -1186,11 +1252,13 @@ impl BackendManager {
                 oracle_provider_id: self.oracle_provider_id.read().await.clone(),
                 ocr_provider_id: self.ocr_provider_id.read().await.clone(),
                 title_provider_id: self.title_provider_id.read().await.clone(),
+                web_filter_provider_id: self.web_filter_provider_id.read().await.clone(),
                 fim_model: self.fim_model.read().await.clone(),
                 vision_model: self.vision_model.read().await.clone(),
                 oracle_model: self.oracle_model.read().await.clone(),
                 ocr_model: self.ocr_model.read().await.clone(),
                 title_model: self.title_model.read().await.clone(),
+                web_filter_model: self.web_filter_model.read().await.clone(),
                 embeddings_provider_id: self.embeddings_provider_id.read().await.clone(),
                 embeddings_model: self.embeddings_model.read().await.clone(),
             };
@@ -1334,6 +1402,7 @@ impl BackendManager {
                 tool_mode: None,
                 model_tool_modes: BTreeMap::new(),
                 model_tool_call: BTreeMap::new(),
+                preserve_reasoning: None,
                 provider_options: BTreeMap::new(),
                 request_options: BTreeMap::new(),
             };
@@ -1372,6 +1441,7 @@ impl BackendManager {
                 tool_mode: None,
                 model_tool_modes: BTreeMap::new(),
                 model_tool_call: BTreeMap::new(),
+                preserve_reasoning: None,
                 provider_options: BTreeMap::new(),
                 request_options: BTreeMap::new(),
             }
@@ -2583,11 +2653,13 @@ mod tests {
                 oracle_provider_id: None,
                 ocr_provider_id: Some("beta".to_string()),
                 title_provider_id: None,
+                web_filter_provider_id: None,
                 fim_model: None,
                 vision_model: None,
                 oracle_model: None,
                 ocr_model: None,
                 title_model: None,
+                web_filter_model: None,
             })
             .await
             .unwrap();
@@ -2603,11 +2675,13 @@ mod tests {
                 oracle_provider_id: None,
                 ocr_provider_id: Some("".to_string()),
                 title_provider_id: None,
+                web_filter_provider_id: None,
                 fim_model: None,
                 vision_model: None,
                 oracle_model: None,
                 ocr_model: None,
                 title_model: None,
+                web_filter_model: None,
             })
             .await
             .unwrap();
@@ -2623,11 +2697,13 @@ mod tests {
                 oracle_provider_id: None,
                 ocr_provider_id: Some("ghost".to_string()),
                 title_provider_id: None,
+                web_filter_provider_id: None,
                 fim_model: None,
                 vision_model: None,
                 oracle_model: None,
                 ocr_model: None,
                 title_model: None,
+                web_filter_model: None,
             })
             .await
             .is_err());
@@ -2702,11 +2778,13 @@ mod tests {
                 oracle_provider_id: None,
                 ocr_provider_id: Some("beta".to_string()),
                 title_provider_id: None,
+                web_filter_provider_id: None,
                 fim_model: None,
                 vision_model: None,
                 oracle_model: None,
                 ocr_model: Some("glm-ocr".to_string()),
                 title_model: None,
+                web_filter_model: None,
             })
             .await
             .unwrap();
@@ -2726,11 +2804,13 @@ mod tests {
                 oracle_provider_id: None,
                 ocr_provider_id: None,
                 title_provider_id: None,
+                web_filter_provider_id: None,
                 fim_model: None,
                 vision_model: None,
                 oracle_model: None,
                 ocr_model: Some("".to_string()),
                 title_model: None,
+                web_filter_model: None,
             })
             .await
             .unwrap();
@@ -2776,11 +2856,13 @@ mod tests {
                 oracle_provider_id: None,
                 ocr_provider_id: Some("beta".into()),
                 title_provider_id: Some("alpha".into()),
+                web_filter_provider_id: None,
                 fim_model: None,
                 vision_model: Some("glm-4.6v".into()),
                 oracle_model: None,
                 ocr_model: Some("glm-ocr".into()),
                 title_model: Some("gemma-title".into()),
+                web_filter_model: None,
             })
             .await
             .unwrap();

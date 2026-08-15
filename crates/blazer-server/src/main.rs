@@ -58,6 +58,7 @@ mod mcp_handlers;
 mod memory_api;
 mod ocr_handlers;
 mod relay;
+mod research;
 mod runner;
 mod session_manager;
 mod sessions;
@@ -75,7 +76,8 @@ use backend::BackendManager;
 use backend_handlers::{
     add_provider_handler, backend_complete_handler, backend_handler, backend_title_handler, capabilities_handler, delete_exa_key_handler, diagnostics_handler, get_exa_key_handler,
     health_handler, provider_catalog_handler, provider_models_handler, refresh_models_handler,
-    remove_model_handler, remove_provider_handler, select_backend_handler, set_exa_key_handler,
+    remove_model_handler, remove_provider_handler, research_settings_get_handler,
+    research_settings_update_handler, select_backend_handler, set_exa_key_handler,
     set_model_context_handler, set_model_output_tokens_handler, set_model_reasoning_effort_handler,
     tool_schema_handler, tools_handler, update_backend_handler, update_backend_routes_handler,
     valid_efforts_handler,
@@ -184,6 +186,11 @@ pub struct AppState {
     pub session_manager: Arc<SessionManager>,
     pub accounts: api_auth::Accounts,
     pub accounts_path: Arc<std::path::PathBuf>,
+    /// Live `[research]` settings (server.toml defaults overlaid with the
+    /// writable store) — the Deep Research settings tab edits these.
+    pub research_config: Arc<tokio::sync::RwLock<config::ResearchConfig>>,
+    /// Live `[tools.web]` settings — Zone A toggles, same edit path.
+    pub tools_web_config: Arc<tokio::sync::RwLock<config::ToolsWebConfig>>,
 }
 
 #[derive(Clone, Debug)]
@@ -212,6 +219,14 @@ struct RemoteToolExecuteRequest {
     /// knowledge_search). Absent on older clients → handler falls back.
     #[serde(default)]
     project: Option<String>,
+    /// Session id from the host manifest — session-scoped storage for
+    /// server-side web tools (web_cache, research run dirs).
+    #[serde(default)]
+    session_id: Option<String>,
+    /// Deep Research run id — forces the Zone A research behaviors (filter
+    /// pass on, fetch-to-file into the run's pages/ with evidence numbering).
+    #[serde(default)]
+    research_run: Option<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -476,7 +491,7 @@ async fn complete_with_backend(
     complete_with_handle(active, system, prompt, max_tokens, temperature).await
 }
 
-async fn complete_with_handle(
+pub(crate) async fn complete_with_handle(
     handle: backend::BackendProviderHandle,
     system: String,
     prompt: String,
@@ -505,6 +520,8 @@ async fn complete_with_handle(
             StreamEvent::Error { message } => return Err(anyhow::anyhow!(message)),
             // Text protocol here — title generation never requests native tool calls.
             StreamEvent::ToolCalls(_) => {}
+            // One-shot helper: no next turn to replay reasoning into.
+            StreamEvent::Reasoning(_) => {}
         }
     }
 
@@ -802,6 +819,32 @@ async fn main() -> Result<()> {
         let _ = blazer_common::models_dev::refresh_cache_if_stale().await;
     });
 
+    // Deep Research live settings: server.toml defaults overlaid with the
+    // writable store (~/.blazer/research-settings.json) — the same
+    // backend-config update path every other setting uses. Built before the
+    // sweep task so it can read retention live.
+    let stored_research_settings = research::load_settings_store();
+    let research_config = Arc::new(tokio::sync::RwLock::new(
+        stored_research_settings
+            .research
+            .clone()
+            .unwrap_or_else(|| config.research.clone()),
+    ));
+    let tools_web_config = Arc::new(tokio::sync::RwLock::new(
+        stored_research_settings
+            .tools_web
+            .clone()
+            .unwrap_or_else(|| config.tools.web.clone()),
+    ));
+
+    // Deep Research retention sweep (spec §B3): runs on startup and hourly,
+    // deleting run-dir ephemerals and stale web_cache past the TTL
+    // (`[research] retention_hours`, default 24, live-editable).
+    research::spawn_sweep_task(
+        sessions_dir_for_surface(&config, Some(ClientSurface::Web)),
+        Arc::clone(&research_config),
+    );
+
     // Idempotently install the baked agent-builder seed skill
     let base = blazer_core::blazer_dir();
     if let Err(e) = blazer_core::tools::skills::ensure_seed_skill_installed(&base) {
@@ -862,6 +905,8 @@ async fn main() -> Result<()> {
         session_manager: Arc::new(SessionManager::new()),
         accounts: accounts.clone(),
         accounts_path: Arc::new(accounts_path),
+        research_config,
+        tools_web_config,
     };
 
     // Background: migrate sessions from old workspace-scoped paths + prune on startup.
@@ -1000,6 +1045,10 @@ async fn main() -> Result<()> {
         .route("/api/backend/select", post(select_backend_handler))
         .route("/api/backend/update", post(update_backend_handler))
         .route("/api/backend/routes", post(update_backend_routes_handler))
+        .route(
+            "/api/backend/research-settings",
+            get(research_settings_get_handler).post(research_settings_update_handler),
+        )
         .route("/api/backend/refresh-models", post(refresh_models_handler))
         .route("/api/backend/add-provider", post(add_provider_handler))
         .route(
@@ -2387,10 +2436,22 @@ async fn handle_client_message(
             project,
             agent_slug,
             reasoning_effort,
+            deep_research,
         } => {
             let resolved_surface = surface.unwrap_or(state.config.agent.default_surface);
             let resolved_workload = workload.unwrap_or(state.config.agent.default_workload);
-            let resolved_mode = normalize_client_mode(mode.as_deref());
+            // Deep Research: per-turn methodology toggle (spec §B2). Web chat
+            // only — other surfaces ignore the flag. The flag wins over
+            // plan/build: a research turn always runs the `research` agent.
+            let research_turn = deep_research.unwrap_or(false)
+                && resolved_surface == ClientSurface::Web
+                && resolved_workload == PromptWorkload::Chat
+                && !builder_mode;
+            let resolved_mode = if research_turn {
+                "research".to_string()
+            } else {
+                normalize_client_mode(mode.as_deref())
+            };
 
             let (agent_tx, mut agent_rx) = mpsc::channel::<AgentMessage>(64);
             let backend_routes = state.backend.route_handles().await?;
@@ -2528,6 +2589,22 @@ async fn handle_client_message(
             // changes that — fail the request instead.
             let Some(session_id) = agent_session_id else {
                 return Err(anyhow::anyhow!("internal: agent session id was not resolved").into());
+            };
+
+            // Deep Research run directory (spec §B3): created per research
+            // turn; pages/evidence/log/state land here and are swept past the
+            // retention TTL. Creation failure degrades the run (pages fall
+            // back to web_cache), never the turn itself.
+            let research_run_id = if research_turn {
+                match research::create_run(&session_store_dir, &session_id) {
+                    Ok(run_id) => Some(run_id),
+                    Err(error) => {
+                        tracing::warn!("research run dir creation failed ({}); continuing without run dir", error);
+                        None
+                    }
+                }
+            } else {
+                None
             };
 
             // A turn arriving for a session that already has a live agent is a
@@ -2754,6 +2831,14 @@ async fn handle_client_message(
                 .as_ref()
                 .map(|a| a.tools_blocked.as_slice())
                 .unwrap_or(&[]);
+            // The manifest needs the run dir (owned) — build it here so the
+            // borrows at the call site stay simple.
+            let research_manifest_run = research_run_id.as_deref().map(|run_id| {
+                (
+                    run_id.to_string(),
+                    research::run_dir(&session_store_dir, &session_id, run_id),
+                )
+            });
             let host_capabilities_manifest = if builder_mode {
                 serde_json::json!({
                     "schema": "blazer.host_capabilities/v1",
@@ -2786,6 +2871,10 @@ async fn handle_client_message(
                     runner_consolidation.as_deref(),
                     attachments_catalog,
                     blocked_tools,
+                    research_turn,
+                    research_manifest_run
+                        .as_ref()
+                        .map(|(run_id, dir)| (run_id.as_str(), dir.as_path())),
                 )
             };
             let host_capabilities_prompt_hint =
@@ -2848,6 +2937,24 @@ async fn handle_client_message(
             builder = match resolved_mode.as_str() {
                 "auto" => builder.use_builtin_agent("build"),
                 "plan" => builder.use_builtin_agent("plan"),
+                "research" => {
+                    // Substitute the hard budgets into the methodology prompt
+                    // (`prompts/modes/deep_research.md` carries {max_tool_calls}).
+                    // Settings are live-editable from the Deep Research tab.
+                    let research_cfg = state.research_config.read().await.clone();
+                    let settings = research::ResearchSettings::from_research(&research_cfg);
+                    let definition = blazer_core::builtin_agent_definition("research")
+                        .map(|mut definition| {
+                            definition.system_prompt = definition
+                                .system_prompt
+                                .replace("{max_tool_calls}", &settings.max_tool_calls.to_string());
+                            definition
+                        });
+                    match definition {
+                        Some(definition) => builder.agent_definition(definition),
+                        None => builder.use_builtin_agent("research"),
+                    }
+                }
                 "edit" => builder.permission_mode(PermissionMode::AcceptEdits),
                 "ask" => builder.permission_mode(PermissionMode::Ask),
                 _ => builder,
@@ -3015,6 +3122,7 @@ async fn handle_client_message(
             // note that only the model should see. Keep them separate so the injected
             // text never lands in the visible/persisted user turn (any surface).
             let display_content = content.clone();
+            let research_question = content.clone();
             let mut full_content = content;
             if !effective_attachment_ids.is_empty() {
                 if let Some(note) = attachment_context_note(
@@ -3068,10 +3176,130 @@ async fn handle_client_message(
             let state_c = Arc::clone(state);
             let session_id_c = session_id.clone();
             let tx_c = tx.clone();
+            // Deep Research run tracker: owns the card lifecycle (plan gate →
+            // running phases → done + report.md) from the agent's tool traffic.
+            let research_settings = {
+                let research_cfg = state.research_config.read().await.clone();
+                research::ResearchSettings::from_research(&research_cfg)
+            };
+            let research_tracker = research_run_id.as_ref().map(|run_id| {
+                let mut tracker = research::RunTracker::new(
+                    run_id.clone(),
+                    research::run_dir(&session_store_dir, &session_id, run_id),
+                    research_settings.clone(),
+                );
+                // The user's question is the reviewer's `{question}` (spec §B9).
+                tracker.set_question(&research_question);
+                tracker
+            });
 
             tokio::spawn(async move {
+                let mut research_tracker = research_tracker;
                 while let Some(agent_msg) = agent_rx.recv().await {
                     let sid = session_id_c.clone();
+                    // Deep Research: status events derived from the run's tool
+                    // traffic (no extra model cost), plus the plan-gate ask
+                    // reshaping (accept/reject — spec §B5.2).
+                    let mut research_events: Vec<ServerMessage> = Vec::new();
+                    let mut gate_options: Option<Vec<String>> = None;
+                    if let Some(tracker) = research_tracker.as_mut() {
+                        match &agent_msg {
+                            AgentMessage::ToolRequest {
+                                tool_id,
+                                tool_name,
+                                args,
+                                ..
+                            } => {
+                                research_events = tracker.on_tool_request(tool_id, tool_name, args)
+                            }
+                            AgentMessage::ToolCompleted { tool_id, result } => {
+                                research_events =
+                                    tracker.on_tool_completed(tool_id, &result.output)
+                            }
+                            AgentMessage::ResponseChunk(content) => tracker.on_chunk(content),
+                            AgentMessage::ResponseComplete { .. } => {
+                                tracker.on_response_complete()
+                            }
+                            AgentMessage::AskUserQuestion {
+                                question,
+                                options,
+                                ..
+                            } => {
+                                let (reshaped, events) = tracker.on_ask(question, options);
+                                gate_options = Some(reshaped);
+                                research_events.extend(events);
+                            }
+                            _ => {}
+                        }
+
+                        // Reviewer at gap-check (spec §B9): a round of searches
+                        // completed. Fired exactly once per round; every failure
+                        // degrades to a logged warning and the run continues.
+                        if tracker.reviewer_due() {
+                            tracker.mark_review_fired();
+                            let backend = state_c.backend.clone();
+                            let settings = tracker.settings.clone();
+                            let session_handle = active_backend.clone();
+                            let (question, plan, run_dir) = {
+                                let (q, p, d) = tracker.reviewer_input();
+                                (q.to_string(), p.to_string(), d.to_path_buf())
+                            };
+                            let injection = injection_tx.clone();
+                            tokio::spawn(async move {
+                                match research::run_reviewer(
+                                    &backend,
+                                    &settings,
+                                    &session_handle,
+                                    &question,
+                                    &plan,
+                                    &run_dir,
+                                )
+                                .await
+                                {
+                                    Some(feedback) => {
+                                        let note = format!(
+                                            "[feedback del revisor]\n{feedback}\n\nEl revisor señala lagunas de cobertura — trátalas como órdenes para la siguiente ronda."
+                                        );
+                                        let _ = injection.send(note);
+                                    }
+                                    None => {}
+                                }
+                            });
+                        }
+
+                        // Snapshot compaction when the budget runs out (spec §B8):
+                        // the curator organizes findings+evidence into state.md.
+                        if tracker.snapshot_due() {
+                            tracker.mark_snapshot_fired();
+                            let backend = state_c.backend.clone();
+                            let settings = tracker.settings.clone();
+                            let session_handle = active_backend.clone();
+                            let (plan, run_dir) = {
+                                let (_q, p, d) = tracker.reviewer_input();
+                                (p.to_string(), d.to_path_buf())
+                            };
+                            let injection = injection_tx.clone();
+                            tokio::spawn(async move {
+                                match research::run_curator_snapshot(
+                                    &backend,
+                                    &settings,
+                                    &session_handle,
+                                    &plan,
+                                    &run_dir,
+                                )
+                                .await
+                                {
+                                    Some(_state) => {
+                                        let _ = injection.send(
+                                            "El curador ha compactado los hallazgos en state.md — continúa desde ese estado."
+                                                .to_string(),
+                                        );
+                                    }
+                                    None => {}
+                                }
+                            });
+                        }
+                    }
                     let server_msg = match agent_msg {
                         AgentMessage::ResponseChunk(content) => Some(ServerMessage::Chunk {
                             content,
@@ -3173,7 +3401,7 @@ async fn handle_client_message(
                             session_id: sid,
                             id: uuid::Uuid::new_v4().to_string(),
                             question,
-                            options,
+                            options: gate_options.unwrap_or(options),
                             allow_freeform,
                         }),
                         AgentMessage::Error { message } => Some(ServerMessage::Error {
@@ -3213,6 +3441,17 @@ async fn handle_client_message(
                         _ => None,
                     };
 
+                    // Deep Research card events ride ahead of the event that
+                    // produced them (the plan card precedes its gate ask).
+                    for mut event in research_events {
+                        if let ServerMessage::ResearchCard(card) = &mut event {
+                            card.session_id = session_id_c.clone();
+                        }
+                        if let Ok(json) = serde_json::to_string(&event) {
+                            let _ = tx_c.send(WsMessage::Text(json.into()));
+                        }
+                    }
+
                     if let Some(m) = server_msg {
                         let should_refresh_session_metadata =
                             !ephemeral && matches!(m, ServerMessage::Done { .. });
@@ -3230,6 +3469,21 @@ async fn handle_client_message(
                             }
                         };
                         let _ = tx_c.send(WsMessage::Text(json.into()));
+
+                        // The done card follows the Done message: report.md is
+                        // persisted first, then the client flips the card.
+                        if should_refresh_session_metadata {
+                            if let Some(tracker) = research_tracker.as_mut() {
+                                for mut event in tracker.on_done(&session_id_c) {
+                                    if let ServerMessage::ResearchCard(card) = &mut event {
+                                        card.session_id = session_id_c.clone();
+                                    }
+                                    if let Ok(json) = serde_json::to_string(&event) {
+                                        let _ = tx_c.send(WsMessage::Text(json.into()));
+                                    }
+                                }
+                            }
+                        }
 
                         if should_refresh_session_metadata {
                             let inner_state = state_c.clone();
@@ -3615,6 +3869,12 @@ mod project_root_tests {
                 blazer_common::accounts::AccountStore::default(),
             )),
             accounts_path: std::sync::Arc::new(worktrees_dir.join("accounts.json")),
+            research_config: std::sync::Arc::new(tokio::sync::RwLock::new(
+                crate::config::ResearchConfig::default(),
+            )),
+            tools_web_config: std::sync::Arc::new(tokio::sync::RwLock::new(
+                crate::config::ToolsWebConfig::default(),
+            )),
         }
     }
 

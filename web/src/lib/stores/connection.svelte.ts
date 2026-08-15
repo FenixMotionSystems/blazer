@@ -617,11 +617,13 @@ export async function updateBackendRoutes(patch: {
   oracleProviderId?: string;
   ocrProviderId?: string;
   titleProviderId?: string;
+  webFilterProviderId?: string;
   fimModel?: string;
   visionModel?: string;
   oracleModel?: string;
   ocrModel?: string;
   titleModel?: string;
+  webFilterModel?: string;
 }): Promise<void> {
   const baseUrl = serverBaseUrl();
   if (!baseUrl) return;
@@ -638,6 +640,52 @@ export async function updateBackendRoutes(patch: {
   if (data.error) throw new Error(data.error);
   conn.backend = data;
   await probeServer();
+}
+
+export interface ResearchSettingsPayload {
+  research: {
+    searcher_model: string;
+    curator_model: string;
+    reviewer_model: string;
+    reviewer_enabled: boolean;
+    max_tool_calls: number;
+    max_searches_per_topic: number;
+    snapshot_context_pct: number;
+    retention_hours: number;
+  };
+  toolsWeb: {
+    search_filter_enabled: boolean;
+    filter_min_results: number;
+    filter_keep: number;
+    fetch_mode: string;
+  };
+}
+
+/** Live Deep Research settings (`[research]` + `[tools.web]`). */
+export async function fetchResearchSettings(): Promise<ResearchSettingsPayload | null> {
+  const baseUrl = serverBaseUrl();
+  if (!baseUrl) return null;
+  const res = await serverFetch(`${baseUrl}/api/backend/research-settings`, {
+    signal: AbortSignal.timeout(5000),
+  });
+  if (!res.ok) return null;
+  return (await res.json()) as ResearchSettingsPayload;
+}
+
+/** Update live Deep Research settings (same backend-config update path). */
+export async function updateResearchSettings(
+  payload: ResearchSettingsPayload,
+): Promise<ResearchSettingsPayload | null> {
+  const baseUrl = serverBaseUrl();
+  if (!baseUrl) return null;
+  const res = await serverFetch(`${baseUrl}/api/backend/research-settings`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(payload),
+    signal: AbortSignal.timeout(10000),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return (await res.json()) as ResearchSettingsPayload;
 }
 
 export async function probeServer(): Promise<void> {

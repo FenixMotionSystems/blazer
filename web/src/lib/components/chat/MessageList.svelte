@@ -2,6 +2,7 @@
   import { slide } from 'svelte/transition';
   import { copyFor } from '$lib/i18n';
   import { app } from '$lib/stores/app.svelte';
+  import { ws } from '$lib/stores/ws.svelte';
   import { conn, isServerMode as isServerConnectionMode, serverAssetUrl, effectiveServerUrl } from '$lib/stores/connection.svelte';
   import type { ChatMessage, Attachment, CanvasType } from '$lib/types';
   import { matchArtifactLink } from '$lib/artifactLinks';
@@ -9,6 +10,7 @@
   import { formatToolArgsSummary } from '$lib/toolArgs';
   import { extractCitations } from '$lib/citations';
   import Citations from './Citations.svelte';
+  import ResearchCard from '$lib/components/research/ResearchCard.svelte';
   import 'katex/dist/katex.min.css';
 
   let {
@@ -306,6 +308,15 @@
   {/if}
 {/each}
 
+{#if app.researchCard}
+  <div class="msg-wrap research-card-wrap">
+    <div class="msg-ava ai"><img src="/favicon.png" alt="AI" style="width:100%;height:100%;object-fit:contain;padding:4px" /></div>
+    <div class="msg-body">
+      <ResearchCard card={app.researchCard} />
+    </div>
+  </div>
+{/if}
+
 {#if generating || compacting}
   <div class="msg-wrap typing-indicator-wrap">
     <div class="msg-ava ai"><img src="/favicon.png" alt="AI" style="width:100%;height:100%;object-fit:contain;padding:4px" /></div>
@@ -314,6 +325,11 @@
         <div class="compacting-note">
           <span class="compacting-spinner"></span>
           <span>{copy.compactingNote}</span>
+        </div>
+      {:else if ws.pendingDeepResearch}
+        <div class="researching-note">
+          <span class="researching-spinner"></span>
+          <span>{copy.researching}</span>
         </div>
       {:else}
         <div class="typing-indicator">
@@ -364,6 +380,9 @@
 .typing-indicator-wrap {
   animation: fade-in 0.3s ease;
 }
+.research-card-wrap {
+  animation: fade-in 0.3s ease;
+}
 .typing-indicator {
   display: inline-flex; align-items: center; gap: 4px;
   padding: 10px 16px; border-radius: 12px;
@@ -383,6 +402,20 @@
   padding: 9px 15px; border-radius: 12px;
   background: var(--surface-2); border: 1px solid var(--border);
   font-size: 12.5px; color: var(--text-2); font-style: italic;
+}
+
+/* Deep Research pending — "Investigando…" affordance (replaces the dots). */
+.researching-note {
+  display: inline-flex; align-items: center; gap: 9px;
+  padding: 9px 15px; border-radius: 12px;
+  background: rgba(155,135,255,0.08);
+  border: 1px solid rgba(155,135,255,0.35);
+  font-size: 12.5px; color: var(--accent); font-weight: 600;
+}
+.researching-spinner {
+  width: 12px; height: 12px; border-radius: 50%; flex-shrink: 0;
+  border: 2px solid rgba(155,135,255,0.25); border-top-color: var(--accent);
+  animation: compacting-spin 0.7s linear infinite;
 }
 .compacting-spinner {
   width: 12px; height: 12px; border-radius: 50%; flex-shrink: 0;

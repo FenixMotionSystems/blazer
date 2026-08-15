@@ -20,6 +20,8 @@ pub struct RoutesStoreFile {
     #[serde(default)]
     pub title_provider_id: Option<String>,
     #[serde(default)]
+    pub web_filter_provider_id: Option<String>,
+    #[serde(default)]
     pub embeddings_provider_id: Option<String>,
     #[serde(default)]
     pub fim_model: Option<String>,
@@ -31,6 +33,8 @@ pub struct RoutesStoreFile {
     pub ocr_model: Option<String>,
     #[serde(default)]
     pub title_model: Option<String>,
+    #[serde(default)]
+    pub web_filter_model: Option<String>,
     #[serde(default)]
     pub embeddings_model: Option<String>,
 }
@@ -71,12 +75,14 @@ mod tests {
             oracle_provider_id: None,
             ocr_provider_id: Some("delta".into()),
             title_provider_id: Some("gemma-title".into()),
+            web_filter_provider_id: Some("cheap".into()),
             embeddings_provider_id: Some("granite-embed".into()),
             fim_model: Some("codestral".into()),
             vision_model: Some("glm-4.6v".into()),
             oracle_model: None,
             ocr_model: Some("glm-ocr".into()),
             title_model: Some("gemma-2b-title".into()),
+            web_filter_model: Some("qwen3-4b".into()),
             embeddings_model: Some("ibm-granite/granite-embedding-311m-multilingual-r2".into()),
         };
 
