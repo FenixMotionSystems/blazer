@@ -126,6 +126,41 @@ impl StoredTokens {
     }
 }
 
+impl StoredTokens {
+    /// The shape the credential store persists.
+    ///
+    /// The two types disagree about the expiry: this one keeps `i64` because a
+    /// Unix instant is signed, and the store keeps `u64`. A negative instant is
+    /// nonsense here, so it is dropped rather than wrapped — a wrapped
+    /// `expires` would land somewhere around the year 292 billion and make
+    /// `needs_refresh` answer "no" forever, which is a token that silently
+    /// stops working and never tries to fix itself.
+    pub fn to_credential(&self) -> crate::auth::StoredCredential {
+        crate::auth::StoredCredential::OAuthToken {
+            access: self.access_token.clone(),
+            refresh: self.refresh_token.clone(),
+            expires: self.expires_at.and_then(|at| u64::try_from(at).ok()),
+        }
+    }
+
+    /// Read back what `to_credential` wrote. `None` for an API key, which is a
+    /// different kind of credential in the same slot.
+    pub fn from_credential(credential: &crate::auth::StoredCredential) -> Option<Self> {
+        match credential {
+            crate::auth::StoredCredential::OAuthToken {
+                access,
+                refresh,
+                expires,
+            } => Some(Self {
+                access_token: access.clone(),
+                refresh_token: refresh.clone(),
+                expires_at: expires.and_then(|at| i64::try_from(at).ok()),
+            }),
+            crate::auth::StoredCredential::ApiKey { .. } => None,
+        }
+    }
+}
+
 /// Exchange an authorization code for tokens. The verifier proves this is the
 /// same client that started the flow.
 pub fn exchange_code_form(code: &str, pkce: &PkceCodes) -> Vec<(&'static str, String)> {
@@ -236,9 +271,220 @@ pub fn classify_device_poll(status: u16) -> DevicePollOutcome {
     }
 }
 
+// ── The flow ─────────────────────────────────────────────────────────────────
+//
+// Everything above is pure: URLs, forms, classification. What follows drives it
+// over HTTP. It lives in this crate rather than in the server because every
+// surface needs it — the TUI runs the redirect flow itself, FenixPad will want
+// it too, and three implementations of a token refresh is three places to
+// mishandle a subscription credential.
+
+/// Ask the issuer to start a device-code login.
+pub async fn start_device_login(
+    http: &reqwest::Client,
+    issuer: &str,
+) -> Result<DeviceCodeStart> {
+    let response = http
+        .post(device_usercode_url(issuer))
+        .form(&[("client_id", CLIENT_ID)])
+        .send()
+        .await?;
+    if !response.status().is_success() {
+        return Err(anyhow!(
+            "device login could not be started: HTTP {}",
+            response.status().as_u16()
+        ));
+    }
+    Ok(response.json::<DeviceCodeStart>().await?)
+}
+
+/// One poll of a device-code login.
+pub enum DevicePoll {
+    Approved(StoredTokens),
+    Pending,
+}
+
+/// Ask once whether the user has approved yet.
+///
+/// The caller drives the waiting, so a client that disconnects mid-flow does not
+/// abort a login that is already half done.
+pub async fn poll_device_login(
+    http: &reqwest::Client,
+    issuer: &str,
+    device_auth_id: &str,
+    now_unix: i64,
+) -> Result<DevicePoll> {
+    let response = http
+        .post(device_token_url(issuer))
+        .form(&[
+            ("client_id", CLIENT_ID),
+            ("device_auth_id", device_auth_id),
+        ])
+        .send()
+        .await?;
+    // Status is all there is to go on: this issuer signals "not approved yet"
+    // with 403/404 rather than an `authorization_pending` body, so a standard
+    // RFC 8628 implementation would give up on the very first poll.
+    match classify_device_poll(response.status().as_u16()) {
+        DevicePollOutcome::Pending => Ok(DevicePoll::Pending),
+        DevicePollOutcome::Ready => {
+            let tokens = response.json::<TokenResponse>().await?;
+            Ok(DevicePoll::Approved(StoredTokens::from_response(
+                tokens, now_unix,
+            )))
+        }
+        DevicePollOutcome::Failed => Err(anyhow!(
+            "device login failed: HTTP {}",
+            response.status().as_u16()
+        )),
+    }
+}
+
+/// Trade a refresh token for a fresh access token.
+pub async fn refresh_tokens(
+    http: &reqwest::Client,
+    issuer: &str,
+    refresh_token: &str,
+    now_unix: i64,
+) -> Result<StoredTokens> {
+    let response = http
+        .post(token_endpoint(issuer))
+        .form(&refresh_form(refresh_token))
+        .send()
+        .await?;
+    if !response.status().is_success() {
+        return Err(anyhow!(
+            "token refresh rejected: HTTP {} — sign in again",
+            response.status().as_u16()
+        ));
+    }
+    let mut fresh = StoredTokens::from_response(response.json::<TokenResponse>().await?, now_unix);
+    // A refresh response often omits the refresh token, meaning "keep the one
+    // you have". Dropping it would turn a working login into a one-hour login.
+    if fresh.refresh_token.is_none() {
+        fresh.refresh_token = Some(refresh_token.to_string());
+    }
+    Ok(fresh)
+}
+
+/// The tokens to use for the next request, refreshing first if they are close
+/// enough to expiry to die mid-turn.
+///
+/// Checked on the way INTO a request rather than on a timer: a machine that has
+/// been idle for a week should recover on the next message, not depend on
+/// having been awake to notice.
+///
+/// Returns `Ok(None)` when nothing changed, so the caller only writes to disk
+/// when there is something new to write.
+pub async fn refreshed_if_needed(
+    http: &reqwest::Client,
+    issuer: &str,
+    tokens: &StoredTokens,
+    now_unix: i64,
+) -> Result<Option<StoredTokens>> {
+    if !tokens.needs_refresh(now_unix) {
+        return Ok(None);
+    }
+    let Some(refresh_token) = tokens.refresh_token.as_deref() else {
+        // Expired with nothing to renew from. Saying so beats sending a dead
+        // token and reporting whatever cryptic 401 the provider answers with.
+        return Err(anyhow!(
+            "the ChatGPT session has expired and cannot be renewed — sign in again"
+        ));
+    };
+    Ok(Some(
+        refresh_tokens(http, issuer, refresh_token, now_unix).await?,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_healthy_token_is_left_alone_and_writes_nothing() {
+        // `Ok(None)` means "nothing changed", so the caller does not rewrite the
+        // credential file on every single request.
+        let tokens = StoredTokens {
+            access_token: "at".into(),
+            refresh_token: Some("rt".into()),
+            expires_at: Some(2_000_000_000),
+        };
+        let http = reqwest::Client::new();
+        // Far from expiry, so no request is made at all — the unreachable issuer
+        // below is the proof: if it tried, this would fail.
+        let out = refreshed_if_needed(&http, "http://127.0.0.1:1", &tokens, 1_000_000_000)
+            .await
+            .expect("a healthy token needs no network");
+        assert!(out.is_none());
+    }
+
+    #[tokio::test]
+    async fn an_expired_token_with_nothing_to_renew_from_says_so() {
+        // Better than sending a dead token and surfacing whatever 401 the
+        // provider answers with, which tells the user nothing actionable.
+        let tokens = StoredTokens {
+            access_token: "at".into(),
+            refresh_token: None,
+            expires_at: Some(1),
+        };
+        let http = reqwest::Client::new();
+        let error = refreshed_if_needed(&http, "http://127.0.0.1:1", &tokens, 1_000_000_000)
+            .await
+            .expect_err("an unrenewable expired token is an error");
+        assert!(
+            error.to_string().contains("sign in again"),
+            "the message must say what to do: {error}"
+        );
+    }
+
+    #[test]
+    fn a_token_survives_the_round_trip_through_the_credential_store() {
+        // The refresh token is the half that matters: lose it and the login
+        // works for an hour and then dies with no way back except signing in
+        // again, which on a headless server means noticing first.
+        let tokens = StoredTokens {
+            access_token: "at".into(),
+            refresh_token: Some("rt".into()),
+            expires_at: Some(1_800_000_000),
+        };
+        let back = StoredTokens::from_credential(&tokens.to_credential())
+            .expect("an OAuth credential reads back as tokens");
+        assert_eq!(back.access_token, "at");
+        assert_eq!(back.refresh_token.as_deref(), Some("rt"));
+        assert_eq!(back.expires_at, Some(1_800_000_000));
+    }
+
+    #[test]
+    fn a_negative_expiry_is_dropped_rather_than_wrapped() {
+        // The store keeps `u64`. Casting a negative instant would wrap it to
+        // something astronomically far in the future, and `needs_refresh` would
+        // then answer "no" forever — a token that quietly stops working and
+        // never tries to renew itself.
+        let tokens = StoredTokens {
+            access_token: "at".into(),
+            refresh_token: Some("rt".into()),
+            expires_at: Some(-1),
+        };
+        match tokens.to_credential() {
+            crate::auth::StoredCredential::OAuthToken { expires, .. } => {
+                assert_eq!(expires, None, "nonsense expiry is dropped, not wrapped");
+            }
+            other => panic!("expected an OAuth credential, got {other:?}"),
+        }
+        // And with no expiry recorded, the next use tries a refresh instead of
+        // trusting it.
+        let back = StoredTokens::from_credential(&tokens.to_credential()).unwrap();
+        assert!(back.needs_refresh(1_800_000_000));
+    }
+
+    #[test]
+    fn an_api_key_does_not_read_back_as_tokens() {
+        assert!(StoredTokens::from_credential(&crate::auth::StoredCredential::ApiKey {
+            key: "sk-plain".into()
+        })
+        .is_none());
+    }
 
     #[test]
     fn pkce_challenge_is_the_sha256_of_the_verifier() {

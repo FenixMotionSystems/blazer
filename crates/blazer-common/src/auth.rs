@@ -189,6 +189,43 @@ impl AuthStore {
             .insert(provider_id, StoredCredential::ApiKey { key: key.into() });
     }
 
+    /// The OAuth token in this slot, or `None` when it holds an API key (or
+    /// nothing).
+    ///
+    /// Distinct from `get_api_key`, which happily returns an OAuth token's
+    /// access string: that is right for "give me something to put in a header"
+    /// and wrong here, because it drops the refresh token and the expiry — the
+    /// two fields that make the credential renewable. Code that got a bare
+    /// string back had no way to know the token dies in an hour.
+    pub fn get_oauth_token(&self, namespace: &str, provider_id: &str) -> Option<&StoredCredential> {
+        match self.get(namespace, provider_id) {
+            Some(token @ StoredCredential::OAuthToken { .. }) => Some(token),
+            _ => None,
+        }
+    }
+
+    /// Store (or replace) the credential in this slot with an OAuth token.
+    ///
+    /// Replaces whatever was there, including an API key: re-linking an account
+    /// must not leave the previous credential behind for something else to find.
+    pub fn set_oauth_token(
+        &mut self,
+        namespace: &str,
+        provider_id: &str,
+        token: StoredCredential,
+    ) {
+        let Some(namespace) = normalize_scope(namespace) else {
+            return;
+        };
+        let Some(provider_id) = normalize_scope(provider_id) else {
+            return;
+        };
+        self.namespaces
+            .entry(namespace)
+            .or_default()
+            .insert(provider_id, token);
+    }
+
     pub fn remove(&mut self, namespace: &str, provider_id: &str) {
         let Some(namespace) = normalize_scope(namespace) else {
             return;
@@ -348,6 +385,94 @@ async fn create_api_key(base: &str, jwt: &str, label: &str) -> std::result::Resu
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
         .ok_or_else(|| "missing key in response".to_string())
+}
+
+#[cfg(test)]
+mod oauth_store_tests {
+    use super::*;
+
+    #[test]
+    fn a_token_stored_for_the_server_is_invisible_to_the_tui() {
+        // The namespaces are the whole point: in server mode the credential
+        // lives on Aura and Aura spends that subscription, while a TUI in
+        // direct mode holds its own. One leaking into the other's lookup would
+        // mean a machine spending a subscription nobody pointed at it.
+        let mut store = AuthStore::default();
+        store.set_oauth_token(
+            "server",
+            "chatgpt",
+            StoredCredential::OAuthToken {
+                access: "at-server".into(),
+                refresh: Some("rt-server".into()),
+                expires: Some(1_000),
+            },
+        );
+        assert!(store.get_oauth_token("server", "chatgpt").is_some());
+        assert!(store.get_oauth_token("tui", "chatgpt").is_none());
+    }
+
+    #[test]
+    fn reading_back_a_token_keeps_the_refresh_and_the_expiry() {
+        // `get_api_key` already returned the access token for OAuth entries, so
+        // it looked like this worked — but it drops exactly the two fields that
+        // make a token renewable, and a flow that cannot refresh is a flow that
+        // silently dies in an hour.
+        let mut store = AuthStore::default();
+        store.set_oauth_token(
+            "tui",
+            "chatgpt",
+            StoredCredential::OAuthToken {
+                access: "at".into(),
+                refresh: Some("rt".into()),
+                expires: Some(4_242),
+            },
+        );
+        match store.get_oauth_token("tui", "chatgpt") {
+            Some(StoredCredential::OAuthToken {
+                access,
+                refresh,
+                expires,
+            }) => {
+                assert_eq!(access, "at");
+                assert_eq!(refresh.as_deref(), Some("rt"));
+                assert_eq!(*expires, Some(4_242));
+            }
+            other => panic!("expected an OAuth token, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_api_key_is_not_returned_as_an_oauth_token() {
+        // Same slot, different kind. Handing an API key back as a token would
+        // send code down the refresh path with nothing to refresh.
+        let mut store = AuthStore::default();
+        store.set_api_key("server", "chatgpt", "sk-plain");
+        assert!(store.get_oauth_token("server", "chatgpt").is_none());
+        assert_eq!(
+            store.get_api_key("server", "chatgpt").as_deref(),
+            Some("sk-plain")
+        );
+    }
+
+    #[test]
+    fn storing_a_token_replaces_whatever_was_in_that_slot() {
+        // Re-linking an account must not leave the old credential behind.
+        let mut store = AuthStore::default();
+        store.set_api_key("server", "chatgpt", "sk-old");
+        store.set_oauth_token(
+            "server",
+            "chatgpt",
+            StoredCredential::OAuthToken {
+                access: "at-new".into(),
+                refresh: None,
+                expires: None,
+            },
+        );
+        assert_eq!(
+            store.get_api_key("server", "chatgpt").as_deref(),
+            Some("at-new")
+        );
+    }
 }
 
 #[cfg(test)]
