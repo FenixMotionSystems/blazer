@@ -590,11 +590,20 @@ export function answerCoderQuestion(sessionId: string, answer: string): void {
 }
 
 /** Answer the research plan gate (Aceptar/Rechazar) over the ask channel. */
+/** Gate asks already answered, so a second click cannot answer one twice.
+ *  The card's state does not flip until the server replies, which leaves a
+ *  window of a few hundred milliseconds where Accept is still live — long
+ *  enough for an impatient double-click to approve the plan twice and put two
+ *  answers on the same ask. */
+const answeredGates = new Set<string>();
+
 export function answerResearchGate(answer: string): void {
   const card = app.researchCard;
   if (!card?.askId || card.state !== 'plan') return;
+  if (answeredGates.has(card.askId)) return;
   const trimmed = answer.trim();
   if (!trimmed) return;
+  answeredGates.add(card.askId);
   sendSocketMessage({
     type: 'answer_user_question',
     session_id: app.activeChatId ?? '',
