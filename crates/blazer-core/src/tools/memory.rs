@@ -75,6 +75,15 @@ fn ensure_memory_path_allowed(path: &str, manifest: Option<&str>) -> Result<()> 
 // Helpers — extract memory dir paths from host manifest
 // =============================================================================
 
+/// Whether this runtime is server-managed, i.e. the manifest gave us the
+/// workspace/platform/global family. Used to tell a caller reaching for a
+/// local-runtime scope that it does not exist here, instead of handing back an
+/// empty index that reads like "nothing is saved".
+fn has_remote_scopes(manifest: Option<&str>) -> bool {
+    let (ws, plat, global, _) = memory_dirs_from_manifest(manifest);
+    ws.is_some() || plat.is_some() || global.is_some()
+}
+
 fn memory_dirs_from_manifest(
     manifest: Option<&str>,
 ) -> (
@@ -189,7 +198,26 @@ pub(crate) fn resolve_scope_dir(scope: &str, manifest: Option<&str>) -> Result<P
         "workspace" => ws.ok_or_else(|| anyhow::anyhow!("workspace memory dir not available")),
         "platform" => plat.ok_or_else(|| anyhow::anyhow!("platform memory dir not available")),
         "global" => global.ok_or_else(|| anyhow::anyhow!("global memory dir not available")),
-        "user" | "project" | "local" => local_scope_dir(scope, project_root.as_deref()),
+        // The local-runtime scope names. On a server-managed surface they name
+        // nothing: a web session has no local project root, so `project` used to
+        // resolve to a directory that simply did not exist and the index came
+        // back empty — which a model reports, with total confidence, as "there
+        // is nothing saved for this project". Observed live on 2026-08-16, on a
+        // project whose memory was sitting in `workspace` the whole time.
+        //
+        // Saying which scope to use instead costs one line and turns a confident
+        // wrong answer into a correction the model can act on.
+        "user" | "project" | "local" => {
+            if project_root.is_none() && has_remote_scopes(manifest) {
+                bail!(
+                    "scope '{scope}' does not exist on this surface — it is a local-runtime \
+                     scope and this session is server-managed. Use 'workspace' for this \
+                     session's project memory, 'platform' for surface preferences, or \
+                     'global' for cross-surface notes."
+                );
+            }
+            local_scope_dir(scope, project_root.as_deref())
+        }
         other => bail!(
             "unknown scope '{}', use: workspace | platform | global | user | project | local",
             other
@@ -1110,6 +1138,56 @@ mod tests {
 mod project_scope_tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn a_local_scope_on_a_server_surface_says_so_instead_of_looking_empty() {
+        // The live failure, 2026-08-16: asked what was in the project's memory,
+        // the agent called scope `project` — the reasonable guess — got an empty
+        // index, and told the user with total confidence that nothing was saved.
+        // The memory was in `workspace` the whole time. An empty result and a
+        // wrong scope must not look the same.
+        let manifest = serde_json::json!({
+            "memory": {
+                "dirs": {
+                    "workspace": "/opt/blazer/data/projects/power-amp/memory",
+                    "platform": "/opt/blazer/data/memory/platform/web",
+                    "global": "/opt/blazer/data/memory/global",
+                }
+            }
+        })
+        .to_string();
+
+        for scope in ["project", "user", "local"] {
+            let error = resolve_scope_dir(scope, Some(&manifest))
+                .expect_err("a local scope does not exist on a server surface");
+            let message = error.to_string();
+            assert!(
+                message.contains("does not exist on this surface"),
+                "{scope}: must say the scope is wrong, not return a path: {message}"
+            );
+            assert!(
+                message.contains("workspace"),
+                "{scope}: must name the scope to use instead: {message}"
+            );
+        }
+
+        // And the scopes that DO exist still resolve.
+        assert!(resolve_scope_dir("workspace", Some(&manifest)).is_ok());
+    }
+
+    #[test]
+    fn a_local_surface_keeps_its_local_scopes() {
+        // The regression guard: the TUI in direct mode has no workspace/platform/
+        // global dirs, and `project` is exactly right there.
+        let manifest = serde_json::json!({
+            "memory": { "dirs": { "project_root": "/home/u/code/thing" } }
+        })
+        .to_string();
+        assert_eq!(
+            resolve_scope_dir("project", Some(&manifest)).unwrap(),
+            std::path::Path::new("/home/u/code/thing/memory")
+        );
+    }
 
     #[test]
     fn project_memory_lives_in_its_own_subdirectory() {

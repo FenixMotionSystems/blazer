@@ -2014,7 +2014,7 @@ impl ToolType {
                             "local",
                             "project_config"
                         ],
-                        "description": "Which memory scope to index. Server-writable: workspace | platform | global. Local: user (~/.blazer/), project (<root>/), local (<root>/.blazer/). Use 'project_config' for AGENTS.md/CLAUDE.md only. Defaults to 'all'."
+                        "description": "Which memory scope to index. ONLY ONE FAMILY EXISTS PER RUNTIME — check host_capabilities.memory.dirs to see which, and do not guess. Server-managed surfaces (web, remote): workspace | platform | global, where 'workspace' IS this session's project memory when the session belongs to a project. Local surfaces (TUI direct, FenixPad): user (~/.blazer/), project (<root>/memory/), local (<root>/.blazer/). Note the trap: on a server surface the project's memory is 'workspace', NOT 'project' — 'project' is the local-runtime name and indexes nothing there. Use 'project_config' for AGENTS.md/CLAUDE.md only. Defaults to 'all', which covers whichever family this runtime has."
                     }
                 },
                 "required": []

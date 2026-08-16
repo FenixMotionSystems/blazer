@@ -569,6 +569,26 @@ pub fn build_host_capabilities_manifest(
         research_turn,
     );
 
+    // The memory-scope enum lists two runtimes' names side by side and only one
+    // family exists in any given session. A model asked "what is in this
+    // project's memory?" reasonably reaches for the scope literally called
+    // `project`, indexes nothing, and reports an empty directory with complete
+    // confidence — observed live on 2026-08-16, on a project whose memory was
+    // sitting in `workspace` all along.
+    let memory_notes = {
+        let mut notes = vec![
+            json!("Use workspace memory for project-specific shared context, platform memory for app/surface-level preferences, and global memory only when the user explicitly wants cross-surface carry-over."),
+            json!("Call memory_index(scope) to browse files with section line ranges. Call memory_read(path, section?) to load a file or a specific section. Call memory_save(scope, path, content) to persist notes."),
+            json!("Only the scopes listed in memory.dirs above exist on this surface. `user`, `project` and `local` are LOCAL-runtime scope names and index nothing here — do not use them, and never read an empty result from one as evidence that nothing is stored."),
+        ];
+        if let Some(slug) = session_project_scope.as_deref() {
+            notes.push(json!(format!(
+                "This session belongs to project '{slug}'. Its memory is the `workspace` scope — that is where to look for, and where to save, anything project-specific. Despite the name, the `project` scope is NOT it."
+            )));
+        }
+        serde_json::Value::Array(notes)
+    };
+
     let mut manifest = json!({
         "schema": "blazer.host_capabilities/v1",
         "summary": {
@@ -825,10 +845,7 @@ pub fn build_host_capabilities_manifest(
             },
             "availableWriteScopes": ["workspace", "platform", "global"],
             "files": memory_files,
-            "notes": [
-                "Use workspace memory for project-specific shared context, platform memory for app/surface-level preferences, and global memory only when the user explicitly wants cross-surface carry-over.",
-                "Call memory_index(scope) to browse files with section line ranges. Call memory_read(path, section?) to load a file or a specific section. Call memory_save(scope, path, content) to persist notes."
-            ]
+            "notes": memory_notes
         },
         "policy": {
             "preferredScratchArea": "session artifacts directory",
