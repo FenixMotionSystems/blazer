@@ -12,6 +12,7 @@
   import CapabilitiesSection from './sections/CapabilitiesSection.svelte';
   import RoutingSection from './sections/RoutingSection.svelte';
   import ApiKeysSection from './sections/ApiKeysSection.svelte';
+  import ChatGptLinkSection from './sections/ChatGptLinkSection.svelte';
   import AssetsSection from './sections/AssetsSection.svelte';
   import ResearchSection from './sections/ResearchSection.svelte';
   import {
@@ -160,6 +161,11 @@
     {/if}
 
     {#if activeSection === 'providers' && isServerMode}
+      <!-- Its own card rather than a mode inside the OpenAI provider: the
+           subscription is a different endpoint, a different wire format and a
+           different bill, so a toggle would have to rewrite all three at once
+           and would quietly move where the money comes from. -->
+      <ChatGptLinkSection />
       <ProvidersSection />
     {/if}
 
