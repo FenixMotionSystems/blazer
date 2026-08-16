@@ -104,11 +104,48 @@ pub struct StoredTokens {
     /// Unix seconds. `None` when the issuer didn't say, in which case the token
     /// is treated as always needing a refresh attempt before use.
     pub expires_at: Option<i64>,
+    /// Which ChatGPT account this token speaks for, read out of the `id_token`.
+    ///
+    /// Not decoration: the subscription backend wants it in a
+    /// `ChatGPT-Account-ID` header, and without it a perfectly valid token gets
+    /// rejected — which is the worst kind of failure to debug, because the
+    /// credential is correct and the login reported success.
+    #[serde(default)]
+    pub account_id: Option<String>,
+}
+
+/// Pull `chatgpt_account_id` out of an `id_token`.
+///
+/// The claim is nested under the `https://api.openai.com/auth` namespace — an
+/// absolute URI is a normal shape for a private JWT claim and not a typo.
+///
+/// The signature is deliberately NOT verified. This token came straight from the
+/// issuer over TLS in response to our own PKCE exchange, and the value is only
+/// used to fill in a routing header on requests to that same issuer. Verifying
+/// would mean fetching and pinning OpenAI's signing keys to learn something we
+/// already trust the transport for. It must never be used to make a security
+/// decision on this side.
+pub fn account_id_from_id_token(id_token: &str) -> Option<String> {
+    let payload = id_token.split('.').nth(1)?;
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload)
+        .ok()?;
+    let claims: serde_json::Value = serde_json::from_slice(&decoded).ok()?;
+    claims
+        .get("https://api.openai.com/auth")
+        .and_then(|auth| auth.get("chatgpt_account_id"))
+        .and_then(|id| id.as_str())
+        .map(str::to_string)
+        .filter(|id| !id.is_empty())
 }
 
 impl StoredTokens {
     pub fn from_response(response: TokenResponse, now_unix: i64) -> Self {
         Self {
+            account_id: response
+                .id_token
+                .as_deref()
+                .and_then(account_id_from_id_token),
             access_token: response.access_token,
             refresh_token: response.refresh_token,
             expires_at: response.expires_in.map(|seconds| now_unix + seconds),
@@ -140,6 +177,7 @@ impl StoredTokens {
             access: self.access_token.clone(),
             refresh: self.refresh_token.clone(),
             expires: self.expires_at.and_then(|at| u64::try_from(at).ok()),
+            account_id: self.account_id.clone(),
         }
     }
 
@@ -151,10 +189,12 @@ impl StoredTokens {
                 access,
                 refresh,
                 expires,
+                account_id,
             } => Some(Self {
                 access_token: access.clone(),
                 refresh_token: refresh.clone(),
                 expires_at: expires.and_then(|at| i64::try_from(at).ok()),
+                account_id: account_id.clone(),
             }),
             crate::auth::StoredCredential::ApiKey { .. } => None,
         }
@@ -268,6 +308,32 @@ pub fn classify_device_poll(status: u16) -> DevicePollOutcome {
         200..=299 => DevicePollOutcome::Ready,
         403 | 404 => DevicePollOutcome::Pending,
         _ => DevicePollOutcome::Failed,
+    }
+}
+
+/// The header name the subscription backend routes on. Capital `ID`, matching
+/// what the official client sends — HTTP header names are case-insensitive so
+/// this changes nothing functionally, but copying it wrong is a small lie that
+/// costs someone an afternoon when they grep for it.
+pub const ACCOUNT_HEADER: &str = "ChatGPT-Account-ID";
+
+/// The fixed endpoint the ChatGPT subscription answers on. Not configurable:
+/// this is a first-party path, not a base URL a user picks.
+pub const SUBSCRIPTION_ENDPOINT: &str = "https://chatgpt.com/backend-api/codex/responses";
+
+impl StoredTokens {
+    /// The extra headers a request on this credential must carry.
+    ///
+    /// Supplied here rather than hardcoded in the Responses client, which stays
+    /// generic and already applies whatever `extra_headers` its config holds.
+    /// An account id we never learned yields no header at all, which fails
+    /// visibly at the provider instead of sending an empty one that looks valid.
+    pub fn extra_headers(&self) -> Vec<(String, String)> {
+        self.account_id
+            .as_deref()
+            .filter(|id| !id.trim().is_empty())
+            .map(|id| vec![(ACCOUNT_HEADER.to_string(), id.to_string())])
+            .unwrap_or_default()
     }
 }
 
@@ -409,6 +475,7 @@ mod tests {
             access_token: "at".into(),
             refresh_token: Some("rt".into()),
             expires_at: Some(2_000_000_000),
+            account_id: None,
         };
         let http = reqwest::Client::new();
         // Far from expiry, so no request is made at all — the unreachable issuer
@@ -427,6 +494,7 @@ mod tests {
             access_token: "at".into(),
             refresh_token: None,
             expires_at: Some(1),
+            account_id: None,
         };
         let http = reqwest::Client::new();
         let error = refreshed_if_needed(&http, "http://127.0.0.1:1", &tokens, 1_000_000_000)
@@ -439,6 +507,70 @@ mod tests {
     }
 
     #[test]
+    fn the_account_id_is_read_out_of_the_id_token() {
+        // The claim is nested under an absolute-URI namespace, which looks like
+        // a typo and is not: that is a normal shape for a private JWT claim.
+        let claims = serde_json::json!({
+            "sub": "user-1",
+            "https://api.openai.com/auth": { "chatgpt_account_id": "acct-abc123" }
+        });
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&claims).unwrap());
+        let id_token = format!("header.{payload}.signature");
+        assert_eq!(
+            account_id_from_id_token(&id_token).as_deref(),
+            Some("acct-abc123")
+        );
+    }
+
+    #[test]
+    fn a_token_without_the_claim_yields_no_header_rather_than_an_empty_one() {
+        // An empty header would look valid on the wire and be rejected for
+        // reasons nobody can see. No header fails where the cause is visible.
+        let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::to_vec(&serde_json::json!({"sub": "user-1"})).unwrap());
+        assert!(account_id_from_id_token(&format!("h.{payload}.s")).is_none());
+        assert!(account_id_from_id_token("not-a-jwt").is_none());
+
+        let tokens = StoredTokens {
+            access_token: "at".into(),
+            refresh_token: None,
+            expires_at: None,
+            account_id: None,
+        };
+        assert!(tokens.extra_headers().is_empty());
+    }
+
+    #[test]
+    fn a_linked_account_rides_in_the_header_the_backend_routes_on() {
+        // Without this the subscription endpoint rejects a perfectly good
+        // token — the worst failure to diagnose, because the credential is
+        // correct and the login reported success.
+        let tokens = StoredTokens {
+            access_token: "at".into(),
+            refresh_token: None,
+            expires_at: None,
+            account_id: Some("acct-abc123".into()),
+        };
+        assert_eq!(
+            tokens.extra_headers(),
+            vec![("ChatGPT-Account-ID".to_string(), "acct-abc123".to_string())]
+        );
+    }
+
+    #[test]
+    fn the_account_id_survives_the_credential_store() {
+        let tokens = StoredTokens {
+            access_token: "at".into(),
+            refresh_token: Some("rt".into()),
+            expires_at: Some(1_800_000_000),
+            account_id: Some("acct-abc123".into()),
+        };
+        let back = StoredTokens::from_credential(&tokens.to_credential()).unwrap();
+        assert_eq!(back.account_id.as_deref(), Some("acct-abc123"));
+    }
+
+    #[test]
     fn a_token_survives_the_round_trip_through_the_credential_store() {
         // The refresh token is the half that matters: lose it and the login
         // works for an hour and then dies with no way back except signing in
@@ -447,6 +579,7 @@ mod tests {
             access_token: "at".into(),
             refresh_token: Some("rt".into()),
             expires_at: Some(1_800_000_000),
+            account_id: None,
         };
         let back = StoredTokens::from_credential(&tokens.to_credential())
             .expect("an OAuth credential reads back as tokens");
@@ -465,6 +598,7 @@ mod tests {
             access_token: "at".into(),
             refresh_token: Some("rt".into()),
             expires_at: Some(-1),
+            account_id: None,
         };
         match tokens.to_credential() {
             crate::auth::StoredCredential::OAuthToken { expires, .. } => {
@@ -536,6 +670,7 @@ mod tests {
             access_token: "at".into(),
             refresh_token: Some("rt".into()),
             expires_at: None,
+            account_id: None,
         };
         assert!(refreshable.needs_refresh(0));
         // Nothing to refresh with: don't claim it needs one.

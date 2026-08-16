@@ -23,6 +23,12 @@ pub enum StoredCredential {
         refresh: Option<String>,
         #[serde(default)]
         expires: Option<u64>,
+        /// Provider-specific account handle that has to ride along with the
+        /// token — for ChatGPT, the `ChatGPT-Account-ID` header the
+        /// subscription backend requires. Absent on every credential written
+        /// before this existed, and on providers that need no such thing.
+        #[serde(default)]
+        account_id: Option<String>,
     },
 }
 
@@ -405,6 +411,7 @@ mod oauth_store_tests {
                 access: "at-server".into(),
                 refresh: Some("rt-server".into()),
                 expires: Some(1_000),
+                account_id: None,
             },
         );
         assert!(store.get_oauth_token("server", "chatgpt").is_some());
@@ -425,6 +432,7 @@ mod oauth_store_tests {
                 access: "at".into(),
                 refresh: Some("rt".into()),
                 expires: Some(4_242),
+                account_id: None,
             },
         );
         match store.get_oauth_token("tui", "chatgpt") {
@@ -432,6 +440,7 @@ mod oauth_store_tests {
                 access,
                 refresh,
                 expires,
+                ..
             }) => {
                 assert_eq!(access, "at");
                 assert_eq!(refresh.as_deref(), Some("rt"));
@@ -466,6 +475,7 @@ mod oauth_store_tests {
                 access: "at-new".into(),
                 refresh: None,
                 expires: None,
+                account_id: None,
             },
         );
         assert_eq!(
