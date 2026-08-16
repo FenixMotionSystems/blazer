@@ -46,6 +46,7 @@ mod agentes;
 mod api_auth;
 mod auth_handlers;
 mod backend_handlers;
+mod chatgpt_auth;
 mod coder;
 mod doc_convert;
 mod file_handlers;
@@ -191,6 +192,10 @@ pub struct AppState {
     pub research_config: Arc<tokio::sync::RwLock<config::ResearchConfig>>,
     /// Live `[tools.web]` settings — Zone A toggles, same edit path.
     pub tools_web_config: Arc<tokio::sync::RwLock<config::ToolsWebConfig>>,
+    /// The ChatGPT device login currently in flight, if any. In memory on
+    /// purpose: the window is fifteen minutes, and a half-finished auth
+    /// handshake on disk is a liability with no matching benefit.
+    pub chatgpt_login: chatgpt_auth::PendingLoginState,
 }
 
 #[derive(Clone, Debug)]
@@ -907,6 +912,7 @@ async fn main() -> Result<()> {
         accounts_path: Arc::new(accounts_path),
         research_config,
         tools_web_config,
+        chatgpt_login: Default::default(),
     };
 
     // Background: migrate sessions from old workspace-scoped paths + prune on startup.
@@ -1078,6 +1084,18 @@ async fn main() -> Result<()> {
         )
         .route("/api/backend/complete", post(backend_complete_handler))
         .route("/api/backend/title", post(backend_title_handler))
+        .route(
+            "/api/auth/chatgpt/start",
+            post(chatgpt_auth::start_handler),
+        )
+        .route(
+            "/api/auth/chatgpt/status",
+            get(chatgpt_auth::status_handler),
+        )
+        .route(
+            "/api/auth/chatgpt",
+            axum::routing::delete(chatgpt_auth::unlink_handler),
+        )
         // OCR payloads carry base64 images or complete PDFs; lift the default 2MB body cap.
         .route(
             "/api/ocr",
@@ -3869,6 +3887,7 @@ mod project_root_tests {
                 blazer_common::accounts::AccountStore::default(),
             )),
             accounts_path: std::sync::Arc::new(worktrees_dir.join("accounts.json")),
+            chatgpt_login: Default::default(),
             research_config: std::sync::Arc::new(tokio::sync::RwLock::new(
                 crate::config::ResearchConfig::default(),
             )),
