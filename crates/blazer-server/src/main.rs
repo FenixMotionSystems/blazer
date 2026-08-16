@@ -2614,12 +2614,25 @@ async fn handle_client_message(
             // retention TTL. Creation failure degrades the run (pages fall
             // back to web_cache), never the turn itself.
             let research_run_id = if research_turn {
-                match research::create_run(&session_store_dir, &session_id) {
-                    Ok(run_id) => Some(run_id),
-                    Err(error) => {
-                        tracing::warn!("research run dir creation failed ({}); continuing without run dir", error);
-                        None
+                // Resume the session's most recent run while it is still inside
+                // the retention window, rather than starting from an empty
+                // evidence store. Without this, a follow-up question renumbered
+                // the citations from [1] and could not refer to anything the
+                // previous turn had found — "retomar con cambios" was the
+                // explicit ask and it simply did not happen.
+                let retention = state.research_config.read().await.retention_hours;
+                match research::latest_live_run(&session_store_dir, &session_id, retention) {
+                    Some(run_id) => {
+                        tracing::info!(target: "blazer::research", run_id = %run_id, "resuming the session's live research run");
+                        Some(run_id)
                     }
+                    None => match research::create_run(&session_store_dir, &session_id) {
+                        Ok(run_id) => Some(run_id),
+                        Err(error) => {
+                            tracing::warn!("research run dir creation failed ({}); continuing without run dir", error);
+                            None
+                        }
+                    },
                 }
             } else {
                 None

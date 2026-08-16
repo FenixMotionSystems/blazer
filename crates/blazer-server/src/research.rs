@@ -82,6 +82,45 @@ pub fn web_cache_dir(sessions_dir: &Path, session_id: &str) -> PathBuf {
     sessions_dir.join(session_id).join("web_cache")
 }
 
+/// The most recent run of this session that is still inside `retention_hours`,
+/// if any.
+///
+/// Picking up where a run left off is the point: "retomar con cambios" was an
+/// explicit requirement, and creating a fresh directory per turn made it
+/// impossible — every follow-up question started from an empty evidence store
+/// and renumbered the citations from [1], so the second half of a conversation
+/// could not refer to what the first half had found.
+///
+/// A run past its TTL is not reused: its pages have been swept, so continuing
+/// into it would keep citation numbers pointing at files that no longer exist.
+pub fn latest_live_run(sessions_dir: &Path, session_id: &str, retention_hours: u64) -> Option<String> {
+    let root = run_root(sessions_dir, session_id);
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(retention_hours.max(1) * 3600))?;
+    let mut newest: Option<(std::time::SystemTime, String)> = None;
+    for entry in std::fs::read_dir(&root).ok()?.flatten() {
+        let meta = entry.metadata().ok()?;
+        if !meta.is_dir() {
+            continue;
+        }
+        // The evidence store is the honest clock here: the directory's own
+        // mtime does not move when a file inside it is appended to, so a busy
+        // run can look older than it is.
+        let stamp = std::fs::metadata(entry.path().join(EVIDENCE_FILE))
+            .and_then(|m| m.modified())
+            .or_else(|_| meta.modified())
+            .ok()?;
+        if stamp < cutoff {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if newest.as_ref().is_none_or(|(best, _)| stamp > *best) {
+            newest = Some((stamp, name));
+        }
+    }
+    newest.map(|(_, name)| name)
+}
+
 /// Create a fresh research run dir (new turn) — `pages/` plus the two base
 /// stores. Returns the run id.
 pub fn create_run(sessions_dir: &Path, session_id: &str) -> anyhow::Result<String> {
@@ -1414,6 +1453,57 @@ max_tool_calls = 7
         assert!(tracker.snapshot_due(), "9/10 trips the snapshot threshold");
         tracker.mark_snapshot_fired();
         assert!(!tracker.snapshot_due(), "one snapshot per run");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_follow_up_turn_resumes_the_session_s_live_run() {
+        // "Retomar con cambios" was the explicit ask, and a fresh directory per
+        // turn made it impossible: the second question started from an empty
+        // evidence store and renumbered citations from [1], so it could not
+        // refer to anything the first had found.
+        let root = temp_root();
+        let run = create_run(&root, "s").unwrap();
+        register_evidence(&run_dir(&root, "s", &run), "https://a.example", None, "pages/1.md")
+            .unwrap();
+
+        assert_eq!(
+            latest_live_run(&root, "s", 24).as_deref(),
+            Some(run.as_str()),
+            "a run inside the retention window is picked up again"
+        );
+        // And the citations it already fixed are still there to continue from.
+        assert_eq!(next_evidence_index(&run_dir(&root, "s", &run)), 2);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_session_with_no_runs_starts_a_new_one() {
+        let root = temp_root();
+        std::fs::create_dir_all(run_root(&root, "s")).unwrap();
+        assert!(latest_live_run(&root, "s", 24).is_none());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_run_past_its_ttl_is_not_resumed() {
+        // Its pages have been swept, so continuing into it would leave citation
+        // numbers pointing at files that no longer exist.
+        let root = temp_root();
+        let run = create_run(&root, "s").unwrap();
+        let stale = std::time::SystemTime::now() - std::time::Duration::from_secs(48 * 3600);
+        let evidence = run_dir(&root, "s", &run).join(EVIDENCE_FILE);
+        std::fs::File::options()
+            .write(true)
+            .open(&evidence)
+            .unwrap()
+            .set_modified(stale)
+            .unwrap();
+
+        assert!(
+            latest_live_run(&root, "s", 24).is_none(),
+            "a 48h-old run is past a 24h retention window"
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 
