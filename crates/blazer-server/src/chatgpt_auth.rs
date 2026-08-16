@@ -284,6 +284,7 @@ mod tests {
             access: "at".into(),
             refresh: None,
             expires: None,
+            account_id: None,
         };
         assert_eq!(
             link_state(Some(&stored), Some(&pending_at(1_000)), 1_010),
@@ -309,6 +310,7 @@ mod tests {
             access: "at-secret".into(),
             refresh: Some("rt-secret".into()),
             expires: None,
+            account_id: None,
         };
         for state in [
             link_state(Some(&stored), None, 1_000),
