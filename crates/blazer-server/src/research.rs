@@ -312,6 +312,13 @@ pub struct RunTracker {
     review_in_flight: bool,
     /// A snapshot (curator compaction) has been fired for this run.
     snapshot_fired: bool,
+    /// How many citations existed when the last gap-check round began.
+    ///
+    /// The cheap half of the stopping criterion: if a whole round of searching
+    /// registered no new evidence, more of the same is not going to. Final
+    /// accuracy tracks the evidence gathered, not the number of searches, and
+    /// useful evidence lands early while agents keep going out of inertia.
+    sources_at_round_start: u64,
 }
 
 fn elapsed_s(started: &std::time::Instant) -> u64 {
@@ -369,6 +376,7 @@ impl RunTracker {
             searches_since_review: 0,
             review_in_flight: false,
             snapshot_fired: false,
+            sources_at_round_start: 0,
         }
     }
 
@@ -501,13 +509,44 @@ impl RunTracker {
     pub fn mark_review_fired(&mut self) {
         self.review_in_flight = true;
         self.searches_since_review = 0;
+        self.sources_at_round_start = self.sources();
+    }
+
+    /// A whole round of searching added no new citation, so the run has stopped
+    /// learning and should finish.
+    ///
+    /// This is the cheap, honest half of the stopping criterion. The tool-call
+    /// cap is a runaway guard, not a budget — a real question can take five
+    /// searches or a hundred, and a counter says nothing about whether the work
+    /// is done. What does say something is whether the last round moved the
+    /// evidence at all: final accuracy tracks the evidence gathered, not the
+    /// number of searches, and useful sources land early while agents keep
+    /// going out of inertia.
+    ///
+    /// Only meaningful once a round has actually run — before the first review
+    /// there is no previous round to compare against, so it never fires.
+    pub fn round_added_nothing(&self) -> bool {
+        self.searches_since_review > 0
+            && self.sources_at_round_start > 0
+            && self.sources() == self.sources_at_round_start
     }
 
     /// Budget exhaustion is near (spec §B8): a curator snapshot is due once.
+    ///
+    /// The threshold is `snapshot_context_pct`, which was a config key nobody
+    /// read — the percentage was written as a literal `0.85` right here, so
+    /// setting it in server.toml did precisely nothing and a test cemented the
+    /// literal as if it were the intent.
     pub fn snapshot_due(&self) -> bool {
-        !self.snapshot_fired
-            && self.tool_calls as f32
-                >= self.settings.max_tool_calls.max(1) as f32 * 0.85
+        !self.snapshot_fired && self.tool_calls >= self.snapshot_threshold()
+    }
+
+    /// How many tool calls in the snapshot fires. Clamped to at least one, so a
+    /// pct of 0 cannot make every single call "due".
+    fn snapshot_threshold(&self) -> u64 {
+        let budget = self.settings.max_tool_calls.max(1) as f32;
+        let pct = self.settings.snapshot_context_pct.min(100) as f32 / 100.0;
+        ((budget * pct).round() as u64).max(1)
     }
 
     pub fn mark_snapshot_fired(&mut self) {
@@ -1282,6 +1321,85 @@ max_tool_calls = 7
         assert!(tracker.snapshot_due(), "9/10 trips the snapshot threshold");
         tracker.mark_snapshot_fired();
         assert!(!tracker.snapshot_due(), "one snapshot per run");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_round_that_found_nothing_new_is_a_reason_to_stop() {
+        // The half of the stopping criterion that costs nothing: the citations
+        // are already registered at fetch time, so comparing them across a round
+        // is free. A cap on tool calls cannot tell "done" from "still going" —
+        // this can.
+        let config = Config::default();
+        let root = temp_root();
+        let run = create_run(&root, "s").unwrap();
+        let dir = run_dir(&root, "s", &run);
+        let mut tracker = RunTracker::new(run, dir.clone(), ResearchSettings::from_config(&config));
+
+        // Nothing has happened yet: no round to compare against.
+        assert!(!tracker.round_added_nothing());
+
+        register_evidence(&dir, "https://a.example", None, "pages/1.md").unwrap();
+        tracker.mark_review_fired();
+
+        // A round that searches and finds a new source keeps going.
+        tracker.on_tool_request("t1", "web_search", &serde_json::json!({}));
+        tracker.on_tool_completed("t1", "# WebSearch\n");
+        register_evidence(&dir, "https://b.example", None, "pages/2.md").unwrap();
+        assert!(!tracker.round_added_nothing(), "a new source means progress");
+
+        // A round that searches and finds nothing new does not.
+        tracker.mark_review_fired();
+        tracker.on_tool_request("t2", "web_search", &serde_json::json!({}));
+        tracker.on_tool_completed("t2", "# WebSearch\n");
+        assert!(
+            tracker.round_added_nothing(),
+            "searched and learned nothing — more of the same will not help"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn the_snapshot_threshold_follows_the_configured_percentage() {
+        // It did not: the percentage was a literal `0.85` in the comparison, so
+        // `snapshot_context_pct` was a key you could set in server.toml that
+        // changed nothing. The old test asserted the literal's behaviour, which
+        // made the dead config look deliberate.
+        let mut config = Config::default();
+        config.research.max_tool_calls = 10;
+        config.research.snapshot_context_pct = 50;
+        let root = temp_root();
+        let run = create_run(&root, "s").unwrap();
+        let dir = run_dir(&root, "s", &run);
+        let mut tracker = RunTracker::new(run, dir, ResearchSettings::from_config(&config));
+
+        for i in 0..4 {
+            tracker.on_tool_request(&format!("t{i}"), "web_search", &serde_json::json!({}));
+            tracker.on_tool_completed(&format!("t{i}"), "# WebSearch\n");
+        }
+        assert!(!tracker.snapshot_due(), "4/10 is under a 50% line");
+
+        tracker.on_tool_request("t4", "web_search", &serde_json::json!({}));
+        tracker.on_tool_completed("t4", "# WebSearch\n");
+        assert!(
+            tracker.snapshot_due(),
+            "5/10 trips a 50% line — and would not have tripped the hardcoded 85%"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_zero_percentage_does_not_make_every_call_due() {
+        // Clamped to at least one call, so a misconfiguration degrades to
+        // "snapshot early" rather than "snapshot on every single tool call".
+        let mut config = Config::default();
+        config.research.max_tool_calls = 10;
+        config.research.snapshot_context_pct = 0;
+        let root = temp_root();
+        let run = create_run(&root, "s").unwrap();
+        let dir = run_dir(&root, "s", &run);
+        let tracker = RunTracker::new(run, dir, ResearchSettings::from_config(&config));
+        assert!(!tracker.snapshot_due(), "no calls yet, nothing to snapshot");
         std::fs::remove_dir_all(&root).ok();
     }
 
