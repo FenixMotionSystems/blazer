@@ -117,9 +117,13 @@
     msg = '';
     msgKind = 'idle';
     try {
+      // Empty string, not `undefined`: `undefined` is dropped from the JSON
+      // body entirely, so the server reads "field not sent" as "leave it alone"
+      // and the route could be set but never cleared. `''` is what
+      // RoutingSection sends to mean "unset this". Same server contract.
       await updateBackendRoutes({
-        webFilterProviderId: webFilterProviderDraft || undefined,
-        webFilterModel: webFilterModelDraft || undefined,
+        webFilterProviderId: webFilterProviderDraft || '',
+        webFilterModel: webFilterModelDraft || '',
       });
       msg = copy.settingsSaved;
       msgKind = 'ok';

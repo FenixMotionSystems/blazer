@@ -16,6 +16,23 @@
   let elapsedNow = $state(0);
   let timer: ReturnType<typeof setInterval> | undefined;
 
+  // Seconds since the LAST phase update, not since this component mounted.
+  //
+  // `elapsedS` on a phase is already measured from the run's start by the
+  // server, so adding a counter that runs from mount counts the same stretch
+  // twice — and it never reset between cards, so a second research run in the
+  // same session started its clock wherever the first one left off.
+  let lastPhaseCount = $state(0);
+  $effect(() => {
+    const count = card.phases.length;
+    // Track the card too: a new run reuses this component with a fresh card.
+    void card.canvasRef;
+    if (count !== lastPhaseCount) {
+      lastPhaseCount = count;
+      elapsedNow = 0;
+    }
+  });
+
   $effect(() => {
     if (card.state === 'done') {
       if (timer) clearInterval(timer);
