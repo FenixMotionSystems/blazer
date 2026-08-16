@@ -312,6 +312,8 @@ pub struct RunTracker {
     review_in_flight: bool,
     /// A snapshot (curator compaction) has been fired for this run.
     snapshot_fired: bool,
+    /// The searcher has planned this run's opening queries.
+    searcher_fired: bool,
     /// How many citations existed when the last gap-check round began.
     ///
     /// The cheap half of the stopping criterion: if a whole round of searching
@@ -376,6 +378,7 @@ impl RunTracker {
             searches_since_review: 0,
             review_in_flight: false,
             snapshot_fired: false,
+            searcher_fired: false,
             sources_at_round_start: 0,
         }
     }
@@ -504,6 +507,17 @@ impl RunTracker {
         self.settings.reviewer_enabled
             && !self.review_in_flight
             && self.searches_since_review >= self.settings.max_searches_per_topic.max(1) as u64
+    }
+
+    /// Query planning is worth a helper call once the plan exists and before
+    /// any searching has happened. Once per run: after the first round the
+    /// reviewer's feedback is the better steer, since it has seen the evidence.
+    pub fn searcher_due(&self) -> bool {
+        !self.searcher_fired && !self.plan.trim().is_empty() && self.tool_calls == 0
+    }
+
+    pub fn mark_searcher_fired(&mut self) {
+        self.searcher_fired = true;
     }
 
     pub fn mark_review_fired(&mut self) {
@@ -692,6 +706,85 @@ pub fn reviewer_prompt(question: &str, plan: &str, run_dir: &Path) -> String {
         .replace("{question}", question)
         .replace("{plan}", plan)
         .replace("{state}", &state)
+}
+
+/// The searcher's user prompt: the topic to cover plus the approved plan.
+pub fn searcher_prompt(topic: &str, plan: &str, max_searches_per_topic: usize) -> String {
+    prompts::SEARCHER
+        .replace("{topic}", topic)
+        .replace("{plan}", plan)
+        .replace(
+            "{max_searches_per_topic}",
+            &max_searches_per_topic.to_string(),
+        )
+}
+
+/// Plan the next batch of queries for one sub-question.
+///
+/// The specialist exists because the design is deliberately multi-expert: short
+/// single-job prompts beat one long instruction that does everything passably,
+/// and a small job can point at a small model. This prompt shipped with no call
+/// site — `rustc` said so out loud, with `constant SEARCHER is never used`.
+///
+/// `None` on any failure, and the caller then plans its own queries: a helper
+/// that cannot be reached must slow the research down, never stop it.
+pub async fn run_searcher(
+    backend: &BackendManager,
+    settings: &ResearchSettings,
+    session_handle: &crate::backend::BackendProviderHandle,
+    topic: &str,
+    plan: &str,
+) -> Option<Vec<Vec<String>>> {
+    let handle = resolve_helper_handle(backend, settings.role_spec(Role::Searcher), session_handle)
+        .await
+        .ok()?;
+    let text = match helper_completion(
+        handle,
+        "You are a research query planner.",
+        searcher_prompt(topic, plan, settings.max_searches_per_topic),
+        512,
+    )
+    .await
+    {
+        Ok(text) => text,
+        Err(error) => {
+            tracing::warn!(error = %error, "searcher helper call failed; the orchestrator plans its own queries");
+            return None;
+        }
+    };
+    parse_searcher_batches(&text)
+}
+
+/// Pull the query batches out of the searcher's reply.
+///
+/// Tolerant of a fenced block, because a small model asked for "STRICT JSON
+/// only" will still wrap it in ```json about a third of the time, and throwing
+/// the round away over punctuation is worse than unwrapping it.
+pub fn parse_searcher_batches(text: &str) -> Option<Vec<Vec<String>>> {
+    let trimmed = text.trim();
+    let body = trimmed
+        .strip_prefix("```json")
+        .or_else(|| trimmed.strip_prefix("```"))
+        .map(|rest| rest.trim_start_matches('\n').trim_end_matches('`').trim())
+        .unwrap_or(trimmed);
+    let parsed: serde_json::Value = serde_json::from_str(body).ok()?;
+    let batches: Vec<Vec<String>> = parsed
+        .get("batches")?
+        .as_array()?
+        .iter()
+        .filter_map(|batch| {
+            let queries: Vec<String> = batch
+                .as_array()?
+                .iter()
+                .filter_map(|q| q.as_str())
+                .map(str::trim)
+                .filter(|q| !q.is_empty())
+                .map(str::to_string)
+                .collect();
+            (!queries.is_empty()).then_some(queries)
+        })
+        .collect();
+    (!batches.is_empty()).then_some(batches)
 }
 
 /// The curator's user prompt: raw findings + evidence + plan progress.
@@ -1322,6 +1415,41 @@ max_tool_calls = 7
         tracker.mark_snapshot_fired();
         assert!(!tracker.snapshot_due(), "one snapshot per run");
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn the_searcher_prompt_is_its_own_and_carries_the_batch_budget() {
+        // Multi-expert on purpose: this call must not arrive wearing the
+        // orchestrator's instructions.
+        let filled = searcher_prompt("bridge topologies", "1. survey\n2. compare", 3);
+        assert!(filled.contains("Query Planner"), "the searcher's own prompt");
+        assert!(filled.contains("bridge topologies"));
+        assert!(filled.contains("1. survey"));
+        assert!(filled.contains("3 batches") || filled.contains("≤3"));
+        assert!(!filled.contains("{topic}"), "placeholders are filled");
+        assert!(!filled.contains("{max_searches_per_topic}"));
+    }
+
+    #[test]
+    fn searcher_batches_survive_a_fenced_reply() {
+        // "STRICT JSON only" still comes back fenced from a small model often
+        // enough that throwing the round away over punctuation is the wrong
+        // trade.
+        let fenced = "```json\n{\"batches\": [[\"class d bridge\", \"half vs full bridge\"], [\"gan half bridge 400w\"]]}\n```";
+        let batches = parse_searcher_batches(fenced).expect("a fenced reply still parses");
+        assert_eq!(batches.len(), 2);
+        assert_eq!(batches[0][0], "class d bridge");
+        assert_eq!(batches[1], vec!["gan half bridge 400w".to_string()]);
+    }
+
+    #[test]
+    fn an_unusable_searcher_reply_yields_nothing_rather_than_empty_queries() {
+        // The caller then plans its own: a helper that cannot be understood
+        // slows the research, it does not stop it. Empty strings would become
+        // empty searches, which is worse than no help at all.
+        assert!(parse_searcher_batches("I couldn't do that").is_none());
+        assert!(parse_searcher_batches("{\"batches\": []}").is_none());
+        assert!(parse_searcher_batches("{\"batches\": [[\"\", \"  \"]]}").is_none());
     }
 
     #[test]

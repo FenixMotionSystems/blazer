@@ -3285,6 +3285,62 @@ async fn handle_client_message(
                             });
                         }
 
+                        // A round that searched and registered no new citation
+                        // has stopped learning: more of the same will not help.
+                        // Injected as a nudge rather than a hard stop — the
+                        // agent may still have reading to do on what it found.
+                        if tracker.round_added_nothing() {
+                            let _ = injection_tx.send(
+                                "[parada] La última ronda de búsquedas no aportó ninguna fuente nueva. \
+                                 Deja de buscar: escribe el informe con lo que tienes y di claramente \
+                                 qué preguntas no se pueden responder con fuentes públicas."
+                                    .to_string(),
+                            );
+                        }
+
+                        // Query planning by the searcher specialist. Short,
+                        // single-job prompts beat one long instruction that
+                        // does everything passably — and this one can point at
+                        // a cheap model. Failure is silent: the orchestrator
+                        // plans its own queries, so a helper that cannot be
+                        // reached slows the research without stopping it.
+                        if tracker.searcher_due() {
+                            tracker.mark_searcher_fired();
+                            let backend = state_c.backend.clone();
+                            let settings = tracker.settings.clone();
+                            let session_handle = active_backend.clone();
+                            let (question, plan, _dir) = {
+                                let (q, p, d) = tracker.reviewer_input();
+                                (q.to_string(), p.to_string(), d.to_path_buf())
+                            };
+                            let injection = injection_tx.clone();
+                            tokio::spawn(async move {
+                                if let Some(batches) = research::run_searcher(
+                                    &backend,
+                                    &settings,
+                                    &session_handle,
+                                    &question,
+                                    &plan,
+                                )
+                                .await
+                                {
+                                    let rendered = batches
+                                        .iter()
+                                        .enumerate()
+                                        .map(|(i, batch)| {
+                                            format!("Tanda {}: {}", i + 1, batch.join(" · "))
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join("\n");
+                                    let _ = injection.send(format!(
+                                        "[plan de búsqueda]\n{rendered}\n\nUsa estas consultas en \
+                                         `web_search` (puedes pasar varias a la vez en `queries`), \
+                                         de arriba abajo."
+                                    ));
+                                }
+                            });
+                        }
+
                         // Snapshot compaction when the budget runs out (spec §B8):
                         // the curator organizes findings+evidence into state.md.
                         if tracker.snapshot_due() {
