@@ -103,6 +103,20 @@
       return;
     }
 
+    if (template === 'chatgpt-account') {
+      // Everything about this one is fixed: the subscription answers on one
+      // path, speaks only Responses, and authenticates by linking an account.
+      // None of it is a choice, so none of it is offered as one.
+      newProviderId = 'chatgpt';
+      newProviderLabel = 'ChatGPT (suscripción)';
+      newProviderBaseUrl = 'https://chatgpt.com/backend-api/codex/responses';
+      newProviderModel = '';
+      newProviderEngine = 'responses';
+      newProviderSource = 'cloud';
+      newProviderSecretMode = 'chatgpt';
+      return;
+    }
+
     const preset = DIRECT_PROVIDER_PRESETS.find((item) => item.id === template);
     if (!preset) return;
 
@@ -219,6 +233,7 @@
         <button class="preset-btn" type="button" onclick={() => applyNewProviderTemplate('blank-local')}>{copy.blankLocal}</button>
         <button class="preset-btn" type="button" onclick={() => applyNewProviderTemplate('blank-lan')}>{copy.lanTailscale}</button>
         <button class="preset-btn" type="button" onclick={() => applyNewProviderTemplate('blank-cloud')}>{copy.blankCloud}</button>
+        <button class="preset-btn" type="button" onclick={() => applyNewProviderTemplate('chatgpt-account')}>{copy.chatgptAuthMode}</button>
         {#each DIRECT_PROVIDER_PRESETS as preset}
           <button class="preset-btn preset-btn-logo" type="button" onclick={() => applyNewProviderTemplate(preset.id)}>
             <ProviderLogo id={preset.id} size={16} />
@@ -294,42 +309,29 @@
 
     <div class="field">
       <div class="flabel">{copy.authentication}</div>
-      <div class="preset-row">
-        <button
-          class="preset-btn"
-          class:active-pill={newProviderSecretMode === 'none'}
-          type="button"
-          onclick={() => newProviderSecretMode = 'none'}
-        >
-          {copy.noKey}
-        </button>
-        <button
-          class="preset-btn"
-          class:active-pill={newProviderSecretMode === 'inline'}
-          type="button"
-          onclick={() => newProviderSecretMode = 'inline'}
-        >
-          {copy.inlineKey}
-        </button>
-        <!-- A third way to authenticate, in the same place as the other two:
-             the credential is an account rather than a key, so the field is
-             replaced by the linking flow. Picking it also pins the endpoint and
-             wire format, because the subscription only answers on one path and
-             only speaks Responses — leaving those editable would just be three
-             ways to get it wrong. -->
-        <button
-          class="preset-btn"
-          class:active-pill={newProviderSecretMode === 'chatgpt'}
-          type="button"
-          onclick={() => {
-            newProviderSecretMode = 'chatgpt';
-            newProviderEngine = 'responses';
-            newProviderBaseUrl = 'https://chatgpt.com/backend-api/codex/responses';
-          }}
-        >
-          {copy.chatgptAuthMode}
-        </button>
-      </div>
+      <!-- No chooser when the provider already decides. Every other provider
+           takes a key; this one takes an account and cannot take a key. Showing
+           three buttons implied they combine, and they do not. -->
+      {#if newProviderSecretMode !== 'chatgpt'}
+        <div class="preset-row">
+          <button
+            class="preset-btn"
+            class:active-pill={newProviderSecretMode === 'none'}
+            type="button"
+            onclick={() => newProviderSecretMode = 'none'}
+          >
+            {copy.noKey}
+          </button>
+          <button
+            class="preset-btn"
+            class:active-pill={newProviderSecretMode === 'inline'}
+            type="button"
+            onclick={() => newProviderSecretMode = 'inline'}
+          >
+            {copy.inlineKey}
+          </button>
+        </div>
+      {/if}
       {#if newProviderSecretMode === 'inline'}
         <input
           id="new-provider-api-key"
