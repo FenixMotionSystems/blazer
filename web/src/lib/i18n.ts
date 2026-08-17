@@ -160,6 +160,7 @@ export const I18N = {
     research: '🔍 Investiga un tema',
     // ChatPane
     copied: 'Copiado',
+    chatgptAuthMode: 'Cuenta ChatGPT',
     chatgptTitle: 'Cuenta de ChatGPT',
     chatgptHint: 'Vincula tu suscripción para llegar a sus modelos. Es distinto de una clave de API: otro endpoint y otra facturación.',
     chatgptLink: 'Vincular ChatGPT',
@@ -626,6 +627,7 @@ export const I18N = {
     research: '🔍 Research a topic',
     // ChatPane
     copied: 'Copied',
+    chatgptAuthMode: 'ChatGPT account',
     chatgptTitle: 'ChatGPT account',
     chatgptHint: 'Link your subscription to reach its models. Not the same as an API key: different endpoint, separate billing.',
     chatgptLink: 'Link ChatGPT',

@@ -9,6 +9,7 @@
   } from '$lib/stores/connection.svelte';
   import ProviderLogo from '../ProviderLogo.svelte';
   import Dropdown from '$lib/components/ui/Dropdown.svelte';
+  import ChatGptLinkSection from './ChatGptLinkSection.svelte';
 
   const copy = $derived(copyFor(app.locale));
 
@@ -39,7 +40,7 @@
   let newProviderEngine = $state(''); // empty = auto-detect; templates set it explicitly
   let newProviderSource = $state<'local' | 'lan' | 'cloud'>('local');
   let newProviderApiKey = $state('');
-  let newProviderSecretMode = $state<'none' | 'inline'>('none');
+  let newProviderSecretMode = $state<'none' | 'inline' | 'chatgpt'>('none');
   let newProviderVision = $state(false);
 
   let removeBusy = $state(false);
@@ -310,6 +311,24 @@
         >
           {copy.inlineKey}
         </button>
+        <!-- A third way to authenticate, in the same place as the other two:
+             the credential is an account rather than a key, so the field is
+             replaced by the linking flow. Picking it also pins the endpoint and
+             wire format, because the subscription only answers on one path and
+             only speaks Responses — leaving those editable would just be three
+             ways to get it wrong. -->
+        <button
+          class="preset-btn"
+          class:active-pill={newProviderSecretMode === 'chatgpt'}
+          type="button"
+          onclick={() => {
+            newProviderSecretMode = 'chatgpt';
+            newProviderEngine = 'responses';
+            newProviderBaseUrl = 'https://chatgpt.com/backend-api/codex/responses';
+          }}
+        >
+          {copy.chatgptAuthMode}
+        </button>
       </div>
       {#if newProviderSecretMode === 'inline'}
         <input
@@ -319,6 +338,8 @@
           bind:value={newProviderApiKey}
           placeholder="•••••"
         />
+      {:else if newProviderSecretMode === 'chatgpt'}
+        <ChatGptLinkSection />
       {:else}
         <div class="hint-box">{copy.noKeyHint}</div>
       {/if}
