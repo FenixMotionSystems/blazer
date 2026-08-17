@@ -1522,6 +1522,10 @@ pub enum ProviderPickerSource {
     Custom,
     /// Preset conocido que aún no está configurado en el server.
     ServerAddable,
+    /// Synthetic row for the ChatGPT subscription. Picking it opens the link
+    /// flow instead of the API-key prompt: the credential is an account, and
+    /// this provider cannot take a key at all.
+    ChatGptAccount,
 }
 
 pub fn render_model_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {

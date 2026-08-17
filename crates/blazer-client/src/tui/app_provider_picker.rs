@@ -219,6 +219,11 @@ impl App {
             self.open_provider_custom_modal();
             return true;
         }
+        // No API-key step for this one: there is no key to ask for.
+        if entry.source == ProviderPickerSource::ChatGptAccount {
+            self.open_chatgpt_modal();
+            return true;
+        }
         if let Some(AppModal::ProviderPicker(modal)) = self.modal.as_mut() {
             modal.api_key_step = Some(ApiKeyStep {
                 provider_id: entry.provider_id,
@@ -319,6 +324,9 @@ impl App {
             ProviderPickerSource::ServerAddable => {
                 i18n::t_simple(&self.lang, "provider-not-configured-yet").to_string()
             }
+            // Never reaches these: picking it opens the link flow, which
+            // returns before any key handling.
+            ProviderPickerSource::ChatGptAccount => String::new(),
             ProviderPickerSource::Custom => {
                 i18n::t_simple(&self.lang, "provider-custom-hint").to_string()
             }
@@ -442,6 +450,9 @@ impl App {
                     }
                 }
             }
+            // Never reaches these: picking it opens the link flow, which
+            // returns before any key handling.
+            ProviderPickerSource::ChatGptAccount => String::new(),
             ProviderPickerSource::Custom => {
                 self.close_modal();
                 i18n::t_simple(&self.lang, "provider-custom-hint-from-selector").to_string()
@@ -801,6 +812,24 @@ impl App {
                                 configured: provider.configured,
                             })
                             .collect();
+
+                        // Sits with the other providers rather than behind a
+                        // command of its own: adding an account is adding a
+                        // provider, and the only thing that differs is how it
+                        // proves who it is.
+                        entries.push(ProviderPickerEntry {
+                            label: "ChatGPT (suscripción)".to_string(),
+                            detail: "Vincula tu cuenta — sin clave de API".to_string(),
+                            provider_id: "chatgpt".into(),
+                            current: false,
+                            source: ProviderPickerSource::ChatGptAccount,
+                            api_key_configured: true,
+                            api_key_env: None,
+                            provider_kind: None,
+                            base_url: None,
+                            model_name: None,
+                            configured: false,
+                        });
 
                         entries.push(ProviderPickerEntry {
                             label: i18n::t_simple(&self.lang, "provider-custom").to_string(),
