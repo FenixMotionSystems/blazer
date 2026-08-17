@@ -19,6 +19,7 @@ mod agents_config_io;
 mod animation;
 mod app_agents_modal;
 mod app_click;
+mod app_chatgpt_modal;
 mod app_client_config;
 mod app_command_menu;
 mod commands;

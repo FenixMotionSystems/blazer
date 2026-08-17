@@ -1,0 +1,232 @@
+//! Linking a ChatGPT account, from the TUI in server mode.
+//!
+//! The same three endpoints the web panel uses, driven by the API token the TUI
+//! already sends. **No OAuth happens here**: the server runs the device flow and
+//! keeps the credential, so nothing but a display code crosses this wire — the
+//! account belongs to the machine that will spend it.
+//!
+//! Which also means closing this modal does not abort a login. The server keeps
+//! polling; reopening shows the same code.
+//!
+//! Direct mode is a different flow (browser + loopback callback) and is not this
+//! module's job — see `docs/specs/2026-08-15-chatgpt-oauth-wiring-design.md` §6.
+
+use super::*;
+
+/// What the server says about the link, mirroring its `LinkState`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ChatGptLink {
+    None,
+    Pending { user_code: String, verification_uri: String },
+    Linked,
+    Expired,
+    Error { message: String },
+}
+
+#[derive(Clone, Debug)]
+pub struct ChatGptModal {
+    pub link: ChatGptLink,
+    /// Set while a request is in flight, so a second Enter cannot start a
+    /// second device flow against the same account.
+    pub busy: bool,
+}
+
+impl ChatGptModal {
+    pub fn new() -> Self {
+        Self {
+            link: ChatGptLink::None,
+            busy: false,
+        }
+    }
+}
+
+/// Parse the server's `LinkState` JSON. Unknown shapes become an error rather
+/// than `None`: "I could not understand the server" and "nothing is linked" are
+/// different answers and must not look the same.
+pub fn parse_link_state(value: &serde_json::Value) -> ChatGptLink {
+    match value.get("state").and_then(|s| s.as_str()) {
+        Some("linked") => ChatGptLink::Linked,
+        Some("none") => ChatGptLink::None,
+        Some("expired") => ChatGptLink::Expired,
+        Some("pending") => ChatGptLink::Pending {
+            user_code: value
+                .get("user_code")
+                .and_then(|v| v.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            verification_uri: value
+                .get("verification_uri")
+                .and_then(|v| v.as_str())
+                .unwrap_or("https://chatgpt.com/device")
+                .to_string(),
+        },
+        Some("error") => ChatGptLink::Error {
+            message: value
+                .get("message")
+                .and_then(|v| v.as_str())
+                .unwrap_or("error desconocido")
+                .to_string(),
+        },
+        _ => ChatGptLink::Error {
+            message: "respuesta del servidor no reconocida".to_string(),
+        },
+    }
+}
+
+impl App {
+    /// `/chatgpt` — open the link modal. Server mode only: in direct mode the
+    /// TUI would run its own browser flow, which is a different feature.
+    pub(super) fn open_chatgpt_modal(&mut self) {
+        if Self::resolved_connection_mode() != "server" {
+            self.push_system_message(
+                "Vincular ChatGPT desde la TUI requiere modo servidor: la cuenta la guarda el \
+                 servidor, que es quien gasta la suscripción. En modo directo hará falta el \
+                 flujo con navegador, que aún no está."
+                    .to_string(),
+            );
+            return;
+        }
+        self.modal = Some(AppModal::ChatGpt(ChatGptModal::new()));
+        self.refresh_chatgpt_link();
+    }
+
+    /// One request to the server's link API.
+    ///
+    /// Uses the async client on the current runtime like every other
+    /// server call in the TUI (`fetch_server_backend_state` sets the pattern):
+    /// a blocking client inside a tokio worker would stall the whole UI thread.
+    fn chatgpt_request(method: &str, path: &str) -> std::result::Result<serde_json::Value, String> {
+        let base = Self::server_http_base_url(&Self::resolved_server_url());
+        let url = format!("{base}{path}");
+        let method = method.to_string();
+        let token = Self::server_api_token();
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async move {
+                let client = reqwest::Client::builder()
+                    .timeout(std::time::Duration::from_secs(20))
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                let mut request = match method.as_str() {
+                    "POST" => client.post(&url),
+                    "DELETE" => client.delete(&url),
+                    _ => client.get(&url),
+                };
+                if let Some(token) = token {
+                    request = request.bearer_auth(token);
+                }
+                let response = request.send().await.map_err(|e| e.to_string())?;
+                response
+                    .json::<serde_json::Value>()
+                    .await
+                    .map_err(|e| e.to_string())
+            })
+        })
+    }
+
+    /// Ask the server where the login stands.
+    pub(super) fn refresh_chatgpt_link(&mut self) {
+        let result = Self::chatgpt_request("GET", "/api/auth/chatgpt/status");
+        self.apply_chatgpt_result(result);
+    }
+
+    pub(super) fn start_chatgpt_link(&mut self) {
+        if let Some(AppModal::ChatGpt(modal)) = self.modal.as_mut() {
+            if modal.busy {
+                return;
+            }
+            modal.busy = true;
+        }
+        let result = Self::chatgpt_request("POST", "/api/auth/chatgpt/start");
+        self.apply_chatgpt_result(result);
+    }
+
+    pub(super) fn unlink_chatgpt(&mut self) {
+        let result = Self::chatgpt_request("DELETE", "/api/auth/chatgpt");
+        self.apply_chatgpt_result(result);
+    }
+
+    fn apply_chatgpt_result(&mut self, result: std::result::Result<serde_json::Value, String>) {
+        if let Some(AppModal::ChatGpt(modal)) = self.modal.as_mut() {
+            modal.busy = false;
+            modal.link = match result {
+                Ok(value) => parse_link_state(&value),
+                Err(message) => ChatGptLink::Error { message },
+            };
+        }
+    }
+
+    /// Returns true when the key was consumed by this modal.
+    pub(super) fn handle_chatgpt_key(&mut self, key: crossterm::event::KeyEvent) -> bool {
+        use crossterm::event::KeyCode;
+        let Some(AppModal::ChatGpt(modal)) = self.modal.as_ref() else {
+            return false;
+        };
+        let linked = modal.link == ChatGptLink::Linked;
+        match key.code {
+            KeyCode::Esc => {
+                self.modal = None;
+            }
+            // Enter starts a login, or does nothing once linked — unlinking is
+            // deliberately a different key, so leaning on Enter cannot drop a
+            // working credential.
+            KeyCode::Enter if !linked => self.start_chatgpt_link(),
+            KeyCode::Char('r') | KeyCode::Char('R') => self.refresh_chatgpt_link(),
+            KeyCode::Char('d') | KeyCode::Char('D') if linked => self.unlink_chatgpt(),
+            _ => return false,
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pending_state_carries_the_code_to_type() {
+        let value = serde_json::json!({
+            "state": "pending",
+            "user_code": "FJKT-Q9W2",
+            "verification_uri": "https://chatgpt.com/device",
+            "interval_secs": 5
+        });
+        assert_eq!(
+            parse_link_state(&value),
+            ChatGptLink::Pending {
+                user_code: "FJKT-Q9W2".into(),
+                verification_uri: "https://chatgpt.com/device".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn an_unrecognised_response_is_an_error_not_an_empty_state() {
+        // "I could not understand the server" and "nothing is linked" are
+        // different answers. Showing the second for the first would have the
+        // user starting a login that is already running.
+        assert!(matches!(
+            parse_link_state(&serde_json::json!({ "unexpected": true })),
+            ChatGptLink::Error { .. }
+        ));
+        assert!(matches!(
+            parse_link_state(&serde_json::json!({ "state": "sideways" })),
+            ChatGptLink::Error { .. }
+        ));
+    }
+
+    #[test]
+    fn the_states_that_matter_round_trip() {
+        assert_eq!(
+            parse_link_state(&serde_json::json!({"state": "linked"})),
+            ChatGptLink::Linked
+        );
+        assert_eq!(
+            parse_link_state(&serde_json::json!({"state": "none"})),
+            ChatGptLink::None
+        );
+        assert_eq!(
+            parse_link_state(&serde_json::json!({"state": "expired"})),
+            ChatGptLink::Expired
+        );
+    }
+}

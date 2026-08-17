@@ -35,6 +35,7 @@ pub enum AppModal {
         return_to: Box<AgentsListModal>,
     },
     Sync(crate::tui::app_sync_modal::SyncModal),
+    ChatGpt(crate::tui::app_chatgpt_modal::ChatGptModal),
     Help(HelpModal),
     ThemePicker(ThemePickerModal),
     TaskModels(TaskModelsModal),
@@ -4135,4 +4136,108 @@ mod swarm_spawn_approval_tests {
         m.toggle_cursor();
         assert_eq!(m.approved_indices(), vec![0]);
     }
+}
+
+/// The ChatGPT link modal: a code to type, and the state of the login the
+/// SERVER is running. Nothing here talks to OpenAI — see app_chatgpt_modal.rs.
+pub fn render_chatgpt_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
+    use crate::tui::app_chatgpt_modal::ChatGptLink;
+
+    let area = centered_rect(60, 40, f.area());
+    app.modal_rendered_area = Some(area);
+
+    let modal = match app.modal.as_ref() {
+        Some(AppModal::ChatGpt(m)) => m.clone(),
+        _ => return,
+    };
+
+    f.render_widget(Clear, area);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .title(" Vincular ChatGPT ")
+        .border_style(Style::default().fg(theme.primary));
+    f.render_widget(block, area);
+
+    let inner = area.inner(ratatui::layout::Margin {
+        vertical: 1,
+        horizontal: 2,
+    });
+
+    let mut lines: Vec<Line> = Vec::new();
+    lines.push(Line::from(Span::styled(
+        format!("servidor · {}", App::resolved_server_url()),
+        Style::default().fg(theme.fg_dim),
+    )));
+    lines.push(Line::from(""));
+
+    match &modal.link {
+        ChatGptLink::Linked => {
+            lines.push(Line::from(Span::styled(
+                "● Cuenta vinculada",
+                Style::default().fg(theme.success),
+            )));
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "La credencial vive en el servidor y sobrevive a los deploys.",
+                Style::default().fg(theme.fg_dim),
+            )));
+        }
+        ChatGptLink::Pending {
+            user_code,
+            verification_uri,
+        } => {
+            lines.push(Line::from(format!("Ve a  {verification_uri}")));
+            lines.push(Line::from("e introduce este código:"));
+            lines.push(Line::from(""));
+            // The one thing the user actually has to read across the room.
+            lines.push(Line::from(Span::styled(
+                format!("   {user_code}"),
+                Style::default()
+                    .fg(theme.primary)
+                    .add_modifier(Modifier::BOLD),
+            )));
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "Esperando a que lo apruebes… (r para refrescar)",
+                Style::default().fg(theme.fg_dim),
+            )));
+            lines.push(Line::from(Span::styled(
+                "Puedes cerrar: el servidor sigue esperando.",
+                Style::default().fg(theme.fg_dim),
+            )));
+        }
+        ChatGptLink::Expired => {
+            lines.push(Line::from(Span::styled(
+                "El código caducó sin aprobarse.",
+                Style::default().fg(theme.warning),
+            )));
+        }
+        ChatGptLink::Error { message } => {
+            lines.push(Line::from(Span::styled(
+                message.clone(),
+                Style::default().fg(theme.error),
+            )));
+        }
+        ChatGptLink::None => {
+            lines.push(Line::from("Sin vincular."));
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(
+                "Es distinto de una clave de API: otro endpoint y otra factura.",
+                Style::default().fg(theme.fg_dim),
+            )));
+        }
+    }
+
+    lines.push(Line::from(""));
+    let hint = match modal.link {
+        ChatGptLink::Linked => "d desvincular · r refrescar · esc cerrar",
+        _ => "⏎ vincular · r refrescar · esc cerrar",
+    };
+    lines.push(Line::from(Span::styled(
+        hint,
+        Style::default().fg(theme.fg_dim),
+    )));
+
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
 }

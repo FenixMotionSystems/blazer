@@ -875,6 +875,9 @@ where
                                 }
                                 (KeyCode::Enter, KeyModifiers::NONE) => {
                                     if app.modal.is_some() && app.startup_complete {
+                                        if app.handle_chatgpt_key(key) {
+                                            continue;
+                                        }
                                         if app.handle_task_models_key(key) {
                                             continue;
                                         }

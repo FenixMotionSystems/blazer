@@ -941,6 +941,7 @@ impl App {
             "/models" | "/mods" => {
                 self.open_task_models_modal();
             }
+            "/chatgpt" | "/gpt" => self.open_chatgpt_modal(),
             "/agents" | "/ag" => match (parts.get(1).copied(), parts.get(2).copied()) {
                 (Some("new"), _) => {
                     self.open_agents_list();
