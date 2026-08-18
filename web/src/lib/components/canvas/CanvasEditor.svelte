@@ -1,4 +1,6 @@
 <script lang="ts">
+  import { copyFor } from '$lib/i18n';
+  import { app } from '$lib/stores/app.svelte';
   import { onDestroy, onMount } from 'svelte';
   import type { CanvasSnapshot, CanvasType } from '$lib/types';
   import { basicSetup } from 'codemirror';
@@ -15,6 +17,7 @@
   import { rust } from '@codemirror/lang-rust';
   import { xml } from '@codemirror/lang-xml';
   import { yaml } from '@codemirror/lang-yaml';
+  const copy = $derived(copyFor(app.locale));
 
   let {
     snapshot,
@@ -229,7 +232,7 @@
   <div bind:this={host} class="editor-host"></div>
   {#if !snapshot?.content}
     <div class="editor-empty" aria-hidden="true">
-      {isStreaming ? 'Esperando tokens del canvas...' : 'Sin contenido todavía'}
+      {isStreaming ? copy.canvasWaitingTokens : copy.canvasNoContentYet}
     </div>
   {/if}
   {#if isStreaming}

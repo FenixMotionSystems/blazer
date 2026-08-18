@@ -1,8 +1,11 @@
 <script lang="ts">
+  import { copyFor } from '$lib/i18n';
+  import { app } from '$lib/stores/app.svelte';
   import { onMount } from 'svelte';
   import type { CanvasType } from '$lib/types';
   import { renderMarkdown } from '$lib/markdown';
   import { injectErrorReporter, parseCanvasErrorReport } from '$lib/canvasErrorReporter';
+  const copy = $derived(copyFor(app.locale));
 
   let {
     content,
@@ -121,14 +124,13 @@ li{margin:4px 0;line-height:1.6}
   function onIframeLoad() {
     // If we have content, inject it now that iframe is ready
     if (_htmlContent) updateIframe();
-    try {
-      const doc = iframeEl?.contentDocument;
-      if (doc?.body?.textContent?.includes('Se ha producido un error')) {
-        error = 'Render error';
-      }
-    } catch {
-      // Cross-origin — ignore
-    }
+    // What used to live here: a read of `iframeEl.contentDocument` looking for
+    // the phrase "Se ha producido un error". It could never fire — the frame is
+    // sandboxed without `allow-same-origin`, so its document is unreachable
+    // from here and the surrounding catch swallowed the attempt in silence. It
+    // also only recognised the message in one language. The listener above is
+    // not a backup for it; it is the only path, and it works because the
+    // injected reporter posts to us instead of us reading into the frame.
   }
 </script>
 
@@ -140,11 +142,11 @@ li{margin:4px 0;line-height:1.6}
         <span></span>
         <span></span>
       </div>
-      <div class="empty-title">Canvas</div>
-      <div class="empty-sub">El contenido renderizable aparecerá aquí</div>
+      <div class="empty-title">{copy.canvasEmptyTitle}</div>
+      <div class="empty-sub">{copy.canvasEmptySub}</div>
       <div class="empty-hint">
         <span class="pulse-dot"></span>
-        {isStreaming ? 'El agente está preparando el lienzo...' : 'Esperando contenido del modelo...'}
+        {isStreaming ? copy.canvasPreparing : copy.canvasWaitingModel}
       </div>
     </div>
   {:else}
@@ -152,7 +154,7 @@ li{margin:4px 0;line-height:1.6}
       bind:this={iframeEl}
       class="canvas-iframe"
       sandbox="allow-scripts"
-      title="Canvas Preview"
+      title={copy.canvasPreviewFrame}
       onload={onIframeLoad}
     ></iframe>
     {#if error}
