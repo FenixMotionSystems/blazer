@@ -189,6 +189,7 @@
     const all = [
       { value: '', label: copy.reasoningEffortAuto },
       { value: 'none', label: copy.reasoningEffortOff },
+      { value: 'on', label: copy.reasoningEffortOn },
       { value: 'minimal', label: copy.reasoningEffortMinimal },
       { value: 'low', label: copy.reasoningEffortLow },
       { value: 'medium', label: copy.reasoningEffortMedium },
@@ -294,6 +295,7 @@
       await updateModelReasoningEffort(providerId, model, value || undefined);
       const levelLabels: Record<string, string> = {
         none: copy.reasoningEffortOff,
+        on: copy.reasoningEffortOn,
         minimal: copy.reasoningEffortMinimal,
         low: copy.reasoningEffortLow,
         medium: copy.reasoningEffortMedium,

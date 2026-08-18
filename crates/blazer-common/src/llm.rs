@@ -2353,32 +2353,39 @@ impl LlmProvider for OpenAiCompatClient {
 /// wrong: its models are thinking on/off, so "low/medium/high" are settings it
 /// silently ignores. The `/props` probe already establishes this at runtime —
 /// this is where that answer beats the table.
-pub fn valid_efforts_with_caps<'a>(
+pub fn valid_efforts_with_caps(
     provider_id: &str,
     model: &str,
     caps: &crate::reasoning::ReasoningCaps,
-) -> (&'a [&'a str], &'a str) {
+) -> (Vec<String>, String) {
     if caps.is_llamacpp {
-        // A template that takes `reasoning_effort` has a real ladder, and
-        // hiding it left only Auto and off — where Auto means the model's own
-        // default, which on Qwen3.8 is the most expensive tier there is. The
-        // useful middle was unreachable from the UI.
-        if caps.supports_reasoning_effort {
-            return (
-                &["none", "low", "medium", "xhigh"],
-                "Local (escalera del modelo)",
-            );
+        // The model names its own tiers, so we offer those and not a table
+        // written here — a level this template does not know is a template
+        // error, not a level it ignores.
+        if caps.supports_reasoning_effort() {
+            let mut efforts = vec!["none".to_string()];
+            efforts.extend(caps.effort_ladder.iter().cloned());
+            return (efforts, "Local (escalera del modelo)".to_string());
         }
         return if caps.supports_enable_thinking {
-            // Two real choices: "Auto" leaves the server/template default (thinking
-            // on, typically) and "none" turns it off. There is no tier in between.
-            (&["none"], "Local (thinking on/off)")
+            // Three answers, not two. "Auto" sends nothing and keeps whatever
+            // the container was started with, so on a server whose default is
+            // thinking-off the picker could only confirm it off — never turn it
+            // back on. "on" is that missing answer.
+            (
+                vec!["none".to_string(), "on".to_string()],
+                "Local (thinking on/off)".to_string(),
+            )
         } else {
             // The template has no toggle, so nothing we send changes anything.
-            (&[], "Local (no reasoning control)")
+            (Vec::new(), "Local (no reasoning control)".to_string())
         };
     }
-    valid_efforts_for_provider(provider_id, model)
+    let (efforts, name) = valid_efforts_for_provider(provider_id, model);
+    (
+        efforts.iter().map(|e| e.to_string()).collect(),
+        name.to_string(),
+    )
 }
 
 pub fn valid_efforts_for_provider<'a>(provider_id: &str, model: &str) -> (&'a [&'a str], &'a str) {
@@ -2470,10 +2477,15 @@ mod openai_compat_tests {
             is_llamacpp: true,
             supports_enable_thinking: true,
             supports_preserve_reasoning: true,
-            supports_reasoning_effort: false,
+            effort_ladder: Vec::new(),
         };
         let (efforts, label) = valid_efforts_with_caps("local", "ornith-1.0-35b", &toggle);
-        assert_eq!(efforts, &["none"], "on/off, no tiers in between");
+        assert_eq!(
+            efforts,
+            &["none", "on"],
+            "no tiers in between, but on AND off — `auto` alone could not turn \
+             thinking back on where the container had started with it off"
+        );
         assert!(label.contains("on/off"));
 
         // llama.cpp whose template has no toggle: nothing we send changes anything.
@@ -2481,7 +2493,7 @@ mod openai_compat_tests {
             is_llamacpp: true,
             supports_enable_thinking: false,
             supports_preserve_reasoning: false,
-            supports_reasoning_effort: false,
+            effort_ladder: Vec::new(),
         };
         assert!(valid_efforts_with_caps("local", "whatever", &no_toggle)
             .0

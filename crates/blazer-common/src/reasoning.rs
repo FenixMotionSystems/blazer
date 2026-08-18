@@ -206,15 +206,83 @@ pub struct ReasoningCaps {
     pub is_llamacpp: bool,
     /// The model's chat template supports an `enable_thinking` toggle.
     pub supports_enable_thinking: bool,
-    /// The template accepts a `reasoning_effort` tier, not just an on/off
-    /// toggle. Newer local models (Qwen3.8) ship a real ladder; older ones only
-    /// have `enable_thinking`, which is why the effort picker offered two
-    /// choices for everything local.
-    pub supports_reasoning_effort: bool,
+    /// The tiers this template accepts, cheapest first, in the model's own
+    /// words. Read from the template, never assumed: Qwen3.8 lists
+    /// `xhigh, medium, low` and *raises* on anything else, so a tier we invent
+    /// is not politely ignored — it fails the whole request. Empty means "no
+    /// named tiers", which we treat as on/off only.
+    pub effort_ladder: Vec<String>,
     /// The model's chat template advertises `supports_preserve_reasoning`:
     /// sending `reasoning_content` back on prior assistant messages is
     /// meaningful, not just ignored. Asked of the endpoint, never guessed.
     pub supports_preserve_reasoning: bool,
+}
+
+/// Where a level sits on the scale shared across providers, so one meant for
+/// another model can land on the nearest rung this one actually has.
+fn effort_rank(level: &str) -> u8 {
+    match level {
+        "minimal" => 1,
+        "low" => 2,
+        "medium" => 3,
+        "high" => 4,
+        "xhigh" => 5,
+        "max" => 6,
+        _ => 3,
+    }
+}
+
+impl ReasoningCaps {
+    pub fn supports_reasoning_effort(&self) -> bool {
+        !self.effort_ladder.is_empty()
+    }
+
+    /// The closest tier this model has to the one asked for. A session carries
+    /// its effort across a provider switch, so `high` reaches a model whose
+    /// ladder is low/medium/xhigh — and passing it through is a template error,
+    /// not a no-op.
+    pub fn nearest_tier(&self, wanted: &str) -> Option<&str> {
+        let want = effort_rank(wanted);
+        // On a tie the cheaper rung wins, deliberately: `high` sits exactly
+        // between `medium` and `xhigh`, and rounding up would silently buy the
+        // most expensive thinking the model has for someone who asked for less.
+        self.effort_ladder
+            .iter()
+            .min_by_key(|tier| {
+                let rank = effort_rank(tier);
+                (rank.abs_diff(want), rank)
+            })
+            .map(String::as_str)
+    }
+}
+
+/// Pull the accepted tiers out of the template's own validation.
+///
+/// Qwen3.8 writes the list twice: once as the guard
+/// `reasoning_effort not in ('xhigh', 'medium', 'low')`, once as the prose of
+/// the error it raises. We read the guard — it is the rule the model enforces,
+/// while the sentence beside it is documentation and can drift from it.
+///
+/// A template that takes an effort without validating it leaves nothing to
+/// read, and we return empty: better to offer on/off only than to guess names
+/// and have the request fail on a model that does check.
+fn parse_effort_ladder(template: &str) -> Vec<String> {
+    let Some(rest) = template.split("reasoning_effort not in").nth(1) else {
+        return Vec::new();
+    };
+    let Some(open) = rest.find(['(', '[']) else {
+        return Vec::new();
+    };
+    let Some(close) = rest[open..].find([')', ']']) else {
+        return Vec::new();
+    };
+    let mut tiers: Vec<String> = rest[open + 1..open + close]
+        .split(',')
+        .map(|tier| tier.trim().trim_matches(['\'', '"']).to_string())
+        .filter(|tier| !tier.is_empty())
+        .collect();
+    tiers.sort_by_key(|tier| effort_rank(tier));
+    tiers
 }
 
 /// Whether a prior turn's plain reasoning may be sent back as
@@ -279,11 +347,14 @@ pub fn apply_reasoning(
             // every level above "off" collapsed to the model's own default,
             // which on Qwen3.8 is `xhigh` — the most expensive one, reached by
             // choosing anything at all.
-            if enable && caps.supports_reasoning_effort {
-                if let Some(level) = effort.map(str::trim).filter(|l| {
-                    !matches!(*l, "" | "auto" | "default" | "none")
-                }) {
-                    body["chat_template_kwargs"]["reasoning_effort"] = json!(level);
+            if enable {
+                if let Some(level) = effort
+                    .map(str::trim)
+                    .filter(|l| !matches!(*l, "" | "auto" | "default" | "none" | "on"))
+                {
+                    if let Some(tier) = caps.nearest_tier(level) {
+                        body["chat_template_kwargs"]["reasoning_effort"] = json!(tier);
+                    }
                 }
             }
         }
@@ -522,11 +593,11 @@ pub fn parse_props_caps(props_json: &str) -> ReasoningCaps {
     // have worked. Reading the template is still ASKING rather than guessing;
     // it arrives in the same response, and `supports_enable_thinking` right
     // above has always been derived this way.
-    let template_takes_effort = v
+    let effort_ladder = v
         .get("chat_template")
         .and_then(Value::as_str)
-        .map(|t| t.contains("reasoning_effort"))
-        .unwrap_or(false);
+        .map(parse_effort_ladder)
+        .unwrap_or_default();
     let template_uses_reasoning_content = v
         .get("chat_template")
         .and_then(Value::as_str)
@@ -536,7 +607,7 @@ pub fn parse_props_caps(props_json: &str) -> ReasoningCaps {
         is_llamacpp: true,
         supports_enable_thinking: template_has_thinking || caps_preserve,
         supports_preserve_reasoning: caps_preserve || template_uses_reasoning_content,
-        supports_reasoning_effort: template_takes_effort,
+        effort_ladder,
     }
 }
 
@@ -561,7 +632,7 @@ mod tests {
             is_llamacpp: true,
             supports_enable_thinking: true,
             supports_preserve_reasoning: true,
-            supports_reasoning_effort: false,
+            effort_ladder: Vec::new(),
         }
     }
 
@@ -642,7 +713,7 @@ mod tests {
             is_llamacpp: true,
             supports_enable_thinking: true,
             supports_preserve_reasoning: yes,
-            supports_reasoning_effort: false,
+            effort_ladder: Vec::new(),
         }
     }
 
@@ -694,7 +765,7 @@ mod tests {
             is_llamacpp: true,
             supports_enable_thinking: false,
             supports_preserve_reasoning: false,
-            supports_reasoning_effort: false,
+            effort_ladder: Vec::new(),
         };
         let mut body = json!({"model": "x"});
         apply_reasoning(
@@ -845,7 +916,7 @@ mod tests {
             is_llamacpp: true,
             supports_enable_thinking: true,
             supports_preserve_reasoning: true,
-            supports_reasoning_effort: false,
+            effort_ladder: Vec::new(),
         };
         let style = style_for_openai_compat(&caps);
         let mut body = json!({"model": "qwen"});
@@ -1261,7 +1332,7 @@ mod tests {
             is_llamacpp: true,
             supports_enable_thinking: true,
             supports_preserve_reasoning: true,
-            supports_reasoning_effort: true,
+            effort_ladder: vec!["low".into(), "medium".into(), "xhigh".into()],
         };
         let mut body = serde_json::json!({});
         apply_reasoning(&mut body, ReasoningStyle::Llamacpp, Some("medium"), &caps, None);
@@ -1277,7 +1348,7 @@ mod tests {
             is_llamacpp: true,
             supports_enable_thinking: true,
             supports_preserve_reasoning: false,
-            supports_reasoning_effort: false,
+            effort_ladder: Vec::new(),
         };
         let mut body = serde_json::json!({});
         apply_reasoning(&mut body, ReasoningStyle::Llamacpp, Some("medium"), &caps, None);
@@ -1291,7 +1362,7 @@ mod tests {
             is_llamacpp: true,
             supports_enable_thinking: true,
             supports_preserve_reasoning: true,
-            supports_reasoning_effort: true,
+            effort_ladder: vec!["low".into(), "medium".into(), "xhigh".into()],
         };
         let mut body = serde_json::json!({});
         apply_reasoning(&mut body, ReasoningStyle::Llamacpp, Some("none"), &caps, None);
@@ -1326,5 +1397,71 @@ mod tests {
         assert!(caps.is_llamacpp);
         assert!(!caps.supports_preserve_reasoning);
         assert!(!plain_replay_allowed(true, ReasoningStyle::Llamacpp, &caps));
+    }
+
+    #[test]
+    fn the_ladder_is_read_from_the_templates_own_guard() {
+        // The real shape, taken from Qwen3.8-27B on the MI50: the template
+        // validates the tier and raises on anything outside its list, so this
+        // is not decoration — it is the set we are allowed to send.
+        let props = r#"{"chat_template": "{%- if reasoning_effort not in ('xhigh', 'medium', 'low') %}{{ raise_exception('bad ' ~ reasoning_effort ~ '. Supported types are xhigh (default), medium, and low.') }}{%- endif %}"}"#;
+        let caps = parse_props_caps(props);
+        assert_eq!(
+            caps.effort_ladder,
+            vec!["low", "medium", "xhigh"],
+            "cheapest first, whatever order the template wrote them in"
+        );
+        assert!(caps.supports_reasoning_effort());
+    }
+
+    #[test]
+    fn a_template_that_takes_an_effort_without_listing_one_offers_no_tiers() {
+        // We can see it reads the field but not which words it accepts. Naming
+        // one ourselves is how a request comes back a template error, so the
+        // honest answer is on/off.
+        let props = r#"{"chat_template": "{{ reasoning_effort }}{{ enable_thinking }}"}"#;
+        let caps = parse_props_caps(props);
+        assert!(caps.supports_enable_thinking);
+        assert!(!caps.supports_reasoning_effort());
+    }
+
+    #[test]
+    fn a_tier_this_model_lacks_lands_on_its_nearest_rung() {
+        // A session keeps its effort across a provider switch, so "high" — real
+        // on OpenAI, absent from this ladder — arrives here. Sent verbatim it
+        // fails the request outright, so it lands on the neighbour instead.
+        let caps = ReasoningCaps {
+            is_llamacpp: true,
+            supports_enable_thinking: true,
+            supports_preserve_reasoning: true,
+            effort_ladder: vec!["low".into(), "medium".into(), "xhigh".into()],
+        };
+        let mut body = serde_json::json!({});
+        apply_reasoning(&mut body, ReasoningStyle::Llamacpp, Some("high"), &caps, None);
+        assert_eq!(
+            body["chat_template_kwargs"]["reasoning_effort"], "medium",
+            "`high` ties between medium and xhigh; the tie goes to the cheaper one"
+        );
+
+        let mut body = serde_json::json!({});
+        apply_reasoning(&mut body, ReasoningStyle::Llamacpp, Some("minimal"), &caps, None);
+        assert_eq!(body["chat_template_kwargs"]["reasoning_effort"], "low");
+    }
+
+    #[test]
+    fn on_turns_thinking_on_without_naming_a_tier() {
+        // The gap this closes: "auto" sends nothing, so on a container started
+        // with thinking off there was no way to ask for it back — only to
+        // confirm it off. "on" is that missing answer, and it is not a tier.
+        let caps = ReasoningCaps {
+            is_llamacpp: true,
+            supports_enable_thinking: true,
+            supports_preserve_reasoning: false,
+            effort_ladder: Vec::new(),
+        };
+        let mut body = serde_json::json!({});
+        apply_reasoning(&mut body, ReasoningStyle::Llamacpp, Some("on"), &caps, None);
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], true);
+        assert!(body["chat_template_kwargs"].get("reasoning_effort").is_none());
     }
 }
