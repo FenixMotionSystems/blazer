@@ -1176,7 +1176,17 @@
   .selector-overlay { padding: 14px; }
   .selector-modal { width: 100%; padding: 14px; border-radius: 18px; }
   .selector-title { font-size: 18px; }
-  .selector-meta { grid-template-columns: 1fr; }
+  /* Dense, not stacked. Making these full-width one per row avoided cramped
+     columns and cost something worse: three tall cards filled the screen and
+     pushed the model list — the only interactive thing here — below the fold.
+     Provider, current model and count are reference; the list is the task. */
+  .selector-meta { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+  .meta-chip { padding: 7px 9px; border-radius: 12px; }
+  .meta-k { font-size: 10px; }
+  .meta-v { font-size: 12px; }
+  /* The count is the least useful of the three on a phone; let it share a row
+     rather than claim one. */
+  .selector-meta > :global(*:last-child) { grid-column: span 2; }
   .selector-toolbar,
   .manual-controls { flex-direction: column; }
   .refresh-btn,

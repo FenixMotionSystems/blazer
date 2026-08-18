@@ -349,7 +349,17 @@
      ~700px column and only caused that shrink. Children stretch to the panel
      via the default `align-items: stretch`. */
   width: 100%; min-width: 0;
+  /* A single over-wide child (a long URL, a wide row) must scroll or wrap
+     inside the panel rather than widening it — on mobile that showed up as the
+     Routing tab being clipped on BOTH sides with no way to reach either edge. */
+  max-width: 100%; overflow-x: hidden;
 }
+
+/* Long unbroken strings — endpoints, model ids, tokens — are the usual reason
+   a panel grows past the viewport. */
+.s-panel :global(input),
+.s-panel :global(select),
+.s-panel :global(code) { max-width: 100%; min-width: 0; }
 
 /* Shared section styles. The section cards now live in child components
    (ConnectionSection, ProvidersSection, RoutingSection, CapabilitiesSection),
@@ -447,7 +457,13 @@
   color: var(--accent);
   background: var(--accent-soft);
 }
-.s-panel :global(.input-row) { display: flex; gap: 6px; }
+/* Wraps, unlike before. This row is "a field plus a button" and on a phone
+   there is no width for both: without wrapping the button simply left the
+   screen — Mostrar, Crear and the three Guardar buttons were all unreachable
+   on mobile (reported live 2026-08-18). `min-width: 0` on the children lets
+   the input shrink instead of pushing its neighbour out. */
+.s-panel :global(.input-row) { display: flex; flex-wrap: wrap; gap: 6px; }
+.s-panel :global(.input-row) > :global(*) { min-width: 0; }
 .s-panel :global(.test-btn) {
   padding: 0 14px; background: var(--surface-2);
   border: 1px solid var(--border-2); color: var(--text-2);
