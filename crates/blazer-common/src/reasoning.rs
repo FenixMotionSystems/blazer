@@ -498,10 +498,23 @@ pub fn parse_props_caps(props_json: &str) -> ReasoningCaps {
         .and_then(|c| c.get("supports_preserve_reasoning"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    // A template that references `reasoning_content` consumes it, whether or
+    // not the server bothers to advertise the capability. Qwen3.8-27B's
+    // built-in template does exactly that: it handles reasoning_content,
+    // enable_thinking and reasoning_effort, and `/props` reports no caps object
+    // at all — so asking only the advertisement refused a round-trip that would
+    // have worked. Reading the template is still ASKING rather than guessing;
+    // it arrives in the same response, and `supports_enable_thinking` right
+    // above has always been derived this way.
+    let template_uses_reasoning_content = v
+        .get("chat_template")
+        .and_then(Value::as_str)
+        .map(|t| t.contains("reasoning_content"))
+        .unwrap_or(false);
     ReasoningCaps {
         is_llamacpp: true,
         supports_enable_thinking: template_has_thinking || caps_preserve,
-        supports_preserve_reasoning: caps_preserve,
+        supports_preserve_reasoning: caps_preserve || template_uses_reasoning_content,
     }
 }
 
@@ -626,6 +639,35 @@ mod tests {
 
     #[test]
     fn plain_replay_on_llamacpp_asks_the_endpoint() {
+    #[test]
+    fn a_template_that_uses_reasoning_content_counts_even_unadvertised() {
+        // Qwen3.8-27B, live on the MI50 on 2026-08-18: `/props` carries no caps
+        // object whatsoever, yet its built-in template handles
+        // reasoning_content, enable_thinking and reasoning_effort. Asking only
+        // the advertisement turned the round-trip off for a model that supports
+        // every part of it.
+        let props = r#"{"chat_template": "{%- if message.reasoning_content %}<think>{{ message.reasoning_content }}</think>{%- endif %}"}"#;
+        let caps = parse_props_caps(props);
+        assert!(caps.is_llamacpp);
+        assert!(
+            caps.supports_preserve_reasoning,
+            "the template consumes the field, so sending it is not wasted"
+        );
+        assert!(plain_replay_allowed(true, ReasoningStyle::Llamacpp, &caps));
+    }
+
+    #[test]
+    fn a_template_with_no_mention_of_reasoning_still_blocks_the_replay() {
+        // The guard that matters: on a template that ignores the field, sending
+        // it pays the tokens again for nothing — and the MI50 re-processes the
+        // whole prompt every turn, so those tokens are not free.
+        let props = r#"{"chat_template": "{{ message.content }}"}"#;
+        let caps = parse_props_caps(props);
+        assert!(caps.is_llamacpp);
+        assert!(!caps.supports_preserve_reasoning);
+        assert!(!plain_replay_allowed(true, ReasoningStyle::Llamacpp, &caps));
+    }
+
         // The froggeric template advertises `supports_preserve_reasoning` in
         // /props; a template that does not ignores the field, so sending it
         // just re-pays the tokens (with zero KV-cache reuse, every token is
