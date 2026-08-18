@@ -14,6 +14,10 @@ const MAX_BATCHED_QUERIES: usize = 5;
 /// under 93k tokens of page dumps. Budgeted here, at the point they enter the
 /// context.
 const MAX_HIGHLIGHT_CHARS: usize = 700;
+/// How many hits get a snippet. The rest stay listed with title and URL — they
+/// are what the model picks from, and hiding them would narrow the search
+/// without saying so — but they do not each pay a snippet's worth of context.
+const HIGHLIGHTED_HITS: usize = 8;
 const DEFAULT_FILTER_MIN_RESULTS: usize = 8;
 const DEFAULT_FILTER_KEEP: usize = 8;
 const MAX_BATCHED_URLS: usize = 4;
@@ -320,6 +324,32 @@ mod highlight_budget_tests {
         assert!(rendered.contains('…'), "and it should say it was shortened");
     }
 
+
+    #[test]
+    fn only_the_top_hits_carry_snippets_the_rest_are_still_listed() {
+        // Both halves matter. The bulk of a search result is the snippets, so
+        // 24 hits with two apiece is tens of thousands of tokens — but the
+        // titles and URLs are what the model picks from, and dropping them to
+        // save room would silently narrow the search the user can see.
+        //
+        // So: everything stays listed, the snippets are rationed.
+        let long = "dato ".repeat(200);
+        let hits: Vec<_> = (0..24).map(|_| hit_with(&long)).collect();
+        let rendered = render_search_output(&["q".to_string()], &hits);
+        assert_eq!(
+            rendered.matches("URL: https://u").count(),
+            24,
+            "every hit is still there to choose from"
+        );
+        // Each rendered snippet is truncated and so ends in an ellipsis:
+        // counting those counts hits-with-a-snippet, not substrings inside one.
+        assert_eq!(
+            rendered.matches('…').count(),
+            HIGHLIGHTED_HITS,
+            "only the top hits pay for a snippet"
+        );
+    }
+
     #[test]
     fn a_short_highlight_is_left_exactly_as_it_came() {
         let rendered = render_search_output(&["q".to_string()], &[hit_with("corto y útil")]);
@@ -362,9 +392,11 @@ fn render_search_output(
         if let Some(published) = &hit.published {
             output.push_str(&format!("   Published: {}\n", published));
         }
-        for highlight in hit.highlights.iter().take(2) {
-            let highlight = truncate_chars(highlight.clone(), MAX_HIGHLIGHT_CHARS);
-            output.push_str(&format!("   {}\n", highlight));
+        if index < HIGHLIGHTED_HITS {
+            for highlight in hit.highlights.iter().take(2) {
+                let highlight = truncate_chars(highlight.clone(), MAX_HIGHLIGHT_CHARS);
+                output.push_str(&format!("   {}\n", highlight));
+            }
         }
         if let Some(note) = note {
             output.push_str(&format!("   Relevance: {}\n", note));
