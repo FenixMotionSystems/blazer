@@ -427,6 +427,17 @@ mod tests {
     }
 
     #[test]
+    fn thinking_cut_off_mid_sentence_still_leaves_the_content() {
+        // Observed on the MI50: the reply hit the output cap while still inside
+        // its own reasoning, so `</think>` never arrived. Pairing tags would
+        // have left the entire unterminated block sitting in the answer — which
+        // is exactly how a transcript ends up being nothing but thinking.
+        let cut = "Un momento.\n<think>Vale, primero reviso el índice y luego";
+        let kept = strip_thinking_blocks(cut);
+        assert_eq!(kept, "Un momento.\n");
+    }
+
+    #[test]
     fn thinking_leaves_the_content_but_the_tool_call_stays() {
         // The turn is persisted and replayed from `content`, while the thinking
         // travels separately as `reasoning_content`. Leaving it in both sends
