@@ -7,6 +7,13 @@ const MAX_RESPONSE_BYTES: usize = 5 * 1024 * 1024;
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 const MAX_TIMEOUT_MS: u64 = 120_000;
 const MAX_BATCHED_QUERIES: usize = 5;
+/// A highlight is a snippet for deciding whether a page is worth fetching, and
+/// `web_fetch` is what reads it. Exa returns them at whatever length it likes —
+/// measured at 1.6k to 3.8k characters of raw page text apiece, one of them a
+/// schema.org JSON-LD blob — so three searches buried a 4k-token conversation
+/// under 93k tokens of page dumps. Budgeted here, at the point they enter the
+/// context.
+const MAX_HIGHLIGHT_CHARS: usize = 700;
 const DEFAULT_FILTER_MIN_RESULTS: usize = 8;
 const DEFAULT_FILTER_KEEP: usize = 8;
 const MAX_BATCHED_URLS: usize = 4;
@@ -276,6 +283,51 @@ async fn search_exa_rest_hits(
         .collect())
 }
 
+
+#[cfg(test)]
+mod highlight_budget_tests {
+    use super::*;
+
+    fn hit_with(highlight: &str) -> (WebSearchHit, Option<String>) {
+        (
+            WebSearchHit {
+                title: "T".into(),
+                url: "https://u".into(),
+                published: None,
+                highlights: vec![highlight.to_string()],
+            },
+            None,
+        )
+    }
+
+    #[test]
+    fn a_highlight_is_a_snippet_not_the_whole_page() {
+        // Measured on 2026-08-18 from a live session: three web_search calls
+        // put 373 KB — about 93k tokens — into a conversation whose actual
+        // messages were 4k. Individual highlights ran 1.6k to 3.8k characters
+        // of raw page text, one of them a schema.org JSON-LD blob. The MI50
+        // spent seven minutes reading it before writing a word.
+        //
+        // A highlight exists to decide whether the page is worth fetching. The
+        // fetch tool is what reads it.
+        let long = "dato ".repeat(4000);
+        let rendered = render_search_output(&["q".to_string()], &[hit_with(&long)]);
+        assert!(
+            rendered.chars().count() < 1_200,
+            "one hit should not cost thousands of tokens: {} chars",
+            rendered.chars().count()
+        );
+        assert!(rendered.contains('…'), "and it should say it was shortened");
+    }
+
+    #[test]
+    fn a_short_highlight_is_left_exactly_as_it_came() {
+        let rendered = render_search_output(&["q".to_string()], &[hit_with("corto y útil")]);
+        assert!(rendered.contains("corto y útil"));
+        assert!(!rendered.contains('…'));
+    }
+}
+
 /// Render merged hits into the web_search output. `notes[i]` is the filter
 /// pass's relevance line for hit `i`, if any.
 fn render_search_output(
@@ -311,6 +363,7 @@ fn render_search_output(
             output.push_str(&format!("   Published: {}\n", published));
         }
         for highlight in hit.highlights.iter().take(2) {
+            let highlight = truncate_chars(highlight.clone(), MAX_HIGHLIGHT_CHARS);
             output.push_str(&format!("   {}\n", highlight));
         }
         if let Some(note) = note {
