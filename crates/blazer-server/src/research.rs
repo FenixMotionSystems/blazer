@@ -671,12 +671,15 @@ impl RunTracker {
             .skip(1)
             .find(|line| !line.trim().is_empty() && !line.starts_with('#'))
             .map(|line| {
-                let mut line = line.trim().to_string();
-                if line.chars().count() > 120 {
-                    line.truncate(120);
-                    line.push('…');
+                // Cut by characters, not bytes: `String::truncate` panics on an
+                // index inside a multi-byte character, and the guard above
+                // counts characters — so a Spanish line with an accent near
+                // position 120 took the whole run down instead of shortening.
+                let line = line.trim();
+                match line.char_indices().nth(120) {
+                    Some((at, _)) => format!("{}…", &line[..at]),
+                    None => line.to_string(),
                 }
-                line
             });
         // Ensure no phase is left "active".
         for phase in &mut self.phases {
@@ -1648,6 +1651,27 @@ max_tool_calls = 7
         assert!(curator.contains("\"tool\":\"web_search\""), "{curator}");
         assert!(!curator.contains("{findings}"));
         assert!(!curator.contains("{evidence}"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_long_takeaway_with_an_accent_does_not_bring_the_server_down() {
+        // `String::truncate` cuts by BYTES. The guard counted characters, so
+        // the index was in range but could land inside a multi-byte one — and
+        // that is a panic, not a short string. Spanish reports hit it by
+        // accident; this is the shape that does.
+        let (mut tracker, _dir, root) = tracker_with_run();
+        let filler = "a".repeat(119);
+        tracker.on_chunk(&format!("# Informe\n\n{filler}ó y bastante más texto detrás\n"));
+        let events = tracker.on_done("s1");
+        let card = card_of(&events).expect("done card");
+        let takeaway = card.takeaway.clone().expect("hay conclusión");
+        assert_eq!(
+            takeaway.chars().count(),
+            121,
+            "120 characters plus the ellipsis, counted as characters"
+        );
+        assert!(takeaway.ends_with('…'));
         std::fs::remove_dir_all(&root).ok();
     }
 
