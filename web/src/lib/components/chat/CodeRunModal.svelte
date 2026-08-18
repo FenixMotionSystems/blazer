@@ -132,8 +132,10 @@
     overflow: hidden;
     box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6);
   }
+  .run-head > * { min-width: 0; }
+  .run-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .run-head {
-    display: flex; align-items: center; gap: 10px;
+    display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
     padding: 13px 16px; border-bottom: 1px solid var(--border); flex-shrink: 0;
   }
   .run-title { font-size: 13.5px; font-weight: 600; }

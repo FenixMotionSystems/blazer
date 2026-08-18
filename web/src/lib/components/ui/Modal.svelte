@@ -244,7 +244,12 @@
 .modal.confirm-modal { max-width: 420px; }
 .confirm-body { padding: 20px; display: flex; flex-direction: column; gap: 18px; }
 .confirm-message { font-size: 13.5px; line-height: 1.5; color: var(--text-2); margin: 0; }
-.confirm-actions { display: flex; justify-content: flex-end; gap: 10px; }
+/* `flex: 1` zeroes the basis but leaves min-width at auto, so a long title
+   refused to shrink and pushed the close button past the right edge — a modal
+   you cannot close on a phone. The title truncates; the way out never does. */
+.modal-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.close-btn { flex-shrink: 0; }
+.confirm-actions { display: flex; justify-content: flex-end; gap: 10px; flex-wrap: wrap; }
 .confirm-cancel, .confirm-accept {
   padding: 8px 16px; border-radius: var(--r-sm); font-size: 13px; font-weight: 500;
   cursor: pointer; font-family: inherit; border: 1px solid var(--border);

@@ -159,6 +159,8 @@
     animation: scale-pop 0.25s cubic-bezier(0.16, 1, 0.3, 1);
   }
 
+  .gh-modal-header > * { min-width: 0; }
+  .gh-modal-close { flex-shrink: 0; }
   .gh-modal-header {
     display: flex;
     align-items: center;

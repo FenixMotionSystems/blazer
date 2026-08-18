@@ -295,6 +295,7 @@
     display: flex;
     justify-content: flex-end;
     gap: 10px;
+    flex-wrap: wrap;
     margin-top: 8px;
   }
 
