@@ -116,6 +116,10 @@ async fn run_provider(
         match event {
             StreamEvent::Token { content } => text.push_str(&content),
             StreamEvent::ToolCalls(calls) => tool_calls += calls.len(),
+            // The replayable trace, not text: this harness measures what the
+            // model said and how often it called a tool, and the trace is
+            // neither.
+            StreamEvent::Reasoning(_) => {}
             StreamEvent::Done { .. } => return Ok((text, tool_calls)),
             StreamEvent::Error { message } => return Err(message),
         }

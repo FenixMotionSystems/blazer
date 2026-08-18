@@ -17,7 +17,7 @@ use helpers::{
     elapsed_ms_u64, filter_native_calls, fold_subagent_result,
     is_model_internal_only_response, looks_like_announced_action, looks_like_malformed_tool_call,
     mcp_arguments_without_transport_fields, parse_json_string_value, render_tool_call_block,
-    split_mcp_tool_reference, string_field, strip_model_internal_blocks, tool_name_field,
+    split_mcp_tool_reference, string_field, strip_model_internal_blocks, strip_thinking_blocks, tool_name_field,
 };
 mod builder;
 mod run_loop;

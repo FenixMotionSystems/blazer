@@ -148,6 +148,20 @@ pub(super) fn looks_like_image_path(path: &str) -> bool {
     )
 }
 
+/// Remove only the thinking, keeping everything else the model wrote.
+///
+/// The narrow companion to `strip_model_internal_blocks`, which also drops
+/// `<tool_call>` — right for deciding whether a turn said anything to the user,
+/// wrong for the text we persist and replay, where the model needs to see the
+/// call it made.
+pub(super) fn strip_thinking_blocks(content: &str) -> String {
+    let mut out = content.to_string();
+    for tag in ["think", "thinking"] {
+        out = strip_named_tag_blocks(&out, tag);
+    }
+    out
+}
+
 pub(super) fn strip_model_internal_blocks(content: &str) -> String {
     let mut out = content.to_string();
     for tag in ["think", "thinking", "tool_call", "tool_action"] {
@@ -410,6 +424,26 @@ mod tests {
         assert_eq!(images.len(), 1);
         assert_eq!(images[0].path, "/tmp/blazer-browser-screenshot-1.jpg");
         assert!(clean.contains("path: /tmp/blazer-browser-screenshot-1.jpg"));
+    }
+
+    #[test]
+    fn thinking_leaves_the_content_but_the_tool_call_stays() {
+        // The turn is persisted and replayed from `content`, while the thinking
+        // travels separately as `reasoning_content`. Leaving it in both sends
+        // the model its own reasoning twice and doubles what the next turn has
+        // to re-process.
+        //
+        // `strip_model_internal_blocks` is the wrong tool here: it also removes
+        // `<tool_call>`, which the text protocol needs in history so the model
+        // can see the call it just made.
+        let raw = "<think>Let me check.</think>Voy a mirarlo.\n                   <tool_call>{\"name\": \"read\"}</tool_call>";
+        let kept = strip_thinking_blocks(raw);
+        assert!(!kept.contains("Let me check"), "the thinking is gone");
+        assert!(kept.contains("Voy a mirarlo."), "the answer stays");
+        assert!(
+            kept.contains("<tool_call>"),
+            "the tool call stays: history is what shows the model what it called"
+        );
     }
 
     #[test]

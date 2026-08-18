@@ -652,14 +652,21 @@ impl Agent {
                 // mode the tool calls are rendered as <tool_call> blocks, exactly
                 // what the text protocol would have produced, so the persisted
                 // session and the UI stay mode-agnostic.
+                //
+                // The thinking comes OUT of the text here. It is kept on the
+                // `thinking` field and, in replayable form, on the trace — so
+                // leaving it in the content as well sent the model its own
+                // reasoning twice, and made the next turn re-process a
+                // transcript that was double the size it needed to be.
+                let spoken = strip_thinking_blocks(&full_response);
                 let canonical_response = if native && !effective_native_calls.is_empty() {
-                    let mut rendered = full_response.clone();
+                    let mut rendered = spoken.clone();
                     for call in &effective_native_calls {
                         rendered.push_str(&render_tool_call_block(&call.name, &call.arguments));
                     }
                     rendered
                 } else {
-                    full_response.clone()
+                    spoken.clone()
                 };
                 let ts = now_ts();
                 let thinking_opt = if full_thinking.trim().is_empty() {
@@ -688,7 +695,7 @@ impl Agent {
                 // refuses the request).
                 if native && !effective_native_calls.is_empty() {
                     let mut tail_msg = ChatMessage::assistant_tool_calls(
-                        full_response.clone(),
+                        spoken.clone(),
                         effective_native_calls.clone(),
                     );
                     tail_msg.reasoning_trace = iteration_reasoning;
