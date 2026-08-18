@@ -644,6 +644,32 @@
   border-color: rgba(248, 113, 113, 0.5);
 }
 
+/* The min-width:auto trap.
+   A flex child will not shrink below its own content, so one long string —
+   an endpoint URL, a file path, a model id, none of which have spaces to
+   break at — sets the width of its whole row and pushes everything after it
+   off the right edge. That is the "buttons escaping to the right" on a phone.
+   Opting out has to happen at every level of the chain (.provider-row holds
+   .prov-id-cell holds a div holds the URL); fixing only the outer row does
+   nothing.
+   `.model-k` is deliberately excluded: its min-width is what aligns the label
+   column, and it carries no long strings. */
+.s-panel :global(.provider-row) > :global(*),
+.s-panel :global(.prov-id-cell),
+.s-panel :global(.prov-id-cell) > :global(*),
+.s-panel :global(.memory-file-row) > :global(*),
+.s-panel :global(.mcp-server-row) > :global(*),
+.s-panel :global(.cap-item) > :global(*),
+.s-panel :global(.model-v) {
+  min-width: 0;
+}
+/* And once they may shrink, the unbreakable strings need somewhere to break. */
+.s-panel :global(.prov-endpoint),
+.s-panel :global(.memory-file-name),
+.s-panel :global(.model-v) {
+  overflow-wrap: anywhere;
+}
+
 @media (max-width: 720px) {
   .s-layout {
     grid-template-columns: 1fr;

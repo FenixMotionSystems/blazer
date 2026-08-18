@@ -270,4 +270,10 @@
     font-family: inherit;
   }
   .dismiss:hover { color: var(--text-2); }
+
+  /* `flex: 1` sets the basis to zero but leaves min-width at auto, so the key
+     still refused to shrink below its own length — the button went off-screen
+     anyway. Both are needed. */
+  .acct-name, .fresh-row > * { min-width: 0; }
+  .fresh-key { overflow-wrap: anywhere; }
 </style>

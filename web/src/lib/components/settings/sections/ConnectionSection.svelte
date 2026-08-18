@@ -308,4 +308,6 @@
   .adv-content {
     margin-top: 12px;
   }
+
+  .adv-summary > * { min-width: 0; }
 </style>

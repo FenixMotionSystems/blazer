@@ -306,4 +306,7 @@ input[type='number'] { min-width: 90px; }
 .preset-btn.primary {
   background: rgba(155,135,255,0.16); border-color: rgba(155,135,255,0.45); color: var(--accent);
 }
+
+  .save-row { flex-wrap: wrap; }
+  .save-row > * { min-width: 0; }
 </style>

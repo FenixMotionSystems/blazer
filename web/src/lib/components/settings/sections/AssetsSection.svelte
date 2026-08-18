@@ -212,4 +212,10 @@
 
   .muted { color: var(--text-3); font-size: 12px; margin: 4px 0; }
   .error { color: var(--red); font-size: 12px; margin: 4px 0; }
+
+  /* Paths and file names have no spaces to break at, so on a phone they set
+     the row width and everything after them leaves the screen. */
+  .head, .crumbs, .sorts, .actions { flex-wrap: wrap; }
+  .main > *, .crumbs > * { min-width: 0; }
+  .crumb { overflow-wrap: anywhere; }
 </style>

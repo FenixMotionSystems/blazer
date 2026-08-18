@@ -218,4 +218,6 @@
   .wl-name { color: var(--text); min-width: 92px; }
   .wl-detail { color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .wl.bad .wl-detail { color: var(--red); }
+
+  .wl > * { min-width: 0; }
 </style>

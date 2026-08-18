@@ -393,4 +393,8 @@
     vertical-align: middle;
     margin-left: 4px;
   }
+
+  /* The label has to be allowed to wrap, or the checkbox row widens the panel. */
+  .check-row > * { min-width: 0; }
+  .prov-id-cell, .prov-id-cell > * { min-width: 0; }
 </style>
