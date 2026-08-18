@@ -206,6 +206,11 @@ pub struct ReasoningCaps {
     pub is_llamacpp: bool,
     /// The model's chat template supports an `enable_thinking` toggle.
     pub supports_enable_thinking: bool,
+    /// The template accepts a `reasoning_effort` tier, not just an on/off
+    /// toggle. Newer local models (Qwen3.8) ship a real ladder; older ones only
+    /// have `enable_thinking`, which is why the effort picker offered two
+    /// choices for everything local.
+    pub supports_reasoning_effort: bool,
     /// The model's chat template advertises `supports_preserve_reasoning`:
     /// sending `reasoning_content` back on prior assistant messages is
     /// meaningful, not just ignored. Asked of the endpoint, never guessed.
@@ -270,6 +275,17 @@ pub fn apply_reasoning(
                 body["chat_template_kwargs"] = json!({});
             }
             body["chat_template_kwargs"]["enable_thinking"] = json!(enable);
+            // A template with a real ladder gets the tier as well. Without this
+            // every level above "off" collapsed to the model's own default,
+            // which on Qwen3.8 is `xhigh` — the most expensive one, reached by
+            // choosing anything at all.
+            if enable && caps.supports_reasoning_effort {
+                if let Some(level) = effort.map(str::trim).filter(|l| {
+                    !matches!(*l, "" | "auto" | "default" | "none")
+                }) {
+                    body["chat_template_kwargs"]["reasoning_effort"] = json!(level);
+                }
+            }
         }
         ReasoningStyle::OpenAi => {
             // Resolve the ceiling before mutating `body`: `max` is abstract for
@@ -506,6 +522,11 @@ pub fn parse_props_caps(props_json: &str) -> ReasoningCaps {
     // have worked. Reading the template is still ASKING rather than guessing;
     // it arrives in the same response, and `supports_enable_thinking` right
     // above has always been derived this way.
+    let template_takes_effort = v
+        .get("chat_template")
+        .and_then(Value::as_str)
+        .map(|t| t.contains("reasoning_effort"))
+        .unwrap_or(false);
     let template_uses_reasoning_content = v
         .get("chat_template")
         .and_then(Value::as_str)
@@ -515,6 +536,7 @@ pub fn parse_props_caps(props_json: &str) -> ReasoningCaps {
         is_llamacpp: true,
         supports_enable_thinking: template_has_thinking || caps_preserve,
         supports_preserve_reasoning: caps_preserve || template_uses_reasoning_content,
+        supports_reasoning_effort: template_takes_effort,
     }
 }
 
@@ -539,6 +561,7 @@ mod tests {
             is_llamacpp: true,
             supports_enable_thinking: true,
             supports_preserve_reasoning: true,
+            supports_reasoning_effort: false,
         }
     }
 
@@ -619,6 +642,7 @@ mod tests {
             is_llamacpp: true,
             supports_enable_thinking: true,
             supports_preserve_reasoning: yes,
+            supports_reasoning_effort: false,
         }
     }
 
@@ -639,34 +663,6 @@ mod tests {
 
     #[test]
     fn plain_replay_on_llamacpp_asks_the_endpoint() {
-    #[test]
-    fn a_template_that_uses_reasoning_content_counts_even_unadvertised() {
-        // Qwen3.8-27B, live on the MI50 on 2026-08-18: `/props` carries no caps
-        // object whatsoever, yet its built-in template handles
-        // reasoning_content, enable_thinking and reasoning_effort. Asking only
-        // the advertisement turned the round-trip off for a model that supports
-        // every part of it.
-        let props = r#"{"chat_template": "{%- if message.reasoning_content %}<think>{{ message.reasoning_content }}</think>{%- endif %}"}"#;
-        let caps = parse_props_caps(props);
-        assert!(caps.is_llamacpp);
-        assert!(
-            caps.supports_preserve_reasoning,
-            "the template consumes the field, so sending it is not wasted"
-        );
-        assert!(plain_replay_allowed(true, ReasoningStyle::Llamacpp, &caps));
-    }
-
-    #[test]
-    fn a_template_with_no_mention_of_reasoning_still_blocks_the_replay() {
-        // The guard that matters: on a template that ignores the field, sending
-        // it pays the tokens again for nothing — and the MI50 re-processes the
-        // whole prompt every turn, so those tokens are not free.
-        let props = r#"{"chat_template": "{{ message.content }}"}"#;
-        let caps = parse_props_caps(props);
-        assert!(caps.is_llamacpp);
-        assert!(!caps.supports_preserve_reasoning);
-        assert!(!plain_replay_allowed(true, ReasoningStyle::Llamacpp, &caps));
-    }
 
         // The froggeric template advertises `supports_preserve_reasoning` in
         // /props; a template that does not ignores the field, so sending it
@@ -698,6 +694,7 @@ mod tests {
             is_llamacpp: true,
             supports_enable_thinking: false,
             supports_preserve_reasoning: false,
+            supports_reasoning_effort: false,
         };
         let mut body = json!({"model": "x"});
         apply_reasoning(
@@ -848,6 +845,7 @@ mod tests {
             is_llamacpp: true,
             supports_enable_thinking: true,
             supports_preserve_reasoning: true,
+            supports_reasoning_effort: false,
         };
         let style = style_for_openai_compat(&caps);
         let mut body = json!({"model": "qwen"});
@@ -1251,5 +1249,82 @@ mod tests {
         assert_eq!(body["model"], json!("claude-opus-4"));
         assert_eq!(body["stream"], json!(true));
         assert_eq!(body["thinking"]["budget_tokens"], json!(16000));
+    }
+
+    #[test]
+    fn a_template_with_a_real_ladder_gets_the_tier_sent() {
+        // Qwen3.8-27B: its template takes `reasoning_effort`, so every level
+        // above "off" used to collapse into the model's own default — which is
+        // `xhigh`, the most expensive one. Choosing "medium" quietly bought the
+        // most thinking available.
+        let caps = ReasoningCaps {
+            is_llamacpp: true,
+            supports_enable_thinking: true,
+            supports_preserve_reasoning: true,
+            supports_reasoning_effort: true,
+        };
+        let mut body = serde_json::json!({});
+        apply_reasoning(&mut body, ReasoningStyle::Llamacpp, Some("medium"), &caps, None);
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], true);
+        assert_eq!(body["chat_template_kwargs"]["reasoning_effort"], "medium");
+    }
+
+    #[test]
+    fn a_template_with_only_a_toggle_gets_no_tier() {
+        // The regression guard: older local models have on/off and nothing
+        // else, and sending a tier they cannot read is noise.
+        let caps = ReasoningCaps {
+            is_llamacpp: true,
+            supports_enable_thinking: true,
+            supports_preserve_reasoning: false,
+            supports_reasoning_effort: false,
+        };
+        let mut body = serde_json::json!({});
+        apply_reasoning(&mut body, ReasoningStyle::Llamacpp, Some("medium"), &caps, None);
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], true);
+        assert!(body["chat_template_kwargs"].get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn turning_thinking_off_never_carries_a_tier() {
+        let caps = ReasoningCaps {
+            is_llamacpp: true,
+            supports_enable_thinking: true,
+            supports_preserve_reasoning: true,
+            supports_reasoning_effort: true,
+        };
+        let mut body = serde_json::json!({});
+        apply_reasoning(&mut body, ReasoningStyle::Llamacpp, Some("none"), &caps, None);
+        assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
+        assert!(body["chat_template_kwargs"].get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn a_template_that_uses_reasoning_content_counts_even_unadvertised() {
+        // Qwen3.8-27B, live on the MI50 on 2026-08-18: `/props` carries no caps
+        // object whatsoever, yet its built-in template handles
+        // reasoning_content, enable_thinking and reasoning_effort. Asking only
+        // the advertisement turned the round-trip off for a model that supports
+        // every part of it.
+        let props = r#"{"chat_template": "{%- if message.reasoning_content %}<think>{{ message.reasoning_content }}</think>{%- endif %}"}"#;
+        let caps = parse_props_caps(props);
+        assert!(caps.is_llamacpp);
+        assert!(
+            caps.supports_preserve_reasoning,
+            "the template consumes the field, so sending it is not wasted"
+        );
+        assert!(plain_replay_allowed(true, ReasoningStyle::Llamacpp, &caps));
+    }
+
+    #[test]
+    fn a_template_with_no_mention_of_reasoning_still_blocks_the_replay() {
+        // The guard that matters: on a template that ignores the field, sending
+        // it pays the tokens again for nothing — and the MI50 re-processes the
+        // whole prompt every turn, so those tokens are not free.
+        let props = r#"{"chat_template": "{{ message.content }}"}"#;
+        let caps = parse_props_caps(props);
+        assert!(caps.is_llamacpp);
+        assert!(!caps.supports_preserve_reasoning);
+        assert!(!plain_replay_allowed(true, ReasoningStyle::Llamacpp, &caps));
     }
 }

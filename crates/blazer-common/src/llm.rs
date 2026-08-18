@@ -2359,6 +2359,16 @@ pub fn valid_efforts_with_caps<'a>(
     caps: &crate::reasoning::ReasoningCaps,
 ) -> (&'a [&'a str], &'a str) {
     if caps.is_llamacpp {
+        // A template that takes `reasoning_effort` has a real ladder, and
+        // hiding it left only Auto and off — where Auto means the model's own
+        // default, which on Qwen3.8 is the most expensive tier there is. The
+        // useful middle was unreachable from the UI.
+        if caps.supports_reasoning_effort {
+            return (
+                &["none", "low", "medium", "xhigh"],
+                "Local (escalera del modelo)",
+            );
+        }
         return if caps.supports_enable_thinking {
             // Two real choices: "Auto" leaves the server/template default (thinking
             // on, typically) and "none" turns it off. There is no tier in between.
@@ -2460,6 +2470,7 @@ mod openai_compat_tests {
             is_llamacpp: true,
             supports_enable_thinking: true,
             supports_preserve_reasoning: true,
+            supports_reasoning_effort: false,
         };
         let (efforts, label) = valid_efforts_with_caps("local", "ornith-1.0-35b", &toggle);
         assert_eq!(efforts, &["none"], "on/off, no tiers in between");
@@ -2470,6 +2481,7 @@ mod openai_compat_tests {
             is_llamacpp: true,
             supports_enable_thinking: false,
             supports_preserve_reasoning: false,
+            supports_reasoning_effort: false,
         };
         assert!(valid_efforts_with_caps("local", "whatever", &no_toggle)
             .0
