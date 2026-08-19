@@ -266,12 +266,20 @@ fn mark_exhausted_until(provider: SearchProvider, until: std::time::Instant) {
 mod exhaustion_tests {
     use super::*;
 
-    // Each test claims a different provider on purpose: the map is process-wide
-    // and the suite runs in parallel, so sharing one would make these flaky in
-    // a way that looks like a real bug.
+    // The map is process-wide and the suite runs in parallel, so these take a
+    // lock rather than relying on each test happening to claim a different
+    // provider — that only held while nobody added a fourth test.
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn exclusive() -> std::sync::MutexGuard<'static, ()> {
+        let guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        exhausted_map().lock().unwrap().clear();
+        guard
+    }
 
     #[test]
     fn a_spent_provider_leaves_the_chain_without_taking_the_others() {
+        let _guard = exclusive();
         mark_exhausted(SearchProvider::Tavily);
         assert!(is_exhausted(SearchProvider::Tavily));
         assert!(
@@ -282,6 +290,7 @@ mod exhaustion_tests {
 
     #[test]
     fn a_lapsed_backoff_returns_the_provider_and_forgets_the_entry() {
+        let _guard = exclusive();
         let past = std::time::Instant::now()
             .checked_sub(std::time::Duration::from_secs(1))
             .expect("a second ago");
@@ -294,6 +303,34 @@ mod exhaustion_tests {
                 .contains_key(&SearchProvider::Parallel),
             "a lapsed entry is dropped, not re-read on every search"
         );
+    }
+
+    #[tokio::test]
+    async fn everything_spent_says_so_instead_of_blaming_the_last_error() {
+        // Two ways to end with nothing, and they call for different actions:
+        // wait for the allowances to reset, or go fix something. Reaching this
+        // needs no network — every provider is skipped before a request.
+        let _guard = exclusive();
+        let keys = SearchKeys::new()
+            .with(SearchProvider::Parallel, "p")
+            .with(SearchProvider::Exa, "e")
+            .with(SearchProvider::Tavily, "t");
+        for provider in [
+            SearchProvider::Parallel,
+            SearchProvider::Exa,
+            SearchProvider::Tavily,
+        ] {
+            mark_exhausted(provider);
+        }
+        let error = web_search(&serde_json::json!({"query": "q"}), &keys, None, None)
+            .await
+            .expect_err("nothing left to ask");
+        let message = error.to_string();
+        assert!(
+            message.contains("allowance"),
+            "should name the allowance, not a stale HTTP error: {message}"
+        );
+        exhausted_map().lock().unwrap().clear();
     }
 
     #[test]
@@ -1688,10 +1725,19 @@ pub async fn web_fetch(
     Ok(outputs.join("\n---\n"))
 }
 
+/// Told when the chain moves on, so a surface can say so to the person
+/// watching. Deliberately not an error and not part of the tool output: the
+/// human wants to know their Parallel allowance just died, and the model wants
+/// its search results — telling the model would spend context on a fact it
+/// cannot act on, and might invite it to retry a search that already
+/// succeeded.
+pub type SearchNotice<'a> = &'a (dyn Fn(String) + Send + Sync);
+
 pub async fn web_search(
     args: &Value,
     keys: &SearchKeys,
     filter: Option<(&WebSearchFilterConfig, Option<&dyn WebSearchFilterCall>)>,
+    notify: Option<SearchNotice<'_>>,
 ) -> anyhow::Result<String> {
     let queries = parse_search_queries(args)?;
     let batched = queries.len() > 1;
@@ -1750,12 +1796,25 @@ pub async fn web_search(
                         "search allowance spent; falling through to the next provider"
                     );
                     mark_exhausted(candidate);
+                    if let Some(notify) = notify {
+                        notify(format!(
+                            "Búsqueda web: {} agotó su cupo gratuito. Cambiando de proveedor.",
+                            candidate.id()
+                        ));
+                    }
                 } else {
                     tracing::warn!(
                         provider = candidate.id(),
                         error = %error,
                         "search failed; trying the next provider"
                     );
+                    if let Some(notify) = notify {
+                        notify(format!(
+                            "Búsqueda web: {} falló ({}). Probando el siguiente proveedor.",
+                            candidate.id(),
+                            error
+                        ));
+                    }
                 }
                 last_error = Some(error);
             }

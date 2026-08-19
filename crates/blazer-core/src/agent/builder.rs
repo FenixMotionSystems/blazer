@@ -826,6 +826,7 @@ impl AgentBuilder {
                 );
                 te.injection_tx = Some(tool_tx);
                 te.set_search_keys(search_keys);
+                te.set_notice_tx(event_tx.clone());
                 te.set_claude_code_skills(claude_code_skills_enabled);
                 te.set_builtin_customize_skill(builtin_customize_skill);
                 te.set_server_tool_base_url(server_tool_base_url);

@@ -144,6 +144,10 @@ pub struct ToolExecutor {
     /// from `AgentConfig::builtin_customize_skill`.
     builtin_customize_skill: bool,
     pub injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    /// Where an out-of-band notice for the *person* goes. Separate from
+    /// `injection_tx`, which speaks to the model: these are things the user
+    /// should see and the model should not be handed.
+    notice_tx: std::sync::Mutex<Option<tokio::sync::mpsc::Sender<crate::protocol::AgentMessage>>>,
     #[allow(dead_code)]
     persistent_shell: Mutex<Option<PersistentShell>>,
     search_keys: std::sync::Mutex<web::SearchKeys>,
@@ -559,6 +563,7 @@ impl ToolExecutor {
             injection_tx: None,
             persistent_shell: Mutex::new(None),
             search_keys: std::sync::Mutex::new(web::SearchKeys::new()),
+            notice_tx: std::sync::Mutex::new(None),
             server_tool_base_url: std::sync::Mutex::new(None),
             web_fetch_mode: std::sync::Mutex::new(web::WebFetchMode::Context),
             web_fetch_dir: std::sync::Mutex::new(None),
@@ -584,6 +589,7 @@ impl ToolExecutor {
             injection_tx: None,
             persistent_shell: Mutex::new(None),
             search_keys: std::sync::Mutex::new(web::SearchKeys::new()),
+            notice_tx: std::sync::Mutex::new(None),
             server_tool_base_url: std::sync::Mutex::new(None),
             web_fetch_mode: std::sync::Mutex::new(web::WebFetchMode::Context),
             web_fetch_dir: std::sync::Mutex::new(None),
@@ -609,6 +615,10 @@ impl ToolExecutor {
                     .and_then(|value| value.as_bool())
             })
             .unwrap_or(true)
+    }
+
+    pub fn set_notice_tx(&self, tx: tokio::sync::mpsc::Sender<crate::protocol::AgentMessage>) {
+        *self.notice_tx.lock().unwrap() = Some(tx);
     }
 
     pub fn set_search_keys(&self, keys: web::SearchKeys) {
@@ -1065,7 +1075,18 @@ impl ToolExecutor {
                     let filter_ref = filter
                         .as_ref()
                         .map(|(config, call)| (config, call.as_deref()));
-                    web::web_search(&args, &keys, filter_ref).await
+                    let notice_tx = self.notice_tx.lock().unwrap().clone();
+                    let notify = notice_tx.map(|tx| {
+                        move |text: String| {
+                            // A dropped notice is better than a stalled search:
+                            // this is information, not the answer.
+                            let _ = tx.try_send(crate::protocol::AgentMessage::SkillNotice { text });
+                        }
+                    });
+                    let notify_ref = notify
+                        .as_ref()
+                        .map(|f| f as &(dyn Fn(String) + Send + Sync));
+                    web::web_search(&args, &keys, filter_ref, notify_ref).await
                 } else {
                     Err(anyhow::anyhow!(
                         "WebSearch is disabled in this runtime because outbound API/network tools are not allowed"
