@@ -774,6 +774,10 @@ help-cmd-effort-title = /effort
 help-cmd-effort-summary = View/change thinking effort level.
 help-cmd-effort-detail = Controls reasoning depth: auto, minimal, low, medium, high, max. Higher effort uses more tokens but produces better reasoning.
 
+help-cmd-search-title = /search
+help-cmd-search-summary = List the web search providers and choose their tier.
+help-cmd-search-detail = With no arguments it shows the chain in the order it gets spent, which provider holds a key, and which tier it buys. `/search <provider> <tier>` changes it — for example `/search parallel turbo`. The tier is money: on Parallel, turbo costs a fifth of advanced. Server mode only, because there the search runs on the server and the server's setting is the one that decides.
+
 help-cmd-provider-title = /provider
 help-cmd-provider-summary = Open the provider selector.
 help-cmd-provider-detail = Manages LLM providers. Subcommands: models (list), api-key (set/clear), disconnect, oracle. Opens the provider picker without arguments.

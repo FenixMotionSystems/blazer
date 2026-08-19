@@ -774,6 +774,10 @@ help-cmd-effort-title = /effort
 help-cmd-effort-summary = Ver/cambiar nivel de esfuerzo de razonamiento.
 help-cmd-effort-detail = Controla la profundidad del razonamiento: auto, minimal, low, medium, high, max. Mayor esfuerzo usa más tokens pero produce mejor razonamiento.
 
+help-cmd-search-title = /search
+help-cmd-search-summary = Ver los proveedores de búsqueda web y elegir su nivel.
+help-cmd-search-detail = Sin argumentos muestra la cadena en el orden en que se gasta, con qué proveedor tiene clave y qué nivel usa. `/search <proveedor> <nivel>` lo cambia — por ejemplo `/search parallel turbo`. El nivel es dinero: en Parallel, turbo cuesta la quinta parte que advanced. Requiere modo servidor, porque en ese modo la búsqueda la ejecuta el servidor y su ajuste es el que manda.
+
 help-cmd-provider-title = /provider
 help-cmd-provider-summary = Abrir el selector de providers.
 help-cmd-provider-detail = Gestiona providers LLM. Subcomandos: models (listar), api-key (establecer/limpiar), disconnect, oracle. Sin argumentos abre el selector de providers.

@@ -720,3 +720,115 @@ impl App {
         Ok(())
     }
 }
+
+impl App {
+    /// `/search` — show the provider chain, or set which tier to buy.
+    ///
+    /// Server mode only, deliberately. In server mode the search tool runs on
+    /// the server, so the server's setting is the one that decides — a local
+    /// override here would be a knob that changes nothing, which is worse than
+    /// no knob at all.
+    pub(super) fn search_providers_command(
+        &mut self,
+        provider: Option<&str>,
+        tier: Option<&str>,
+    ) -> String {
+        if Self::resolved_connection_mode() != "server" {
+            return "En modo directo los niveles de búsqueda aún no se configuran desde la TUI: \
+                    la clave y el nivel salen de las variables de entorno. En modo servidor, \
+                    `/search` los gestiona."
+                .to_string();
+        }
+        let base = Self::server_http_base_url(&Self::resolved_server_url());
+        let token = Self::server_api_token();
+
+        let request = |method: String, url: String, body: Option<serde_json::Value>| {
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(async move {
+                    let client = reqwest::Client::builder()
+                        .timeout(std::time::Duration::from_secs(20))
+                        .build()
+                        .map_err(|e| e.to_string())?;
+                    let mut req = match method.as_str() {
+                        "PUT" => client.put(&url),
+                        _ => client.get(&url),
+                    };
+                    if let Some(token) = token.clone() {
+                        req = req.bearer_auth(token);
+                    }
+                    if let Some(body) = body {
+                        req = req.json(&body);
+                    }
+                    req.send()
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .json::<serde_json::Value>()
+                        .await
+                        .map_err(|e| e.to_string())
+                })
+            })
+        };
+
+        // `/search <provider> <tier>` sets it; anything less just reports.
+        if let (Some(provider), Some(tier)) = (provider, tier) {
+            let url = format!("{base}/api/tools/search-tier/{provider}");
+            return match request("PUT".into(), url, Some(serde_json::json!({ "tier": tier }))) {
+                Ok(value) => match value.get("error").and_then(|e| e.as_str()) {
+                    Some(error) => format!("No se pudo cambiar el nivel: {error}"),
+                    None => format!("{provider}: nivel {tier}"),
+                },
+                Err(error) => format!("No se pudo cambiar el nivel: {error}"),
+            };
+        }
+
+        match request("GET".into(), format!("{base}/api/tools/search-keys"), None) {
+            Err(error) => format!("No se pudo leer la cadena de búsqueda: {error}"),
+            Ok(value) => {
+                let providers = value
+                    .get("providers")
+                    .and_then(|p| p.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                if providers.is_empty() {
+                    return "No hay proveedores de búsqueda configurados.".to_string();
+                }
+                let mut out = String::from("Proveedores de búsqueda (en orden de gasto):\n");
+                for (index, entry) in providers.iter().enumerate() {
+                    let id = entry.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+                    let configured = entry
+                        .get("configured")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let tier = entry
+                        .get("tier")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("por defecto");
+                    let tiers = entry
+                        .get("tiers")
+                        .and_then(|v| v.as_array())
+                        .map(|list| {
+                            list.iter()
+                                .filter_map(|t| t.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        })
+                        .unwrap_or_default();
+                    out.push_str(&format!(
+                        "  {}. {} — {} · nivel: {}{}\n",
+                        index + 1,
+                        id,
+                        if configured { "con clave" } else { "SIN CLAVE" },
+                        tier,
+                        if tiers.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" (posibles: {tiers})")
+                        }
+                    ));
+                }
+                out.push_str("Cambiar: /search <proveedor> <nivel>");
+                out
+            }
+        }
+    }
+}

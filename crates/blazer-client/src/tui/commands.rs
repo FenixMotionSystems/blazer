@@ -87,6 +87,10 @@ impl App {
                 };
                 self.push_system_message(msg);
             }
+            "/search" | "/s" => {
+                let msg = self.search_providers_command(parts.get(1).copied(), parts.get(2).copied());
+                self.push_system_message(msg);
+            }
             "/provider" | "/p" => {
                 let connection_mode = Self::resolved_connection_mode();
                 let msg = match (connection_mode.as_str(), parts.get(1).copied()) {
