@@ -294,6 +294,153 @@ mod search_keys_tests {
 }
 
 // =============================================================================
+// Parallel REST API
+// =============================================================================
+
+#[derive(serde::Deserialize)]
+struct ParallelSearchResponse {
+    #[serde(default)]
+    results: Vec<ParallelSearchResult>,
+}
+
+#[derive(serde::Deserialize)]
+struct ParallelSearchResult {
+    url: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    publish_date: Option<String>,
+    #[serde(default)]
+    excerpts: Option<Vec<String>>,
+}
+
+/// A readable stand-in when a result arrives without a title: the host, which
+/// at least tells the model whose page it is. Shared so every provider degrades
+/// the same way instead of one showing "(No title)" and another an empty line.
+fn title_or_host(title: Option<String>, url: &str) -> String {
+    title
+        .map(|title| title.trim().to_string())
+        .filter(|title| !title.is_empty() && title != "(No title)")
+        .unwrap_or_else(|| {
+            url.split("://")
+                .nth(1)
+                .unwrap_or(url)
+                .split('/')
+                .next()
+                .unwrap_or("(No title)")
+                .to_string()
+        })
+}
+
+fn parallel_hits_from(response: ParallelSearchResponse) -> Vec<WebSearchHit> {
+    response
+        .results
+        .into_iter()
+        .map(|result| WebSearchHit {
+            title: title_or_host(result.title, &result.url),
+            url: result.url,
+            published: result
+                .publish_date
+                .map(|date| date.trim().to_string())
+                .filter(|date| !date.is_empty()),
+            highlights: result
+                .excerpts
+                .unwrap_or_default()
+                .into_iter()
+                .map(|excerpt| excerpt.trim().to_string())
+                .filter(|excerpt| !excerpt.is_empty())
+                .collect(),
+        })
+        .collect()
+}
+
+/// One call for every query, which is Parallel's own shape — Exa needs one
+/// round trip per query, so the batched path pays N of them.
+///
+/// `objective` is the same `goal` the filter pass uses. Parallel ranks against
+/// it server-side, so on this provider the goal is doing work before the
+/// results ever reach us, rather than only after.
+async fn search_parallel_hits(
+    queries: &[String],
+    max_results: usize,
+    goal: Option<&str>,
+    api_key: &str,
+) -> anyhow::Result<Vec<WebSearchHit>> {
+    let client = reqwest::Client::new();
+    let mut body = serde_json::json!({
+        "search_queries": queries,
+        "max_results": max_results,
+        "mode": "advanced",
+    });
+    if let Some(goal) = goal {
+        body["objective"] = serde_json::json!(goal);
+    }
+
+    let response = client
+        .post("https://api.parallel.ai/v1/search")
+        .header("x-api-key", api_key)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .json(&body)
+        .send()
+        .await?;
+
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        return Err(anyhow::anyhow!(
+            "Parallel search returned HTTP {}: {}",
+            status.as_u16(),
+            body
+        ));
+    }
+
+    Ok(parallel_hits_from(response.json().await?))
+}
+
+#[cfg(test)]
+mod parallel_tests {
+    use super::*;
+
+    #[test]
+    fn a_result_maps_onto_the_shape_every_provider_shares() {
+        let json = r#"{"results":[
+            {"url":"https://ti.com/lit/ds/ucc28251.pdf",
+             "title":"UCC28251 data sheet",
+             "publish_date":"2026-02-11",
+             "excerpts":["Phase shifted full bridge","  ","Soft start"]}
+        ]}"#;
+        let hits = parallel_hits_from(serde_json::from_str(json).unwrap());
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "UCC28251 data sheet");
+        assert_eq!(hits[0].published.as_deref(), Some("2026-02-11"));
+        assert_eq!(
+            hits[0].highlights,
+            vec!["Phase shifted full bridge", "Soft start"],
+            "a whitespace-only excerpt is not an excerpt"
+        );
+    }
+
+    #[test]
+    fn a_result_without_a_title_falls_back_to_the_host() {
+        // Same degradation Exa already had. Whoever reads the list should be
+        // able to tell whose page it is even when the title is missing.
+        let json = r#"{"results":[{"url":"https://renesas.com/en/products/isl68137"}]}"#;
+        let hits = parallel_hits_from(serde_json::from_str(json).unwrap());
+        assert_eq!(hits[0].title, "renesas.com");
+        assert!(hits[0].highlights.is_empty());
+        assert_eq!(hits[0].published, None);
+    }
+
+    #[test]
+    fn an_empty_answer_is_not_an_error() {
+        // Nothing found and something broke are different outcomes; only the
+        // second should reach the model as a failure.
+        let hits = parallel_hits_from(serde_json::from_str(r#"{"results":[]}"#).unwrap());
+        assert!(hits.is_empty());
+    }
+}
+
+// =============================================================================
 // Exa REST API helpers
 // =============================================================================
 
@@ -403,21 +550,7 @@ async fn search_exa_rest_hits(
         .results
         .into_iter()
         .map(|result| WebSearchHit {
-            title: result
-                .title
-                .map(|title| title.trim().to_string())
-                .filter(|title| !title.is_empty() && title != "(No title)")
-                .unwrap_or_else(|| {
-                    result
-                        .url
-                        .split("://")
-                        .nth(1)
-                        .unwrap_or(&result.url)
-                        .split('/')
-                        .next()
-                        .unwrap_or("(No title)")
-                        .to_string()
-                }),
+            title: title_or_host(result.title, &result.url),
             url: result.url,
             published: result
                 .published_date
@@ -1188,19 +1321,27 @@ pub async fn web_search(
     // Run each query, merge in order. Dedupe by URL only on the batched path —
     // the legacy single-query path stays byte-identical.
     let mut merged: Vec<WebSearchHit> = Vec::new();
-    for query in &queries {
-        let hits = match provider {
-            SearchProvider::Exa => search_exa_rest_hits(query, max_results, api_key).await?,
-            // Unreachable until config can name them, which is why this says so
-            // rather than silently returning nothing.
-            SearchProvider::Parallel | SearchProvider::Tavily => {
-                return Err(anyhow::anyhow!(
-                    "search provider '{}' has no adapter yet",
-                    provider.id()
-                ))
+    match provider {
+        SearchProvider::Exa => {
+            // Exa takes one query per request, so a batch costs N round trips.
+            for query in &queries {
+                let hits = search_exa_rest_hits(query, max_results, api_key).await?;
+                extend_merged(batched, &mut merged, hits);
             }
-        };
-        extend_merged(batched, &mut merged, hits);
+        }
+        SearchProvider::Parallel => {
+            let hits =
+                search_parallel_hits(&queries, max_results, goal.as_deref(), api_key).await?;
+            extend_merged(batched, &mut merged, hits);
+        }
+        // Unreachable until config can name it, which is why this says so
+        // rather than silently returning nothing.
+        SearchProvider::Tavily => {
+            return Err(anyhow::anyhow!(
+                "search provider '{}' has no adapter yet",
+                provider.id()
+            ))
+        }
     }
 
     // Zone A filter pass: helper call when enabled and the merged set is big
