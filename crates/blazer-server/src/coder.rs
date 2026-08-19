@@ -470,7 +470,7 @@ async fn run_coder_job_pipeline(
         .with_ask_user_tool_enabled(true)
         .use_builtin_agent("build")
         .session_id(session_id.clone())
-        .exa_api_key(state.backend.resolve_exa_api_key(&state.config.tools))
+        .search_keys(state.backend.resolve_search_keys(&state.config.tools))
         .with_hook(Arc::new(WorkspaceChangeHook::new(
             session_store_dir,
             session_id.clone(),

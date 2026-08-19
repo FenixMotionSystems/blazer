@@ -1280,6 +1280,22 @@ impl BackendManager {
         crate::config::pick_exa_key(stored, tools)
     }
 
+    /// The search providers this server can use, in the order to spend them.
+    ///
+    /// One link today. The point of returning a chain rather than a key is that
+    /// adding Parallel or Tavily becomes a line here instead of a change at
+    /// every call site.
+    pub fn resolve_search_keys(
+        &self,
+        tools: &crate::config::ToolsConfig,
+    ) -> blazer_core::tools::web::SearchKeys {
+        let mut keys = blazer_core::tools::web::SearchKeys::new();
+        if let Some(exa) = self.resolve_exa_api_key(tools) {
+            keys = keys.with(blazer_core::tools::web::SearchProvider::Exa, &exa);
+        }
+        keys
+    }
+
     /// True when web search has a usable Exa key for this server.
     pub fn exa_api_key_configured(&self, tools: &crate::config::ToolsConfig) -> bool {
         self.resolve_exa_api_key(tools).is_some()

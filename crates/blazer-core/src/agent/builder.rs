@@ -57,7 +57,7 @@ pub struct AgentBuilder {
     provider_id: Option<String>,
     native_vision_supported: Option<bool>,
     user_generation: Option<UserAgentGenerationConfig>,
-    exa_api_key: Option<String>,
+    search_keys: crate::tools::web::SearchKeys,
     server_tool_base_url: Option<String>,
     knowledge_search: Option<Arc<dyn crate::KnowledgeSearch>>,
     project_slug: Option<String>,
@@ -100,7 +100,7 @@ impl AgentBuilder {
             provider_id: None,
             native_vision_supported: None,
             user_generation: None,
-            exa_api_key: None,
+            search_keys: crate::tools::web::SearchKeys::new(),
             server_tool_base_url: None,
             knowledge_search: None,
             project_slug: None,
@@ -290,8 +290,9 @@ impl AgentBuilder {
         self
     }
 
-    pub fn exa_api_key(mut self, key: Option<String>) -> Self {
-        self.exa_api_key = key;
+    /// The search providers this agent may use, in the order to spend them.
+    pub fn search_keys(mut self, keys: crate::tools::web::SearchKeys) -> Self {
+        self.search_keys = keys;
         self
     }
 
@@ -480,7 +481,7 @@ impl AgentBuilder {
             provider_id,
             native_vision_supported,
             user_generation,
-            exa_api_key,
+            search_keys,
             server_tool_base_url,
             knowledge_search,
             project_slug,
@@ -824,7 +825,7 @@ impl AgentBuilder {
                     image_analysis_runtime,
                 );
                 te.injection_tx = Some(tool_tx);
-                te.set_exa_api_key(exa_api_key);
+                te.set_search_keys(search_keys);
                 te.set_claude_code_skills(claude_code_skills_enabled);
                 te.set_builtin_customize_skill(builtin_customize_skill);
                 te.set_server_tool_base_url(server_tool_base_url);

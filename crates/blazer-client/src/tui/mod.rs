@@ -601,7 +601,10 @@ impl App {
         app.load_permissions();
         load_dotenv_for_path(None);
         if let Some(key) = std::env::var("EXA_API_KEY").ok() {
-            app.tool_executor.set_exa_api_key(Some(key));
+            app.tool_executor.set_search_keys(
+                blazer_core::tools::web::SearchKeys::new()
+                    .with(blazer_core::tools::web::SearchProvider::Exa, &key),
+            );
         }
         // Sessions are only loaded explicitly (--resume flag or session picker).
         // Silently auto-loading the last session causes the LLM to start fresh
@@ -1258,15 +1261,21 @@ impl App {
         // (CompactionConfig at 90%) fires near the actual limit — not at 70% of the
         // tiny 8192 default, which made it compact (and error) at ~12k tokens.
         let agent_context_window = self.resolved_max_context_tokens();
-        let exa_api_key = {
+        let search_keys = {
             let namespace = Self::current_client_connection()
                 .ok()
                 .and_then(|connection| connection.auth_namespace)
                 .unwrap_or_else(|| "tui".to_string());
             let namespaces = blazer_common::auth_lookup_namespaces(Some(namespace.as_str()));
-            blazer_common::resolve_provider_api_key(&namespaces, blazer_common::EXA_PROVIDER_ID)
-                .or_else(|| std::env::var("EXA_API_KEY").ok())
-                .filter(|v| !v.trim().is_empty())
+            let exa =
+                blazer_common::resolve_provider_api_key(&namespaces, blazer_common::EXA_PROVIDER_ID)
+                    .or_else(|| std::env::var("EXA_API_KEY").ok())
+                    .filter(|v| !v.trim().is_empty());
+            let mut keys = blazer_core::tools::web::SearchKeys::new();
+            if let Some(exa) = exa {
+                keys = keys.with(blazer_core::tools::web::SearchProvider::Exa, &exa);
+            }
+            keys
         };
         let mut builder = AgentBuilder::new()
             .main_provider(provider)
@@ -1275,7 +1284,7 @@ impl App {
             .host_capabilities_manifest(local_host_manifest)
             .session_id(session_id.clone())
             .durable_event_root_opt(self.mailbox_hub.as_ref().map(|hub| hub.runtime_root()))
-            .exa_api_key(exa_api_key)
+            .search_keys(search_keys)
             .model_name(llm.model.clone())
             // Direct mode: tell the agent which provider it is on, and give it
             // every provider this host has configured. Without the first, a

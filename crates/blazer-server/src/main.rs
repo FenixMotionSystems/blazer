@@ -2947,7 +2947,7 @@ async fn handle_client_message(
                 .system_prompt(system_prompt)
                 .session_id(session_id.clone())
                 .with_ask_user_tool_enabled(true)
-                .exa_api_key(state.backend.resolve_exa_api_key(&state.config.tools))
+                .search_keys(state.backend.resolve_search_keys(&state.config.tools))
                 .injection_receiver(injection_rx)
                 .injection_sender(injection_tx.clone())
                 .host_message_receiver(host_rx)

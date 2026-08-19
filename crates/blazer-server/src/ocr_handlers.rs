@@ -1216,7 +1216,7 @@ pub(crate) async fn remote_tool_execute_handler(
     }
 
     let executor = blazer_core::ToolExecutor::new(state.config.agent.tool_timeout_seconds);
-    executor.set_exa_api_key(state.backend.resolve_exa_api_key(&state.config.tools));
+    executor.set_search_keys(state.backend.resolve_search_keys(&state.config.tools));
 
     // Deep Research run context: the manifest's run id resolved against the
     // session's research dir. Valid only when the run dir exists (created at

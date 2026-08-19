@@ -462,7 +462,7 @@ mod highlight_budget_tests {
         // A highlight exists to decide whether the page is worth fetching. The
         // fetch tool is what reads it.
         let long = "dato ".repeat(4000);
-        let rendered = render_search_output(&["q".to_string()], &[hit_with(&long)]);
+        let rendered = render_search_output(SearchProvider::Exa, &["q".to_string()], &[hit_with(&long)]);
         assert!(
             rendered.chars().count() < 1_200,
             "one hit should not cost thousands of tokens: {} chars",
@@ -482,7 +482,7 @@ mod highlight_budget_tests {
         // So: everything stays listed, the snippets are rationed.
         let long = "dato ".repeat(200);
         let hits: Vec<_> = (0..24).map(|_| hit_with(&long)).collect();
-        let rendered = render_search_output(&["q".to_string()], &hits);
+        let rendered = render_search_output(SearchProvider::Exa, &["q".to_string()], &hits);
         assert_eq!(
             rendered.matches("URL: https://u").count(),
             24,
@@ -499,7 +499,7 @@ mod highlight_budget_tests {
 
     #[test]
     fn a_short_highlight_is_left_exactly_as_it_came() {
-        let rendered = render_search_output(&["q".to_string()], &[hit_with("corto y útil")]);
+        let rendered = render_search_output(SearchProvider::Exa, &["q".to_string()], &[hit_with("corto y útil")]);
         assert!(rendered.contains("corto y útil"));
         assert!(!rendered.contains('…'));
     }
@@ -508,11 +508,12 @@ mod highlight_budget_tests {
 /// Render merged hits into the web_search output. `notes[i]` is the filter
 /// pass's relevance line for hit `i`, if any.
 fn render_search_output(
+    provider: SearchProvider,
     queries: &[String],
     hits: &[(WebSearchHit, Option<String>)],
 ) -> String {
     let mut output = String::new();
-    output.push_str("# WebSearch\n- Provider: exa\n");
+    output.push_str(&format!("# WebSearch\n- Provider: {}\n", provider.id()));
     for query in queries {
         output.push_str(&format!("- Query: {}\n", query));
     }
@@ -1155,7 +1156,7 @@ pub async fn web_fetch(
 
 pub async fn web_search(
     args: &Value,
-    exa_key: Option<&str>,
+    keys: &SearchKeys,
     filter: Option<(&WebSearchFilterConfig, Option<&dyn WebSearchFilterCall>)>,
 ) -> anyhow::Result<String> {
     let queries = parse_search_queries(args)?;
@@ -1175,18 +1176,30 @@ pub async fn web_search(
         .map(str::trim)
         .filter(|value| !value.is_empty());
 
-    if exa_key.is_none() {
+    // The head of the chain. Falling through to the next one when an allowance
+    // runs out is the next commit; this one only stops assuming there is
+    // exactly one provider and that it is Exa.
+    let Some((provider, api_key)) = keys.chain().next() else {
         return Err(anyhow::anyhow!(
-            "WebSearch requires exa_api_key — add it to [tools] in config"
+            "WebSearch needs a search provider key — add one under [tools] in config"
         ));
-    }
-    let api_key = exa_key.unwrap();
+    };
 
     // Run each query, merge in order. Dedupe by URL only on the batched path —
     // the legacy single-query path stays byte-identical.
     let mut merged: Vec<WebSearchHit> = Vec::new();
     for query in &queries {
-        let hits = search_exa_rest_hits(query, max_results, api_key).await?;
+        let hits = match provider {
+            SearchProvider::Exa => search_exa_rest_hits(query, max_results, api_key).await?,
+            // Unreachable until config can name them, which is why this says so
+            // rather than silently returning nothing.
+            SearchProvider::Parallel | SearchProvider::Tavily => {
+                return Err(anyhow::anyhow!(
+                    "search provider '{}' has no adapter yet",
+                    provider.id()
+                ))
+            }
+        };
         extend_merged(batched, &mut merged, hits);
     }
 
@@ -1204,7 +1217,7 @@ pub async fn web_search(
             .collect(),
     };
 
-    Ok(render_search_output(&queries, &chosen))
+    Ok(render_search_output(provider, &queries, &chosen))
 }
 
 #[cfg(test)]
@@ -1385,7 +1398,7 @@ mod tests {
             None,
         )];
         assert_eq!(
-            render_search_output(&["q".to_string()], &hits),
+            render_search_output(SearchProvider::Exa, &["q".to_string()], &hits),
             "# WebSearch\n- Provider: exa\n- Query: q\n\n1. T\n   URL: https://u\n\n"
         );
     }
@@ -1393,14 +1406,14 @@ mod tests {
     #[test]
     fn render_empty_single_query_keeps_coaching_string() {
         assert_eq!(
-            render_search_output(&["q".to_string()], &[]),
+            render_search_output(SearchProvider::Exa, &["q".to_string()], &[]),
             "# WebSearch\n- Provider: exa\n- Query: q\n\nNo search results found."
         );
     }
 
     #[test]
     fn render_empty_batched_coaches_broader_query() {
-        let out = render_search_output(&["q1".to_string(), "q2".to_string()], &[]);
+        let out = render_search_output(SearchProvider::Exa, &["q1".to_string(), "q2".to_string()], &[]);
         assert!(out.contains("Try broader queries"), "{out}");
     }
 

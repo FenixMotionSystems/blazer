@@ -146,7 +146,7 @@ pub struct ToolExecutor {
     pub injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     #[allow(dead_code)]
     persistent_shell: Mutex<Option<PersistentShell>>,
-    exa_api_key: std::sync::Mutex<Option<String>>,
+    search_keys: std::sync::Mutex<web::SearchKeys>,
     server_tool_base_url: std::sync::Mutex<Option<String>>,
     /// Zone A `web_fetch` spill mode (`[tools.web] fetch_mode`). Context = legacy.
     web_fetch_mode: std::sync::Mutex<web::WebFetchMode>,
@@ -558,7 +558,7 @@ impl ToolExecutor {
             builtin_customize_skill: false,
             injection_tx: None,
             persistent_shell: Mutex::new(None),
-            exa_api_key: std::sync::Mutex::new(None),
+            search_keys: std::sync::Mutex::new(web::SearchKeys::new()),
             server_tool_base_url: std::sync::Mutex::new(None),
             web_fetch_mode: std::sync::Mutex::new(web::WebFetchMode::Context),
             web_fetch_dir: std::sync::Mutex::new(None),
@@ -583,7 +583,7 @@ impl ToolExecutor {
             builtin_customize_skill: false,
             injection_tx: None,
             persistent_shell: Mutex::new(None),
-            exa_api_key: std::sync::Mutex::new(None),
+            search_keys: std::sync::Mutex::new(web::SearchKeys::new()),
             server_tool_base_url: std::sync::Mutex::new(None),
             web_fetch_mode: std::sync::Mutex::new(web::WebFetchMode::Context),
             web_fetch_dir: std::sync::Mutex::new(None),
@@ -611,8 +611,8 @@ impl ToolExecutor {
             .unwrap_or(true)
     }
 
-    pub fn set_exa_api_key(&self, key: Option<String>) {
-        *self.exa_api_key.lock().unwrap() = key;
+    pub fn set_search_keys(&self, keys: web::SearchKeys) {
+        *self.search_keys.lock().unwrap() = keys;
     }
 
     /// Zone A: set the web_fetch spill mode (`[tools.web] fetch_mode`).
@@ -1025,7 +1025,14 @@ impl ToolExecutor {
                 if remote_url.is_some() {
                     self.execute_server_side_via_remote(&tool, &args).await
                 } else if self.outbound_api_allowed() {
-                    let key = self.exa_api_key.lock().unwrap().clone();
+                    // Exa by name, not the head of the chain: this is Exa's
+                    // /contents endpoint, not a search.
+                    let key = self
+                        .search_keys
+                        .lock()
+                        .unwrap()
+                        .key_for(web::SearchProvider::Exa)
+                        .map(str::to_string);
                     let mode = *self.web_fetch_mode.lock().unwrap();
                     // Direct mode default: ~/.blazer/tmp/web_fetch/ (covered by
                     // the existing 7-day cleanup_old_tmp_files sweep); the host
@@ -1053,12 +1060,12 @@ impl ToolExecutor {
                 if remote_url.is_some() {
                     self.execute_server_side_via_remote(&tool, &args).await
                 } else if self.outbound_api_allowed() {
-                    let key = self.exa_api_key.lock().unwrap().clone();
+                    let keys = self.search_keys.lock().unwrap().clone();
                     let filter = self.web_search_filter.lock().unwrap().clone();
                     let filter_ref = filter
                         .as_ref()
                         .map(|(config, call)| (config, call.as_deref()));
-                    web::web_search(&args, key.as_deref(), filter_ref).await
+                    web::web_search(&args, &keys, filter_ref).await
                 } else {
                     Err(anyhow::anyhow!(
                         "WebSearch is disabled in this runtime because outbound API/network tools are not allowed"
