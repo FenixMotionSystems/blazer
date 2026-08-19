@@ -75,7 +75,7 @@ use auth_handlers::{
 };
 use backend::BackendManager;
 use backend_handlers::{
-    add_provider_handler, backend_complete_handler, backend_handler, backend_title_handler, capabilities_handler, delete_exa_key_handler, diagnostics_handler, get_exa_key_handler,
+    add_provider_handler, backend_complete_handler, backend_handler, backend_title_handler, capabilities_handler, delete_exa_key_handler, delete_search_key_handler, diagnostics_handler, get_exa_key_handler, get_search_keys_handler, set_search_key_handler,
     health_handler, provider_catalog_handler, provider_models_handler, refresh_models_handler,
     remove_model_handler, remove_provider_handler, research_settings_get_handler,
     research_settings_update_handler, select_backend_handler, set_exa_key_handler,
@@ -1076,6 +1076,14 @@ async fn main() -> Result<()> {
         )
         .route("/api/backend/valid-efforts", get(valid_efforts_handler))
         .route("/api/providers/{id}/models", get(provider_models_handler))
+        .route(
+            "/api/tools/search-keys",
+            get(get_search_keys_handler),
+        )
+        .route(
+            "/api/tools/search-key/{provider}",
+            axum::routing::put(set_search_key_handler).delete(delete_search_key_handler),
+        )
         .route(
             "/api/tools/exa-key",
             get(get_exa_key_handler)

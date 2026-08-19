@@ -783,6 +783,58 @@ pub(crate) async fn valid_efforts_handler(
     }))
 }
 
+/// Every provider in the chain, in the order they will be spent, and whether
+/// each one has a key. The order is part of the answer: it is what tells the
+/// user which allowance is being used first.
+pub(crate) async fn get_search_keys_handler(
+    State(state): State<Arc<AppState>>,
+) -> impl IntoResponse {
+    let providers: Vec<_> = state
+        .config
+        .tools
+        .search_order()
+        .into_iter()
+        .map(|provider| {
+            serde_json::json!({
+                "id": provider.id(),
+                "configured": state.backend.search_key_configured(&state.config.tools, provider),
+            })
+        })
+        .collect();
+    axum::Json(serde_json::json!({ "providers": providers }))
+}
+
+pub(crate) async fn set_search_key_handler(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(provider): axum::extract::Path<String>,
+    Json(request): Json<SetExaKeyRequest>,
+) -> impl IntoResponse {
+    let Some(provider) = blazer_core::tools::web::SearchProvider::parse(&provider) else {
+        return axum::Json(serde_json::json!({ "error": "unknown search provider" }));
+    };
+    let key = request.api_key.trim();
+    if key.is_empty() {
+        return axum::Json(serde_json::json!({ "error": "apiKey is required" }));
+    }
+    match state.backend.set_search_api_key(provider, key) {
+        Ok(()) => axum::Json(serde_json::json!({ "configured": true })),
+        Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
+pub(crate) async fn delete_search_key_handler(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(provider): axum::extract::Path<String>,
+) -> impl IntoResponse {
+    let Some(provider) = blazer_core::tools::web::SearchProvider::parse(&provider) else {
+        return axum::Json(serde_json::json!({ "error": "unknown search provider" }));
+    };
+    match state.backend.clear_search_api_key(provider) {
+        Ok(()) => axum::Json(serde_json::json!({ "configured": false })),
+        Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
 pub(crate) async fn get_exa_key_handler(State(state): State<Arc<AppState>>) -> impl IntoResponse {
     axum::Json(serde_json::json!({
         "configured": state.backend.exa_api_key_configured(&state.config.tools),

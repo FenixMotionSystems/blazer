@@ -1311,6 +1311,37 @@ impl BackendManager {
     }
 
     /// Persist a runtime Exa key into the primary auth namespace.
+    /// True when this provider has a usable key from either layer.
+    pub fn search_key_configured(
+        &self,
+        tools: &crate::config::ToolsConfig,
+        provider: blazer_core::tools::web::SearchProvider,
+    ) -> bool {
+        resolve_provider_api_key(&self.auth_namespaces, provider.id())
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| tools.configured_search_key(provider))
+            .is_some()
+    }
+
+    /// Store a key pasted at runtime. Keyed by provider id, the same string the
+    /// chain resolves with.
+    pub fn set_search_api_key(
+        &self,
+        provider: blazer_core::tools::web::SearchProvider,
+        key: &str,
+    ) -> anyhow::Result<()> {
+        store_provider_api_key(&self.auth_primary_namespace, provider.id(), key)?;
+        Ok(())
+    }
+
+    pub fn clear_search_api_key(
+        &self,
+        provider: blazer_core::tools::web::SearchProvider,
+    ) -> anyhow::Result<()> {
+        remove_provider_credential(&self.auth_primary_namespace, provider.id())?;
+        Ok(())
+    }
+
     pub fn set_exa_api_key(&self, key: &str) -> anyhow::Result<()> {
         store_provider_api_key(
             &self.auth_primary_namespace,

@@ -42,49 +42,60 @@
     if (isServerMode) loadDiagnostics();
   });
 
-  let exaKey = $state('');
-  let exaConfigured = $state(false);
-  let exaSaving = $state(false);
+  /** The chain, in the order the server will spend it. The order is part of
+   *  the answer, not decoration: it is what says which free allowance goes
+   *  first and which is held in reserve. */
+  let searchProviders = $state<{ id: string; configured: boolean }[]>([]);
+  let keyDrafts = $state<Record<string, string>>({});
+  let savingProvider = $state<string | null>(null);
 
-  async function loadExaStatus() {
+  const KEY_HINTS: Record<string, string> = {
+    exa: 'exa-…',
+    parallel: 'parallel-…',
+    tavily: 'tvly-…',
+  };
+
+  async function loadSearchProviders() {
     const base = effectiveServerUrl();
     if (!base) return;
     try {
-      const res = await serverFetch(`${base}/api/tools/exa-key`);
-      if (res.ok) exaConfigured = (await res.json()).configured ?? false;
+      const res = await serverFetch(`${base}/api/tools/search-keys`);
+      if (res.ok) searchProviders = (await res.json()).providers ?? [];
     } catch { /* ignore */ }
   }
 
-  async function saveExaKey() {
-    if (!exaKey.trim()) return;
+  async function saveSearchKey(id: string) {
+    const draft = (keyDrafts[id] ?? '').trim();
     const base = effectiveServerUrl();
-    if (!base) return;
-    exaSaving = true;
+    if (!draft || !base) return;
+    savingProvider = id;
     try {
-      const res = await serverFetch(`${base}/api/tools/exa-key`, {
+      const res = await serverFetch(`${base}/api/tools/search-key/${id}`, {
         method: 'PUT',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ apiKey: exaKey.trim() }),
+        body: JSON.stringify({ apiKey: draft }),
       });
       const body = await res.json();
-      exaConfigured = body.configured ?? false;
-      exaKey = '';
+      if (!body.error) {
+        keyDrafts[id] = '';
+        await loadSearchProviders();
+      }
     } finally {
-      exaSaving = false;
+      savingProvider = null;
     }
   }
 
-  async function clearExaKey() {
+  async function clearSearchKey(id: string) {
     const base = effectiveServerUrl();
     if (!base) return;
     try {
-      const res = await serverFetch(`${base}/api/tools/exa-key`, { method: 'DELETE' });
-      if (res.ok) exaConfigured = (await res.json()).configured ?? false;
+      const res = await serverFetch(`${base}/api/tools/search-key/${id}`, { method: 'DELETE' });
+      if (res.ok) await loadSearchProviders();
     } catch { /* ignore */ }
   }
 
   $effect(() => {
-    if (isServerMode) loadExaStatus();
+    if (isServerMode) loadSearchProviders();
   });
 </script>
 
@@ -141,40 +152,43 @@
   <section class="card">
     <div class="card-label">{copy.webSearchCap}</div>
     <p class="hint-box" style="margin:0">
-      {copy.exaHint}
+      {copy.searchChainHint}
     </p>
-    <div class="field">
-      <label class="flabel" for="exa-api-key">{copy.apiKeyLabel}</label>
-      <div class="input-row">
-        <input
-          id="exa-api-key"
-          class="finput"
-          type="password"
-          bind:value={exaKey}
-          placeholder="exa-…"
-        />
-        <button
-          class="test-btn"
-          onclick={saveExaKey}
-          disabled={exaSaving || !exaKey.trim()}
-        >
-          {exaSaving ? '…' : copy.save}
-        </button>
-        <button
-          class="btn-danger"
-          type="button"
-          onclick={clearExaKey}
-          disabled={!exaConfigured}
-        >
-          {copy.clear}
-        </button>
+    {#each searchProviders as provider, index (provider.id)}
+      <div class="field">
+        <label class="flabel" for="search-key-{provider.id}">
+          <span class="chain-pos">{index + 1}</span>
+          {provider.id}
+        </label>
+        <div class="input-row">
+          <input
+            id="search-key-{provider.id}"
+            class="finput"
+            type="password"
+            bind:value={keyDrafts[provider.id]}
+            placeholder={KEY_HINTS[provider.id] ?? '…'}
+          />
+          <button
+            class="test-btn"
+            onclick={() => saveSearchKey(provider.id)}
+            disabled={savingProvider === provider.id || !(keyDrafts[provider.id] ?? '').trim()}
+          >
+            {savingProvider === provider.id ? '…' : copy.save}
+          </button>
+          <button
+            class="btn-danger"
+            type="button"
+            onclick={() => clearSearchKey(provider.id)}
+            disabled={!provider.configured}
+          >
+            {copy.clear}
+          </button>
+        </div>
+        <div class="conn-status" class:s-ok={provider.configured} class:s-err={!provider.configured}>
+          {provider.configured ? copy.configured : copy.notConfigured}
+        </div>
       </div>
-    </div>
-    <div class="conn-status" class:s-ok={exaConfigured} class:s-err={!exaConfigured}>
-      {exaConfigured
-        ? copy.configured
-        : copy.notConfigured}
-    </div>
+    {/each}
   </section>
 {/if}
 
@@ -220,4 +234,18 @@
   .wl.bad .wl-detail { color: var(--red); }
 
   .wl > * { min-width: 0; }
+  .chain-pos {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 18px;
+    height: 18px;
+    margin-right: 6px;
+    border-radius: 50%;
+    background: var(--surface-2);
+    color: var(--text-3);
+    font-size: 10px;
+    font-weight: 700;
+  }
+  .field .input-row > * { min-width: 0; }
 </style>
