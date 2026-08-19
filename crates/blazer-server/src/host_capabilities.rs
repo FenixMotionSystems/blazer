@@ -370,12 +370,43 @@ fn tool_profiles_json(is_local: bool) -> Value {
     })
 }
 
+/// Which project this turn's memory belongs to.
+///
+/// The client's answer wins over the disk lookup, and that order is the whole
+/// point: an ephemeral session is deliberately kept out of the session index,
+/// so the lookup returns nothing for it — but being unsaved is not the same as
+/// being outside the project. Trusting the disk first meant a temporary chat
+/// opened inside a project was handed the generic workspace memory and then
+/// told the user, with confidence, that it had nothing saved.
+///
+/// Local clients (TUI, FenixPad) get `None` regardless: they work in a real
+/// directory on the user's machine, not in a server-side project tree.
+fn resolve_project_scope(
+    is_local: bool,
+    from_client: Option<&str>,
+    from_index: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    if is_local {
+        return None;
+    }
+    from_client
+        .map(str::trim)
+        .filter(|slug| !slug.is_empty())
+        .map(str::to_string)
+        .or_else(from_index)
+}
+
 pub fn build_host_capabilities_manifest(
     config: &Config,
     routes: &BackendRouteHandles,
     surface: ClientSurface,
     workload: PromptWorkload,
     session_id: Option<&str>,
+    // The project this turn belongs to, straight from the client. Takes
+    // precedence over looking the session up on disk, because an ephemeral
+    // session is deliberately absent from the index — and being unsaved is not
+    // the same as being outside the project.
+    project_scope_override: Option<&str>,
     runner: Option<(&str, &str)>,
     // The workspace's living skill doc (`WORKSPACE.md`), if any — injected so the
     // agent reads "how to use this, what's here, known issues" before acting.
@@ -411,11 +442,9 @@ pub fn build_host_capabilities_manifest(
             .join(&storage_root_raw)
     };
     let is_local = is_local_client(surface);
-    let session_project_scope = if is_local {
-        None
-    } else {
+    let session_project_scope = resolve_project_scope(is_local, project_scope_override, || {
         session_id.and_then(|sid| crate::runner::project_scope_for_session(config, sid))
-    };
+    });
     let project_root = session_project_scope
         .as_deref()
         .map(|slug| storage_root.join("projects").join(slug))
@@ -1171,6 +1200,50 @@ mod tests {
     /// Stated as "these must be absent" rather than as the exact list, so
     /// adding a harmless tool does not fail the test while adding a dangerous
     /// one does.
+    #[test]
+    fn the_client_answer_beats_the_disk_lookup() {
+        // The bug this closes: a temporary chat inside a project. It is kept
+        // out of the session index on purpose, so the lookup finds nothing —
+        // and the agent was handed generic workspace memory and reported the
+        // project's own notes as "nothing saved".
+        assert_eq!(
+            resolve_project_scope(false, Some("power-amp-1-5kw"), || None),
+            Some("power-amp-1-5kw".to_string())
+        );
+    }
+
+    #[test]
+    fn without_a_client_answer_the_disk_still_decides() {
+        // Reconnects and replays arrive with no per-turn project; those sessions
+        // are in the index and must keep resolving as they always did.
+        assert_eq!(
+            resolve_project_scope(false, None, || Some("zorro".to_string())),
+            Some("zorro".to_string())
+        );
+        assert_eq!(resolve_project_scope(false, None, || None), None);
+    }
+
+    #[test]
+    fn a_blank_slug_is_not_an_answer() {
+        // An empty string means "global chat", not "a project named nothing",
+        // and must not shadow a real binding on disk.
+        assert_eq!(
+            resolve_project_scope(false, Some("   "), || Some("zorro".to_string())),
+            Some("zorro".to_string())
+        );
+    }
+
+    #[test]
+    fn a_local_client_never_gets_a_server_project() {
+        // The TUI works in a real directory on the user's machine; handing it a
+        // server-side project tree would point its memory somewhere that does
+        // not exist for it.
+        assert_eq!(
+            resolve_project_scope(true, Some("power-amp-1-5kw"), || Some("zorro".into())),
+            None
+        );
+    }
+
     #[test]
     fn web_chat_is_never_handed_a_tool_that_reaches_past_the_sandbox() {
         // Asked for with everything the server could possibly offer.

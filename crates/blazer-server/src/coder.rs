@@ -421,6 +421,9 @@ async fn run_coder_job_pipeline(
         surface,
         workload,
         Some(&session_id),
+        // Coder jobs carry no per-turn project from a client; the session
+        // lookup is the only source here.
+        None,
         // Runner-backed: the agent's shell runs in the sidecar's bwrap jail, and
         // the workspace paths resolve to the shared volume (set by the manifest).
         Some((base_url.as_str(), ws_id.as_str())),

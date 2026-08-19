@@ -2903,6 +2903,11 @@ async fn handle_client_message(
                     resolved_surface,
                     resolved_workload,
                     Some(&session_id),
+                    // The project the client says this turn belongs to. An
+                    // ephemeral session is not in the index, so without this a
+                    // temporary chat inside a project was handed the generic
+                    // workspace memory and told the user it had nothing saved.
+                    valid_existing_project_slug(state, project.as_deref()).as_deref(),
                     runner_workspace
                         .as_ref()
                         .map(|r| (r.base_url.as_str(), r.workspace_id.as_str())),
