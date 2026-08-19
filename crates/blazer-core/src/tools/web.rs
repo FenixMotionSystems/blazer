@@ -155,7 +155,7 @@ async fn send_fetch_request(
 /// The point of the enum is the waterfall: these are all free-tier accounts
 /// with small monthly allowances, so the useful capacity is the SUM of them,
 /// reached by falling through as each one runs dry — not by picking a winner.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum SearchProvider {
     Exa,
     Parallel,
@@ -197,6 +197,113 @@ impl SearchProvider {
 pub enum QuotaWindow {
     Daily,
     Monthly,
+}
+
+impl QuotaWindow {
+    /// How long to wait before asking this provider again.
+    ///
+    /// Deliberately a backoff and not a date. Nobody publishes whether the
+    /// month rolls over on the 1st or on the account's anniversary, so a
+    /// computed "next month" would be a guess that locks out a working
+    /// allowance for weeks. Backing off a few hours stops the hammering — the
+    /// actual goal — and costs at most a handful of failed requests a day,
+    /// which consume no allowance because there is none left to consume.
+    pub fn retry_after(self) -> std::time::Duration {
+        match self {
+            QuotaWindow::Daily => std::time::Duration::from_secs(60 * 60),
+            QuotaWindow::Monthly => std::time::Duration::from_secs(6 * 60 * 60),
+        }
+    }
+}
+
+/// Providers known to be out of allowance, and when to ask again.
+///
+/// Process-wide on purpose: a free tier belongs to the account, not to one
+/// agent. Keeping this per-executor would have every concurrent session
+/// rediscover the same exhaustion, one wasted request each.
+///
+/// In memory only. Persisting it would save exactly one failed request per
+/// restart per provider, which is not worth threading a path through the
+/// process — and the loss is self-correcting either way.
+static EXHAUSTED_UNTIL: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<SearchProvider, std::time::Instant>>,
+> = std::sync::OnceLock::new();
+
+fn exhausted_map(
+) -> &'static std::sync::Mutex<std::collections::HashMap<SearchProvider, std::time::Instant>> {
+    EXHAUSTED_UNTIL.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Take this provider out of the chain until its backoff elapses.
+pub fn mark_exhausted(provider: SearchProvider) {
+    let until = std::time::Instant::now() + provider.quota_window().retry_after();
+    exhausted_map().lock().unwrap().insert(provider, until);
+}
+
+/// True while the provider is still inside its backoff.
+pub fn is_exhausted(provider: SearchProvider) -> bool {
+    let mut map = exhausted_map().lock().unwrap();
+    match map.get(&provider) {
+        Some(until) if *until > std::time::Instant::now() => true,
+        // The window elapsed: forget it rather than leave a stale entry that
+        // would be re-read on every search.
+        Some(_) => {
+            map.remove(&provider);
+            false
+        }
+        None => false,
+    }
+}
+
+/// Mark with an explicit deadline. Tests only: the expiry path cannot be
+/// exercised by waiting six hours.
+#[cfg(test)]
+fn mark_exhausted_until(provider: SearchProvider, until: std::time::Instant) {
+    exhausted_map().lock().unwrap().insert(provider, until);
+}
+
+#[cfg(test)]
+mod exhaustion_tests {
+    use super::*;
+
+    // Each test claims a different provider on purpose: the map is process-wide
+    // and the suite runs in parallel, so sharing one would make these flaky in
+    // a way that looks like a real bug.
+
+    #[test]
+    fn a_spent_provider_leaves_the_chain_without_taking_the_others() {
+        mark_exhausted(SearchProvider::Tavily);
+        assert!(is_exhausted(SearchProvider::Tavily));
+        assert!(
+            !is_exhausted(SearchProvider::Exa),
+            "one spent allowance must not disable the rest of the chain"
+        );
+    }
+
+    #[test]
+    fn a_lapsed_backoff_returns_the_provider_and_forgets_the_entry() {
+        let past = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .expect("a second ago");
+        mark_exhausted_until(SearchProvider::Parallel, past);
+        assert!(!is_exhausted(SearchProvider::Parallel));
+        assert!(
+            !exhausted_map()
+                .lock()
+                .unwrap()
+                .contains_key(&SearchProvider::Parallel),
+            "a lapsed entry is dropped, not re-read on every search"
+        );
+    }
+
+    #[test]
+    fn the_monthly_backoff_is_hours_not_weeks() {
+        // Locking a provider out until a guessed reset date would cost weeks of
+        // a working allowance whenever the guess is wrong.
+        let wait = QuotaWindow::Monthly.retry_after();
+        assert!(wait <= std::time::Duration::from_secs(24 * 60 * 60));
+        assert!(wait >= std::time::Duration::from_secs(60 * 60));
+    }
 }
 
 /// The providers we hold a key for, in the order the waterfall tries them.
@@ -300,6 +407,83 @@ pub enum SearchFailure {
     Exhausted,
     /// A hiccup, a bad key, a bad day. Fall through now, ask again next time.
     Transient,
+}
+
+/// Run every query against one provider and return its merged hits.
+///
+/// Each provider gets the whole batch rather than one query at a time, so the
+/// ones that accept an array (Parallel) can answer in a single round trip while
+/// the ones that do not (Exa, Tavily) loop internally.
+async fn search_one_provider(
+    provider: SearchProvider,
+    api_key: &str,
+    queries: &[String],
+    max_results: usize,
+    goal: Option<&str>,
+    batched: bool,
+) -> std::result::Result<Vec<WebSearchHit>, SearchError> {
+    let mut merged: Vec<WebSearchHit> = Vec::new();
+    match provider {
+        SearchProvider::Exa => {
+            for query in queries {
+                let hits = search_exa_rest_hits(query, max_results, api_key).await?;
+                extend_merged(batched, &mut merged, hits);
+            }
+        }
+        SearchProvider::Parallel => {
+            let hits = search_parallel_hits(queries, max_results, goal, api_key).await?;
+            extend_merged(batched, &mut merged, hits);
+        }
+        SearchProvider::Tavily => {
+            for query in queries {
+                let hits = search_tavily_hits(query, max_results, api_key).await?;
+                extend_merged(batched, &mut merged, hits);
+            }
+        }
+    }
+    Ok(merged)
+}
+
+/// A search that failed, carrying what that means for the rest of the chain.
+#[derive(Debug)]
+pub struct SearchError {
+    pub failure: SearchFailure,
+    pub message: String,
+}
+
+impl std::fmt::Display for SearchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for SearchError {}
+
+impl From<reqwest::Error> for SearchError {
+    /// A network error says nothing about the allowance: DNS, TLS and timeouts
+    /// are all reasons to try again, never reasons to write a provider off.
+    fn from(error: reqwest::Error) -> Self {
+        SearchError {
+            failure: SearchFailure::Transient,
+            message: error.to_string(),
+        }
+    }
+}
+
+/// Turn a non-2xx response into an error that knows whether the allowance is
+/// gone. Shared so every provider reads its own refusal the same way.
+async fn search_error_from(provider: SearchProvider, response: reqwest::Response) -> SearchError {
+    let status = response.status().as_u16();
+    let body = response.text().await.unwrap_or_default();
+    SearchError {
+        failure: classify_search_failure(status, &body),
+        message: format!(
+            "{} search returned HTTP {}: {}",
+            provider.id(),
+            status,
+            body
+        ),
+    }
 }
 
 /// Read a failed response and decide whether this provider is done for the
@@ -468,7 +652,7 @@ async fn search_tavily_hits(
     query: &str,
     max_results: usize,
     api_key: &str,
-) -> anyhow::Result<Vec<WebSearchHit>> {
+) -> std::result::Result<Vec<WebSearchHit>, SearchError> {
     let client = reqwest::Client::new();
     let body = serde_json::json!({
         "query": query,
@@ -484,14 +668,8 @@ async fn search_tavily_hits(
         .send()
         .await?;
 
-    let status = response.status();
-    if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        return Err(anyhow::anyhow!(
-            "Tavily search returned HTTP {}: {}",
-            status.as_u16(),
-            body
-        ));
+    if !response.status().is_success() {
+        return Err(search_error_from(SearchProvider::Tavily, response).await);
     }
 
     Ok(tavily_hits_from(response.json().await?))
@@ -600,7 +778,7 @@ async fn search_parallel_hits(
     max_results: usize,
     goal: Option<&str>,
     api_key: &str,
-) -> anyhow::Result<Vec<WebSearchHit>> {
+) -> std::result::Result<Vec<WebSearchHit>, SearchError> {
     let client = reqwest::Client::new();
     let mut body = serde_json::json!({
         "search_queries": queries,
@@ -619,14 +797,8 @@ async fn search_parallel_hits(
         .send()
         .await?;
 
-    let status = response.status();
-    if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        return Err(anyhow::anyhow!(
-            "Parallel search returned HTTP {}: {}",
-            status.as_u16(),
-            body
-        ));
+    if !response.status().is_success() {
+        return Err(search_error_from(SearchProvider::Parallel, response).await);
     }
 
     Ok(parallel_hits_from(response.json().await?))
@@ -751,7 +923,7 @@ async fn search_exa_rest_hits(
     query: &str,
     max_results: usize,
     api_key: &str,
-) -> anyhow::Result<Vec<WebSearchHit>> {
+) -> std::result::Result<Vec<WebSearchHit>, SearchError> {
     let client = reqwest::Client::new();
     let body = serde_json::json!({
         "query": query,
@@ -770,14 +942,8 @@ async fn search_exa_rest_hits(
         .send()
         .await?;
 
-    let status = response.status();
-    if !status.is_success() {
-        let body = response.text().await.unwrap_or_default();
-        return Err(anyhow::anyhow!(
-            "Exa search returned HTTP {}: {}",
-            status.as_u16(),
-            body
-        ));
+    if !response.status().is_success() {
+        return Err(search_error_from(SearchProvider::Exa, response).await);
     }
 
     let json: ExaSearchResponse = response.json().await?;
@@ -1544,38 +1710,69 @@ pub async fn web_search(
         .map(str::trim)
         .filter(|value| !value.is_empty());
 
-    // The head of the chain. Falling through to the next one when an allowance
-    // runs out is the next commit; this one only stops assuming there is
-    // exactly one provider and that it is Exa.
-    let Some((provider, api_key)) = keys.chain().next() else {
+    if keys.is_empty() {
         return Err(anyhow::anyhow!(
             "WebSearch needs a search provider key — add one under [tools] in config"
         ));
-    };
+    }
 
     // Run each query, merge in order. Dedupe by URL only on the batched path —
     // the legacy single-query path stays byte-identical.
     let mut merged: Vec<WebSearchHit> = Vec::new();
-    match provider {
-        SearchProvider::Exa => {
-            // Exa takes one query per request, so a batch costs N round trips.
-            for query in &queries {
-                let hits = search_exa_rest_hits(query, max_results, api_key).await?;
-                extend_merged(batched, &mut merged, hits);
+    // The waterfall. These are free tiers with small monthly allowances, so the
+    // usable capacity is the sum of them: spend one until it says no, then move
+    // down. A provider inside its backoff is skipped without a request.
+    let mut provider = None;
+    let mut last_error: Option<SearchError> = None;
+    for (candidate, api_key) in keys.chain() {
+        if is_exhausted(candidate) {
+            continue;
+        }
+        match search_one_provider(
+            candidate,
+            api_key,
+            &queries,
+            max_results,
+            goal.as_deref(),
+            batched,
+        )
+        .await
+        {
+            Ok(hits) => {
+                merged = hits;
+                provider = Some(candidate);
+                break;
             }
-        }
-        SearchProvider::Parallel => {
-            let hits =
-                search_parallel_hits(&queries, max_results, goal.as_deref(), api_key).await?;
-            extend_merged(batched, &mut merged, hits);
-        }
-        SearchProvider::Tavily => {
-            for query in &queries {
-                let hits = search_tavily_hits(query, max_results, api_key).await?;
-                extend_merged(batched, &mut merged, hits);
+            Err(error) => {
+                if error.failure == SearchFailure::Exhausted {
+                    tracing::warn!(
+                        provider = candidate.id(),
+                        "search allowance spent; falling through to the next provider"
+                    );
+                    mark_exhausted(candidate);
+                } else {
+                    tracing::warn!(
+                        provider = candidate.id(),
+                        error = %error,
+                        "search failed; trying the next provider"
+                    );
+                }
+                last_error = Some(error);
             }
         }
     }
+
+    let Some(provider) = provider else {
+        // Two different endings, and the model should be able to tell them
+        // apart: everything is spent until the allowances reset, versus
+        // everything is broken right now.
+        return Err(match last_error {
+            Some(error) => anyhow::anyhow!("every search provider failed. Last: {error}"),
+            None => anyhow::anyhow!(
+                "every search provider has spent its allowance; they are retried automatically once it resets"
+            ),
+        });
+    };
 
     // Zone A filter pass: helper call when enabled and the merged set is big
     // enough; deterministic truncation otherwise. Never hard-fails.
