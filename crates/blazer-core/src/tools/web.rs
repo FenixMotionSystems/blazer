@@ -293,6 +293,130 @@ mod search_keys_tests {
     }
 }
 
+/// What a failed search means for the rest of the chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchFailure {
+    /// The month's allowance is gone. Stop asking until the window resets.
+    Exhausted,
+    /// A hiccup, a bad key, a bad day. Fall through now, ask again next time.
+    Transient,
+}
+
+/// Read a failed response and decide whether this provider is done for the
+/// month or just having a moment.
+///
+/// The status code is contract; the body text is not. `402 Payment Required`
+/// means one thing forever, but nothing stops Tavily changing
+/// `"insufficient credits"` to `"credit balance depleted"` without notice — so
+/// the body is a strong hint layered on the code, never the sole evidence.
+///
+/// When it is genuinely unclear, the answer is `Transient`, and the asymmetry
+/// is the whole reason: calling a working provider exhausted costs a month of
+/// its free allowance, while calling an exhausted one transient costs one
+/// failed request that fails again and falls through. Cheap mistake, expensive
+/// mistake — lean towards the cheap one.
+pub fn classify_search_failure(status: u16, body: &str) -> SearchFailure {
+    // Unambiguous: the account cannot pay for this call.
+    if status == 402 {
+        return SearchFailure::Exhausted;
+    }
+    // A rejected key is not an empty wallet. Marking it exhausted would ignore
+    // the provider for a month after the user pastes a working key.
+    if status == 401 || status == 403 {
+        return SearchFailure::Transient;
+    }
+    if status == 429 {
+        let body = body.to_ascii_lowercase();
+        // "Too many per second" and "none left this month" share a status code.
+        let paced = ["rate limit", "too many requests", "per second", "slow down"]
+            .iter()
+            .any(|needle| body.contains(needle));
+        if paced {
+            return SearchFailure::Transient;
+        }
+        let spent = [
+            "quota",
+            "credit",
+            "insufficient",
+            "monthly",
+            "allowance",
+            "usage limit",
+            "plan limit",
+        ]
+        .iter()
+        .any(|needle| body.contains(needle));
+        if spent {
+            return SearchFailure::Exhausted;
+        }
+    }
+    SearchFailure::Transient
+}
+
+#[cfg(test)]
+mod failure_tests {
+    use super::*;
+
+    #[test]
+    fn payment_required_is_the_one_unambiguous_answer() {
+        assert_eq!(
+            classify_search_failure(402, ""),
+            SearchFailure::Exhausted,
+            "402 needs no body to be understood"
+        );
+    }
+
+    #[test]
+    fn a_rejected_key_is_not_an_empty_wallet() {
+        // Marking this exhausted would keep ignoring the provider for a month
+        // after the user pastes a working key.
+        assert_eq!(
+            classify_search_failure(401, "invalid api key"),
+            SearchFailure::Transient
+        );
+        assert_eq!(
+            classify_search_failure(403, "forbidden"),
+            SearchFailure::Transient
+        );
+    }
+
+    #[test]
+    fn a_429_is_read_by_what_it_says() {
+        assert_eq!(
+            classify_search_failure(429, "Rate limit exceeded, retry in 1s"),
+            SearchFailure::Transient,
+            "going too fast is not running out"
+        );
+        assert_eq!(
+            classify_search_failure(429, "Monthly quota exceeded"),
+            SearchFailure::Exhausted
+        );
+        assert_eq!(
+            classify_search_failure(429, "insufficient credits remaining"),
+            SearchFailure::Exhausted
+        );
+    }
+
+    #[test]
+    fn an_unreadable_429_is_treated_as_the_cheap_mistake() {
+        // The expensive mistake is losing a month of a working allowance. The
+        // cheap one is a single request that fails again and falls through.
+        assert_eq!(
+            classify_search_failure(429, "{}"),
+            SearchFailure::Transient
+        );
+        assert_eq!(classify_search_failure(500, "upstream boom"), SearchFailure::Transient);
+        assert_eq!(classify_search_failure(503, ""), SearchFailure::Transient);
+    }
+
+    #[test]
+    fn the_body_is_read_whatever_case_it_arrives_in() {
+        assert_eq!(
+            classify_search_failure(429, "MONTHLY QUOTA EXCEEDED"),
+            SearchFailure::Exhausted
+        );
+    }
+}
+
 // =============================================================================
 // Tavily REST API
 // =============================================================================
