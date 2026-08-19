@@ -147,6 +147,153 @@ async fn send_fetch_request(
 }
 
 // =============================================================================
+// Search providers
+// =============================================================================
+
+/// A search backend we know how to talk to.
+///
+/// The point of the enum is the waterfall: these are all free-tier accounts
+/// with small monthly allowances, so the useful capacity is the SUM of them,
+/// reached by falling through as each one runs dry — not by picking a winner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SearchProvider {
+    Exa,
+    Parallel,
+    Tavily,
+}
+
+impl SearchProvider {
+    pub fn id(self) -> &'static str {
+        match self {
+            SearchProvider::Exa => "exa",
+            SearchProvider::Parallel => "parallel",
+            SearchProvider::Tavily => "tavily",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "exa" => Some(SearchProvider::Exa),
+            "parallel" => Some(SearchProvider::Parallel),
+            "tavily" => Some(SearchProvider::Tavily),
+            _ => None,
+        }
+    }
+
+    /// When an exhausted allowance comes back. Tavily and Parallel reset on a
+    /// calendar month; a single retry window for everyone would be wrong for
+    /// whichever provider it was not written for.
+    pub fn quota_window(self) -> QuotaWindow {
+        match self {
+            SearchProvider::Exa | SearchProvider::Parallel | SearchProvider::Tavily => {
+                QuotaWindow::Monthly
+            }
+        }
+    }
+}
+
+/// How long an exhausted provider stays out of the rotation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuotaWindow {
+    Daily,
+    Monthly,
+}
+
+/// The providers we hold a key for, in the order the waterfall tries them.
+///
+/// Order is the caller's, not ours: which allowance to spend first is a policy
+/// question (biggest free tier? cheapest? best results?) and belongs in config,
+/// not in a match arm here.
+#[derive(Debug, Clone, Default)]
+pub struct SearchKeys {
+    entries: Vec<(SearchProvider, String)>,
+}
+
+impl SearchKeys {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Blank keys are dropped rather than stored: an empty string in a config
+    /// file means "not set", and a provider we cannot authenticate against is
+    /// not a fallback, it is a guaranteed failure one step down the chain.
+    /// A second key for a provider already present replaces the first.
+    pub fn with(mut self, provider: SearchProvider, key: &str) -> Self {
+        let key = key.trim();
+        if key.is_empty() {
+            return self;
+        }
+        self.entries.retain(|(known, _)| *known != provider);
+        self.entries.push((provider, key.to_string()));
+        self
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// The chain, in order.
+    pub fn chain(&self) -> impl Iterator<Item = (SearchProvider, &str)> {
+        self.entries
+            .iter()
+            .map(|(provider, key)| (*provider, key.as_str()))
+    }
+
+    pub fn key_for(&self, provider: SearchProvider) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|(known, _)| *known == provider)
+            .map(|(_, key)| key.as_str())
+    }
+}
+
+#[cfg(test)]
+mod search_keys_tests {
+    use super::*;
+
+    #[test]
+    fn the_chain_keeps_the_order_it_was_given() {
+        // Which allowance to spend first is policy — biggest free tier, or
+        // cheapest, or best results — so the type must not reorder it.
+        let keys = SearchKeys::new()
+            .with(SearchProvider::Parallel, "p")
+            .with(SearchProvider::Exa, "e")
+            .with(SearchProvider::Tavily, "t");
+        let order: Vec<_> = keys.chain().map(|(p, _)| p.id()).collect();
+        assert_eq!(order, vec!["parallel", "exa", "tavily"]);
+    }
+
+    #[test]
+    fn a_blank_key_is_not_a_provider() {
+        // An empty string in a config file means "not set". Keeping it would
+        // put a guaranteed 401 in the middle of the chain.
+        let keys = SearchKeys::new()
+            .with(SearchProvider::Exa, "   ")
+            .with(SearchProvider::Parallel, "p");
+        assert_eq!(keys.chain().count(), 1);
+        assert_eq!(keys.key_for(SearchProvider::Exa), None);
+    }
+
+    #[test]
+    fn the_later_key_for_a_provider_wins() {
+        // The stored runtime key overrides the one from the config file, and
+        // that precedence is expressed by adding it second.
+        let keys = SearchKeys::new()
+            .with(SearchProvider::Exa, "from-config")
+            .with(SearchProvider::Exa, "from-store");
+        assert_eq!(keys.key_for(SearchProvider::Exa), Some("from-store"));
+        assert_eq!(keys.chain().count(), 1);
+    }
+
+    #[test]
+    fn an_unknown_provider_name_is_rejected_not_guessed() {
+        assert_eq!(SearchProvider::parse("Parallel"), Some(SearchProvider::Parallel));
+        assert_eq!(SearchProvider::parse(" tavily "), Some(SearchProvider::Tavily));
+        assert_eq!(SearchProvider::parse("brave"), None);
+    }
+}
+
+// =============================================================================
 // Exa REST API helpers
 // =============================================================================
 
