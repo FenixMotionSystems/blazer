@@ -600,11 +600,21 @@ impl App {
         let mut app = Self::default();
         app.load_permissions();
         load_dotenv_for_path(None);
-        if let Some(key) = std::env::var("EXA_API_KEY").ok() {
-            app.tool_executor.set_search_keys(
-                blazer_core::tools::web::SearchKeys::new()
-                    .with(blazer_core::tools::web::SearchProvider::Exa, &key),
-            );
+        // Startup keys from the environment, in spend order. Reading only
+        // EXA_API_KEY here meant a terminal with PARALLEL_API_KEY exported still
+        // reported "no search provider configured".
+        let mut env_keys = blazer_core::tools::web::SearchKeys::new();
+        for provider in [
+            blazer_core::tools::web::SearchProvider::Parallel,
+            blazer_core::tools::web::SearchProvider::Exa,
+            blazer_core::tools::web::SearchProvider::Tavily,
+        ] {
+            if let Ok(key) = std::env::var(format!("{}_API_KEY", provider.id().to_uppercase())) {
+                env_keys = env_keys.with(provider, &key);
+            }
+        }
+        if !env_keys.is_empty() {
+            app.tool_executor.set_search_keys(env_keys);
         }
         // Sessions are only loaded explicitly (--resume flag or session picker).
         // Silently auto-loading the last session causes the LLM to start fresh
@@ -1261,19 +1271,34 @@ impl App {
         // (CompactionConfig at 90%) fires near the actual limit — not at 70% of the
         // tiny 8192 default, which made it compact (and error) at ~12k tokens.
         let agent_context_window = self.resolved_max_context_tokens();
+        // Direct mode only: in server mode the tool runs on the server, which
+        // resolves its own keys — the TUI never sends one over the wire.
+        //
+        // Same chain and the same order the server uses. Leaving this Exa-only
+        // would have made two of the three providers reachable from the web and
+        // invisible from the terminal, which is not a difference anyone would
+        // guess at from the outside.
         let search_keys = {
             let namespace = Self::current_client_connection()
                 .ok()
                 .and_then(|connection| connection.auth_namespace)
                 .unwrap_or_else(|| "tui".to_string());
             let namespaces = blazer_common::auth_lookup_namespaces(Some(namespace.as_str()));
-            let exa =
-                blazer_common::resolve_provider_api_key(&namespaces, blazer_common::EXA_PROVIDER_ID)
-                    .or_else(|| std::env::var("EXA_API_KEY").ok())
-                    .filter(|v| !v.trim().is_empty());
             let mut keys = blazer_core::tools::web::SearchKeys::new();
-            if let Some(exa) = exa {
-                keys = keys.with(blazer_core::tools::web::SearchProvider::Exa, &exa);
+            for provider in [
+                blazer_core::tools::web::SearchProvider::Parallel,
+                blazer_core::tools::web::SearchProvider::Exa,
+                blazer_core::tools::web::SearchProvider::Tavily,
+            ] {
+                // The auth store is keyed by provider id; the env var is the
+                // uppercase form, so PARALLEL_API_KEY / EXA_API_KEY / TAVILY_API_KEY.
+                let from_env = std::env::var(format!("{}_API_KEY", provider.id().to_uppercase()));
+                let key = blazer_common::resolve_provider_api_key(&namespaces, provider.id())
+                    .or_else(|| from_env.ok())
+                    .filter(|value| !value.trim().is_empty());
+                if let Some(key) = key {
+                    keys = keys.with(provider, &key);
+                }
             }
             keys
         };
