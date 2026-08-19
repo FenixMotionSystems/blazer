@@ -59,6 +59,24 @@ pub struct ToolsConfig {
     /// Env var name whose value is the Exa API key.
     #[serde(default)]
     pub exa_api_key_env: Option<String>,
+    #[serde(default)]
+    pub parallel_api_key: Option<String>,
+    #[serde(default)]
+    pub parallel_api_key_env: Option<String>,
+    #[serde(default)]
+    pub tavily_api_key: Option<String>,
+    #[serde(default)]
+    pub tavily_api_key_env: Option<String>,
+    /// Order in which to spend the search allowances.
+    ///
+    /// Not sorted by the size of each free tier, because a chain that falls
+    /// through spends them all anyway — this is which one to prefer while
+    /// several still have credit. Parallel leads on merit: it scored highest in
+    /// the Artificial Analysis search index, answers a whole batch in one
+    /// request, and ranks against the goal server-side, which saves the
+    /// separate filter inference the other providers need.
+    #[serde(default)]
+    pub search_order: Option<Vec<String>>,
     /// Zone A toggles for the web tools themselves (§A3 of the deep-research
     /// spec). Global — every surface's web_search/web_fetch honors these.
     #[serde(default)]
@@ -191,7 +209,60 @@ pub fn pick_exa_key(stored: Option<String>, tools: &ToolsConfig) -> Option<Strin
         .or_else(|| tools.resolved_exa_api_key())
 }
 
+/// The default order: Parallel, then Exa, then Tavily. See `search_order`.
+pub const DEFAULT_SEARCH_ORDER: [blazer_core::tools::web::SearchProvider; 3] = [
+    blazer_core::tools::web::SearchProvider::Parallel,
+    blazer_core::tools::web::SearchProvider::Exa,
+    blazer_core::tools::web::SearchProvider::Tavily,
+];
+
 impl ToolsConfig {
+    /// The configured chain, or the default when unset. Names we do not know
+    /// are dropped with a warning rather than failing the whole config — a
+    /// typo in one entry should not take down search entirely.
+    pub fn search_order(&self) -> Vec<blazer_core::tools::web::SearchProvider> {
+        let Some(names) = self.search_order.as_ref().filter(|list| !list.is_empty()) else {
+            return DEFAULT_SEARCH_ORDER.to_vec();
+        };
+        let mut order = Vec::new();
+        for name in names {
+            match blazer_core::tools::web::SearchProvider::parse(name) {
+                Some(provider) if !order.contains(&provider) => order.push(provider),
+                Some(_) => {}
+                None => tracing::warn!(
+                    name = %name,
+                    "unknown search provider in [tools] search_order; ignoring it"
+                ),
+            }
+        }
+        if order.is_empty() {
+            return DEFAULT_SEARCH_ORDER.to_vec();
+        }
+        order
+    }
+
+    /// This provider's key from the config file: inline first, then the named
+    /// env var. Blank counts as unset at every layer.
+    pub fn configured_search_key(
+        &self,
+        provider: blazer_core::tools::web::SearchProvider,
+    ) -> Option<String> {
+        use blazer_core::tools::web::SearchProvider;
+        let (inline, env) = match provider {
+            SearchProvider::Exa => (&self.exa_api_key, &self.exa_api_key_env),
+            SearchProvider::Parallel => (&self.parallel_api_key, &self.parallel_api_key_env),
+            SearchProvider::Tavily => (&self.tavily_api_key, &self.tavily_api_key_env),
+        };
+        inline
+            .clone()
+            .filter(|v| !v.trim().is_empty())
+            .or_else(|| {
+                env.as_ref()
+                    .and_then(|name| std::env::var(name).ok())
+                    .filter(|v| !v.trim().is_empty())
+            })
+    }
+
     pub fn resolved_exa_api_key(&self) -> Option<String> {
         self.exa_api_key
             .clone()
@@ -1383,6 +1454,80 @@ impl Default for Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_default_order_leads_with_parallel() {
+        use blazer_core::tools::web::SearchProvider;
+        let tools = ToolsConfig::default();
+        assert_eq!(
+            tools.search_order(),
+            vec![
+                SearchProvider::Parallel,
+                SearchProvider::Exa,
+                SearchProvider::Tavily
+            ]
+        );
+    }
+
+    #[test]
+    fn a_typo_in_the_order_drops_that_entry_not_the_whole_chain() {
+        use blazer_core::tools::web::SearchProvider;
+        // Search going dark because of one misspelt word would be a far worse
+        // failure than quietly ignoring it.
+        let tools = ToolsConfig {
+            search_order: Some(vec!["tavily".into(), "paralell".into(), "exa".into()]),
+            ..Default::default()
+        };
+        assert_eq!(
+            tools.search_order(),
+            vec![SearchProvider::Tavily, SearchProvider::Exa]
+        );
+    }
+
+    #[test]
+    fn a_repeated_provider_is_listed_once() {
+        use blazer_core::tools::web::SearchProvider;
+        let tools = ToolsConfig {
+            search_order: Some(vec!["exa".into(), "exa".into()]),
+            ..Default::default()
+        };
+        assert_eq!(tools.search_order(), vec![SearchProvider::Exa]);
+    }
+
+    #[test]
+    fn an_order_of_nothing_recognisable_falls_back_to_the_default() {
+        // Otherwise a config full of typos would leave an empty chain and every
+        // search would fail with "no provider configured", which points at the
+        // wrong thing entirely.
+        let tools = ToolsConfig {
+            search_order: Some(vec!["brave".into(), "bing".into()]),
+            ..Default::default()
+        };
+        assert_eq!(tools.search_order(), DEFAULT_SEARCH_ORDER.to_vec());
+    }
+
+    #[test]
+    fn an_inline_key_beats_the_env_var_and_blank_means_unset() {
+        use blazer_core::tools::web::SearchProvider;
+        std::env::set_var("BLAZER_TEST_TAVILY_KEY", "from-env");
+        let tools = ToolsConfig {
+            parallel_api_key: Some("inline-parallel".into()),
+            tavily_api_key: Some("   ".into()),
+            tavily_api_key_env: Some("BLAZER_TEST_TAVILY_KEY".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            tools.configured_search_key(SearchProvider::Parallel).as_deref(),
+            Some("inline-parallel")
+        );
+        assert_eq!(
+            tools.configured_search_key(SearchProvider::Tavily).as_deref(),
+            Some("from-env"),
+            "a blank inline value is unset, not an override with an empty key"
+        );
+        assert_eq!(tools.configured_search_key(SearchProvider::Exa), None);
+        std::env::remove_var("BLAZER_TEST_TAVILY_KEY");
+    }
 
     #[test]
     fn pick_exa_key_prefers_stored_over_config() {

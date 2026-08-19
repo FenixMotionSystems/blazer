@@ -1290,8 +1290,17 @@ impl BackendManager {
         tools: &crate::config::ToolsConfig,
     ) -> blazer_core::tools::web::SearchKeys {
         let mut keys = blazer_core::tools::web::SearchKeys::new();
-        if let Some(exa) = self.resolve_exa_api_key(tools) {
-            keys = keys.with(blazer_core::tools::web::SearchProvider::Exa, &exa);
+        for provider in tools.search_order() {
+            // A key pasted at runtime wins over the config file, same
+            // precedence Exa always had. The auth store is keyed by the
+            // provider id, which is why `SearchProvider::id()` and
+            // `EXA_PROVIDER_ID` are the same string.
+            let key = resolve_provider_api_key(&self.auth_namespaces, provider.id())
+                .filter(|value| !value.trim().is_empty())
+                .or_else(|| tools.configured_search_key(provider));
+            if let Some(key) = key {
+                keys = keys.with(provider, &key);
+            }
         }
         keys
     }
