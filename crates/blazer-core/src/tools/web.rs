@@ -294,6 +294,117 @@ mod search_keys_tests {
 }
 
 // =============================================================================
+// Tavily REST API
+// =============================================================================
+
+#[derive(serde::Deserialize)]
+struct TavilySearchResponse {
+    #[serde(default)]
+    results: Vec<TavilySearchResult>,
+}
+
+#[derive(serde::Deserialize)]
+struct TavilySearchResult {
+    url: String,
+    #[serde(default)]
+    title: Option<String>,
+    /// Tavily's snippet. One string, not a list — the only provider here whose
+    /// excerpt is singular, and it carries no publication date at all.
+    #[serde(default)]
+    content: Option<String>,
+}
+
+fn tavily_hits_from(response: TavilySearchResponse) -> Vec<WebSearchHit> {
+    response
+        .results
+        .into_iter()
+        .map(|result| WebSearchHit {
+            title: title_or_host(result.title, &result.url),
+            url: result.url,
+            // Tavily returns no date. Inventing one from the fetch time would
+            // be worse than admitting we do not know.
+            published: None,
+            highlights: result
+                .content
+                .map(|content| content.trim().to_string())
+                .filter(|content| !content.is_empty())
+                .into_iter()
+                .collect(),
+        })
+        .collect()
+}
+
+/// One query per request, like Exa.
+///
+/// `search_depth` stays "basic" deliberately: on Tavily's free allowance a
+/// basic search costs one credit and an advanced one costs two, so the default
+/// is the difference between 1,000 searches a month and 500. This is the last
+/// link of a free-tier chain — reach is worth more here than depth.
+async fn search_tavily_hits(
+    query: &str,
+    max_results: usize,
+    api_key: &str,
+) -> anyhow::Result<Vec<WebSearchHit>> {
+    let client = reqwest::Client::new();
+    let body = serde_json::json!({
+        "query": query,
+        "search_depth": "basic",
+        "max_results": max_results,
+    });
+
+    let response = client
+        .post("https://api.tavily.com/search")
+        .bearer_auth(api_key)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .json(&body)
+        .send()
+        .await?;
+
+    let status = response.status();
+    if !status.is_success() {
+        let body = response.text().await.unwrap_or_default();
+        return Err(anyhow::anyhow!(
+            "Tavily search returned HTTP {}: {}",
+            status.as_u16(),
+            body
+        ));
+    }
+
+    Ok(tavily_hits_from(response.json().await?))
+}
+
+#[cfg(test)]
+mod tavily_tests {
+    use super::*;
+
+    #[test]
+    fn the_single_content_string_becomes_the_one_excerpt() {
+        let json = r#"{"results":[
+            {"url":"https://ti.com/lit/ds/lm5045.pdf",
+             "title":"LM5045 data sheet",
+             "content":"  Full-bridge PWM controller with integrated drivers  ",
+             "score":0.94}
+        ]}"#;
+        let hits = tavily_hits_from(serde_json::from_str(json).unwrap());
+        assert_eq!(
+            hits[0].highlights,
+            vec!["Full-bridge PWM controller with integrated drivers"]
+        );
+        assert_eq!(
+            hits[0].published, None,
+            "Tavily sends no date, and a guessed one would read as fact"
+        );
+    }
+
+    #[test]
+    fn an_empty_content_leaves_no_excerpt_rather_than_a_blank_one() {
+        let json = r#"{"results":[{"url":"https://x.dev/a","title":"A","content":"   "}]}"#;
+        let hits = tavily_hits_from(serde_json::from_str(json).unwrap());
+        assert!(hits[0].highlights.is_empty());
+    }
+}
+
+// =============================================================================
 // Parallel REST API
 // =============================================================================
 
@@ -1334,13 +1445,11 @@ pub async fn web_search(
                 search_parallel_hits(&queries, max_results, goal.as_deref(), api_key).await?;
             extend_merged(batched, &mut merged, hits);
         }
-        // Unreachable until config can name it, which is why this says so
-        // rather than silently returning nothing.
         SearchProvider::Tavily => {
-            return Err(anyhow::anyhow!(
-                "search provider '{}' has no adapter yet",
-                provider.id()
-            ))
+            for query in &queries {
+                let hits = search_tavily_hits(query, max_results, api_key).await?;
+                extend_merged(batched, &mut merged, hits);
+            }
         }
     }
 
