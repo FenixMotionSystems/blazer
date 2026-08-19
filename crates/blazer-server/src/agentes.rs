@@ -1851,6 +1851,7 @@ mod tests {
             research_config: std::sync::Arc::new(tokio::sync::RwLock::new(
                 crate::config::ResearchConfig::default(),
             )),
+            search_tiers: std::sync::Arc::new(tokio::sync::RwLock::new(Default::default())),
             tools_web_config: std::sync::Arc::new(tokio::sync::RwLock::new(
                 crate::config::ToolsWebConfig::default(),
             )),

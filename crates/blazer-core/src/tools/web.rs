@@ -180,6 +180,16 @@ impl SearchProvider {
         }
     }
 
+    /// The tiers this provider sells, cheapest first. Empty means it has no
+    /// tier to choose — Exa picks neural or keyword by itself.
+    pub fn tiers(self) -> &'static [&'static str] {
+        match self {
+            SearchProvider::Parallel => &["turbo", "base", "advanced"],
+            SearchProvider::Tavily => &["basic", "advanced"],
+            SearchProvider::Exa => &[],
+        }
+    }
+
     /// When an exhausted allowance comes back. Tavily and Parallel reset on a
     /// calendar month; a single retry window for everyone would be wrong for
     /// whichever provider it was not written for.
@@ -350,7 +360,7 @@ mod exhaustion_tests {
 /// not in a match arm here.
 #[derive(Debug, Clone, Default)]
 pub struct SearchKeys {
-    entries: Vec<(SearchProvider, String)>,
+    entries: Vec<(SearchProvider, String, Option<String>)>,
 }
 
 impl SearchKeys {
@@ -362,13 +372,28 @@ impl SearchKeys {
     /// file means "not set", and a provider we cannot authenticate against is
     /// not a fallback, it is a guaranteed failure one step down the chain.
     /// A second key for a provider already present replaces the first.
-    pub fn with(mut self, provider: SearchProvider, key: &str) -> Self {
+    pub fn with(self, provider: SearchProvider, key: &str) -> Self {
+        self.with_tier(provider, key, None)
+    }
+
+    /// Same, naming which tier to buy.
+    ///
+    /// The tier is money, not taste: Parallel's `turbo` is $1 per thousand and
+    /// `advanced` is $5, so on a $5/month allowance that word is the difference
+    /// between five thousand searches and one thousand. `None` takes the
+    /// provider's cheapest sensible default rather than its best, because these
+    /// are free-tier accounts and running out is the failure that matters.
+    pub fn with_tier(mut self, provider: SearchProvider, key: &str, tier: Option<&str>) -> Self {
         let key = key.trim();
         if key.is_empty() {
             return self;
         }
-        self.entries.retain(|(known, _)| *known != provider);
-        self.entries.push((provider, key.to_string()));
+        let tier = tier
+            .map(str::trim)
+            .filter(|tier| !tier.is_empty())
+            .map(str::to_string);
+        self.entries.retain(|(known, _, _)| *known != provider);
+        self.entries.push((provider, key.to_string(), tier));
         self
     }
 
@@ -377,17 +402,17 @@ impl SearchKeys {
     }
 
     /// The chain, in order.
-    pub fn chain(&self) -> impl Iterator<Item = (SearchProvider, &str)> {
+    pub fn chain(&self) -> impl Iterator<Item = (SearchProvider, &str, Option<&str>)> {
         self.entries
             .iter()
-            .map(|(provider, key)| (*provider, key.as_str()))
+            .map(|(provider, key, tier)| (*provider, key.as_str(), tier.as_deref()))
     }
 
     pub fn key_for(&self, provider: SearchProvider) -> Option<&str> {
         self.entries
             .iter()
-            .find(|(known, _)| *known == provider)
-            .map(|(_, key)| key.as_str())
+            .find(|(known, _, _)| *known == provider)
+            .map(|(_, key, _)| key.as_str())
     }
 }
 
@@ -403,7 +428,7 @@ mod search_keys_tests {
             .with(SearchProvider::Parallel, "p")
             .with(SearchProvider::Exa, "e")
             .with(SearchProvider::Tavily, "t");
-        let order: Vec<_> = keys.chain().map(|(p, _)| p.id()).collect();
+        let order: Vec<_> = keys.chain().map(|(p, _, _)| p.id()).collect();
         assert_eq!(order, vec!["parallel", "exa", "tavily"]);
     }
 
@@ -427,6 +452,29 @@ mod search_keys_tests {
             .with(SearchProvider::Exa, "from-store");
         assert_eq!(keys.key_for(SearchProvider::Exa), Some("from-store"));
         assert_eq!(keys.chain().count(), 1);
+    }
+
+    #[test]
+    fn a_tier_travels_with_the_provider_that_charges_for_it() {
+        // The tier is money: Parallel's turbo is $1 per thousand and advanced
+        // is $5, so on a fixed monthly allowance it decides how many searches
+        // exist at all. It belongs beside the key, not in a global setting that
+        // would apply one provider's vocabulary to another.
+        let keys = SearchKeys::new()
+            .with_tier(SearchProvider::Parallel, "p", Some("advanced"))
+            .with(SearchProvider::Tavily, "t");
+        let tiers: Vec<_> = keys.chain().map(|(p, _, tier)| (p.id(), tier)).collect();
+        assert_eq!(
+            tiers,
+            vec![("parallel", Some("advanced")), ("tavily", None)],
+            "an unset tier stays unset so the adapter can pick its cheap default"
+        );
+    }
+
+    #[test]
+    fn a_blank_tier_is_the_same_as_not_saying() {
+        let keys = SearchKeys::new().with_tier(SearchProvider::Parallel, "p", Some("  "));
+        assert_eq!(keys.chain().next().unwrap().2, None);
     }
 
     #[test]
@@ -454,6 +502,7 @@ pub enum SearchFailure {
 async fn search_one_provider(
     provider: SearchProvider,
     api_key: &str,
+    tier: Option<&str>,
     queries: &[String],
     max_results: usize,
     goal: Option<&str>,
@@ -468,12 +517,12 @@ async fn search_one_provider(
             }
         }
         SearchProvider::Parallel => {
-            let hits = search_parallel_hits(queries, max_results, goal, api_key).await?;
+            let hits = search_parallel_hits(queries, max_results, goal, tier, api_key).await?;
             extend_merged(batched, &mut merged, hits);
         }
         SearchProvider::Tavily => {
             for query in queries {
-                let hits = search_tavily_hits(query, max_results, api_key).await?;
+                let hits = search_tavily_hits(query, max_results, tier, api_key).await?;
                 extend_merged(batched, &mut merged, hits);
             }
         }
@@ -688,12 +737,13 @@ fn tavily_hits_from(response: TavilySearchResponse) -> Vec<WebSearchHit> {
 async fn search_tavily_hits(
     query: &str,
     max_results: usize,
+    tier: Option<&str>,
     api_key: &str,
 ) -> std::result::Result<Vec<WebSearchHit>, SearchError> {
     let client = reqwest::Client::new();
     let body = serde_json::json!({
         "query": query,
-        "search_depth": "basic",
+        "search_depth": tier.unwrap_or("basic"),
         "max_results": max_results,
     });
 
@@ -814,13 +864,18 @@ async fn search_parallel_hits(
     queries: &[String],
     max_results: usize,
     goal: Option<&str>,
+    tier: Option<&str>,
     api_key: &str,
 ) -> std::result::Result<Vec<WebSearchHit>, SearchError> {
     let client = reqwest::Client::new();
+    // `advanced` unless told otherwise: it tops the Artificial Analysis search
+    // index, and a thousand searches a month is more than this user spends.
+    // `turbo` is a fifth of the price for a few points of accuracy and is one
+    // setting away when the month gets tight.
     let mut body = serde_json::json!({
         "search_queries": queries,
         "max_results": max_results,
-        "mode": "advanced",
+        "mode": tier.unwrap_or("advanced"),
     });
     if let Some(goal) = goal {
         body["objective"] = serde_json::json!(goal);
@@ -1770,13 +1825,14 @@ pub async fn web_search(
     // down. A provider inside its backoff is skipped without a request.
     let mut provider = None;
     let mut last_error: Option<SearchError> = None;
-    for (candidate, api_key) in keys.chain() {
+    for (candidate, api_key, tier) in keys.chain() {
         if is_exhausted(candidate) {
             continue;
         }
         match search_one_provider(
             candidate,
             api_key,
+            tier,
             &queries,
             max_results,
             goal.as_deref(),

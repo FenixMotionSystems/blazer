@@ -1009,6 +1009,11 @@ pub struct ResearchSettingsStoreFile {
     pub research: Option<ResearchConfig>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tools_web: Option<ToolsWebConfig>,
+    /// Which tier to buy from each search provider, by provider id. Lives here
+    /// rather than in server.toml so it can be changed from the UI without
+    /// editing a file on the box.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub search_tiers: std::collections::BTreeMap<String, String>,
 }
 
 pub fn load_settings_store() -> ResearchSettingsStoreFile {

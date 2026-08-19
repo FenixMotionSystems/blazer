@@ -45,7 +45,9 @@
   /** The chain, in the order the server will spend it. The order is part of
    *  the answer, not decoration: it is what says which free allowance goes
    *  first and which is held in reserve. */
-  let searchProviders = $state<{ id: string; configured: boolean }[]>([]);
+  let searchProviders = $state<
+    { id: string; configured: boolean; tiers: string[]; tier: string | null }[]
+  >([]);
   let keyDrafts = $state<Record<string, string>>({});
   let savingProvider = $state<string | null>(null);
 
@@ -83,6 +85,21 @@
     } finally {
       savingProvider = null;
     }
+  }
+
+  /** The tier is money, not taste — Parallel's turbo is a fifth the price of
+   *  advanced — so it is a visible choice rather than a constant in the code. */
+  async function setSearchTier(id: string, tier: string) {
+    const base = effectiveServerUrl();
+    if (!base) return;
+    try {
+      const res = await serverFetch(`${base}/api/tools/search-tier/${id}`, {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ tier }),
+      });
+      if (res.ok) await loadSearchProviders();
+    } catch { /* ignore */ }
   }
 
   async function clearSearchKey(id: string) {
@@ -184,8 +201,24 @@
             {copy.clear}
           </button>
         </div>
-        <div class="conn-status" class:s-ok={provider.configured} class:s-err={!provider.configured}>
-          {provider.configured ? copy.configured : copy.notConfigured}
+        <div class="tier-row">
+          <div class="conn-status" class:s-ok={provider.configured} class:s-err={!provider.configured}>
+            {provider.configured ? copy.configured : copy.notConfigured}
+          </div>
+          {#if provider.tiers?.length}
+            <label class="tier-label" for="search-tier-{provider.id}">{copy.searchTier}</label>
+            <select
+              id="search-tier-{provider.id}"
+              class="finput tier-select"
+              value={provider.tier ?? ''}
+              onchange={(e) => setSearchTier(provider.id, e.currentTarget.value)}
+            >
+              <option value="">{copy.searchTierDefault}</option>
+              {#each provider.tiers as tier}
+                <option value={tier}>{tier}</option>
+              {/each}
+            </select>
+          {/if}
         </div>
       </div>
     {/each}
@@ -248,4 +281,13 @@
     font-weight: 700;
   }
   .field .input-row > * { min-width: 0; }
+  .tier-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .tier-row > * { min-width: 0; }
+  .tier-label { font-size: 11px; color: var(--text-3); }
+  .tier-select { width: auto; padding: 4px 8px; font-size: 11.5px; }
 </style>

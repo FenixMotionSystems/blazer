@@ -1288,6 +1288,8 @@ impl BackendManager {
     pub fn resolve_search_keys(
         &self,
         tools: &crate::config::ToolsConfig,
+        // Runtime tiers, set from any surface. Empty falls back to the file.
+        runtime_tiers: &std::collections::BTreeMap<String, String>,
     ) -> blazer_core::tools::web::SearchKeys {
         let mut keys = blazer_core::tools::web::SearchKeys::new();
         for provider in tools.search_order() {
@@ -1299,7 +1301,13 @@ impl BackendManager {
                 .filter(|value| !value.trim().is_empty())
                 .or_else(|| tools.configured_search_key(provider));
             if let Some(key) = key {
-                keys = keys.with(provider, &key);
+                let tier = runtime_tiers
+                    .get(provider.id())
+                    .map(String::as_str)
+                    .map(str::trim)
+                    .filter(|tier| !tier.is_empty())
+                    .or_else(|| tools.search_tier(provider));
+                keys = keys.with_tier(provider, &key, tier);
             }
         }
         keys

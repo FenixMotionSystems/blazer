@@ -789,6 +789,7 @@ pub(crate) async fn valid_efforts_handler(
 pub(crate) async fn get_search_keys_handler(
     State(state): State<Arc<AppState>>,
 ) -> impl IntoResponse {
+    let tiers = state.search_tiers.read().await.clone();
     let providers: Vec<_> = state
         .config
         .tools
@@ -798,10 +799,67 @@ pub(crate) async fn get_search_keys_handler(
             serde_json::json!({
                 "id": provider.id(),
                 "configured": state.backend.search_key_configured(&state.config.tools, provider),
+                // What this provider sells, and which one is selected. Sent
+                // together so the UI never has to guess a provider's vocabulary
+                // — Tavily's "basic" and Parallel's "turbo" are not the same
+                // ladder.
+                "tiers": provider.tiers(),
+                "tier": tiers
+                    .get(provider.id())
+                    .map(String::as_str)
+                    .or_else(|| state.config.tools.search_tier(provider)),
             })
         })
         .collect();
     axum::Json(serde_json::json!({ "providers": providers }))
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct SetSearchTierRequest {
+    pub tier: Option<String>,
+}
+
+/// Choose which tier to buy from a provider. An empty tier clears the override
+/// and returns the adapter to its own default.
+pub(crate) async fn set_search_tier_handler(
+    State(state): State<Arc<AppState>>,
+    axum::extract::Path(provider): axum::extract::Path<String>,
+    Json(request): Json<SetSearchTierRequest>,
+) -> impl IntoResponse {
+    let Some(provider) = blazer_core::tools::web::SearchProvider::parse(&provider) else {
+        return axum::Json(serde_json::json!({ "error": "unknown search provider" }));
+    };
+    let tier = request
+        .tier
+        .as_deref()
+        .map(str::trim)
+        .filter(|tier| !tier.is_empty());
+    // Refuse a tier this provider does not sell rather than passing it through
+    // to be rejected — or worse, silently charged at another rate.
+    if let Some(tier) = tier {
+        if !provider.tiers().contains(&tier) {
+            return axum::Json(serde_json::json!({
+                "error": format!("{} has no tier '{}'", provider.id(), tier)
+            }));
+        }
+    }
+    {
+        let mut tiers = state.search_tiers.write().await;
+        match tier {
+            Some(tier) => {
+                tiers.insert(provider.id().to_string(), tier.to_string());
+            }
+            None => {
+                tiers.remove(provider.id());
+            }
+        }
+        let mut store = crate::research::load_settings_store();
+        store.search_tiers = tiers.clone();
+        if let Err(error) = crate::research::save_settings_store(&store) {
+            tracing::warn!(error = %error, "search tier store write failed");
+        }
+    }
+    axum::Json(serde_json::json!({ "id": provider.id(), "tier": tier }))
 }
 
 pub(crate) async fn set_search_key_handler(

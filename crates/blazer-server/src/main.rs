@@ -75,7 +75,7 @@ use auth_handlers::{
 };
 use backend::BackendManager;
 use backend_handlers::{
-    add_provider_handler, backend_complete_handler, backend_handler, backend_title_handler, capabilities_handler, delete_exa_key_handler, delete_search_key_handler, diagnostics_handler, get_exa_key_handler, get_search_keys_handler, set_search_key_handler,
+    add_provider_handler, backend_complete_handler, backend_handler, backend_title_handler, capabilities_handler, delete_exa_key_handler, delete_search_key_handler, diagnostics_handler, get_exa_key_handler, get_search_keys_handler, set_search_key_handler, set_search_tier_handler,
     health_handler, provider_catalog_handler, provider_models_handler, refresh_models_handler,
     remove_model_handler, remove_provider_handler, research_settings_get_handler,
     research_settings_update_handler, select_backend_handler, set_exa_key_handler,
@@ -192,6 +192,8 @@ pub struct AppState {
     pub research_config: Arc<tokio::sync::RwLock<config::ResearchConfig>>,
     /// Live `[tools.web]` settings — Zone A toggles, same edit path.
     pub tools_web_config: Arc<tokio::sync::RwLock<config::ToolsWebConfig>>,
+    /// Search tier per provider id, settable at runtime from any surface.
+    pub search_tiers: Arc<tokio::sync::RwLock<std::collections::BTreeMap<String, String>>>,
     /// The ChatGPT device login currently in flight, if any. In memory on
     /// purpose: the window is fifteen minutes, and a half-finished auth
     /// handshake on disk is a liability with no matching benefit.
@@ -841,6 +843,15 @@ async fn main() -> Result<()> {
             .clone()
             .unwrap_or_else(|| config.tools.web.clone()),
     ));
+    // Runtime tiers win over server.toml, same precedence as every other
+    // setting the UI can change.
+    let search_tiers = Arc::new(tokio::sync::RwLock::new(
+        if stored_research_settings.search_tiers.is_empty() {
+            config.tools.search_tiers.clone()
+        } else {
+            stored_research_settings.search_tiers.clone()
+        },
+    ));
 
     // Deep Research retention sweep (spec §B3): runs on startup and hourly,
     // deleting run-dir ephemerals and stale web_cache past the TTL
@@ -912,6 +923,7 @@ async fn main() -> Result<()> {
         accounts_path: Arc::new(accounts_path),
         research_config,
         tools_web_config,
+        search_tiers,
         chatgpt_login: Default::default(),
     };
 
@@ -1083,6 +1095,10 @@ async fn main() -> Result<()> {
         .route(
             "/api/tools/search-key/{provider}",
             axum::routing::put(set_search_key_handler).delete(delete_search_key_handler),
+        )
+        .route(
+            "/api/tools/search-tier/{provider}",
+            axum::routing::put(set_search_tier_handler),
         )
         .route(
             "/api/tools/exa-key",
@@ -2960,7 +2976,7 @@ async fn handle_client_message(
                 .system_prompt(system_prompt)
                 .session_id(session_id.clone())
                 .with_ask_user_tool_enabled(true)
-                .search_keys(state.backend.resolve_search_keys(&state.config.tools))
+                .search_keys(state.backend.resolve_search_keys(&state.config.tools, &*state.search_tiers.read().await))
                 .injection_receiver(injection_rx)
                 .injection_sender(injection_tx.clone())
                 .host_message_receiver(host_rx)
@@ -3973,6 +3989,7 @@ mod project_root_tests {
             research_config: std::sync::Arc::new(tokio::sync::RwLock::new(
                 crate::config::ResearchConfig::default(),
             )),
+            search_tiers: std::sync::Arc::new(tokio::sync::RwLock::new(Default::default())),
             tools_web_config: std::sync::Arc::new(tokio::sync::RwLock::new(
                 crate::config::ToolsWebConfig::default(),
             )),

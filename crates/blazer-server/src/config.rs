@@ -67,6 +67,13 @@ pub struct ToolsConfig {
     pub tavily_api_key: Option<String>,
     #[serde(default)]
     pub tavily_api_key_env: Option<String>,
+    /// Which tier to buy from each provider, by provider id
+    /// (`parallel = "turbo"`). The tier is money, not taste: Parallel's turbo
+    /// is $1 per thousand against advanced's $5, so on a fixed monthly
+    /// allowance the word decides how many searches exist. Unset takes each
+    /// adapter's cheap default.
+    #[serde(default)]
+    pub search_tiers: std::collections::BTreeMap<String, String>,
     /// Order in which to spend the search allowances.
     ///
     /// Not sorted by the size of each free tier, because a chain that falls
@@ -239,6 +246,15 @@ impl ToolsConfig {
             return DEFAULT_SEARCH_ORDER.to_vec();
         }
         order
+    }
+
+    /// The configured tier for this provider, if any.
+    pub fn search_tier(&self, provider: blazer_core::tools::web::SearchProvider) -> Option<&str> {
+        self.search_tiers
+            .get(provider.id())
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|tier| !tier.is_empty())
     }
 
     /// This provider's key from the config file: inline first, then the named
