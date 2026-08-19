@@ -18,6 +18,9 @@
     settingsData,
     fetchAssets,
     fetchMemoryIndex,
+    fetchMemoryFile,
+    saveMemoryFile,
+    deleteMemoryFile,
     fetchSkills,
     fetchMcpOverview,
     type MemoryIndexEntry,
@@ -33,6 +36,60 @@
     platform:  'Plataforma',
     global:    'Global',
   };
+
+  /** The file open in the editor, if any. Memory is managed from here because
+   *  a server surface gives the user no filesystem to reach it with — on the
+   *  TUI and FenixPad these files sit on their own machine, where an editor
+   *  already exists. */
+  let memoryOpen = $state<{ scope: string; name: string } | null>(null);
+  let memoryDraft = $state('');
+  let memoryLoadFailed = $state(false);
+  let memoryBusy = $state(false);
+  let memoryMsg = $state<string | null>(null);
+  let memoryConfirmDelete = $state(false);
+
+  async function openMemoryFile(scope: string, name: string) {
+    memoryOpen = { scope, name };
+    memoryDraft = '';
+    memoryMsg = null;
+    memoryConfirmDelete = false;
+    memoryBusy = true;
+    const content = await fetchMemoryFile(scope, name);
+    memoryBusy = false;
+    // A failed read and an empty file look the same in a textarea, and saving
+    // over the first would destroy the file. Say which one this is.
+    memoryLoadFailed = content === null;
+    memoryDraft = content ?? '';
+  }
+
+  function closeMemoryFile() {
+    memoryOpen = null;
+    memoryDraft = '';
+    memoryMsg = null;
+    memoryLoadFailed = false;
+    memoryConfirmDelete = false;
+  }
+
+  async function saveOpenMemoryFile() {
+    if (!memoryOpen || memoryLoadFailed) return;
+    memoryBusy = true;
+    const error = await saveMemoryFile(memoryOpen.scope, memoryOpen.name, memoryDraft);
+    memoryBusy = false;
+    memoryMsg = error ? `No se pudo guardar: ${error}` : 'Guardado.';
+  }
+
+  async function deleteOpenMemoryFile() {
+    if (!memoryOpen) return;
+    memoryBusy = true;
+    const error = await deleteMemoryFile(memoryOpen.scope, memoryOpen.name);
+    memoryBusy = false;
+    if (error) {
+      memoryMsg = `No se pudo borrar: ${error}`;
+      memoryConfirmDelete = false;
+    } else {
+      closeMemoryFile();
+    }
+  }
 
   const memoryByScope = $derived.by(() => {
     const groups = new Map<string, MemoryIndexEntry[]>();
@@ -206,7 +263,7 @@
     {#if activeSection === 'memory' && isServerMode}
       <section class="card">
         <div class="card-label">Memoria</div>
-        <p class="hint-box" style="margin:0">Ficheros de memoria reales del servidor, agrupados por scope. Solo lectura por ahora.</p>
+        <p class="hint-box" style="margin:0">Ficheros de memoria del servidor, por scope. Pulsa uno para leerlo, editarlo o borrarlo.</p>
         <div class="field">
           <label class="flabel">Scopes de memoria</label>
           {#if settingsData.memoryLoading}
@@ -229,10 +286,15 @@
                   </div>
                   <div class="memory-scope-files">
                     {#each entries as entry (entry.name)}
-                      <div class="memory-file-row">
+                      <button
+                        class="memory-file-row"
+                        class:open={memoryOpen?.scope === scope && memoryOpen?.name === entry.name}
+                        type="button"
+                        onclick={() => openMemoryFile(scope, entry.name)}
+                      >
                         <span class="memory-file-name">{entry.name}</span>
                         {#if entry.title}<span class="memory-file-title">{entry.title}</span>{/if}
-                      </div>
+                      </button>
                     {/each}
                   </div>
                 </div>
@@ -240,6 +302,49 @@
             </div>
           {/if}
         </div>
+
+        {#if memoryOpen}
+          <div class="field mem-editor">
+            <label class="flabel" for="memory-editor">
+              {memoryOpen.scope} / {memoryOpen.name}
+            </label>
+            {#if memoryLoadFailed}
+              <!-- A failed read and an empty file are identical in a textarea,
+                   and saving over the first would destroy it. Say so, and do
+                   not offer the button. -->
+              <div class="hint-box" style="color:var(--red)">
+                No se pudo leer el fichero. No se guarda para no sobrescribirlo con nada.
+              </div>
+            {:else}
+              <textarea
+                id="memory-editor"
+                class="finput mem-textarea"
+                bind:value={memoryDraft}
+                disabled={memoryBusy}
+                spellcheck="false"
+              ></textarea>
+            {/if}
+            <div class="input-row">
+              <button class="test-btn" onclick={saveOpenMemoryFile} disabled={memoryBusy || memoryLoadFailed}>
+                {memoryBusy ? '…' : 'Guardar'}
+              </button>
+              <button class="secondary-btn" type="button" onclick={closeMemoryFile}>Cerrar</button>
+              {#if memoryConfirmDelete}
+                <button class="btn-danger" type="button" onclick={deleteOpenMemoryFile} disabled={memoryBusy}>
+                  Confirmar borrado
+                </button>
+                <button class="secondary-btn" type="button" onclick={() => (memoryConfirmDelete = false)}>
+                  Cancelar
+                </button>
+              {:else}
+                <button class="btn-danger" type="button" onclick={() => (memoryConfirmDelete = true)} disabled={memoryBusy}>
+                  Borrar
+                </button>
+              {/if}
+            </div>
+            {#if memoryMsg}<div class="conn-status">{memoryMsg}</div>{/if}
+          </div>
+        {/if}
       </section>
     {/if}
 
@@ -537,8 +642,26 @@
 .s-panel :global(.memory-scope-files) {
   display: flex; flex-direction: column; gap: 4px;
 }
+/* The row is a button now: it opens the file. Reset the control styling so it
+   still reads as a list entry rather than a form widget. */
 .s-panel :global(.memory-file-row) {
-  display: flex; align-items: baseline; gap: 8px; font-size: 12px;
+  width: 100%;
+  text-align: left;
+  background: none;
+  border: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  border-radius: var(--r-sm);
+  padding: 3px 6px;
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12px;
+}
+.s-panel :global(.memory-file-row:hover),
+.s-panel :global(.memory-file-row.open) {
+  background: var(--surface-2);
 }
 .s-panel :global(.memory-file-name) {
   font-family: var(--font-mono); color: var(--text);
@@ -696,5 +819,16 @@
   .s-panel { padding: 16px; }
   .s-panel :global(.caps-grid) { grid-template-columns: 1fr 1fr; }
   .s-panel :global(.mode-grid) { grid-template-columns: 1fr; }
+}
+.mem-editor { margin-top: 12px; }
+.mem-textarea {
+  min-height: 260px;
+  resize: vertical;
+  font-family: var(--font-mono, ui-monospace, monospace);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: pre;
+  overflow-wrap: normal;
+  overflow-x: auto;
 }
 </style>

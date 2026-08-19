@@ -1,6 +1,12 @@
-// Read-only data for the Settings modal's Memoria / Skills / MCP sections (R3
-// follow-up to block-a-config: those sections used to show fixed placeholder
-// text instead of what the server actually has).
+// Data for the Settings modal's Memoria / Skills / MCP sections (R3 follow-up
+// to block-a-config: those sections used to show fixed placeholder text instead
+// of what the server actually has).
+//
+// Memory is read *and* written from here. Skills and MCP stay read-only.
+// The split follows where the files live: a server surface has no filesystem
+// for the user to reach, so the panel is the only way in; the TUI and FenixPad
+// keep these files on the user's own machine, where an editor already exists
+// and a second one built here would be worse than the first.
 import { serverFetch } from '$lib/stores/connection.svelte';
 import type { AssetFile, ProjectAssetSummary } from '$lib/assetManager';
 
@@ -132,6 +138,59 @@ export async function deleteAsset(fileId: string, project: string | null): Promi
     await fetchProjectAssets(settingsData.assetsScope);
   } else {
     await fetchAssets();
+  }
+}
+
+/** One memory file's path. The scope may be `project:<slug>`, whose colon is
+ *  legal in a path segment but encoded anyway rather than trusted to survive
+ *  every proxy between here and the server. */
+function memoryFileUrl(scope: string, name: string): string {
+  return `/api/memory/${encodeURIComponent(scope)}/${encodeURIComponent(name)}`;
+}
+
+/** GET one file's content. Returns null when it could not be read, which the
+ *  caller must show — an empty editor and a failed read look identical, and
+ *  saving over the second destroys the file. */
+export async function fetchMemoryFile(scope: string, name: string): Promise<string | null> {
+  try {
+    const res = await serverFetch(memoryFileUrl(scope, name));
+    if (!res.ok) return null;
+    const data = await res.json();
+    return typeof data?.content === 'string' ? data.content : null;
+  } catch {
+    return null;
+  }
+}
+
+/** PUT one file. Returns an error string, or null on success. */
+export async function saveMemoryFile(
+  scope: string,
+  name: string,
+  content: string,
+): Promise<string | null> {
+  try {
+    const res = await serverFetch(memoryFileUrl(scope, name), {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ content }),
+    });
+    if (!res.ok) return `HTTP ${res.status}`;
+    await fetchMemoryIndex();
+    return null;
+  } catch (e) {
+    return String(e);
+  }
+}
+
+/** DELETE one file. Returns an error string, or null on success. */
+export async function deleteMemoryFile(scope: string, name: string): Promise<string | null> {
+  try {
+    const res = await serverFetch(memoryFileUrl(scope, name), { method: 'DELETE' });
+    if (!res.ok) return `HTTP ${res.status}`;
+    await fetchMemoryIndex();
+    return null;
+  } catch (e) {
+    return String(e);
   }
 }
 
