@@ -816,8 +816,16 @@
 .s-panel :global(.provider-row) > :global(*),
 .s-panel :global(.prov-id-cell),
 .s-panel :global(.prov-id-cell) > :global(*),
+.s-panel :global(.mcp-server-row) > :global(*),
+.s-panel :global(.cap-item) > :global(*),
+.s-panel :global(.model-v) {
+  min-width: 0;
+}
 /* And once they may shrink, the unbreakable strings need somewhere to break. */
 .s-panel :global(.prov-endpoint),
+.s-panel :global(.model-v) {
+  overflow-wrap: anywhere;
+}
 
 @media (max-width: 720px) {
   .s-layout {
