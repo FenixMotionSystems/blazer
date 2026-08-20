@@ -155,3 +155,61 @@ test('the run button never replaces the copy button', () => {
   expect(html).toContain('code-copy');
   expect(html).toContain('code-run');
 });
+
+// Bare URLs. The model writes them plain — no brackets, no markdown — so
+// without this they render as text you cannot click. Observed on 2026-08-20:
+// three Amazon/AliExpress part links arrived as dead prose.
+
+test('a bare url becomes a link that still reads as the url', () => {
+  const html = renderMarkdown('Mira https://www.aliexpress.com/item/1005003369016990.html y dime');
+  expect(html).toContain('href="https://www.aliexpress.com/item/1005003369016990.html"');
+  // The text stays the address on purpose: a pretty title over a hidden URL
+  // means what you read and where you go are two different things.
+  expect(html).toContain('>https://www.aliexpress.com/item/1005003369016990.html<');
+});
+
+test('a query string survives the html escaping', () => {
+  // The pipeline escapes before linking, so `&` is already `&amp;` here. Get
+  // this wrong and every Amazon link — the ones that actually matter — breaks
+  // at the first parameter.
+  const html = renderMarkdown('https://www.amazon.es/dp/B0CS3NG64B?th=1&psc=1');
+  expect(html).toContain('href="https://www.amazon.es/dp/B0CS3NG64B?th=1&amp;psc=1"');
+  expect(html).not.toContain('&amp;amp;');
+});
+
+test('a markdown link is not linked twice', () => {
+  const html = renderMarkdown('[la pieza](https://example.com/turbina)');
+  expect(html).toContain('>la pieza<');
+  // One anchor, not an anchor nested inside another.
+  expect(html.match(/<a /g)?.length).toBe(1);
+});
+
+test('an angle-bracket autolink is left alone', () => {
+  const html = renderMarkdown('<https://example.com/a>');
+  expect(html.match(/<a /g)?.length).toBe(1);
+});
+
+test('sentence punctuation is not part of the address', () => {
+  const html = renderMarkdown('Está en https://example.com/pieza.');
+  expect(html).toContain('href="https://example.com/pieza"');
+  expect(html).toContain('</a>.');
+});
+
+test('a closing bracket counts only when the url opened one', () => {
+  // Wikipedia-style paths keep theirs; a URL merely wrapped in parens does not.
+  expect(renderMarkdown('https://en.wikipedia.org/wiki/Turbina_(motor)')).toContain(
+    'href="https://en.wikipedia.org/wiki/Turbina_(motor)"'
+  );
+  expect(renderMarkdown('(ver https://example.com/x)')).toContain('href="https://example.com/x"');
+});
+
+test('a url inside code is left as code', () => {
+  const html = renderMarkdown('`curl https://example.com/a`');
+  expect(html).not.toContain('<a ');
+});
+
+test('a javascript scheme is never linked', () => {
+  const html = renderMarkdown('javascript:alert(1) y https://ok.com/a');
+  expect(html).not.toContain('href="javascript:');
+  expect(html).toContain('href="https://ok.com/a"');
+});

@@ -37,6 +37,74 @@ export function safeUrl(raw: string): string {
   return '#'; // unknown/dangerous scheme (javascript:, data:, vbscript:, ...)
 }
 
+/** Entities the escaping pass produces. A trailing `;` must not be trimmed off
+ *  one of these, or `&amp;` becomes `&amp` and the query string dies. */
+const ENTITY_TAIL = /&(amp|lt|gt|quot|#39)$/;
+
+/** Trailing characters that end a sentence rather than an address.
+ *
+ * `)` is conditional: a Wikipedia path closes its own bracket and keeps it,
+ * while a URL merely wrapped in parentheses does not.
+ */
+function trimUrlTail(url: string): string {
+  let out = url;
+  for (;;) {
+    const last = out[out.length - 1];
+    if (last === undefined) break;
+    if ('.,:!?'.includes(last)) {
+      out = out.slice(0, -1);
+      continue;
+    }
+    if (last === ';') {
+      const without = out.slice(0, -1);
+      if (ENTITY_TAIL.test(without)) break;
+      out = without;
+      continue;
+    }
+    if (last === ')') {
+      const opens = (out.match(/\(/g) || []).length;
+      const closes = (out.match(/\)/g) || []).length;
+      if (closes > opens) {
+        out = out.slice(0, -1);
+        continue;
+      }
+    }
+    break;
+  }
+  return out;
+}
+
+/** Link a bare `https://…` written without markdown around it.
+ *
+ * The models write addresses plainly — no brackets, no `[text](url)` — so
+ * without this a set of part links arrives as prose you cannot click.
+ *
+ * The link text stays the address, deliberately. Fetching a page title would
+ * mean the words a person reads and the place they land are two different
+ * things, and no amount of styling makes that difference visible afterwards.
+ *
+ * Runs on already-escaped HTML, so `&` arrives as `&amp;` — which is the right
+ * encoding for an attribute value and is left exactly as it is. Re-escaping it
+ * would produce `&amp;amp;` and break every query string.
+ */
+export function linkifyBareUrls(html: string): string {
+  // Anchors the rules above already produced are skipped whole: matching inside
+  // one would linkify its own href and nest a tag inside its text.
+  return html
+    .split(/(<a\b[^>]*>[\s\S]*?<\/a>)/gi)
+    .map((part, index) => {
+      if (index % 2 === 1) return part;
+      return part.replace(/https?:\/\/(?:&amp;|[^\s<>&"'`])+/g, (match) => {
+        const url = trimUrlTail(match);
+        if (!url) return match;
+        // Already escaped, and the character class admits no bare quote, so the
+        // match is safe in an attribute as-is.
+        return `<a href="${url}" target="_blank" rel="noopener noreferrer">${url}</a>${match.slice(url.length)}`;
+      });
+    })
+    .join('');
+}
+
 export function renderMarkdown(rawText: string): string {
   let html = rawText
     .replace(/^\s*\n+/, '')
@@ -158,6 +226,11 @@ export function renderMarkdown(rawText: string): string {
       (_m, addr) =>
         `<a href="${escHtml(safeUrl('mailto:' + addr))}" target="_blank" rel="noopener noreferrer">${addr}</a>`
     );
+
+  // 4.4 Bare URLs, after every rule that makes its own anchors so none is
+  // linked twice. Code is already parked in placeholders (steps 1-2), so a URL
+  // inside backticks is never touched.
+  html = linkifyBareUrls(html);
 
   // 4.5 Tables (Find contiguous lines starting and ending with |)
   const tableRegex = /(?:^\|.*?\|(?:\n|$))+/gm;
