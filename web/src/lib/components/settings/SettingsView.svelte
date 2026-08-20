@@ -41,6 +41,13 @@
    *  a server surface gives the user no filesystem to reach it with — on the
    *  TUI and FenixPad these files sit on their own machine, where an editor
    *  already exists. */
+  /** Which scope the list is showing. null = the scopes themselves, which is
+   *  the same shape Archivos uses: folders first, then what is inside one. */
+  let memoryScope = $state<string | null>(null);
+  /** Same shape for Skills, so the two panels read alike. Skills has no editor
+   *  yet, so its leaves are inert — and look inert, rather than borrowing a
+   *  hover that promises a click. */
+  let skillCategory = $state<string | null>(null);
   let memoryOpen = $state<{ scope: string; name: string } | null>(null);
   let memoryDraft = $state('');
   let memoryLoadFailed = $state(false);
@@ -60,6 +67,17 @@
     // over the first would destroy the file. Say which one this is.
     memoryLoadFailed = content === null;
     memoryDraft = content ?? '';
+  }
+
+  function scopeLabel(scope: string): string {
+    return scope.startsWith('project:')
+      ? `Proyecto · ${scope.slice('project:'.length)}`
+      : (MEMORY_SCOPE_LABELS[scope] ?? scope);
+  }
+
+  function enterMemoryScope(scope: string | null) {
+    memoryScope = scope;
+    closeMemoryFile();
   }
 
   function closeMemoryFile() {
@@ -273,33 +291,58 @@
           {:else if memoryByScope.length === 0}
             <div class="hint-box" style="font-style:italic;color:var(--text-3)">No hay ficheros de memoria todavía.</div>
           {:else}
-            <div class="memory-scopes">
-              {#each memoryByScope as [scope, entries] (scope)}
-                <div class="memory-scope-group">
-                  <!-- `project:<slug>` names one project's own memory. The
-                       fallback keeps any scope the server invents readable
-                       instead of printing a raw key. -->
-                  <div class="memory-scope-name">
-                    {scope.startsWith('project:')
-                      ? `Proyecto · ${scope.slice('project:'.length)}`
-                      : (MEMORY_SCOPE_LABELS[scope] ?? scope)}
-                  </div>
-                  <div class="memory-scope-files">
-                    {#each entries as entry (entry.name)}
-                      <button
-                        class="memory-file-row memory-file-btn"
-                        class:open={memoryOpen?.scope === scope && memoryOpen?.name === entry.name}
-                        type="button"
-                        onclick={() => openMemoryFile(scope, entry.name)}
-                      >
-                        <span class="memory-file-name">{entry.name}</span>
-                        {#if entry.title}<span class="memory-file-title">{entry.title}</span>{/if}
-                      </button>
-                    {/each}
-                  </div>
-                </div>
-              {/each}
-            </div>
+            <nav class="mem-crumbs" aria-label="Ruta">
+              <button
+                class="mem-crumb"
+                class:active={!memoryScope}
+                onclick={() => enterMemoryScope(null)}
+              >
+                Scopes
+              </button>
+              {#if memoryScope}
+                <span class="mem-sep">›</span>
+                <span class="mem-crumb active">{scopeLabel(memoryScope)}</span>
+              {/if}
+            </nav>
+
+            <ul class="mem-list">
+              {#if !memoryScope}
+                <!-- A scope is a folder: how many notes are in it, and a way in. -->
+                {#each memoryByScope as [scope, entries] (scope)}
+                  <li class="mem-row">
+                    <button class="mem-main" onclick={() => enterMemoryScope(scope)}>
+                      <span class="mem-icon" aria-hidden="true">📁</span>
+                      <span class="mem-body">
+                        <span class="mem-name">{scopeLabel(scope)}</span>
+                        <span class="mem-meta">
+                          {entries.length}
+                          {entries.length === 1 ? 'fichero' : 'ficheros'}
+                        </span>
+                      </span>
+                      <span class="mem-chev" aria-hidden="true">›</span>
+                    </button>
+                  </li>
+                {/each}
+              {:else}
+                {@const entries = memoryByScope.find(([s]) => s === memoryScope)?.[1] ?? []}
+                {#each entries as entry (entry.name)}
+                  <li class="mem-row">
+                    <button
+                      class="mem-main"
+                      class:open={memoryOpen?.name === entry.name}
+                      onclick={() => openMemoryFile(memoryScope!, entry.name)}
+                    >
+                      <span class="mem-icon" aria-hidden="true">📄</span>
+                      <span class="mem-body">
+                        <span class="mem-name">{entry.name}</span>
+                        {#if entry.title}<span class="mem-meta">{entry.title}</span>{/if}
+                      </span>
+                      <span class="mem-chev" aria-hidden="true">›</span>
+                    </button>
+                  </li>
+                {/each}
+              {/if}
+            </ul>
           {/if}
         </div>
 
@@ -361,22 +404,56 @@
           {:else if skillsByCategory.length === 0}
             <div class="hint-box" style="font-style:italic;color:var(--text-3)">No hay skills instaladas todavía.</div>
           {:else}
-            <div class="memory-scopes">
-              {#each skillsByCategory as [category, entries] (category)}
-                <div class="memory-scope-group">
-                  <div class="memory-scope-name">{category}</div>
-                  <div class="memory-scope-files">
-                    {#each entries as entry (entry.scope + '/' + entry.name)}
-                      <div class="memory-file-row">
-                        <span class="memory-file-name">{entry.name}</span>
-                        <span class="memory-file-title">{entry.description}</span>
-                        <span class="skill-scope-tag">{SKILL_SCOPE_LABELS[entry.scope] ?? entry.scope}</span>
-                      </div>
-                    {/each}
-                  </div>
-                </div>
-              {/each}
-            </div>
+            <nav class="mem-crumbs" aria-label="Ruta">
+              <button
+                class="mem-crumb"
+                class:active={!skillCategory}
+                onclick={() => (skillCategory = null)}
+              >
+                Categorías
+              </button>
+              {#if skillCategory}
+                <span class="mem-sep">›</span>
+                <span class="mem-crumb active">{skillCategory}</span>
+              {/if}
+            </nav>
+
+            <ul class="mem-list">
+              {#if !skillCategory}
+                {#each skillsByCategory as [category, entries] (category)}
+                  <li class="mem-row">
+                    <button class="mem-main" onclick={() => (skillCategory = category)}>
+                      <span class="mem-icon" aria-hidden="true">📁</span>
+                      <span class="mem-body">
+                        <span class="mem-name">{category}</span>
+                        <span class="mem-meta">
+                          {entries.length}
+                          {entries.length === 1 ? 'skill' : 'skills'}
+                        </span>
+                      </span>
+                      <span class="mem-chev" aria-hidden="true">›</span>
+                    </button>
+                  </li>
+                {/each}
+              {:else}
+                {@const entries = skillsByCategory.find(([c]) => c === skillCategory)?.[1] ?? []}
+                {#each entries as entry (entry.scope + '/' + entry.name)}
+                  <li class="mem-row">
+                    <!-- Not a button: nothing opens yet. -->
+                    <div class="mem-main static">
+                      <span class="mem-icon" aria-hidden="true">📄</span>
+                      <span class="mem-body">
+                        <span class="mem-name">{entry.name}</span>
+                        <span class="mem-meta">{entry.description}</span>
+                      </span>
+                      <span class="skill-scope-tag">
+                        {SKILL_SCOPE_LABELS[entry.scope] ?? entry.scope}
+                      </span>
+                    </div>
+                  </li>
+                {/each}
+              {/if}
+            </ul>
           {/if}
         </div>
       </section>
@@ -628,51 +705,6 @@
 .s-panel :global(.cap-off) { color: var(--text-3); }
 
 /* Memory scopes (Settings > Memoria) */
-.s-panel :global(.memory-scopes) {
-  display: flex; flex-direction: column; gap: 10px;
-}
-.s-panel :global(.memory-scope-group) {
-  background: var(--bg); border: 1px solid var(--border);
-  border-radius: var(--r-sm); padding: 8px 10px;
-}
-.s-panel :global(.memory-scope-name) {
-  font-size: 11px; font-weight: 600; color: var(--text-2);
-  text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 6px;
-}
-.s-panel :global(.memory-scope-files) {
-  display: flex; flex-direction: column; gap: 4px;
-}
-/* The plain row. Skills renders these too, and they are not clickable — the
-   hover below belongs only to the memory rows that actually open something. */
-.s-panel :global(.memory-file-row) {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  font-size: 12px;
-}
-/* The memory row is a button: it opens the file. Reset the control styling so
-   it still reads as a list entry rather than a form widget. */
-.s-panel :global(.memory-file-btn) {
-  width: 100%;
-  text-align: left;
-  background: none;
-  border: none;
-  color: inherit;
-  font: inherit;
-  cursor: pointer;
-  border-radius: var(--r-sm);
-  padding: 3px 6px;
-}
-.s-panel :global(.memory-file-btn:hover),
-.s-panel :global(.memory-file-btn.open) {
-  background: var(--surface-2);
-}
-.s-panel :global(.memory-file-name) {
-  font-family: var(--font-mono); color: var(--text);
-}
-.s-panel :global(.memory-file-title) {
-  color: var(--text-3); font-size: 11px;
-}
 .s-panel :global(.skill-scope-tag) {
   margin-left: auto; color: var(--text-3); font-size: 10.5px;
   text-transform: uppercase; letter-spacing: 0.04em; flex-shrink: 0;
@@ -784,18 +816,8 @@
 .s-panel :global(.provider-row) > :global(*),
 .s-panel :global(.prov-id-cell),
 .s-panel :global(.prov-id-cell) > :global(*),
-.s-panel :global(.memory-file-row) > :global(*),
-.s-panel :global(.mcp-server-row) > :global(*),
-.s-panel :global(.cap-item) > :global(*),
-.s-panel :global(.model-v) {
-  min-width: 0;
-}
 /* And once they may shrink, the unbreakable strings need somewhere to break. */
 .s-panel :global(.prov-endpoint),
-.s-panel :global(.memory-file-name),
-.s-panel :global(.model-v) {
-  overflow-wrap: anywhere;
-}
 
 @media (max-width: 720px) {
   .s-layout {
@@ -824,6 +846,54 @@
   .s-panel :global(.caps-grid) { grid-template-columns: 1fr 1fr; }
   .s-panel :global(.mode-grid) { grid-template-columns: 1fr; }
 }
+/* Deliberately the same language as Archivos: breadcrumbs, then rows of
+   icon + body + chevron. Duplicated rather than shared because AssetsSection
+   scopes its own styles; extracting one list component for Archivos, Memoria
+   and Skills is the right end state and wants someone watching a screen. */
+.s-panel :global(.mem-crumbs) {
+  display: flex; align-items: center; gap: 6px; font-size: 12px; margin-bottom: 8px;
+  flex-wrap: wrap;
+}
+.s-panel :global(.mem-crumbs) > :global(*) { min-width: 0; }
+.s-panel :global(.mem-crumb) {
+  background: none; border: none; padding: 2px 4px; cursor: pointer;
+  color: var(--text-3); font-size: 12px; border-radius: 4px; font-family: inherit;
+  overflow-wrap: anywhere;
+}
+.s-panel :global(.mem-crumb:hover) { color: var(--text-2); }
+.s-panel :global(.mem-crumb.active) { color: var(--text); cursor: default; }
+.s-panel :global(.mem-sep) { color: var(--text-3); }
+
+.s-panel :global(.mem-list) {
+  list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px;
+}
+.s-panel :global(.mem-main) {
+  width: 100%; display: flex; align-items: center; gap: 10px;
+  padding: 7px 10px; border-radius: var(--r-sm);
+  background: none; border: none; color: inherit; text-align: left;
+  cursor: pointer; font-family: inherit;
+}
+.s-panel :global(.mem-main:hover),
+.s-panel :global(.mem-main.open) { background: var(--surface); }
+/* A leaf with nothing behind it: no pointer, no hover. An affordance that
+   promises a click the code never makes is worse than a plain row. */
+.s-panel :global(.mem-main.static) { cursor: default; }
+.s-panel :global(.mem-main.static:hover) { background: none; }
+.s-panel :global(.mem-main) > :global(*) { min-width: 0; }
+.s-panel :global(.mem-icon) { flex-shrink: 0; font-size: 13px; }
+.s-panel :global(.mem-body) {
+  display: flex; flex-direction: column; gap: 1px; min-width: 0; flex: 1;
+}
+.s-panel :global(.mem-name) {
+  font-size: 13px; color: var(--text);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.s-panel :global(.mem-meta) {
+  font-size: 11px; color: var(--text-3);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.s-panel :global(.mem-chev) { color: var(--text-3); flex-shrink: 0; }
+
 .mem-editor { margin-top: 12px; }
 .mem-textarea {
   min-height: 260px;
