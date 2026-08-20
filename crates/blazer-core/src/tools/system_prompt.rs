@@ -16,6 +16,11 @@ fn is_computer_use_tool(tool: &ToolType) -> bool {
     )
 }
 
+/// Tools that hand back URLs, and therefore make link formatting relevant.
+fn is_web_tool(tool: &ToolType) -> bool {
+    matches!(tool, ToolType::WebSearch | ToolType::WebFetch)
+}
+
 fn is_browser_tool(tool: &ToolType) -> bool {
     matches!(
         tool,
@@ -42,6 +47,7 @@ fn is_canvas_tool(tool: &ToolType) -> bool {
 
 const COMPUTER_USE_SKILL: &str = include_str!("prompts/computer-use.md");
 const BROWSER_USE_SKILL: &str = include_str!("prompts/browser-use.md");
+const WEB_LINKS_SKILL: &str = include_str!("prompts/web-links.md");
 
 fn default_prompt_tools(surface: Option<&str>, workload: Option<PromptWorkload>) -> Vec<ToolType> {
     ToolType::all()
@@ -594,6 +600,13 @@ fn specialized_tool_guides(tool_list: &[ToolType]) -> String {
     if tool_list.iter().any(is_browser_tool) {
         guides.push(BROWSER_USE_SKILL.trim());
     }
+    // Only when the model can actually produce a URL. Observed 2026-08-20: it
+    // answered with three bare addresses, which the renderer showed as dead
+    // text until asked to wrap them. The renderer now links bare URLs anyway —
+    // this is about the text being readable, not about it being clickable.
+    if tool_list.iter().any(is_web_tool) {
+        guides.push(WEB_LINKS_SKILL.trim());
+    }
 
     if guides.is_empty() {
         String::new()
@@ -1006,6 +1019,26 @@ mod tests {
         assert!(tools.contains(&ToolType::BrowserSnapshot));
         assert!(tools.contains(&ToolType::BrowserClickAx));
         crate::tools::browser::disable_browser();
+    }
+
+    #[test]
+    fn the_link_guide_rides_only_with_the_tools_that_return_urls() {
+        // It costs tokens in every prompt it appears in, and a model with no
+        // way to fetch a URL has nothing to format.
+        let with_web = specialized_tool_guides(&[ToolType::WebSearch]);
+        assert!(with_web.contains("Sharing links"));
+
+        let without = specialized_tool_guides(&[ToolType::ReadFile]);
+        assert!(!without.contains("Sharing links"));
+    }
+
+    #[test]
+    fn the_link_guide_forbids_inventing_an_address() {
+        // The formatting is the small half. A plausible link to a page that does
+        // not exist costs a click and the credibility of every other link in the
+        // same answer.
+        let guide = specialized_tool_guides(&[ToolType::WebFetch]);
+        assert!(guide.contains("Never invent a URL"));
     }
 
     #[test]

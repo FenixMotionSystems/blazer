@@ -287,7 +287,7 @@
                   <div class="memory-scope-files">
                     {#each entries as entry (entry.name)}
                       <button
-                        class="memory-file-row"
+                        class="memory-file-row memory-file-btn"
                         class:open={memoryOpen?.scope === scope && memoryOpen?.name === entry.name}
                         type="button"
                         onclick={() => openMemoryFile(scope, entry.name)}
@@ -325,15 +325,15 @@
               ></textarea>
             {/if}
             <div class="input-row">
-              <button class="test-btn" onclick={saveOpenMemoryFile} disabled={memoryBusy || memoryLoadFailed}>
+              <button class="preset-btn" onclick={saveOpenMemoryFile} disabled={memoryBusy || memoryLoadFailed}>
                 {memoryBusy ? '…' : 'Guardar'}
               </button>
-              <button class="secondary-btn" type="button" onclick={closeMemoryFile}>Cerrar</button>
+              <button class="preset-btn" type="button" onclick={closeMemoryFile}>Cerrar</button>
               {#if memoryConfirmDelete}
                 <button class="btn-danger" type="button" onclick={deleteOpenMemoryFile} disabled={memoryBusy}>
                   Confirmar borrado
                 </button>
-                <button class="secondary-btn" type="button" onclick={() => (memoryConfirmDelete = false)}>
+                <button class="preset-btn" type="button" onclick={() => (memoryConfirmDelete = false)}>
                   Cancelar
                 </button>
               {:else}
@@ -642,9 +642,17 @@
 .s-panel :global(.memory-scope-files) {
   display: flex; flex-direction: column; gap: 4px;
 }
-/* The row is a button now: it opens the file. Reset the control styling so it
-   still reads as a list entry rather than a form widget. */
+/* The plain row. Skills renders these too, and they are not clickable — the
+   hover below belongs only to the memory rows that actually open something. */
 .s-panel :global(.memory-file-row) {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 12px;
+}
+/* The memory row is a button: it opens the file. Reset the control styling so
+   it still reads as a list entry rather than a form widget. */
+.s-panel :global(.memory-file-btn) {
   width: 100%;
   text-align: left;
   background: none;
@@ -654,13 +662,9 @@
   cursor: pointer;
   border-radius: var(--r-sm);
   padding: 3px 6px;
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  font-size: 12px;
 }
-.s-panel :global(.memory-file-row:hover),
-.s-panel :global(.memory-file-row.open) {
+.s-panel :global(.memory-file-btn:hover),
+.s-panel :global(.memory-file-btn.open) {
   background: var(--surface-2);
 }
 .s-panel :global(.memory-file-name) {
