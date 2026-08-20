@@ -22,6 +22,34 @@ pub struct ToolCallRequest {
 ///   - a parsed call whose `name` isn't in `allowed_tools` (the tools
 ///     actually offered to the model this turn) is dropped instead of
 ///     executed, since a real call can only ever name an offered tool.
+/// The arguments of a call, whichever envelope the model reached for.
+///
+/// The documented shape is `{"name": …, "arguments": {…}}`, and when that is
+/// what arrived it is taken exactly as written — a model that got it right must
+/// not have stray keys merged in behind its back.
+///
+/// But one that put the fields at the top level has still said precisely what
+/// it wants. Handing the tool an empty object throws that away and answers with
+/// a missing-field error, which names the wrong problem: seen on 2026-08-20, a
+/// `plan_write` whose `content` sat outside `arguments` was told it was missing
+/// a `title`, and the model spent its next turn repairing the field we had
+/// pointed at instead of the envelope that was actually wrong.
+fn arguments_from(val: &serde_json::Value) -> serde_json::Value {
+    if let Some(args) = val.get("arguments") {
+        return args.clone();
+    }
+    let Some(obj) = val.as_object() else {
+        return serde_json::Value::Object(Default::default());
+    };
+    // `name` addresses the call; everything beside it was meant for the tool.
+    serde_json::Value::Object(
+        obj.iter()
+            .filter(|(key, _)| key.as_str() != "name")
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    )
+}
+
 pub fn parse_tool_calls(text: &str, allowed_tools: &[ToolType]) -> Vec<ToolCallRequest> {
     let mut calls = Vec::new();
     let mut remaining = text;
@@ -38,7 +66,18 @@ pub fn parse_tool_calls(text: &str, allowed_tools: &[ToolType]) -> Vec<ToolCallR
             continue;
         }
 
-        let after_open = &remaining[start + open_len..];
+        // A model that writes `<tool_call> <tool_call>{…}` has opened twice.
+        // Without this the second tag becomes the payload, the JSON never
+        // parses, and the call disappears with no error for anyone to see.
+        let mut after_open = &remaining[start + open_len..];
+        loop {
+            let trimmed = after_open.trim_start();
+            match find_next_tool_open(trimmed) {
+                Some((0, len)) => after_open = &trimmed[len..],
+                _ => break,
+            }
+        }
+        let after_open = after_open;
         if let Some((end, close_len)) = find_next_tool_close(after_open) {
             let json_str = after_open[..end].trim();
             let parsed = parse_tool_call_json(json_str, "closed");
@@ -48,10 +87,7 @@ pub fn parse_tool_calls(text: &str, allowed_tools: &[ToolType]) -> Vec<ToolCallR
                     "tool_call parsed ok"
                 );
                 let name = val["name"].as_str().unwrap_or("").to_string();
-                let args = val
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Object(Default::default()));
+                let args = arguments_from(&val);
                 if !name.is_empty() {
                     calls.push(resolve_call(name, args, allowed_tools));
                 }
@@ -68,10 +104,7 @@ pub fn parse_tool_calls(text: &str, allowed_tools: &[ToolType]) -> Vec<ToolCallR
                     "truncated tool_call parsed ok"
                 );
                 let name = val["name"].as_str().unwrap_or("").to_string();
-                let args = val
-                    .get("arguments")
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Object(Default::default()));
+                let args = arguments_from(&val);
                 if !name.is_empty() {
                     calls.push(resolve_call(name, args, allowed_tools));
                 }
@@ -1317,4 +1350,60 @@ pub fn is_read_only(tool: &ToolType) -> bool {
             | ToolType::CanvasEdit
             | ToolType::KnowledgeSearch
     )
+}
+
+#[cfg(test)]
+mod envelope_repair_tests {
+    use super::*;
+
+    // Both shapes below are verbatim from a deep-research turn on 2026-08-20
+    // (Ornith 1.5). Neither reached the tool, and the turn died.
+
+    #[test]
+    fn fields_written_outside_arguments_are_still_the_arguments() {
+        // The model wrote `content` at the top level. We handed the tool an
+        // empty object, so it reported a missing `title` — true, but not the
+        // problem, and the model spent its next turn "fixing" the field we
+        // named instead of the envelope that was actually wrong.
+        let text = r##"<tool_call>{"name": "plan_write", "content": "# Alternativas"}</tool_call>"##;
+        let calls = parse_tool_calls(text, ToolType::all());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "plan_write");
+        assert_eq!(calls[0].arguments["content"], "# Alternativas");
+        assert!(
+            calls[0].arguments.get("name").is_none(),
+            "`name` addresses the call, it is not one of its arguments"
+        );
+    }
+
+    #[test]
+    fn a_real_arguments_object_is_never_second_guessed() {
+        // Only salvage when there is nothing to salvage from. A model that got
+        // the envelope right must not have stray top-level keys merged in.
+        let text = r#"<tool_call>{"name": "read_file", "path": "wrong.rs", "arguments": {"path": "right.rs"}}</tool_call>"#;
+        let calls = parse_tool_calls(text, ToolType::all());
+        assert_eq!(calls[0].arguments["path"], "right.rs");
+    }
+
+    #[test]
+    fn an_empty_arguments_object_still_means_no_arguments() {
+        // `{"arguments": {}}` is a deliberate no-argument call, not a mistake
+        // to repair.
+        let text = r#"<tool_call>{"name": "list_dir", "arguments": {}}</tool_call>"#;
+        let calls = parse_tool_calls(text, ToolType::all());
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0].arguments.as_object().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_doubled_open_tag_does_not_swallow_the_call() {
+        // Emitted twice in the same turn: `<tool_call> <tool_call>{…}`. The
+        // second tag became the payload, the JSON never parsed, and the call
+        // vanished without an error anyone could see.
+        let text = r#"<tool_call> <tool_call>{"name": "plan_read", "arguments": {"filename": "p.md"}}</tool_call>"#;
+        let calls = parse_tool_calls(text, ToolType::all());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "plan_read");
+        assert_eq!(calls[0].arguments["filename"], "p.md");
+    }
 }
