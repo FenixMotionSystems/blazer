@@ -78,12 +78,11 @@ impl App {
     /// TUI would run its own browser flow, which is a different feature.
     pub(super) fn open_chatgpt_modal(&mut self) {
         if Self::resolved_connection_mode() != "server" {
-            self.push_system_message(
-                "Vincular ChatGPT desde la TUI requiere modo servidor: la cuenta la guarda el \
-                 servidor, que es quien gasta la suscripción. En modo directo hará falta el \
-                 flujo con navegador, que aún no está."
-                    .to_string(),
-            );
+            // Direct mode gets the browser flow instead of this modal: the
+            // account belongs to this machine, and here `localhost` really is
+            // this machine, so there is nothing to read off a screen and retype.
+            let message = self.link_chatgpt_direct();
+            self.push_system_message(message);
             return;
         }
         self.modal = Some(AppModal::ChatGpt(ChatGptModal::new()));
