@@ -74,8 +74,12 @@ pub fn parse_link_state(value: &serde_json::Value) -> ChatGptLink {
 }
 
 impl App {
-    /// `/chatgpt` — open the link modal. Server mode only: in direct mode the
-    /// TUI would run its own browser flow, which is a different feature.
+    /// Open the link flow. Reached from `/provider` by picking the ChatGPT
+    /// entry, where every other provider would ask for an API key — there is no
+    /// key to ask for here, so this stands in its place.
+    ///
+    /// Server mode shows a device code; direct mode runs the browser flow,
+    /// because there `localhost` really is this machine.
     pub(super) fn open_chatgpt_modal(&mut self) {
         if Self::resolved_connection_mode() != "server" {
             // Direct mode gets the browser flow instead of this modal: the
