@@ -943,13 +943,21 @@ impl Agent {
                 "Work decisively and efficiently. Read, edit, run, and verify without pausing for confirmation.\n",
                 "Still respect security rules (blocked paths, forbidden commands). Always verify before publishing."
             ),
+            // Deliberately states the RULE and not a roster. The roster used to
+            // be spelled out here, and it was written when this mode meant
+            // reading a codebase — so it never listed web_search. Deep Research
+            // reuses this mode for its read-only guarantee and inherited a
+            // sentence telling it that searching the web was unavailable, which
+            // it believed: a research run on 2026-08-21 answered from memory
+            // without a single search. A hand-written list is a second source of
+            // truth, and it drifts from the real tool list without anyone
+            // noticing.
             PermissionMode::Plan => concat!(
                 "## Permission mode: read-only\n",
-                "You can inspect but not modify. Available: read_file, list_dir, grep, glob, tool_search,\n",
-                "host_capabilities, memory_index, memory_read, skill_index, skill_read. As a swarm member you also have\n",
-                "swarm_message.\n",
+                "You can inspect but not modify. Every tool offered in your tool list is available to you,\n",
+                "including the ones that reach the network to read — searching and fetching are reading.\n",
                 "Blocked (they will error if you try): write_file, edit_file, bash, git, workspace_exec, and every other\n",
-                "state-changing tool. The plan_write / plan_edit tools exist ONLY for the plan role.\n",
+                "tool that changes state. The plan_write / plan_edit tools exist ONLY for the plan role.\n",
                 "Your specific mission is defined by your agent role above — follow it exactly, do not improvise a\n",
                 "different job. Deliver your result in your FINAL MESSAGE; if you are a swarm member it is delivered to the\n",
                 "coordinator automatically when your turn ends."
@@ -7639,6 +7647,26 @@ mod child_context_window_tests {
 
 #[cfg(test)]
 mod child_profile_override_tests {
+    #[test]
+    fn read_only_mode_never_names_which_tools_exist() {
+        // The old text enumerated what was available, and the list predated the
+        // web tools. Deep Research runs in this mode and believed the sentence:
+        // on 2026-08-21 it answered a research question from memory without a
+        // single search, explaining that web_search was "blocked in this mode".
+        //
+        // The tool list is the tool list. This prompt states the rule — read,
+        // do not modify — and must not keep a second copy of the roster.
+        let text = Agent::permission_mode_system_prompt(&PermissionMode::Plan);
+        assert!(
+            !text.contains("read_file, list_dir"),
+            "no roster: it drifts from the real tool list and the model believes it"
+        );
+        assert!(
+            text.contains("searching and fetching are reading"),
+            "a read-only mode must say that reading the web still counts as reading"
+        );
+    }
+
     use super::*;
 
     /// A profile that says nothing about permissions gets the agent type's.
