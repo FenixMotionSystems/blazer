@@ -34,20 +34,74 @@ pub struct ToolCallRequest {
 /// `plan_write` whose `content` sat outside `arguments` was told it was missing
 /// a `title`, and the model spent its next turn repairing the field we had
 /// pointed at instead of the envelope that was actually wrong.
-fn arguments_from(val: &serde_json::Value) -> serde_json::Value {
+fn arguments_from(val: &serde_json::Value, name_key: &str) -> serde_json::Value {
     if let Some(args) = val.get("arguments") {
         return args.clone();
     }
     let Some(obj) = val.as_object() else {
         return serde_json::Value::Object(Default::default());
     };
-    // `name` addresses the call; everything beside it was meant for the tool.
+    // The name addresses the call; everything beside it was meant for the tool.
     serde_json::Value::Object(
         obj.iter()
-            .filter(|(key, _)| key.as_str() != "name")
+            .filter(|(key, _)| key.as_str() != name_key)
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect(),
     )
+}
+
+/// The keys a model reaches for when it names a tool call.
+///
+/// `name` is the documented one, and the only one a well-formed call needs.
+/// The rest are what actually turned up in transcripts: on 2026-08-22 a search
+/// run stopped mid-sentence because the model wrote `"command": "web_search"`,
+/// the name came back empty, and a call that had said exactly what it wanted
+/// was dropped without a word to anyone.
+const NAME_KEYS: [&str; 5] = ["name", "tool_name", "tool", "command", "function"];
+
+/// The name a call addresses, and the arguments meant for it.
+///
+/// `None` when no key names a tool — the call cannot be acted on, and the
+/// caller must say so rather than let it vanish.
+fn name_and_arguments(val: &serde_json::Value) -> Option<(String, serde_json::Value)> {
+    let obj = val.as_object()?;
+    let (key, name) = NAME_KEYS.iter().find_map(|key| {
+        let name = obj.get(*key)?.as_str()?.trim();
+        (!name.is_empty()).then(|| (*key, name.to_string()))
+    })?;
+    if key != "name" {
+        tracing::debug!(name_key = key, name = %name, "tool_call named by an alias key");
+    }
+    Some((name, arguments_from(val, key)))
+}
+
+/// A `<tool_call>` block that yielded nothing usable.
+///
+/// Dropping it is what ends a run in silence: the turn finishes with no calls,
+/// takes the natural-stop path, and the last thing anyone sees is the model
+/// announcing what it is about to look up. On 2026-08-22 a research run died
+/// exactly there, having opened a call without its brace — the GPU went quiet
+/// mid-question and nothing on screen said why.
+///
+/// Routing it to [`INVALID_TOOL_NAME`] keeps the turn alive and puts the
+/// malformation where it can be read instead of guessed at.
+fn malformed_call(raw: &str) -> ToolCallRequest {
+    tracing::warn!(
+        raw_head = %log_head_fragment(raw, 240),
+        "tool_call block yielded no usable call; answering with an error"
+    );
+    ToolCallRequest {
+        name: INVALID_TOOL_NAME.to_string(),
+        arguments: serde_json::json!({
+            "tool": "(malformed tool_call)",
+            "error": format!(
+                "That tool call could not be read. A call must be one complete JSON object of \
+                 the form {{\"name\": \"…\", \"arguments\": {{…}}}}, inside a single \
+                 <tool_call> block. Write it again. What arrived was: {}",
+                log_head_fragment(raw, 240)
+            ),
+        }),
+    }
 }
 
 pub fn parse_tool_calls(text: &str, allowed_tools: &[ToolType]) -> Vec<ToolCallRequest> {
@@ -81,33 +135,24 @@ pub fn parse_tool_calls(text: &str, allowed_tools: &[ToolType]) -> Vec<ToolCallR
         if let Some((end, close_len)) = find_next_tool_close(after_open) {
             let json_str = after_open[..end].trim();
             let parsed = parse_tool_call_json(json_str, "closed");
-            if let Some(val) = parsed {
-                tracing::debug!(
-                    name = val["name"].as_str().unwrap_or("?"),
-                    "tool_call parsed ok"
-                );
-                let name = val["name"].as_str().unwrap_or("").to_string();
-                let args = arguments_from(&val);
-                if !name.is_empty() {
+            match parsed.as_ref().and_then(name_and_arguments) {
+                Some((name, args)) => {
+                    tracing::debug!(name = %name, "tool_call parsed ok");
                     calls.push(resolve_call(name, args, allowed_tools));
                 }
+                None => calls.push(malformed_call(json_str)),
             }
             remaining = &after_open[end + close_len..];
         } else {
             // Fallback for truncated/cut-off tool calls: parse the rest of the text
             let json_str = after_open.trim();
             let parsed = parse_tool_call_json(json_str, "unterminated");
-
-            if let Some(val) = parsed {
-                tracing::debug!(
-                    name = val["name"].as_str().unwrap_or("?"),
-                    "truncated tool_call parsed ok"
-                );
-                let name = val["name"].as_str().unwrap_or("").to_string();
-                let args = arguments_from(&val);
-                if !name.is_empty() {
+            match parsed.as_ref().and_then(name_and_arguments) {
+                Some((name, args)) => {
+                    tracing::debug!(name = %name, "truncated tool_call parsed ok");
                     calls.push(resolve_call(name, args, allowed_tools));
                 }
+                None => calls.push(malformed_call(json_str)),
             }
             break;
         }
@@ -170,6 +215,19 @@ fn resolve_call(
 pub const INVALID_TOOL_NAME: &str = "__invalid_tool_call";
 
 fn parse_tool_call_json(json_str: &str, context: &'static str) -> Option<serde_json::Value> {
+    // A model that dropped the opening brace still said exactly what it wanted.
+    // Every candidate here already starts with `{`, so the recursion is one
+    // level deep and cannot spin.
+    for candidate in restore_object_braces(json_str) {
+        if let Some(value) = parse_tool_call_json(&candidate, context) {
+            tracing::warn!(
+                tool_call_context = context,
+                raw_head = %log_head_fragment(json_str, 120),
+                "tool_call JSON recovered by restoring the object braces"
+            );
+            return Some(value);
+        }
+    }
     match serde_json::from_str::<serde_json::Value>(json_str) {
         Ok(value) => return Some(value),
         Err(first_error) => {
@@ -261,6 +319,35 @@ fn parse_tool_call_json(json_str: &str, context: &'static str) -> Option<serde_j
             }
         }
     }
+}
+
+/// Candidate repairs for an object body written without its braces.
+///
+/// Seen on 2026-08-22: `<tool_call>"name": "web_search", "arguments": {…}`.
+/// Nothing about that is ambiguous — the braces are the only thing missing —
+/// but `serde_json` reads it as a bare string and the call is lost.
+///
+/// The guard is deliberately narrow: the payload must open on a quoted key
+/// followed by a colon. Prose never does that, so this cannot swallow text
+/// the model meant as words. Two candidates are offered because the model may
+/// or may not have written the closing brace; a stray trailing one is stripped
+/// downstream by [`balanced_json_prefix`], and a missing one by
+/// [`parse_with_completion_suffix`].
+fn restore_object_braces(json_str: &str) -> Vec<String> {
+    let trimmed = json_str.trim();
+    if trimmed.is_empty() || trimmed.starts_with('{') || trimmed.starts_with('[') {
+        return Vec::new();
+    }
+    let Some(after_quote) = trimmed.strip_prefix('"') else {
+        return Vec::new();
+    };
+    let Some(key_end) = find_next_unescaped_quote(after_quote, 0) else {
+        return Vec::new();
+    };
+    if !after_quote[key_end + 1..].trim_start().starts_with(':') {
+        return Vec::new();
+    }
+    vec![format!("{{{trimmed}}}"), format!("{{{trimmed}")]
 }
 
 /// Names a tool block can open with. The wrapper around them varies by model
@@ -1050,6 +1137,76 @@ pub fn tool_type_from_name(name: &str) -> Option<ToolType> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The four shapes below are transcribed from the run that died on
+    // 2026-08-22: a web search that stopped mid-question because the model
+    // wrote its call slightly wrong and the parser answered with silence.
+
+    #[test]
+    fn parse_call_missing_its_opening_brace() {
+        let text = "<tool_call>\"name\": \"web_search\", \"arguments\": {\"query\": \"JST XHP50 datasheet\"}}</tool_call>";
+        let calls = parse_tool_calls(text, ToolType::all());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "web_search");
+        assert_eq!(calls[0].arguments["query"], "JST XHP50 datasheet");
+    }
+
+    #[test]
+    fn parse_call_named_by_command_instead_of_name() {
+        let text = "<tool_call>{\"command\": \"web_search\", \"arguments\": {\"query\": \"Hirose HL series\"}}</tool_call>";
+        let calls = parse_tool_calls(text, ToolType::all());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "web_search");
+        assert_eq!(calls[0].arguments["query"], "Hirose HL series");
+    }
+
+    #[test]
+    fn parse_call_both_unbraced_and_misnamed() {
+        // Verbatim shape of the call the run actually stopped on.
+        let text = "<tool_call>\n<tool_call> \"command\": \"web_search\", \"arguments\": {\"max_results\": 5, \"query\": \"JST XHP50 connector 5.0mm pitch current rating\"}";
+        let calls = parse_tool_calls(text, ToolType::all());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "web_search");
+        assert_eq!(calls[0].arguments["max_results"], 5);
+    }
+
+    #[test]
+    fn an_alias_key_never_leaks_into_the_arguments() {
+        let text = "<tool_call>{\"command\": \"web_search\", \"query\": \"pitch 5mm\"}</tool_call>";
+        let calls = parse_tool_calls(text, ToolType::all());
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "web_search");
+        assert!(
+            calls[0].arguments.get("command").is_none(),
+            "the key that named the call was meant for us, not for the tool"
+        );
+        assert_eq!(calls[0].arguments["query"], "pitch 5mm");
+    }
+
+    #[test]
+    fn an_unreadable_call_answers_with_an_error_instead_of_vanishing() {
+        // Silence here is what ended the run: no calls means the turn takes
+        // the natural-stop path and the whole thing halts mid-sentence.
+        let text = "<tool_call>totally not json</tool_call>";
+        let calls = parse_tool_calls(text, ToolType::all());
+        assert_eq!(calls.len(), 1, "the turn must not be left with no calls");
+        assert_eq!(calls[0].name, INVALID_TOOL_NAME);
+        let error = calls[0].arguments["error"].as_str().unwrap();
+        assert!(
+            error.contains("totally not json"),
+            "the error must quote what arrived: {error}"
+        );
+    }
+
+    #[test]
+    fn brace_repair_leaves_prose_alone() {
+        // The guard is what keeps this from swallowing words: an object body
+        // opens on a quoted key and a colon, and prose does not.
+        assert!(restore_object_braces("just talking about a tool_call").is_empty());
+        assert!(restore_object_braces("\"quoted but no colon\"").is_empty());
+        assert!(restore_object_braces("{\"name\": \"already fine\"}").is_empty());
+        assert!(!restore_object_braces("\"name\": \"web_search\"").is_empty());
+    }
 
     #[test]
     fn parse_write_file_with_literal_newlines() {

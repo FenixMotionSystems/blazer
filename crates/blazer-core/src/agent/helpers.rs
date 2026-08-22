@@ -154,7 +154,7 @@ pub(super) fn looks_like_image_path(path: &str) -> bool {
 /// `<tool_call>` — right for deciding whether a turn said anything to the user,
 /// wrong for the text we persist and replay, where the model needs to see the
 /// call it made.
-pub(super) fn strip_thinking_blocks(content: &str) -> String {
+pub fn strip_thinking_blocks(content: &str) -> String {
     let mut out = content.to_string();
     for tag in ["think", "thinking"] {
         out = strip_named_tag_blocks(&out, tag);
@@ -440,7 +440,6 @@ mod tests {
         assert!(plan.contains("Confirmar el baseline"));
     }
 
-    #[test]
     #[test]
     fn thinking_cut_off_mid_sentence_still_leaves_the_content() {
         // Observed on the MI50: the reply hit the output cap while still inside
