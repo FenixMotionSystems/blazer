@@ -1848,6 +1848,7 @@ mod tests {
             )),
             accounts_path: std::sync::Arc::new(worktrees_dir.join("accounts.json")),
             chatgpt_login: Default::default(),
+            live_sinks: Default::default(),
             research_config: std::sync::Arc::new(tokio::sync::RwLock::new(
                 crate::config::ResearchConfig::default(),
             )),

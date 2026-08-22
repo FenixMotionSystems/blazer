@@ -1080,6 +1080,23 @@ function handleMessage(msg: Record<string, unknown>): void {
     || (msgSessionId === _generatingSessionId && !app.activeChatId);
   const isActiveSession = isForegroundSession;
 
+  // A run outlives the tab that started it: reload the page mid-answer and the
+  // server keeps working while this tab comes back believing nothing is
+  // happening — no spinner, no stop button, and the composer offering to send
+  // a second message into a turn already in progress.
+  //
+  // Live traffic for the open session is the proof. If the server is streaming
+  // to us, we are generating, whoever asked for it.
+  if (
+    isForegroundSession
+    && !isBuilderSession
+    && !app.isGenerating
+    && ['chunk', 'thinking', 'tool_request'].includes(msg.type as string)
+  ) {
+    app.isGenerating = true;
+    if (msgSessionId) _generatingSessionId = msgSessionId;
+  }
+
   switch (msg.type as string) {
 
     case 'chunk': {

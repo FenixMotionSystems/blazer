@@ -198,6 +198,54 @@ pub struct AppState {
     /// purpose: the window is fifteen minutes, and a half-finished auth
     /// handshake on disk is a liability with no matching benefit.
     pub chatgpt_login: chatgpt_auth::PendingLoginState,
+    /// Where each session's live events go right now. See [`LiveSinks`].
+    pub live_sinks: LiveSinks,
+}
+
+/// The socket a running session is currently speaking to.
+///
+/// A run lives on the server, not in the tab: reloading the page replaces the
+/// connection while the agent keeps working. Capturing the sender once, when
+/// the run starts, is what made a mid-run refresh go black — every chunk after
+/// the reload was written into a channel whose reader had already gone away,
+/// and the only way to see progress was to reload again and read the
+/// transcript back off disk. On 2026-08-22 Javiju watched a research run for
+/// three minutes that way: the GPU audibly working, the screen showing
+/// nothing.
+///
+/// So the destination is looked up per message instead of captured once, and a
+/// client that asks for a session claims its stream.
+#[derive(Clone, Default)]
+pub struct LiveSinks(
+    Arc<
+        tokio::sync::RwLock<
+            std::collections::HashMap<String, tokio::sync::mpsc::UnboundedSender<WsMessage>>,
+        >,
+    >,
+);
+
+impl LiveSinks {
+    /// Point a session's live events at this connection.
+    pub async fn bind(&self, session_id: &str, tx: tokio::sync::mpsc::UnboundedSender<WsMessage>) {
+        if session_id.is_empty() {
+            return;
+        }
+        self.0.write().await.insert(session_id.to_string(), tx);
+    }
+
+    /// Stop tracking a session — its run is over.
+    pub async fn release(&self, session_id: &str) {
+        self.0.write().await.remove(session_id);
+    }
+
+    /// The sender to use for this session, if one is bound and still open.
+    pub async fn sender_for(
+        &self,
+        session_id: &str,
+    ) -> Option<tokio::sync::mpsc::UnboundedSender<WsMessage>> {
+        let bound = self.0.read().await.get(session_id).cloned()?;
+        (!bound.is_closed()).then_some(bound)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -940,6 +988,7 @@ async fn main() -> Result<()> {
         tools_web_config,
         search_tiers,
         chatgpt_login: Default::default(),
+        live_sinks: Default::default(),
     };
 
     // Background: migrate sessions from old workspace-scoped paths + prune on startup.
@@ -1666,6 +1715,18 @@ async fn handle_client_message(
                     },
                 )?.into()));
                 return Ok(());
+            }
+            // Opening a session is how a client says "I am watching this one".
+            // After a reload that is the only signal there is, and without it a
+            // run started by the previous connection would spend the rest of
+            // its life talking to a socket nobody is listening on.
+            //
+            // Only a session with a run in flight is rebound: an idle one has
+            // nothing to redirect, and binding every session a user merely
+            // clicks through would grow the map for the life of the process.
+            if state.session_manager.get(&id).await.is_some() {
+                info!("Reattaching live stream for session {id} to this connection");
+                state.live_sinks.bind(&id, tx.clone()).await;
             }
             match load_protocol_session_with_index_workspace(
                 &sessions_dir_for_surface(&state.config, surface),
@@ -3268,10 +3329,20 @@ async fn handle_client_message(
                 tracker
             });
 
+            // This connection owns the session's stream until another claims it.
+            state.live_sinks.bind(&session_id, tx.clone()).await;
+
             tokio::spawn(async move {
                 let mut research_tracker = research_tracker;
                 while let Some(agent_msg) = agent_rx.recv().await {
                     let sid = session_id_c.clone();
+                    // Resolved per message, never captured: the tab watching
+                    // this run may not be the tab that started it.
+                    let tx_c = state_c
+                        .live_sinks
+                        .sender_for(&sid)
+                        .await
+                        .unwrap_or_else(|| tx_c.clone());
                     // Deep Research: status events derived from the run's tool
                     // traffic (no extra model cost), plus the plan-gate ask
                     // reshaping (accept/reject — spec §B5.2).
@@ -3650,6 +3721,9 @@ async fn handle_client_message(
                         }
                     }
                 }
+                // The run is over: nothing more will be sent for this session,
+                // so stop holding a socket open in the map on its behalf.
+                state_c.live_sinks.release(&session_id_c).await;
                 state_c.session_manager.remove(&session_id_c).await;
             });
         }
@@ -4001,6 +4075,7 @@ mod project_root_tests {
             )),
             accounts_path: std::sync::Arc::new(worktrees_dir.join("accounts.json")),
             chatgpt_login: Default::default(),
+            live_sinks: Default::default(),
             research_config: std::sync::Arc::new(tokio::sync::RwLock::new(
                 crate::config::ResearchConfig::default(),
             )),
