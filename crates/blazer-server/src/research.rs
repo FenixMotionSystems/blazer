@@ -784,7 +784,7 @@ pub async fn run_searcher(
         handle,
         "You are a research query planner.",
         searcher_prompt(topic, plan, settings.max_searches_per_topic),
-        512,
+        1024,
     )
     .await
     {
@@ -858,7 +858,7 @@ pub async fn run_reviewer(
         handle,
         "You are a research coverage reviewer.",
         reviewer_prompt(question, plan, run_dir),
-        256,
+        1024,
     )
     .await
     {
@@ -888,7 +888,7 @@ pub async fn run_curator_snapshot(
         handle,
         "You are a research curator.",
         curator_prompt(plan, run_dir),
-        1024,
+        2048,
     )
     .await
     {

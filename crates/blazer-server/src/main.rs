@@ -514,6 +514,16 @@ pub(crate) async fn complete_with_handle(
         ChatInput {
             system,
             messages: vec![LlmChatMessage::text("user", prompt)],
+            // These are one-shot helpers with small caps, and reasoning here is
+            // pure loss: there is no next turn to replay it into (the Reasoning
+            // event below is already discarded), and a thinking model spends the
+            // cap before it ever answers. On 2026-08-22 the research reviewer
+            // returned 256 tokens of `<think>` and not one word of critique —
+            // which was then injected into the conversation as its feedback.
+            //
+            // "none" is capability-guarded downstream: templates without the
+            // toggle are left exactly as they were.
+            reasoning_effort: Some("none".to_string()),
             ..Default::default()
         },
         CancellationToken::new(),
@@ -532,7 +542,12 @@ pub(crate) async fn complete_with_handle(
         }
     }
 
-    Ok(content.trim().to_string())
+    // A model that ignores the toggle still thinks out loud, and inline
+    // reasoning is not an answer. Strip it rather than hand a caller
+    // somebody's private deliberation as their result.
+    Ok(blazer_core::agent::strip_thinking_blocks(&content)
+        .trim()
+        .to_string())
 }
 
 /// OpenCode's title-generation system prompt. The Gemma title model was
