@@ -205,11 +205,23 @@ pub async fn put_handler(
     let temp_path = path.with_extension(".md.tmp");
     match std::fs::write(&temp_path, &payload.content) {
         Ok(_) => {
-            if std::fs::rename(&temp_path, &path).is_ok() {
-                Ok(StatusCode::OK)
-            } else {
-                Err(StatusCode::INTERNAL_SERVER_ERROR)
+            if std::fs::rename(&temp_path, &path).is_err() {
+                return Err(StatusCode::INTERNAL_SERVER_ERROR);
             }
+            // The mirror of the delete case: a note written from the panel and
+            // left out of the index is one the agent never learns exists. The
+            // agent's own memory_save has always maintained this; the panel
+            // simply never did.
+            //
+            // Title from the same H1 the listing uses, so the index and the
+            // list agree on what a file is called.
+            let title = extract_title(&payload.content).unwrap_or_else(|| name.to_string());
+            if let Err(error) =
+                blazer_core::tools::memory::upsert_memory_index_entry(&dir, name, &title)
+            {
+                tracing::warn!(error = %error, name = %name, "MEMORY.md not updated after write");
+            }
+            Ok(StatusCode::OK)
         }
         Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
     }
@@ -232,10 +244,19 @@ pub async fn delete_handler(
         return Err(StatusCode::NOT_FOUND);
     }
 
-    match std::fs::remove_file(&path) {
-        Ok(_) => Ok(StatusCode::OK),
-        Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+    if std::fs::remove_file(&path).is_err() {
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
     }
+    // The index is what the agent trusts to know what it remembers. Leaving the
+    // entry behind would advertise a note that is gone — worse than either
+    // state, because it sends the agent to fetch nothing.
+    //
+    // Failing here does NOT fail the delete: the file is already gone, and
+    // reporting an error would invite a retry of something that succeeded.
+    if let Err(error) = blazer_core::tools::memory::remove_memory_index_entry(&dir, name) {
+        tracing::warn!(error = %error, name = %name, "MEMORY.md not updated after delete");
+    }
+    Ok(StatusCode::OK)
 }
 
 #[cfg(test)]

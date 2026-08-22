@@ -605,6 +605,47 @@ pub fn upsert_memory_index_entry(
     Ok(())
 }
 
+/// Drop the entry for `rel_path` from `<scope_dir>/MEMORY.md`.
+///
+/// The counterpart `upsert_memory_index_entry` never had. Without it a deleted
+/// note stays advertised in the index, and the agent reads "this exists", goes
+/// to fetch it, and finds nothing — worse than either state, because the index
+/// is what it trusts to know what it remembers.
+///
+/// Matches on the link target rather than the whole line, exactly as the upsert
+/// does, so an entry whose title drifted from the file's H1 is still found.
+///
+/// A missing index, or an entry that was never there, is not an error: the
+/// caller has just deleted a file and the goal is that nothing points at it.
+pub fn remove_memory_index_entry(
+    scope_dir: &std::path::Path,
+    rel_path: &str,
+) -> anyhow::Result<()> {
+    let memory_md_path = scope_dir.join("MEMORY.md");
+    if !memory_md_path.exists() {
+        return Ok(());
+    }
+    let existing = std::fs::read_to_string(&memory_md_path)
+        .map_err(|e| anyhow::anyhow!("cannot read MEMORY.md: {}", e))?;
+
+    let link_target = format!("]({})", rel_path);
+    let kept: Vec<&str> = existing
+        .lines()
+        .filter(|line| !line.trim_start_matches('-').trim().contains(&link_target))
+        .collect();
+    if kept.len() == existing.lines().count() {
+        return Ok(());
+    }
+
+    let mut out = kept.join("\n");
+    if existing.ends_with('\n') {
+        out.push('\n');
+    }
+    std::fs::write(&memory_md_path, out)
+        .map_err(|e| anyhow::anyhow!("cannot write MEMORY.md: {}", e))?;
+    Ok(())
+}
+
 // =============================================================================
 // Remote memory trait + HTTP implementation
 // =============================================================================
@@ -780,6 +821,52 @@ pub async fn memory_save(args: &Value, manifest: Option<&str>) -> Result<String>
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn deleting_a_note_takes_it_out_of_the_index() {
+        // The bug this closes: the panel is the only way to delete a memory
+        // file, and it removed the file while leaving MEMORY.md advertising it.
+        // The agent trusts that index to know what it remembers.
+        let dir = tempfile::tempdir().unwrap();
+        upsert_memory_index_entry(dir.path(), "notes/one.md", "Primera").unwrap();
+        upsert_memory_index_entry(dir.path(), "notes/two.md", "Segunda").unwrap();
+
+        remove_memory_index_entry(dir.path(), "notes/one.md").unwrap();
+
+        let index = std::fs::read_to_string(dir.path().join("MEMORY.md")).unwrap();
+        assert!(!index.contains("notes/one.md"), "the deleted note is gone");
+        assert!(index.contains("notes/two.md"), "its neighbour survives");
+        assert!(index.contains("# MEMORY.md"), "the header survives");
+    }
+
+    #[test]
+    fn a_drifted_title_does_not_hide_the_entry() {
+        // Matching the link target and not the whole line, same as the upsert:
+        // a title edited in the file no longer matches what the index recorded,
+        // and matching on it would leave the entry behind.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("MEMORY.md"),
+            "# MEMORY.md\n\n- [a.md](a.md) — un titulo que ya no coincide\n",
+        )
+        .unwrap();
+        remove_memory_index_entry(dir.path(), "a.md").unwrap();
+        let index = std::fs::read_to_string(dir.path().join("MEMORY.md")).unwrap();
+        assert!(!index.contains("a.md"));
+    }
+
+    #[test]
+    fn removing_what_was_never_indexed_is_not_a_failure() {
+        // The caller has just deleted a file; the goal is that nothing points
+        // at it. A missing index already satisfies that.
+        let dir = tempfile::tempdir().unwrap();
+        assert!(remove_memory_index_entry(dir.path(), "ghost.md").is_ok());
+
+        upsert_memory_index_entry(dir.path(), "real.md", "Real").unwrap();
+        assert!(remove_memory_index_entry(dir.path(), "ghost.md").is_ok());
+        let index = std::fs::read_to_string(dir.path().join("MEMORY.md")).unwrap();
+        assert!(index.contains("real.md"), "an unrelated entry is untouched");
+    }
+
     use super::*;
     use std::fs;
     use std::sync::Mutex;
