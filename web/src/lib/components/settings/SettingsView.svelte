@@ -23,6 +23,11 @@
     deleteMemoryFile,
     fetchSkills,
     fetchMcpOverview,
+    upsertMcpServer,
+    removeMcpServer,
+    mcpServerAction,
+    fetchMcpRegistry,
+    type McpRegistryEntry,
     type MemoryIndexEntry,
     type SkillEntry,
   } from '$lib/stores/settingsData.svelte';
@@ -54,6 +59,84 @@
   let memoryBusy = $state(false);
   let memoryMsg = $state<string | null>(null);
   let memoryConfirmDelete = $state(false);
+
+  /** Adding a server by hand. `stdio` spawns a subprocess and needs a command;
+   *  `http`/`sse` need a URL. The form asks for whichever applies rather than
+   *  showing both and letting the server reject the mix. */
+  let mcpName = $state('');
+  let mcpType = $state('stdio');
+  let mcpCommand = $state('');
+  let mcpArgs = $state('');
+  let mcpUrl = $state('');
+  let mcpBusy = $state<string | null>(null);
+  let mcpMsg = $state<string | null>(null);
+  let mcpQuery = $state('');
+  let mcpCatalogue = $state<McpRegistryEntry[]>([]);
+  let mcpCatalogueOpen = $state(false);
+
+  async function addMcpServer() {
+    const name = mcpName.trim();
+    if (!name) return;
+    mcpBusy = 'add';
+    mcpMsg = null;
+    const error = await upsertMcpServer({
+      name,
+      serverType: mcpType,
+      // Split on whitespace: it is how every MCP README writes the arguments,
+      // so it is what a person will paste.
+      command: mcpType === 'stdio' ? mcpCommand.trim() || undefined : undefined,
+      args:
+        mcpType === 'stdio' && mcpArgs.trim()
+          ? mcpArgs.trim().split(/\s+/)
+          : undefined,
+      url: mcpType !== 'stdio' ? mcpUrl.trim() || undefined : undefined,
+    });
+    mcpBusy = null;
+    if (error) {
+      mcpMsg = `No se pudo añadir: ${error}`;
+    } else {
+      mcpMsg = `${name} añadido. Pulsa Conectar para levantarlo.`;
+      mcpName = '';
+      mcpCommand = '';
+      mcpArgs = '';
+      mcpUrl = '';
+    }
+  }
+
+  async function runMcpAction(action: 'connect' | 'disconnect' | 'restart', name: string) {
+    mcpBusy = `${action}:${name}`;
+    mcpMsg = null;
+    const error = await mcpServerAction(action, name);
+    mcpBusy = null;
+    if (error) mcpMsg = `${name}: ${error}`;
+  }
+
+  async function dropMcpServer(name: string) {
+    mcpBusy = `remove:${name}`;
+    mcpMsg = null;
+    const error = await removeMcpServer(name);
+    mcpBusy = null;
+    if (error) mcpMsg = `${name}: ${error}`;
+  }
+
+  async function searchMcpCatalogue() {
+    mcpCatalogueOpen = true;
+    mcpCatalogue = await fetchMcpRegistry(mcpQuery);
+  }
+
+  /** Fill the form from a catalogue entry. Deliberately does NOT add it: the
+   *  install command runs a process on the server, and that is worth a look
+   *  before it happens. */
+  function useCatalogueEntry(entry: McpRegistryEntry) {
+    mcpName = entry.name;
+    mcpType = 'stdio';
+    const parts = (entry.installCommand ?? '').trim().split(/\s+/).filter(Boolean);
+    mcpCommand = parts[0] ?? '';
+    mcpArgs = parts.slice(1).join(' ');
+    mcpUrl = '';
+    mcpCatalogueOpen = false;
+    mcpMsg = 'Revisa el comando antes de añadirlo: se ejecutará en el servidor.';
+  }
 
   async function openMemoryFile(scope: string, name: string) {
     memoryOpen = { scope, name };
@@ -479,11 +562,105 @@
                   <span class="mcp-server-name">{server.name}</span>
                   <span class="mcp-server-status">{server.display}</span>
                   <span class="mcp-server-tools">{server.toolCount} tools</span>
+                  {#if server.connected}
+                    <button
+                      class="preset-btn"
+                      onclick={() => runMcpAction('restart', server.name)}
+                      disabled={mcpBusy !== null}
+                    >Reiniciar</button>
+                    <button
+                      class="preset-btn"
+                      onclick={() => runMcpAction('disconnect', server.name)}
+                      disabled={mcpBusy !== null}
+                    >Desconectar</button>
+                  {:else}
+                    <button
+                      class="preset-btn"
+                      onclick={() => runMcpAction('connect', server.name)}
+                      disabled={mcpBusy !== null}
+                    >Conectar</button>
+                  {/if}
+                  <button
+                    class="btn-danger"
+                    onclick={() => dropMcpServer(server.name)}
+                    disabled={mcpBusy !== null}
+                  >Quitar</button>
                 </div>
+                {#if server.lastError}
+                  <div class="conn-status s-err">{server.lastError}</div>
+                {/if}
               {/each}
             </div>
           {/if}
         </div>
+
+        <div class="field">
+          <label class="flabel" for="mcp-name">Añadir un servidor</label>
+          <div class="input-row">
+            <input id="mcp-name" class="finput" bind:value={mcpName} placeholder="nombre" />
+            <select class="finput" bind:value={mcpType}>
+              <option value="stdio">stdio</option>
+              <option value="http">http</option>
+              <option value="sse">sse</option>
+            </select>
+          </div>
+          {#if mcpType === 'stdio'}
+            <div class="input-row">
+              <input class="finput" bind:value={mcpCommand} placeholder="comando (p.ej. npx)" />
+              <input class="finput" bind:value={mcpArgs} placeholder="argumentos" />
+            </div>
+          {:else}
+            <div class="input-row">
+              <input class="finput" bind:value={mcpUrl} placeholder="https://…" />
+            </div>
+          {/if}
+          <div class="input-row">
+            <button class="preset-btn" onclick={addMcpServer} disabled={mcpBusy !== null || !mcpName.trim()}>
+              {mcpBusy === 'add' ? '…' : 'Añadir'}
+            </button>
+            <button class="preset-btn" onclick={searchMcpCatalogue} disabled={mcpBusy !== null}>
+              Catálogo
+            </button>
+          </div>
+          <p class="hint-box" style="margin:0">
+            Un servidor MCP es un proceso del servidor, fuera de la jaula del runner: alcanza
+            lo que alcance el contenedor. Revisa el comando antes de añadirlo.
+          </p>
+          {#if mcpMsg}<div class="conn-status">{mcpMsg}</div>{/if}
+        </div>
+
+        {#if mcpCatalogueOpen}
+          <div class="field">
+            <label class="flabel" for="mcp-query">Catálogo</label>
+            <div class="input-row">
+              <input
+                id="mcp-query"
+                class="finput"
+                bind:value={mcpQuery}
+                placeholder="filtrar…"
+                onkeydown={(e) => e.key === 'Enter' && searchMcpCatalogue()}
+              />
+              <button class="preset-btn" onclick={searchMcpCatalogue}>Buscar</button>
+              <button class="preset-btn" onclick={() => (mcpCatalogueOpen = false)}>Cerrar</button>
+            </div>
+            <ul class="mem-list">
+              {#each mcpCatalogue as entry (entry.name)}
+                <li class="mem-row">
+                  <!-- Fills the form; it never adds by itself. The install
+                       command runs a process on the server. -->
+                  <button class="mem-main" onclick={() => useCatalogueEntry(entry)}>
+                    <span class="mem-icon" aria-hidden="true">🔌</span>
+                    <span class="mem-body">
+                      <span class="mem-name">{entry.name}</span>
+                      <span class="mem-meta">{entry.description}</span>
+                    </span>
+                    <span class="mem-chev" aria-hidden="true">›</span>
+                  </button>
+                </li>
+              {/each}
+            </ul>
+          </div>
+        {/if}
       </section>
     {/if}
 

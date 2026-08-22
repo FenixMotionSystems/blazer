@@ -27,6 +27,15 @@ export interface McpServerView {
   lastError: string | null;
 }
 
+/** One entry of the built-in catalogue (`GET /api/mcp/registry`). */
+export interface McpRegistryEntry {
+  name: string;
+  description: string;
+  homepage: string;
+  installCommand: string | null;
+  categories: string[];
+}
+
 export interface McpOverview {
   enabled: boolean;
   configPath: string | null;
@@ -191,6 +200,79 @@ export async function deleteMemoryFile(scope: string, name: string): Promise<str
     return null;
   } catch (e) {
     return String(e);
+  }
+}
+
+/** POST /api/mcp/config/upsert — add or replace one server.
+ *  Returns an error string, or null on success. */
+export async function upsertMcpServer(body: {
+  name: string;
+  serverType: string;
+  command?: string;
+  args?: string[];
+  env?: Record<string, string>;
+  url?: string;
+}): Promise<string | null> {
+  try {
+    const res = await serverFetch('/api/mcp/config/upsert', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify(body),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data?.error) return data?.error ?? `HTTP ${res.status}`;
+    await fetchMcpOverview();
+    return null;
+  } catch (e) {
+    return String(e);
+  }
+}
+
+/** POST /api/mcp/config/remove. */
+export async function removeMcpServer(name: string): Promise<string | null> {
+  try {
+    const res = await serverFetch('/api/mcp/config/remove', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ name }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data?.error) return data?.error ?? `HTTP ${res.status}`;
+    await fetchMcpOverview();
+    return null;
+  } catch (e) {
+    return String(e);
+  }
+}
+
+/** POST /api/mcp/{connect,disconnect,restart}/{name}. */
+export async function mcpServerAction(
+  action: 'connect' | 'disconnect' | 'restart',
+  name: string,
+): Promise<string | null> {
+  try {
+    const res = await serverFetch(`/api/mcp/${action}/${encodeURIComponent(name)}`, {
+      method: 'POST',
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data?.error) return data?.error ?? `HTTP ${res.status}`;
+    await fetchMcpOverview();
+    return null;
+  } catch (e) {
+    return String(e);
+  }
+}
+
+/** GET /api/mcp/registry — the built-in catalogue, optionally filtered. */
+export async function fetchMcpRegistry(query: string): Promise<McpRegistryEntry[]> {
+  try {
+    const suffix = query.trim() ? `?query=${encodeURIComponent(query.trim())}` : '';
+    const res = await serverFetch(`/api/mcp/registry${suffix}`);
+    if (!res.ok) return [];
+    const data = await res.json();
+    return Array.isArray(data?.entries) ? data.entries : [];
+  } catch {
+    return [];
   }
 }
 
