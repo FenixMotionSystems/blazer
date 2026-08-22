@@ -427,6 +427,21 @@ mod tests {
     }
 
     #[test]
+    fn a_plan_written_from_a_reply_is_the_reply_and_not_the_reasoning() {
+        // Seen on 2026-08-22: a research plan whose "## Plan" section opened
+        // with `<think>Still blocked. OK, I'll proceed with domain knowledge`.
+        // The next turn reads that file back as the plan, so the reasoning
+        // becomes the record.
+        let raw = "<think>El usuario quiere conectores de 6 posiciones.</think>\
+                   ## Plan\n1. Confirmar el baseline Mega-Fit";
+        let plan = strip_thinking_blocks(raw);
+        assert!(!plan.contains("<think>"));
+        assert!(!plan.contains("El usuario quiere"));
+        assert!(plan.contains("Confirmar el baseline"));
+    }
+
+    #[test]
+    #[test]
     fn thinking_cut_off_mid_sentence_still_leaves_the_content() {
         // Observed on the MI50: the reply hit the output cap while still inside
         // its own reasoning, so `</think>` never arrived. Pairing tags would

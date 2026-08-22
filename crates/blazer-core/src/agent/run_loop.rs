@@ -753,7 +753,16 @@ impl Agent {
                             .as_ref()
                             .map(|definition| format!("{} plan", definition.name))
                             .unwrap_or_else(|| "plan".to_string());
-                        let _ = self.persist_plan_markdown(&title, &user_input, &full_response);
+                        // The plan is what the model SAID, not what it thought
+                        // on the way there. `full_response` still carries the
+                        // `<think>` block: a research plan written from it opens
+                        // with the reasoning, tag and all, and that is what the
+                        // next turn reads back as "the plan".
+                        //
+                        // Same fix as the assistant message a few days ago; this
+                        // path kept its own copy of the raw text and I missed it.
+                        let plan_body = strip_thinking_blocks(&full_response);
+                        let _ = self.persist_plan_markdown(&title, &user_input, &plan_body);
                     }
                     let force_new_turn = self.capture_post_model_turn_reminders().await;
                     self.check_and_trigger_compaction().await?;

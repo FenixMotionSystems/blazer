@@ -304,32 +304,32 @@ fn allows_tool_without_host_approval_pure(
                 | ToolType::ToolSearch
                 | ToolType::Canvas
         ),
-        PermissionMode::Plan => matches!(
-            tool_type,
-            ToolType::ReadFile
-                | ToolType::ListDir
-                | ToolType::Grep
-                | ToolType::Glob
-                | ToolType::Search
-                | ToolType::Lsp
-                | ToolType::TodoRead
-                | ToolType::HostCapabilities
-                | ToolType::ToolSearch
-                | ToolType::MemoryIndex
-                | ToolType::MemoryRead
-                | ToolType::SkillIndex
-                | ToolType::SkillRead
-                | ToolType::AskUser
-                | ToolType::Canvas
-                | ToolType::PlanList
-                | ToolType::PlanRead
-                | ToolType::PlanWrite
-                | ToolType::PlanEdit
-                // Peer-to-peer messaging has no filesystem/execution side
-                // effects — explorer-type swarm members need it to report
-                // findings back without losing their read-only guarantee.
-                | ToolType::SwarmMessage
-        ),
+        // A read-only mode permits reading, and `is_read_only` is where that
+        // classification already lives — web_search and web_fetch included,
+        // because searching and fetching do not change anything.
+        //
+        // This used to be a second, hand-written roster of the same idea, and it
+        // drifted: it was written when the mode meant reading a codebase, so it
+        // never listed the web tools. Deep Research runs in this mode, and on
+        // 2026-08-22 it produced a correctly-formed web_search that the gate
+        // rejected — after a prompt fix the day before had got it to try at all.
+        // Two lists of what counts as reading is one too many.
+        //
+        // Only the exceptions stay here: the three tools this mode allows
+        // BEYOND reading.
+        PermissionMode::Plan => {
+            tool_type.is_read_only()
+                || matches!(
+                    tool_type,
+                    // The plan IS the deliverable of this mode, so writing it is
+                    // the one state change it exists to make.
+                    ToolType::PlanWrite | ToolType::PlanEdit
+                    // Peer-to-peer messaging has no filesystem/execution side
+                    // effects — explorer-type swarm members need it to report
+                    // findings back without losing their read-only guarantee.
+                    | ToolType::SwarmMessage
+                )
+        }
         PermissionMode::Default => {
             if is_web_surface {
                 // The web-chat tool list is curated server-side
@@ -7647,6 +7647,51 @@ mod child_context_window_tests {
 
 #[cfg(test)]
 mod child_profile_override_tests {
+    #[test]
+    fn read_only_mode_lets_the_agent_read_the_web() {
+        // The failure this closes, twice over. First the prompt told Deep
+        // Research the web was off limits and it never tried. Then, with that
+        // fixed, it produced a correctly-formed web_search and the gate
+        // rejected it — so the run answered from memory again.
+        for tool in [ToolType::WebSearch, ToolType::WebFetch] {
+            assert!(
+                allows_tool_without_host_approval_pure(&tool, &PermissionMode::Plan, true, true),
+                "{tool:?} reads; a read-only mode that forbids reading is not read-only"
+            );
+        }
+    }
+
+    #[test]
+    fn read_only_mode_still_refuses_to_change_anything() {
+        // The guard on the change above: widening to `is_read_only` must not
+        // have let a writing tool through.
+        for tool in [
+            ToolType::WriteFile,
+            ToolType::EditFile,
+            ToolType::Bash,
+            ToolType::WorkspaceExec,
+        ] {
+            assert!(
+                !allows_tool_without_host_approval_pure(&tool, &PermissionMode::Plan, true, true),
+                "{tool:?} changes state and must still need approval here"
+            );
+        }
+    }
+
+    #[test]
+    fn the_plan_is_the_one_thing_this_mode_may_write() {
+        // Not read-only, allowed anyway: producing the plan is what the mode
+        // exists for.
+        for tool in [ToolType::PlanWrite, ToolType::PlanEdit] {
+            assert!(allows_tool_without_host_approval_pure(
+                &tool,
+                &PermissionMode::Plan,
+                true,
+                true
+            ));
+        }
+    }
+
     #[test]
     fn read_only_mode_never_names_which_tools_exist() {
         // The old text enumerated what was available, and the list predated the
