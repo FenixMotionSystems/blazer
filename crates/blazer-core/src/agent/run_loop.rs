@@ -938,6 +938,38 @@ impl Agent {
                                         )
                                     }),
                             };
+                            // The explanation used to go only into the block
+                            // that returns to the MODEL, so a call the turn
+                            // refused left no trace anywhere the user could see.
+                            // On 2026-08-22 Javiju watched a research run write
+                            // a correct `web_search`, get nothing, and announce
+                            // it was blocked — with no row, no error, and only
+                            // the model's word for what had happened.
+                            //
+                            // A refusal is an outcome. Show it like one: the
+                            // request that was made, and the reason it did not
+                            // run.
+                            let _ = self
+                                .event_tx
+                                .send(AgentMessage::ToolRequest {
+                                    tool_id: tool_id.clone(),
+                                    tool_name: asked.to_string(),
+                                    args: call.arguments.clone(),
+                                    requires_approval: false,
+                                    risk_warning: None,
+                                })
+                                .await;
+                            let _ = self
+                                .event_tx
+                                .send(AgentMessage::ToolCompleted {
+                                    tool_id: tool_id.clone(),
+                                    result: ToolResult {
+                                        success: false,
+                                        output: String::new(),
+                                        error: Some(detail.clone()),
+                                    },
+                                })
+                                .await;
                             self.record_tool_outcome(
                                 &mut tool_results_block,
                                 &call.name,
