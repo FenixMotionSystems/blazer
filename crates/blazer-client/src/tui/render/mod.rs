@@ -4,6 +4,7 @@ pub mod height_cache;
 pub mod input;
 pub mod splash;
 pub mod subagents;
+pub mod todos;
 pub mod utils;
 
 pub use self::chat::*;
@@ -134,22 +135,35 @@ pub fn ui(f: &mut Frame, app: &mut App) {
         }
     }
 
-    // Coordinator view — split chat area for sub-agent cards
+    // Coordinator view — split chat area for the todo strip and sub-agent cards
     let sub_agents = app.active_sub_agents_ordered();
     let card_area_height = (sub_agents.len() as u16 * 3).min(layout[2].height.saturating_sub(6));
-    let chat_constraints = if card_area_height > 0 {
-        vec![Constraint::Min(0), Constraint::Length(card_area_height)]
-    } else {
-        vec![Constraint::Min(0)]
-    };
+    // The todo strip sits between the conversation and the sub-agent cards:
+    // what the agent is working through, where you look for what it is doing.
+    let todo_height = app
+        .active_session()
+        .map(|session| todos::strip_height(&session.todos, layout[2].height))
+        .unwrap_or(0);
+    let mut chat_constraints = vec![Constraint::Min(0)];
+    if todo_height > 0 {
+        chat_constraints.push(Constraint::Length(todo_height));
+    }
+    if card_area_height > 0 {
+        chat_constraints.push(Constraint::Length(card_area_height));
+    }
     let chat_split = Layout::default()
         .direction(Direction::Vertical)
         .constraints(chat_constraints)
         .split(layout[2]);
 
     render_chat_area(f, chat_split[0], app, &theme);
+    let mut slot = 1;
+    if todo_height > 0 {
+        todos::render_todo_strip(f, chat_split[slot], app, &theme);
+        slot += 1;
+    }
     if card_area_height > 0 {
-        chat::render_subagent_cards(f, chat_split[1], app, &theme);
+        chat::render_subagent_cards(f, chat_split[slot], app, &theme);
     }
     render_input_area(f, layout[3], app, &theme);
     render_status_bar(f, layout[4], app, &theme);

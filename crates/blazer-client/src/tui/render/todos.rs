@@ -72,7 +72,7 @@ pub fn render_todo_strip(f: &mut Frame, area: Rect, app: &App, theme: &crate::tu
                     .add_modifier(Modifier::BOLD),
             ),
             TodoStatus::Done => ("✓", Style::default().fg(theme.success)),
-            TodoStatus::Pending => ("·", Style::default().fg(theme.text_dim)),
+            TodoStatus::Pending => ("·", Style::default().fg(theme.fg_dim)),
         };
         lines.push(Line::from(vec![
             Span::styled(format!(" {marker} "), style),
@@ -88,15 +88,15 @@ pub fn render_todo_strip(f: &mut Frame, area: Rect, app: &App, theme: &crate::tu
     if hidden > 0 {
         lines.push(Line::from(Span::styled(
             format!("   +{hidden} pendientes"),
-            Style::default().fg(theme.text_dim),
+            Style::default().fg(theme.fg_dim),
         )));
     }
 
     let block = Block::default()
         .borders(Borders::TOP)
         .title(title)
-        .border_style(Style::default().fg(theme.border))
-        .title_style(Style::default().fg(theme.text_dim));
+        .border_style(Style::default().fg(theme.tool_bubble_border))
+        .title_style(Style::default().fg(theme.fg_dim));
     f.render_widget(Paragraph::new(lines).block(block), area);
 }
 

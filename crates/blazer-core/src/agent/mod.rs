@@ -2,6 +2,7 @@ pub mod types;
 pub use types::*;
 mod doom_loop;
 mod goal;
+mod repeat_guard;
 #[cfg(test)]
 mod goal_judge_test_support;
 use doom_loop::{
@@ -91,6 +92,15 @@ pub struct Agent {
     /// run reach the network. Turn-scoped, because a research run is one turn.
     research_plan_written: bool,
     research_plan_approved: bool,
+    /// Consecutive-identical-call detector. See [`repeat_guard`].
+    repeat_guard: repeat_guard::RepeatGuard,
+    /// Arguments of the tool call currently being handled.
+    ///
+    /// Stashed rather than threaded through `record_tool_outcome`, which is the
+    /// one funnel every outcome passes through — including the refusals that
+    /// return early. Counting there is what makes a denied call count, and a
+    /// model hammering a denied call is the loop most worth breaking.
+    current_call_arguments: serde_json::Value,
 
     // Conversation & session persistence
     history: Vec<ChatMessage>,
@@ -1491,6 +1501,11 @@ impl Agent {
         display: String,
         images: Vec<blazer_common::llm::ImageAttachment>,
     ) -> anyhow::Result<()> {
+        // A person just said something, so a call that repeats an earlier one
+        // no longer means the model is stuck — it may be exactly what was
+        // asked for. Only a human turn resets this; an injected note (a goal
+        // check, a reviewer's critique) must not launder a loop.
+        self.repeat_guard.user_spoke();
         let ts = now_ts();
         let assets_dir = self.session.assets_dir();
         let _ = std::fs::create_dir_all(&assets_dir);
@@ -6384,7 +6399,15 @@ impl Agent {
         body: &str,
         native_call_id: Option<&str>,
     ) {
-        let text = format!("[Tool: {name}]\n{body}\n\n");
+        let mut text = format!("[Tool: {name}]\n{body}\n\n");
+        if let Some(advice) = self
+            .repeat_guard
+            .observe(name, &self.current_call_arguments.clone())
+        {
+            tracing::info!(tool = %name, "repeated tool call; advising the model");
+            text.push_str(&advice);
+            text.push_str("\n\n");
+        }
         block.push_str(&text);
         if let Some(id) = native_call_id {
             self.native_turn_tail

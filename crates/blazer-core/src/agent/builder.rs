@@ -878,6 +878,8 @@ impl AgentBuilder {
             pending_user_response: None,
             research_plan_written: false,
             research_plan_approved: false,
+            repeat_guard: Default::default(),
+            current_call_arguments: serde_json::Value::Null,
             history,
             loaded_skills,
             system_prompt,

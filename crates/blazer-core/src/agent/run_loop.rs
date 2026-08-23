@@ -904,6 +904,7 @@ impl Agent {
 
                 for (call_index, call) in tool_calls.into_iter().enumerate() {
                     let tool_id = uuid::Uuid::new_v4().to_string();
+                    self.current_call_arguments = call.arguments.clone();
                     // Native mode: the provider call id answering this request
                     // (its tool_result joins the wire tail).
                     let native_call_id = effective_native_calls
