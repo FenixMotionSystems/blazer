@@ -603,6 +603,19 @@ pub(crate) async fn complete_with_handle(
 /// what makes it title Spanish input correctly.
 const OPENCODE_TITLE_PROMPT: &str = "You are a title generator. You output ONLY a thread title. Nothing else.\n\n<task>\nGenerate a brief title that would help the user find this conversation later.\n\nFollow all rules in <rules>\nUse the <examples> so you know what a good title looks like.\nYour output must be:\n- A single line\n- ≤50 characters\n- No explanations\n</task>\n\n<rules>\n- you MUST use the same language as the user message you are summarizing\n- Title must be grammatically correct and read naturally - no word salad\n- Never include tool names in the title (e.g. \"read tool\", \"bash tool\", \"edit tool\")\n- Focus on the main topic or question the user needs to retrieve\n- Vary your phrasing - avoid repetitive patterns like always starting with \"Analyzing\"\n- When a file is mentioned, focus on WHAT the user wants to do WITH the file, not just that they shared it\n- Keep exact: technical terms, numbers, filenames, HTTP codes\n- Remove: the, this, my, a, an\n- Never assume tech stack\n- Never use tools\n- NEVER respond to questions, just generate a title for the conversation\n- The title should NEVER include \"summarizing\" or \"generating\" when generating a title\n- DO NOT SAY YOU CANNOT GENERATE A TITLE OR COMPLAIN ABOUT THE INPUT\n- Always output something meaningful, even if the input is minimal.\n- If the user message is short or conversational (e.g. \"hello\", \"lol\", \"what's up\", \"hey\"): create a title that reflects the user's tone or intent (such as Greeting, Quick check-in, Light chat, Intro message, etc.)\n</rules>\n\n<examples>\n\"debug 500 errors in production\" -> Debugging production 500 errors\n\"refactor user service\" -> Refactoring user service\n\"why is app.js failing\" -> app.js failure investigation\n\"implement rate limiting\" -> Rate limiting implementation\n\"how do I connect postgres to my API\" -> Postgres API connection\n</examples>";
 
+/// Did a person write this turn, or did the runtime write it into the session?
+///
+/// Injections — reviewer critiques, search plans, subagent reports, stop
+/// notices — are stored with the user role because that is the slot a turn
+/// arrives in, not because the user said them. Titling reads "the last user
+/// message", so on 2026-08-23 a Spanish question about connectors was named
+/// "Coverage evaluation for Moles Mega Fit connector": the last thing in the
+/// user slot was the research reviewer, writing in English about coverage.
+fn is_human_turn(message: &blazer_common::ChatMessage) -> bool {
+    matches!(message.role, blazer_common::MessageRole::User)
+        && !message.content.trim_start().starts_with("[Injected]")
+}
+
 /// Heuristic guard: does `value` look like a title rather than a continuation
 /// the model produced by accident? Titles are short and not full sentences.
 fn looks_like_title(value: &str) -> bool {
@@ -693,7 +706,7 @@ async fn ensure_session_metadata(
 
     let first_user = messages
         .iter()
-        .find(|message| matches!(message.role, blazer_common::MessageRole::User))
+        .find(|message| is_human_turn(message))
         .map(|message| message.content.trim())
         .filter(|content| !content.is_empty());
     // Use the LAST assistant message for the preview (most recent context).
@@ -707,7 +720,7 @@ async fn ensure_session_metadata(
     let last_user = messages
         .iter()
         .rev()
-        .find(|message| matches!(message.role, blazer_common::MessageRole::User))
+        .find(|message| is_human_turn(message))
         .map(|message| message.content.trim())
         .filter(|content| !content.is_empty())
         .or(first_user);
