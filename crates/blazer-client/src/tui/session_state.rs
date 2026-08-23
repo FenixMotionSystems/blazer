@@ -59,6 +59,12 @@ pub struct TuiSessionState {
     pub agent_errored: bool,
     /// When compaction started — the render loop shows a spinner while this is Some.
     pub compacting_since: Option<std::time::Instant>,
+    /// The session's todo list, as last reported by the agent.
+    ///
+    /// The tools have written this to disk since May and no screen ever showed
+    /// it: you could not tell what the agent was working on without reading a
+    /// tool result out of the transcript. The strip above the input renders it.
+    pub todos: Vec<blazer_core::todo::TodoItem>,
     /// True while a sub-agent/swarm member's turn is in flight, from its spawn
     /// (or any bridge activity: chunks, tool events, questions — a live-idle
     /// member woken by an injection emits those before any text chunk) until
@@ -114,6 +120,7 @@ impl TuiSessionState {
             agent_type_name: None,
             agent_errored: false,
             compacting_since: None,
+            todos: Vec::new(),
             sub_agent_turn_active: false,
             mailbox_wake_pending: false,
             swarm_lifecycle: None,

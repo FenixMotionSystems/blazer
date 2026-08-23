@@ -857,6 +857,11 @@ impl App {
             AgentMessage::SkillNotice { text } => {
                 self.push_system_message(text);
             }
+            AgentMessage::TodoUpdated { items } => {
+                if let Some(s) = self.active_session_mut() {
+                    s.todos = items;
+                }
+            }
             AgentMessage::Compacting => {
                 if let Some(s) = self.active_session_mut() {
                     s.compacting_since = Some(std::time::Instant::now());

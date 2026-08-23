@@ -1294,7 +1294,18 @@ impl Agent {
                             | ToolType::TodoReorder
                             | ToolType::TodoRead
                     ) {
-                        match self.execute_todo_tool(tool_type.clone(), &call.arguments) {
+                        let outcome = self.execute_todo_tool(tool_type.clone(), &call.arguments);
+                        // A list nobody can see is a list nobody is following.
+                        // Emitted after every call, read included: a surface
+                        // that connected late, or missed an event, still lands
+                        // on the truth from the next call onward.
+                        let _ = self
+                            .event_tx
+                            .send(AgentMessage::TodoUpdated {
+                                items: self.todo_list.read().to_vec(),
+                            })
+                            .await;
+                        match outcome {
                             Ok(res) => res,
                             Err(error) => format!("Error: {}", error),
                         }

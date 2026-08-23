@@ -180,6 +180,14 @@ pub enum AgentMessage {
         finish_reason: Option<String>,
     },
 
+    /// The session's todo list changed.
+    ///
+    /// Carries the whole list rather than a diff: it is small, and a surface
+    /// that missed an event still lands on the truth. Until this existed the
+    /// list was written to disk and shown nowhere — the tools worked and no
+    /// screen in the product could tell you what the agent was working on.
+    TodoUpdated { items: Vec<crate::todo::TodoItem> },
+
     /// Error occurred
     Error { message: String },
 

@@ -29,6 +29,7 @@ pub fn agent_message_kind(msg: &AgentMessage) -> &'static str {
         AgentMessage::SwarmMemberAdded { .. } => "SwarmMemberAdded",
         AgentMessage::SwarmModeDeactivated => "SwarmModeDeactivated",
         AgentMessage::SkillNotice { .. } => "SkillNotice",
+        AgentMessage::TodoUpdated { .. } => "TodoUpdated",
         AgentMessage::Compacting => "Compacting",
         AgentMessage::Compacted { .. } => "Compacted",
     }

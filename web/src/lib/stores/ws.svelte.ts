@@ -1087,14 +1087,21 @@ function handleMessage(msg: Record<string, unknown>): void {
   //
   // Live traffic for the open session is the proof. If the server is streaming
   // to us, we are generating, whoever asked for it.
+  // Deliberately stricter than `isForegroundSession`: only traffic for the chat
+  // the user has actually OPEN counts. The looser test also matches a message
+  // with no session id, and a still-running session while `activeChatId` is
+  // null — which is exactly the state a brand-new empty chat is in. Adopting
+  // "generating" there made the composer believe a fresh chat was busy and hid
+  // the temporary-session button, which only shows on an idle empty chat.
   if (
-    isForegroundSession
+    msgSessionId
+    && msgSessionId === app.activeChatId
     && !isBuilderSession
     && !app.isGenerating
     && ['chunk', 'thinking', 'tool_request'].includes(msg.type as string)
   ) {
     app.isGenerating = true;
-    if (msgSessionId) _generatingSessionId = msgSessionId;
+    _generatingSessionId = msgSessionId;
   }
 
   switch (msg.type as string) {
