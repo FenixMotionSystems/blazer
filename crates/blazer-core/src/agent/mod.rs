@@ -86,6 +86,11 @@ pub struct Agent {
     /// memory or a coordinator would re-read the swarm contract forever.
     loaded_skills: std::collections::HashMap<String, u32>,
     pending_user_response: Option<String>,
+    /// Deep Research step order, enforced in [`Agent::research_step_out_of_order`]:
+    /// the plan is written, then the user approves it, and only then may the
+    /// run reach the network. Turn-scoped, because a research run is one turn.
+    research_plan_written: bool,
+    research_plan_approved: bool,
 
     // Conversation & session persistence
     history: Vec<ChatMessage>,
@@ -5090,6 +5095,49 @@ impl Agent {
     ///
     /// Returns `None` for a name this build does not know, where the generic
     /// "no such tool" answer is the useful one.
+    /// Is this the Deep Research agent?
+    pub(super) fn is_research_turn(&self) -> bool {
+        self.agent_definition
+            .as_ref()
+            .is_some_and(|definition| definition.name == "research")
+    }
+
+    /// Why this tool cannot run yet, when a research run is out of order.
+    ///
+    /// The designed opening is plan, then approval, then search. Both the
+    /// design spec and its implementation plan left that to the prompt — "then
+    /// STOP and wait for the user's approval" — with no mechanism behind it.
+    /// A prompt line is not a gate: on 2026-08-23 a run read a stale plan,
+    /// wrote none, asked nobody, and searched anyway, and every stage that
+    /// waits on `plan_write` sat the session out in silence.
+    ///
+    /// So the step order is enforced where tools actually run, and a step
+    /// taken early is answered with the step that was missed. The refusal is
+    /// visible to the user as a failed call, not just explained to the model.
+    pub(super) fn research_step_out_of_order(&self, tool: ToolType) -> Option<String> {
+        if !self.is_research_turn() || !matches!(tool, ToolType::WebSearch | ToolType::WebFetch) {
+            return None;
+        }
+        if !self.research_plan_written {
+            return Some(
+                "Error: there is no research plan yet, so there is nothing to search for. \
+                 Call `plan_write` first with 2–5 non-overlapping sub-questions, the approach \
+                 for each, and the sources you expect. Write a new plan — do not read one a \
+                 previous run left behind."
+                    .to_string(),
+            );
+        }
+        if !self.research_plan_approved {
+            return Some(
+                "Error: the plan is written but the user has not approved it. Call \
+                 `ask_user_question` to put the plan up for approval and wait for the answer. \
+                 Searching before they answer is not allowed."
+                    .to_string(),
+            );
+        }
+        None
+    }
+
     fn withheld_tool_advice(&self, asked: &str) -> Option<String> {
         let tool = blazer_common::tools::ToolType::from_name(asked)?;
         if self.prompt_tools.contains(&tool) {

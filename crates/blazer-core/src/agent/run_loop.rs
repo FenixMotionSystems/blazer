@@ -980,6 +980,41 @@ impl Agent {
                         }
                     };
 
+                    // Deep Research runs in order: plan, approval, then search.
+                    // A step taken early is refused here and answered with the
+                    // step that was missed, so the run corrects itself instead
+                    // of quietly skipping the opening it was designed around.
+                    if let Some(detail) = self.research_step_out_of_order(tool_type.clone()) {
+                        let _ = self
+                            .event_tx
+                            .send(AgentMessage::ToolRequest {
+                                tool_id: tool_id.clone(),
+                                tool_name: call.name.clone(),
+                                args: call.arguments.clone(),
+                                requires_approval: false,
+                                risk_warning: None,
+                            })
+                            .await;
+                        let _ = self
+                            .event_tx
+                            .send(AgentMessage::ToolCompleted {
+                                tool_id: tool_id.clone(),
+                                result: ToolResult {
+                                    success: false,
+                                    output: String::new(),
+                                    error: Some(detail.clone()),
+                                },
+                            })
+                            .await;
+                        self.record_tool_outcome(
+                            &mut tool_results_block,
+                            &call.name,
+                            &detail,
+                            native_call_id.as_deref(),
+                        );
+                        continue;
+                    }
+
                     // Track sandbox work this turn so reflection can offer to keep the workspace.
                     if tool_type == ToolType::WorkspaceExec {
                         self.workspace_exec_used_this_turn = true;
@@ -1271,7 +1306,14 @@ impl Agent {
                             | ToolType::PlanEdit
                     ) {
                         match self.execute_plan_tool(tool_type.clone(), &call.arguments) {
-                            Ok(res) => res,
+                            Ok(res) => {
+                                // Step one of the research order is done: a plan
+                                // now exists to put in front of the user.
+                                if tool_type == ToolType::PlanWrite {
+                                    self.research_plan_written = true;
+                                }
+                                res
+                            }
                             Err(error) => format!("Error: {}", error),
                         }
                     } else if tool_type == ToolType::AskUser {
@@ -1297,6 +1339,11 @@ impl Agent {
                                         .await
                                     {
                                         Ok(response) => {
+                                            // Step two: the user has answered.
+                                            // In a research turn the first
+                                            // answered ask IS the plan gate, so
+                                            // the run may now go to the network.
+                                            self.research_plan_approved = true;
                                             match crate::tools::normalize_ask_user_response(
                                                 &request, &response,
                                             ) {

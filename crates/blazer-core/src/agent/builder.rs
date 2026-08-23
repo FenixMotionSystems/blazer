@@ -504,16 +504,32 @@ impl AgentBuilder {
                 ))
             }
         };
-        let (todo_path, plans_dir) = if let Some(ref ws_root) = workspace_root {
-            (
+        // A research plan belongs to the run that wrote it, and to nothing
+        // else. Shared with the workspace it becomes a hazard: by 2026-08-23
+        // eight plans from six sessions across four days sat in one pile, and a
+        // new run opened by reading the one whose name matched its subject —
+        // a previous run's answer, mistaken for its own starting point.
+        //
+        // Elsewhere the sharing is the point: a project's sessions should see
+        // what the project already planned. Only research is pinned to its
+        // session, where it can still be read and edited by the run that owns
+        // it, and by no other.
+        let research_plans_are_private = agent_definition
+            .as_ref()
+            .is_some_and(|definition| definition.name == "research");
+        let (todo_path, plans_dir) = match workspace_root {
+            Some(ref ws_root) if !research_plans_are_private => (
                 super::workspace_todos_path(ws_root),
                 super::workspace_plans_dir(ws_root),
-            )
-        } else {
-            (
+            ),
+            Some(ref ws_root) => (
+                super::workspace_todos_path(ws_root),
+                super::session_plans_dir(&base_dir, &sid),
+            ),
+            None => (
                 super::session_todos_path(&base_dir, &sid),
                 super::session_plans_dir(&base_dir, &sid),
-            )
+            ),
         };
         std::fs::create_dir_all(&plans_dir)?;
         let mut session =
@@ -860,6 +876,8 @@ impl AgentBuilder {
             event_tx,
             host_rx,
             pending_user_response: None,
+            research_plan_written: false,
+            research_plan_approved: false,
             history,
             loaded_skills,
             system_prompt,
@@ -974,6 +992,136 @@ mod tests {
             .expect("agent builds")
             .system_prompt
             .clone()
+    }
+
+    fn agent_named(agent_name: &str, dir: &std::path::Path) -> Agent {
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let definition = AgentDefinition {
+            name: agent_name.into(),
+            description: "under test".into(),
+            system_prompt: "You are under test.".into(),
+            permission_mode: PermissionMode::Plan,
+            max_iterations: Some(10),
+            generation: GenerationConfig::default(),
+            recommended_model: None,
+            tools_blocked: vec![],
+            conversation_starters: vec![],
+            knowledge: vec![],
+            mcp: vec![],
+        };
+        AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .session_store_dir(dir.to_path_buf())
+            .session_id(format!("gate-{agent_name}"))
+            .agent_definition(definition)
+            .build(event_tx)
+            .expect("agent builds")
+    }
+
+    /// The research order is plan → approval → search, and it is enforced
+    /// where tools run rather than asked for in the prompt.
+    ///
+    /// Both the design spec and its implementation plan left this to the
+    /// wording "then STOP and wait for the user's approval". A prompt line is
+    /// not a gate: on 2026-08-23 a run searched without ever writing a plan or
+    /// asking anyone, and no stage that waits on the plan ever ran.
+    #[test]
+    fn a_research_run_cannot_search_before_it_has_a_plan() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = agent_named("research", dir.path());
+        let refusal = agent
+            .research_step_out_of_order(ToolType::WebSearch)
+            .expect("searching with no plan must be refused");
+        assert!(
+            refusal.contains("plan_write"),
+            "the refusal must name the step that was missed: {refusal}"
+        );
+    }
+
+    #[test]
+    fn a_research_run_cannot_search_before_the_user_approves() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut agent = agent_named("research", dir.path());
+        agent.research_plan_written = true;
+        let refusal = agent
+            .research_step_out_of_order(ToolType::WebFetch)
+            .expect("searching before approval must be refused");
+        assert!(
+            refusal.contains("ask_user_question"),
+            "the refusal must name the gate: {refusal}"
+        );
+    }
+
+    #[test]
+    fn an_approved_plan_opens_the_network() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut agent = agent_named("research", dir.path());
+        agent.research_plan_written = true;
+        agent.research_plan_approved = true;
+        assert!(agent
+            .research_step_out_of_order(ToolType::WebSearch)
+            .is_none());
+        // Writing the plan is never the step being gated.
+        assert!(agent
+            .research_step_out_of_order(ToolType::PlanWrite)
+            .is_none());
+    }
+
+    #[test]
+    fn the_order_is_only_imposed_on_research_turns() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = agent_named("build", dir.path());
+        assert!(
+            agent
+                .research_step_out_of_order(ToolType::WebSearch)
+                .is_none(),
+            "an ordinary turn must still be able to search"
+        );
+    }
+
+    /// A research plan is pinned to its own session even when the workspace
+    /// would otherwise share it — which is how eight plans from six sessions
+    /// ended up in one pile for a new run to pick the wrong one out of.
+    #[test]
+    fn a_research_plan_is_private_to_its_session() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let workspace = tempfile::TempDir::new().unwrap();
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let definition = AgentDefinition {
+            name: "research".into(),
+            description: "under test".into(),
+            system_prompt: "You are under test.".into(),
+            permission_mode: PermissionMode::Plan,
+            max_iterations: Some(10),
+            generation: GenerationConfig::default(),
+            recommended_model: None,
+            tools_blocked: vec![],
+            conversation_starters: vec![],
+            knowledge: vec![],
+            mcp: vec![],
+        };
+        let agent = AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("private-plan".into())
+            .workspace_root(workspace.path().to_path_buf())
+            .agent_definition(definition)
+            .build(event_tx)
+            .expect("agent builds");
+        assert!(
+            !agent.plans_dir.starts_with(workspace.path()),
+            "a research plan must not land in the shared workspace pile: {:?}",
+            agent.plans_dir
+        );
+        assert!(
+            agent.plans_dir.starts_with(dir.path()),
+            "it belongs to the session: {:?}",
+            agent.plans_dir
+        );
     }
 
     /// A research run must write its own plan, so it is never shown the plans
