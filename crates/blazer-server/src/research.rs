@@ -146,9 +146,17 @@ fn write_evidence(dir: &Path, cards: &[EvidenceCard]) -> anyhow::Result<()> {
 
 /// Register a citation at fetch time — numbering fixed at first touch.
 /// Returns the card (including the assigned `n`).
+///
+/// Idempotent by URL: registering the same page twice returns the card it
+/// already has rather than giving one source two numbers. More than one code
+/// path can see the same fetch, and a citation list that counts the same page
+/// twice is worse than one that misses it.
 pub fn register_evidence(dir: &Path, url: &str, title: Option<&str>, path: &str) -> anyhow::Result<EvidenceCard> {
     let _guard = EVIDENCE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut cards = load_evidence(dir);
+    if let Some(existing) = cards.iter().find(|card| card.url == url) {
+        return Ok(existing.clone());
+    }
     let n = cards.len() as u64 + 1;
     let card = EvidenceCard {
         n,
@@ -213,6 +221,50 @@ pub fn web_log_entry(
         entry["goal"] = serde_json::Value::String(goal.to_string());
     }
     entry
+}
+
+/// The pages a web tool reported, as `(url, title)`.
+///
+/// Evidence used to be registered only by the research-aware branch of the
+/// remote tool-execute handler, which is one of the two ways a web tool can
+/// run. When the agent runs in-process — which is what the web surface does —
+/// nothing recorded anything, and the consequences were all silent: the card
+/// counted zero sources next to twenty on screen, the reviewer opened with "no
+/// sources have been gathered" after nine searches, the curator had nothing to
+/// compact, and `round_added_nothing` could never fire because the count never
+/// moved off zero. That last one is the run's real stopping criterion.
+///
+/// So the citations are read back out of the tool's own output, which every
+/// path produces identically. `render_search_output` writes each hit as a
+/// numbered title followed by an indented `URL:` line, and the fetch renderers
+/// open with `- URL:`; both are matched here.
+pub fn citations_in_output(output: &str) -> Vec<(String, Option<String>)> {
+    let mut found: Vec<(String, Option<String>)> = Vec::new();
+    let mut previous_title: Option<String> = None;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        let url = trimmed
+            .strip_prefix("URL:")
+            .or_else(|| trimmed.strip_prefix("- URL:"))
+            .map(str::trim);
+        match url {
+            Some(url) if url.starts_with("http") => {
+                if !found.iter().any(|(seen, _)| seen == url) {
+                    found.push((url.to_string(), previous_title.take()));
+                }
+                previous_title = None;
+            }
+            _ => {
+                // `1. Some Page Title` — the line a hit's URL hangs under.
+                let title = trimmed
+                    .split_once(". ")
+                    .filter(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+                    .map(|(_, title)| title.trim());
+                previous_title = title.filter(|t| !t.is_empty()).map(str::to_string);
+            }
+        }
+    }
+    found
 }
 
 /// Specialist prompts — static, version-controlled (Phase 3 may surface them
@@ -523,6 +575,11 @@ impl RunTracker {
             if name == "web_search" {
                 self.searches_since_review += 1;
             }
+            // The tracker sees every completed call on every execution path,
+            // which is what makes it the place to record what the run found.
+            if name == "web_search" || name == "web_fetch" {
+                self.record_findings(&name, output);
+            }
             if let Some((icon, label, summary)) = phase_for_tool(&name, output) {
                 if let Some(phase) = self
                     .phases
@@ -537,6 +594,27 @@ impl RunTracker {
             }
         }
         vec![self.card("running", |_| {})]
+    }
+
+    /// Write what a web tool found into the run's evidence list and raw log.
+    ///
+    /// Everything downstream reads these two files and nothing else: the
+    /// sources counter on the card, the reviewer's state digest, the curator's
+    /// snapshot, the citations in the report, and the stopping criterion. When
+    /// they stay empty the whole run flies blind while looking perfectly
+    /// healthy on screen — which is exactly what happened on 2026-08-23.
+    fn record_findings(&self, tool: &str, output: &str) {
+        append_log(
+            &self.run_dir,
+            &web_log_entry(tool, None, None, output, true),
+        );
+        for (url, title) in citations_in_output(output) {
+            // The path is where a fetched page was saved; a search hit has no
+            // local copy, so it points at the source it came from.
+            if let Err(error) = register_evidence(&self.run_dir, &url, title.as_deref(), &url) {
+                tracing::warn!(error = %error, url = %url, "evidence registration failed");
+            }
+        }
     }
 
     /// Gap-check trigger (spec §B9): a round of searches has completed since
@@ -1043,6 +1121,72 @@ pub fn save_settings_store(store: &ResearchSettingsStoreFile) -> std::io::Result
 mod tests {
     use super::*;
     use toml::from_str;
+
+    #[test]
+    fn citations_are_read_out_of_a_real_search_output() {
+        // Verbatim shape of `render_search_output`.
+        let output = "# WebSearch\n- Provider: exa\n- Query: mega-fit alternatives\n\n\
+                      1. Mega-Fit Power Connectors\n   URL: https://molex.com/mega-fit\n   \
+                      Published: 2024-01-01\n   Rated to 23 A per circuit.\n\n\
+                      2. XHP-5 - JST Connector\n   URL: https://jst-connector.com/xhp5\n\n";
+        let found = citations_in_output(output);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].0, "https://molex.com/mega-fit");
+        assert_eq!(found[0].1.as_deref(), Some("Mega-Fit Power Connectors"));
+        assert_eq!(found[1].0, "https://jst-connector.com/xhp5");
+        assert_eq!(found[1].1.as_deref(), Some("XHP-5 - JST Connector"));
+    }
+
+    #[test]
+    fn citations_are_read_out_of_a_fetch_output() {
+        let output = "# WebFetch\n- URL: https://te.com/power-key.pdf\n- Chars: 8000\n";
+        let found = citations_in_output(output);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].0, "https://te.com/power-key.pdf");
+    }
+
+    #[test]
+    fn prose_that_merely_mentions_a_url_is_not_a_citation() {
+        let output = "No search results found. Try broader queries.\nSee also http://example.com";
+        assert!(citations_in_output(output).is_empty());
+    }
+
+    #[test]
+    fn the_same_page_found_twice_keeps_one_number() {
+        // Two paths can see the same fetch; one source, one citation number.
+        let dir = tempfile::tempdir().unwrap();
+        let dir = dir.path();
+        let first = register_evidence(dir, "https://a.example", Some("A"), "pages/1.md").unwrap();
+        let again = register_evidence(dir, "https://a.example", Some("A"), "pages/1.md").unwrap();
+        assert_eq!(first.n, again.n);
+        assert_eq!(load_evidence(dir).len(), 1);
+        assert_eq!(next_evidence_index(dir), 2);
+    }
+
+    #[test]
+    fn a_finished_search_lands_in_the_evidence_and_the_log() {
+        // The whole run reads these two files: the sources counter, the
+        // reviewer, the curator, the report's citations, and the criterion
+        // that decides when to stop. Empty files mean a run flying blind.
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().to_path_buf();
+        let mut tracker = RunTracker::new(
+            "run-1".to_string(),
+            dir.clone(),
+            ResearchSettings::from_research(&crate::config::ResearchConfig::default()),
+        );
+        tracker.on_tool_request("t1", "web_search", &serde_json::json!({"query": "x"}));
+        tracker.on_tool_completed(
+            "t1",
+            "# WebSearch\n- Provider: exa\n\n1. A Page\n   URL: https://a.example\n\n",
+        );
+
+        let cards = load_evidence(&dir);
+        assert_eq!(cards.len(), 1, "the search found a source; record it");
+        assert_eq!(cards[0].url, "https://a.example");
+        let log = std::fs::read_to_string(dir.join(LOG_FILE)).unwrap();
+        assert!(log.contains("a.example"), "the raw log must carry the find");
+    }
 
     #[test]
     fn a_traversing_client_id_gets_no_path_at_all() {
