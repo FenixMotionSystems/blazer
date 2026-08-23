@@ -73,7 +73,15 @@
     <div class="rc-head">
       <span class="rc-badge">📝 {copy.researchPlanProposed}</span>
     </div>
-    <p class="rc-plan">{card.planSummary || copy.researchPlanReview}</p>
+    {#if card.steps.length > 0}
+      <ul class="rc-steps">
+        {#each card.steps as step (step.text)}
+          <li class="rc-step"><span class="rc-box"></span>{step.text}</li>
+        {/each}
+      </ul>
+    {:else}
+      <p class="rc-plan">{card.planSummary || copy.researchPlanReview}</p>
+    {/if}
     <div class="rc-actions">
       <button class="rc-btn primary" onclick={() => answerResearchGate('Aceptar')}>✓ {copy.acceptPlan}</button>
       <button class="rc-btn danger" onclick={() => answerResearchGate('Rechazar')}>✕ {copy.rejectPlan}</button>
@@ -87,7 +95,16 @@
       <span class="rc-badge">{copy.sourcesLabel}: {card.stats.sources}</span>
       <button class="rc-btn inline" onclick={() => openResearchCanvas(card)}>{copy.openInCanvas}</button>
     </div>
-    <div class="rc-phases">
+    {#if card.steps.length > 0}
+      <ul class="rc-steps">
+        {#each card.steps as step (step.text)}
+          <li class="rc-step" class:ticked={step.done}>
+            <span class="rc-box" class:checked={step.done}>{step.done ? '✓' : ''}</span>{step.text}
+          </li>
+        {/each}
+      </ul>
+    {/if}
+    <button class="rc-phases" type="button" onclick={() => openResearchCanvas(card)}>
       {#each tailPhases as phase (phase.label + phase.elapsedS)}
         <div class="rc-phase">
           <span class="rc-icon">{phase.icon}</span>
@@ -98,7 +115,7 @@
       {#if tailPhases.length === 0}
         <div class="rc-phase dim">{copy.researchPlanning}</div>
       {/if}
-    </div>
+    </button>
   {:else}
     <div class="rc-head">
       <span class="rc-badge done">✓ {copy.researchDone}</span>
@@ -151,7 +168,37 @@
 .rc-btn.danger { background: rgba(248,113,113,0.08); border-color: rgba(248,113,113,0.3); color: var(--red, #f87171); }
 .rc-btn.inline { padding: 3px 9px; font-size: 11px; margin-left: auto; }
 .rc-hint { margin-top: 8px; font-size: 11px; color: var(--text-3); font-style: italic; }
-.rc-phases { display: flex; flex-direction: column; gap: 5px; }
+/* The three lines the card has room for are also the way into the full
+   timeline — so they carry the click, and look like they do. */
+.rc-phases {
+  display: flex; flex-direction: column; gap: 5px;
+  width: 100%; text-align: left; cursor: pointer;
+  background: transparent; border: 1px solid transparent;
+  border-radius: 8px; padding: 6px 8px; margin: 0;
+  font-family: inherit; transition: background 0.15s, border-color 0.15s;
+}
+.rc-phases:hover { background: rgba(155,135,255,0.07); border-color: rgba(155,135,255,0.22); }
+
+.rc-steps {
+  list-style: none; margin: 0 0 10px; padding: 0;
+  display: flex; flex-direction: column; gap: 6px;
+}
+.rc-step {
+  display: flex; align-items: flex-start; gap: 8px;
+  font-size: 12.5px; line-height: 1.45; color: var(--text-2);
+}
+.rc-step.ticked { color: var(--text-3); text-decoration: line-through; }
+.rc-box {
+  flex-shrink: 0; width: 14px; height: 14px; margin-top: 1px;
+  border-radius: 4px; border: 1.5px solid var(--border-2);
+  display: flex; align-items: center; justify-content: center;
+  font-size: 9px; font-weight: 700; line-height: 1;
+}
+.rc-box.checked {
+  background: rgba(74,222,128,0.16);
+  border-color: rgba(74,222,128,0.5);
+  color: var(--green, #4ade80);
+}
 .rc-phase {
   display: flex; align-items: center; gap: 8px;
   font-size: 12px; color: var(--text-2); line-height: 1.45;

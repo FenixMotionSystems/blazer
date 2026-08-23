@@ -369,7 +369,9 @@ pub async fn helper_completion(
 // Live run state → ResearchCard events (spec §B5)
 // ---------------------------------------------------------------------------
 
-use blazer_common::protocol::{ResearchCard, ResearchPhase, ResearchStats};
+use blazer_common::protocol::{
+    ResearchCard, ResearchPhase, ResearchSource, ResearchStats, ResearchStep,
+};
 use blazer_common::ServerMessage;
 
 /// Live state of one research run, fed by the agent-message forwarding loop.
@@ -438,6 +440,34 @@ fn first_line_summary(output: &str, max: usize) -> String {
     summary
 }
 
+/// The plan's checklist, read straight out of the plan markdown.
+///
+/// The card, the approval gate and the progress display are all the same list,
+/// which is the point: what the user approves is exactly what they then watch
+/// being worked through. Only `- [ ]` / `- [x]` lines count, so prose around
+/// them is free to be prose.
+pub fn plan_steps(plan: &str) -> Vec<ResearchStep> {
+    plan.lines()
+        .filter_map(|line| {
+            let rest = line
+                .trim_start()
+                .strip_prefix("- ")
+                .or_else(|| line.trim_start().strip_prefix("* "))?;
+            let (marker, text) = rest.split_at(rest.char_indices().nth(3)?.0);
+            let done = match marker {
+                "[ ]" => false,
+                "[x]" | "[X]" => true,
+                _ => return None,
+            };
+            let text = text.trim();
+            (!text.is_empty()).then(|| ResearchStep {
+                text: text.to_string(),
+                done,
+            })
+        })
+        .collect()
+}
+
 fn phase_for_tool(name: &str, output: &str) -> Option<(String, String, String)> {
     match name {
         "plan_write" => Some(("📝".into(), "Plan".into(), first_line_summary(output, 90))),
@@ -498,6 +528,16 @@ impl RunTracker {
                 budget: self.settings.max_tool_calls as u64,
                 sources: self.sources(),
             },
+            steps: plan_steps(&self.plan),
+            sources: load_evidence(&self.run_dir)
+                .into_iter()
+                .map(|card| ResearchSource {
+                    n: card.n,
+                    url: card.url,
+                    title: card.title,
+                })
+                .collect(),
+            report_markdown: None,
         };
         extra(&mut card);
         ServerMessage::ResearchCard(card)
@@ -773,6 +813,10 @@ impl RunTracker {
             card.session_id = session_id.to_string();
             card.report_title = title;
             card.takeaway = takeaway;
+            // The canvas reads the report from here rather than scraping it
+            // back out of the chat transcript, which made the report's home
+            // depend on a message still being on screen.
+            card.report_markdown = (!report.is_empty()).then(|| report.clone());
         })]
     }
 }
@@ -1121,6 +1165,47 @@ pub fn save_settings_store(store: &ResearchSettingsStoreFile) -> std::io::Result
 mod tests {
     use super::*;
     use toml::from_str;
+
+    #[test]
+    fn the_plan_checklist_is_the_cards_checklist() {
+        let plan = "# Research plan — conectores\n\n\
+                    Enfoque: fichas oficiales primero.\n\n\
+                    - [x] ¿Cuánta corriente lleva el Mega-Fit por pin?\n\
+                    - [ ] ¿Qué familias equivalentes existen?\n\
+                    * [ ] ¿Cuáles llegan a 10 A en 6 posiciones?\n\n\
+                    - una nota que no es una tarea\n";
+        let steps = plan_steps(plan);
+        assert_eq!(steps.len(), 3, "only checklist lines are steps: {steps:?}");
+        assert!(steps[0].done);
+        assert_eq!(steps[0].text, "¿Cuánta corriente lleva el Mega-Fit por pin?");
+        assert!(!steps[1].done);
+        assert!(!steps[2].done, "`*` bullets count too");
+    }
+
+    #[test]
+    fn a_plan_without_checkboxes_yields_no_false_progress() {
+        assert!(plan_steps("# Plan\n\nJust prose, no list at all.\n").is_empty());
+        assert!(plan_steps("- a plain bullet\n- another").is_empty());
+    }
+
+    #[test]
+    fn the_done_card_carries_the_report_itself() {
+        // The canvas used to read the report back out of the chat transcript,
+        // which tied where the report lives to what is still on screen.
+        let root = tempfile::tempdir().unwrap();
+        let mut tracker = RunTracker::new(
+            "run-done".to_string(),
+            root.path().to_path_buf(),
+            ResearchSettings::from_research(&crate::config::ResearchConfig::default()),
+        );
+        tracker.on_chunk("# Alternativas al Mega-Fit\n\nLa respuesta corta es Micro-Fit+.");
+        let events = tracker.on_done("session-1");
+        let card = card_of(&events).expect("a done card is emitted");
+        assert_eq!(card.state, "done");
+        let report = card.report_markdown.expect("the report rides the card");
+        assert!(report.contains("Micro-Fit+"));
+        assert_eq!(card.report_title.as_deref(), Some("Alternativas al Mega-Fit"));
+    }
 
     #[test]
     fn citations_are_read_out_of_a_real_search_output() {

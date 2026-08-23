@@ -504,6 +504,41 @@ pub struct ResearchCard {
     /// full list.
     pub phases: Vec<ResearchPhase>,
     pub stats: ResearchStats,
+    /// The plan's sub-questions as a checklist, straight from the plan file.
+    /// This is what the user approves at the gate and what the card shows
+    /// ticking off while the run works — the same list, all the way through.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steps: Vec<ResearchStep>,
+    /// Citations gathered so far, for the canvas's source list.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<ResearchSource>,
+    /// The finished report (state=done), served by the server rather than
+    /// scraped back out of the chat transcript.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_markdown: Option<String>,
+}
+
+/// One sub-question of the plan, and whether the run has closed it.
+///
+/// Ticked by the agent itself with `plan_edit` — `- [ ]` becomes `- [x]` —
+/// rather than guessed from tool traffic. Nothing in the run's tool stream
+/// says which sub-question a given search belongs to, so a derived tick would
+/// be a confident lie; the agent is the only party that knows.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResearchStep {
+    pub text: String,
+    pub done: bool,
+}
+
+/// One citation: its number, where it came from, and what it was called.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResearchSource {
+    pub n: u64,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
 }
 
 /// One phase line of the research timeline: a 1–2 line summary of what the
@@ -898,6 +933,16 @@ mod tests {
                 budget: 40,
                 sources: 6,
             },
+            steps: vec![ResearchStep {
+                text: "¿Cuánta corriente por pin?".to_string(),
+                done: true,
+            }],
+            sources: vec![ResearchSource {
+                n: 1,
+                url: "https://molex.com/mega-fit".to_string(),
+                title: Some("Mega-Fit Power Connectors".to_string()),
+            }],
+            report_markdown: None,
         });
         let value = serde_json::to_value(&msg).unwrap();
         assert_eq!(value["type"], "research_card");
@@ -915,6 +960,14 @@ mod tests {
         assert_eq!(value["canvasRef"], "research:run-9");
         assert_eq!(value["stats"]["toolCalls"], 3);
         assert_eq!(value["phases"][0]["summary"], "6 fuentes sobre X");
+        // The checklist and the citations ride the same frame the card does:
+        // what the user approved, and what the run has actually gathered.
+        assert_eq!(value["steps"][0]["done"], true);
+        assert_eq!(value["sources"][0]["n"], 1);
+        assert!(
+            value.get("reportMarkdown").is_none(),
+            "a running card carries no report: {value}"
+        );
 
         let back: ServerMessage = serde_json::from_value(value).unwrap();
         match back {

@@ -3,6 +3,10 @@ user's question, using ONLY tool-grounded evidence.
 
 1. PLAN FIRST. Your first action is plan_write: 2–5 non-overlapping
    sub-questions, the approach per sub-question, what sources you expect.
+   Write each sub-question as a checklist item on its own line:
+       - [ ] What current does the Mega-Fit actually carry per pin?
+   That checklist is what the user sees and approves, so write it in their
+   language and keep each item to one readable line.
    Write a new plan every time. Never open a run by reading an existing
    plan — one on this subject is a previous run's answer, not this one's.
    Then call ask_user_question to put the plan up for approval, and wait.
@@ -15,7 +19,10 @@ user's question, using ONLY tool-grounded evidence.
    request a page without a goal.
 4. LOG every finding as you go: for each source [n], the claims it backs.
 5. SYNTHESIZE + GAP-CHECK after each round: what is confirmed [n],
-   uncertain, missing. The reviewer may add gaps — treat them as marching
+   uncertain, missing. The moment a sub-question has its answer, tick it
+   off with plan_edit — `- [ ]` becomes `- [x]`. That checkbox is the only
+   progress the user can see; nothing else knows which sub-question your
+   searches were for. The reviewer may add gaps — treat them as marching
    orders. Stop when every sub-question has ≥2 independent sources OR the
    last 2 searches surfaced nothing new.
 6. WRITE the report: direct answer first (BLUF), sections per sub-question,

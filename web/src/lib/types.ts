@@ -264,6 +264,24 @@ export interface ResearchCardData {
   takeaway?: string | null;
   phases: ResearchPhase[];
   stats: ResearchStats;
+  /** The plan's sub-questions, ticked off by the agent as it closes them. */
+  steps: ResearchStep[];
+  /** Citations gathered so far — the canvas's source list. */
+  sources: ResearchSource[];
+  /** The finished report, served by the server rather than read back out of
+   *  the chat transcript. */
+  reportMarkdown?: string | null;
+}
+
+export interface ResearchStep {
+  text: string;
+  done: boolean;
+}
+
+export interface ResearchSource {
+  n: number;
+  url: string;
+  title?: string | null;
 }
 
 export interface AgentSession {

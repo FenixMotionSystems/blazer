@@ -1426,6 +1426,19 @@ function handleMessage(msg: Record<string, unknown>): void {
           budget: Number((msg.stats as Record<string, unknown> | undefined)?.budget ?? 0),
           sources: Number((msg.stats as Record<string, unknown> | undefined)?.sources ?? 0),
         },
+        steps: Array.isArray(msg.steps)
+          ? (msg.steps as any[])
+              .map((s) => ({ text: String(s.text ?? ''), done: Boolean(s.done) }))
+              .filter((s) => s.text.length > 0)
+          : [],
+        sources: Array.isArray(msg.sources)
+          ? (msg.sources as any[]).map((s) => ({
+              n: Number(s.n ?? 0),
+              url: String(s.url ?? ''),
+              title: (s.title as string | null) ?? null,
+            }))
+          : [],
+        reportMarkdown: (msg.reportMarkdown as string | null) ?? null,
       };
       app.researchCard = card;
       // Keep the run's reserved canvas document streaming the timeline.

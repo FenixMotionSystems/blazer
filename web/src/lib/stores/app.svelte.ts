@@ -308,9 +308,33 @@ function researchTimelineMarkdown(card: ResearchCardData): string {
   return lines.join('\n\n');
 }
 
+function researchChecklistMarkdown(card: ResearchCardData): string {
+  if (card.steps.length === 0) return '';
+  const items = card.steps
+    .map((step) => `- ${step.done ? '[x]' : '[ ]'} ${step.text}`)
+    .join('\n');
+  const done = card.steps.filter((step) => step.done).length;
+  return `## Plan — ${done}/${card.steps.length}\n\n${items}\n\n`;
+}
+
+function researchSourcesMarkdown(card: ResearchCardData): string {
+  if (card.sources.length === 0) return '';
+  const items = card.sources
+    .map((source) => `${source.n}. [${source.title || source.url}](${source.url})`)
+    .join('\n');
+  return `\n## Fuentes\n\n${items}\n`;
+}
+
+/** The canvas view: the whole run, not the three lines the card has room for.
+ *  Plan checklist, then the full phase timeline, then every source touched. */
 function researchDetailMarkdown(card: ResearchCardData): string {
-  const header = `# Investigación en curso\n\n- Llamadas: ${card.stats.toolCalls}/${card.stats.budget}\n- Fuentes: ${card.stats.sources}\n`;
-  return `${header}\n## Fases\n\n${researchTimelineMarkdown(card)}`;
+  const header = `# Investigación en curso\n\n- Llamadas: ${card.stats.toolCalls}/${card.stats.budget}\n- Fuentes: ${card.stats.sources}\n\n`;
+  return [
+    header,
+    researchChecklistMarkdown(card),
+    `## Fases\n\n${researchTimelineMarkdown(card)}\n`,
+    researchSourcesMarkdown(card),
+  ].join('');
 }
 
 /**
@@ -325,8 +349,11 @@ export function syncResearchCanvas(card: ResearchCardData): CanvasSnapshot | nul
   const isDone = card.state === 'done';
   const report = reportFromMessages();
 
-  const content = isDone && report
-    ? report
+  // The report comes from the server. Reading it back out of the transcript
+  // tied the report's home to whatever assistant message happened to be last
+  // on screen, which is not a home at all.
+  const content = isDone && (card.reportMarkdown || report)
+    ? `${card.reportMarkdown || report}${researchSourcesMarkdown(card)}`
     : researchDetailMarkdown(card);
   const title = isDone
     ? (card.reportTitle || 'Informe de investigación')
@@ -360,8 +387,12 @@ export function openResearchCanvas(card: ResearchCardData): void {
   canvas.userClosed = false;
 }
 
-/** The report is the run's final chat message — the .md download source. */
+/** The report to download. The card carries it when the server sent one; the
+ *  final chat message is the fallback for a run that finished before the
+ *  server started serving it. */
 export function reportFromMessages(): string | null {
+  const served = app.researchCard?.reportMarkdown?.trim();
+  if (served) return served;
   const last = [...app.messages].reverse().find((message) => message.role === 'assistant');
   return last && last.content?.trim() ? last.content.trim() : null;
 }
