@@ -696,6 +696,10 @@
   display: flex;
   flex-direction: column;
   gap: 2px;
+  /* The title used to wrap onto a second line and shove the model pill up
+     against the canvas edge. It gets the leftover room and an ellipsis. */
+  min-width: 0;
+  flex: 1 1 auto;
 }
 .topbar-kicker {
   font-size: 10px;
@@ -707,6 +711,9 @@
   font-size: 14px;
   font-weight: 600;
   color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 .topbar-actions { margin-left: auto; display: flex; gap: 6px; align-items: center; flex-shrink: 0; }
 
@@ -735,6 +742,7 @@
 
 /* Ensure the ModelSelector pill in the topbar can shrink on mobile */
 .topbar :global(.selector-shell) {
+  flex-shrink: 0;
   min-width: 0;
   flex-shrink: 1;
 }

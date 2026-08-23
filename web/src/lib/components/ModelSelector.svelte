@@ -340,10 +340,10 @@
     onclick={() => void openPanel()}
   >
     <span class="status-dot" class:dot-ok={statusTone === 'dot-ok'} class:dot-busy={statusTone === 'dot-busy'} class:dot-error={statusTone === 'dot-error'}></span>
-    <span class="pill-copy">
-      <span class="pill-provider">{providerLabel}</span>
-      <span class="pill-model" title={currentModel}>{formatModelLabel(currentModel)}</span>
-    </span>
+    <!-- One line, not two: the provider kicker doubled the pill's height for a
+         word that never changes between clicks. It rides the tooltip now, and
+         the pill stops crowding the canvas when the chat column narrows. -->
+    <span class="pill-model" title="{providerLabel} · {currentModel}">{formatModelLabel(currentModel)}</span>
     <svg viewBox="0 0 16 16" fill="currentColor" class="arr">
       <path d="M7.247 11.14 2.451 5.658C1.885 5.013 2.345 4 3.204 4h9.592a1 1 0 0 1 .753 1.659l-4.796 5.48a1 1 0 0 1-1.506 0z"/>
     </svg>
@@ -551,10 +551,11 @@
 .model-pill {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   min-width: 0;
-  padding: 6px 12px;
-  border-radius: 20px;
+  max-width: 190px;
+  padding: 4px 9px 4px 10px;
+  border-radius: 999px;
   border: 1px solid var(--border);
   background: var(--bg);
   color: var(--text);
@@ -578,8 +579,8 @@
 }
 
 .status-dot {
-  width: 8px;
-  height: 8px;
+  width: 6px;
+  height: 6px;
   border-radius: 999px;
   flex-shrink: 0;
 }
@@ -599,39 +600,20 @@
   box-shadow: 0 0 14px rgba(248, 113, 113, 0.42);
 }
 
-.pill-copy {
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 1px;
-}
-
-.pill-provider {
-  font-size: 10px;
-  line-height: 1;
-  text-transform: uppercase;
-  letter-spacing: 0.08em;
-  color: var(--text-3);
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .pill-model {
-  max-width: 100%;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--text);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 600;
+  line-height: 1.4;
 }
 
 .arr {
-  width: 11px;
-  height: 11px;
+  width: 9px;
+  height: 9px;
   color: var(--text-3);
   flex-shrink: 0;
 }
