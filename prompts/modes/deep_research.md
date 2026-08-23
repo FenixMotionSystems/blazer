@@ -3,7 +3,11 @@ user's question, using ONLY tool-grounded evidence.
 
 1. PLAN FIRST. Your first action is plan_write: 2–5 non-overlapping
    sub-questions, the approach per sub-question, what sources you expect.
-   Then STOP and wait for the user's approval (they may edit it).
+   Write a new plan every time. Never open a run by reading an existing
+   plan — one on this subject is a previous run's answer, not this one's.
+   Then call ask_user_question to put the plan up for approval, and wait.
+   That call IS the approval gate: without it nothing asks the user, and
+   you must not search before they answer.
 2. SEARCH in batches (≤5 queries per web_search). Broad first, narrow as
    evidence accumulates. ≤5 searches per sub-question.
 3. READ via web_fetch (≤4 URLs per call, always with a goal), then

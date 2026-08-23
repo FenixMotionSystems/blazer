@@ -746,10 +746,31 @@ impl AgentBuilder {
             system_prompt
         };
 
-        let system_prompt = if let Some(plans_prompt) = super::build_plans_prompt(&plans_dir) {
-            format!("{}\n\n{}", system_prompt, plans_prompt)
-        } else {
-            system_prompt
+        // The plans listing helps an agent avoid re-planning work a previous
+        // session already planned. For an agent whose methodology opens with
+        // "your first action is plan_write" it does the opposite, and it lands
+        // LAST in the assembled prompt, so its closing line — "use
+        // plan_read(filename) to view one before starting related work" — is
+        // the most recent instruction the model reads.
+        //
+        // On 2026-08-23 that is exactly what happened: a research run opened by
+        // reading a stale plan left by an earlier run on the same topic, never
+        // wrote one of its own, and so never reached the approval gate (which
+        // waits on plan_write) or the query planner (which waits on a plan).
+        // The whole designed opening — plan, then approval, then search — was
+        // skipped because the last line of the prompt invited it to be.
+        //
+        // A research run's plan is the run's own artifact. Last week's plan on
+        // the same subject is not context; it is a wrong answer already
+        // written down.
+        let plans_listing_would_mislead = agent_definition
+            .as_ref()
+            .is_some_and(|definition| definition.name == "research");
+        let system_prompt = match super::build_plans_prompt(&plans_dir) {
+            Some(plans_prompt) if !plans_listing_would_mislead => {
+                format!("{}\n\n{}", system_prompt, plans_prompt)
+            }
+            _ => system_prompt,
         };
 
         // Surface-provided mode wins; otherwise fall back to the resolved mode
@@ -915,6 +936,78 @@ impl Default for AgentBuilder {
 mod tests {
     use super::*;
     use crate::agent::goal_judge_test_support::FakeLlmProvider;
+
+    /// Build an agent whose session already has one plan on disk, and return
+    /// the system prompt it was given.
+    fn prompt_with_an_existing_plan(agent_name: &str) -> String {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let session_id = format!("plans-listing-{agent_name}");
+        let plans_dir = crate::session::session_plans_dir(dir.path(), &session_id);
+        std::fs::create_dir_all(&plans_dir).unwrap();
+        std::fs::write(
+            plans_dir.join("alternativas-a-molex-mega-fit.md"),
+            "# Alternativas a Molex Mega-Fit\n\nleft behind by an earlier run\n",
+        )
+        .unwrap();
+        let definition = AgentDefinition {
+            name: agent_name.into(),
+            description: "under test".into(),
+            system_prompt: "You are under test.".into(),
+            permission_mode: PermissionMode::Plan,
+            max_iterations: Some(10),
+            generation: GenerationConfig::default(),
+            recommended_model: None,
+            tools_blocked: vec![],
+            conversation_starters: vec![],
+            knowledge: vec![],
+            mcp: vec![],
+        };
+        AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id(session_id)
+            .agent_definition(definition)
+            .build(event_tx)
+            .expect("agent builds")
+            .system_prompt
+            .clone()
+    }
+
+    /// A research run must write its own plan, so it is never shown the plans
+    /// an earlier run left behind.
+    ///
+    /// The listing lands last in the assembled prompt, and it closes with "use
+    /// plan_read(filename) to view one before starting related work" — which
+    /// contradicts the research methodology's opening line and, being the most
+    /// recent instruction, wins. On 2026-08-23 a run opened by reading a stale
+    /// plan on the same subject, never wrote one, and therefore never reached
+    /// the approval gate or the query planner: both wait on plan_write.
+    #[test]
+    fn a_research_run_is_never_offered_an_earlier_runs_plan() {
+        let prompt = prompt_with_an_existing_plan("research");
+        assert!(
+            !prompt.contains("Existing plans"),
+            "a research turn must not be handed previous plans: {prompt}"
+        );
+        assert!(
+            !prompt.contains("alternativas-a-molex-mega-fit.md"),
+            "the stale plan leaked into the prompt: {prompt}"
+        );
+    }
+
+    /// Every other agent still gets the listing — it exists so a coding turn
+    /// does not re-plan work that is already written down.
+    #[test]
+    fn other_agents_still_see_the_plans_that_exist() {
+        let prompt = prompt_with_an_existing_plan("build");
+        assert!(
+            prompt.contains("Existing plans"),
+            "the listing must survive for ordinary agents: {prompt}"
+        );
+    }
 
     /// `tools_blocked` on an `AgentDefinition` is the enforcement point for
     /// read-only reporter roles (investigate/explore/review): it must strip
