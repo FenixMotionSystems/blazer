@@ -308,6 +308,13 @@ function researchTimelineMarkdown(card: ResearchCardData): string {
   return lines.join('\n\n');
 }
 
+/** The plan as written, not the one line the card has room for. Approving
+ *  something you can only read a line of is not approving it. */
+function researchPlanMarkdown(card: ResearchCardData): string {
+  const plan = card.planMarkdown?.trim();
+  return plan ? `## Plan propuesto\n\n${plan}\n\n` : '';
+}
+
 function researchChecklistMarkdown(card: ResearchCardData): string {
   if (card.steps.length === 0) return '';
   const items = card.steps
@@ -331,6 +338,7 @@ function researchDetailMarkdown(card: ResearchCardData): string {
   const header = `# Investigación en curso\n\n- Llamadas: ${card.stats.toolCalls}/${card.stats.budget}\n- Fuentes: ${card.stats.sources}\n\n`;
   return [
     header,
+    researchPlanMarkdown(card),
     researchChecklistMarkdown(card),
     `## Fases\n\n${researchTimelineMarkdown(card)}\n`,
     researchSourcesMarkdown(card),

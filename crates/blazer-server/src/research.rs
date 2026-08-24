@@ -387,6 +387,16 @@ pub struct RunTracker {
     plan_seen: bool,
     /// The gate ask has been emitted with its id.
     gate_sent: bool,
+    /// A plan exists and the user has not answered for it yet.
+    ///
+    /// While this holds, the card must stay on the gate. `plan_write` used to
+    /// emit the proposal card and then, in the same call, a "running" card for
+    /// its own phase — so the gate was overwritten a moment after it appeared
+    /// and the run looked approved while it was in fact blocked waiting. Seen
+    /// on 2026-08-24: a plan showed as accepted that nobody had accepted, and
+    /// the ninety minutes the run then sat there were the only clue it was
+    /// still asking.
+    gate_pending: bool,
     phases: Vec<ResearchPhase>,
     /// tool_id → name for in-flight calls.
     pending: std::collections::HashMap<String, String>,
@@ -490,6 +500,7 @@ impl RunTracker {
             tool_calls: 0,
             plan_seen: false,
             gate_sent: false,
+            gate_pending: false,
             phases: Vec::new(),
             pending: std::collections::HashMap::new(),
             response_buf: String::new(),
@@ -538,6 +549,7 @@ impl RunTracker {
                 })
                 .collect(),
             report_markdown: None,
+            plan_markdown: (!self.plan.trim().is_empty()).then(|| self.plan.clone()),
         };
         extra(&mut card);
         ServerMessage::ResearchCard(card)
@@ -577,6 +589,7 @@ impl RunTracker {
             if summary.len() > 159 {
                 summary.push('…');
             }
+            self.gate_pending = true;
             events.push(self.card("plan", |card| {
                 card.plan_summary = Some(summary);
             }));
@@ -602,7 +615,10 @@ impl RunTracker {
                 elapsed_s: elapsed_s(&self.started),
                 status: "active".to_string(),
             });
-            events.push(self.card("running", |_| {}));
+            // A run awaiting approval is not running, whatever it is doing.
+            if !self.gate_pending {
+                events.push(self.card("running", |_| {}));
+            }
         }
         events
     }
@@ -612,6 +628,11 @@ impl RunTracker {
     pub fn on_tool_completed(&mut self, tool_id: &str, output: &str) -> Vec<ServerMessage> {
         let name = self.pending.remove(tool_id);
         if let Some(name) = name {
+            // The ask finishing IS the answer arriving: the tool blocks until
+            // the user picks, so its completion is the gate closing.
+            if name == "ask_user" {
+                self.gate_pending = false;
+            }
             if name == "web_search" {
                 self.searches_since_review += 1;
             }
@@ -632,6 +653,9 @@ impl RunTracker {
                     phase.status = "done".to_string();
                 }
             }
+        }
+        if self.gate_pending {
+            return Vec::new();
         }
         vec![self.card("running", |_| {})]
     }

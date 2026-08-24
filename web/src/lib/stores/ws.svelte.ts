@@ -1198,7 +1198,13 @@ function handleMessage(msg: Record<string, unknown>): void {
             ?? canvas.canvases.find(c => c.id === canvas.activeCanvasId);
           if (target) {
             canvas.activeCanvasId = target.id;
-            canvas.active = true;
+            // Every other path that streams into the canvas checks this first;
+            // this one did not, so closing the panel while the model was still
+            // editing reopened it on the very next edit. From the outside that
+            // reads as a close button that does not work.
+            if (!canvas.userClosed) {
+              canvas.active = true;
+            }
             canvas.viewMode = 'code';
           }
         } else if (args.action === 'open' || args.action === 'update' || !args.action) {
@@ -1446,6 +1452,7 @@ function handleMessage(msg: Record<string, unknown>): void {
             }))
           : [],
         reportMarkdown: (msg.reportMarkdown as string | null) ?? null,
+        planMarkdown: (msg.planMarkdown as string | null) ?? null,
       };
       app.researchCard = card;
       // Keep the run's reserved canvas document streaming the timeline.

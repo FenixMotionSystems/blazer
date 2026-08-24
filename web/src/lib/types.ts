@@ -271,6 +271,8 @@ export interface ResearchCardData {
   /** The finished report, served by the server rather than read back out of
    *  the chat transcript. */
   reportMarkdown?: string | null;
+  /** The plan in full — the card shows one line, the canvas shows this. */
+  planMarkdown?: string | null;
 }
 
 export interface ResearchStep {

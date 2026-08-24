@@ -516,6 +516,11 @@ pub struct ResearchCard {
     /// scraped back out of the chat transcript.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub report_markdown: Option<String>,
+    /// The plan in full. The card shows a one-line summary because it must
+    /// stay small; approving something you can only read one line of is not
+    /// approving it, so the whole text travels for the canvas to show.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_markdown: Option<String>,
 }
 
 /// One sub-question of the plan, and whether the run has closed it.
@@ -943,6 +948,7 @@ mod tests {
                 title: Some("Mega-Fit Power Connectors".to_string()),
             }],
             report_markdown: None,
+            plan_markdown: Some("- [ ] ¿Cuánta corriente por pin?".to_string()),
         });
         let value = serde_json::to_value(&msg).unwrap();
         assert_eq!(value["type"], "research_card");
@@ -964,6 +970,9 @@ mod tests {
         // what the user approved, and what the run has actually gathered.
         assert_eq!(value["steps"][0]["done"], true);
         assert_eq!(value["sources"][0]["n"], 1);
+        // The card shows one line of the plan; the canvas needs all of it,
+        // because approving what you cannot read is not approving.
+        assert!(value["planMarkdown"].as_str().unwrap().contains("corriente"));
         assert!(
             value.get("reportMarkdown").is_none(),
             "a running card carries no report: {value}"
