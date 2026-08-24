@@ -595,6 +595,35 @@ fn extract_tag(xml: &str, tag: &str) -> Result<String, String> {
 // =============================================================================
 
 /// Prune verbose tool outputs from the oldest fraction of session entries.
+/// Shrink one oversized tool result, keeping both ends.
+///
+/// Two things were wrong with cutting at `&result[..n]`.
+///
+/// It sliced by BYTE at a count of CHARS, so any result whose prefix carried a
+/// multi-byte character across that offset panicked — Spanish, a box-drawing
+/// table, an emoji in a log line. Reproduced against `"€".repeat(1000)`: byte
+/// 500 lands inside the character, and the slice takes the process down.
+///
+/// And it kept only the head. The end of a tool result is where the useful
+/// part usually is — the exit status, the totals, the conclusion after the
+/// listing — so a head-only cut reliably discarded the answer and kept the
+/// preamble. A quarter of the budget is reserved for the tail.
+fn prune_tool_result(result: &str, target_chars: usize) -> String {
+    let total = result.chars().count();
+    if total <= target_chars {
+        return result.to_string();
+    }
+    let tail_chars = target_chars / 4;
+    let head_chars = target_chars.saturating_sub(tail_chars);
+    let head: String = result.chars().take(head_chars).collect();
+    let tail: String = result
+        .chars()
+        .skip(total.saturating_sub(tail_chars))
+        .collect();
+    let omitted = total.saturating_sub(head_chars + tail_chars);
+    format!("{head}\n[…{omitted} chars omitted by micro-compact…]\n{tail}")
+}
+
 pub fn micro_compact_entries(
     entries: &[crate::SessionEntry],
     thresholds: &crate::context_metrics::CompactionThresholds,
@@ -614,13 +643,10 @@ pub fn micro_compact_entries(
                     result,
                     ts,
                 } => {
-                    if result.len() > thresholds.micro_prune_threshold_chars {
-                        let truncated = format!(
-                            "{}[…truncated by micro-compact, {} chars omitted]",
-                            &result[..thresholds.micro_prune_target_chars.min(result.len())],
-                            result
-                                .len()
-                                .saturating_sub(thresholds.micro_prune_target_chars),
+                    if result.chars().count() > thresholds.micro_prune_threshold_chars {
+                        let truncated = prune_tool_result(
+                            result,
+                            thresholds.micro_prune_target_chars,
                         );
                         crate::SessionEntry::ToolCall {
                             name: name.clone(),
@@ -1044,6 +1070,41 @@ mod multinivel_tests {
             content: content.to_string(),
             ts: "2026-01-01T00:00:00Z".into(),
         }
+    }
+
+    /// Reproduced against `"€".repeat(1000)`: the old cut sliced by byte at a
+    /// count of chars, so byte 500 landed inside a character and the process
+    /// went down. Any Spanish output, box-drawing table or emoji in a log line
+    /// could do it.
+    #[test]
+    fn a_multibyte_tool_result_is_pruned_and_not_a_panic() {
+        // Over the 1_500-CHAR threshold. Under the old code this was 6_000
+        // bytes, tripped the same threshold read as bytes, and panicked.
+        let result = "€".repeat(2_000);
+        let entries = vec![make_tool_entry(&result), make_tool_entry(&result)];
+        let compacted = micro_compact_entries(&entries, &CompactionThresholds::default());
+        let crate::SessionEntry::ToolCall { result: pruned, .. } = &compacted[0] else {
+            panic!("expected a ToolCall");
+        };
+        assert!(pruned.chars().count() < 2_000, "it must actually shrink");
+        assert!(pruned.contains("omitted by micro-compact"));
+    }
+
+    /// The end of a tool result is where the answer usually is — the exit
+    /// status, the totals, the conclusion after the listing. A head-only cut
+    /// kept the preamble and threw away the point.
+    #[test]
+    fn pruning_keeps_the_end_where_the_answer_lives() {
+        let result = format!("{}\nEXIT CODE 0 — 42 matches", "ruido ".repeat(1_000));
+        let entries = vec![make_tool_entry(&result), make_tool_entry(&result)];
+        let compacted = micro_compact_entries(&entries, &CompactionThresholds::default());
+        let crate::SessionEntry::ToolCall { result: pruned, .. } = &compacted[0] else {
+            panic!("expected a ToolCall");
+        };
+        assert!(
+            pruned.contains("EXIT CODE 0 — 42 matches"),
+            "the tail carried the conclusion: {pruned}"
+        );
     }
 
     #[test]
