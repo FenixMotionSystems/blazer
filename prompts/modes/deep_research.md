@@ -9,7 +9,7 @@ user's question, using ONLY tool-grounded evidence.
    language and keep each item to one readable line.
    Write a new plan every time. Never open a run by reading an existing
    plan — one on this subject is a previous run's answer, not this one's.
-   Then call ask_user_question to put the plan up for approval, and wait.
+   Then call ask_user to put the plan up for approval, and wait.
    That call IS the approval gate: without it nothing asks the user, and
    you must not search before they answer.
 2. SEARCH in batches (≤5 queries per web_search). Broad first, narrow as

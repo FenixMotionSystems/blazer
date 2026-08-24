@@ -1073,8 +1073,8 @@ mod tests {
             .research_step_out_of_order(ToolType::WebFetch)
             .expect("searching before approval must be refused");
         assert!(
-            refusal.contains("ask_user_question"),
-            "the refusal must name the gate: {refusal}"
+            refusal.contains("`ask_user`"),
+            "the refusal must name the gate, by its real name: {refusal}"
         );
     }
 
@@ -1091,6 +1091,38 @@ mod tests {
         assert!(agent
             .research_step_out_of_order(ToolType::PlanWrite)
             .is_none());
+    }
+
+    /// A refusal that names a tool which does not exist is worse than no
+    /// refusal: the model reaches for the name it was just given, gets
+    /// "not a tool available in this turn", and has nowhere left to go.
+    ///
+    /// Both refusals said `ask_user_question`. The tool is called `ask_user`.
+    /// A capable model worked it out on 2026-08-24; a smaller one would have
+    /// looped against a name we invented.
+    #[test]
+    fn every_remedy_names_a_tool_that_exists() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut agent = agent_named("research", dir.path());
+        let mut remedies = vec![agent
+            .research_step_out_of_order(ToolType::WebSearch)
+            .expect("a plan-less search is refused")];
+        agent.research_plan_written = true;
+        remedies.push(
+            agent
+                .research_step_out_of_order(ToolType::WebSearch)
+                .expect("an unapproved search is refused"),
+        );
+
+        let known: Vec<&str> = ToolType::all().iter().map(|tool| tool.name()).collect();
+        for remedy in &remedies {
+            for quoted in remedy.split('`').skip(1).step_by(2) {
+                assert!(
+                    known.contains(&quoted),
+                    "the remedy names `{quoted}`, which is not a tool: {remedy}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -5145,7 +5145,7 @@ impl Agent {
         if !self.research_plan_approved {
             return Some(
                 "Error: the plan is written but the user has not approved it. Call \
-                 `ask_user_question` to put the plan up for approval and wait for the answer. \
+                 `ask_user` to put the plan up for approval and wait for the answer. \
                  Searching before they answer is not allowed."
                     .to_string(),
             );
