@@ -782,12 +782,20 @@ impl AgentBuilder {
         let plans_listing_would_mislead = agent_definition
             .as_ref()
             .is_some_and(|definition| definition.name == "research");
-        let system_prompt = match super::build_plans_prompt(&plans_dir) {
-            Some(plans_prompt) if !plans_listing_would_mislead => {
-                format!("{}\n\n{}", system_prompt, plans_prompt)
-            }
-            _ => system_prompt,
-        };
+        // Kept OUT of the system prompt, deliberately.
+        //
+        // This listing changes whenever anybody writes a plan, and the system
+        // prompt is the provider's cache prefix: putting it there means one
+        // plan written in one session re-pays prompt processing for every
+        // session in the workspace. It also landed last, so its closing line
+        // was the most recent instruction the model read — which is how it
+        // came to override a mode's own methodology on 2026-08-23.
+        //
+        // It rides the end of the turn's history instead: after everything
+        // cached, so a change costs its own tokens and nothing else's.
+        let plans_note = (!plans_listing_would_mislead)
+            .then(|| super::build_plans_prompt(&plans_dir))
+            .flatten();
 
         // Surface-provided mode wins; otherwise fall back to the resolved mode
         // the provider catalog carries for (provider_id), else the text protocol.
@@ -805,6 +813,13 @@ impl AgentBuilder {
             build_tool_definitions_for_mode(tool_runtime_hint.as_deref(), &prompt_tools, tool_mode),
             system_prompt
         );
+        // Runtime context rides the tail of the turn, never the prompt: it is
+        // re-derived per build and never persisted, so it cannot drift and it
+        // costs its own tokens once instead of invalidating everything cached
+        // behind it.
+        if let Some(plans_note) = plans_note {
+            history.push(ChatMessage::text("user", plans_note));
+        }
         let current_tokens = estimate_context_window_tokens(
             &persisted_entries,
             None,
@@ -983,7 +998,7 @@ mod tests {
             knowledge: vec![],
             mcp: vec![],
         };
-        AgentBuilder::new()
+        let agent = AgentBuilder::new()
             .main_provider(Arc::new(FakeLlmProvider {
                 response: "ok".into(),
             }))
@@ -991,9 +1006,16 @@ mod tests {
             .session_id(session_id)
             .agent_definition(definition)
             .build(event_tx)
-            .expect("agent builds")
-            .system_prompt
-            .clone()
+            .expect("agent builds");
+        // Everything the model reads, not just the cacheable half: the plans
+        // listing deliberately rides the turn's tail rather than the system
+        // prompt, and the question this answers is "was it shown", not "where".
+        let mut seen = agent.system_prompt.clone();
+        for message in &agent.history {
+            seen.push('\n');
+            seen.push_str(&message.content);
+        }
+        seen
     }
 
     fn agent_named(agent_name: &str, dir: &std::path::Path) -> Agent {
@@ -1145,6 +1167,43 @@ mod tests {
         assert!(
             !prompt.contains("alternativas-a-molex-mega-fit.md"),
             "the stale plan leaked into the prompt: {prompt}"
+        );
+    }
+
+    /// Writing a plan must not change one byte of the system prompt.
+    ///
+    /// The prompt is the provider's cache prefix. While the plans listing lived
+    /// inside it, one plan written in one session re-paid prompt processing for
+    /// every session sharing that workspace — a cost nobody could see and
+    /// nothing measured.
+    #[test]
+    fn writing_a_plan_does_not_disturb_the_cache_prefix() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let session_id = "cache-prefix";
+        let plans_dir = crate::session::session_plans_dir(dir.path(), session_id);
+        std::fs::create_dir_all(&plans_dir).unwrap();
+
+        let build = || {
+            let (event_tx, _event_rx) = mpsc::channel(8);
+            AgentBuilder::new()
+                .main_provider(Arc::new(FakeLlmProvider {
+                    response: "ok".into(),
+                }))
+                .session_store_dir(dir.path().to_path_buf())
+                .session_id(session_id.to_string())
+                .build(event_tx)
+                .expect("agent builds")
+                .system_prompt
+                .clone()
+        };
+
+        let before = build();
+        std::fs::write(plans_dir.join("nuevo.md"), "# Un plan nuevo\n").unwrap();
+        let after = build();
+
+        assert_eq!(
+            before, after,
+            "a plan written elsewhere must not invalidate this session's prefix"
         );
     }
 
