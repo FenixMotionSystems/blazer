@@ -454,7 +454,7 @@ You are the parent agent — work subagent-first to keep your own context small.
     };
     // Todo lists: teach WHEN to track multi-step work — only when the CRUD todo
     // tools are actually in the manifest for this surface.
-    let todo_rules = if tool_list.iter().any(|t| {
+    let has_todo_tools = tool_list.iter().any(|t| {
         matches!(
             t,
             ToolType::TodoCreate
@@ -464,11 +464,14 @@ You are the parent agent — work subagent-first to keep your own context small.
                 | ToolType::TodoReorder
                 | ToolType::TodoRead
         )
-    }) {
+    });
+    let todo_rules = if has_todo_tools {
         r#"
 ## Todo lists
 - Create a todo list (todo_create) BEFORE starting any task with 3+ non-trivial steps, work that spans multiple files, or anything the user framed as multi-part. Skip it for single-step or trivial tasks — a todo list for one edit is noise.
 - Keep exactly one item in_progress at a time; mark it complete (todo_complete) the moment it's done, before starting the next. Never batch-complete at the end.
+- While any work remains, one item MUST be in_progress. No item is in_progress only when everything is finished. If you are working and nothing is marked, the list has gone stale — fix it before continuing.
+- The list is the only progress anyone else can see. Your reasoning is not visible and your tool calls do not say which step they serve, so an unmarked list means the person watching has no idea where you are.
 - Re-plan when scope changes: add/edit items instead of silently drifting.
 "#
     } else {
@@ -486,6 +489,12 @@ You are the parent agent — work subagent-first to keep your own context small.
     );
     if has_plan_mode {
         modes_body.push_str("- Ambiguous, risky, or large-surface task → propose PLAN mode first: draft the approach, get a nod, then execute. Don't half-plan inside a normal turn.\n");
+        // The step that was missing. Plan and todo list were two features that
+        // never met: an approved plan was carried out from memory, so the work
+        // it named was invisible from the moment execution started.
+        if has_todo_tools {
+            modes_body.push_str("- The approved plan becomes the todo list: turn it into todo_create items before your first action, then work them in order. Do not carry an approved plan in your head — a plan nobody can watch being executed is a plan nobody can follow.\n");
+        }
     }
     if has_swarm_spawn {
         modes_body.push_str("- Genuinely parallel / multi-role work (independent exploration + implementation + review, or several subsystems at once) → propose SWARM. Say so explicitly and let the user choose rather than quietly doing it all inline.\n");
