@@ -1724,7 +1724,16 @@ impl Agent {
                     self.record_tool_outcome(
                         &mut tool_results_block,
                         &call.name,
-                        &format!("Approval: {}\n{}", approval_origin, result_str),
+                        // Says whether the USER had to approve running this
+                        // tool, and nothing else. Labelled "Approval:" it read,
+                        // on `plan_write`, as "Approval: autoapproved" — so the
+                        // model concluded its research plan had been approved
+                        // and announced it. Its own reasoning on 2026-08-25:
+                        // "the plan_write said Approval: autoapproved_by_mode:
+                        // plan. But the web_search says the user has not
+                        // approved it." It was not hallucinating; it believed
+                        // what this line told it.
+                        &format!("[Tool execution permission: {}]\n{}", approval_origin, result_str),
                         native_call_id.as_deref(),
                     );
                 }

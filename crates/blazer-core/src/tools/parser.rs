@@ -92,8 +92,14 @@ fn malformed_call(raw: &str) -> ToolCallRequest {
     );
     ToolCallRequest {
         name: INVALID_TOOL_NAME.to_string(),
+        // The row a person sees carries the fragment that failed; the sentence
+        // explaining how to fix it belongs in the result, not the arguments.
+        // Rendering the whole explanation as the call's arguments made the row
+        // a wall of escaped JSON where the useful part — what the model
+        // actually wrote — was pushed off the end.
         arguments: serde_json::json!({
             "tool": "(malformed tool_call)",
+            "wrote": log_head_fragment(raw, 240),
             "error": format!(
                 "That tool call could not be read. A call must be one complete JSON object of \
                  the form {{\"name\": \"…\", \"arguments\": {{…}}}}, inside a single \
