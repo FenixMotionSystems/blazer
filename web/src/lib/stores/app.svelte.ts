@@ -315,12 +315,20 @@ function researchPlanMarkdown(card: ResearchCardData): string {
   return plan ? `## Plan propuesto\n\n${plan}\n\n` : '';
 }
 
+/** Progress through the plan's sub-questions.
+ *
+ *  When the plan itself is shown the items are already on screen — they ARE
+ *  the plan's sub-questions — so repeating them under a second heading listed
+ *  the same four lines twice. Only the count is added there. */
 function researchChecklistMarkdown(card: ResearchCardData): string {
   if (card.steps.length === 0) return '';
+  const done = card.steps.filter((step) => step.done).length;
+  if (card.planMarkdown?.trim()) {
+    return `**Progreso: ${done}/${card.steps.length} sub-preguntas cerradas**\n\n`;
+  }
   const items = card.steps
     .map((step) => `- ${step.done ? '[x]' : '[ ]'} ${step.text}`)
     .join('\n');
-  const done = card.steps.filter((step) => step.done).length;
   return `## Plan — ${done}/${card.steps.length}\n\n${items}\n\n`;
 }
 
@@ -338,8 +346,8 @@ function researchDetailMarkdown(card: ResearchCardData): string {
   const header = `# Investigación en curso\n\n- Llamadas: ${card.stats.toolCalls}/${card.stats.budget}\n- Fuentes: ${card.stats.sources}\n\n`;
   return [
     header,
-    researchPlanMarkdown(card),
     researchChecklistMarkdown(card),
+    researchPlanMarkdown(card),
     `## Fases\n\n${researchTimelineMarkdown(card)}\n`,
     researchSourcesMarkdown(card),
   ].join('');

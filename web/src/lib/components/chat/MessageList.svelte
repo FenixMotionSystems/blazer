@@ -326,7 +326,7 @@
           <span class="compacting-spinner"></span>
           <span>{copy.compactingNote}</span>
         </div>
-      {:else if ws.pendingDeepResearch}
+      {:else if ws.pendingDeepResearch && app.researchCard?.state !== 'plan'}
         <div class="researching-note">
           <span class="researching-spinner"></span>
           <span>{copy.researching}</span>
