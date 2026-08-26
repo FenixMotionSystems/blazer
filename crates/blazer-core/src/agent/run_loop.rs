@@ -1351,11 +1351,10 @@ impl Agent {
                                         .await
                                     {
                                         Ok(response) => {
-                                            // Step two: the user has answered.
-                                            // In a research turn the first
-                                            // answered ask IS the plan gate, so
-                                            // the run may now go to the network.
-                                            self.research_plan_approved = true;
+                                            // Answering an ask approves
+                                            // nothing: `ask_user` is for
+                                            // clarifications. The plan gate is
+                                            // `propose_plan`, below.
                                             match crate::tools::normalize_ask_user_response(
                                                 &request, &response,
                                             ) {
@@ -1374,6 +1373,43 @@ impl Agent {
                                 }
                                 Err(error) => format!("Error: {}", error),
                             }
+                        }
+                    } else if tool_type == ToolType::ProposePlan {
+                        // The plan gate. The host writes the question and the
+                        // options; the model only names what it wants
+                        // approved. Intercepted here, before the executor,
+                        // exactly like AskUser — the executor's arm for this
+                        // tool only says the orchestrator owns it.
+                        match crate::tools::parse_propose_plan_request(&call.arguments) {
+                            Ok(request) => {
+                                let _ = self
+                                    .event_tx
+                                    .send(AgentMessage::ToolProgress {
+                                        tool_id: tool_id.clone(),
+                                        percent: 0,
+                                        message: "Esperando la aprobación del plan".into(),
+                                    })
+                                    .await;
+                                let question = format!(
+                                    "{}\n\n{}",
+                                    crate::tools::GATE_QUESTION,
+                                    request.summary
+                                );
+                                let options = vec![
+                                    crate::tools::APPROVE_OPTION.to_string(),
+                                    crate::tools::REJECT_OPTION.to_string(),
+                                ];
+                                match self.wait_for_user_input(&question, &options, true).await {
+                                    Ok(response) => {
+                                        let verdict = crate::tools::verdict_from_answer(&response);
+                                        // The ONLY path to an open network.
+                                        self.note_plan_verdict(&verdict);
+                                        crate::tools::render_plan_verdict(&verdict)
+                                    }
+                                    Err(error) => format!("Error: {}", error),
+                                }
+                            }
+                            Err(error) => format!("Error: {}", error),
                         }
                     } else if tool_type == ToolType::McpCall {
                         if let Some(mcp) = &self.mcp_executor {

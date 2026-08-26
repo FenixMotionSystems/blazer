@@ -5144,13 +5144,37 @@ impl Agent {
         }
         if !self.research_plan_approved {
             return Some(
-                "Error: the plan is written but the user has not approved it. Call \
-                 `ask_user` to put the plan up for approval and wait for the answer. \
-                 Searching before they answer is not allowed."
+                "Error: the plan is not approved yet, and this run may not touch \
+                 the network before it is. Call `propose_plan` with a one-line \
+                 summary of the plan, and wait for the verdict it returns. Only \
+                 a verdict that says approved opens the network — nothing you \
+                 write approves it."
                     .to_string(),
             );
         }
         None
+    }
+
+    /// Record the user's verdict on a proposed plan.
+    ///
+    /// This is the ONLY path to an open network. It used to be "any answered
+    /// `ask_user`", flipped from the run loop on the theory that the first
+    /// answered ask was the gate — so pressing Rechazar opened the network
+    /// just as well as Aceptar, and so did answering a clarification.
+    pub(super) fn note_plan_verdict(&mut self, verdict: &crate::tools::PlanVerdict) {
+        if matches!(verdict, crate::tools::PlanVerdict::Approved) {
+            self.research_plan_approved = true;
+        }
+    }
+
+    /// Test seam: replay what the run loop does when the host hands back a
+    /// user answer, without standing up a whole run loop. The verdict itself
+    /// is computed by the production code, not restated here.
+    #[cfg(test)]
+    pub(super) fn note_user_answer_for_test(&mut self, tool: ToolType, answer: &str) {
+        if tool == ToolType::ProposePlan {
+            self.note_plan_verdict(&crate::tools::verdict_from_answer(answer));
+        }
     }
 
     fn withheld_tool_advice(&self, asked: &str) -> Option<String> {

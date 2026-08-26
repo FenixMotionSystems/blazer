@@ -1073,7 +1073,7 @@ mod tests {
             .research_step_out_of_order(ToolType::WebFetch)
             .expect("searching before approval must be refused");
         assert!(
-            refusal.contains("`ask_user`"),
+            refusal.contains("`propose_plan`"),
             "the refusal must name the gate, by its real name: {refusal}"
         );
     }
@@ -1091,6 +1091,76 @@ mod tests {
         assert!(agent
             .research_step_out_of_order(ToolType::PlanWrite)
             .is_none());
+    }
+
+    /// Answering a clarification is not approving a plan.
+    ///
+    /// The run loop used to flip `research_plan_approved` on ANY answered
+    /// `ask_user`, on the theory that "the first answered ask IS the gate".
+    /// It was not: a legitimate clarification opened the network, and so did
+    /// pressing Rechazar.
+    #[test]
+    fn answering_a_clarification_does_not_approve_the_plan() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut agent = agent_named("research", dir.path());
+        agent.research_plan_written = true;
+        // A clarification was asked and answered — that is NOT the gate.
+        agent.note_user_answer_for_test(ToolType::AskUser, "en español");
+        assert!(
+            agent
+                .research_step_out_of_order(ToolType::WebSearch)
+                .is_some(),
+            "an answered clarification must not open the network"
+        );
+    }
+
+    #[test]
+    fn rejecting_the_plan_does_not_approve_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut agent = agent_named("research", dir.path());
+        agent.research_plan_written = true;
+        agent.note_user_answer_for_test(ToolType::ProposePlan, "Rechazar");
+        assert!(
+            agent
+                .research_step_out_of_order(ToolType::WebSearch)
+                .is_some(),
+            "Rechazar must leave the gate shut"
+        );
+    }
+
+    #[test]
+    fn approving_the_plan_opens_the_network() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut agent = agent_named("research", dir.path());
+        agent.research_plan_written = true;
+        agent.note_user_answer_for_test(ToolType::ProposePlan, "Aceptar");
+        assert!(agent
+            .research_step_out_of_order(ToolType::WebSearch)
+            .is_none());
+    }
+
+    #[test]
+    fn the_refusal_points_at_propose_plan_not_ask_user() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = agent_named("research", dir.path());
+        let refusal = agent
+            .research_step_out_of_order(ToolType::WebSearch)
+            .expect("no plan yet, so this must refuse");
+        assert!(refusal.contains("plan_write"));
+
+        let mut agent = agent_named("research", dir.path());
+        agent.research_plan_written = true;
+        let refusal = agent
+            .research_step_out_of_order(ToolType::WebSearch)
+            .expect("written but not approved, so this must refuse");
+        assert!(
+            refusal.contains("propose_plan"),
+            "the refusal must name the tool that actually opens the gate, got: {refusal}"
+        );
+        assert!(
+            !refusal.contains("ask_user"),
+            "ask_user is for clarifications and must not be offered as the gate"
+        );
     }
 
     /// A refusal that names a tool which does not exist is worse than no
