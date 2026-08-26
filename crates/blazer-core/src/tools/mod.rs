@@ -71,6 +71,7 @@ pub mod file;
 pub mod image;
 pub mod memory;
 pub mod parser;
+pub mod propose_plan;
 pub mod rewind;
 #[cfg(any(feature = "browser", feature = "computer-use"))]
 pub mod screenshot_util;
@@ -88,6 +89,7 @@ pub use bash_classifier::{classify_bash_command, is_auto_approvable, risk_warnin
 pub use file::*;
 pub use image::*;
 pub use parser::*;
+pub use propose_plan::*;
 pub use rewind::*;
 pub use search::*;
 pub use system_prompt::*;
@@ -1164,6 +1166,12 @@ impl ToolExecutor {
             // Ask user — handled by agent orchestrator, not tool executor
             ToolType::AskUser => Err(anyhow::anyhow!(
                 "AskUser must be handled by the agent orchestrator"
+            )),
+
+            // The plan gate blocks on the human, exactly like AskUser, so the
+            // orchestrator owns it too.
+            ToolType::ProposePlan => Err(anyhow::anyhow!(
+                "ProposePlan must be handled by the agent orchestrator"
             )),
 
             // Todo tools — handled by agent orchestrator (state lives in TodoList)

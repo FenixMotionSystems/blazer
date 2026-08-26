@@ -184,6 +184,9 @@ pub enum ToolType {
     PlanWrite,
     /// Edit an existing plan file by exact string replacement.
     PlanEdit,
+    /// Put the research plan in front of the user and wait for their verdict.
+    /// Deliberately separate from AskUser: this is a proposal, not a question.
+    ProposePlan,
 
     // --- Memory ---
     /// Build a JSON index of memory files (headers + line ranges) for a given scope.
@@ -399,6 +402,7 @@ impl ToolType {
             Self::PlanRead => "plan_read",
             Self::PlanWrite => "plan_write",
             Self::PlanEdit => "plan_edit",
+            Self::ProposePlan => "propose_plan",
             Self::MemoryIndex => "memory_index",
             Self::MemoryRead => "memory_read",
             Self::MemorySave => "memory_save",
@@ -512,6 +516,7 @@ impl ToolType {
             "plan_read" | "PlanRead" => Some(Self::PlanRead),
             "plan_write" | "PlanWrite" => Some(Self::PlanWrite),
             "plan_edit" | "PlanEdit" => Some(Self::PlanEdit),
+            "propose_plan" | "ProposePlan" | "plan_propose" => Some(Self::ProposePlan),
             "memory_index" | "MemoryIndex" => Some(Self::MemoryIndex),
             "memory_read" | "MemoryRead" => Some(Self::MemoryRead),
             "memory_save" | "MemorySave" => Some(Self::MemorySave),
@@ -644,6 +649,7 @@ impl ToolType {
             Self::PlanRead => "Read the full content of a specific plan file by filename",
             Self::PlanWrite => "Create or overwrite a plan file (upsert by title slug). Only available in plan mode.",
             Self::PlanEdit => "Edit an existing plan file by exact string replacement (old_string must match exactly once). Only available in plan mode.",
+            Self::ProposePlan => "Put the research plan you just wrote in front of the user for approval, and wait for their verdict",
             Self::MemoryIndex => "Build a JSON index of memory files with section headers and line ranges for a scope",
             Self::MemoryRead => "Read a memory file, optionally scoped to a specific section by header text",
             Self::MemorySave => "Write or update a markdown file in a memory scope (workspace / platform / global)",
@@ -748,6 +754,7 @@ impl ToolType {
             Self::PlanRead => "📄",
             Self::PlanWrite => "📝",
             Self::PlanEdit => "✏️",
+            Self::ProposePlan => "🧭",
             Self::MemoryIndex => "🗃",
             Self::MemoryRead => "🧠",
             Self::MemorySave => "💾",
@@ -814,6 +821,7 @@ impl ToolType {
                 | Self::WebSearch
                 | Self::ImageAnalysis
                 | Self::AskUser
+                | Self::ProposePlan
                 | Self::TodoRead
                 | Self::PlanList
                 | Self::PlanRead
@@ -906,6 +914,7 @@ impl ToolType {
                 | Self::SubAgentInject
                 | Self::SubAgentResume
                 | Self::AskUser
+                | Self::ProposePlan
                 | Self::SwarmSpawn
                 | Self::SwarmAdd
                 | Self::SwarmMessage
@@ -977,6 +986,7 @@ impl ToolType {
             Self::PlanRead,
             Self::PlanWrite,
             Self::PlanEdit,
+            Self::ProposePlan,
             Self::HostCapabilities,
             Self::ToolSearch,
             Self::MemoryIndex,
@@ -1794,6 +1804,21 @@ impl ToolType {
                     }
                 },
                 "required": ["question"]
+            }),
+
+            Self::ProposePlan => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "summary": {
+                        "type": "string",
+                        "description": "One line naming what this plan will investigate. Shown on the approval card."
+                    },
+                    "plan_file": {
+                        "type": "string",
+                        "description": "The plan file you just wrote, if you want to name it."
+                    }
+                },
+                "required": ["summary"]
             }),
 
             Self::OracleCall => serde_json::json!({
@@ -2846,6 +2871,20 @@ impl ToolType {
                     { "question": "¿Cuál es la ruta exacta del archivo que quieres revisar?", "options": ["none"] }
                 ]
             }),
+            Self::ProposePlan => serde_json::json!({
+                "summary": "Put the research plan you just wrote in front of the user and wait for their verdict.",
+                "whenToUse": [
+                    "You wrote the research plan and need the user's approval before the run may touch the network.",
+                    "The user asked for changes, you revised the plan with plan_edit, and you are proposing it again."
+                ],
+                "avoidWhen": [
+                    "You only need a clarification about the request itself; that is ask_user.",
+                    "There is no plan yet; write it with plan_write first."
+                ],
+                "examples": [
+                    { "summary": "Alternativas al Molex Mega-Fit para 20 A", "plan_file": "alternativas-mega-fit.md" }
+                ]
+            }),
             Self::McpCall => serde_json::json!({
                 "summary": "Call a tool exposed by an MCP server configured on this host.",
                 "whenToUse": [
@@ -3069,6 +3108,7 @@ impl ToolType {
             Self::SubAgentResume => "session_id: str, task: str, description?: str, attach?: existing|current_swarm|new_swarm|standalone, swarm_id?: str, takeover?: bool, re_resolve?: bool",
             Self::Lsp => "action: str, path: str, line?: int",
             Self::AskUser => "question: str, options?: [str] (use ['none'] for freeform-only)",
+            Self::ProposePlan => "summary: str, plan_file?: str",
             Self::OracleCall => "stuck_on: str, question: str",
             Self::TodoCreate => "items: [{title: str}]",
             Self::TodoEdit => "item_id: int, title?: str, status?: str",
@@ -3171,6 +3211,7 @@ impl ToolType {
             Self::SubAgentResume => "session_id: str (closed session, see swarm_list), task: str, description?: str, attach?: existing|current_swarm|new_swarm|standalone, swarm_id?: str, takeover?: bool, re_resolve?: bool",
             Self::Lsp => "action: str, path: str, line?: int, column?: int",
             Self::AskUser => "question: str, options?: [str], allow_freeform?: bool (typed input is always available; use ['none'] for freeform-only)",
+            Self::ProposePlan => "summary: str (one line naming what the plan investigates), plan_file?: str",
             Self::OracleCall => {
                 "stuck_on: str, question: str, context_summary?: str, relevant_files?: [str]"
             }
