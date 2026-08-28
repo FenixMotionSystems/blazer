@@ -1,7 +1,7 @@
 <script lang="ts">
   import { slide } from 'svelte/transition';
   import { copyFor } from '$lib/i18n';
-  import { app } from '$lib/stores/app.svelte';
+  import { app, openReportCanvas } from '$lib/stores/app.svelte';
   import { ws } from '$lib/stores/ws.svelte';
   import { conn, isServerMode as isServerConnectionMode, serverAssetUrl, effectiveServerUrl } from '$lib/stores/connection.svelte';
   import type { ChatMessage, Attachment, CanvasType } from '$lib/types';
@@ -140,6 +140,27 @@
     return msg.content.replace(/^\s*\[Injected\]\s*/, '').trim();
   }
 
+  /** The report card's title: the run's, or the report's own `# ` heading once
+   *  the run's card is gone — a reload leaves the marked message and nothing
+   *  else, and "Informe de investigación" for every report is no title at all. */
+  function reportTitle(msg: ChatMessage): string {
+    const served = app.researchCard?.reportTitle?.trim();
+    if (served) return served;
+    const heading = msg.content
+      .split('\n')
+      .find((line) => line.startsWith('# '))
+      ?.slice(2)
+      .trim();
+    return heading || copy.researchReport;
+  }
+
+  /** True once the report's own card is in the flow, which makes the run's
+   *  transient done card a second copy of the same three lines. */
+  const reportCardShown = $derived(
+    app.researchCard?.state === 'done'
+    && messages.some((msg) => msg.kind === 'research_report')
+  );
+
   function displayContent(msg: { role: string; content: string }): string {
     let c = msg.content;
     if (msg.role === 'user') {
@@ -256,6 +277,21 @@
               🔗 {copy.viewPrOnGithub}
             </a>
           </div>
+        {:else if msg.role === 'assistant' && msg.kind === 'research_report'}
+          <!-- The report is a document, and a document belongs in the canvas.
+               Printed here it was eight KB of markdown pushing the rest of the
+               conversation off the screen — so the chat keeps the handle and
+               the canvas keeps the text. -->
+          <button class="report-card" onclick={() => openReportCanvas(msg)}>
+            <span class="report-card-icon" aria-hidden="true">📄</span>
+            <span class="report-card-body">
+              <span class="report-card-title">{reportTitle(msg)}</span>
+              <span class="report-card-takeaway">
+                {app.researchCard?.takeaway || copy.openFullReport}
+              </span>
+            </span>
+            <span class="report-card-open">{copy.openLabel}</span>
+          </button>
         {:else}
           {#if displayContent(msg)}
             <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
@@ -326,7 +362,12 @@
   {/if}
 {/each}
 
-{#if app.researchCard}
+<!-- The run's live card: plan gate, progress, and — only while the report has
+     no card of its own — the finished run. Once the report message carries its
+     own card the two are twins, title and takeaway both, stacked one on top of
+     the other. The one anchored to the transcript is the one that survives a
+     reload, so that is the one that stays. -->
+{#if app.researchCard && !reportCardShown}
   <div class="msg-wrap research-card-wrap">
     <div class="msg-ava ai"><img src="/favicon.png" alt="AI" style="width:100%;height:100%;object-fit:contain;padding:4px" /></div>
     <div class="msg-body">
@@ -401,6 +442,50 @@
 .research-card-wrap {
   animation: fade-in 0.3s ease;
 }
+
+/* The finished report, standing in for itself in the transcript. Green like
+   the done state of the research card it replaces, so the eye reads them as
+   the same thing at different moments. */
+.report-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: min(480px, 100%);
+  padding: 12px 14px;
+  border: 1px solid rgba(74, 222, 128, 0.32);
+  border-radius: 12px;
+  background: linear-gradient(135deg, rgba(74, 222, 128, 0.07), rgba(74, 222, 128, 0.02)), var(--surface-2);
+  color: var(--text);
+  cursor: pointer;
+  font: inherit;
+  text-align: left;
+  transition: transform 0.18s ease, border-color 0.18s ease;
+}
+.report-card:hover {
+  transform: translateY(-2px);
+  border-color: rgba(74, 222, 128, 0.55);
+}
+.report-card-icon { font-size: 18px; flex-shrink: 0; line-height: 1; }
+.report-card-body {
+  display: flex; flex-direction: column; gap: 3px;
+  flex: 1; min-width: 0;
+}
+.report-card-title {
+  font-size: 13px; font-weight: 700;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.report-card-takeaway {
+  font-size: 11.5px; color: var(--text-2);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.report-card-open {
+  flex-shrink: 0;
+  padding: 5px 10px; border-radius: 999px;
+  background: rgba(74, 222, 128, 0.14);
+  color: var(--green);
+  font-size: 11px; font-weight: 700;
+}
+
 .typing-indicator {
   display: inline-flex; align-items: center; gap: 4px;
   padding: 10px 16px; border-radius: 12px;

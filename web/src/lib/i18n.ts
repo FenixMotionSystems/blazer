@@ -209,6 +209,11 @@ export const I18N = {
     downloadMd: 'Descargar .md',
     toolCallsLabel: 'Herramientas',
     sourcesLabel: 'Fuentes',
+    // The report's card in the chat — it stands in for the report itself once
+    // the run's live card is gone, so it needs its own fallback wording.
+    researchReport: 'Informe de investigación',
+    openFullReport: 'Abrir el informe completo',
+    openLabel: 'Abrir',
     // Settings — Deep Research tab (B7)
     researchSettingsTitle: 'Deep Research',
     researchSettingsHint: 'Presupuestos y roles de ayuda para las investigaciones. Todos los roles usan "sesión" por defecto: el modelo de tu sesión — no necesitas configurar nada.',
@@ -693,6 +698,9 @@ export const I18N = {
     downloadMd: 'Download .md',
     toolCallsLabel: 'Tools',
     sourcesLabel: 'Sources',
+    researchReport: 'Research report',
+    openFullReport: 'Open the full report',
+    openLabel: 'Open',
     // Settings — Deep Research tab (B7)
     researchSettingsTitle: 'Deep Research',
     researchSettingsHint: 'Budgets and helper roles for research runs. Every role defaults to "session": your session model — nothing to configure.',

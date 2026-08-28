@@ -308,11 +308,14 @@ function researchTimelineMarkdown(card: ResearchCardData): string {
   return lines.join('\n\n');
 }
 
-/** The plan as written, not the one line the card has room for. Approving
- *  something you can only read a line of is not approving it. */
-function researchPlanMarkdown(card: ResearchCardData): string {
-  const plan = card.planMarkdown?.trim();
-  return plan ? `## Plan propuesto\n\n${plan}\n\n` : '';
+/** A markdown document's own `# ` heading — the title it gave itself.
+ *  `undefined` when it has none, so a caller's `||` fallback still fires. */
+function markdownHeading(markdown: string | null | undefined): string | undefined {
+  return markdown
+    ?.split('\n')
+    .find((line) => line.startsWith('# '))
+    ?.slice(2)
+    .trim() || undefined;
 }
 
 /** Progress through the plan's sub-questions.
@@ -340,17 +343,32 @@ function researchSourcesMarkdown(card: ResearchCardData): string {
   return `\n## Fuentes\n\n${items}\n`;
 }
 
-/** The canvas view: the whole run, not the three lines the card has room for.
- *  Plan checklist, then the full phase timeline, then every source touched. */
+/** The canvas view: the plan as written, then how the run is going.
+ *
+ *  The plan leads. It is the document the user is being asked to approve, and
+ *  burying it under a status header made the canvas look like a progress panel
+ *  that happened to quote a plan — with two competing `#` headings, the
+ *  template's and the plan's. Call counts and source counts are execution
+ *  state: the card in the chat already carries them, so here they are a
+ *  footnote under a rule, not the headline. */
 function researchDetailMarkdown(card: ResearchCardData): string {
-  const header = `# Investigación en curso\n\n- Llamadas: ${card.stats.toolCalls}/${card.stats.budget}\n- Fuentes: ${card.stats.sources}\n\n`;
+  const plan = card.planMarkdown?.trim();
+  const status = `\n\n---\n\n*${card.stats.toolCalls}/${card.stats.budget} llamadas · ${card.stats.sources} fuentes*\n`;
+  if (!plan) {
+    return [
+      `# Investigación en curso${status}`,
+      researchChecklistMarkdown(card),
+      `## Fases\n\n${researchTimelineMarkdown(card)}\n`,
+      researchSourcesMarkdown(card),
+    ].join('\n');
+  }
   return [
-    header,
+    plan,
+    status,
     researchChecklistMarkdown(card),
-    researchPlanMarkdown(card),
     `## Fases\n\n${researchTimelineMarkdown(card)}\n`,
     researchSourcesMarkdown(card),
-  ].join('');
+  ].join('\n');
 }
 
 /**
@@ -371,9 +389,12 @@ export function syncResearchCanvas(card: ResearchCardData): CanvasSnapshot | nul
   const content = isDone && (card.reportMarkdown || report)
     ? `${card.reportMarkdown || report}${researchSourcesMarkdown(card)}`
     : researchDetailMarkdown(card);
+  // While the run is going the document IS the plan, so the tab carries the
+  // plan's own heading. "Investigación en curso" is the fallback for a plan
+  // that never got written, not the name of the document.
   const title = isDone
     ? (card.reportTitle || 'Informe de investigación')
-    : 'Investigación en curso';
+    : (markdownHeading(card.planMarkdown) || 'Investigación en curso');
 
   if (existing) {
     existing.content = content;
@@ -403,13 +424,58 @@ export function openResearchCanvas(card: ResearchCardData): void {
   canvas.userClosed = false;
 }
 
+/** Open a research report that has no live card behind it any more.
+ *
+ *  `researchCard` is transient: it dies on a session switch and on a reload,
+ *  which is exactly when the persisted `research_report` message is all that
+ *  is left of the run. Without this the card's only affordance is a dead
+ *  button after F5, and a report the chat no longer prints is a report with
+ *  nowhere to go. The live card is still the better door when it is there —
+ *  it carries the run's sources and its reserved canvas id. */
+export function openReportCanvas(message: ChatMessage): void {
+  if (app.researchCard) {
+    openResearchCanvas(app.researchCard);
+    return;
+  }
+  const content = message.content?.trim();
+  if (!content) return;
+  const canvas = ensureCanvasState();
+  const id = `research-report:${message.id}`;
+  const title = markdownHeading(content) || 'Informe de investigación';
+  const existing = canvas.canvases.find((entry) => entry.id === id);
+  if (existing) {
+    existing.content = content;
+    existing.title = title;
+  } else {
+    canvas.canvases.push({
+      id,
+      title,
+      type: 'markdown',
+      content,
+      createdAt: Date.now(),
+    });
+  }
+  canvas.activeCanvasId = id;
+  canvas.viewMode = 'preview';
+  canvas.active = true;
+  canvas.userClosed = false;
+}
+
 /** The report to download. The card carries it when the server sent one; the
- *  final chat message is the fallback for a run that finished before the
- *  server started serving it. */
+ *  marked chat message is the fallback for a run that finished before the
+ *  server started serving it.
+ *
+ *  The marked message, not merely the last assistant one: since the report
+ *  carries a `kind` the guess is no longer necessary, and "whatever the
+ *  assistant said last" answered with the next ordinary reply once the
+ *  conversation moved on. The last-assistant scrape stays for sessions
+ *  written before the kind existed. */
 export function reportFromMessages(): string | null {
   const served = app.researchCard?.reportMarkdown?.trim();
   if (served) return served;
-  const last = [...app.messages].reverse().find((message) => message.role === 'assistant');
+  const reversed = [...app.messages].reverse();
+  const marked = reversed.find((message) => message.kind === 'research_report');
+  const last = marked ?? reversed.find((message) => message.role === 'assistant');
   return last && last.content?.trim() ? last.content.trim() : null;
 }
 

@@ -142,7 +142,13 @@ export type ChatMessageKind =
   | 'pr'           // coder job opened a pull request (content = the PR URL)
   // Comes from the server, on the wire, and survives a reload — unlike the
   // ones above, which this client sets on itself.
-  | 'injected';    // a user-role turn the RUNTIME wrote, not the human
+  | 'injected'          // a user-role turn the RUNTIME wrote, not the human
+  // The last word of a Deep Research run. Rendered as a card that opens the
+  // canvas: the report is a document, and a document dumped into the chat is
+  // a wall of markdown nobody can navigate. Also set live by the socket store
+  // when the run's done card lands, because on the wire the kind only rides
+  // `session_loaded`.
+  | 'research_report';
 
 export interface ChatMessage {
   id: string;

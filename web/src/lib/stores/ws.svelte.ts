@@ -14,6 +14,7 @@ import {
   setChatSessionMetadata,
   updateActiveChatSession,
   syncResearchCanvas,
+  openResearchCanvas,
 } from './app.svelte';
 import { conn, directBaseUrl, isServerMode as isServerConnectionMode, openAiCompatUrl, serverFetch, serverWebSocketUrl, effectiveServerUrl } from './connection.svelte';
 import { buildPromptProfile } from '$lib/promptProfiles';
@@ -428,7 +429,7 @@ interface WireChatMessage {
 /** Kinds the server sends that this client knows how to render. Anything else
  *  is dropped rather than passed through, so an unknown kind falls back to the
  *  ordinary bubble instead of silently matching nothing. */
-const WIRE_MESSAGE_KINDS: readonly string[] = ['injected'];
+const WIRE_MESSAGE_KINDS: readonly string[] = ['injected', 'research_report'];
 
 function mapWireMessageKind(kind: string | null | undefined): ChatMessageKind | undefined {
   return kind && WIRE_MESSAGE_KINDS.includes(kind) ? (kind as ChatMessageKind) : undefined;
@@ -1468,10 +1469,29 @@ function handleMessage(msg: Record<string, unknown>): void {
         planMarkdown: (msg.planMarkdown as string | null) ?? null,
       };
       app.researchCard = card;
-      // Keep the run's reserved canvas document streaming the timeline.
-      syncResearchCanvas(card);
+      if (card.state !== 'done') {
+        // Keep the run's reserved canvas document streaming the timeline.
+        syncResearchCanvas(card);
+        break;
+      }
+
+      // The server persists the report's `kind`, but it only rides the wire on
+      // `session_loaded` — live, the turn arrived as chunks and the message
+      // this client assembled carries no kind at all. The done card is sent
+      // AFTER `done` (main.rs orders it that way so report.md is on disk
+      // first), so the turn's last assistant message is already complete and
+      // IS the report. Mark it here, or the chat prints the whole thing until
+      // the next reload.
+      const lastMessage = app.messages.at(-1);
+      if (lastMessage?.role === 'assistant') lastMessage.kind = 'research_report';
+
+      // The report has a home now, so take the user to it. Unless they closed
+      // the canvas during the run — reopening it in their face is rude.
+      if (ensureCanvasState().userClosed) syncResearchCanvas(card);
+      else openResearchCanvas(card);
+
       // The run is over — the pending "Investigando…" affordance is too.
-      if (card.state === 'done') ws.pendingDeepResearch = false;
+      ws.pendingDeepResearch = false;
       break;
     }
 
