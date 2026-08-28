@@ -893,6 +893,7 @@ impl AgentBuilder {
             pending_user_response: None,
             research_plan_written: false,
             research_plan_approved: false,
+            research_searches_since_tick: 0,
             repeat_guard: Default::default(),
             current_call_arguments: serde_json::Value::Null,
             history,
@@ -1241,6 +1242,134 @@ mod tests {
             definition.tools_blocked = vec!["plan_write".to_string()];
         }
         assert!(!agent.should_autowrite_plan());
+    }
+
+    /// A research run that answers a sub-question and never closes it hears
+    /// about it.
+    ///
+    /// Verified on 2026-08-26: all four sub-questions of `plan.md` still
+    /// `- [ ]` when the run ended, after 20+ tool calls and 55 pieces of
+    /// evidence, with `plan_edit` never called once. The prompt already asks
+    /// for the tick ("tick it off with plan_edit"); asking is not enough.
+    #[test]
+    fn ticking_nothing_earns_a_reminder_eventually() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut agent = agent_named("research", dir.path());
+        agent.research_plan_written = true;
+        agent.research_plan_approved = true;
+        // The first few searches are just work.
+        for _ in 0..4 {
+            assert!(agent.research_tick_reminder(ToolType::WebSearch).is_none());
+        }
+        // By the fifth with nothing ticked, say something.
+        let reminder = agent
+            .research_tick_reminder(ToolType::WebSearch)
+            .expect("five searches and not one sub-question closed");
+        assert!(reminder.contains("plan_edit"), "{reminder}");
+        assert!(reminder.contains("- [x]"), "{reminder}");
+    }
+
+    #[test]
+    fn ticking_one_resets_the_count() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut agent = agent_named("research", dir.path());
+        agent.research_plan_written = true;
+        agent.research_plan_approved = true;
+        for _ in 0..4 {
+            agent.research_tick_reminder(ToolType::WebSearch);
+        }
+        agent.research_tick_reminder(ToolType::PlanEdit);
+        assert!(
+            agent.research_tick_reminder(ToolType::WebSearch).is_none(),
+            "closing a sub-question buys the run a fresh run of searches"
+        );
+    }
+
+    /// The run this was written for made 20+ calls. A guard that says its
+    /// piece at a fixed handful of counts and then goes quiet forever —
+    /// which is the shape of `repeat_guard`'s escalating thresholds — would
+    /// have been silent for most of it. So the reminder recurs for as long as
+    /// the run keeps searching without closing anything, and the later ones
+    /// name the count.
+    #[test]
+    fn a_run_that_keeps_ignoring_it_keeps_hearing_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut agent = agent_named("research", dir.path());
+        agent.research_plan_written = true;
+        agent.research_plan_approved = true;
+        let reminders: Vec<String> = (0..15)
+            .filter_map(|_| agent.research_tick_reminder(ToolType::WebSearch))
+            .collect();
+        assert_eq!(reminders.len(), 3, "one every five searches: {reminders:?}");
+        assert!(
+            reminders[2].contains("15"),
+            "a later reminder names the count it has reached: {}",
+            reminders[2]
+        );
+    }
+
+    /// Reading, writing and thinking are not searching. Only the calls that
+    /// spend the run's budget on new evidence move the count.
+    #[test]
+    fn only_reaching_for_evidence_counts() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut agent = agent_named("research", dir.path());
+        agent.research_plan_written = true;
+        agent.research_plan_approved = true;
+        for _ in 0..10 {
+            assert!(agent.research_tick_reminder(ToolType::ReadFile).is_none());
+        }
+        // …and the searches that follow start from zero, not from ten.
+        for _ in 0..4 {
+            assert!(agent.research_tick_reminder(ToolType::WebFetch).is_none());
+        }
+        assert!(agent.research_tick_reminder(ToolType::WebFetch).is_some());
+    }
+
+    /// Before the gate opens there is nothing that could have been answered,
+    /// and the searches reaching this point were refused by
+    /// `research_step_out_of_order` anyway. Reminding the run to tick a box
+    /// there would be advice about the wrong problem.
+    #[test]
+    fn a_run_still_waiting_on_its_gate_is_not_nagged() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut agent = agent_named("research", dir.path());
+        agent.research_plan_written = true;
+        for _ in 0..10 {
+            assert!(agent.research_tick_reminder(ToolType::WebSearch).is_none());
+        }
+    }
+
+    #[test]
+    fn an_ordinary_turn_is_never_reminded() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut agent = agent_named("build", dir.path());
+        for _ in 0..10 {
+            assert!(agent.research_tick_reminder(ToolType::WebSearch).is_none());
+        }
+    }
+
+    /// Same rule as every other remedy: a note that names a tool which does
+    /// not exist sends the model somewhere it cannot go.
+    #[test]
+    fn the_reminder_names_only_tools_that_exist() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut agent = agent_named("research", dir.path());
+        agent.research_plan_written = true;
+        agent.research_plan_approved = true;
+        let reminders: Vec<String> = (0..10)
+            .filter_map(|_| agent.research_tick_reminder(ToolType::WebSearch))
+            .collect();
+        assert_eq!(reminders.len(), 2, "the soft one and the loud one");
+        let known: Vec<&str> = ToolType::all().iter().map(|tool| tool.name()).collect();
+        for reminder in &reminders {
+            for quoted in reminder.split('`').skip(1).step_by(2) {
+                assert!(
+                    known.contains(&quoted) || quoted.contains("[ ]") || quoted.contains("[x]"),
+                    "the reminder names `{quoted}`, which is not a tool: {reminder}"
+                );
+            }
+        }
     }
 
     /// A research plan is pinned to its own session even when the workspace

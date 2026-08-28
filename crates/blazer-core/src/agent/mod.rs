@@ -92,6 +92,9 @@ pub struct Agent {
     /// run reach the network. Turn-scoped, because a research run is one turn.
     research_plan_written: bool,
     research_plan_approved: bool,
+    /// Searches made since the run last closed a sub-question. See
+    /// [`Agent::research_tick_reminder`].
+    research_searches_since_tick: u32,
     /// Consecutive-identical-call detector. See [`repeat_guard`].
     repeat_guard: repeat_guard::RepeatGuard,
     /// Arguments of the tool call currently being handled.
@@ -5193,6 +5196,77 @@ impl Agent {
         None
     }
 
+    /// How many searches may go by with nothing closed before the run hears
+    /// about it — and how often it hears about it again.
+    const SEARCHES_PER_TICK_REMINDER: u32 = 5;
+
+    /// Nudge a research run to close the sub-questions it has already
+    /// answered.
+    ///
+    /// The checkbox is the only progress anyone can see: nothing in the tool
+    /// stream says which sub-question a given search was for. The run verified
+    /// on 2026-08-26 finished with all four of them still `- [ ]` after 20+
+    /// calls and 55 pieces of evidence, having never called `plan_edit` once.
+    /// The prompt asks for the tick, and asking is not enough — it is a soft
+    /// instruction competing with the pull of searching once more, and it
+    /// loses every time. Same lesson as [`repeat_guard`]: what the runtime can
+    /// count, the runtime reminds it of, with the remedy inside the reminder.
+    ///
+    /// Deliberately a reminder and never a refusal. An un-ticked box is
+    /// cosmetic; a blocked search is a stuck run.
+    ///
+    /// Unlike the repeat guard's escalating thresholds, this one keeps
+    /// recurring rather than falling silent after the last of them. A run of
+    /// 20+ searches is ordinary here, so a guard that had said its piece by
+    /// the eighth would have watched the rest in silence — and it is the tail
+    /// of a long run, with the evidence already in hand, where the unticked
+    /// plan does the damage. It goes quiet the moment a `plan_edit` lands.
+    ///
+    /// The reset is on the *attempt*, not on a successful edit: this sees the
+    /// same outcomes `record_tool_outcome` sees, refusals included, and a run
+    /// that tried to tick a box does not need to be told to try.
+    pub(super) fn research_tick_reminder(&mut self, tool: ToolType) -> Option<String> {
+        // Before the gate opens there is nothing that could have been
+        // answered, and searches that get this far were refused anyway.
+        if !self.is_research_turn() || !self.research_plan_approved {
+            return None;
+        }
+        if tool == ToolType::PlanEdit {
+            self.research_searches_since_tick = 0;
+            return None;
+        }
+        if !matches!(tool, ToolType::WebSearch | ToolType::WebFetch) {
+            return None;
+        }
+        self.research_searches_since_tick += 1;
+        if !self
+            .research_searches_since_tick
+            .is_multiple_of(Self::SEARCHES_PER_TICK_REMINDER)
+        {
+            return None;
+        }
+        Some(
+            if self.research_searches_since_tick == Self::SEARCHES_PER_TICK_REMINDER {
+                "[System note: several searches have gone by without a single sub-question \
+                 being closed. If any of them now has its answer, close it now with \
+                 `plan_edit`: its `- [ ]` becomes `- [x]`. That checkbox is the only \
+                 progress the user can see.]"
+                    .to_string()
+            } else {
+                format!(
+                    "[System note: the plan is not being kept up to date.\n\
+                     - searches since a sub-question was last closed: {}\n\
+                     Evidence is piling up against a plan whose boxes are all still open. \
+                     Before searching again, close every sub-question you can already \
+                     answer with `plan_edit` — turn its `- [ ]` into `- [x]`. A run that \
+                     ends with all of them open reads as a run that answered nothing, \
+                     however much it found.]",
+                    self.research_searches_since_tick
+                )
+            },
+        )
+    }
+
     /// Record the user's verdict on a proposed plan.
     ///
     /// This is the ONLY path to an open network. It used to be "any answered
@@ -6468,6 +6542,16 @@ impl Agent {
         {
             tracing::info!(tool = %name, "repeated tool call; advising the model");
             text.push_str(&advice);
+            text.push_str("\n\n");
+        }
+        // Same funnel, same reason: every outcome passes through here, so the
+        // count follows what the run actually did rather than what one call
+        // site happened to see.
+        if let Some(reminder) =
+            ToolType::from_name(name).and_then(|tool| self.research_tick_reminder(tool))
+        {
+            tracing::info!(tool = %name, "research run has closed nothing; reminding it to tick");
+            text.push_str(&reminder);
             text.push_str("\n\n");
         }
         block.push_str(&text);
