@@ -374,6 +374,10 @@ use blazer_common::protocol::{
 };
 use blazer_common::ServerMessage;
 
+/// Wire name of the plan-gate tool (`ToolType::ProposePlan`). The gate is this
+/// call and nothing else — see [`RunTracker::on_ask`].
+const PROPOSE_PLAN: &str = "propose_plan";
+
 /// Live state of one research run, fed by the agent-message forwarding loop.
 /// All status events derive from the run's tool traffic — no extra model cost.
 pub struct RunTracker {
@@ -385,8 +389,6 @@ pub struct RunTracker {
     /// The plan proposal has been seen (plan_write landed) — the gate is
     /// pending until the user answers accept/reject.
     plan_seen: bool,
-    /// The gate ask has been emitted with its id.
-    gate_sent: bool,
     /// A plan exists and the user has not answered for it yet.
     ///
     /// While this holds, the card must stay on the gate. `plan_write` used to
@@ -400,6 +402,15 @@ pub struct RunTracker {
     phases: Vec<ResearchPhase>,
     /// tool_id → name for in-flight calls.
     pending: std::collections::HashMap<String, String>,
+    /// `(tool_id, name)` of the call that started most recently and has not
+    /// completed — the one that is blocking, if anything is.
+    ///
+    /// `AskUserQuestion` carries no tool id, so this is how the tracker knows
+    /// which tool is asking. It is sound because the run loop emits
+    /// `ToolRequest` before it dispatches the call, and dispatch is what blocks
+    /// on the user: the request for the asking tool is always the last one
+    /// seen. `pending` cannot answer this — it is a map, with no order.
+    last_started: Option<(String, String)>,
     /// Text of the response currently streaming.
     response_buf: String,
     /// The last COMPLETED response — the report if no newer response exists.
@@ -499,10 +510,10 @@ impl RunTracker {
             started: std::time::Instant::now(),
             tool_calls: 0,
             plan_seen: false,
-            gate_sent: false,
             gate_pending: false,
             phases: Vec::new(),
             pending: std::collections::HashMap::new(),
+            last_started: None,
             response_buf: String::new(),
             last_response: String::new(),
             question: String::new(),
@@ -565,7 +576,15 @@ impl RunTracker {
     ) -> Vec<ServerMessage> {
         let mut events = Vec::new();
         self.pending.insert(tool_id.to_string(), name.to_string());
+        self.last_started = Some((tool_id.to_string(), name.to_string()));
         self.tool_calls += 1;
+
+        // The proposal is in flight: the run is waiting on the user, not
+        // working. A re-proposal after a rejection goes through here too, which
+        // is what stops the second gate being painted over as "running".
+        if name == PROPOSE_PLAN {
+            self.gate_pending = true;
+        }
 
         if name == "plan_write" && !self.plan_seen {
             self.plan_seen = true;
@@ -627,10 +646,20 @@ impl RunTracker {
     /// emits the running card with fresh stats.
     pub fn on_tool_completed(&mut self, tool_id: &str, output: &str) -> Vec<ServerMessage> {
         let name = self.pending.remove(tool_id);
+        if self
+            .last_started
+            .as_ref()
+            .is_some_and(|(started, _)| started == tool_id)
+        {
+            self.last_started = None;
+        }
         if let Some(name) = name {
-            // The ask finishing IS the answer arriving: the tool blocks until
-            // the user picks, so its completion is the gate closing.
-            if name == "ask_user" {
+            // The proposal finishing IS the verdict arriving: the tool blocks
+            // until the user picks, so its completion is the gate closing.
+            // This used to key on `ask_user`, so a clarification answered
+            // between the plan and the proposal closed a gate nobody had
+            // opened.
+            if name == PROPOSE_PLAN {
                 self.gate_pending = false;
             }
             if name == "web_search" {
@@ -753,27 +782,49 @@ impl RunTracker {
         (&self.question, &self.plan, &self.run_dir)
     }
 
-    /// The agent asked a question. During the plan gate the options are
-    /// reshaped to Aceptar/Rechazar (the gate IS an ask, spec §B5.2) and the
-    /// card carries the ask id so the client's buttons answer it.
-    pub fn on_ask(&mut self, question: &str, options: &[String]) -> (Vec<String>, Vec<ServerMessage>) {
-        if self.plan_seen && !self.gate_sent {
-            self.gate_sent = true;
-            let reshaped = vec!["Aceptar".to_string(), "Rechazar".to_string()];
-            let ask_id = uuid::Uuid::new_v4().to_string();
-            let summary = question
-                .lines()
-                .next()
-                .map(str::to_string)
-                .unwrap_or_else(|| "Plan propuesto — revísalo antes de continuar".to_string());
-            let event = self.card("plan", |card| {
-                card.plan_summary = Some(summary);
-                card.ask_id = Some(ask_id);
-            });
-            (reshaped, vec![event])
-        } else {
-            (options.to_vec(), Vec::new())
+    /// The tool currently blocking on user input — the last call to start and
+    /// not finish. Empty when nothing is in flight.
+    pub fn asking_tool(&self) -> &str {
+        self.last_started
+            .as_ref()
+            .map(|(_, name)| name.as_str())
+            .unwrap_or("")
+    }
+
+    /// The agent asked for user input. `propose_plan` IS the plan gate: its
+    /// options become Aceptar/Rechazar (spec §B5.2) and the card carries the
+    /// ask id so the client's buttons answer it. Anything else is a
+    /// clarification and passes through untouched.
+    ///
+    /// Keyed on the tool name rather than "the first ask after a plan_write",
+    /// which is what it used to be. That guess turned a genuine clarification
+    /// into the gate — Aceptar/Rechazar under a question that was not a plan —
+    /// and it could only ever fire once per run, so a re-proposal after a
+    /// rejection never reopened the gate.
+    pub fn on_ask(
+        &mut self,
+        tool_name: &str,
+        question: &str,
+        options: &[String],
+    ) -> (Vec<String>, Vec<ServerMessage>) {
+        if tool_name != PROPOSE_PLAN {
+            return (options.to_vec(), Vec::new());
         }
+        let reshaped = vec!["Aceptar".to_string(), "Rechazar".to_string()];
+        let ask_id = uuid::Uuid::new_v4().to_string();
+        // The last non-empty line, not the first: the host prepends its own
+        // "¿Apruebas este plan?" and the model's summary is what follows.
+        let summary = question
+            .lines()
+            .map(str::trim)
+            .rfind(|line| !line.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| "Plan propuesto — revísalo antes de continuar".to_string());
+        let event = self.card("plan", |card| {
+            card.plan_summary = Some(summary);
+            card.ask_id = Some(ask_id);
+        });
+        (reshaped, vec![event])
     }
 
     /// Streamed response text — the buffer is what the run ends with.
@@ -1588,18 +1639,107 @@ max_tool_calls = 7
     }
 
     #[test]
-    fn gate_ask_is_reshaped_to_accept_reject_exactly_once() {
+    fn proposing_the_plan_is_the_gate() {
         let (mut tracker, _dir, root) = tracker_with_run();
-        tracker.on_tool_request("t1", "plan_write", &serde_json::json!({}));
-        let (options, events) = tracker.on_ask("¿Apruebas el plan?", &["Sí".into(), "No".into()]);
-        assert_eq!(options, vec!["Aceptar", "Rechazar"]);
+        tracker.on_tool_request(
+            "t1",
+            "plan_write",
+            &serde_json::json!({"title": "Alternativas", "content": "- [ ] ¿Cuál es el rango real?"}),
+        );
+        tracker.on_tool_request(
+            "t2",
+            "propose_plan",
+            &serde_json::json!({"summary": "Alternativas"}),
+        );
+        let (options, events) =
+            tracker.on_ask("propose_plan", "¿Apruebas este plan?\n\nAlternativas", &[]);
+        assert_eq!(options, vec!["Aceptar".to_string(), "Rechazar".to_string()]);
         let card = card_of(&events).expect("plan card with ask id");
-        assert!(card.ask_id.is_some());
+        assert_eq!(card.state, "plan");
+        assert!(
+            card.ask_id.is_some(),
+            "the buttons need an ask id to answer"
+        );
+        assert_eq!(
+            card.plan_summary.as_deref(),
+            Some("Alternativas"),
+            "the summary is the line behind the host's question, not the question"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
 
-        // A second ask (e.g. a later clarification) is NOT reshaped.
-        let (options, events) = tracker.on_ask("¿Otra cosa?", &["Sí".into()]);
-        assert_eq!(options, vec!["Sí"]);
-        assert!(events.is_empty());
+    #[test]
+    fn a_clarification_is_not_the_gate() {
+        let (mut tracker, _dir, root) = tracker_with_run();
+        tracker.on_tool_request(
+            "t1",
+            "plan_write",
+            &serde_json::json!({"title": "Alternativas", "content": "- [ ] ¿Cuál es el rango real?"}),
+        );
+        // A genuine clarification, asked with ask_user AFTER the plan exists.
+        // The old rule — "the first ask after a plan_write" — made this the
+        // gate and put Aceptar/Rechazar under a question that is not a plan.
+        let (options, events) = tracker.on_ask(
+            "ask_user",
+            "¿En español o en inglés?",
+            &["es".into(), "en".into()],
+        );
+        assert_eq!(
+            options,
+            vec!["es".to_string(), "en".to_string()],
+            "a clarification keeps its own options"
+        );
+        assert!(
+            events.is_empty(),
+            "a clarification must not emit a plan-gate card"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_second_proposal_reopens_the_gate() {
+        let (mut tracker, _dir, root) = tracker_with_run();
+        tracker.on_tool_request(
+            "t1",
+            "plan_write",
+            &serde_json::json!({"title": "Alternativas"}),
+        );
+        tracker.on_tool_request("t2", "propose_plan", &serde_json::json!({"summary": "v1"}));
+        let (_, events) = tracker.on_ask("propose_plan", "¿Apruebas este plan?\n\nv1", &[]);
+        let first = card_of(&events).expect("first gate card");
+        tracker.on_tool_completed("t2", "Verdict: changes requested");
+
+        // Rejected, revised, proposed again — the gate must open a second time.
+        tracker.on_tool_request("t3", "plan_edit", &serde_json::json!({"content": "mejor"}));
+        tracker.on_tool_completed("t3", "ok");
+        tracker.on_tool_request("t4", "propose_plan", &serde_json::json!({"summary": "v2"}));
+        let (options, events) = tracker.on_ask("propose_plan", "¿Apruebas este plan?\n\nv2", &[]);
+        assert_eq!(options, vec!["Aceptar".to_string(), "Rechazar".to_string()]);
+        let second = card_of(&events).expect("a re-proposal gets its own gate card");
+        assert_eq!(second.state, "plan");
+        assert_eq!(second.plan_summary.as_deref(), Some("v2"));
+        assert_ne!(
+            second.ask_id, first.ask_id,
+            "the second gate needs its own ask id, or the buttons answer a dead ask"
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn the_asking_tool_is_the_one_that_just_started() {
+        let (mut tracker, _dir, root) = tracker_with_run();
+        // AskUserQuestion carries no tool id, so the tracker infers the asker
+        // from the call still in flight — the last one to start.
+        assert_eq!(tracker.asking_tool(), "");
+        tracker.on_tool_request("t1", "plan_write", &serde_json::json!({}));
+        tracker.on_tool_completed("t1", "ok");
+        assert_eq!(
+            tracker.asking_tool(),
+            "",
+            "a finished tool is not the one asking"
+        );
+        tracker.on_tool_request("t2", "propose_plan", &serde_json::json!({"summary": "x"}));
+        assert_eq!(tracker.asking_tool(), "propose_plan");
         std::fs::remove_dir_all(&root).ok();
     }
 

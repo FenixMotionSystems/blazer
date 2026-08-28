@@ -3384,7 +3384,11 @@ async fn handle_client_message(
                                 options,
                                 ..
                             } => {
-                                let (reshaped, events) = tracker.on_ask(question, options);
+                                // The ask carries no tool id, so the tracker
+                                // names the call it is blocking on: only
+                                // `propose_plan` is the gate.
+                                let asking = tracker.asking_tool().to_string();
+                                let (reshaped, events) = tracker.on_ask(&asking, question, options);
                                 gate_options = Some(reshaped);
                                 research_events.extend(events);
                             }
