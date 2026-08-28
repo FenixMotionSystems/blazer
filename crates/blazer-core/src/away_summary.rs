@@ -303,6 +303,7 @@ mod tests {
             tools: Vec::new(),
             attachments: Vec::new(),
             timestamp,
+            kind: None,
         }
     }
 
@@ -384,6 +385,7 @@ mod tests {
                 tools: Vec::new(),
                 attachments: Vec::new(),
                 timestamp: session.updated_at,
+                kind: None,
             },
         ];
 

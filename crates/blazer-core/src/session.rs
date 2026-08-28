@@ -34,6 +34,13 @@ pub enum SessionEntry {
     User {
         content: String,
         ts: String,
+        /// `"injected"` marks a user-role message the runtime wrote, not the
+        /// human — reviewer feedback, steering, a tool reminder. It rides the
+        /// user role because that is the shape the model accepts, but a client
+        /// that renders it as something the human said is lying about who
+        /// spoke. `None` for anything a person actually typed.
+        #[serde(default)]
+        kind: Option<String>,
     },
     /// A versioned contract this session has read. Persisted because the
     /// `Agent` object is rebuilt for every turn, and a coordinator that had to
@@ -71,6 +78,13 @@ pub enum SessionEntry {
         model: Option<String>,
         #[serde(default)]
         provider: Option<String>,
+        /// What kind of message this is, when it is not just prose.
+        /// `"research_report"` lets the client render the report as a card
+        /// that opens the canvas instead of dumping the whole thing into the
+        /// chat — and it has to survive a refresh, which is why it lives on
+        /// disk and not only on the live research card.
+        #[serde(default)]
+        kind: Option<String>,
     },
     ToolCall {
         name: String,
@@ -372,7 +386,7 @@ impl SessionStore {
         let mut migrated = Vec::new();
         let mut legacy_candidates = 0usize;
         for (sequence, entry) in entries.iter().enumerate() {
-            let SessionEntry::User { content, ts } = entry else {
+            let SessionEntry::User { content, ts, .. } = entry else {
                 continue;
             };
             let Some(legacy) = parse_legacy_swarm_injection(content) else {
@@ -861,6 +875,7 @@ pub fn chain_transcript(sheets: &[Vec<SessionEntry>]) -> Vec<SessionEntry> {
             result.push(SessionEntry::User {
                 content: "--- compactado ---".into(),
                 ts: now_ts(),
+                kind: None,
             });
         }
         result.extend(sheet.iter().cloned());
@@ -1581,6 +1596,7 @@ mod token_usage_tests {
                 output_tokens: Some(45),
                 model: None,
                 provider: None,
+                kind: None,
             },
             SessionEntry::Compaction {
                 summary: "summary".into(),
@@ -1595,6 +1611,7 @@ mod token_usage_tests {
                 output_tokens: Some(111),
                 model: None,
                 provider: None,
+                kind: None,
             },
         ];
 
@@ -1624,6 +1641,7 @@ mod truncate_tests {
             .append(&SessionEntry::User {
                 content: "u1".into(),
                 ts: ts("2026-05-13T00:00:00Z"),
+                kind: None,
             })
             .unwrap();
         store
@@ -1635,12 +1653,14 @@ mod truncate_tests {
                 output_tokens: None,
                 model: None,
                 provider: None,
+                kind: None,
             })
             .unwrap();
         store
             .append(&SessionEntry::User {
                 content: "u2".into(),
                 ts: ts("2026-05-13T00:00:02Z"),
+                kind: None,
             })
             .unwrap();
         store
@@ -1652,12 +1672,14 @@ mod truncate_tests {
                 output_tokens: None,
                 model: None,
                 provider: None,
+                kind: None,
             })
             .unwrap();
         store
             .append(&SessionEntry::User {
                 content: "u3".into(),
                 ts: ts("2026-05-13T00:00:04Z"),
+                kind: None,
             })
             .unwrap();
 
@@ -1700,6 +1722,7 @@ mod truncate_tests {
             .append(&SessionEntry::User {
                 content: "u1".into(),
                 ts: ts("2026-05-13T00:00:00Z"),
+                kind: None,
             })
             .unwrap();
         let _ = store.truncate_user_assistant(0).unwrap();
@@ -1783,6 +1806,7 @@ mod swarm_event_session_tests {
                 .append(&SessionEntry::User {
                     content,
                     ts: "2026-08-01T12:00:00Z".into(),
+                    kind: None,
                 })
                 .unwrap();
         }
@@ -1834,6 +1858,7 @@ mod swarm_event_session_tests {
             .append(&SessionEntry::User {
                 content: format!("[Injected] [swarm member {member} completed]\nfinal report"),
                 ts: "2026-08-01T12:00:00Z".into(),
+                kind: None,
             })
             .unwrap();
         let source_sequence = store
@@ -1995,7 +2020,7 @@ fn protocol_session_from_entries(
                 }
                 updated_at = parse_rfc3339_ts(&ts);
             }
-            SessionEntry::User { content, ts } => {
+            SessionEntry::User { content, ts, kind } => {
                 if is_hidden_injected_user_content(&content) {
                     continue;
                 }
@@ -2008,6 +2033,9 @@ fn protocol_session_from_entries(
                     thinking: None,
                     tools: Vec::new(),
                     attachments: std::mem::take(&mut pending_attachments),
+                    // Carried, not dropped: this is the only place a reloaded
+                    // session learns what kind of message it is reading.
+                    kind,
                     timestamp: updated_at,
                 });
             }
@@ -2015,6 +2043,7 @@ fn protocol_session_from_entries(
                 content,
                 thinking,
                 ts,
+                kind,
                 ..
             } => {
                 updated_at = parse_rfc3339_ts(&ts);
@@ -2025,6 +2054,9 @@ fn protocol_session_from_entries(
                     thinking,
                     tools: Vec::new(),
                     attachments: Vec::new(),
+                    // Carried, not dropped: without this the research report
+                    // renders as a wall of markdown again after a refresh.
+                    kind,
                     timestamp: updated_at,
                 });
             }
@@ -2078,6 +2110,7 @@ fn protocol_session_from_entries(
                         thinking: None,
                         tools: vec![tool],
                         attachments: Vec::new(),
+                        kind: None,
                         timestamp: updated_at,
                     });
                     continue;
@@ -2169,6 +2202,7 @@ fn protocol_session_from_entries(
                     thinking: None,
                     tools: Vec::new(),
                     attachments: std::mem::take(&mut pending_attachments),
+                    kind: None,
                     timestamp: updated_at,
                 });
             }
@@ -2184,6 +2218,7 @@ fn protocol_session_from_entries(
             thinking: None,
             tools: Vec::new(),
             attachments: pending_attachments,
+            kind: None,
             timestamp: updated_at,
         });
     }
@@ -2430,6 +2465,7 @@ mod artifact_attachment_tests {
             SessionEntry::User {
                 content: "hazme un pdf".into(),
                 ts: "2026-07-08T10:00:00Z".into(),
+                kind: None,
             },
             SessionEntry::Assistant {
                 content: "hecho".into(),
@@ -2439,6 +2475,7 @@ mod artifact_attachment_tests {
                 output_tokens: None,
                 model: None,
                 provider: None,
+                kind: None,
             },
             SessionEntry::Artifact {
                 artifact_id: "bf99a283".into(),
@@ -2485,6 +2522,7 @@ mod artifact_attachment_tests {
                 output_tokens: None,
                 model: None,
                 provider: None,
+                kind: None,
             },
             SessionEntry::Artifact {
                 artifact_id: "a1".into(),
@@ -2954,18 +2992,18 @@ mod parent_session_id_tests {
         // Simulate three sheets: grandparent → parent → child.
         // Each sheet has entries; boundaries get a compact-divider marker.
         let gp = vec![
-            SessionEntry::User { content: "gp1".into(), ts: "t1".into() },
+            SessionEntry::User { content: "gp1".into(), ts: "t1".into(), kind: None },
             SessionEntry::Assistant { content: "gp2".into(), ts: "t2".into(),
                 thinking: None, input_tokens: None, output_tokens: None,
-                model: None, provider: None },
+                model: None, provider: None, kind: None },
         ];
         let parent = vec![
             SessionEntry::Compaction { summary: "summary1".into(), part: 1, ts: "t3".into() },
-            SessionEntry::User { content: "p1".into(), ts: "t4".into() },
+            SessionEntry::User { content: "p1".into(), ts: "t4".into(), kind: None },
         ];
         let child = vec![
             SessionEntry::Compaction { summary: "summary2".into(), part: 2, ts: "t5".into() },
-            SessionEntry::User { content: "c1".into(), ts: "t6".into() },
+            SessionEntry::User { content: "c1".into(), ts: "t6".into(), kind: None },
         ];
 
         let result = chain_transcript(&[gp, parent, child]);
@@ -2980,5 +3018,111 @@ mod parent_session_id_tests {
             SessionEntry::User { content, .. } if content.starts_with("---")
         )).count();
         assert_eq!(dividers, 2, "two boundaries between three sheets");
+    }
+}
+
+#[cfg(test)]
+mod message_kind_tests {
+    use super::*;
+
+    #[test]
+    fn an_assistant_entry_written_before_kind_existed_still_loads() {
+        let line =
+            r#"{"type":"assistant","content":"hola","thinking":null,"ts":"2026-08-01T00:00:00Z"}"#;
+        let entry: SessionEntry = serde_json::from_str(line).expect("old sessions must still load");
+        match entry {
+            SessionEntry::Assistant { kind, content, .. } => {
+                assert_eq!(content, "hola");
+                assert!(kind.is_none());
+            }
+            other => panic!("expected an assistant entry, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_user_entry_written_before_kind_existed_still_loads() {
+        let line = r#"{"type":"user","content":"hola","ts":"2026-08-01T00:00:00Z"}"#;
+        let entry: SessionEntry = serde_json::from_str(line).expect("old sessions must still load");
+        match entry {
+            SessionEntry::User { kind, .. } => assert!(kind.is_none()),
+            other => panic!("expected a user entry, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_injected_message_is_not_something_the_human_said() {
+        let entry = SessionEntry::User {
+            content: "[Injected] [feedback del revisor] SEARCHABLE — …".to_string(),
+            ts: "2026-08-26T15:37:00Z".to_string(),
+            kind: Some("injected".to_string()),
+        };
+        let json = serde_json::to_string(&entry).unwrap();
+        let back: SessionEntry = serde_json::from_str(&json).unwrap();
+        match back {
+            SessionEntry::User { kind, .. } => assert_eq!(kind.as_deref(), Some("injected")),
+            other => panic!("expected a user entry, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_kind_survives_a_round_trip() {
+        let entry = SessionEntry::Assistant {
+            content: "# Informe".to_string(),
+            thinking: None,
+            ts: "2026-08-26T00:00:00Z".to_string(),
+            input_tokens: None,
+            output_tokens: None,
+            model: None,
+            provider: None,
+            kind: Some("research_report".to_string()),
+        };
+        let json = serde_json::to_string(&entry).unwrap();
+        let back: SessionEntry = serde_json::from_str(&json).unwrap();
+        match back {
+            SessionEntry::Assistant { kind, .. } => {
+                assert_eq!(kind.as_deref(), Some("research_report"))
+            }
+            other => panic!("expected an assistant entry, got {other:?}"),
+        }
+    }
+
+    /// The whole point of persisting the kind: a client that reloads a session
+    /// from disk must still be told what kind of message it is reading.
+    #[test]
+    fn loading_a_session_carries_the_kind_through_to_the_chat_message() {
+        let entries = vec![
+            SessionEntry::SessionStart {
+                session_id: "sess-kind".to_string(),
+                project_dir: None,
+                ts: "2026-08-26T00:00:00Z".to_string(),
+            },
+            SessionEntry::User {
+                content: "¿alternativas al Mega-Fit?".to_string(),
+                ts: "2026-08-26T00:00:01Z".to_string(),
+                kind: None,
+            },
+            SessionEntry::Assistant {
+                content: "# Informe".to_string(),
+                thinking: None,
+                ts: "2026-08-26T00:00:02Z".to_string(),
+                input_tokens: None,
+                output_tokens: None,
+                model: None,
+                provider: None,
+                kind: Some("research_report".to_string()),
+            },
+        ];
+
+        let (_session, messages) = protocol_session_from_entries("sess-kind", entries);
+        let assistant = messages
+            .iter()
+            .find(|message| matches!(message.role, MessageRole::Assistant))
+            .expect("the assistant message must survive the load");
+        assert_eq!(assistant.kind.as_deref(), Some("research_report"));
+        let user = messages
+            .iter()
+            .find(|message| matches!(message.role, MessageRole::User))
+            .expect("the user message must survive the load");
+        assert!(user.kind.is_none());
     }
 }

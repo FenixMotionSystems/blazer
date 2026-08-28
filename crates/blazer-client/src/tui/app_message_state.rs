@@ -50,6 +50,7 @@ impl App {
                     },
                     tools: stream.tool_results,
                     attachments: vec![],
+                    kind: None,
                     timestamp: chrono::Local::now().into(),
                 });
             }

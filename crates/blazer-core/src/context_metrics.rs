@@ -318,6 +318,7 @@ mod tests {
             SessionEntry::User {
                 content: "hola".into(),
                 ts: "2026-01-01T00:00:01Z".into(),
+                kind: None,
             },
             SessionEntry::Assistant {
                 content: "hola, ¿qué necesitas?".into(),
@@ -327,6 +328,7 @@ mod tests {
                 output_tokens: None,
                 model: None,
                 provider: None,
+                kind: None,
             },
             SessionEntry::Compaction {
                 summary: "Resumen denso".into(),

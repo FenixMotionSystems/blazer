@@ -728,7 +728,7 @@ impl App {
                 thinking: None,
                 tools: vec![],
                 attachments: vec![],
-
+                kind: None,
                 timestamp: chrono::Local::now().into(),
             });
         }
@@ -747,6 +747,7 @@ impl App {
                 thinking: None,
                 tools: vec![],
                 attachments: vec![],
+                kind: None,
                 timestamp: chrono::Local::now().into(),
             });
         }
@@ -815,6 +816,7 @@ impl App {
             thinking: None,
             tools: vec![],
             attachments: vec![],
+            kind: None,
             timestamp: chrono::Local::now().into(),
         });
     }
@@ -906,7 +908,7 @@ impl App {
 
         for entry in entries {
             match entry {
-                SessionEntry::User { content, ts } => {
+                SessionEntry::User { content, ts, kind } => {
                     if blazer_core::is_hidden_injected_user_content(content) {
                         continue;
                     }
@@ -920,6 +922,11 @@ impl App {
                         thinking: None,
                         tools: vec![],
                         attachments: std::mem::take(&mut pending_attachments),
+                        // Carried, not dropped: this is the TUI's own copy of
+                        // the load-from-disk conversion in `blazer-core`, and a
+                        // kind that survives on the web but vanishes here is
+                        // worse than no kind at all.
+                        kind: kind.clone(),
                         timestamp,
                     });
                 }
@@ -927,6 +934,7 @@ impl App {
                     content,
                     thinking,
                     ts,
+                    kind,
                     ..
                 } => {
                     let timestamp = chrono::DateTime::parse_from_rfc3339(ts)
@@ -939,6 +947,7 @@ impl App {
                         thinking: thinking.clone(),
                         tools: vec![],
                         attachments: vec![],
+                        kind: kind.clone(),
                         timestamp,
                     });
                 }
@@ -994,6 +1003,7 @@ impl App {
                             thinking: None,
                             tools: vec![tool],
                             attachments: vec![],
+                            kind: None,
                             timestamp,
                         });
                         continue;
@@ -1014,6 +1024,7 @@ impl App {
                             thinking: None,
                             tools: vec![tool],
                             attachments: vec![],
+                            kind: None,
                             timestamp,
                         });
                     }
@@ -1029,6 +1040,7 @@ impl App {
                         thinking: None,
                         tools: vec![],
                         attachments: vec![],
+                        kind: None,
                         timestamp,
                     });
                 }

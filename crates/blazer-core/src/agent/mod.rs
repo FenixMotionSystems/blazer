@@ -1541,6 +1541,7 @@ impl Agent {
         let _ = self.append_session_entry(&SessionEntry::User {
             content: display.clone(),
             ts,
+            kind: None,
         });
         if resolved_images.is_empty() {
             self.history.push(ChatMessage::text("user", &model_input));
@@ -1619,6 +1620,7 @@ impl Agent {
         let _ = self.append_session_entry(&SessionEntry::User {
             content: display.clone(),
             ts,
+            kind: None,
         });
         self.history.push(ChatMessage::text("user", &model_input));
         // Auxiliary uses of the turn text (plan markdown, events) get the clean
@@ -1724,6 +1726,7 @@ impl Agent {
         let _ = self.append_session_entry(&SessionEntry::User {
             content: format!("[Injected] {}", injected),
             ts,
+            kind: None,
         });
         self.history.push(ChatMessage::text(
             "user",

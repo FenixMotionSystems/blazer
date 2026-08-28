@@ -236,6 +236,7 @@ These extras are additive. Prefer local tools for all file and workspace operati
                 tools: vec![],
                 attachments: vec![],
 
+                kind: None,
                 timestamp: chrono::Local::now().into(),
             });
         }

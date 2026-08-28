@@ -1754,6 +1754,7 @@ mod scroll_bottom_tests {
                     tools: vec![],
                     attachments: vec![],
                     timestamp: chrono::Utc::now(),
+                    kind: None,
                 });
             }
             s.messages.push(ChatMessage {
@@ -1764,6 +1765,7 @@ mod scroll_bottom_tests {
                 tools: vec![],
                 attachments: vec![],
                 timestamp: chrono::Utc::now(),
+                kind: None,
             });
             s.scroll_offset = usize::MAX; // pinned to bottom
         }
@@ -1806,6 +1808,7 @@ mod scroll_bottom_tests {
                     tools: vec![],
                     attachments: vec![],
                     timestamp: chrono::Utc::now(),
+                    kind: None,
                 });
             }
             s.scroll_offset = usize::MAX;
@@ -1856,6 +1859,7 @@ mod scroll_bottom_tests {
                     tools: vec![],
                     attachments: vec![],
                     timestamp: chrono::Utc::now(),
+                    kind: None,
                 });
             }
             s.messages.push(ChatMessage {
@@ -1866,6 +1870,7 @@ mod scroll_bottom_tests {
                 tools: vec![],
                 attachments: vec![],
                 timestamp: chrono::Utc::now(),
+                kind: None,
             });
             s.scroll_offset = usize::MAX;
         }
@@ -1905,6 +1910,7 @@ mod scroll_bottom_tests {
                     tools: vec![],
                     attachments: vec![],
                     timestamp: chrono::Utc::now(),
+                    kind: None,
                 });
             }
             // Mark message 25 as special
@@ -1965,6 +1971,7 @@ mod scroll_bottom_tests {
                     tools: vec![],
                     attachments: vec![],
                     timestamp: chrono::Utc::now(),
+                    kind: None,
                 });
             }
             s.scroll_offset = usize::MAX;
@@ -2019,6 +2026,7 @@ mod scroll_bottom_tests {
                     tools: vec![],
                     attachments: vec![],
                     timestamp: chrono::Utc::now(),
+                    kind: None,
                 });
             }
             s.scroll_offset = usize::MAX;
@@ -2072,6 +2080,7 @@ mod scroll_bottom_tests {
                     tools: vec![],
                     attachments: vec![],
                     timestamp: chrono::Utc::now(),
+                    kind: None,
                 });
             }
             s.messages.push(ChatMessage {
@@ -2082,6 +2091,7 @@ mod scroll_bottom_tests {
                 tools: vec![],
                 attachments: vec![],
                 timestamp: chrono::Utc::now(),
+                kind: None,
             });
             s.scroll_offset = usize::MAX;
         }
@@ -2140,6 +2150,7 @@ mod scroll_bottom_tests {
                 tools: vec![],
                 attachments: vec![],
                 timestamp: chrono::Utc::now(),
+                kind: None,
             });
         }
         let theme = Theme::default();
@@ -2282,6 +2293,7 @@ mod selection_copy_tests {
                 tools: vec![],
                 attachments: vec![],
                 timestamp: chrono::Utc::now(),
+                kind: None,
             });
         }
         // Select from the very top to way past the end.

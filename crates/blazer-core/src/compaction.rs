@@ -678,6 +678,7 @@ pub fn emergency_compact_entries(
             discarded, keep
         ),
         ts: chrono::Utc::now().to_rfc3339(),
+        kind: None,
     };
     let mut result = vec![header];
     result.extend_from_slice(&entries[entries.len() - keep..]);
@@ -1069,6 +1070,7 @@ mod multinivel_tests {
         crate::SessionEntry::User {
             content: content.to_string(),
             ts: "2026-01-01T00:00:00Z".into(),
+            kind: None,
         }
     }
 

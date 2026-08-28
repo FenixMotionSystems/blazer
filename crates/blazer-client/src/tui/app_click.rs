@@ -658,6 +658,7 @@ mod panel_focus_click_tests {
             tools: vec![],
             attachments: vec![],
             timestamp: chrono::Utc::now(),
+            kind: None,
         });
         // scroll_offset starts at 0 — fresh session
         app.clickable_regions.push(ClickableRegion {
@@ -685,6 +686,7 @@ mod panel_focus_click_tests {
             tools: vec![],
             attachments: vec![],
             timestamp: chrono::Utc::now(),
+            kind: None,
         });
         // User has scrolled up — preserve this position
         child.scroll_offset = 7;

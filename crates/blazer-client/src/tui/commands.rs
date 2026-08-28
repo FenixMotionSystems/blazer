@@ -64,6 +64,7 @@ impl App {
                             thinking: None,
                             tools: vec![],
                             attachments: vec![],
+                            kind: None,
                             timestamp: chrono::Local::now().into(),
                         });
                     }
@@ -799,6 +800,7 @@ impl App {
                         thinking: None,
                         tools: vec![],
                         attachments: vec![],
+                        kind: None,
                         timestamp: chrono::Local::now().into(),
                     });
                 }
@@ -910,6 +912,7 @@ impl App {
                         thinking: None,
                         tools: vec![],
                         attachments: vec![],
+                        kind: None,
                         timestamp: chrono::Local::now().into(),
                     });
                 }

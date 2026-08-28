@@ -540,6 +540,7 @@ use super::*;
             tools: vec![],
             attachments: vec![],
             timestamp: chrono::Utc::now(),
+            kind: None,
         }
     }
 

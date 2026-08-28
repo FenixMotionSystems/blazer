@@ -1546,6 +1546,7 @@ mod tests {
             .append(&SessionEntry::User {
                 content: "why is the build slow?".into(),
                 ts: "1".into(),
+                kind: None,
             })
             .unwrap();
         store
@@ -1557,6 +1558,7 @@ mod tests {
                 output_tokens: Some(5),
                 model: Some("test-model".into()),
                 provider: Some("test-provider".into()),
+                kind: None,
             })
             .unwrap();
 

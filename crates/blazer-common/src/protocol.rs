@@ -652,6 +652,11 @@ pub struct ChatMessage {
     pub tools: Vec<ToolExecution>,
     #[serde(default)]
     pub attachments: Vec<ChatAttachment>,
+    /// What kind of message this is, when it is not just prose. See
+    /// `SessionEntry::Assistant::kind` in `blazer-core`. `None` for ordinary
+    /// prose, which is nearly all of them.
+    #[serde(default)]
+    pub kind: Option<String>,
     pub timestamp: chrono::DateTime<chrono::Utc>,
 }
 
@@ -726,6 +731,7 @@ impl ChatMessage {
             thinking: None,
             tools: Vec::new(),
             attachments: Vec::new(),
+            kind: None,
             timestamp: chrono::Utc::now(),
         }
     }
@@ -738,6 +744,7 @@ impl ChatMessage {
             thinking: None,
             tools: Vec::new(),
             attachments: Vec::new(),
+            kind: None,
             timestamp: chrono::Utc::now(),
         }
     }

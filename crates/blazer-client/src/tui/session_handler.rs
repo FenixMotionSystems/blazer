@@ -73,6 +73,7 @@ impl App {
                                     },
                                     tools: stream.tool_results,
                                     attachments: vec![],
+                                    kind: None,
                                     timestamp: chrono::Local::now().into(),
                                 });
                                 s.active_tool_catalog.clear();
@@ -129,6 +130,7 @@ impl App {
                                     },
                                     tools: stream.tool_results,
                                     attachments: vec![],
+                                    kind: None,
                                     timestamp: chrono::Local::now().into(),
                                 });
                                 s.active_tool_catalog.clear();
@@ -297,6 +299,7 @@ impl App {
                                     },
                                     tools: stream.tool_results,
                                     attachments: vec![],
+                                    kind: None,
                                     timestamp: chrono::Local::now().into(),
                                 });
                                 s.active_tool_catalog.clear();
@@ -592,6 +595,7 @@ impl App {
                         thinking: None,
                         tools: vec![tool],
                         attachments: vec![],
+                        kind: None,
                         timestamp: chrono::Local::now().into(),
                     });
                 }
@@ -634,6 +638,7 @@ impl App {
                             thinking: None,
                             tools: vec![],
                             attachments: vec![],
+                            kind: None,
                             timestamp: event.created_at,
                         });
                     }
@@ -766,6 +771,7 @@ impl App {
                                     },
                                     tools: stream.tool_results,
                                     attachments: vec![],
+                                    kind: None,
                                     timestamp: chrono::Local::now().into(),
                                 });
                                 s.active_tool_catalog.clear();
@@ -885,6 +891,7 @@ impl App {
                         thinking: None,
                         tools: vec![],
                         attachments: vec![],
+                        kind: None,
                         timestamp: chrono::Utc::now(),
                     });
                 }
@@ -965,6 +972,7 @@ impl App {
                         thinking: None,
                         tools: vec![],
                         attachments: vec![],
+                        kind: None,
                         timestamp: chrono::Local::now().into(),
                     });
                     self.sessions.insert(child_session_id.clone(), child_state);

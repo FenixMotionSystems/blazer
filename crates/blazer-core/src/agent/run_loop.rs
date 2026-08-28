@@ -87,6 +87,7 @@ impl Agent {
                     let _ = self.append_session_entry(&SessionEntry::User {
                         content: wrapped.clone(),
                         ts,
+                        kind: None,
                     });
                     self.history.push(ChatMessage::text("user", &wrapped));
                     if native {
@@ -114,6 +115,7 @@ impl Agent {
                     let _ = self.append_session_entry(&SessionEntry::User {
                         content: format!("[Injected] {}", injected),
                         ts,
+                        kind: None,
                     });
                     let content = format!("[Injected mid-session] {}", injected);
                     self.history.push(ChatMessage::text("user", &content));
@@ -478,6 +480,7 @@ impl Agent {
                             output_tokens: Some(total_output_tokens as u64),
                             model: self.model_name.clone(),
                             provider: self.provider_id.clone(),
+                            kind: None,
                         });
                     }
                     let _ = self.set_state(AgentState::Idle).await;
@@ -520,6 +523,7 @@ impl Agent {
                             output_tokens: Some(total_output_tokens as u64),
                             model: self.model_name.clone(),
                             provider: self.provider_id.clone(),
+                            kind: None,
                         });
                     }
 
@@ -564,6 +568,7 @@ impl Agent {
                             output_tokens: Some(total_output_tokens as u64),
                             model: self.model_name.clone(),
                             provider: self.provider_id.clone(),
+                            kind: None,
                         });
                         self.history
                             .push(ChatMessage::text("assistant", &steered_content));
@@ -682,6 +687,7 @@ impl Agent {
                     output_tokens: Some(total_output_tokens as u64),
                     model: self.model_name.clone(),
                     provider: self.provider_id.clone(),
+                    kind: None,
                 });
                 let mut history_msg = ChatMessage::text("assistant", &canonical_response);
                 history_msg.thinking = thinking_opt;
@@ -3505,6 +3511,7 @@ mod native_loop_tests {
                 .append(&crate::session::SessionEntry::User {
                     content: "prior task".into(),
                     ts: crate::session::now_ts(),
+                    kind: None,
                 })
                 .unwrap();
             let launch = crate::swarm_store::AgentLaunchSpec {

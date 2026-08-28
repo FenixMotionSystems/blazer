@@ -100,6 +100,7 @@ impl App {
                     MessageRole::User => Some(SessionEntry::User {
                         content: message.content.clone(),
                         ts: now_ts(),
+                        kind: message.kind.clone(),
                     }),
                     MessageRole::Assistant => Some(SessionEntry::Assistant {
                         content: message.content.clone(),
@@ -109,6 +110,7 @@ impl App {
                         output_tokens: None,
                         model: None,
                         provider: None,
+                        kind: message.kind.clone(),
                     }),
                     MessageRole::System => None,
                 })
@@ -167,7 +169,7 @@ impl App {
                         session_id, project_dir, ts
                     ));
                 }
-                SessionEntry::User { content, ts } => {
+                SessionEntry::User { content, ts, .. } => {
                     compacted_messages += 1;
                     rendered.push_str(&format!("USER [{}]\n{}\n\n", ts, content));
                 }
