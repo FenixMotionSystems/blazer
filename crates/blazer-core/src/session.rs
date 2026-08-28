@@ -2296,6 +2296,22 @@ pub fn sanitize_user_content(content: &str) -> String {
     visible
 }
 
+/// `SessionEntry::User::kind` for a turn the runtime wrote into the user slot
+/// rather than the human typing it: the research reviewer's critique, the
+/// automated goal check, a background task reporting back.
+///
+/// It rides the user role because that is the shape the model accepts. The
+/// kind is what lets a client tell the two apart — without it the reviewer's
+/// English critique is indistinguishable from the user's Spanish question,
+/// which is how a session got titled "Coverage evaluation for Moles Mega Fit
+/// connector" and how the web painted the reviewer with the user's avatar.
+pub const INJECTED_KIND: &str = "injected";
+
+/// A much narrower question than [`INJECTED_KIND`]: not "who wrote this" but
+/// "is this swarm plumbing nobody should ever read". Subagent and swarm-member
+/// completions are injected AND hidden; the reviewer's critique is injected and
+/// shown. Keyed on the content markers because that is the distinction it is
+/// actually making — the kind cannot answer it.
 pub fn is_hidden_injected_user_content(content: &str) -> bool {
     let content = content.trim_start();
     content.starts_with("[Injected] [subagent ")

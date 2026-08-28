@@ -132,6 +132,14 @@
     };
   }
 
+  /** An injected turn's body, without the `[Injected]` label the runtime
+   *  writes into the stored text — the note's own heading already says what
+   *  it is, and the marker is there for sessions saved before the kind
+   *  existed, not for the reader. */
+  function injectedNoteText(msg: { content: string }): string {
+    return msg.content.replace(/^\s*\[Injected\]\s*/, '').trim();
+  }
+
   function displayContent(msg: { role: string; content: string }): string {
     let c = msg.content;
     if (msg.role === 'user') {
@@ -150,6 +158,16 @@
       <span class="compaction-text">⟲ {msg.content}</span>
       <span class="compaction-rule"></span>
     </div>
+  {:else if msg.kind === 'injected'}
+    <!-- The runtime wrote this into the user slot: the research reviewer's
+         critique, an automated stop notice, a background task reporting back.
+         No avatar and no "You" — it is not the user talking. Folded rather
+         than hidden: the model acted on it, so a run that changes direction
+         mid-way still has its reason on screen. -->
+    <details class="injected-note">
+      <summary>{copy.runtimeNote}</summary>
+      <div class="injected-body">{injectedNoteText(msg)}</div>
+    </details>
   {:else}
     <div class="msg-wrap" data-msg-id={msg.id} class:user={msg.role === 'user'}>
       <div class="msg-ava" class:ai={msg.role === 'assistant'} class:hu={msg.role === 'user'}>
@@ -437,6 +455,24 @@
   font-size: 11px; font-weight: 600; letter-spacing: 0.05em;
   text-transform: uppercase; white-space: nowrap;
   color: var(--text-3);
+}
+
+/* Runtime-authored user-role turn: present, readable, and visibly not the user. */
+.injected-note {
+  border-left: 2px solid var(--border);
+  padding: 6px 0 6px 12px;
+  margin: 8px 6px;
+  font-size: 12.5px;
+  color: var(--text-3);
+}
+.injected-note summary {
+  cursor: pointer; user-select: none;
+  font-weight: 600; letter-spacing: 0.02em;
+}
+.injected-body {
+  margin-top: 6px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
 }
 
 /* Attachment chips */

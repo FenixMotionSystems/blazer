@@ -613,7 +613,22 @@ const OPENCODE_TITLE_PROMPT: &str = "You are a title generator. You output ONLY 
 /// user slot was the research reviewer, writing in English about coverage.
 fn is_human_turn(message: &blazer_common::ChatMessage) -> bool {
     matches!(message.role, blazer_common::MessageRole::User)
-        && !message.content.trim_start().starts_with("[Injected]")
+        && is_human_turn_for_entry(message.kind.as_deref(), &message.content)
+}
+
+/// The authorship half of [`is_human_turn`], apart from the role check.
+///
+/// The kind decides. The `[Injected]` prefix is only consulted when there is
+/// no kind at all, which means one thing: a session written before the kind
+/// existed. Every such session on disk still has runtime turns marked only by
+/// that prefix, and titling runs over them, so dropping the fallback would
+/// re-open the bug for the whole existing archive. It is compatibility, not
+/// the mechanism — new sessions never reach it.
+fn is_human_turn_for_entry(kind: Option<&str>, content: &str) -> bool {
+    match kind {
+        Some(kind) => kind != blazer_core::INJECTED_KIND,
+        None => !content.trim_start().starts_with("[Injected]"),
+    }
 }
 
 /// Heuristic guard: does `value` look like a title rather than a continuation
@@ -3266,6 +3281,12 @@ async fn handle_client_message(
                 builder = builder.project_slug(slug);
             }
             let agent = builder.cancel_token(agent_cancel).build(agent_tx)?;
+            // The host's own mid-turn notes (Deep Research's reviewer, its stop
+            // notice, its query plan) go on the RUNTIME's channel, not on the
+            // one the human's mid-turn messages use. Same delivery; what
+            // changes is that the session records who wrote the turn, so a
+            // client stops painting the reviewer with the user's name.
+            let runtime_injection_tx = agent.runtime_injection_sender();
             // `display_content` is the user's own text — what the transcript shows.
             // `full_content` may additionally carry the (invisible) attachment context
             // note that only the model should see. Keep them separate so the injected
@@ -3407,7 +3428,7 @@ async fn handle_client_message(
                                 let (q, p, d) = tracker.reviewer_input();
                                 (q.to_string(), p.to_string(), d.to_path_buf())
                             };
-                            let injection = injection_tx.clone();
+                            let injection = runtime_injection_tx.clone();
                             tokio::spawn(async move {
                                 match research::run_reviewer(
                                     &backend,
@@ -3435,7 +3456,7 @@ async fn handle_client_message(
                         // Injected as a nudge rather than a hard stop — the
                         // agent may still have reading to do on what it found.
                         if tracker.round_added_nothing() {
-                            let _ = injection_tx.send(
+                            let _ = runtime_injection_tx.send(
                                 "[parada] La última ronda de búsquedas no aportó ninguna fuente nueva. \
                                  Deja de buscar: escribe el informe con lo que tienes y di claramente \
                                  qué preguntas no se pueden responder con fuentes públicas."
@@ -3458,7 +3479,7 @@ async fn handle_client_message(
                                 let (q, p, d) = tracker.reviewer_input();
                                 (q.to_string(), p.to_string(), d.to_path_buf())
                             };
-                            let injection = injection_tx.clone();
+                            let injection = runtime_injection_tx.clone();
                             tokio::spawn(async move {
                                 if let Some(batches) = research::run_searcher(
                                     &backend,
@@ -3497,7 +3518,7 @@ async fn handle_client_message(
                                 let (_q, p, d) = tracker.reviewer_input();
                                 (p.to_string(), d.to_path_buf())
                             };
-                            let injection = injection_tx.clone();
+                            let injection = runtime_injection_tx.clone();
                             tokio::spawn(async move {
                                 match research::run_curator_snapshot(
                                     &backend,
@@ -4261,5 +4282,51 @@ mod meta_parser_tests {
             infill_url_from_base("http://host:11437/"),
             "http://host:11437/infill"
         );
+    }
+}
+
+#[cfg(test)]
+mod human_turn_tests {
+    use super::is_human_turn_for_entry;
+
+    // Verified on Aura, entry 18 of a real research session: the reviewer's
+    // critique is persisted with the plain user role. Titling read it as "the
+    // last thing the user said" and named a Spanish session in English.
+    #[test]
+    fn an_injected_turn_is_not_a_human_turn() {
+        assert!(!is_human_turn_for_entry(
+            Some("injected"),
+            "[Injected] [feedback del revisor] SEARCHABLE — …"
+        ));
+    }
+
+    #[test]
+    fn a_typed_turn_is_a_human_turn() {
+        assert!(is_human_turn_for_entry(
+            None,
+            "hola, ¿puedes buscarme alternativas al Molex Mega-Fit?"
+        ));
+    }
+
+    // The kind is the mechanism. A runtime turn that stops carrying the
+    // display prefix is still the runtime.
+    #[test]
+    fn the_kind_decides_when_it_is_there() {
+        assert!(!is_human_turn_for_entry(Some("injected"), "sin prefijo"));
+        assert!(is_human_turn_for_entry(
+            Some("research_report"),
+            "some other kind is not an injection"
+        ));
+    }
+
+    // Every session on disk before this change has `kind: None` on its
+    // injected turns, so the prefix stays as the compatibility path — not as
+    // the mechanism.
+    #[test]
+    fn a_session_written_before_the_kind_falls_back_to_the_prefix() {
+        assert!(!is_human_turn_for_entry(
+            None,
+            "[Injected] [feedback del revisor] SEARCHABLE — …"
+        ));
     }
 }

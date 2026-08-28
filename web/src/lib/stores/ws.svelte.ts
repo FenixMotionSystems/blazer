@@ -1,6 +1,6 @@
 import { parseRunEvent } from '$lib/runnerProtocol';
 import { codeRunner } from '$lib/codeRunner.svelte';
-import type { Attachment, ChatMessage, CanvasState } from '$lib/types';
+import type { Attachment, ChatMessage, ChatMessageKind, CanvasState } from '$lib/types';
 import { CanvasParser, type ParsedCanvasEditState, type ParsedCanvasState } from '$lib/canvas-parser';
 import {
   app,
@@ -419,7 +419,19 @@ interface WireChatMessage {
     relativePath?: string | null;
     sizeBytes?: number | null;
   }>;
+  /** What kind of message this is when it is not just prose. Free-form on the
+   *  wire; `mapWireMessageKind` keeps only the values this client renders. */
+  kind?: string | null;
   timestamp: string;
+}
+
+/** Kinds the server sends that this client knows how to render. Anything else
+ *  is dropped rather than passed through, so an unknown kind falls back to the
+ *  ordinary bubble instead of silently matching nothing. */
+const WIRE_MESSAGE_KINDS: readonly string[] = ['injected'];
+
+function mapWireMessageKind(kind: string | null | undefined): ChatMessageKind | undefined {
+  return kind && WIRE_MESSAGE_KINDS.includes(kind) ? (kind as ChatMessageKind) : undefined;
 }
 
 /// Artifacts published during the turn in flight, waiting to be moved onto the
@@ -530,6 +542,7 @@ function mapWireMessages(messages: WireChatMessage[]): ChatMessage[] {
       id: message.id,
       role: message.role,
       content: message.content,
+      kind: mapWireMessageKind(message.kind),
       timestamp: formatClock(message.timestamp),
       thinkingContent: message.thinking ?? undefined,
       isThinking: Boolean(message.thinking && message.thinking.trim().length > 0),

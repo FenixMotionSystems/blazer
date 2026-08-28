@@ -95,27 +95,35 @@ impl Agent {
                     }
                 }
 
-                // Check for injected user messages (external channel + tool-generated channel)
-                let injected_messages: Vec<String> = {
+                // Injected user-role turns, each paired with the kind that
+                // says who wrote it. The two channels are two different
+                // authors: `injection_rx` carries what the human typed while
+                // the agent was still working, `tool_injection_rx` carries
+                // what the runtime wrote — background completions, the
+                // research reviewer's critique, the stop notice. Both ride the
+                // user role because that is the shape the model accepts; only
+                // the second one is a lie if a client renders it as the user.
+                let injected_messages: Vec<(String, Option<String>)> = {
                     let mut messages = Vec::new();
                     if let Some(ref mut rx) = self.injection_rx {
                         while let Ok(injected) = rx.try_recv() {
-                            messages.push(injected);
+                            messages.push((injected, None));
                         }
                     }
                     if let Some(ref mut rx) = self.tool_injection_rx {
                         while let Ok(injected) = rx.try_recv() {
-                            messages.push(injected);
+                            messages
+                                .push((injected, Some(crate::session::INJECTED_KIND.to_string())));
                         }
                     }
                     messages
                 };
-                for injected in injected_messages {
+                for (injected, kind) in injected_messages {
                     let ts = now_ts();
                     let _ = self.append_session_entry(&SessionEntry::User {
                         content: format!("[Injected] {}", injected),
                         ts,
-                        kind: None,
+                        kind,
                     });
                     let content = format!("[Injected mid-session] {}", injected);
                     self.history.push(ChatMessage::text("user", &content));
@@ -863,7 +871,11 @@ impl Agent {
                                 "[Goal check] Not yet complete:\n\n{}\n\nKeep working — this is not a new instruction from the user, it's the automated goal check.",
                                 result.feedback
                             );
-                            self.append_injected_message(feedback);
+                            // The automated goal check, not the user.
+                            self.append_injected_message(
+                                feedback,
+                                Some(crate::session::INJECTED_KIND.to_string()),
+                            );
                             continue;
                         }
                         // Goal met — clear it so the next natural stop
@@ -2103,6 +2115,84 @@ mod native_loop_tests {
         );
     }
 
+    /// The research reviewer's critique is not the user talking.
+    ///
+    /// Verified on Aura: entry 18 of a real session was
+    /// `{"type":"user","content":"[Injected] [feedback del revisor]…"}` — the
+    /// same shape a typed message has, so the web painted it with the user's
+    /// name and avatar. It still rides the user role, because that is the
+    /// shape the model accepts; what it must also carry is who wrote it.
+    #[tokio::test]
+    async fn a_runtime_injection_does_not_sign_as_the_user() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(RecordingProvider::new("reviewer"));
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("runtime-injection".into())
+            .build(event_tx)
+            .expect("agent builds");
+
+        agent
+            .runtime_injection_sender()
+            .send("[feedback del revisor]\nla corriente sigue sin resolverse".into())
+            .expect("the runtime channel accepts a note");
+        assert!(agent.wait_for_background_injection(false).await);
+
+        let entries = agent.session.load().expect("session loads");
+        let kinds: Vec<Option<String>> = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                crate::session::SessionEntry::User { kind, .. } => Some(kind.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![Some(crate::session::INJECTED_KIND.to_string())],
+            "a note the runtime wrote must say so on disk"
+        );
+    }
+
+    /// The same drain also carries what the human typed while the agent was
+    /// still working — the web sends a chat message to a live session as an
+    /// injection. That one IS the user, and marking it otherwise would fold
+    /// their own words away under someone else's label.
+    #[tokio::test]
+    async fn a_mid_turn_message_from_the_human_still_signs_as_the_human() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(RecordingProvider::new("live"));
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let (injection_tx, injection_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("human-injection".into())
+            .injection_receiver(injection_rx)
+            .build(event_tx)
+            .expect("agent builds");
+
+        injection_tx
+            .send("mejor busca también en inglés".into())
+            .expect("the external channel accepts a message");
+        assert!(agent.wait_for_background_injection(false).await);
+
+        let entries = agent.session.load().expect("session loads");
+        let kinds: Vec<Option<String>> = entries
+            .iter()
+            .filter_map(|entry| match entry {
+                crate::session::SessionEntry::User { kind, .. } => Some(kind.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![None],
+            "the human's own mid-turn message must not be marked as the runtime's"
+        );
+    }
+
     /// Generic tool-produced text remains a user-role injection. Swarm wakes
     /// and completions no longer use this untyped path.
     #[test]
@@ -2117,7 +2207,10 @@ mod native_loop_tests {
             .build(event_tx)
             .expect("agent builds");
 
-        agent.append_injected_message("member completion wake".into());
+        agent.append_injected_message(
+            "member completion wake".into(),
+            Some(crate::session::INJECTED_KIND.to_string()),
+        );
 
         let projected = agent.history.last().expect("wake reaches history");
         assert_eq!(projected.role, "user");

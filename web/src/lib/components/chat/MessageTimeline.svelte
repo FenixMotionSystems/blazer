@@ -23,8 +23,10 @@
   let activeId = $state<string | null>(null);
   let hoveredId = $state<string | null>(null);
 
+  // `injected` is a user-role turn the runtime wrote, so it does not belong in
+  // a rail whose whole job is jumping between the things the user said.
   const userMessages = $derived(
-    messages.filter((m) => m.role === 'user' && m.kind !== 'compaction')
+    messages.filter((m) => m.role === 'user' && m.kind !== 'compaction' && m.kind !== 'injected')
   );
 
   function previewText(raw: string): string {

@@ -826,8 +826,10 @@ impl AgentBuilder {
             Some(full_system_prompt.as_str()),
         );
 
-        // Create internal channel for tool-generated notifications (background task completions).
-        // The builder's external injection_tx (if any) is kept separate for other use cases.
+        // The RUNTIME's injection channel: background task completions, and
+        // whatever the host puts on it through `Agent::runtime_injection_sender`.
+        // Deliberately not the same channel as the human's mid-turn messages —
+        // the two are different authors and the session records which is which.
         let (tool_tx, tool_rx) = mpsc::unbounded_channel::<String>();
         let (background_event_tx, background_event_rx) =
             mpsc::unbounded_channel::<BackgroundAgentEvent>();
@@ -856,6 +858,7 @@ impl AgentBuilder {
                 merged
             }
         };
+        let tool_tx_for_agent = tool_tx.clone();
         let agent_mcp_tools = mcp_tools.clone();
         // Captured before `config` moves into the Agent — the tool executor
         // needs it to gate the Claude fallback inside skill_read.
@@ -923,6 +926,7 @@ impl AgentBuilder {
             turn_aborted_by_lifetime: false,
             injection_rx,
             tool_injection_rx: Some(tool_rx),
+            tool_injection_tx: tool_tx_for_agent,
             background_event_tx,
             background_event_rx,
             files_read_this_session: std::collections::HashSet::new(),

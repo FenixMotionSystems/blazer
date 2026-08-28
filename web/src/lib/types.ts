@@ -139,7 +139,10 @@ export type ChatMessageKind =
   | 'ask'          // agent asked the user a question (AskUserQuestion)
   | 'stopped'      // job stopped by the user
   | 'tool'         // a standalone tool-call marker (coder)
-  | 'pr';          // coder job opened a pull request (content = the PR URL)
+  | 'pr'           // coder job opened a pull request (content = the PR URL)
+  // Comes from the server, on the wire, and survives a reload — unlike the
+  // ones above, which this client sets on itself.
+  | 'injected';    // a user-role turn the RUNTIME wrote, not the human
 
 export interface ChatMessage {
   id: string;

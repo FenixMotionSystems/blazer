@@ -163,11 +163,23 @@ pub struct Agent {
     /// deliberate close is never a completion.
     turn_aborted_by_lifetime: bool,
 
-    // Mid-session message injection
+    /// Mid-session messages from the HUMAN: the web sends a chat message to a
+    /// session whose agent is still working as an injection rather than as a
+    /// second turn. Persisted with no kind — the user really did say it.
     injection_rx: Option<mpsc::UnboundedReceiver<String>>,
 
-    // Tool-generated mid-session injections (background task completions, etc.)
+    /// Mid-session messages the RUNTIME wrote: background task completions,
+    /// the automated goal check, and (over
+    /// [`Agent::runtime_injection_sender`]) the host's own notes, such as Deep
+    /// Research's reviewer critique. Persisted with
+    /// [`crate::session::INJECTED_KIND`] so a client can tell it apart from
+    /// what the human typed — both ride the user role, only one of them is the
+    /// user.
     tool_injection_rx: Option<mpsc::UnboundedReceiver<String>>,
+    /// Sender half of `tool_injection_rx`, kept so the host can put its own
+    /// runtime-authored notes on the runtime's channel instead of on the
+    /// human's.
+    tool_injection_tx: mpsc::UnboundedSender<String>,
     background_event_tx: mpsc::UnboundedSender<BackgroundAgentEvent>,
     background_event_rx: mpsc::UnboundedReceiver<BackgroundAgentEvent>,
 
@@ -1721,12 +1733,18 @@ impl Agent {
         }
     }
 
-    fn append_injected_message(&mut self, injected: String) {
+    /// Persist and project a mid-session injection.
+    ///
+    /// `kind` says who wrote it: `None` for the human's own mid-turn message,
+    /// [`crate::session::INJECTED_KIND`] for anything the runtime wrote. The
+    /// `[Injected]` prefix stays in the text — it is the readable label, and
+    /// the only thing sessions written before the kind existed have to go on.
+    fn append_injected_message(&mut self, injected: String, kind: Option<String>) {
         let ts = now_ts();
         let _ = self.append_session_entry(&SessionEntry::User {
             content: format!("[Injected] {}", injected),
             ts,
-            kind: None,
+            kind,
         });
         self.history.push(ChatMessage::text(
             "user",
@@ -1786,18 +1804,32 @@ impl Agent {
         self.running_subagents.has_running()
     }
 
+    /// A sender on the RUNTIME's injection channel.
+    ///
+    /// The host has notes of its own to put in front of the model mid-turn —
+    /// Deep Research's reviewer critique, its stop notice, its query plan.
+    /// They used to go down the same channel the human's mid-turn messages use,
+    /// which is why they landed in the session as plain user turns and the web
+    /// painted the reviewer with the user's name. Same delivery, same user
+    /// role; what changes is that the turn now records who wrote it.
+    pub fn runtime_injection_sender(&self) -> mpsc::UnboundedSender<String> {
+        self.tool_injection_tx.clone()
+    }
+
+    /// Drain both injection channels, keeping each message paired with the
+    /// kind that says who wrote it. See [`Agent::injection_rx`].
     async fn wait_for_background_injection(&mut self, should_wait: bool) -> bool {
-        let mut messages = Vec::new();
+        let mut messages: Vec<(String, Option<String>)> = Vec::new();
         let mut background_events = Vec::new();
 
         if let Some(ref mut rx) = self.injection_rx {
             while let Ok(injected) = rx.try_recv() {
-                messages.push(injected);
+                messages.push((injected, None));
             }
         }
         if let Some(ref mut rx) = self.tool_injection_rx {
             while let Ok(injected) = rx.try_recv() {
-                messages.push(injected);
+                messages.push((injected, Some(crate::session::INJECTED_KIND.to_string())));
             }
         }
         while let Ok(event) = self.background_event_rx.try_recv() {
@@ -1820,7 +1852,8 @@ impl Agent {
             .await;
             if let Ok((injected, event)) = received {
                 if let Some(injected) = injected {
-                    messages.push(injected);
+                    // Only the runtime's channel is parked on above.
+                    messages.push((injected, Some(crate::session::INJECTED_KIND.to_string())));
                 }
                 if let Some(event) = event {
                     background_events.push(event);
@@ -1829,8 +1862,8 @@ impl Agent {
         }
 
         let had_messages = !messages.is_empty() || !background_events.is_empty();
-        for injected in messages {
-            self.append_injected_message(injected);
+        for (injected, kind) in messages {
+            self.append_injected_message(injected, kind);
         }
         for event in background_events {
             self.append_background_event(event);
