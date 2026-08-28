@@ -679,6 +679,16 @@ impl Agent {
                 } else {
                     Some(full_thinking.clone())
                 };
+                // Hoisted above the write because the entry's `kind` depends on
+                // it: a reply cut by the output limit is toolless but NOT the
+                // last word of the turn. Read once so the mark and the
+                // continuation below can never disagree about that.
+                let will_continue_after_truncation = should_continue_after_truncation(
+                    last_finish_reason.as_deref(),
+                    !tool_calls.is_empty(),
+                    full_response.trim().is_empty(),
+                    truncation_retries,
+                );
                 let _ = self.append_session_entry(&SessionEntry::Assistant {
                     content: canonical_response.clone(),
                     thinking: thinking_opt.clone(),
@@ -687,7 +697,13 @@ impl Agent {
                     output_tokens: Some(total_output_tokens as u64),
                     model: self.model_name.clone(),
                     provider: self.provider_id.clone(),
-                    kind: None,
+                    // A research run writes one of these per batch of tool
+                    // calls; only the toolless last one is the report.
+                    kind: assistant_message_kind(
+                        self.is_research_turn(),
+                        !tool_calls.is_empty(),
+                        will_continue_after_truncation,
+                    ),
                 });
                 let mut history_msg = ChatMessage::text("assistant", &canonical_response);
                 history_msg.thinking = thinking_opt;
@@ -716,12 +732,7 @@ impl Agent {
                 // its own text stopped, and it is a different case from the
                 // announced-action/thinking-only nudge (which yields to this
                 // path when finish_reason=length).
-                if should_continue_after_truncation(
-                    last_finish_reason.as_deref(),
-                    !tool_calls.is_empty(),
-                    full_response.trim().is_empty(),
-                    truncation_retries,
-                ) {
+                if will_continue_after_truncation {
                     truncation_retries += 1;
                     self.history
                         .push(ChatMessage::text("user", TRUNCATED_OUTPUT_CONTINUE_NOTE));
@@ -2676,6 +2687,119 @@ mod native_loop_tests {
             .map(|rd| rd.filter_map(|e| e.ok()).count())
             .unwrap_or(0);
         assert_eq!(written, 1, "a /mode plan turn must still persist its plan");
+    }
+
+    /// A Deep Research run persists one assistant message per batch of tool
+    /// calls — a verified run wrote 20+ of them — and only the LAST, toolless
+    /// one is the report. This pins the discrimination end-to-end, through the
+    /// real run loop and onto the real JSONL: marking the intermediate ones
+    /// would put a report card on every search the run made, which is worse
+    /// than marking none at all.
+    #[tokio::test]
+    async fn only_the_last_message_of_a_research_run_is_the_report() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("datasheet.txt");
+        std::fs::write(&target, "30 A per circuit").unwrap();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::Token {
+                    content: "Checking the datasheet.".into(),
+                },
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "call_1".into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": target.display().to_string()}),
+                }]),
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "# Informe\n\nAguanta 30 A por circuito [1].".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("research-report-kind".into())
+            .workspace_dir(dir.path().to_path_buf())
+            .use_builtin_agent("research")
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("agent builds");
+
+        agent
+            .run_loop_from_history("¿qué corriente aguanta el conector?")
+            .await
+            .expect("turn completes");
+
+        let kinds = persisted_assistant_kinds(&agent);
+        assert_eq!(
+            kinds.len(),
+            2,
+            "one message for the tool batch, one for the report, got {kinds:?}"
+        );
+        assert!(
+            kinds[0].is_none(),
+            "the message that called read_file is mid-run, not the report"
+        );
+        assert_eq!(
+            kinds[1].as_deref(),
+            Some("research_report"),
+            "the toolless last word of a research run IS the report"
+        );
+    }
+
+    /// The same loop, an ordinary role: nothing is a report.
+    #[tokio::test]
+    async fn an_ordinary_run_marks_nothing_as_a_report() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: "relay.rs:42 drops the frame.".into(),
+            },
+            done(),
+        ]]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("ordinary-report-kind".into())
+            .workspace_dir(dir.path().to_path_buf())
+            .use_builtin_agent("build")
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+
+        agent
+            .run_loop_from_history("what is broken in relay.rs?")
+            .await
+            .expect("turn completes");
+
+        let kinds = persisted_assistant_kinds(&agent);
+        assert!(!kinds.is_empty(), "the turn persisted an answer");
+        assert!(
+            kinds.iter().all(|kind| kind.is_none()),
+            "an ordinary turn is just prose, got {kinds:?}"
+        );
+    }
+
+    /// Every assistant entry on the session's JSONL, in write order, reduced to
+    /// its `kind`.
+    fn persisted_assistant_kinds(agent: &Agent) -> Vec<Option<String>> {
+        std::fs::read_to_string(agent.session.path())
+            .expect("the session file exists")
+            .lines()
+            .filter_map(|line| serde_json::from_str::<SessionEntry>(line).ok())
+            .filter_map(|entry| match entry {
+                SessionEntry::Assistant { kind, .. } => Some(kind),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Plan phase 2, step 6: an async swarm member that finishes its turn goes

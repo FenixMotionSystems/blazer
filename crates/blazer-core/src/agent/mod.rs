@@ -6,9 +6,9 @@ mod repeat_guard;
 #[cfg(test)]
 mod goal_judge_test_support;
 use doom_loop::{
-    batch_signature, is_doom_loop, push_signature, runner_backed, should_auto_continue_after_cap,
-    should_continue_after_truncation, truncation_note_for_tool_results, turn_paused_notice,
-    TRUNCATED_OUTPUT_CONTINUE_NOTE,
+    assistant_message_kind, batch_signature, is_doom_loop, push_signature, runner_backed,
+    should_auto_continue_after_cap, should_continue_after_truncation,
+    truncation_note_for_tool_results, turn_paused_notice, TRUNCATED_OUTPUT_CONTINUE_NOTE,
 };
 mod thinking_parser;
 use thinking_parser::ThinkingParser;

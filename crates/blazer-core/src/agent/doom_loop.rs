@@ -65,6 +65,12 @@ pub(super) const TRUNCATED_OUTPUT_CONTINUE_NOTE: &str = "[System note: your prev
 /// stuck against the output limit would loop forever.
 pub(super) const MAX_TRUNCATION_RETRIES: usize = 2;
 
+/// `SessionEntry::Assistant::kind` for the final report of a Deep Research
+/// run. The client renders a message carrying it as a card that opens the
+/// canvas instead of dumping 8 KB of markdown into the chat, and it lives on
+/// disk so that survives a refresh.
+pub(super) const RESEARCH_REPORT_KIND: &str = "research_report";
+
 /// Whether to append the truncation note to this iteration's tool-results
 /// block: only when the stream was cut by the output limit
 /// (finish_reason=length — NOT null/"stop"/"tool_calls") and the note has not
@@ -96,6 +102,37 @@ pub(super) fn should_continue_after_truncation(
         && finish_reason == Some("length")
         && !response_is_empty
         && retries_so_far < MAX_TRUNCATION_RETRIES
+}
+
+/// The `kind` to persist on an assistant message. `None` for ordinary prose.
+///
+/// A Deep Research run persists one assistant message per batch of tool calls
+/// — a verified run wrote 20+ of them — and only the LAST one is the report.
+/// Marking them all would put a report card on every search the run made,
+/// which is worse than marking none. So the mark is keyed on the shape of the
+/// turn at the moment it is written:
+///
+/// - `has_tool_calls` is the real separator. Every mid-run message carries the
+///   batch it is about to execute; the report is the one that asks for nothing
+///   more, which is exactly the condition that ends the loop below.
+/// - `will_continue_after_truncation` takes back the one case where a toolless
+///   message is still not the last word: a reply cut by the output limit, which
+///   the turn resumes into a second message. Marking the stump would render
+///   half a report as a finished one.
+///
+/// Not keyed on the server's `should_refresh_session_metadata`: that fires on
+/// `ServerMessage::Done`, in the websocket loop, long after this entry has
+/// already been appended to the JSONL — and it does not exist at all for the
+/// TUI, which runs this same loop. Pure — unit-tested.
+pub(super) fn assistant_message_kind(
+    is_research_turn: bool,
+    has_tool_calls: bool,
+    will_continue_after_truncation: bool,
+) -> Option<String> {
+    if is_research_turn && !has_tool_calls && !will_continue_after_truncation {
+        return Some(RESEARCH_REPORT_KIND.to_string());
+    }
+    None
 }
 
 #[cfg(test)]
@@ -273,5 +310,56 @@ mod tests {
             false,
             MAX_TRUNCATION_RETRIES
         ));
+    }
+
+    // ---- assistant_message_kind -------------------------------------------
+    //
+    // The report is the LAST thing a research run says. Every earlier
+    // assistant message in the run carries a batch of tool calls, so
+    // "no tool calls" is what separates the report from the 20+ messages
+    // before it.
+
+    #[test]
+    fn an_ordinary_turn_is_just_prose() {
+        assert!(assistant_message_kind(false, false, false).is_none());
+    }
+
+    #[test]
+    fn a_research_turn_ends_in_a_report() {
+        assert_eq!(
+            assistant_message_kind(true, false, false).as_deref(),
+            Some(RESEARCH_REPORT_KIND)
+        );
+    }
+
+    // The one that matters: a research run persists one assistant message per
+    // batch of tool calls. Marking those would put a report card on every
+    // search the run made.
+    #[test]
+    fn the_tool_call_batches_of_a_research_run_are_not_reports() {
+        assert!(
+            assistant_message_kind(true, true, false).is_none(),
+            "a message that still has tool calls is mid-run, not the report"
+        );
+    }
+
+    // A reply cut by the output limit has no tool calls either, but the turn
+    // continues and a later message finishes the report. Marking the stump
+    // would render half a report as a finished one.
+    #[test]
+    fn a_truncated_reply_is_not_the_report_yet() {
+        assert!(
+            assistant_message_kind(true, false, true).is_none(),
+            "the turn continues after a truncation, so this is not the last word"
+        );
+    }
+
+    #[test]
+    fn an_ordinary_turn_is_never_a_report_whatever_its_shape() {
+        for has_tool_calls in [false, true] {
+            for truncated in [false, true] {
+                assert!(assistant_message_kind(false, has_tool_calls, truncated).is_none());
+            }
+        }
     }
 }
