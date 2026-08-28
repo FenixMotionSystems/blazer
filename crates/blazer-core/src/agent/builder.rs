@@ -1207,6 +1207,42 @@ mod tests {
         );
     }
 
+    /// A research run writes its own plan with `plan_write` in step one, so
+    /// the scaffolding must not write a second one from the final response.
+    ///
+    /// Verified on 2026-08-26: `state/plans/20260826-154156_research-plan.md`,
+    /// 7613 bytes, written the minute the run ended — the finished report,
+    /// filed as a plan.
+    #[test]
+    fn a_research_run_does_not_get_a_plan_written_on_its_behalf() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = agent_named("research", dir.path());
+        assert!(
+            !agent.should_autowrite_plan(),
+            "the research agent writes its own plan with plan_write; a second \
+             one written from the final report is the report filed as a plan"
+        );
+    }
+
+    #[test]
+    fn an_ordinary_plan_mode_turn_still_gets_one() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let agent = agent_named("build", dir.path());
+        assert!(agent.should_autowrite_plan());
+    }
+
+    /// The original reason for the predicate, kept: a role forbidden to call
+    /// `plan_write` must not get a plan written on its behalf either.
+    #[test]
+    fn a_role_that_may_not_write_plans_still_gets_none_written_for_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut agent = agent_named("investigate", dir.path());
+        if let Some(definition) = agent.agent_definition.as_mut() {
+            definition.tools_blocked = vec!["plan_write".to_string()];
+        }
+        assert!(!agent.should_autowrite_plan());
+    }
+
     /// A research plan is pinned to its own session even when the workspace
     /// would otherwise share it — which is how eight plans from six sessions
     /// ended up in one pile for a new run to pick the wrong one out of.

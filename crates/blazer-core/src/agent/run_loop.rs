@@ -729,22 +729,9 @@ impl Agent {
                 // 5. Parse tool calls
                 if tool_calls.is_empty() {
                     thinking_only_retries = 0;
-                    // Auto-persist is the PLAN role's feature, not a property of
-                    // the read-only mode. Every read-only role shares Plan mode
-                    // (investigate/explore/review), so an ungated check made an
-                    // investigate member drop an `investigate plan` file on every
-                    // toolless turn — the reported "todos escribieron un plan".
-                    // Blocking plan_write does not cover this path, so gate it on
-                    // the SAME signal: a role that may not call plan_write may not
-                    // get a plan file written on its behalf either. One predicate
-                    // governs both. This deliberately keeps persisting for `plan`,
-                    // for a definition-less agent, and for a user who switches an
-                    // interactive `build` session to /mode plan — none of which
-                    // block plan_write.
-                    if self.permission_mode == PermissionMode::Plan
-                        && self.agent_definition.as_ref().map_or(true, |d| {
-                            !d.tools_blocked.iter().any(|t| t.trim() == "plan_write")
-                        })
+                    // Which roles get a plan filed for them, and why each one
+                    // is in or out, lives on `should_autowrite_plan`.
+                    if self.should_autowrite_plan()
                         && !full_response.trim().is_empty()
                         && !user_input.trim().is_empty()
                     {

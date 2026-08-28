@@ -5117,6 +5117,44 @@ impl Agent {
             .is_some_and(|definition| definition.name == "research")
     }
 
+    /// Whether the scaffolding should file this turn's final response as a
+    /// plan document.
+    ///
+    /// Auto-persist is the PLAN role's feature, not a property of the
+    /// read-only mode. Every read-only role shares Plan mode
+    /// (investigate/explore/review), so an ungated check made an investigate
+    /// member drop an `investigate plan` file on every toolless turn — the
+    /// reported "todos escribieron un plan". Blocking `plan_write` does not
+    /// cover this path, so it is gated on the SAME signal: a role that may not
+    /// call `plan_write` may not get a plan file written on its behalf either.
+    /// One predicate governs both. This deliberately keeps persisting for
+    /// `plan`, for a definition-less agent, and for a user who switches an
+    /// interactive `build` session to /mode plan — none of which block
+    /// `plan_write`.
+    ///
+    /// A research run is excluded for a SEPARATE reason, which is not about
+    /// permission: it may call `plan_write`, and it already did — by hand, in
+    /// step one. So this path does not fire on a first turn that forgot to
+    /// write a plan; it fires on the LAST turn, the toolless one carrying the
+    /// finished report, and files that report under `state/plans/` as
+    /// "research plan". Verified on 2026-08-26:
+    /// `state/plans/20260826-154156_research-plan.md`, 7613 bytes, written the
+    /// minute the run ended. The next run then finds a "plan" that is really
+    /// the previous run's answer, which is the one thing its prompt tells it
+    /// never to read.
+    pub(super) fn should_autowrite_plan(&self) -> bool {
+        if self.is_research_turn() {
+            return false;
+        }
+        self.permission_mode == PermissionMode::Plan
+            && self.agent_definition.as_ref().is_none_or(|definition| {
+                !definition
+                    .tools_blocked
+                    .iter()
+                    .any(|tool| tool.trim() == "plan_write")
+            })
+    }
+
     /// Why this tool cannot run yet, when a research run is out of order.
     ///
     /// The designed opening is plan, then approval, then search. Both the
