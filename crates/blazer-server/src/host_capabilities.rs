@@ -206,15 +206,21 @@ fn available_host_tools_json(
             ToolType::Ocr,
             ToolType::RenderPdfPages,
         ];
-        // Deep Research turns (spec §B3): the plan tools ARE the research plan
-        // and its approval gate, so they are admitted here (the `research`
-        // agent definition does NOT block them, unlike `investigate`).
+        // Deep Research turns (spec §B3): the plan tools ARE the research
+        // plan, so they are admitted here (the `research` agent definition
+        // does NOT block them, unlike `investigate`). `propose_plan` is the
+        // approval gate that puts that plan in front of the user — a role
+        // `ask_user` used to play, badly: given a tool that means "ask the
+        // human something", the model wrote the plan's own sub-questions as
+        // questions for the user and announced an approval nobody had given.
+        // Mirror: system_prompt.rs `should_expose_in_prompt` (research_turn).
         if research_turn {
             tools.extend([
                 ToolType::PlanList,
                 ToolType::PlanRead,
                 ToolType::PlanWrite,
                 ToolType::PlanEdit,
+                ToolType::ProposePlan,
             ]);
         }
         tools
@@ -1369,6 +1375,46 @@ mod tests {
         .collect();
         assert!(!plain_ids.iter().any(|id| id == ToolType::PlanWrite.name()));
         assert!(!plain_ids.iter().any(|id| id == ToolType::PlanEdit.name()));
+    }
+
+    /// The gate tool rides with the plan tools. The methodology prompt tells a
+    /// research run to call `propose_plan` and wait for the verdict; a run that
+    /// is not handed the tool stalls at a gate it cannot open. Plain web chat
+    /// has no plan to propose, so it must not see it.
+    #[test]
+    fn research_turns_are_handed_the_plan_gate() {
+        let ids = |research_turn: bool| -> Vec<String> {
+            available_host_tools_json(
+                ClientSurface::Web,
+                PromptWorkload::Chat,
+                true,
+                true,
+                true,
+                true,
+                &[],
+                research_turn,
+            )
+            .iter()
+            .filter_map(|tool| tool["id"].as_str().map(str::to_string))
+            .collect()
+        };
+
+        let research_ids = ids(true);
+        assert!(
+            research_ids
+                .iter()
+                .any(|id| id == ToolType::ProposePlan.name()),
+            "a research turn cannot open its own gate without `propose_plan`"
+        );
+        // ask_user stays: it is still the tool for a genuine clarification.
+        assert!(research_ids.iter().any(|id| id == ToolType::AskUser.name()));
+
+        assert!(
+            !ids(false)
+                .iter()
+                .any(|id| id == ToolType::ProposePlan.name()),
+            "plain web chat has no plan to propose"
+        );
     }
 
     /// Capability gates are AND, not OR: a tool nobody configured stays out

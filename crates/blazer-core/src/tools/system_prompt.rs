@@ -88,9 +88,13 @@ fn should_expose_in_prompt(
         // Update BOTH lists together when the web toolset changes.
         //
         // Deep Research turns (manifest `runtime.research: true`) additionally
-        // admit the plan tools — the research plan IS a plan file, and its
-        // approval gate runs on plan_write/plan_edit. Mirrored in
-        // host_capabilities.rs `available_host_tools_json` (research_turn).
+        // admit the plan tools — the research plan IS a plan file — and
+        // `propose_plan`, the gate that puts it in front of the user. The gate
+        // used to be `ask_user`, which is why it needed no entry of its own;
+        // handing a plan to a tool that means "ask the human something" got the
+        // model writing the plan's sub-questions as questions for the user and
+        // narrating an approval nobody gave. Mirrored in host_capabilities.rs
+        // `available_host_tools_json` (research_turn).
         if research_turn {
             return matches!(
                 tool,
@@ -130,6 +134,7 @@ fn should_expose_in_prompt(
                     | ToolType::PlanRead
                     | ToolType::PlanWrite
                     | ToolType::PlanEdit
+                    | ToolType::ProposePlan
             );
         }
 
@@ -835,6 +840,50 @@ mod tests {
         let plain = prompt_tools_from_host_manifest(Some(plain_manifest));
         assert!(!plain.contains(&ToolType::PlanWrite), "{plain:?}");
         assert!(plain.contains(&ToolType::WebSearch), "{plain:?}");
+    }
+
+    /// Mirror of host_capabilities.rs `research_turns_are_handed_the_plan_gate`.
+    ///
+    /// The methodology prompt tells a research run to call `propose_plan` and
+    /// wait for the verdict. A run that is told to call a tool the prompt
+    /// filter strips stalls at a gate it cannot open: the parser allowlist
+    /// drops the call, nothing asks the user, and the network stays shut.
+    #[test]
+    fn a_research_turn_is_handed_the_plan_gate() {
+        assert!(should_expose_in_prompt(
+            &ToolType::ProposePlan,
+            Some("web"),
+            Some(PromptWorkload::Chat),
+            true
+        ));
+        // Nothing else has a plan to propose.
+        assert!(!should_expose_in_prompt(
+            &ToolType::ProposePlan,
+            Some("web"),
+            Some(PromptWorkload::Chat),
+            false
+        ));
+
+        let research_manifest = r#"{
+            "runtime": { "surface": "web", "workload": "chat", "research": true },
+            "tools": { "available": [
+                {"id": "propose_plan"}, {"id": "plan_write"}, {"id": "ask_user"}
+            ] }
+        }"#;
+        let tools = prompt_tools_from_host_manifest(Some(research_manifest));
+        assert!(tools.contains(&ToolType::ProposePlan), "{tools:?}");
+        // ask_user stays: a genuine clarification is still its job. What it no
+        // longer does is approve anything.
+        assert!(tools.contains(&ToolType::AskUser), "{tools:?}");
+
+        // End to end: passing the filter is not the same as being written into
+        // the block the model reads. Only text mode renders the prose list;
+        // native mode carries the schemas over the provider's own API.
+        let rendered = build_tool_definitions(None, &tools);
+        assert!(
+            rendered.contains("propose_plan"),
+            "the tool block handed to a research turn never names the gate"
+        );
     }
 
     #[test]

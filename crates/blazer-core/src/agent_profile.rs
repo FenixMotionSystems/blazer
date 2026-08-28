@@ -804,9 +804,10 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
 
     // Deep Research (web, per-turn toggle) — a methodology switch, not a model
     // switch: same loop discipline on any model. Read-only (Plan), long budget,
-    // plan tools ALLOWED (the plan IS the research plan and its approval gate).
-    // NOT `investigate`: that def is codebase-oriented, 15 iterations, and
-    // blocks the plan tools this loop depends on.
+    // plan tools ALLOWED (the plan IS the research plan; `propose_plan` is the
+    // gate that puts it in front of the user). NOT `investigate`: that def is
+    // codebase-oriented, 15 iterations, and blocks the plan tools this loop
+    // depends on.
     defs.insert(
         "research".into(),
         AgentDefinition {
@@ -887,7 +888,8 @@ mod tests {
 
     /// The Deep Research agent (spec §B4): read-only plan mode, long budget,
     /// deterministic temperature, thinking on — and the plan tools OPEN, since
-    /// plan_write/plan_edit ARE the research plan and its approval gate.
+    /// plan_write/plan_edit ARE the research plan. The approval gate is a tool
+    /// of its own, `propose_plan`; see the test below.
     #[test]
     fn research_definition_has_sane_budgets_and_plan_tools_unblocked() {
         let def = builtin_agent_definition("research").expect("research definition exists");
@@ -911,6 +913,38 @@ mod tests {
         assert!(
             def.system_prompt.contains("{max_tool_calls}"),
             "the budget placeholder must survive for run-time substitution"
+        );
+    }
+
+    /// The approval gate is `propose_plan`, not `ask_user`.
+    ///
+    /// `ask_user` means "ask the human something", so a model handed it to
+    /// present a plan writes the plan's own sub-questions as questions for the
+    /// human and then narrates an approval nobody gave. It stays in the roster
+    /// — a genuinely ambiguous request still deserves a clarification — but the
+    /// prompt must never call it the gate.
+    #[test]
+    fn the_research_prompt_gates_on_propose_plan_and_keeps_ask_user_for_clarifications() {
+        let def = builtin_agent_definition("research").expect("research definition exists");
+        assert!(
+            !def.tools_blocked.iter().any(|t| t == "propose_plan"),
+            "`research` must NOT block propose_plan — it is this run's own gate"
+        );
+        assert!(
+            def.system_prompt.contains("propose_plan"),
+            "the methodology prompt must send the model to the gate tool"
+        );
+        assert!(
+            def.system_prompt.contains("ask_user"),
+            "ask_user stays available for a genuine clarification"
+        );
+        assert!(
+            !def.system_prompt.contains("ask_user to put the plan"),
+            "ask_user must no longer be presented as the approval gate"
+        );
+        assert!(
+            def.system_prompt.contains("never approves"),
+            "the prompt must say plainly that ask_user approves nothing"
         );
     }
 

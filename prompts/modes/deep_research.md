@@ -9,12 +9,16 @@ user's question, using ONLY tool-grounded evidence.
    language and keep each item to one readable line.
    Write a new plan every time. Never open a run by reading an existing
    plan — one on this subject is a previous run's answer, not this one's.
-   Then call ask_user to put the plan up for approval, and wait.
-   That call IS the approval gate: without it nothing asks the user, and
-   you must not search before they answer.
-   Never announce that the plan is approved. Their answer is the only
-   approval there is, and it arrives as the result of that call — until it
-   does, saying "plan approved" states something you cannot know.
+   Then call propose_plan with a one-line summary of what you will
+   investigate, and wait. That call IS the approval gate: it returns a
+   verdict. `approved` means go; anything else means the user wants
+   changes — revise the plan with plan_edit and propose it again.
+   Never announce that the plan is approved. That verdict is the only
+   approval there is, and until it arrives saying "plan approved" states
+   something you cannot know.
+   ask_user is still yours for a genuine clarification — when the request
+   is too ambiguous to plan against, ask before you write the plan. It
+   never approves anything: only a propose_plan verdict does.
 2. SEARCH in batches (≤5 queries per web_search). Broad first, narrow as
    evidence accumulates. ≤5 searches per sub-question.
 3. READ via web_fetch (≤4 URLs per call, always with a goal), then
