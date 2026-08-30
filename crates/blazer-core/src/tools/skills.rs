@@ -270,6 +270,7 @@ pub async fn skill_read_with_options(
                 "version": SWARM_COORDINATOR_SKILL_VERSION,
                 "body": swarm_coordinator_skill_body(),
                 "files": Vec::<String>::new(),
+                "files_truncated": 0,
                 "location": BUILTIN_SKILL_LOCATION,
             })
             .to_string());
@@ -279,6 +280,7 @@ pub async fn skill_read_with_options(
                 "skill": name,
                 "body": customize_blazer_skill_body(),
                 "files": Vec::<String>::new(),
+                "files_truncated": 0,
                 "location": BUILTIN_SKILL_LOCATION,
             })
             .to_string());
@@ -286,17 +288,113 @@ pub async fn skill_read_with_options(
         anyhow::bail!("skill '{name}' not found");
     };
     let body = std::fs::read_to_string(dir.join("SKILL.md"))?;
-    let mut files: Vec<String> = std::fs::read_dir(&dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| e.file_name().into_string().ok())
-        .filter(|f| f != "SKILL.md" && f != "stats.json")
-        .collect();
-    files.sort();
+    let (files, files_truncated) = skill_files_in(&dir);
     // NOTE: this body is agent/teacher-authored → the caller injects it as
     // untrusted `user` content, never system.
-    Ok(serde_json::json!({ "skill": name, "body": body, "files": files }).to_string())
+    //
+    // `location` travels for disk skills too, not just built-ins: the paths in
+    // `files` are relative, and a relative path with nothing to resolve it
+    // against is a path the model has to guess.
+    Ok(serde_json::json!({
+        "skill": name,
+        "body": body,
+        "files": files,
+        "files_truncated": files_truncated,
+        "location": dir.join("SKILL.md").to_string_lossy(),
+    })
+    .to_string())
+}
+
+/// How many of a skill's files to name. A skill that ships a hundred worked
+/// examples is answering a different question than "what can I read next", and
+/// naming every one of them costs more context than it returns.
+const SKILL_FILE_LIST_MAX: usize = 120;
+
+/// Every file a skill ships, as paths relative to the skill dir, plus how many
+/// were left out.
+///
+/// Recursive, because a skill is a tree. The one-level listing this replaced
+/// showed the model the word `references` and stopped there, so a `SKILL.md`
+/// telling it to consult `references/type-flowchart.md` was naming something it
+/// had no way to reach — the instruction and the means to follow it lived one
+/// directory apart.
+///
+/// The count of what was dropped travels with the list because a model that
+/// cannot see a file concludes the file is not there.
+/// The budget is spent round-robin across directories, not on the first
+/// `SKILL_FILE_LIST_MAX` paths in sorted order.
+///
+/// Sorted order is alphabetical order, and alphabetical order is not
+/// importance order. Measured against the real `diagram-design` skill — 155
+/// files in `assets/`, 53 in `references/`, 3 in `scripts/` — a flat cut kept
+/// 120 worked examples and **none** of the reference files the skill routes
+/// to. That is this function's own bug, one level down: the model would see a
+/// long list, conclude it had seen the tree, and never learn `references/`
+/// had anything in it.
+///
+/// One file per directory per pass means every directory is represented before
+/// any directory is exhausted.
+fn skill_files_in(dir: &Path) -> (Vec<String>, usize) {
+    let mut found = Vec::new();
+    collect_skill_files(dir, dir, &mut found);
+    let total = found.len();
+
+    let mut by_dir: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for path in found {
+        let parent = path.rsplit_once('/').map(|(dir, _)| dir.to_string());
+        by_dir.entry(parent.unwrap_or_default()).or_default().push(path);
+    }
+    for paths in by_dir.values_mut() {
+        paths.sort();
+    }
+
+    let mut queues: Vec<std::vec::IntoIter<String>> =
+        by_dir.into_values().map(|paths| paths.into_iter()).collect();
+    let mut picked = Vec::new();
+    while picked.len() < SKILL_FILE_LIST_MAX {
+        let before = picked.len();
+        for queue in queues.iter_mut() {
+            if picked.len() >= SKILL_FILE_LIST_MAX {
+                break;
+            }
+            if let Some(path) = queue.next() {
+                picked.push(path);
+            }
+        }
+        // A full pass that added nothing means every directory is drained.
+        if picked.len() == before {
+            break;
+        }
+    }
+    picked.sort();
+    let dropped = total.saturating_sub(picked.len());
+    (picked, dropped)
+}
+
+fn collect_skill_files(root: &Path, dir: &Path, found: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        // Dotfiles are a skill's plumbing (`.git`, `.DS_Store`); `stats.json`
+        // is ours, not the skill's.
+        if name.starts_with('.') || name == "stats.json" {
+            continue;
+        }
+        if path.is_dir() {
+            collect_skill_files(root, &path, found);
+        } else if let Ok(relative) = path.strip_prefix(root) {
+            // Only the ROOT SKILL.md is the body already being returned; a
+            // nested one is a sub-skill's, and worth naming.
+            if relative != Path::new("SKILL.md") {
+                found.push(relative.to_string_lossy().replace('\\', "/"));
+            }
+        }
+    }
 }
 
 /// Description must stay a one-liner — don't let it balloon into an essay.
@@ -1412,6 +1510,125 @@ mod tests {
         assert!(!prompt.contains("Claude version."));
     }
 
+    /// A skill like diagram-design is a TREE, not a file: SKILL.md routes, and
+    /// the work happens in `references/type-*.md`. A one-level listing showed
+    /// the model the word "references" and nothing else, so instructions that
+    /// said "consult references/type-flowchart.md" pointed at something it had
+    /// no way to open.
+    #[tokio::test]
+    async fn skill_read_lists_the_whole_tree_and_says_where_it_lives() {
+        let _home = blazer_home_guard();
+        let claude = tempdir().unwrap();
+        write_claude_skill(claude.path(), "diagrams", "Editorial diagrams.", "ROUTER");
+        let root = claude.path().join("skills/diagrams");
+        std::fs::create_dir_all(root.join("references")).unwrap();
+        std::fs::create_dir_all(root.join("assets/examples")).unwrap();
+        std::fs::write(root.join("references/type-flowchart.md"), "flow").unwrap();
+        std::fs::write(root.join("references/style-guide.md"), "style").unwrap();
+        std::fs::write(root.join("assets/examples/one.html"), "<svg/>").unwrap();
+        let prev = set_claude_config_dir(claude.path());
+        let manifest = serde_json::json!({ "memory": {} }).to_string();
+
+        let out = skill_read(&serde_json::json!({"name": "diagrams"}), Some(&manifest))
+            .await
+            .unwrap();
+        restore_claude_config_dir(prev);
+        let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+
+        let files: Vec<&str> = json["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect();
+        assert!(files.contains(&"references/type-flowchart.md"), "{files:?}");
+        assert!(files.contains(&"references/style-guide.md"), "{files:?}");
+        assert!(files.contains(&"assets/examples/one.html"), "{files:?}");
+        assert!(
+            !files.iter().any(|f| *f == "references"),
+            "a bare directory name tells the model nothing: {files:?}"
+        );
+
+        // Relative paths are only useful with something to resolve them
+        // against. Built-ins already answered with a location; disk skills
+        // dropped it, so the model had to guess where the tree was.
+        assert_eq!(
+            json["location"].as_str().unwrap(),
+            root.join("SKILL.md").to_string_lossy()
+        );
+    }
+
+    /// The real shape of `diagram-design`: a big pile of worked examples, a
+    /// smaller set of reference files, a couple of scripts. The reference
+    /// files are the ones SKILL.md routes to, and they sort last.
+    #[tokio::test]
+    async fn a_crowded_directory_does_not_starve_the_others() {
+        let _home = blazer_home_guard();
+        let claude = tempdir().unwrap();
+        write_claude_skill(claude.path(), "diagrams", "Editorial diagrams.", "ROUTER");
+        let root = claude.path().join("skills/diagrams");
+        for (sub, count) in [("assets", 155usize), ("references", 53), ("scripts", 3)] {
+            std::fs::create_dir_all(root.join(sub)).unwrap();
+            for n in 0..count {
+                std::fs::write(root.join(sub).join(format!("f{n:04}.md")), "x").unwrap();
+            }
+        }
+        let prev = set_claude_config_dir(claude.path());
+        let manifest = serde_json::json!({ "memory": {} }).to_string();
+
+        let out = skill_read(&serde_json::json!({"name": "diagrams"}), Some(&manifest))
+            .await
+            .unwrap();
+        restore_claude_config_dir(prev);
+        let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let files: Vec<&str> = json["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect();
+
+        let counted = |prefix: &str| files.iter().filter(|f| f.starts_with(prefix)).count();
+        assert_eq!(files.len(), SKILL_FILE_LIST_MAX);
+        assert!(
+            counted("references/") >= 40,
+            "alphabetical order is not importance order: a flat cut spends the \
+             whole budget on assets/ and shows none of the files SKILL.md \
+             actually routes to. Got {} references.",
+            counted("references/")
+        );
+        assert_eq!(counted("scripts/"), 3, "a tiny directory fits entirely");
+        assert!(counted("assets/") > 0, "the crowded one is not starved either");
+    }
+
+    #[tokio::test]
+    async fn a_huge_skill_tree_is_capped_and_says_so() {
+        let _home = blazer_home_guard();
+        let claude = tempdir().unwrap();
+        write_claude_skill(claude.path(), "big", "Many files.", "BODY");
+        let examples = claude.path().join("skills/big/assets");
+        std::fs::create_dir_all(&examples).unwrap();
+        for n in 0..(SKILL_FILE_LIST_MAX + 50) {
+            std::fs::write(examples.join(format!("e{n:04}.html")), "x").unwrap();
+        }
+        let prev = set_claude_config_dir(claude.path());
+        let manifest = serde_json::json!({ "memory": {} }).to_string();
+
+        let out = skill_read(&serde_json::json!({"name": "big"}), Some(&manifest))
+            .await
+            .unwrap();
+        restore_claude_config_dir(prev);
+        let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+
+        let files = json["files"].as_array().unwrap();
+        assert_eq!(files.len(), SKILL_FILE_LIST_MAX);
+        assert!(
+            json["files_truncated"].as_u64().unwrap() >= 50,
+            "the model must know the listing is partial, or it will conclude a \
+             file it cannot see does not exist"
+        );
+    }
+
     #[tokio::test]
     async fn skill_read_falls_back_to_claude_skills_and_never_writes_there() {
         let _home = blazer_home_guard(); // empty blazer tree + env serialization
@@ -1561,7 +1778,13 @@ mod tests {
             .unwrap();
         let json: serde_json::Value = serde_json::from_str(&out).unwrap();
         assert!(json["body"].as_str().unwrap().contains("USER DISK BODY"));
-        // Disk reads carry no built-in location marker.
-        assert!(json.get("location").is_none());
+        // A disk read must never report itself as built-in. This used to be
+        // asserted as "there is no location at all", which held only because
+        // disk skills carried none — a proxy for the real claim, not the claim.
+        // Now that every read says where it came from, the claim can be made
+        // directly.
+        let location = json["location"].as_str().expect("a disk skill says where it lives");
+        assert_ne!(location, BUILTIN_SKILL_LOCATION);
+        assert!(location.ends_with("SKILL.md"), "{location}");
     }
 }
