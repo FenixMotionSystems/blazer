@@ -567,16 +567,41 @@ function mapWireMessages(messages: WireChatMessage[]): ChatMessage[] {
     }));
 }
 
-export function sendSocketMessage(payload: Record<string, unknown>): void {
-  if (!_socket || _socket.readyState !== WebSocket.OPEN) {
-    console.warn('[blazer:ws] blocked send because WebSocket is not open:', payload.type);
+/** Send a control frame.
+ *
+ *  `queue: true` marks the frame as something the USER asked for (an answer, an
+ *  approval, a steer): those go to the outbox when the socket is down and are
+ *  flushed on reconnect. Everything else stays best-effort — replaying a stale
+ *  `load_session` or `list_sessions` after a reconnect is noise at best
+ *  (`onopen` re-requests both) and wrong at worst. What no frame may do any
+ *  more is fail in silence: a closed socket found here is news, so it kicks the
+ *  reconnect instead of waiting for the next scheduled attempt. */
+export function sendSocketMessage(
+  payload: Record<string, unknown>,
+  opts: { queue?: boolean; messageId?: string | null } = {},
+): void {
+  if (opts.queue) {
+    const entry: OutboxEntry = {
+      payload,
+      messageId: opts.messageId ?? null,
+      scope: 'control',
+      sessionId: null,
+      queuedAt: Date.now(),
+    };
+    if (deliver(entry)) sendHeartbeat();
+    else enqueue(entry);
     return;
   }
-  _socket.send(JSON.stringify(payload));
+  if (rawSend(payload)) return;
+  console.warn('[blazer:ws] blocked send because WebSocket is not open:', payload.type);
+  ensureConnection();
 }
 
 export function sendRuntimeContext(content: string): void {
   if (!app.activeChatId || !content.trim()) return;
+  // Not queued on purpose: this is ambient state (what the canvas looks like
+  // right now), and a snapshot replayed after a reconnect describes a canvas
+  // that has moved on.
   sendSocketMessage({
     type: 'runtime_context',
     session_id: app.activeChatId,
@@ -594,13 +619,14 @@ export function cancelCoderJob(sessionId: string): void {
 /** Send a clarification/pointer to a running job without stopping it. */
 export function steerCoderJob(sessionId: string, text: string): void {
   if (!text.trim()) return;
-  sendSocketMessage({ type: 'steer_coder_job', session_id: sessionId, text });
+  // The user typed this — queue it rather than lose it to a dead socket.
+  sendSocketMessage({ type: 'steer_coder_job', session_id: sessionId, text }, { queue: true });
 }
 
 /** Answer a question the agent asked (AskUserQuestion). */
 export function answerCoderQuestion(sessionId: string, answer: string): void {
   if (!answer.trim()) return;
-  sendSocketMessage({ type: 'answer_coder_question', session_id: sessionId, answer });
+  sendSocketMessage({ type: 'answer_coder_question', session_id: sessionId, answer }, { queue: true });
 }
 
 /** Answer the research plan gate (Aceptar/Rechazar) over the ask channel. */
@@ -618,12 +644,14 @@ export function answerResearchGate(answer: string): void {
   const trimmed = answer.trim();
   if (!trimmed) return;
   answeredGates.add(card.askId);
+  // `answeredGates` above already burned this ask, so a dropped frame would
+  // leave the run waiting for an answer the user can no longer give: queue it.
   sendSocketMessage({
     type: 'answer_user_question',
     session_id: app.activeChatId ?? '',
     id: card.askId,
     answer: trimmed,
-  });
+  }, { queue: true });
 }
 
 export function requestSessionList(): void {
@@ -775,43 +803,440 @@ async function maybeGenerateSessionMetadata(sessionId: string | null): Promise<v
 // Used to drop chunks if user switches chat during streaming
 let _generatingSessionId: string | null = null;
 
+// ── Socket liveness: heartbeat, reconnect, outbox ─────────────────────────
+//
+// What this used to be: one WebSocket opened on mount, an `onclose` that just
+// nulled the reference, no heartbeat at all, and a `sendChatMessage` that
+// answered "socket not open" by painting the user's message into the transcript
+// and returning — the comment there even claimed it flagged an error, and it
+// flagged nothing. So a proxy/NAT idle timeout killed the connection while the
+// user was reading a reply, nobody noticed, and the next message he sent looked
+// delivered, produced no answer ever, and was gone after a reload. Three rules
+// come out of that, and everything below exists to keep them:
+//   1. a dead socket is found by the heartbeat, not by the user at send time;
+//   2. an unexpected close reconnects on its own, with backoff;
+//   3. content the user authored is NEVER dropped without telling him.
+
+/** The browser cannot send WebSocket ping FRAMES from JS, so liveness rides on
+ *  the protocol's own pair — `ClientMessage::Ping` → `ServerMessage::Pong`,
+ *  which blazer-server already answers (protocol.rs + handle_client_message).
+ *  25s keeps traffic under the usual 30/60s idle reap of proxies and NAT
+ *  tables, which is the timeout that was killing us. */
+const HEARTBEAT_MS = 25_000;
+/** A ping with no answer inside this window means the socket is half-open: OPEN
+ *  as far as readyState knows, dead on the wire. The classic case is a phone
+ *  that slept and woke up behind a new NAT mapping. */
+const PONG_TIMEOUT_MS = 10_000;
+const RECONNECT_MIN_MS = 500;
+const RECONNECT_MAX_MS = 15_000;
+/** How long a queued frame may wait for a socket before we stop hoping and mark
+ *  its bubble failed. Long enough for any normal reconnect, short enough that
+ *  the user is not left watching the dots forever. */
+const OUTBOX_TTL_MS = 30_000;
+
+type OutboxScope = 'chat' | 'builder' | 'control';
+
+type OutboxEntry = {
+  /** The frame to put on the wire, already built. */
+  payload: Record<string, unknown>;
+  /** Id of the optimistic bubble this frame belongs to, so the bubble can be
+   *  marked failed if the frame never goes out. null for control frames. */
+  messageId: string | null;
+  scope: OutboxScope;
+  /** Session the bubble lives in. null is legal: a brand-new chat has no id
+   *  until the server gives it one. */
+  sessionId: string | null;
+  /** True when this frame is the one that turned the generating flag on, so
+   *  only it turns it back off if delivery fails. An injection into a turn that
+   *  is genuinely running must not clear it. */
+  ownsGenerating?: boolean;
+  queuedAt: number;
+};
+
+/** Frames that could not be sent yet, in order. */
+let _outbox: OutboxEntry[] = [];
+/** Frames already written to the socket but not yet proven to have ARRIVED.
+ *  `send()` on a half-open socket succeeds locally and the bytes evaporate into
+ *  a NAT table that forgot us — "it went out" is not "it got there". The proof
+ *  is a pong for a ping sent AFTER the frame: TCP is ordered, so if the ping
+ *  made it, the frame ahead of it did too. Until that proof arrives the entry
+ *  stays here, and it goes back on the outbox if the socket turns out dead.
+ *  This is at-least-once: if the pong is lost but the frame did arrive, the
+ *  message is delivered twice. A visible duplicate beats an invisible loss, and
+ *  since a ping follows every user frame the window is one round trip. */
+let _unacked: Array<OutboxEntry & { sentAt: number }> = [];
+/** When the oldest still-unanswered ping went out. A pong confirms everything
+ *  written before this instant, and nothing written after it. */
+let _pingSentAt = 0;
+let _outboxTimer: ReturnType<typeof setTimeout> | null = null;
+/** True only while the user asked to be disconnected. It is the one thing that
+ *  stops the reconnect ladder — `disconnectWs` owns it. */
+let _userDisconnected = false;
+let _reconnectAttempts = 0;
+let _reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let _heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+let _pongTimer: ReturnType<typeof setTimeout> | null = null;
+let _lifecycleBound = false;
+
+function socketIsOpen(): boolean {
+  return _socket?.readyState === WebSocket.OPEN;
+}
+
+/** The one place that writes to the socket. Returns false instead of throwing:
+ *  `send()` raises on a CONNECTING socket, and an exception escaping into a
+ *  click handler is exactly what "nothing happened" looks like from outside. */
+function rawSend(payload: Record<string, unknown>): boolean {
+  if (!socketIsOpen()) return false;
+  try {
+    _socket!.send(JSON.stringify(payload));
+    return true;
+  } catch (error) {
+    console.warn('[blazer:ws] send failed', error);
+    return false;
+  }
+}
+
+function undeliveredNotice(reason: 'dropped' | 'cancelled'): string {
+  if (app.locale === 'en') {
+    return reason === 'cancelled'
+      ? 'Cancelled before it reached the server — never sent.'
+      : 'Could not be delivered: the connection to the server dropped. Send it again.';
+  }
+  return reason === 'cancelled'
+    ? 'Cancelado antes de llegar al servidor: no se envió.'
+    : 'No se pudo entregar: se perdió la conexión con el servidor. Vuelve a enviarlo.';
+}
+
+/** Stamp the visible failure on the bubble. `errorText` is what MessageList
+ *  already renders as a red error block, on user rows too — so the transcript
+ *  can say "this never left" without any component change. */
+function markMessageFailed(messageId: string | null, reason: 'dropped' | 'cancelled'): void {
+  if (!messageId) return;
+  const notice = undeliveredNotice(reason);
+  // app.messages and app.chatMessages[id] hold separate clones of the same
+  // message; both have to learn about it or a chat switch would hide the mark.
+  const buckets: ChatMessage[][] = [app.messages, ws.builderMessages, ...Object.values(app.chatMessages)];
+  for (const bucket of buckets) {
+    const found = bucket.find((entry) => entry.id === messageId);
+    if (found) {
+      found.errorText = notice;
+      found.done = true;
+    }
+  }
+}
+
+/** Write a user frame and hold on to it until the server proves it arrived. */
+function deliver(entry: OutboxEntry): boolean {
+  if (!rawSend(entry.payload)) return false;
+  _unacked.push({ ...entry, sentAt: Date.now() });
+  return true;
+}
+
+/** A pong just landed: everything written before that ping went out is on the
+ *  server. Anything written after it still has to wait for the next probe. */
+function confirmDelivered(): void {
+  if (_unacked.length === 0) return;
+  _unacked = _unacked.filter((entry) => entry.sentAt > _pingSentAt);
+}
+
+/** The socket died with frames still unproven — put them back at the FRONT of
+ *  the outbox, since they were written before anything queued behind them. */
+function requeueUnacked(): void {
+  if (_unacked.length === 0) return;
+  const recovered = _unacked.map(({ sentAt: _sentAt, ...entry }) => entry);
+  _unacked = [];
+  _outbox = [...recovered, ..._outbox];
+  armOutboxTimer();
+}
+
+function clearOutboxTimer(): void {
+  if (_outboxTimer !== null) {
+    clearTimeout(_outboxTimer);
+    _outboxTimer = null;
+  }
+}
+
+function armOutboxTimer(): void {
+  if (_outboxTimer !== null || _outbox.length === 0) return;
+  const wait = Math.max(0, OUTBOX_TTL_MS - (Date.now() - _outbox[0].queuedAt));
+  _outboxTimer = setTimeout(() => {
+    _outboxTimer = null;
+    // The outbox fails as a block: its entries are causally linked (a turn plus
+    // whatever was injected into it), and half a conversation arriving is worse
+    // than none.
+    failOutbox('dropped');
+  }, wait);
+}
+
+function failOutbox(reason: 'dropped' | 'cancelled', scope?: OutboxScope): void {
+  if (_outbox.length === 0) return;
+  const dropped = scope ? _outbox.filter((entry) => entry.scope === scope) : _outbox;
+  _outbox = scope ? _outbox.filter((entry) => entry.scope !== scope) : [];
+  if (_outbox.length === 0) clearOutboxTimer();
+
+  for (const entry of dropped) {
+    markMessageFailed(entry.messageId, reason);
+    if (!entry.ownsGenerating) {
+      if (entry.scope === 'control') {
+        console.warn('[blazer:ws] giving up on queued frame:', entry.payload.type);
+      }
+      continue;
+    }
+    if (entry.scope === 'builder') {
+      ws.builderGenerating = false;
+    } else if (app.activeChatId === entry.sessionId || _generatingSessionId === entry.sessionId) {
+      // Only clear the spinner if it is still this turn's. The user may have
+      // switched to another chat that really is generating.
+      app.isGenerating = false;
+      ws.pendingDeepResearch = false;
+    }
+    if (_generatingSessionId === entry.sessionId) _generatingSessionId = null;
+  }
+}
+
+function flushOutbox(): void {
+  if (!socketIsOpen() || _outbox.length === 0) return;
+  const pending = _outbox;
+  _outbox = [];
+  for (let index = 0; index < pending.length; index += 1) {
+    if (!deliver(pending[index])) {
+      // Died mid-flush: keep what is left, in order, for the next open.
+      _outbox = pending.slice(index);
+      return;
+    }
+  }
+  clearOutboxTimer();
+  sendHeartbeat();
+}
+
+function enqueue(entry: OutboxEntry): void {
+  _outbox.push(entry);
+  armOutboxTimer();
+  ensureConnection();
+  flushOutbox();
+}
+
+/** Send a frame the user authored.
+ *
+ *  Queue-and-flush, not mark-and-retry: the failure this fixes is transient and
+ *  self-healing (a reaped idle socket is back within a second or two), so the
+ *  app repairs it instead of handing the user a button for something it can do
+ *  itself. But a queue that never drains is the same lie in slow motion, so an
+ *  entry that is still stuck after OUTBOX_TTL_MS gets its bubble visibly marked
+ *  failed and the generating state cleared. What never happens again is the old
+ *  behaviour: painted into the transcript, dropped on the floor, no trace. */
+function sendUserFrame(entry: Omit<OutboxEntry, 'queuedAt'>): void {
+  if (deliver({ ...entry, queuedAt: Date.now() })) {
+    // Ask for the proof of arrival right away: this is what shrinks the
+    // "written into a black hole" window from a heartbeat period to one round
+    // trip, and it is the whole reason a half-open socket cannot eat a message.
+    sendHeartbeat();
+    return;
+  }
+  if (!isServerConnectionMode(conn.config)) {
+    // No socket exists in this mode and none is coming — say so at once
+    // instead of queueing for a connection that will never open.
+    markMessageFailed(entry.messageId, 'dropped');
+    if (entry.ownsGenerating) {
+      if (entry.scope === 'builder') ws.builderGenerating = false;
+      else app.isGenerating = false;
+    }
+    return;
+  }
+  enqueue({ ...entry, queuedAt: Date.now() });
+}
+
+function clearPongDeadline(): void {
+  if (_pongTimer !== null) {
+    clearTimeout(_pongTimer);
+    _pongTimer = null;
+  }
+}
+
+function stopHeartbeat(): void {
+  if (_heartbeatTimer !== null) {
+    clearInterval(_heartbeatTimer);
+    _heartbeatTimer = null;
+  }
+  clearPongDeadline();
+}
+
+function startHeartbeat(): void {
+  stopHeartbeat();
+  _heartbeatTimer = setInterval(sendHeartbeat, HEARTBEAT_MS);
+}
+
+function sendHeartbeat(): void {
+  // A probe already in flight is not renewed: its pong answers the OLDER ping,
+  // so moving _pingSentAt forward would confirm frames that ping never covered.
+  if (!socketIsOpen() || _pongTimer !== null) return;
+  if (!rawSend({ type: 'ping' })) return;
+  _pingSentAt = Date.now();
+  _pongTimer = setTimeout(() => {
+    _pongTimer = null;
+    // No answer in time. `close()` on a half-open socket can sit there for the
+    // whole TCP timeout before onclose fires, so abandon the reference now and
+    // start the ladder on our own clock — the stale handlers see that `_socket`
+    // has moved on and stay quiet.
+    console.warn('[blazer:ws] heartbeat timed out — recycling the socket');
+    const dead = _socket;
+    _socket = null;
+    stopHeartbeat();
+    try { dead?.close(); } catch { /* already gone */ }
+    ws.status = 'closed';
+    requeueUnacked();
+    scheduleReconnect();
+  }, PONG_TIMEOUT_MS);
+}
+
+function clearReconnectTimer(): void {
+  if (_reconnectTimer !== null) {
+    clearTimeout(_reconnectTimer);
+    _reconnectTimer = null;
+  }
+}
+
+function scheduleReconnect(): void {
+  if (_userDisconnected || !isServerConnectionMode(conn.config)) return;
+  if (_reconnectTimer !== null || socketIsOpen()) return;
+  const step = Math.min(RECONNECT_MAX_MS, RECONNECT_MIN_MS * 2 ** _reconnectAttempts);
+  _reconnectAttempts += 1;
+  // Jitter, so several tabs waking from the same suspend don't knock on the
+  // server in lockstep.
+  const delay = Math.round(step * (0.7 + Math.random() * 0.6));
+  _reconnectTimer = setTimeout(() => {
+    _reconnectTimer = null;
+    connectWs();
+  }, delay);
+}
+
+/** Have a socket now, skipping whatever backoff is pending. */
+function ensureConnection(): void {
+  if (_userDisconnected || !isServerConnectionMode(conn.config)) return;
+  if (socketIsOpen() || _socket?.readyState === WebSocket.CONNECTING) return;
+  clearReconnectTimer();
+  connectWs();
+}
+
+/** The tab or the network came back. A socket that still reads OPEN after a
+ *  suspend is not to be trusted, so probe it instead of assuming. */
+function revalidateConnection(): void {
+  if (_userDisconnected || !isServerConnectionMode(conn.config)) return;
+  _reconnectAttempts = 0;
+  if (socketIsOpen()) {
+    sendHeartbeat();
+    return;
+  }
+  ensureConnection();
+}
+
+/** Bound once, lazily, so this module stays importable under SSR. */
+function bindNetworkLifecycle(): void {
+  if (_lifecycleBound || typeof window === 'undefined' || typeof document === 'undefined') return;
+  _lifecycleBound = true;
+  // The phone-that-slept case: timers were frozen, the socket was reaped by a
+  // NAT table that forgot us, and without this nothing would notice until the
+  // user tried to send.
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') revalidateConnection();
+  });
+  window.addEventListener('online', revalidateConnection);
+}
+
 export function connectWs(): void {
   if (!isServerConnectionMode(conn.config)) {
     disconnectWs();
     return;
   }
+  // An explicit connect overrides an earlier deliberate disconnect and cancels
+  // any pending backoff — this IS the attempt.
+  _userDisconnected = false;
+  clearReconnectTimer();
+  bindNetworkLifecycle();
   if (_socket?.readyState === WebSocket.OPEN || _socket?.readyState === WebSocket.CONNECTING) return;
 
   const url = serverWebSocketUrl(effectiveServerUrl());
 
   ws.status = 'connecting';
-  _socket = new WebSocket(url);
+  // Captured, so every handler can check it is still the socket the store owns
+  // before touching shared state — a recycled zombie must not clobber its
+  // replacement.
+  const socket = new WebSocket(url);
+  _socket = socket;
 
-  _socket.onopen  = () => {
+  socket.onopen  = () => {
+    if (_socket !== socket) return;
     ws.status = 'connected';
-    _pendingInitialSessionLoad = true;
+    _reconnectAttempts = 0;
+    startHeartbeat();
+    // Reloading the open session is how a reply that finished while we were
+    // disconnected gets back on screen. Skipped while something is queued:
+    // hydrateServerChatSession REPLACES app.messages with the server's copy,
+    // which would wipe the optimistic bubble we are about to deliver.
+    _pendingInitialSessionLoad = _outbox.length === 0;
     requestSessionList();
     fetchCoderJobs();
+    flushOutbox();
   };
-  _socket.onclose = () => { ws.status = 'closed'; _socket = null; };
-  _socket.onerror = (ev) => { console.error('[blazer:ws] error', ev); ws.status = 'error'; };
-  _socket.onmessage = (ev: MessageEvent) => {
+  socket.onclose = () => {
+    if (_socket !== socket) return;
+    _socket = null;
+    stopHeartbeat();
+    if (_userDisconnected) {
+      ws.status = 'idle';
+      return;
+    }
+    // This used to be the end of the road: nulling the socket and nothing else,
+    // so an idle-timeout close stayed closed until the user reloaded the page.
+    ws.status = 'closed';
+    requeueUnacked();
+    scheduleReconnect();
+  };
+  socket.onerror = (ev) => {
+    if (_socket !== socket) return;
+    console.error('[blazer:ws] error', ev);
+    ws.status = 'error';
+    // onclose always follows onerror, and the reconnect is armed there so the
+    // two paths cannot both climb the ladder.
+  };
+  socket.onmessage = (ev: MessageEvent) => {
+    if (_socket !== socket) return;
+    // Any frame proves the pipe is alive, not just the pong.
+    clearPongDeadline();
     try { handleMessage(JSON.parse(ev.data as string) as Record<string, unknown>); }
     catch { /* ignore malformed messages */ }
   };
 }
 
 export function disconnectWs(): void {
-  _socket?.close();
+  // Deliberate: the one path that must not come back on its own.
+  _userDisconnected = true;
+  clearReconnectTimer();
+  stopHeartbeat();
+  _reconnectAttempts = 0;
+  const socket = _socket;
   _socket = null;
+  socket?.close();
   ws.status = 'idle';
+  // Frames still unproven are dropped rather than requeued or marked: the user
+  // closed this connection himself, and they were written to a socket that was
+  // alive — claiming they failed would be as much of a lie as the old silence.
+  _unacked = [];
+  // What is still in the outbox never left, though, and it belonged to a
+  // connection that is not coming back: mark it, don't sit on it.
+  failOutbox('dropped');
 }
 
 export function stopGeneration(): void {
+  // A turn still sitting in the outbox never reached the server, so "stop" here
+  // means dropping it. Without this the button would clear isGenerating while
+  // the frame stayed queued, and the turn would fire anyway on the next
+  // reconnect — a message the user had already cancelled.
+  failOutbox('cancelled', ws.builderGenerating ? 'builder' : 'chat');
   if (app.isGenerating || ws.builderGenerating) {
-    if (conn.config.mode === 'server' && _socket?.readyState === WebSocket.OPEN) {
+    if (conn.config.mode === 'server') {
       const activeId = ws.builderGenerating ? ws.builderSessionId : app.activeChatId;
-      _socket.send(JSON.stringify({ type: 'stop_generation', session_id: activeId ?? '' }));
+      rawSend({ type: 'stop_generation', session_id: activeId ?? '' });
     }
     if (ws.builderGenerating) {
       const last = ws.builderMessages.at(-1);
@@ -831,12 +1256,12 @@ export function sendChatMessage(content: string, attachments: Attachment[] = [])
     void sendDirectChatMessage(content, attachments);
     return;
   }
-  if (_socket?.readyState !== WebSocket.OPEN) {
-    // Not connected — optimistically add user message but flag error
-    addUserMessage(content, attachments);
-    app.isGenerating = false;
-    return;
-  }
+  // There used to be a bail-out here for a socket that was not OPEN: it painted
+  // the message into the transcript, set isGenerating = false and returned,
+  // claiming in its own comment to "flag error" while flagging nothing. That is
+  // the bug — the message looked sent and was never delivered. There is no
+  // early return any more: the frame either goes out now or waits in the outbox
+  // (see sendUserFrame), and the reconnect machinery brings the socket back.
 
   const sendSignature = JSON.stringify({
     sessionId: app.activeChatId ?? '',
@@ -849,6 +1274,9 @@ export function sendChatMessage(content: string, attachments: Attachment[] = [])
     })),
   });
   const nowMs = Date.now();
+  // Double-send guard. It sits before the queueing on purpose: a double click
+  // must enqueue once, and the outbox flush never comes back through here, so a
+  // queued message cannot be eaten by its own signature on the way out.
   if (sendSignature === _lastSendSignature && nowMs - _lastSendAt < 1200) {
     return;
   }
@@ -857,17 +1285,26 @@ export function sendChatMessage(content: string, attachments: Attachment[] = [])
 
   // If we are already generating/running an agent, send an injection message instead of starting a new turn.
   if (app.isGenerating && app.activeChatId) {
-    addUserMessage(content, attachments);
+    const messageId = addUserMessage(content, attachments);
     const attachmentIds = attachments
       .map((attachment) => attachment.id?.trim())
       .filter((value): value is string => Boolean(value));
-    _socket.send(JSON.stringify({
-       type: 'inject_user_message',
-       session_id: app.activeChatId,
-       content,
-       attachment_ids: attachmentIds,
-       client_context: clientContext(),
-    }));
+    // No `ownsGenerating`: the turn this injects into is somebody else's, and a
+    // failed injection must not clear a spinner it did not switch on. If the
+    // turn is not running when this lands, the server answers with an explicit
+    // error ("No active agent found for this session") — visible either way.
+    sendUserFrame({
+      payload: {
+        type: 'inject_user_message',
+        session_id: app.activeChatId,
+        content,
+        attachment_ids: attachmentIds,
+        client_context: clientContext(),
+      },
+      messageId,
+      scope: 'chat',
+      sessionId: app.activeChatId,
+    });
     return;
   }
 
@@ -879,50 +1316,67 @@ export function sendChatMessage(content: string, attachments: Attachment[] = [])
   _canvasGeneratedContent.clear();
   const canvas = ensureCanvasState();
   canvas.userClosed = false;
-  addUserMessage(content, attachments);
+  const messageId = addUserMessage(content, attachments);
   updateActiveChatSession();
   _generatingSessionId = app.activeChatId;
   const attachmentIds = attachments
     .map((attachment) => attachment.id?.trim())
     .filter((value): value is string => Boolean(value));
-  _socket.send(JSON.stringify({
-    type:       'message',
-    content,
-    session_id: app.activeChatId ?? '',
-    attachment_ids: attachmentIds,
-    surface:    'web',
-    workload:   app.mode === 'coder' ? 'autonomous' : 'chat',
-    ephemeral:  app.incognito,
-    client_context: clientContext(),
-    provider_id: conn.config.serverProviderId?.trim() || undefined,
-    model:       conn.config.serverModel?.trim() || undefined,
-    // Bind the turn to its project so the server injects the knowledge manifest
-    // and scopes knowledge_search to it (project-agent chats). Omitted = global.
-    project:     app.activeProjectSlug ?? undefined,
-    // Which of the project's agents this NEW session talks to (picked via
-    // the Sidebar's agent picker when the project has 2+ agents).
-    agent_slug:  app.pendingAgentSlug ?? undefined,
-    // Deep Research: flat per-turn flag (spec §B1); absent when off.
-    deep_research: app.deepResearch || undefined,
-  }));
+  // Read the per-turn pickers into locals and flip the turn's state BEFORE the
+  // send: the frame may be queued rather than delivered, and if delivery is
+  // later given up on, failOutbox has to find the flags already set so it can
+  // put them back. State first, wire second, one direction only.
+  const agentSlug = app.pendingAgentSlug ?? undefined;
+  const deepResearch = app.deepResearch;
   app.pendingAgentSlug = null;
   app.isGenerating = true;
   // Affordance on the pending message ("Investigando…") rides on the flag the
   // turn was sent with — toggling off mid-run doesn't flip it.
-  ws.pendingDeepResearch = app.deepResearch;
+  ws.pendingDeepResearch = deepResearch;
+  sendUserFrame({
+    messageId,
+    scope: 'chat',
+    sessionId: app.activeChatId,
+    ownsGenerating: true,
+    payload: {
+      type:       'message',
+      content,
+      session_id: app.activeChatId ?? '',
+      attachment_ids: attachmentIds,
+      surface:    'web',
+      workload:   app.mode === 'coder' ? 'autonomous' : 'chat',
+      ephemeral:  app.incognito,
+      client_context: clientContext(),
+      provider_id: conn.config.serverProviderId?.trim() || undefined,
+      model:       conn.config.serverModel?.trim() || undefined,
+      // Bind the turn to its project so the server injects the knowledge
+      // manifest and scopes knowledge_search to it (project-agent chats).
+      // Omitted = global.
+      project:     app.activeProjectSlug ?? undefined,
+      // Which of the project's agents this NEW session talks to (picked via
+      // the Sidebar's agent picker when the project has 2+ agents).
+      agent_slug:  agentSlug,
+      // Deep Research: flat per-turn flag (spec §B1); absent when off.
+      deep_research: deepResearch || undefined,
+    },
+  });
 }
 
 // ── Internal helpers ──────────────────────────────────────────────────
 
-function addUserMessage(content: string, attachments: Attachment[]) {
+/** Returns the id of the bubble it just painted, so the caller can mark that
+ *  exact message failed if its frame never makes it out. */
+function addUserMessage(content: string, attachments: Attachment[]): string {
+  const id = crypto.randomUUID();
   app.messages.push({
-    id:        crypto.randomUUID(),
+    id,
     role:      'user',
     content,
     timestamp: now(),
     // attachments cast — caller is responsible for shape
     attachments: attachments.length ? attachments : undefined,
   } satisfies ChatMessage);
+  return id;
 }
 
 function addAssistantMessage(): ChatMessage {
@@ -1119,6 +1573,12 @@ function handleMessage(msg: Record<string, unknown>): void {
   }
 
   switch (msg.type as string) {
+
+    // Heartbeat answer (ServerMessage::Pong). More than liveness: it is the
+    // receipt for every user frame written before the matching ping went out.
+    case 'pong':
+      confirmDelivered();
+      break;
 
     case 'chunk': {
       if (!isForegroundSession && msgSessionId) {
@@ -1904,49 +2364,64 @@ function findToolCall(id: string) {
   return undefined;
 }
 
+// Both used to be a bare `_socket?.send(...)`: that throws outright on a
+// CONNECTING socket and no-ops on a dead one, while the optimistic UI below
+// still cleared the buttons — leaving the run blocked with nothing left to
+// click. Queued instead: the runtime waits server-side and survives our socket,
+// so an answer that lands after the reconnect still unblocks it, and a stale id
+// is simply ignored by the server.
 export function approveTool(id: string): void {
-  _socket?.send(JSON.stringify({ type: 'approve_tool_execution', id }));
+  sendSocketMessage({ type: 'approve_tool_execution', id }, { queue: true });
   // Optimistic: clear requires_approval so buttons disappear immediately
   const tc = findToolCall(id);
   if (tc) tc.requires_approval = false;
 }
 
 export function rejectTool(id: string): void {
-  _socket?.send(JSON.stringify({ type: 'reject_tool_execution', id }));
+  sendSocketMessage({ type: 'reject_tool_execution', id }, { queue: true });
   const tc = findToolCall(id);
   if (tc) { tc.status = 'error'; tc.requires_approval = false; }
 }
 
 export function sendBuilderChatMessage(content: string, agentDraft: any): void {
-  if (!_socket || _socket.readyState !== WebSocket.OPEN || !ws.builderSessionId) {
-    return;
-  }
+  // The socket state is no longer a reason to bail: it used to return here and
+  // the designer's message vanished without a word. Only a missing session is
+  // fatal now — there is nothing to address the turn to.
+  const sessionId = ws.builderSessionId;
+  if (!sessionId) return;
 
   _inThinking = false;
   _hadThinkingInTurn = false;
   _thinkTagBuffer = '';
   _needsAssistantRollover = false;
 
+  const messageId = crypto.randomUUID();
   ws.builderMessages.push({
-    id: crypto.randomUUID(),
+    id: messageId,
     role: 'user',
     content,
     timestamp: now(),
   });
 
-  _generatingSessionId = ws.builderSessionId;
+  _generatingSessionId = sessionId;
   ws.builderGenerating = true;
 
-  _socket.send(JSON.stringify({
-    type: 'message',
-    content,
-    session_id: ws.builderSessionId,
-    surface: 'web',
-    workload: 'chat',
-    ephemeral: true,
-    builder_mode: true,
-    agent_draft: agentDraft,
-  }));
+  sendUserFrame({
+    messageId,
+    scope: 'builder',
+    sessionId,
+    ownsGenerating: true,
+    payload: {
+      type: 'message',
+      content,
+      session_id: sessionId,
+      surface: 'web',
+      workload: 'chat',
+      ephemeral: true,
+      builder_mode: true,
+      agent_draft: agentDraft,
+    },
+  });
 }
 
 function now(): string {
