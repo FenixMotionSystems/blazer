@@ -30,6 +30,10 @@
   let uploadError = $state<string | null>(null);
   /** An attachment without a server id yet can't be sent. */
   const uploadInFlight = $derived(pending.some((att) => att.uploading));
+  /** Thumbnail URLs that failed to load (server unreachable, file already gone).
+   *  Without this the tile would show the browser's broken-image glyph instead of
+   *  falling back to the type icon. */
+  let thumbFailed: string[] = $state([]);
 
   // Mobile (≤768px): the whole toolbar (Adjuntar / Canvas / Investigar)
   // collapses into a single dropdown (spec §B1 "UX decision").
@@ -375,6 +379,8 @@
           </svg>
         </button>
         {#if mobileToolsOpen}
+          <!-- y: 8 starts the sheet nearer the trigger and lifts it into place,
+               which is the motion of a menu that opens upward (see the CSS). -->
           <div class="mobile-tools-pop" transition:fly={{ y: 8, duration: 200 }}>
             {#if showAttachments}
               <button class="mobile-tool-item" onclick={() => { mobileToolsOpen = false; pickFilesAnyType(); }}>
@@ -412,25 +418,40 @@
       </div>
     </div>
 
-    <!-- Pending attachments -->
+    <!-- Pending attachments — a single horizontal strip of fixed-size tiles.
+         They used to wrap, and on a phone each filename filled a row, so eight
+         files were enough to push the textarea and the send button off screen. -->
     {#if pending.length > 0}
       <div class="pending-atts">
         {#each pending as att, i}
+          {@const thumb = !att.uploading && att.type === 'img' ? attachmentPreviewUrl(att) : undefined}
           <button
             type="button"
             class="att-chip {CHIP_COLOR[att.type] ?? 'chip-accent'}"
             class:uploading={att.uploading}
             onclick={() => { if (!att.uploading) previewAtt(att); }}
-            title={att.uploading
-              ? `${att.name} — extrayendo texto…`
-              : (att.type === 'img' || att.type === 'pdf' || att.type === 'aud' ? att.name : undefined)}
+            title={att.uploading ? `${att.name} — extrayendo texto…` : att.name}
           >
-            {#if att.uploading}
-              <span class="chip-spinner" aria-label="Subiendo"></span>
+            {#if thumb && !thumbFailed.includes(thumb)}
+              <!-- A caption over a photo is unreadable at this size, so an image
+                   tile is the thumbnail alone and the name lives in the tooltip. -->
+              <img
+                class="att-thumb"
+                src={thumb}
+                alt={att.name}
+                loading="lazy"
+                onerror={() => { thumbFailed = [...thumbFailed, thumb]; }}
+              />
             {:else}
-              {CHIP_ICON[att.type] ?? '📎'}
+              <span class="att-body">
+                {#if att.uploading}
+                  <span class="chip-spinner" aria-label="Subiendo"></span>
+                {:else}
+                  <span class="att-icon" aria-hidden="true">{CHIP_ICON[att.type] ?? '📎'}</span>
+                {/if}
+                <span class="att-name">{att.name}</span>
+              </span>
             {/if}
-            {att.name}
             <span
               class="chip-rm"
               role="button"
@@ -588,24 +609,39 @@
 /* Mobile toolbar dropdown — hidden on desktop (unifying desktop into the
    dropdown is deferred on purpose, spec §B1). */
 .mobile-tools { display: none; position: relative; }
+/* Opens UPWARD. The trigger lives in the input bar pinned to the bottom of the
+   viewport, so a menu dropping down ran straight off the screen and the user saw
+   only a sliver of "Adjuntar / Canvas". The height cap plus the scroll mean it
+   can never leave the viewport again, however many entries it grows. */
 .mobile-tools-pop {
   position: absolute;
-  top: calc(100% + 10px); left: 0;
+  bottom: calc(100% + 10px); left: 0;
   background: color-mix(in srgb, var(--surface) 92%, transparent);
   backdrop-filter: blur(28px) saturate(180%);
   -webkit-backdrop-filter: blur(28px) saturate(180%);
   border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 14px;
   padding: 6px; min-width: 190px;
+  max-width: min(280px, calc(100vw - 32px));
+  /* dvh where it exists: with the browser chrome showing, 50vh overshoots. */
+  max-height: min(50vh, 320px);
+  max-height: min(50dvh, 320px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
   box-shadow:
     0 20px 50px rgba(0,0,0,0.3),
     0 0 0 1px rgba(255,255,255,0.05) inset;
   z-index: 1000;
   display: flex; flex-direction: column; gap: 2px;
 }
+.mobile-tools-pop::-webkit-scrollbar { width: 5px; }
+.mobile-tools-pop::-webkit-scrollbar-thumb { background: var(--border-2); border-radius: 3px; }
+.mobile-tools-pop::-webkit-scrollbar-track { background: transparent; }
 .mobile-tool-item {
   display: flex; align-items: center; gap: 10px;
-  width: 100%; padding: 10px 12px; border-radius: 10px;
+  /* flex-shrink: 0 — in a column with a max-height the items would otherwise
+     squash to fit rather than let the sheet scroll. */
+  width: 100%; flex-shrink: 0; padding: 10px 12px; border-radius: 10px;
   background: transparent; border: none; cursor: pointer;
   color: var(--text-2); font-size: 13.5px; font-weight: 500;
   font-family: inherit; text-align: left;
@@ -625,23 +661,72 @@
 .tool-btn:hover { background: var(--surface-2); color: var(--text-2); }
 .tool-btn.active { color: var(--accent); background: rgba(155,135,255,0.15); }
 
+/* One row that scrolls sideways instead of wrapping. Wrapped rows had no height
+   cap, so N attachments meant N rows and the column grew until the textarea and
+   the send button were below the fold. A strip of fixed-size tiles has one height
+   whatever N is. */
 .pending-atts {
-  display: flex; flex-wrap: wrap; gap: 5px;
-  padding: 6px 9px 0;
+  display: flex; flex-wrap: nowrap; gap: 6px;
+  /* The bottom padding is the gutter the horizontal scrollbar sits in: an
+     auto-height scroll box does not grow for it, so with less room the bar
+     would clip the bottom of the tiles. */
+  padding: 8px 9px 8px;
+  overflow-x: auto; overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--border-2) transparent;
 }
+.pending-atts::-webkit-scrollbar { height: 5px; }
+.pending-atts::-webkit-scrollbar-thumb { background: var(--border-2); border-radius: 3px; }
+.pending-atts::-webkit-scrollbar-track { background: transparent; }
 
+/* flex: 0 0 auto with a fixed width — a long filename must never widen a tile,
+   it scrolls the strip instead. */
 .att-chip {
-  display: inline-flex; align-items: center; gap: 4px;
-  padding: 3px 8px; border-radius: 20px;
+  position: relative;
+  flex: 0 0 auto;
+  box-sizing: border-box;
+  width: 64px; height: 64px;
+  display: flex; align-items: center; justify-content: center;
+  padding: 4px; border-radius: 12px;
   font-size: 11.5px; font-weight: 500;
   border: 1px solid transparent;
   font-family: inherit; cursor: pointer;
+  overflow: hidden;
   animation: scale-pop 0.2s ease-out;
 }
+.att-thumb {
+  position: absolute; inset: 0;
+  width: 100%; height: 100%;
+  object-fit: cover; display: block;
+}
+.att-body {
+  display: flex; flex-direction: column;
+  align-items: center; justify-content: center; gap: 3px;
+  width: 100%; min-width: 0;
+}
+.att-icon { font-size: 15px; line-height: 1; }
+/* Two lines then clipped; the whole name stays reachable through the tooltip. */
+.att-name {
+  width: 100%; min-width: 0;
+  font-size: 9px; line-height: 1.2; text-align: center;
+  max-height: 22px; overflow: hidden;
+  display: -webkit-box; -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2; line-clamp: 2;
+  overflow-wrap: anywhere;
+}
+/* A badge in the corner of the tile now, not a glyph after the filename. */
 .chip-rm {
-  background: transparent; border: none; cursor: pointer;
-  color: inherit; opacity: .5; font-size: 14px; line-height: 1;
-  padding: 0 0 0 2px; font-family: inherit;
+  position: absolute; top: 3px; right: 3px;
+  width: 17px; height: 17px; border-radius: 50%;
+  display: flex; align-items: center; justify-content: center;
+  background: color-mix(in srgb, var(--bg) 72%, transparent);
+  backdrop-filter: blur(3px);
+  -webkit-backdrop-filter: blur(3px);
+  border: none; cursor: pointer;
+  color: var(--text); opacity: .8;
+  font-size: 13px; line-height: 1;
+  padding: 0; font-family: inherit;
   transition: opacity 0.15s;
 }
 .chip-rm:hover { opacity: 1; }
@@ -733,6 +818,12 @@ textarea::placeholder { color: var(--text-3); }
   }
   textarea {
     font-size: 16px;
+  }
+  /* Bigger hit area for the remove badge on a touch screen. */
+  .chip-rm {
+    width: 20px; height: 20px;
+    top: 2px; right: 2px;
+    font-size: 15px;
   }
 }
 </style>
