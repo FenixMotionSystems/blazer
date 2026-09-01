@@ -112,7 +112,34 @@ export function renderMarkdown(rawText: string): string {
     .replace(/\r\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n');
 
-  // 0. Temporarily store Math Blocks
+  // 0.1 Temporarily store Code Blocks
+  //
+  // Code is parked FIRST — before math, before the backslash pass — because
+  // what sits inside a fence is text, not markup, and every rule below is a way
+  // to corrupt it. Math used to run first, which turned `echo $A$B` in a bash
+  // block into KaTeX inside the <pre>, and let the escape pass swallow a
+  // backslash out of `print("C:\\ruta")`.
+  const codeBlocks: string[] = [];
+  html = html.replace(/```(\w+)?\n([\s\S]*?)```/g, (_, lang, code) => {
+    // Runnable languages also get a ChatGPT-style "Ejecutar" button; the click
+    // is delegated from the chat container (see ChatPane.svelte) and the engine
+    // lives in codeRunner.ts. data-lang carries the normalised engine name.
+    const engine = normalizeRunnableLang(lang);
+    const runBtn = engine
+      ? `<button class="code-run" type="button" data-lang="${engine}" title="Ejecutar código" aria-label="Ejecutar código"><svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><path d="M8 5v14l11-7z"></path></svg><span class="code-run-label">Ejecutar</span></button>`
+      : '';
+    codeBlocks.push(`<div class="pre-lang"><span>${lang || 'code'}</span>${runBtn}<button class="code-copy" type="button" title="Copiar código" aria-label="Copiar código"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg><span class="code-copy-label">Copiar</span></button></div><pre>${escHtml(code.trim())}</pre>`);
+    return `%%%CB_${codeBlocks.length - 1}%%%`;
+  });
+
+  // 0.2 Temporarily store Inline Code (same reason as 0.1: it is text)
+  const inlineCodes: string[] = [];
+  html = html.replace(/`([^`\n]+)`/g, (_, code) => {
+    inlineCodes.push(`<code>${escHtml(code)}</code>`);
+    return `%%%IC_${inlineCodes.length - 1}%%%`;
+  });
+
+  // 0.3 Temporarily store Math Blocks
   const mathBlocks: string[] = [];
 
   // Display Math \[ ... \]
@@ -140,7 +167,26 @@ export function renderMarkdown(rawText: string): string {
   });
 
   // Inline Math $ ... $
-  html = html.replace(/(?<!\$)\$([^$\n]+?)\$(?!\$)/g, (_, math) => {
+  //
+  // The delimiters need guards, because in chat prose two `$` on one line are
+  // far more often two prices than one formula. Unguarded, this rule turned a
+  // refund message — "...a cambio de los $35, ... La reclamación es por $42,35)"
+  // — into a whole paragraph of KaTeX math italic, the console filling up with
+  // unicodeTextInMathMode for every accented letter it tried to typeset.
+  //
+  // The guards are Pandoc's, the set most Markdown+math renderers settle on:
+  //   - the opening `$` is followed by a non-space  (`$ x` opens nothing),
+  //   - the closing `$` is preceded by a non-space  (`es por $42` cannot close),
+  //   - the closing `$` is not followed by a digit  (kills `$5-$10`, `total:$50`).
+  // The first alone fixes the message above; the third is what catches the other
+  // shapes a price comes in, which the first lets straight through.
+  //
+  // The {1,200} is less a fourth rule than a blast radius. Inline math is short
+  // — the longest formula worth writing inline runs to about a hundred
+  // characters, and anything longer wants $$…$$ anyway — while prose that slips
+  // past the guards runs the length of a paragraph. It bounds a miss to a few
+  // words instead of a whole message.
+  html = html.replace(/(?<!\$)\$(?!\s)([^$\n]{1,200}?)(?<!\s)\$(?![\d$])/g, (_, math) => {
     try {
       mathBlocks.push(katex.renderToString(math, { displayMode: false, throwOnError: false }));
       return `%%%MATH_${mathBlocks.length - 1}%%%`;
@@ -149,34 +195,13 @@ export function renderMarkdown(rawText: string): string {
 
   // 0.5 Backslash escapes: replace `\<special>` with a placeholder so the
   // escaped char is never interpreted as markdown syntax; restored literally at
-  // the very end (step 6.5). Runs AFTER math extraction (step 0) so math's own
+  // the very end (step 6.5). Runs AFTER math extraction (step 0.3) so math's own
   // backslashes (\[, \() are already pulled out and untouched. `\\` -> literal
   // backslash. Set matches CommonMark's punctuation escapes.
   const escapedChars: string[] = [];
   html = html.replace(/\\([\\`*_{}\[\]()#+\-.!~=>])/g, (_m, ch) => {
     escapedChars.push(ch);
     return `%%%ESC_${escapedChars.length - 1}%%%`;
-  });
-
-  // 1. Temporarily store Code Blocks
-  const codeBlocks: string[] = [];
-  html = html.replace(/```(\w+)?\n([\s\S]*?)```/g, (_, lang, code) => {
-    // Runnable languages also get a ChatGPT-style "Ejecutar" button; the click
-    // is delegated from the chat container (see ChatPane.svelte) and the engine
-    // lives in codeRunner.ts. data-lang carries the normalised engine name.
-    const engine = normalizeRunnableLang(lang);
-    const runBtn = engine
-      ? `<button class="code-run" type="button" data-lang="${engine}" title="Ejecutar código" aria-label="Ejecutar código"><svg viewBox="0 0 24 24" width="13" height="13" fill="currentColor"><path d="M8 5v14l11-7z"></path></svg><span class="code-run-label">Ejecutar</span></button>`
-      : '';
-    codeBlocks.push(`<div class="pre-lang"><span>${lang || 'code'}</span>${runBtn}<button class="code-copy" type="button" title="Copiar código" aria-label="Copiar código"><svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg><span class="code-copy-label">Copiar</span></button></div><pre>${escHtml(code.trim())}</pre>`);
-    return `%%%CB_${codeBlocks.length - 1}%%%`;
-  });
-
-  // 2. Temporarily store Inline Code
-  const inlineCodes: string[] = [];
-  html = html.replace(/`([^`\n]+)`/g, (_, code) => {
-    inlineCodes.push(`<code>${escHtml(code)}</code>`);
-    return `%%%IC_${inlineCodes.length - 1}%%%`;
   });
 
   // 3. Escape HTML to prevent injection
@@ -228,7 +253,7 @@ export function renderMarkdown(rawText: string): string {
     );
 
   // 4.4 Bare URLs, after every rule that makes its own anchors so none is
-  // linked twice. Code is already parked in placeholders (steps 1-2), so a URL
+  // linked twice. Code is already parked in placeholders (steps 0.1-0.2), so a URL
   // inside backticks is never touched.
   html = linkifyBareUrls(html);
 

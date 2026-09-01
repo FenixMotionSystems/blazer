@@ -213,3 +213,69 @@ test('a javascript scheme is never linked', () => {
   expect(html).not.toContain('href="javascript:');
   expect(html).toContain('href="https://ok.com/a"');
 });
+
+// Inline math vs. currency. Observed on 2026-09-01: a refund message carrying
+// two amounts rendered as a paragraph of KaTeX math italic — words run together,
+// spacing gone — because any two `$` on one line used to open and close a
+// formula. The guards are Pandoc's (non-space inside the delimiters, no digit
+// after the closing `$`), plus a length cap that bounds the blast radius.
+
+test('two amounts in prose are money, not a formula', () => {
+  const html = renderMarkdown(
+    'Adjunto toda la documentación: la transacción de Revolut (00:39), la ' +
+      'conversación donde la creadora prometió entregar el video a cambio de los ' +
+      '$35, su admisión escrita de que recibió el pago, me hizo esperar ' +
+      'deliberadamente y nunca entregó el contenido, y la respuesta de Soporte de ' +
+      'OnlyFans. La reclamación es por $42,35) por servicio no recibido.'
+  );
+  expect(html).not.toContain('class="katex"');
+  // Both amounts survive with their `$` and their digits intact.
+  expect(html).toContain('$35,');
+  expect(html).toContain('$42,35');
+});
+
+test('a price range is not a formula', () => {
+  // The whitespace guard alone lets this through: nothing but the no-digit-after
+  // rule stops `$5-$10` from closing on the second `$`.
+  expect(renderMarkdown('Cuesta entre $5-$10 al mes')).not.toContain('class="katex"');
+  expect(renderMarkdown('De $20,000 a $30,000 al año')).not.toContain('class="katex"');
+});
+
+test('inline math still renders', () => {
+  const html = renderMarkdown('La fórmula $E = mc^2$ es famosa');
+  expect(html).toContain('class="katex"');
+  expect(html).toContain('es famosa');
+});
+
+test('two formulas on one line stay two formulas', () => {
+  // The text between them must not be swallowed into either.
+  const html = renderMarkdown('Con $a^2$ y $b^2$ obtenemos');
+  expect(html.match(/class="katex"/g)?.length).toBe(2);
+});
+
+test('display math still renders', () => {
+  expect(renderMarkdown('$$\\int_0^1 x^2 dx = \\frac{1}{3}$$')).toContain('class="katex"');
+  expect(renderMarkdown('Ver \\[a^2 + b^2 = c^2\\] aquí')).toContain('class="katex"');
+});
+
+// Code is extracted before math (step 0.1 before 0.3). It used to be the other
+// way round, so a shell block was fair game for the math pass.
+
+test('a $ inside a code block is shell, not math', () => {
+  const html = renderMarkdown('```bash\necho $A$B\n```');
+  expect(html).not.toContain('class="katex"');
+  expect(html).toContain('echo $A$B');
+});
+
+test('a $ inside inline code is left alone', () => {
+  const html = renderMarkdown('usa `echo $A$B` en la shell');
+  expect(html).not.toContain('class="katex"');
+  expect(html).toContain('<code>echo $A$B</code>');
+});
+
+test('a backslash inside a code block is not eaten by the escape pass', () => {
+  // Same ordering bug from the other side: the escape pass ran before code was
+  // parked, so a Windows path lost one of its backslashes.
+  const html = renderMarkdown('```python\nprint("C:\\\\ruta")\n```');
+  expect(html).toContain('C:\\\\ruta');
+});
