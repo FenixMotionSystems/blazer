@@ -25,6 +25,19 @@ describe('skillLoadName', () => {
     expect(skillLoadName(call('skill_read', { name: 'nope' }, 'error'))).toBeNull();
   });
 
+  test('a load still awaiting approval keeps its row, buttons and all', () => {
+    // A note has no Allow/Deny, so hiding this state would strand the turn.
+    const pending: ToolCall = {
+      name: 'skill_read',
+      args: JSON.stringify({ name: 'diagram-design' }),
+      status: 'running',
+      requires_approval: true,
+    };
+    expect(skillLoadName(pending)).toBeNull();
+    // ...and becomes a note once the user has said yes.
+    expect(skillLoadName({ ...pending, status: 'done' })).toBe('diagram-design');
+  });
+
   test('any other tool is not a skill load', () => {
     expect(skillLoadName(call('read_file', { path: '/tmp/x' }))).toBeNull();
     expect(skillLoadName(call('skill_index', {}))).toBeNull();

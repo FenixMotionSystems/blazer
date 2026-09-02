@@ -41,6 +41,12 @@ function isSkillRead(name: string): boolean {
 export function skillLoadName(tc: ToolCall): string | null {
   if (!isSkillRead(tc.name)) return null;
   if (tc.status === 'error') return null;
+  // `skill_read` is NOT always auto-approved: Ask and AcceptEdits modes gate
+  // it (crates/blazer-core/src/agent/mod.rs). A note carries no buttons, so
+  // swallowing this state would leave the user with no way to say yes and the
+  // turn stuck. Same condition the tool row uses to show Allow/Deny; once
+  // approved the call goes done and becomes a note like any other.
+  if (tc.requires_approval && tc.status === 'running') return null;
   let parsed: unknown;
   try {
     parsed = JSON.parse(tc.args);
