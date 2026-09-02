@@ -114,10 +114,18 @@ auto_approve_read_only = true  # REQUIRED
 assistant_name = "Blazer"
 system_prompt = "..."          # optional, appended after the prompt profile
 oracle_escalation_threshold = 3
-skills_enabled = true              # default true
+skills_enabled = true              # default true; the DEFAULT only — Ajustes > Skills
+                                   # writes skills-settings.json, which wins (see below).
+                                   # false = el agente no ve el índice de skills, así que
+                                   # no sabe que existen
 claude_code_skills_enabled = true  # default true; false isolates blazer from
                                    # ~/.claude (skills + CLAUDE.md memory, read-only)
 ```
+
+`skills-settings.json` (runtime store, path from
+`blazer_common::llm::writable_skills_settings_path()`, beside providers.json)
+holds `{"skillsEnabled": bool}` and overrides the TOML default. Written by
+`POST /api/skills/settings`; absent means "no override".
 
 Common mistakes this skill exists to prevent:
 - Forgetting a REQUIRED LlmConfig field (`context_size`, `temperature`,

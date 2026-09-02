@@ -1856,6 +1856,7 @@ mod tests {
             tools_web_config: std::sync::Arc::new(tokio::sync::RwLock::new(
                 crate::config::ToolsWebConfig::default(),
             )),
+            skills_enabled: std::sync::Arc::new(tokio::sync::RwLock::new(true)),
         }
     }
 

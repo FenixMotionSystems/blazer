@@ -872,6 +872,18 @@ pub fn writable_research_settings_path() -> Option<PathBuf> {
     writable_providers_path().map(|p| p.with_file_name("research-settings.json"))
 }
 
+/// The path the skills settings (`[agent] skills_enabled` runtime override)
+/// write to: sits beside `providers.json`/`routes.json` in the same writable
+/// directory, so a toggle from the web UI survives a restart without anyone
+/// editing server.toml on the box. `BLAZER_SKILLS_SETTINGS_FILE` env override
+/// takes priority; otherwise derives from the providers path.
+pub fn writable_skills_settings_path() -> Option<PathBuf> {
+    if let Some(explicit) = std::env::var_os("BLAZER_SKILLS_SETTINGS_FILE") {
+        return Some(PathBuf::from(explicit));
+    }
+    writable_providers_path().map(|p| p.with_file_name("skills-settings.json"))
+}
+
 fn seed_direct_provider_catalog() -> Vec<DirectProviderCatalogEntry> {
     DIRECT_PROVIDER_PRESETS
         .iter()

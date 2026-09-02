@@ -22,6 +22,8 @@
     saveMemoryFile,
     deleteMemoryFile,
     fetchSkills,
+    fetchSkillsSettings,
+    setSkillsEnabled,
     fetchMcpOverview,
     upsertMcpServer,
     removeMcpServer,
@@ -287,6 +289,21 @@
   });
 
   $effect(() => {
+    if (activeSection === 'skills' && isServerMode && !settingsData.skillsSettingsFetched) {
+      fetchSkillsSettings();
+    }
+  });
+
+  /** The box flips in the DOM before the request answers. If the server refuses
+   *  (or its store write fails) the state keeps the OLD value, and `checked={…}`
+   *  does not re-render on an unchanged expression — so the box would sit there
+   *  claiming a setting that never took. Put it back by hand. */
+  async function toggleSkills(el: HTMLInputElement) {
+    await setSkillsEnabled(el.checked);
+    el.checked = settingsData.skillsEnabled;
+  }
+
+  $effect(() => {
     if (activeSection === 'mcp' && isServerMode && !settingsData.mcpFetched && !settingsData.mcpLoading) {
       fetchMcpOverview();
     }
@@ -477,7 +494,36 @@
     {#if activeSection === 'skills' && isServerMode}
       <section class="card">
         <div class="card-label">Skills</div>
-        <p class="hint-box" style="margin:0">Skills son módulos de conocimiento que el agente puede cargar dinámicamente, agrupados por categoría. Solo lectura por ahora.</p>
+        <p class="hint-box" style="margin:0">Skills son módulos de conocimiento que el agente puede cargar dinámicamente, agrupados por categoría. El listado es de solo lectura; lo único que se puede cambiar desde aquí es el interruptor.</p>
+
+        <div class="field">
+          <label class="flabel skills-switch">
+            <input
+              type="checkbox"
+              checked={settingsData.skillsEnabled}
+              disabled={settingsData.skillsSettingsBusy}
+              onchange={(e) => toggleSkills(e.currentTarget)}
+            />
+            El agente puede usar sus skills
+          </label>
+          <!-- The point of this copy: "off" is not a filter. It is the agent
+               not knowing skills exist. Anything vaguer and the user would
+               reasonably expect the skills to still be there, just unused. -->
+          <div class="hint-box" style="margin-top:4px">
+            {#if settingsData.skillsEnabled}
+              Activado: el agente recibe el índice de sus skills en el system prompt y puede leerlas cuando le hagan falta.
+            {:else}
+              Desactivado: el índice no se inyecta, así que el agente <strong>no sabe siquiera que existen skills</strong> y no puede invocarlas. No es un filtro: es ceguera total. Las skills siguen en disco intactas.
+            {/if}
+            Se guarda en el servidor (sobrevive a un reinicio) y se aplica en el turno siguiente.
+          </div>
+          {#if settingsData.skillsSettingsError}
+            <div class="hint-box" style="color:var(--red);margin-top:4px">
+              No se pudo guardar el interruptor: {settingsData.skillsSettingsError}
+            </div>
+          {/if}
+        </div>
+
         <div class="field">
           <label class="flabel">Skills disponibles</label>
           {#if settingsData.skillsLoading}
@@ -760,6 +806,14 @@
 /* Fields */
 .s-panel :global(.field) { display: flex; flex-direction: column; gap: 5px; }
 .s-panel :global(.flabel) { font-size: 11.5px; color: var(--text-2); font-weight: 500; }
+/* A label whose control is a checkbox: the box and the text read as one row,
+   and the text is normal-weight so it reads as a statement about the agent
+   rather than as a field name. */
+.s-panel :global(.skills-switch) {
+  display: flex; align-items: center; gap: 8px;
+  font-size: 12.5px; color: var(--text); font-weight: 400; cursor: pointer;
+}
+.s-panel :global(.skills-switch input) { cursor: pointer; margin: 0; }
 .s-panel :global(.finput) {
   background: var(--bg); border: 1px solid var(--border-2);
   color: var(--text); padding: 8px 10px; border-radius: var(--r-sm);

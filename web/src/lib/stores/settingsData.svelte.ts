@@ -2,12 +2,14 @@
 // to block-a-config: those sections used to show fixed placeholder text instead
 // of what the server actually has).
 //
-// Memory is read *and* written from here. Skills and MCP stay read-only.
+// Memory is read *and* written from here. MCP stays read-only, and so does the
+// skills *listing* — the one thing Skills writes is its master switch.
 // The split follows where the files live: a server surface has no filesystem
 // for the user to reach, so the panel is the only way in; the TUI and FenixPad
 // keep these files on the user's own machine, where an editor already exists
 // and a second one built here would be worse than the first.
 import { serverFetch } from '$lib/stores/connection.svelte';
+import { parseSkillsSettings } from '$lib/skillsSettings';
 import type { AssetFile, ProjectAssetSummary } from '$lib/assetManager';
 
 export interface MemoryIndexEntry {
@@ -59,6 +61,14 @@ export const settingsData = $state({
   skillsLoading: false,
   skillsFetched: false,
   skillsError: null as string | null,
+
+  // The master switch. `true` until the server says otherwise: the UI must
+  // never render "off" (which means the agent is blind to its skills) merely
+  // because the state has not loaded yet.
+  skillsEnabled: true,
+  skillsSettingsFetched: false,
+  skillsSettingsBusy: false,
+  skillsSettingsError: null as string | null,
 
   mcpOverview: null as McpOverview | null,
   mcpLoading: false,
@@ -309,6 +319,45 @@ export async function fetchSkills(): Promise<void> {
   } finally {
     settingsData.skillsLoading = false;
     settingsData.skillsFetched = true;
+  }
+}
+
+/** GET /api/skills/settings — the skills master switch, as the agent build reads it. */
+export async function fetchSkillsSettings(): Promise<void> {
+  settingsData.skillsSettingsError = null;
+  try {
+    const res = await serverFetch('/api/skills/settings');
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    settingsData.skillsEnabled = parseSkillsSettings(await res.json()).enabled;
+  } catch (e) {
+    settingsData.skillsSettingsError = String(e);
+  } finally {
+    settingsData.skillsSettingsFetched = true;
+  }
+}
+
+/** POST /api/skills/settings — persist the switch (survives a server restart)
+ *  and flip the live value the next turn's agent build reads. */
+export async function setSkillsEnabled(enabled: boolean): Promise<void> {
+  settingsData.skillsSettingsBusy = true;
+  settingsData.skillsSettingsError = null;
+  try {
+    const res = await serverFetch('/api/skills/settings', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ skillsEnabled: enabled }),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const parsed = parseSkillsSettings(await res.json());
+    // Echo the server's value, not the requested one: if the store write
+    // failed the server keeps the old setting, and the checkbox must snap back
+    // rather than lie about what the agent will see next turn.
+    settingsData.skillsEnabled = parsed.enabled;
+    settingsData.skillsSettingsError = parsed.error;
+  } catch (e) {
+    settingsData.skillsSettingsError = String(e);
+  } finally {
+    settingsData.skillsSettingsBusy = false;
   }
 }
 

@@ -194,6 +194,12 @@ pub struct AppState {
     pub tools_web_config: Arc<tokio::sync::RwLock<config::ToolsWebConfig>>,
     /// Search tier per provider id, settable at runtime from any surface.
     pub search_tiers: Arc<tokio::sync::RwLock<std::collections::BTreeMap<String, String>>>,
+    /// Live `[agent] skills_enabled` (server.toml default overlaid with the
+    /// writable skills store). OFF is not a filter: the skills index never
+    /// enters the system prompt, so the agent does not know skills exist.
+    /// Read at agent-build time, which happens per turn — a toggle from the
+    /// settings modal lands on the next turn, no restart.
+    pub skills_enabled: Arc<tokio::sync::RwLock<bool>>,
     /// The ChatGPT device login currently in flight, if any. In memory on
     /// purpose: the window is fifteen minutes, and a half-finished auth
     /// handshake on disk is a liability with no matching benefit.
@@ -943,6 +949,14 @@ async fn main() -> Result<()> {
             .clone()
             .unwrap_or_else(|| config.tools.web.clone()),
     ));
+    // Same overlay as the research settings above: server.toml supplies the
+    // default, the writable store wins when the user has toggled it.
+    let skills_enabled = Arc::new(tokio::sync::RwLock::new(
+        skills_api::resolve_skills_enabled(
+            &skills_api::load_settings_store(),
+            config.agent.skills_enabled,
+        ),
+    ));
     // Runtime tiers win over server.toml, same precedence as every other
     // setting the UI can change.
     let search_tiers = Arc::new(tokio::sync::RwLock::new(
@@ -1024,6 +1038,7 @@ async fn main() -> Result<()> {
         research_config,
         tools_web_config,
         search_tiers,
+        skills_enabled,
         chatgpt_login: Default::default(),
         live_sinks: Default::default(),
     };
@@ -1256,6 +1271,11 @@ async fn main() -> Result<()> {
         )
         // Skills API (read-only listing for Settings > Skills).
         .route("/api/skills", get(skills_api::index_handler))
+        // …and the one thing that section can write: the master switch.
+        .route(
+            "/api/skills/settings",
+            get(skills_api::settings_get_handler).post(skills_api::settings_update_handler),
+        )
         // Memory API (shared memory as virtual remote folder).
         .route("/api/memory", get(memory_api::index_handler))
         .route(
@@ -3196,10 +3216,13 @@ async fn handle_client_message(
             }
             builder =
                 builder.oracle_escalation_threshold(state.config.agent.oracle_escalation_threshold);
+            // The LIVE switch, not `state.config.agent.skills_enabled`: the
+            // settings modal writes it, and the agent is built per turn, so
+            // reading it here is what makes the toggle land on the next turn.
             builder = builder.skills_enabled(if builder_mode {
                 false
             } else {
-                state.config.agent.skills_enabled
+                *state.skills_enabled.read().await
             });
             // Independent of skills_enabled (and NOT forced off in builder
             // mode): this only gates the read-only Claude Code source.
@@ -4130,6 +4153,7 @@ mod project_root_tests {
             tools_web_config: std::sync::Arc::new(tokio::sync::RwLock::new(
                 crate::config::ToolsWebConfig::default(),
             )),
+            skills_enabled: std::sync::Arc::new(tokio::sync::RwLock::new(true)),
         }
     }
 
