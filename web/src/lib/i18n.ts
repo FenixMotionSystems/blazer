@@ -89,6 +89,8 @@ export const I18N = {
     toggleLocale: 'Cambiar idioma',
     askAnything: 'Pregunta cualquier cosa…',
     sendHint: 'Enter para enviar · Shift+Enter para nueva línea',
+    // Shown instead of sendHint on a touch keyboard, where Shift+Enter does not exist.
+    sendHintTouch: 'Enter para nueva línea · pulsa el botón para enviar',
     sendSteer: 'Enviar sin parar la generación (steer)',
     stopGenerating: 'Parar la generación',
     sessionSearchFocused: 'Búsqueda de sesiones lista',
@@ -578,6 +580,7 @@ export const I18N = {
     toggleLocale: 'Switch language',
     askAnything: 'Ask anything…',
     sendHint: 'Enter to send · Shift+Enter for a new line',
+    sendHintTouch: 'Enter for a new line · tap the button to send',
     sendSteer: 'Send without stopping the run (steer)',
     stopGenerating: 'Stop generating',
     sessionSearchFocused: 'Session search ready',

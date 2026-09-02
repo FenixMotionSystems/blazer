@@ -6,6 +6,7 @@
   import { sendChatMessage, stopGeneration } from '$lib/stores/ws.svelte';
   import { app, ensureCanvasState, requestChatSearchFocus, ensureActiveChatSessionId, updateActiveChatSession, toggleDeepResearch } from '$lib/stores/app.svelte';
   import { conn, serverAssetUrl, serverFetch, effectiveServerUrl } from '$lib/stores/connection.svelte';
+  import { hasSoftKeyboard, shouldSendOnEnter } from '$lib/softKeyboard';
   import type { AttachType, Attachment } from '$lib/types';
 
   let {
@@ -38,6 +39,29 @@
   // Mobile (≤768px): the whole toolbar (Adjuntar / Canvas / Investigar)
   // collapses into a single dropdown (spec §B1 "UX decision").
   let mobileToolsOpen = $state(false);
+
+  /** Enter types a newline on a touch keyboard and sends on a physical one.
+   *  Note this is NOT the ≤768px breakpoint the toolbar uses: that one is about
+   *  how much room there is, and it answers "phone" for a narrow desktop window
+   *  and "desktop" for a phone in the browser's desktop mode. Which keyboard the
+   *  user is typing on is a different question — see $lib/softKeyboard. */
+  let softKeyboard = $state(false);
+
+  onMount(() => {
+    // Re-run on change: plugging a mouse into a tablet flips the primary pointer,
+    // and the hint has to stop promising Shift+Enter the moment it stops working.
+    const coarse = window.matchMedia('(pointer: coarse)');
+    const detect = () => {
+      softKeyboard = hasSoftKeyboard({
+        matches: (query) => window.matchMedia(query).matches,
+        userAgentData: (navigator as Navigator & { userAgentData?: { mobile?: boolean } }).userAgentData,
+        userAgent: navigator.userAgent,
+      });
+    };
+    detect();
+    coarse.addEventListener('change', detect);
+    return () => coarse.removeEventListener('change', detect);
+  });
 
   function toggleCanvas() {
     const canvas = ensureCanvasState();
@@ -259,7 +283,9 @@
   }
 
   function onKeydown(e: KeyboardEvent) {
-    if (e.key === 'Enter' && !e.shiftKey) {
+    // Anything this doesn't claim falls through to the textarea, which for
+    // Enter means a newline — the only way to write one on a phone.
+    if (shouldSendOnEnter(e, softKeyboard)) {
       e.preventDefault();
       send();
     }
@@ -483,6 +509,7 @@
         onkeydown={onKeydown}
         onpaste={onPaste}
         placeholder={placeholder ?? copy.askAnything}
+        enterkeyhint={softKeyboard ? 'enter' : undefined}
         rows={1}
       ></textarea>
       {#if showStop || app.isGenerating}
@@ -526,7 +553,10 @@
         </button>
       {/if}
     </div>
-    <div class="hint">{copy.sendHint}</div>
+    <!-- The hint has to describe the keyboard in front of the user: promising
+         Shift+Enter on a touch screen names a key combination that cannot be
+         typed there. -->
+    <div class="hint">{softKeyboard ? copy.sendHintTouch : copy.sendHint}</div>
   </div>
 </div>
 
