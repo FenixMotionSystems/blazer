@@ -796,9 +796,18 @@ async fn ensure_session_metadata(
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter("blazer_server=debug,tower_http=debug")
-        .init();
+    // The filter used to be this literal string, which meant two things nobody
+    // intended: `RUST_LOG` was ignored outright (the deployment sets
+    // `RUST_LOG=blazer_server=info,tower_http=warn` and it never applied), and
+    // `blazer_core` — the whole agent, tools and skills engine — logged NOTHING
+    // in production at any level. That is why the post-turn skill reflection
+    // could stop producing notices and stay broken: even its own timeout
+    // warning had nowhere to go. Honour RUST_LOG, and keep blazer_core in the
+    // fallback so a default deployment can still see agent-level warnings.
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        tracing_subscriber::EnvFilter::new("blazer_server=debug,blazer_core=info,tower_http=debug")
+    });
+    tracing_subscriber::fmt().with_env_filter(filter).init();
 
     // Internal server-to-server token: generated once at startup and exported
     // into our own process env so the agents we spawn inherit it. Tools that call

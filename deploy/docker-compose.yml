@@ -99,7 +99,7 @@ services:
       - ./blazer-server.toml:/opt/blazer/config/blazer-server.toml:ro
 
     environment:
-      RUST_LOG: blazer_server=info,tower_http=warn
+      RUST_LOG: blazer_server=info,blazer_core=info,tower_http=warn
       # El provider activo apunta a la MI50 local
       BLAZER_ACTIVE_PROVIDER: mi50-local
 

@@ -6,11 +6,41 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use super::helpers::{extract_xml_tag, skill_truncate};
+use super::helpers::{extract_xml_tag, skill_truncate, strip_thinking_blocks};
 
 /// Upper bound on the post-turn reflection call. It no longer rides the turn's
 /// cancellation token, so this is the only thing that reclaims a stuck one.
 const REFLECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// How every reflection ends, named.
+///
+/// The bug this exists for: `run_skill_reflection` had seven bare `return`s and
+/// not one of them said anything. A provider error, a timeout, a model that
+/// answered NONE and a model whose XML we failed to parse were all the same
+/// observable event — nothing — so the feature could stop working and stay
+/// broken indefinitely with no signal anywhere. Every terminal path now names
+/// itself; the caller logs it, and tests assert on it instead of on silence.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ReflectionOutcome {
+    /// The model judged the turn not worth saving. The expected common case.
+    NothingToSave,
+    /// The provider never finished inside `REFLECTION_TIMEOUT`.
+    TimedOut,
+    /// The provider reported an error mid-stream.
+    ProviderError(String),
+    /// The stream closed without a single token.
+    EmptyResponse,
+    /// Not a NONE, but no usable `<SKILL>` block either.
+    Unparseable { missing: &'static str },
+    /// The model echoed the prompt's own template instead of filling it in.
+    TemplatePlaceholder,
+    /// Offered to the user as a proposal (any non-bypass mode).
+    Proposed,
+    /// Written to the skill store and announced (bypass mode only).
+    Saved,
+    /// Bypass mode found a skill but `skill_write` refused it.
+    WriteFailed(String),
+}
 
 /// For each skill loaded this turn, decide success: explicitly UNHELPFUL → false,
 /// otherwise true (HELPFUL or unmentioned). Robust to a missing/garbled block.
@@ -110,10 +140,84 @@ pub(crate) struct SkillReflectionInput {
     pub cancel: CancellationToken,
 }
 
+/// The reflection answer as the parser should see it.
+///
+/// Two things ride on the same token stream as the XML and neither is a reason
+/// to throw the answer away: a reasoning model's `<think>` block (the OpenAI
+/// client re-emits `reasoning_content` as `<think>…</think>` tokens, so every
+/// reasoning model's reflection arrives prefixed with one), and the markdown
+/// fence small models like to wrap XML in. Stripping both here is what makes
+/// the parse tolerant of realistic output instead of only the idealised form.
+fn clean_reflection_output(raw: &str) -> String {
+    let without_thinking = strip_thinking_blocks(raw);
+    without_thinking
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("```"))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
+/// Whitespace-collapsed form, for comparing model text against a literal we
+/// put in the prompt without depending on how the model reflowed it.
+fn collapse_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// True when `<BODY>` is the prompt's own stub echoed back rather than a real
+/// procedure.
+///
+/// This used to be `body.trim_start().starts_with("## When to use\n...")` — an
+/// exact match on one literal spelling, including the newline. Any drift (an
+/// extra blank line, `## When to use ...` on one line) sailed past it, and a
+/// *genuine* body that opened with the same heading was at the mercy of the
+/// same coin flip. Compare on collapsed whitespace and only against the stub:
+/// the heading followed immediately by the literal ellipsis. A real body says
+/// something after the heading, so it survives. `skill_write` re-validates
+/// anyway, so a miss here is caught one layer down.
+fn is_template_body(body: &str) -> bool {
+    let collapsed = collapse_ws(body).to_ascii_lowercase();
+    collapsed.is_empty() || collapsed.starts_with("## when to use ...")
+}
+
 /// Runs the post-turn skill reflection off the critical path. Safe to `tokio::spawn`:
 /// it owns all its inputs and a clone of `event_tx`, which it drops on return
 /// (closing the per-turn channel once the turn's agent is also gone).
+///
+/// Delegates to [`reflect`] so that every way this can end has a name, and logs
+/// it. Nothing here is allowed to fail quietly: this runs in a detached task
+/// where a silent `return` is invisible forever.
 pub(crate) async fn run_skill_reflection(input: SkillReflectionInput) {
+    let started = std::time::Instant::now();
+    let outcome = reflect(input).await;
+    let elapsed_ms = started.elapsed().as_millis();
+    match &outcome {
+        // Working-as-intended endings: debug, so a `blazer_core=debug` run can
+        // still tell "the model said no" apart from "it never ran".
+        ReflectionOutcome::NothingToSave
+        | ReflectionOutcome::Proposed
+        | ReflectionOutcome::Saved => {
+            tracing::debug!(
+                target: "blazer::skills",
+                outcome = ?outcome,
+                elapsed_ms,
+                "skill reflection finished"
+            );
+        }
+        // Everything else means the feature did not work this turn. Say so.
+        _ => {
+            tracing::warn!(
+                target: "blazer::skills",
+                outcome = ?outcome,
+                elapsed_ms,
+                "skill reflection produced nothing usable"
+            );
+        }
+    }
+}
+
+async fn reflect(input: SkillReflectionInput) -> ReflectionOutcome {
     let existing = build_skills_prompt(input.manifest.as_deref()).unwrap_or_default();
     let system = build_reflection_system(
         &existing,
@@ -149,26 +253,37 @@ pub(crate) async fn run_skill_reflection(input: SkillReflectionInput) {
     // completion, so anything past it is stuck rather than slow.
     let collect = async {
         let mut out = String::new();
+        let mut error = None;
         while let Some(ev) = rx.recv().await {
             match ev {
                 StreamEvent::Token { content } => out.push_str(&content),
-                _ => break,
+                // A failed reflection call used to look exactly like a model
+                // with nothing to save: `_ => break` swallowed the error and
+                // left `out` empty. Carry it out so the caller can say so.
+                StreamEvent::Error { message } => {
+                    error = Some(message);
+                    break;
+                }
+                StreamEvent::Done { .. } => break,
+                // Not answers, and NOT a reason to stop reading. The old
+                // catch-all `break` meant any provider that put one of these
+                // ahead of the text truncated the reflection to nothing.
+                // Mirrors how the Goal-mode judge drains its stream.
+                StreamEvent::Reasoning(_) | StreamEvent::ToolCalls(_) => {}
             }
         }
-        out
+        (out, error)
     };
-    let out = match tokio::time::timeout(REFLECTION_TIMEOUT, collect).await {
-        Ok(out) => out.trim().to_string(),
+    let (out, stream_error) = match tokio::time::timeout(REFLECTION_TIMEOUT, collect).await {
+        Ok((out, error)) => (out.trim().to_string(), error),
         Err(_) => {
             input.cancel.cancel();
-            tracing::warn!(
-                target: "blazer::skills",
-                "skill reflection timed out after {}s; dropping it",
-                REFLECTION_TIMEOUT.as_secs()
-            );
-            return;
+            return ReflectionOutcome::TimedOut;
         }
     };
+    if let Some(message) = stream_error {
+        return ReflectionOutcome::ProviderError(message);
+    }
 
     if !input.used_now.is_empty() {
         for (name, ok) in skill_used_verdict(&out, &input.used_now) {
@@ -191,51 +306,68 @@ pub(crate) async fn run_skill_reflection(input: SkillReflectionInput) {
         }
     }
 
-    if out.is_empty() || out.starts_with("NONE") {
-        return;
+    if out.is_empty() {
+        return ReflectionOutcome::EmptyResponse;
+    }
+    // Parse the cleaned text, not the raw stream: a reasoning model prefixes
+    // every answer with a `<think>` block, so `out.starts_with("NONE")` was
+    // false even for a plain NONE and the turn fell through to be reported as
+    // a parse failure instead.
+    let cleaned = clean_reflection_output(&out);
+    if cleaned.is_empty() || cleaned.starts_with("NONE") {
+        return ReflectionOutcome::NothingToSave;
     }
 
-    let name = match extract_xml_tag(&out, "NAME") {
+    let name = match extract_xml_tag(&cleaned, "NAME") {
         Some(n) => n.trim().to_string(),
-        None => return,
+        None => return ReflectionOutcome::Unparseable { missing: "NAME" },
     };
-    let desc = match extract_xml_tag(&out, "DESC") {
+    let desc = match extract_xml_tag(&cleaned, "DESC") {
         Some(d) => d.trim().to_string(),
-        None => return,
+        None => return ReflectionOutcome::Unparseable { missing: "DESC" },
     };
     let is_placeholder = name.is_empty()
         || name.eq_ignore_ascii_case("kebab-case-name")
         || desc.eq_ignore_ascii_case("one line: when to use it");
     if is_placeholder {
-        return;
+        return ReflectionOutcome::TemplatePlaceholder;
     }
-    let category = extract_xml_tag(&out, "CATEGORY").unwrap_or_else(|| "general".into());
+    let category = extract_xml_tag(&cleaned, "CATEGORY").unwrap_or_else(|| "general".into());
 
-    if !input.autonomous {
+    // Autonomous (bypass) is the only mode that writes, and the only mode that
+    // asked for a `<BODY>`. Without a usable one there is nothing to save — but
+    // the finding itself is still real, so fall back to proposing it rather
+    // than dropping it. Losing the body used to lose the whole notice too.
+    let body = if input.autonomous {
+        extract_xml_tag(&cleaned, "BODY").filter(|b| !is_template_body(b))
+    } else {
+        None
+    };
+
+    let Some(body) = body else {
         let _ = input
             .event_tx
             .send(AgentMessage::SkillNotice {
                 text: skill_proposal_notice(&name, &desc),
             })
             .await;
-        return;
-    }
-
-    // Autonomous (bypass): the BODY was requested, so it must be present to write.
-    let body = match extract_xml_tag(&out, "BODY") {
-        Some(b) if !b.trim_start().starts_with("## When to use\n...") => b,
-        _ => return,
+        return ReflectionOutcome::Proposed;
     };
+
     let args = serde_json::json!({
         "name": name, "category": category, "description": desc, "body": body, "scope": "global"
     });
-    if skill_write(&args, input.manifest.as_deref()).await.is_ok() {
-        let _ = input
-            .event_tx
-            .send(AgentMessage::SkillNotice {
-                text: skill_saved_notice(&name, &desc),
-            })
-            .await;
+    match skill_write(&args, input.manifest.as_deref()).await {
+        Ok(_) => {
+            let _ = input
+                .event_tx
+                .send(AgentMessage::SkillNotice {
+                    text: skill_saved_notice(&name, &desc),
+                })
+                .await;
+            ReflectionOutcome::Saved
+        }
+        Err(e) => ReflectionOutcome::WriteFailed(e.to_string()),
     }
 }
 
@@ -350,5 +482,340 @@ mod tests {
             2,
             &PermissionMode::default()
         ));
+    }
+}
+
+/// Tests for the reflection RUN, not just its pure helpers.
+///
+/// Everything below the pure helpers used to be untested: `run_skill_reflection`
+/// had seven silent `return`s and no test drove a single one of them, which is
+/// exactly how the "Aprendí algo reutilizable…" notice could stop appearing
+/// without a red test anywhere. These drive the real async path with a scripted
+/// provider and assert on the named outcome, so a future silent regression
+/// fails a test instead of a user.
+#[cfg(test)]
+mod reflection_run_tests {
+    use super::*;
+    use blazer_common::llm::{LlmHealth, ReasoningTrace};
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+
+    /// Answers one reflection call with a scripted event sequence.
+    struct ScriptedReflectionProvider {
+        events: Mutex<Option<Vec<StreamEvent>>>,
+    }
+
+    impl ScriptedReflectionProvider {
+        fn new(events: Vec<StreamEvent>) -> Self {
+            Self {
+                events: Mutex::new(Some(events)),
+            }
+        }
+    }
+
+    impl LlmProvider for ScriptedReflectionProvider {
+        fn health(&self) -> Pin<Box<dyn Future<Output = anyhow::Result<LlmHealth>> + Send + '_>> {
+            Box::pin(async {
+                Ok(LlmHealth {
+                    status: "ok".into(),
+                    slots_idle: None,
+                    slots_processing: None,
+                })
+            })
+        }
+
+        fn stream_completion(
+            &self,
+            _input: ChatInput,
+            _cancel: CancellationToken,
+        ) -> mpsc::Receiver<StreamEvent> {
+            let events = self
+                .events
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
+                .unwrap_or_default();
+            let (tx, rx) = mpsc::channel(32);
+            tokio::spawn(async move {
+                for event in events {
+                    let _ = tx.send(event).await;
+                }
+            });
+            rx
+        }
+    }
+
+    fn token(text: &str) -> StreamEvent {
+        StreamEvent::Token {
+            content: text.to_string(),
+        }
+    }
+
+    fn done() -> StreamEvent {
+        StreamEvent::Done {
+            tokens_predicted: 1,
+            tokens_evaluated: 1,
+            duration_ms: 1,
+            finish_reason: None,
+        }
+    }
+
+    /// Run one reflection over a scripted stream; returns the outcome and every
+    /// notice it emitted.
+    async fn run(events: Vec<StreamEvent>, autonomous: bool) -> (ReflectionOutcome, Vec<String>) {
+        let (event_tx, mut event_rx) = mpsc::channel(8);
+        let outcome = reflect(SkillReflectionInput {
+            user_input: "arregla el jack de auriculares".into(),
+            final_answer: "hecho: alsactl store".into(),
+            used_now: vec![],
+            oracle_used: false,
+            propose_keep: false,
+            autonomous,
+            manifest: None,
+            provider: Arc::new(ScriptedReflectionProvider::new(events)),
+            event_tx,
+            cancel: CancellationToken::new(),
+        })
+        .await;
+        let mut notices = Vec::new();
+        while let Ok(AgentMessage::SkillNotice { text }) = event_rx.try_recv() {
+            notices.push(text);
+        }
+        (outcome, notices)
+    }
+
+    /// The realistic shape, not the idealised one: a reasoning model streams its
+    /// `<think>` block onto the same token channel, then fences the XML and
+    /// pretty-prints it across lines. Every one of those was a silent death.
+    #[tokio::test]
+    async fn a_messy_reasoning_model_answer_still_proposes_the_skill() {
+        let (outcome, notices) = run(
+            vec![
+                token("<think>\nEl usuario arregló el auto-mute del jack. "),
+                token("¿Es reutilizable? Sí, sirve para cualquier portátil Linux.\n</think>\n\n"),
+                token("```xml\n<SKILL>\n  <NAME>fix-alsa-auto-mute</NAME>\n"),
+                token("  <CATEGORY>troubleshooting</CATEGORY>\n"),
+                token("  <DESC>persist the ALSA mixer state with alsactl store</DESC>\n"),
+                token("</SKILL>\n```\n"),
+                StreamEvent::Reasoning(ReasoningTrace::Plain {
+                    text: "thought".into(),
+                }),
+                done(),
+            ],
+            false,
+        )
+        .await;
+        assert_eq!(outcome, ReflectionOutcome::Proposed);
+        assert_eq!(notices.len(), 1, "exactly one proposal notice");
+        assert!(
+            notices[0].contains("fix-alsa-auto-mute") && notices[0].contains("¿La guardo?"),
+            "the notice must name the skill and ask permission: {}",
+            notices[0]
+        );
+    }
+
+    /// A reasoning model's plain "no" arrives as `<think>…</think>NONE`, which
+    /// `out.starts_with("NONE")` never matched — so the normal, correct case was
+    /// reported (and would now be logged) as a parse failure.
+    #[tokio::test]
+    async fn a_none_behind_a_thinking_block_is_read_as_nothing_to_save() {
+        let (outcome, notices) = run(
+            vec![
+                token("<think>Trivial, un comando suelto.</think>\nNONE"),
+                done(),
+            ],
+            false,
+        )
+        .await;
+        assert_eq!(outcome, ReflectionOutcome::NothingToSave);
+        assert!(notices.is_empty());
+    }
+
+    /// The silent failure this whole investigation is about: a provider error
+    /// was indistinguishable from "the model had nothing to save".
+    #[tokio::test]
+    async fn a_provider_error_is_reported_not_swallowed() {
+        let (outcome, notices) = run(
+            vec![StreamEvent::Error {
+                message: "502 from the backend".into(),
+            }],
+            false,
+        )
+        .await;
+        assert_eq!(
+            outcome,
+            ReflectionOutcome::ProviderError("502 from the backend".into())
+        );
+        assert!(notices.is_empty());
+    }
+
+    /// `_ => break` also stopped the read on any non-token event, so a provider
+    /// that emitted one before the text lost the whole answer.
+    #[tokio::test]
+    async fn a_non_token_event_before_the_text_does_not_truncate_the_answer() {
+        let (outcome, _) = run(
+            vec![
+                StreamEvent::Reasoning(ReasoningTrace::Plain {
+                    text: "leading trace".into(),
+                }),
+                token("<SKILL><NAME>deploy-server</NAME><CATEGORY>ops</CATEGORY><DESC>push the image</DESC></SKILL>"),
+                done(),
+            ],
+            false,
+        )
+        .await;
+        assert_eq!(outcome, ReflectionOutcome::Proposed);
+    }
+
+    /// An empty stream is a real failure (the call produced nothing), and must
+    /// not be filed under "the model said no".
+    #[tokio::test]
+    async fn an_empty_stream_is_not_reported_as_nothing_to_save() {
+        let (outcome, _) = run(vec![done()], false).await;
+        assert_eq!(outcome, ReflectionOutcome::EmptyResponse);
+    }
+
+    /// Bypass mode with a real body: written and announced.
+    #[tokio::test]
+    async fn bypass_mode_saves_a_body_that_only_reflowed_the_template_headings() {
+        let _home = crate::test_support::blazer_home_guard();
+        let (outcome, notices) = run(
+            vec![
+                token("<think>vale la pena</think>\n<SKILL><NAME>fix-alsa-auto-mute</NAME>"),
+                token("<CATEGORY>troubleshooting</CATEGORY><DESC>persist ALSA state</DESC>"),
+                // Opens with the same heading the prompt's stub used. The old
+                // exact-prefix check made this a coin flip on formatting.
+                token("<BODY>## When to use\n\nWhen the headphone jack auto-mute resets on boot.\n\n## Steps\n1. `alsactl store`</BODY></SKILL>"),
+                done(),
+            ],
+            true,
+        )
+        .await;
+        assert_eq!(outcome, ReflectionOutcome::Saved);
+        assert_eq!(notices.len(), 1);
+        assert!(
+            notices[0].contains("quita la skill"),
+            "the saved notice must say how to remove it: {}",
+            notices[0]
+        );
+    }
+
+    /// Bypass mode with the prompt's stub echoed back: still rejected as a
+    /// template, but the finding is no longer thrown away — it falls back to a
+    /// proposal instead of vanishing.
+    #[tokio::test]
+    async fn bypass_mode_falls_back_to_a_proposal_when_the_body_is_the_template() {
+        let _home = crate::test_support::blazer_home_guard();
+        let (outcome, notices) = run(
+            vec![
+                token("<SKILL><NAME>fix-alsa-auto-mute</NAME><CATEGORY>ops</CATEGORY>"),
+                token("<DESC>persist ALSA state</DESC>"),
+                token("<BODY>## When to use ...\n## Steps\n1. ...</BODY></SKILL>"),
+                done(),
+            ],
+            true,
+        )
+        .await;
+        assert_eq!(outcome, ReflectionOutcome::Proposed);
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].contains("¿La guardo?"));
+    }
+
+    /// The placeholder guard still holds: a model echoing the whole template
+    /// must not produce a skill called "kebab-case-name".
+    #[tokio::test]
+    async fn an_echoed_template_is_named_as_such() {
+        let (outcome, notices) = run(
+            vec![
+                token("<SKILL><NAME>kebab-case-name</NAME><CATEGORY>one-word</CATEGORY><DESC>one line: when to use it</DESC></SKILL>"),
+                done(),
+            ],
+            false,
+        )
+        .await;
+        assert_eq!(outcome, ReflectionOutcome::TemplatePlaceholder);
+        assert!(notices.is_empty());
+    }
+
+    /// Prose that never emitted the XML: a real failure, named by which tag was
+    /// missing rather than returning nothing.
+    #[tokio::test]
+    async fn an_answer_without_the_xml_names_the_missing_tag() {
+        let (outcome, _) = run(
+            vec![
+                token("Sí, creo que se aprendió algo reutilizable sobre ALSA."),
+                done(),
+            ],
+            false,
+        )
+        .await;
+        assert_eq!(outcome, ReflectionOutcome::Unparseable { missing: "NAME" });
+    }
+
+    /// A provider that never answers must be reclaimed by the timeout and say
+    /// so — the reflection owns its own token, so nothing else can free it.
+    #[tokio::test(start_paused = true)]
+    async fn a_wedged_provider_times_out_and_reports_it() {
+        struct StallingProvider;
+        impl LlmProvider for StallingProvider {
+            fn health(
+                &self,
+            ) -> Pin<Box<dyn Future<Output = anyhow::Result<LlmHealth>> + Send + '_>> {
+                Box::pin(async {
+                    Ok(LlmHealth {
+                        status: "ok".into(),
+                        slots_idle: None,
+                        slots_processing: None,
+                    })
+                })
+            }
+            fn stream_completion(
+                &self,
+                _input: ChatInput,
+                cancel: CancellationToken,
+            ) -> mpsc::Receiver<StreamEvent> {
+                let (tx, rx) = mpsc::channel(4);
+                tokio::spawn(async move {
+                    cancel.cancelled().await;
+                    drop(tx);
+                });
+                rx
+            }
+        }
+        let (event_tx, _event_rx) = mpsc::channel(4);
+        let outcome = reflect(SkillReflectionInput {
+            user_input: "algo".into(),
+            final_answer: "algo".into(),
+            used_now: vec![],
+            oracle_used: false,
+            propose_keep: false,
+            autonomous: false,
+            manifest: None,
+            provider: Arc::new(StallingProvider),
+            event_tx,
+            cancel: CancellationToken::new(),
+        })
+        .await;
+        assert_eq!(outcome, ReflectionOutcome::TimedOut);
+    }
+
+    #[test]
+    fn cleaning_keeps_the_xml_and_drops_the_reasoning_and_fences() {
+        let cleaned = clean_reflection_output(
+            "<think>dudas</think>\n```xml\n<SKILL><NAME>a</NAME></SKILL>\n```",
+        );
+        assert_eq!(cleaned, "<SKILL><NAME>a</NAME></SKILL>");
+    }
+
+    #[test]
+    fn only_the_stub_counts_as_a_template_body() {
+        assert!(is_template_body("## When to use\n...\n## Steps\n1. ..."));
+        assert!(is_template_body("## When to use ...")); // reflowed onto one line
+        assert!(is_template_body("   "));
+        assert!(
+            !is_template_body("## When to use\nWhen the jack resets on boot.\n## Steps\n1. store"),
+            "a real body opening with the same heading must survive"
+        );
     }
 }

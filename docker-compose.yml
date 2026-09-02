@@ -30,7 +30,7 @@ services:
       # Mount workspace for the agent to operate on
       # - /home/user/my-project:/workspace:rw
     environment:
-      RUST_LOG: blazer_server=info,tower_http=warn
+      RUST_LOG: blazer_server=info,blazer_core=info,tower_http=warn
     extra_hosts:
       - "host.docker.internal:host-gateway"
     networks:

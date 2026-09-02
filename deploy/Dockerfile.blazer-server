@@ -144,6 +144,6 @@ COPY deploy/blazer-server.toml ./config/blazer-server.toml
 
 EXPOSE 3000
 
-ENV RUST_LOG=blazer_server=info,tower_http=warn
+ENV RUST_LOG=blazer_server=info,blazer_core=info,tower_http=warn
 
 CMD ["./bin/blazer-server", "./config/blazer-server.toml"]
