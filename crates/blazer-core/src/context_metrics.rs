@@ -166,6 +166,11 @@ pub struct CompactionThresholds {
     pub emergency_keep_messages: usize,
     pub micro_prune_threshold_chars: usize,
     pub micro_prune_target_chars: usize,
+    /// Target for tool results the agent is GOVERNED BY rather than informed by
+    /// (see `is_governing_tool_result` in `compaction.rs`). A `skill_read` body
+    /// is the contract the model is mid-execution of, and cutting it to 500
+    /// chars deletes the middle — the rules — while the model keeps working.
+    pub micro_prune_contract_target_chars: usize,
     pub micro_prune_oldest_fraction: f32,
 }
 
@@ -183,6 +188,11 @@ impl Default for CompactionThresholds {
             emergency_keep_messages: 10,
             micro_prune_threshold_chars: 1_500,
             micro_prune_target_chars: 500,
+            // The largest installed skill body measured 32.4 KB and `skill_read`
+            // prepends a file tree, so 40 000 chars carries every one of them
+            // whole. It is a ceiling, not an exemption: beyond it a body is cut
+            // like any other result, keeping 30 K head + 10 K tail.
+            micro_prune_contract_target_chars: 40_000,
             micro_prune_oldest_fraction: 0.5,
         }
     }

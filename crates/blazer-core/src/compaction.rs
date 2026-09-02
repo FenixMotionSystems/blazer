@@ -624,11 +624,66 @@ fn prune_tool_result(result: &str, target_chars: usize) -> String {
     format!("{head}\n[…{omitted} chars omitted by micro-compact…]\n{tail}")
 }
 
+/// Tool results the agent is GOVERNED BY, not merely informed by.
+///
+/// The bug: `skill_read` returns the procedure the model is mid-execution of,
+/// and micro-compaction treated it like a `web_search` dump — 40 000 chars cut
+/// to 500 (375 head + 125 tail). For `diagram-design` that deleted the
+/// connector rules the skill itself calls "non-negotiable", the pre-output
+/// checklist and the whole design system; the model kept drawing, unaware, with
+/// rules it no longer had. Measured: 67 of 67 installed skills clear the
+/// 1 500-char threshold (median body 8.1 KB, max 32.4 KB), so this fired on
+/// every skill, not on an outlier.
+///
+/// The line is NOT "anything useful". It is: the value of this result outlives
+/// the turn that fetched it, AND nothing in the loop will make the model fetch
+/// it again. A skill is read once at the start of a task and applied over the
+/// turns that follow — which is precisely what puts it in the oldest half this
+/// pass prunes.
+///
+/// Deliberately OUT, so the carve-out does not drift into "everything":
+/// - `read_file` — the largest source of bytes in a coding session, and
+///   deterministically re-fetchable from a path the model still has in `args`.
+///   Exempting it would turn micro-compaction into a no-op.
+/// - `plan_read` / `todo_read` — mutable and re-read constantly, so the current
+///   copy already sits in the protected recent half. Preserving an old one is
+///   worse than dropping it: it resurrects a plan `plan_write` has superseded.
+/// - `memory_read` — its value is normally consumed by the turn that asked for
+///   it, and the memory index in the system prompt still names the file.
+fn is_governing_tool_result(tool_name: &str) -> bool {
+    matches!(
+        blazer_common::tools::ToolType::from_name(tool_name),
+        Some(blazer_common::tools::ToolType::SkillRead)
+    )
+}
+
+/// Indices of the governing tool results that are still LIVE: for each distinct
+/// (tool, arguments) pair, only the most recent one.
+///
+/// Without this the carve-out just moves the failure — an agent that read three
+/// skills, or re-read one five times, would pin >100 KB of history that nothing
+/// can reclaim. An earlier read of the same skill is byte-identical redundancy,
+/// so it goes back to the ordinary budget; two DIFFERENT skills are two
+/// different contracts and both survive.
+fn live_governing_indices(entries: &[crate::SessionEntry]) -> std::collections::HashSet<usize> {
+    let mut seen = std::collections::HashSet::new();
+    let mut live = std::collections::HashSet::new();
+    for (i, entry) in entries.iter().enumerate().rev() {
+        if let crate::SessionEntry::ToolCall { name, args, .. } = entry {
+            if is_governing_tool_result(name) && seen.insert(format!("{name}\u{0}{args}")) {
+                live.insert(i);
+            }
+        }
+    }
+    live
+}
+
 pub fn micro_compact_entries(
     entries: &[crate::SessionEntry],
     thresholds: &crate::context_metrics::CompactionThresholds,
 ) -> Vec<crate::SessionEntry> {
     let cutoff = ((entries.len() as f32) * thresholds.micro_prune_oldest_fraction).floor() as usize;
+    let live_contracts = live_governing_indices(entries);
     entries
         .iter()
         .enumerate()
@@ -643,11 +698,17 @@ pub fn micro_compact_entries(
                     result,
                     ts,
                 } => {
+                    // A contract gets a far larger budget, not an exemption:
+                    // micro is the cheap pass that sheds obvious noise, and a
+                    // runaway body must still have a ceiling. Auto (LLM summary)
+                    // and Emergency do not honour this, so nothing is immortal.
+                    let target = if live_contracts.contains(&i) {
+                        thresholds.micro_prune_contract_target_chars
+                    } else {
+                        thresholds.micro_prune_target_chars
+                    };
                     if result.chars().count() > thresholds.micro_prune_threshold_chars {
-                        let truncated = prune_tool_result(
-                            result,
-                            thresholds.micro_prune_target_chars,
-                        );
+                        let truncated = prune_tool_result(result, target);
                         crate::SessionEntry::ToolCall {
                             name: name.clone(),
                             args: args.clone(),
@@ -1066,6 +1127,19 @@ mod multinivel_tests {
         }
     }
 
+    fn make_named_tool_entry(
+        name: &str,
+        args: serde_json::Value,
+        result: &str,
+    ) -> crate::SessionEntry {
+        crate::SessionEntry::ToolCall {
+            name: name.into(),
+            args,
+            result: result.to_string(),
+            ts: "2026-01-01T00:00:00Z".into(),
+        }
+    }
+
     fn make_user_entry(content: &str) -> crate::SessionEntry {
         crate::SessionEntry::User {
             content: content.to_string(),
@@ -1142,6 +1216,148 @@ mod multinivel_tests {
         if let crate::SessionEntry::ToolCall { result, .. } = &compacted[0] {
             assert_eq!(result.len(), 100);
         }
+    }
+
+    /// A `skill_read` result is the contract the model is executing, not a
+    /// `web_search` dump. Micro-compaction cut a 40 000-char body down to 500
+    /// (375 head + 125 tail) — for `diagram-design` that deleted the connector
+    /// rules the skill itself calls "non-negotiable", the pre-output checklist
+    /// and the whole design system, and the model kept drawing, unaware.
+    /// Measured: 67 of 67 installed skills clear the 1 500-char threshold
+    /// (median body 8.1 KB), so this fired on every skill, not an outlier.
+    #[test]
+    fn a_skill_body_is_not_pruned_like_a_search_dump() {
+        let body = format!(
+            "# diagram-design\n{}\nCONNECTOR RULES: non-negotiable\n{}\nend",
+            "prose ".repeat(2_000),
+            "more ".repeat(2_000),
+        );
+        let entries = vec![
+            make_named_tool_entry(
+                "skill_read",
+                serde_json::json!({"name": "diagram-design"}),
+                &body,
+            ),
+            make_tool_entry("recent"),
+        ];
+        let compacted = micro_compact_entries(&entries, &CompactionThresholds::default());
+        let crate::SessionEntry::ToolCall { result: kept, .. } = &compacted[0] else {
+            panic!("expected a ToolCall");
+        };
+        assert_eq!(kept, &body, "the contract must survive whole");
+        assert!(!kept.contains("omitted by micro-compact"));
+    }
+
+    /// The carve-out is keyed on the tool, not on size: the pass still has to
+    /// shed the noise it exists to shed.
+    #[test]
+    fn a_search_dump_is_still_pruned_hard_next_to_a_skill() {
+        let dump = "hit ".repeat(2_000);
+        let entries = vec![
+            make_named_tool_entry("web_search", serde_json::json!({"query": "rust"}), &dump),
+            make_named_tool_entry(
+                "read_file",
+                serde_json::json!({"path": "src/lib.rs"}),
+                &dump,
+            ),
+            make_tool_entry("recent"),
+            make_tool_entry("recent"),
+        ];
+        let compacted = micro_compact_entries(&entries, &CompactionThresholds::default());
+        for i in [0, 1] {
+            let crate::SessionEntry::ToolCall { name, result, .. } = &compacted[i] else {
+                panic!("expected a ToolCall");
+            };
+            assert!(
+                result.contains("omitted by micro-compact"),
+                "{name} is a dump, not a contract: {result}"
+            );
+        }
+    }
+
+    /// Not an exemption — a much larger cap. An adversarial or runaway body
+    /// still gets cut, and still keeps both ends.
+    #[test]
+    fn a_skill_body_past_the_contract_cap_is_still_cut() {
+        let thresholds = CompactionThresholds {
+            micro_prune_contract_target_chars: 1_000,
+            ..Default::default()
+        };
+        let body = format!("{}TAIL", "x".repeat(50_000));
+        let entries = vec![
+            make_named_tool_entry("skill_read", serde_json::json!({"name": "huge"}), &body),
+            make_tool_entry("recent"),
+        ];
+        let compacted = micro_compact_entries(&entries, &thresholds);
+        let crate::SessionEntry::ToolCall { result: kept, .. } = &compacted[0] else {
+            panic!("expected a ToolCall");
+        };
+        assert!(kept.chars().count() < 1_200, "the cap must bite");
+        assert!(kept.contains("omitted by micro-compact"));
+        assert!(kept.ends_with("TAIL"), "both ends are kept: {kept}");
+    }
+
+    /// Three 40 KB skill bodies pinned in history forever would only move the
+    /// failure. Re-reading the SAME skill is byte-identical redundancy, so only
+    /// the last read of it keeps the contract budget.
+    #[test]
+    fn only_the_last_read_of_a_skill_keeps_the_contract_budget() {
+        let body = "rule ".repeat(2_000);
+        let args = serde_json::json!({"name": "diagram-design"});
+        let entries = vec![
+            make_named_tool_entry("skill_read", args.clone(), &body),
+            make_named_tool_entry("skill_read", args.clone(), &body),
+            make_tool_entry("recent"),
+            make_tool_entry("recent"),
+        ];
+        let compacted = micro_compact_entries(&entries, &CompactionThresholds::default());
+        let crate::SessionEntry::ToolCall { result: first, .. } = &compacted[0] else {
+            panic!("expected a ToolCall");
+        };
+        let crate::SessionEntry::ToolCall { result: second, .. } = &compacted[1] else {
+            panic!("expected a ToolCall");
+        };
+        assert!(
+            first.contains("omitted by micro-compact"),
+            "the superseded copy is redundant: {first}"
+        );
+        assert_eq!(second, &body, "the live copy is the contract");
+    }
+
+    /// Two DIFFERENT skills are two different contracts; neither supersedes the
+    /// other, so both survive.
+    #[test]
+    fn two_different_skills_both_keep_their_bodies() {
+        let body = "rule ".repeat(2_000);
+        let entries = vec![
+            make_named_tool_entry("skill_read", serde_json::json!({"name": "a"}), &body),
+            make_named_tool_entry("skill_read", serde_json::json!({"name": "b"}), &body),
+            make_tool_entry("recent"),
+            make_tool_entry("recent"),
+        ];
+        let compacted = micro_compact_entries(&entries, &CompactionThresholds::default());
+        for i in [0, 1] {
+            let crate::SessionEntry::ToolCall { result, .. } = &compacted[i] else {
+                panic!("expected a ToolCall");
+            };
+            assert_eq!(result, &body);
+        }
+    }
+
+    /// The wire name is whatever the provider echoed back; `SkillRead` is the
+    /// same tool as `skill_read` and must get the same treatment.
+    #[test]
+    fn the_carve_out_follows_the_tool_alias_not_the_literal_string() {
+        let body = "rule ".repeat(2_000);
+        let entries = vec![
+            make_named_tool_entry("SkillRead", serde_json::json!({"name": "a"}), &body),
+            make_tool_entry("recent"),
+        ];
+        let compacted = micro_compact_entries(&entries, &CompactionThresholds::default());
+        let crate::SessionEntry::ToolCall { result, .. } = &compacted[0] else {
+            panic!("expected a ToolCall");
+        };
+        assert_eq!(result, &body);
     }
 
     #[test]
