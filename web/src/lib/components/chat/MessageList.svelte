@@ -8,6 +8,7 @@
   import { matchArtifactLink } from '$lib/artifactLinks';
   import { renderMarkdown as renderContent, escHtml } from '$lib/markdown';
   import { formatToolArgsSummary } from '$lib/toolArgs';
+  import { skillLoadName } from '$lib/skillNotes';
   import { extractCitations } from '$lib/citations';
   import Citations from './Citations.svelte';
   import ResearchCard from '$lib/components/research/ResearchCard.svelte';
@@ -334,23 +335,34 @@
 
         {#if msg.toolCalls?.length}
           {#each msg.toolCalls as tc}
-            <div class="tool-row" class:awaiting={tc.requires_approval && tc.status === 'running'}>
-              <span class="tool-name">{tc.name}</span>
-              <span class="tool-args">{formatToolArgsSummary(tc.args)}</span>
-              {#if tc.requires_approval && tc.status === 'running'}
-                <div class="tool-approval">
-                  {#if tc.risk_warning}
-                    <div class="risk-warning">{tc.risk_warning}</div>
-                  {/if}
-                  <button class="btn-allow" onclick={() => onapprove?.(tc.id ?? '')}>✓ Allow</button>
-                  <button class="btn-deny"  onclick={() => onreject?.(tc.id ?? '')}>✕ Deny</button>
-                </div>
-              {:else}
-                <span class="tool-ok">
-                  {tc.status === 'done' ? '✓ done' : tc.status === 'error' ? '✕ error' : '…'}
-                </span>
-              {/if}
-            </div>
+            {#if skillLoadName(tc)}
+              <!-- A skill load is a note, not a call: no args, no status badge,
+                   nothing to expand. The skill's NAME is the whole payload —
+                   it is the thing the reader was missing. -->
+              <div class="skill-note">
+                <span class="skill-note-icon" aria-hidden="true">📖</span>
+                <span class="skill-note-label">{copy.skillLoaded}</span>
+                <span class="skill-note-name">{skillLoadName(tc)}</span>
+              </div>
+            {:else}
+              <div class="tool-row" class:awaiting={tc.requires_approval && tc.status === 'running'}>
+                <span class="tool-name">{tc.name}</span>
+                <span class="tool-args">{formatToolArgsSummary(tc.args)}</span>
+                {#if tc.requires_approval && tc.status === 'running'}
+                  <div class="tool-approval">
+                    {#if tc.risk_warning}
+                      <div class="risk-warning">{tc.risk_warning}</div>
+                    {/if}
+                    <button class="btn-allow" onclick={() => onapprove?.(tc.id ?? '')}>✓ Allow</button>
+                    <button class="btn-deny"  onclick={() => onreject?.(tc.id ?? '')}>✕ Deny</button>
+                  </div>
+                {:else}
+                  <span class="tool-ok">
+                    {tc.status === 'done' ? '✓ done' : tc.status === 'error' ? '✕ error' : '…'}
+                  </span>
+                {/if}
+              </div>
+            {/if}
           {/each}
         {/if}
 
@@ -794,6 +806,26 @@
   color: var(--red);
 }
 .btn-deny:hover { background: rgba(248,113,113,0.2); transform: translateY(-1px); }
+/* Skill load note. Same geometry as .tool-row so it keeps the transcript's
+   rhythm, but tinted with the accent and carrying no status badge, no
+   approval buttons and no pulse — it must read as "the agent found the right
+   instructions", never as an error, a warning or something awaiting the user. */
+.skill-note {
+  display: flex; align-items: center; gap: 8px;
+  background: var(--accent-soft); border: 1px solid var(--border);
+  border-radius: var(--r-sm); padding: 7px 12px; margin: 3px 0;
+  font-size: 12px; font-family: var(--font-mono);
+  animation: scale-pop 0.25s ease-out;
+}
+.skill-note-icon  { flex-shrink: 0; }
+.skill-note-label { color: var(--text-2); flex-shrink: 0; }
+/* The name is the payload — the answer to "which skill is this coming from" —
+   so it gets the weight and the colour. */
+.skill-note-name  {
+  color: var(--accent); font-weight: 600;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+
 .tool-name { color: #a78bfa; font-weight: 600; }
 .tool-args { color: var(--text-3); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tool-ok   { color: var(--green); font-size: 11px; margin-left: auto; white-space: nowrap; }
