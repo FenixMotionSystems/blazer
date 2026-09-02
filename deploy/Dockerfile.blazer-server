@@ -140,6 +140,10 @@ RUN mkdir -p \
 
 # La config real se monta como volumen en docker-compose;
 # este TOML interno es solo el fallback de último recurso.
+# Skills shipped with the image. They land OUTSIDE ~/.blazer (a mounted
+# volume), and blazer reads them at lowest precedence, so anything the
+# user installs shadows them instead of being overwritten on deploy.
+COPY skills/ ./skills/
 COPY deploy/blazer-server.toml ./config/blazer-server.toml
 
 EXPOSE 3000

@@ -104,6 +104,10 @@ COPY --from=web-builder /web/build ./web/build
 # where someone ran `just setup`, so building from a clean checkout died here.
 # Production bind-mounts the real config over /opt/blazer/config read-only, so
 # what gets baked in is only the fallback.
+# Skills shipped with the image. They land OUTSIDE ~/.blazer (a mounted
+# volume), and blazer reads them at lowest precedence, so anything the
+# user installs shadows them instead of being overwritten on deploy.
+COPY skills/ ./skills/
 COPY deploy/server/blazer-server.toml ./config/blazer-server.toml
 
 # Data directories

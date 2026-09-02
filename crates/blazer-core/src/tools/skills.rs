@@ -25,6 +25,26 @@ fn global_skills_base() -> PathBuf {
     crate::session::blazer_dir()
 }
 
+/// Skills shipped inside the deployment itself (`/opt/blazer` in the server
+/// image, overridable with `BLAZER_BUNDLED_SKILLS_DIR`).
+///
+/// READ-ONLY, and the LOWEST precedence of every source: workspace, then
+/// `~/.blazer`, then the Claude tree, then this. Anything the user installed
+/// wins, exactly as the Claude import already behaves — bundling a skill must
+/// never silently replace one somebody chose.
+///
+/// It exists because `~/.blazer/skills` is a mounted volume on the server, not
+/// part of the image: a skill baked into the image would simply not be found.
+/// Copying it into the volume at startup was the alternative, and it would
+/// overwrite the user's own edits on every deploy.
+fn bundled_skills_base() -> Option<PathBuf> {
+    let base = std::env::var_os("BLAZER_BUNDLED_SKILLS_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/opt/blazer"));
+    base.join("skills").is_dir().then_some(base)
+}
+
 /// Base dir of Claude Code's user config (`~/.claude`, or `$CLAUDE_CONFIG_DIR`
 /// when set — Claude Code itself honors that override). `None` when there is
 /// no home or the dir does not exist. Everything under this dir is treated as
@@ -250,13 +270,16 @@ pub async fn skill_read_with_options(
         }
     };
 
-    let dir = find_skill_dir(&base, name).or_else(|| {
-        if opts.claude_code_skills {
-            claude_skills_base().and_then(|base| find_claude_skill_dir(&base, name))
-        } else {
-            None
-        }
-    });
+    let dir = find_skill_dir(&base, name)
+        .or_else(|| {
+            if opts.claude_code_skills {
+                claude_skills_base().and_then(|base| find_claude_skill_dir(&base, name))
+            } else {
+                None
+            }
+        })
+        // Last on disk, so every installed copy shadows the shipped one.
+        .or_else(|| bundled_skills_base().and_then(|base| find_skill_dir(&base, name)));
 
     // Built-in fallback: only when no disk skill (workspace/global/claude)
     // claimed the name — a user skill with the same name always wins.
@@ -836,6 +859,14 @@ pub fn build_skills_prompt_with_options(
             CUSTOMIZE_BLAZER_SKILL_NAME.to_string(),
             CUSTOMIZE_BLAZER_SKILL_DESCRIPTION.to_string(),
         );
+    }
+
+    // Inserted before every other source: the map is overwritten by whatever
+    // comes later, so first place = lowest precedence.
+    if let Some(bundled) = bundled_skills_base() {
+        for (name, desc) in read_skills_from_dir(&bundled).unwrap_or_default() {
+            skills_map.insert(name, desc);
+        }
     }
 
     if opts.claude_code_skills {
@@ -1783,6 +1814,63 @@ mod tests {
             "the model must know the listing is partial, or it will conclude a \
              file it cannot see does not exist"
         );
+    }
+
+    /// The server image ships skills at `/opt/blazer/skills`, outside the
+    /// `~/.blazer` volume. They must be visible — and must lose to anything the
+    /// user installed, or a deploy would quietly replace someone's own copy.
+    #[tokio::test]
+    async fn a_bundled_skill_is_visible_and_loses_to_an_installed_one() {
+        let home = blazer_home_guard();
+        let bundled = tempdir().unwrap();
+        write_skill_at(
+            bundled.path(),
+            "design",
+            "diagram-design",
+            "Shipped with the image.",
+            "BUNDLED BODY",
+        )
+        .unwrap();
+        std::env::set_var("BLAZER_BUNDLED_SKILLS_DIR", bundled.path());
+        let manifest = serde_json::json!({ "memory": {} }).to_string();
+
+        // Visible with nothing installed.
+        let prompt = build_skills_prompt(Some(&manifest)).expect("index");
+        assert!(prompt.contains("diagram-design"), "{prompt}");
+        assert!(prompt.contains("Shipped with the image."), "{prompt}");
+        let out = skill_read(
+            &serde_json::json!({"name": "diagram-design"}),
+            Some(&manifest),
+        )
+        .await
+        .unwrap();
+        assert!(out.contains("BUNDLED BODY"));
+
+        // The user installs their own. It wins, both in the index and the body.
+        write_skill_at(
+            home.path(),
+            "design",
+            "diagram-design",
+            "Mine, edited.",
+            "MY BODY",
+        )
+        .unwrap();
+        let prompt = build_skills_prompt(Some(&manifest)).expect("index");
+        assert!(prompt.contains("Mine, edited."), "{prompt}");
+        assert!(
+            !prompt.contains("Shipped with the image."),
+            "an installed skill must shadow the bundled one: {prompt}"
+        );
+        let out = skill_read(
+            &serde_json::json!({"name": "diagram-design"}),
+            Some(&manifest),
+        )
+        .await
+        .unwrap();
+        assert!(out.contains("MY BODY"), "{out}");
+        assert!(!out.contains("BUNDLED BODY"));
+
+        std::env::remove_var("BLAZER_BUNDLED_SKILLS_DIR");
     }
 
     #[tokio::test]
