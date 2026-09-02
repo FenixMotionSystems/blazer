@@ -8,7 +8,7 @@ use crate::tui::models::*;
 use crate::tui::render::height_cache::{
     collapsed_tools_hash_for_msg, tools_state_hash_for_msg, MessageRenderKey,
 };
-use crate::tui::render::utils::format_tool_args_summary;
+use crate::tui::render::utils::{format_tool_args_summary, skill_load_name};
 use crate::tui::theme::{lerp_rgb, Theme};
 use crate::tui::utils::*;
 use crate::tui::{animation, App};
@@ -316,6 +316,12 @@ fn build_message_lines(
             let actual_path = tool.args.get("path").and_then(|v| v.as_str()).unwrap_or("");
             let path_or_summary = format_tool_args_summary(&tool.args);
             let is_read_only = tool.tool_name == "read_file";
+            // A skill load is a NOTE, not a call: it says where the agent's
+            // instructions just came from. There is no result worth inspecting
+            // behind it, so it gets no fold arrow, no [diff], no modal and no
+            // status glyph — and nothing red or amber either, because finding
+            // the right skill is a good outcome, not a warning.
+            let skill_loaded = skill_load_name(tool);
             let tool_icon_str = ToolType::from_name(&tool.tool_name)
                 .map(|tt| tt.icon().to_string())
                 .unwrap_or_else(|| "⚙".to_string());
@@ -324,22 +330,45 @@ fn build_message_lines(
                 tool_status_display(app, theme, &tool.id, &tool.status, now);
 
             // Build tool header based on type
-            let mut header_spans: Vec<Span> = vec![
-                Span::styled(
-                    format!("{} ", tool_icon_str),
-                    Style::default().fg(status_color),
-                ),
-                Span::styled(
-                    tool.tool_name.clone(),
-                    Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
-                ),
-                Span::raw(" "),
-                Span::styled(path_or_summary, Style::default().fg(theme.fg_dim)),
-                Span::raw("  "),
-                Span::styled(status_icon, Style::default().fg(status_color)),
-            ];
+            let mut header_spans: Vec<Span> = if let Some(skill) = skill_loaded {
+                vec![
+                    // Same grammar as a tool row — icon, label, detail — so the
+                    // note keeps the transcript's rhythm. What is swapped is
+                    // the emphasis: the SKILL NAME is the payload here, so it
+                    // takes the accent and the weight, and the label recedes.
+                    Span::styled(
+                        format!("{} ", tool_icon_str),
+                        Style::default().fg(theme.accent),
+                    ),
+                    Span::styled(tr!(app, "skill-loaded"), Style::default().fg(theme.fg_dim)),
+                    Span::raw(" "),
+                    Span::styled(
+                        skill.to_string(),
+                        Style::default()
+                            .fg(theme.accent)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]
+            } else {
+                vec![
+                    Span::styled(
+                        format!("{} ", tool_icon_str),
+                        Style::default().fg(status_color),
+                    ),
+                    Span::styled(
+                        tool.tool_name.clone(),
+                        Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+                    ),
+                    Span::raw(" "),
+                    Span::styled(path_or_summary, Style::default().fg(theme.fg_dim)),
+                    Span::raw("  "),
+                    Span::styled(status_icon, Style::default().fg(status_color)),
+                ]
+            };
 
-            if is_read_only {
+            if skill_loaded.is_some() {
+                // A note has nothing behind it: no fold, no [diff].
+            } else if is_read_only {
                 // ReadFile: no toggle, no diff - just shows inline content always
             } else {
                 // Other tools: toggle arrow + [diff] button
@@ -355,7 +384,7 @@ fn build_message_lines(
             }
 
             // Calculate exact char offset where "[diff]" starts (all spans except the last "  [diff]")
-            let diff_x_offset: u16 = if !is_read_only {
+            let diff_x_offset: u16 = if !is_read_only && skill_loaded.is_none() {
                 header_spans[..header_spans.len() - 1]
                     .iter()
                     .map(|s| display_width(s.content.as_ref()) as u16)
@@ -367,26 +396,32 @@ fn build_message_lines(
 
             let tool_line = Line::from(header_spans);
 
-            // All tool results are clickable to open the full modal
-            pending_clickables.push(PendingClickable {
-                y_offset: base_y + current_y,
-                height: 1,
-                action: ClickAction::OpenToolModal(tool.clone()),
-            });
-            // Non-read-only tools also get a toggle region for inline expand
-            if !is_read_only {
+            // All tool RESULTS are clickable to open the full modal. A note has
+            // no result to open, so it stays inert: a line that pops a modal
+            // full of raw JSON would be a broken promise, not a note.
+            if skill_loaded.is_none() {
                 pending_clickables.push(PendingClickable {
                     y_offset: base_y + current_y,
                     height: 1,
-                    action: ClickAction::ToggleTool(tool.id.clone()),
+                    action: ClickAction::OpenToolModal(tool.clone()),
                 });
+                // Non-read-only tools also get a toggle region for inline expand
+                if !is_read_only {
+                    pending_clickables.push(PendingClickable {
+                        y_offset: base_y + current_y,
+                        height: 1,
+                        action: ClickAction::ToggleTool(tool.id.clone()),
+                    });
+                }
             }
 
             current_y += visual_height_of(&tool_line, inner.width as usize);
             lines.push(tool_line);
 
             // Inline content
-            if is_read_only {
+            if skill_loaded.is_some() {
+                // Nothing under a note.
+            } else if is_read_only {
                 if let Some(result) = &tool.result {
                     let preview = preview_text_block(&result.output, READ_ONLY_TOOL_PREVIEW_LINES);
                     if looks_like_markdown_path(actual_path) {

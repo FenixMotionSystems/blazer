@@ -1,5 +1,6 @@
 use crate::tui::theme::Theme;
 use crate::tui::App;
+use blazer_common::{ToolExecution, ToolStatus, ToolType};
 use ratatui::{
     style::{Modifier, Style},
     Frame,
@@ -300,6 +301,43 @@ pub fn apply_selection_highlight(frame: &mut Frame, app: &mut App, theme: &Theme
     app.selection_text = clean_terminal_text(&text);
 }
 
+/// The skill a `skill_read` call just loaded, when that call should read as a
+/// NOTE rather than as an ordinary tool row.
+///
+/// A skill load reached the transcript as `📖 skill_read` with an empty
+/// summary — `format_tool_args_summary` knows nothing about a `name`
+/// argument — so the reader saw the agent acquire instructions without seeing
+/// whose. That was the complaint: "no sé de qué skill viene".
+///
+/// Nothing new crosses the wire; the name is already in the call's arguments.
+/// `None` means "render the normal tool row", and it is deliberately returned
+/// for three states:
+///
+///   * `Error` / `Rejected` — "Skill cargada" beside a cross is a lie, and a
+///     load that did not happen is exactly what the generic row shows well.
+///   * `AwaitingApproval` — `skill_read` is not universally auto-approved (Ask
+///     and AcceptEdits both gate it, see
+///     `agent/mod.rs::allows_tool_without_host_approval_pure`), and the
+///     approval affordances hang off the tool row.
+pub fn skill_load_name(tool: &ToolExecution) -> Option<&str> {
+    // Match through `ToolType` rather than on the literal string: it already
+    // accepts both the wire name and the variant spelling a provider may echo.
+    if ToolType::from_name(&tool.tool_name) != Some(ToolType::SkillRead) {
+        return None;
+    }
+    if matches!(
+        tool.status,
+        ToolStatus::Error { .. } | ToolStatus::Rejected | ToolStatus::AwaitingApproval
+    ) {
+        return None;
+    }
+    tool.args
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+}
+
 pub fn format_tool_args_summary(args: &serde_json::Value) -> String {
     if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
         match args.get("description").and_then(|v| v.as_str()) {
@@ -396,5 +434,115 @@ mod tool_args_summary_tests {
     fn command_without_description_still_shows_bare_command() {
         let args = serde_json::json!({ "command": "ls -la" });
         assert_eq!(format_tool_args_summary(&args), "ls -la");
+    }
+}
+
+#[cfg(test)]
+mod skill_load_note_tests {
+    use super::*;
+
+    fn call(name: &str, args: serde_json::Value, status: ToolStatus) -> ToolExecution {
+        ToolExecution {
+            id: "t1".to_string(),
+            tool_name: name.to_string(),
+            args,
+            status,
+            result: None,
+        }
+    }
+
+    fn done() -> ToolStatus {
+        ToolStatus::Success { duration_ms: 3 }
+    }
+
+    #[test]
+    fn names_the_skill_a_finished_load_read() {
+        let tool = call(
+            "skill_read",
+            serde_json::json!({ "name": "diagram-design" }),
+            done(),
+        );
+        assert_eq!(skill_load_name(&tool), Some("diagram-design"));
+    }
+
+    #[test]
+    fn names_it_while_the_load_is_still_running() {
+        let tool = call(
+            "skill_read",
+            serde_json::json!({ "name": "diagram-design" }),
+            ToolStatus::Running {
+                percent: 0,
+                elapsed_ms: 12,
+            },
+        );
+        assert_eq!(skill_load_name(&tool), Some("diagram-design"));
+    }
+
+    #[test]
+    fn accepts_the_variant_spelling_a_provider_may_echo() {
+        let tool = call(
+            "SkillRead",
+            serde_json::json!({ "name": "writing-plans" }),
+            done(),
+        );
+        assert_eq!(skill_load_name(&tool), Some("writing-plans"));
+    }
+
+    // A note carries no status glyph and no approval affordances, so every
+    // state that still needs one keeps the ordinary tool row.
+    #[test]
+    fn a_load_that_did_not_happen_is_not_a_note() {
+        for status in [
+            ToolStatus::Error {
+                message: "skill 'nope' not found".to_string(),
+            },
+            ToolStatus::Rejected,
+            ToolStatus::AwaitingApproval,
+        ] {
+            let tool = call("skill_read", serde_json::json!({ "name": "nope" }), status);
+            assert_eq!(skill_load_name(&tool), None);
+        }
+    }
+
+    #[test]
+    fn other_skill_tools_are_not_skill_loads() {
+        for name in ["read_file", "skill_index", "skill_write", "skill_refine"] {
+            let tool = call(name, serde_json::json!({ "name": "x" }), done());
+            assert_eq!(skill_load_name(&tool), None, "{name} must not be a note");
+        }
+    }
+
+    #[test]
+    fn a_call_with_no_usable_name_yields_no_note() {
+        assert_eq!(
+            skill_load_name(&call("skill_read", serde_json::json!({}), done())),
+            None
+        );
+        assert_eq!(
+            skill_load_name(&call(
+                "skill_read",
+                serde_json::json!({ "name": "   " }),
+                done()
+            )),
+            None
+        );
+        assert_eq!(
+            skill_load_name(&call(
+                "skill_read",
+                serde_json::json!({ "name": 42 }),
+                done()
+            )),
+            None
+        );
+    }
+
+    #[test]
+    fn the_scope_argument_does_not_change_the_name_shown() {
+        let tool = call(
+            "skill_read",
+            serde_json::json!({ "name": "blazer-swarm", "scope": "global" }),
+            done(),
+        );
+        assert_eq!(skill_load_name(&tool), Some("blazer-swarm"));
     }
 }

@@ -296,6 +296,7 @@ system-label = · System  { $timestamp }
 thinking-collapsed = ▶ Thinking...
 thinking-expanded = ▼ Thinking...
 diff-label = [diff]
+skill-loaded = Skill cargada
 preview-hint = vista previa: { $shown } de { $total } líneas · click en la herramienta para abrir completo
 click-diff-hint = click [diff] para ver completo →
 edits-proposed = { $count } cambio(s) propuestos ↓
