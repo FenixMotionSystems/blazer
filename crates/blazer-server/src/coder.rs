@@ -456,6 +456,11 @@ async fn run_coder_job_pipeline(
     let (agent_tx, mut agent_rx) = mpsc::channel(64);
 
     let mut builder = AgentBuilder::new()
+        // A coder job is an agent like any other, so the user's skills switch
+        // governs it too. Left unset it defaulted to `true`, which made the
+        // settings copy ("the agent does not know skills exist") untrue for
+        // this one surface.
+        .skills_enabled(*state.skills_enabled.read().await)
         .main_provider(provider)
         .context_window_tokens(backend_routes.agent.config.context_size_for_active_model() as usize)
         .session_store_dir(session_store_dir.clone())
