@@ -420,6 +420,46 @@ fn slugify(input: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
+/// Cut an IMPORTED skill's description down to the index budget.
+///
+/// `SKILL_DESC_MAX` is enforced by `validate_skill_fields`, which only runs when
+/// `skill_write` is the one creating the skill. A skill imported from
+/// `~/.claude/skills` never passes through that path, so its description reached
+/// the index verbatim — and the index is in the system prompt of EVERY session,
+/// whether the skill is ever used or not. Measured on the installed tree: 43 of
+/// 67 exceed 200 chars (median 231, max 619); `diagram-design` spends 761
+/// enumerating all 39 diagram types.
+///
+/// Cuts on a CHARACTER boundary. The naive `&s[..SKILL_DESC_MAX]` slices by
+/// BYTE, and these descriptions carry accented text: a byte index landing inside
+/// a multi-byte character panics and takes the process down — the same bug
+/// already fixed in blazer-server's research summary.
+///
+/// Backs up to the last word boundary when one is near the cut; a hard cut
+/// mid-word reads as corruption rather than as an elision.
+fn truncate_skill_description(description: &str) -> String {
+    let description = description.trim();
+    if description.chars().count() <= SKILL_DESC_MAX {
+        return description.to_string();
+    }
+    // One char of the budget pays for the ellipsis, so the result still fits.
+    let Some((cut, _)) = description.char_indices().nth(SKILL_DESC_MAX - 1) else {
+        return description.to_string();
+    };
+    let head = &description[..cut];
+    // Only back up to a space in the last quarter. A description with no space
+    // near the cut (a URL, a CJK run) takes the hard cut instead of throwing
+    // away most of its budget hunting for one.
+    let head = match head.rfind(char::is_whitespace) {
+        Some(space) if space * 4 >= head.len() * 3 => &head[..space],
+        _ => head,
+    };
+    format!(
+        "{}…",
+        head.trim_end_matches(|c: char| c.is_whitespace() || c == ',' || c == ';')
+    )
+}
+
 /// Validate + normalize skill fields before persisting. Rejects template
 /// placeholders, empty fields and over-long content so a weak model can't flood
 /// the store with junk or turn a "one line" description into 200 lines. Returns
@@ -831,8 +871,17 @@ pub fn build_skills_prompt_with_options(
         "Call skill_read to load one before using it.".to_string(),
         "".to_string(),
     ];
+    // Truncate HERE and not in `list_claude_skills_in` / `list_skills_in`: this
+    // is the one place the descriptions become system prompt, it covers every
+    // source at once (Claude imports, hand-placed or migrated SKILL.md files
+    // that never went through `skill_write`, built-ins), and the server's
+    // `/api/skills` listing keeps the full text for its UI.
     for (name, desc) in skills_map {
-        lines.push(format!("- {} — {}", name, desc));
+        lines.push(format!(
+            "- {} — {}",
+            name,
+            truncate_skill_description(&desc)
+        ));
     }
 
     Some(lines.join("\n"))
@@ -1490,6 +1539,113 @@ mod tests {
         assert!(
             off.is_none(),
             "toggle off → no claude skills (and the guarded blazer tree is empty)"
+        );
+    }
+
+    /// `SKILL_DESC_MAX` is enforced by `validate_skill_fields`, which only runs
+    /// on WRITE. A skill imported from `~/.claude/skills` never passes through
+    /// it, so its description reached the index verbatim — and that index is in
+    /// the system prompt of EVERY session, used or not. Measured: 43 of 67
+    /// installed skills exceed 200 chars (median 231, max 619);
+    /// `diagram-design` spends 761 enumerating all 39 diagram types.
+    #[test]
+    fn an_imported_description_is_truncated_at_index_time() {
+        let _home = blazer_home_guard();
+        let claude = tempdir().unwrap();
+        let long = format!(
+            "Draw diagrams. Supports {}and finally the SECRET TAIL.",
+            "flowchart sequence class state entity gantt pie journey mindmap ".repeat(12),
+        );
+        assert!(long.chars().count() > 700, "the fixture must be oversized");
+        write_claude_skill(claude.path(), "diagram-design", &long, "body");
+        let prev = set_claude_config_dir(claude.path());
+        let manifest = serde_json::json!({ "memory": {} }).to_string();
+        let prompt = build_skills_prompt(Some(&manifest)).unwrap();
+        restore_claude_config_dir(prev);
+
+        let line = prompt
+            .lines()
+            .find(|l| l.starts_with("- diagram-design —"))
+            .expect("the skill must still be listed");
+        let desc = line.split_once(" — ").unwrap().1;
+        assert!(
+            desc.chars().count() <= SKILL_DESC_MAX,
+            "{} chars still in every system prompt: {desc}",
+            desc.chars().count()
+        );
+        assert!(desc.ends_with('…'), "a cut must be visible: {desc}");
+        assert!(!desc.contains("SECRET TAIL"));
+        assert!(
+            desc.starts_with("Draw diagrams."),
+            "the head is what matters"
+        );
+    }
+
+    /// The naive fix is `&s[..200]`, and these descriptions carry accented text:
+    /// a byte index landing inside a multi-byte character panics and takes the
+    /// process down. Same bug already fixed in the server's research summary.
+    #[test]
+    fn truncating_an_accented_description_is_not_a_panic() {
+        let accented = "Diseña diagramas de flujo, secuencia y estado. ".repeat(20);
+        assert!(
+            accented.len() > accented.chars().count(),
+            "must be multi-byte"
+        );
+        let cut = truncate_skill_description(&accented);
+        assert!(cut.chars().count() <= SKILL_DESC_MAX);
+        assert!(cut.ends_with('…'));
+        // Round-trips as valid UTF-8 with no replacement character.
+        assert!(!cut.contains('\u{fffd}'));
+    }
+
+    #[test]
+    fn a_description_within_the_cap_is_left_exactly_alone() {
+        let short = "Extract PDF text.";
+        assert_eq!(truncate_skill_description(short), short);
+        let exact = "x".repeat(SKILL_DESC_MAX);
+        assert_eq!(truncate_skill_description(&exact), exact);
+    }
+
+    /// A hard cut mid-word reads as corruption; back up to the last space.
+    #[test]
+    fn truncation_prefers_a_word_boundary() {
+        let long = format!("{}supercalifragilistic", "palabra ".repeat(30));
+        let cut = truncate_skill_description(&long);
+        assert!(cut.chars().count() <= SKILL_DESC_MAX);
+        assert!(
+            cut.ends_with("palabra…"),
+            "should end on a whole word: {cut}"
+        );
+    }
+
+    /// No space anywhere near the cut (a URL, a CJK run) → hard cut, still on a
+    /// character boundary, still under the cap.
+    #[test]
+    fn truncation_falls_back_to_a_hard_cut_without_a_word_boundary() {
+        let unbroken = "字".repeat(400);
+        let cut = truncate_skill_description(&unbroken);
+        assert_eq!(cut.chars().count(), SKILL_DESC_MAX);
+        assert!(cut.ends_with('…'));
+    }
+
+    /// Import truncates; a skill BLAZER writes with an over-long description is
+    /// still an error. The cap keeps both roles.
+    #[tokio::test]
+    async fn writing_an_over_long_description_is_still_rejected() {
+        let _home = blazer_home_guard();
+        let long = "palabra ".repeat(40);
+        assert!(long.chars().count() > SKILL_DESC_MAX);
+        let manifest = serde_json::json!({ "memory": {} }).to_string();
+        let args = serde_json::json!({
+            "name": "verbose",
+            "description": long,
+            "body": "## Steps\n1. ...",
+            "scope": "global",
+        });
+        let err = skill_write(&args, Some(&manifest)).await.unwrap_err();
+        assert!(
+            err.to_string().contains("description too long"),
+            "got: {err}"
         );
     }
 
