@@ -1224,6 +1224,10 @@ impl App {
 
         // Build memory prompt from all memory roots
         let claude_code_skills = Self::claude_code_skills_enabled();
+        // Read fresh here, not cached on App: the whole agent is rebuilt on
+        // every submitted turn, so `/skills off` takes effect on the next turn
+        // without a restart.
+        let skills_enabled = Self::skills_enabled();
         let memory_prompt = build_memory_prompt_with_options(
             Some(workspace_dir.as_path()),
             &[
@@ -1338,6 +1342,10 @@ impl App {
             .host_message_receiver(host_rx)
             .with_auto_approve_read_only(self.is_chat_mode())
             .permission_mode(permission_mode)
+            // Master switch: false means `build_skills_prompt` is never called,
+            // so the index never reaches the system prompt and the agent does
+            // not know skills exist. That is the intended semantics, not a bug.
+            .skills_enabled(skills_enabled)
             .claude_code_skills_enabled(claude_code_skills)
             // TUI-only built-in skill (config-schema anti-hallucination
             // vaccine); the server leaves it off. Always on here — no config

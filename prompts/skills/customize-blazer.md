@@ -167,5 +167,7 @@ model_output_tokens = { "qwen3-coder" = 16384 }
 [ui]
 lang = "es"
 theme = "nord"
+skills_enabled = true               # default true; false = el agente NO ve el índice de
+                                    # skills (ni sabe que existen). Se cambia con /skills on|off
 claude_code_skills_enabled = true   # default true; same ~/.claude isolation as the server flag
 ```

@@ -189,6 +189,48 @@ mod tests {
         }
     }
 
+    // `/skills` is the switch that blinds the agent to its own skills; a
+    // missing key would leave the user staring at `{missing: ...}` at exactly
+    // the moment they need to be told what just happened.
+    #[test]
+    fn skills_command_keys_resolve_in_both_languages() {
+        let simple = [
+            "cmddesc-skills",
+            "cmd-skills-status-on",
+            "cmd-skills-status-off",
+            "cmd-skills-usage",
+        ];
+        for lang in [lang_es(), lang_en()] {
+            for key in simple {
+                let msg = t_simple(&lang, key);
+                assert!(
+                    !msg.starts_with("{missing"),
+                    "{key} missing for {lang:?}: {msg}"
+                );
+            }
+            for key in ["cmd-skills-on", "cmd-skills-off"] {
+                let msg = t(&lang, key, &[("path", &"/tmp/blazer-client.toml")]);
+                assert!(
+                    !msg.starts_with("{missing"),
+                    "{key} missing for {lang:?}: {msg}"
+                );
+                assert!(
+                    msg.contains("blazer-client.toml"),
+                    "{key} must interpolate $path for {lang:?}: {msg}"
+                );
+            }
+            let msg = t(&lang, "cmd-skills-save-failed", &[("error", &"XYZ123")]);
+            assert!(
+                !msg.starts_with("{missing"),
+                "cmd-skills-save-failed missing for {lang:?}"
+            );
+            assert!(
+                msg.contains("XYZ123"),
+                "cmd-skills-save-failed must interpolate $error"
+            );
+        }
+    }
+
     // Keys added when the last hardcoded system-message strings were migrated
     // to Fluent (2026-07-08): each must resolve in both languages, and the
     // parameterized ones must interpolate their argument.

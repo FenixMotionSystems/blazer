@@ -134,6 +134,10 @@ pub struct BlazerClientTomlUi {
     /// Read-only import of Claude Code skills (`~/.claude/skills`) and user
     /// memory (`~/.claude/CLAUDE.md`). Absent = true; set false to isolate.
     pub claude_code_skills_enabled: Option<bool>,
+    /// The whole skills subsystem. Absent = true. When false the skills index
+    /// never enters the system prompt, so the agent does not know skills
+    /// exist at all — this is the switch, not a filter.
+    pub skills_enabled: Option<bool>,
     #[serde(flatten)]
     pub extra: BTreeMap<String, toml::Value>,
 }
@@ -740,6 +744,21 @@ model = "nope"
         // What must never happen is a panic on the way in.
         let toml_text = "[workloads.server.title]\nmodel = 42\n";
         assert!(toml::from_str::<super::BlazerClientToml>(toml_text).is_err());
+    }
+
+    #[test]
+    fn ui_skills_enabled_parses_independently_of_the_claude_code_flag() {
+        // Two separate switches: the master one and the ~/.claude import.
+        let parsed: super::BlazerClientToml =
+            toml::from_str("[ui]\nskills_enabled = false\nclaude_code_skills_enabled = true\n")
+                .unwrap();
+        let ui = parsed.ui.unwrap();
+        assert_eq!(ui.skills_enabled, Some(false));
+        assert_eq!(ui.claude_code_skills_enabled, Some(true));
+
+        // Absent → None; the resolution helper defaults that to true.
+        let parsed: super::BlazerClientToml = toml::from_str("[ui]\nlang = \"es\"\n").unwrap();
+        assert_eq!(parsed.ui.unwrap().skills_enabled, None);
     }
 
     #[test]

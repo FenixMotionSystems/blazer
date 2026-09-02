@@ -43,6 +43,49 @@ These extras are additive. Prefer local tools for all file and workspace operati
             .unwrap_or(true)
     }
 
+    /// `[ui].skills_enabled` resolution. Split out from the reader below so
+    /// the "absent means on" rule is testable without a real config file on
+    /// disk (the reader itself depends on cwd/env via `find_client_config_path`).
+    pub(super) fn skills_enabled_in(config: &BlazerClientToml) -> bool {
+        config
+            .ui
+            .as_ref()
+            .and_then(|ui| ui.skills_enabled)
+            .unwrap_or(true)
+    }
+
+    /// `[ui].skills_enabled` from blazer-client.toml (default true).
+    ///
+    /// Read fresh on every call, and the caller (`handle_submit_kind`) builds
+    /// a new `AgentBuilder` per turn — so `/skills on|off` lands on the NEXT
+    /// turn with no restart. A missing/unparseable config keeps the default,
+    /// which must be `true`: failing to read a preference file must not
+    /// silently strip the agent of its skills.
+    pub(super) fn skills_enabled() -> bool {
+        find_client_config_path()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|content| toml::from_str::<BlazerClientToml>(&content).ok())
+            .map(|config| Self::skills_enabled_in(&config))
+            .unwrap_or(true)
+    }
+
+    /// Persist the skills switch to the client config (`[ui] skills_enabled`).
+    /// Same shape as `persist_theme` in app_theme.rs — the one existing bit of
+    /// prior art for a command mutating `[ui]` — except the error is returned
+    /// rather than only logged: `/skills off` that failed to write would come
+    /// back on at the next restart, and the user must be told.
+    /// Returns the config path written, the way `update_client_connection`
+    /// does — the user needs to know WHICH file now holds the switch.
+    pub(super) fn set_skills_enabled(enabled: bool) -> std::result::Result<String, String> {
+        let (path, mut config) = Self::load_client_toml_for_write()?;
+        config
+            .ui
+            .get_or_insert_with(Default::default)
+            .skills_enabled = Some(enabled);
+        Self::save_client_toml(&path, &config)?;
+        Ok(path.display().to_string())
+    }
+
     pub(super) fn load_client_toml_for_write(
     ) -> std::result::Result<(std::path::PathBuf, BlazerClientToml), String> {
         let path = Self::client_config_path_for_write()?;
@@ -241,5 +284,56 @@ These extras are additive. Prefer local tools for all file and workspace operati
             });
         }
         self.status = status;
+    }
+}
+
+#[cfg(test)]
+mod skills_switch_tests {
+    use super::*;
+
+    fn toml_config(text: &str) -> BlazerClientToml {
+        toml::from_str(text).expect("client toml parses")
+    }
+
+    #[test]
+    fn absent_means_skills_are_on() {
+        assert!(App::skills_enabled_in(&toml_config("")));
+        assert!(App::skills_enabled_in(&toml_config(
+            "[ui]\nlang = \"es\"\n"
+        )));
+    }
+
+    #[test]
+    fn an_explicit_false_turns_them_off() {
+        assert!(!App::skills_enabled_in(&toml_config(
+            "[ui]\nskills_enabled = false\n"
+        )));
+        assert!(App::skills_enabled_in(&toml_config(
+            "[ui]\nskills_enabled = true\n"
+        )));
+    }
+
+    #[test]
+    fn the_two_skills_switches_are_independent() {
+        // Isolating ~/.claude must not read as "no skills at all".
+        let config = toml_config("[ui]\nclaude_code_skills_enabled = false\n");
+        assert!(App::skills_enabled_in(&config));
+    }
+
+    #[test]
+    fn a_round_trip_through_toml_keeps_unknown_ui_keys() {
+        // The writer re-serialises the whole file; `extra` is what keeps a key
+        // this build does not know about (mouse, max_scroll_lines, ...).
+        let mut config = toml_config("[ui]\nmouse = true\nlang = \"es\"\n");
+        config
+            .ui
+            .get_or_insert_with(Default::default)
+            .skills_enabled = Some(false);
+        let rendered = toml::to_string_pretty(&config).unwrap();
+        let reparsed = toml_config(&rendered);
+        let ui = reparsed.ui.expect("[ui] survives the round trip");
+        assert_eq!(ui.skills_enabled, Some(false));
+        assert_eq!(ui.lang.as_deref(), Some("es"));
+        assert!(ui.extra.contains_key("mouse"), "unknown keys must survive");
     }
 }

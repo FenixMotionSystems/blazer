@@ -1046,6 +1046,7 @@ pub fn help_entries() -> Vec<HelpEntry> {
         HelpEntry { category: HelpCategory::Comando, title_key: "help-cmd-help-title", summary_key: "help-cmd-help-summary", detail_key: "help-cmd-help-detail" },
         HelpEntry { category: HelpCategory::Comando, title_key: "help-cmd-rename-title", summary_key: "help-cmd-rename-summary", detail_key: "help-cmd-rename-detail" },
         HelpEntry { category: HelpCategory::Comando, title_key: "help-cmd-exa-title", summary_key: "help-cmd-exa-summary", detail_key: "help-cmd-exa-detail" },
+        HelpEntry { category: HelpCategory::Comando, title_key: "help-cmd-skills-title", summary_key: "help-cmd-skills-summary", detail_key: "help-cmd-skills-detail" },
         // Modes
         HelpEntry { category: HelpCategory::Modo, title_key: "help-mode-chat-title", summary_key: "help-mode-chat-summary", detail_key: "help-mode-chat-detail" },
         HelpEntry { category: HelpCategory::Modo, title_key: "help-mode-ask-title", summary_key: "help-mode-ask-summary", detail_key: "help-mode-ask-detail" },

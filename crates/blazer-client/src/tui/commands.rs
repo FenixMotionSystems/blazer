@@ -1022,6 +1022,36 @@ impl App {
                     self.push_system_message(m);
                 }
             }
+            // The master skills switch. OFF is not a filter: `build_skills_prompt`
+            // is never called, so the index never reaches the system prompt and
+            // the agent has no idea skills exist. The messages say exactly that.
+            "/skills" | "/sk" => {
+                use crate::tui::utils::{parse_skills_command, SkillsCommand};
+                let msg = match parse_skills_command(cmd) {
+                    SkillsCommand::Status => {
+                        if Self::skills_enabled() {
+                            crate::tr!(self, "cmd-skills-status-on").to_string()
+                        } else {
+                            crate::tr!(self, "cmd-skills-status-off").to_string()
+                        }
+                    }
+                    SkillsCommand::Set(enabled) => match Self::set_skills_enabled(enabled) {
+                        Ok(path) => {
+                            let key = if enabled {
+                                "cmd-skills-on"
+                            } else {
+                                "cmd-skills-off"
+                            };
+                            i18n::t(&self.lang, key, &[("path", &path)]).to_string()
+                        }
+                        Err(error) => {
+                            crate::tr!(self, "cmd-skills-save-failed", error = error).to_string()
+                        }
+                    },
+                    SkillsCommand::Invalid => crate::tr!(self, "cmd-skills-usage").to_string(),
+                };
+                self.push_system_message(msg);
+            }
             "/exa" => {
                 use crate::tui::utils::{mask_secret, parse_exa_command, ExaCommand};
                 let namespace = Self::current_client_connection()

@@ -70,6 +70,11 @@ pub(super) fn slash_command_is_ui_only(command: &str) -> bool {
             | "/mods"
             | "/matrix"
             | "/mx"
+            // Writes only the local client config and prints one line. The
+            // running turn already has its agent built, so this genuinely
+            // cannot affect it — no reason to queue it behind one.
+            | "/skills"
+            | "/sk"
     )
 }
 
@@ -1326,6 +1331,20 @@ mod routing_tests {
         // those genuinely have to wait for the turn.
         for cmd in ["/compact", "/cmp", "/sync", "/login", "/goal", "/revert", "/server"] {
             assert!(!slash_command_is_ui_only(cmd), "{cmd} must NOT be UI-only");
+        }
+    }
+
+    #[test]
+    fn skills_command_is_ui_only_and_reaches_the_sync_handler() {
+        // `/skills` writes blazer-client.toml and prints one line; the running
+        // turn's agent is already built, so queuing it behind the turn would
+        // only make the user wait for nothing.
+        for cmd in ["/skills", "/sk"] {
+            assert!(slash_command_is_ui_only(cmd), "{cmd} must be UI-only");
+            // Its arm lives in the SYNC handler — flagging it async would send
+            // it to a dispatcher with no arm for it, the "cites the command but
+            // does nothing" bug.
+            assert!(!command_needs_async(cmd), "{cmd} must not route to async");
         }
     }
 

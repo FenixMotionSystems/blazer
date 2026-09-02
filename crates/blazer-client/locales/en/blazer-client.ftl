@@ -679,9 +679,20 @@ cmddesc-browser = Toggle browser tools (headed Chromium automation)
 cmddesc-exa = Configure the Exa API key (web search)
 cmddesc-context = View/declare the active model's context (tokens)
 cmddesc-maxoutput = View/declare the active model's max output (tokens)
+cmddesc-skills = Turn the agent's skills on/off (no args: current state)
 cmddesc-theme = List/switch color theme (no args: picker modal)
 cmddesc-matrix = Replay the Matrix rain (2s)
 cmddesc-help = Show available commands
+
+# ==============================================================================
+# /skills command
+# ==============================================================================
+cmd-skills-status-on = Skills: ON. The agent sees its skills index and can read them.  Usage: /skills on | /skills off
+cmd-skills-status-off = Skills: OFF. The agent does not see the index — it does not even know skills exist.  Usage: /skills on | /skills off
+cmd-skills-on = Skills ON. From the next turn the agent sees its skills index again. Saved to { $path }
+cmd-skills-off = Skills OFF. From the next turn the agent stops seeing the index: it will not know skills exist, nor be able to invoke them. Saved to { $path }
+cmd-skills-usage = Usage: /skills on | /skills off (no argument shows the current state)
+cmd-skills-save-failed = Could not save the skills setting: { $error }
 
 # ==============================================================================
 # /mcp command
@@ -838,6 +849,9 @@ help-cmd-rename-title = /rename, /rn
 help-cmd-rename-summary = Rename the current session (fixed, not overwritten).
 help-cmd-rename-detail = Sets a permanent title for the current session. The title is stored and not overwritten by auto-generated titles.
 
+help-cmd-skills-title = /skills, /sk
+help-cmd-skills-summary = Turn the agent's skills on or off (no argument: current state).
+help-cmd-skills-detail = /skills on injects the skills index back into the system prompt. /skills off removes it entirely: the agent never sees the index, so it does not know skills exist and cannot invoke them — this is not a filter, it is total blindness. Stored in [ui] skills_enabled in blazer-client.toml and applied on the next turn, no restart.
 help-cmd-exa-title = /exa
 help-cmd-exa-summary = Manage Exa API key (set, clear, status).
 help-cmd-exa-detail = Subcommands: set <key> (saves key), clear (deletes key), status (shows masked key). Exa is used for web search and retrieval.

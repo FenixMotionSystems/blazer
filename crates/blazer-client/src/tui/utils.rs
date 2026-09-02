@@ -51,6 +51,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("exa", "exa", "cmddesc-exa"),
     ("context", "ctx", "cmddesc-context"),
     ("maxoutput", "mo", "cmddesc-maxoutput"),
+    ("skills", "sk", "cmddesc-skills"),
     ("theme", "th", "cmddesc-theme"),
     ("matrix", "mx", "cmddesc-matrix"),
     ("help", "h", "cmddesc-help"),
@@ -436,6 +437,69 @@ pub fn parse_maxoutput_command(cmd: &str) -> MaxOutputCommand {
             Ok(v) if v > 0 => MaxOutputCommand::Set(v),
             _ => MaxOutputCommand::Invalid,
         },
+    }
+}
+
+/// Parsed form of the `/skills` slash command.
+#[derive(Debug, PartialEq, Eq)]
+pub enum SkillsCommand {
+    /// No argument — report the current state.
+    Status,
+    /// `on` / `off`.
+    Set(bool),
+    /// Anything else — show usage.
+    Invalid,
+}
+
+/// Parse `/skills [on|off]` (alias `/sk`). No arg → Status.
+///
+/// Deliberately narrow: `true`/`false`/`1`/`0` are NOT accepted. This flag
+/// blinds the agent to its own skills, so the word the user types has to be
+/// the word the message back reports — an "off" that silently parsed a typo
+/// as "on" would be the worst possible failure here.
+pub fn parse_skills_command(cmd: &str) -> SkillsCommand {
+    let parts: Vec<&str> = cmd.split_whitespace().collect();
+    match parts.get(1).copied() {
+        None => SkillsCommand::Status,
+        Some(arg) => match arg.to_ascii_lowercase().as_str() {
+            "on" => SkillsCommand::Set(true),
+            "off" => SkillsCommand::Set(false),
+            _ => SkillsCommand::Invalid,
+        },
+    }
+}
+
+#[cfg(test)]
+mod skills_command_tests {
+    use super::{parse_skills_command, SkillsCommand};
+
+    #[test]
+    fn no_argument_reports_status() {
+        assert_eq!(parse_skills_command("/skills"), SkillsCommand::Status);
+        assert_eq!(parse_skills_command("/sk"), SkillsCommand::Status);
+        assert_eq!(parse_skills_command("  /skills   "), SkillsCommand::Status);
+    }
+
+    #[test]
+    fn on_and_off_parse_case_insensitively() {
+        assert_eq!(parse_skills_command("/skills on"), SkillsCommand::Set(true));
+        assert_eq!(
+            parse_skills_command("/skills OFF"),
+            SkillsCommand::Set(false)
+        );
+        assert_eq!(parse_skills_command("/sk On"), SkillsCommand::Set(true));
+    }
+
+    #[test]
+    fn anything_else_is_invalid_rather_than_a_guess() {
+        // A typo must not silently pick a side: "of" is not "off".
+        assert_eq!(parse_skills_command("/skills of"), SkillsCommand::Invalid);
+        assert_eq!(parse_skills_command("/skills true"), SkillsCommand::Invalid);
+        assert_eq!(parse_skills_command("/skills 1"), SkillsCommand::Invalid);
+        assert_eq!(
+            parse_skills_command("/skills enable"),
+            SkillsCommand::Invalid
+        );
     }
 }
 
