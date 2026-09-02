@@ -962,24 +962,46 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                     .unwrap_or_else(|| "⚙".to_string());
                 let (status_icon, status_color) =
                     tool_status_display(app, theme, &tool.id, &tool.status, now);
-                let tl = Line::from(vec![
-                    Span::styled("▌ ", Style::default().fg(theme.bg_alt)),
-                    Span::styled(
-                        format!("{} ", tool_icon_str),
-                        Style::default().fg(status_color),
-                    ),
-                    Span::styled(
-                        tool.tool_name.clone(),
-                        Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
-                    ),
-                    Span::raw(" "),
-                    Span::styled(
-                        format_tool_args_summary(&tool.args),
-                        Style::default().fg(theme.fg_dim),
-                    ),
-                    Span::raw("  "),
-                    Span::styled(status_icon, Style::default().fg(status_color)),
-                ]);
+                // Same note as in the settled transcript. The in-flight turn is
+                // where the reader is actually watching, so a skill load that
+                // only became legible AFTER the turn landed would announce
+                // itself at the one moment nobody was asking.
+                let tl = if let Some(skill) = skill_load_name(tool) {
+                    Line::from(vec![
+                        Span::styled("▌ ", Style::default().fg(theme.bg_alt)),
+                        Span::styled(
+                            format!("{} ", tool_icon_str),
+                            Style::default().fg(theme.accent),
+                        ),
+                        Span::styled(tr!(app, "skill-loaded"), Style::default().fg(theme.fg_dim)),
+                        Span::raw(" "),
+                        Span::styled(
+                            skill.to_string(),
+                            Style::default()
+                                .fg(theme.accent)
+                                .add_modifier(Modifier::BOLD),
+                        ),
+                    ])
+                } else {
+                    Line::from(vec![
+                        Span::styled("▌ ", Style::default().fg(theme.bg_alt)),
+                        Span::styled(
+                            format!("{} ", tool_icon_str),
+                            Style::default().fg(status_color),
+                        ),
+                        Span::styled(
+                            tool.tool_name.clone(),
+                            Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+                        ),
+                        Span::raw(" "),
+                        Span::styled(
+                            format_tool_args_summary(&tool.args),
+                            Style::default().fg(theme.fg_dim),
+                        ),
+                        Span::raw("  "),
+                        Span::styled(status_icon, Style::default().fg(status_color)),
+                    ])
+                };
                 current_y += visual_height_of(&tl, inner.width as usize);
                 lines.push(tl);
 
