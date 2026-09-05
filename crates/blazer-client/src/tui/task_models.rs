@@ -185,6 +185,15 @@ pub fn task_model_options(
 /// route exists** — nothing in blazer-server mounts it. A vision call is an
 /// ordinary chat completion carrying an image block, and the relay already
 /// resolves a bare model name to whichever provider serves it.
+///
+/// **The one construction site that is NOT `App::direct_provider_config`**, and
+/// it has to stay that way. That constructor resolves `max_tokens` (and would
+/// carry `reasoning_effort` and `preserve_reasoning`) from the LOCAL
+/// direct-provider catalog, which describes the endpoints this machine dials —
+/// none of which is the model the server will pick. In relay mode every one of
+/// those belongs to the server's own provider resolution, so the fields stay
+/// unset here on purpose; `base_url` differs too — it is the server ROOT, not a
+/// provider endpoint.
 fn relay_provider_config(
     server_base: &str,
     provider: blazer_common::llm::ProviderKind,

@@ -1165,18 +1165,12 @@ impl App {
                 }
             }
         } else {
-            ProviderConfig {
-                provider: Self::resolved_provider_kind(),
-                base_url: llm.endpoint,
-                api_key: llm.api_key,
-                model_name: Some(llm.model.clone()),
-                reasoning_effort: llm.reasoning_effort,
-                // Direct mode: per-model output limit (user override >
-                // models.dev limit.output > provider maxTokens). None = no
-                // declared cap → the request omits max_tokens (sin tope).
-                max_tokens: Self::resolved_max_output_tokens(&llm.model),
-                ..ProviderConfig::default()
-            }
+            // Direct mode: one constructor shared with `/compact` and
+            // `active_provider_config` — see `resolved_direct_provider_config`.
+            // This site used to hand-build the literal and was the only one that
+            // ignored `preserve_reasoning`, which `4deace61` wired into the other
+            // two; going through the constructor is what fixed that.
+            Self::resolved_direct_provider_config(&llm)
         };
         let native_vision_supported = config.vision_supported;
         let provider = create_provider(config);

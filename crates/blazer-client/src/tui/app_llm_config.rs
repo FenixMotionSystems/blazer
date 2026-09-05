@@ -1,6 +1,75 @@
 use super::*;
 
 impl App {
+    /// The single lowering from "what the TUI resolved about the user's
+    /// provider" to a `blazer_common::llm::ProviderConfig`, for DIRECT mode.
+    ///
+    /// The client's counterpart to the server's
+    /// `ProviderSettings::to_provider_config_for` (`blazer-server/src/config.rs`):
+    /// one constructor, many callers. Until 2026-09-05 the same struct literal
+    /// was copy-pasted into three places — the main turn (`mod.rs`), manual
+    /// `/compact` (`app_compaction.rs`) and `active_provider_config`
+    /// (`app_server_backend.rs`, title/summary + `/provider models`) — and the
+    /// copies had already drifted: `4deace61` added the `preserve_reasoning`
+    /// toggle to two of the three and never opened `mod.rs`, so the main turn,
+    /// the one path that replays reasoning on every single turn, ignored the
+    /// user's setting. That is why this exists.
+    ///
+    /// `provider` and `max_tokens` are PARAMETERS rather than resolved in here,
+    /// so this stays a pure function of its inputs and can be pinned by tests
+    /// without a `blazer-client.toml` on disk; `resolved_direct_provider_config`
+    /// is the thin wrapper that reads both from the host config. Same split as
+    /// `resolve_task_binding` / `App::task_binding` in `task_models.rs`.
+    ///
+    /// Deliberately does NOT set `tool_mode`: the main turn resolves the
+    /// (provider, model) tool mode separately and hands it to the
+    /// `AgentBuilder`, not to the provider config. Setting it here would arm
+    /// native tool calling on the compaction and title paths, which have always
+    /// run the text protocol.
+    ///
+    /// Nothing here knows about `x-opencode-session`, and nothing should: that
+    /// header is added in `blazer-common` at request-build time precisely so no
+    /// construction site has to carry it (`43c213b1`).
+    pub(super) fn direct_provider_config(
+        provider: ProviderKind,
+        llm: &ResolvedLlmConfig,
+        max_tokens: Option<u32>,
+    ) -> ProviderConfig {
+        ProviderConfig {
+            provider,
+            base_url: llm.endpoint.clone(),
+            api_key: llm.api_key.clone(),
+            model_name: Some(llm.model.clone()),
+            reasoning_effort: llm.reasoning_effort.clone(),
+            // Absent = on, which is also every config file written before the
+            // toggle existed. The one hard exception (Anthropic + native tools,
+            // where off is not an option because the API refuses the turn)
+            // lives in the Anthropic client, not here — so honouring `false`
+            // at a construction site cannot break that turn.
+            preserve_reasoning: llm.preserve_reasoning.unwrap_or(true),
+            max_tokens,
+            ..ProviderConfig::default()
+        }
+    }
+
+    /// `direct_provider_config` with the two host-dependent inputs resolved
+    /// from the local config: the API shape (`[connection].api_format`) and the
+    /// per-model output cap (user override > models.dev `limit.output` >
+    /// provider `maxTokens`; `None` = nothing declared anywhere, so the request
+    /// omits `max_tokens` — sin tope, no artificial floor).
+    ///
+    /// Direct mode only. Server mode leaves both resolutions to the server and
+    /// builds its config through `server_relay_provider_config`
+    /// (main turn, `/compact`) or `task_models::relay_provider_config`
+    /// (per-task models) instead.
+    pub(super) fn resolved_direct_provider_config(llm: &ResolvedLlmConfig) -> ProviderConfig {
+        Self::direct_provider_config(
+            Self::resolved_provider_kind(),
+            llm,
+            Self::resolved_max_output_tokens(&llm.model),
+        )
+    }
+
     pub(super) fn resolve_api_key(
         provider_id: Option<&str>,
         auth_namespace: Option<&str>,
@@ -413,5 +482,95 @@ impl App {
                 gen
             })
             .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn llm() -> ResolvedLlmConfig {
+        ResolvedLlmConfig {
+            endpoint: "http://localhost:8081".into(),
+            model: "qwen3.6-35b".into(),
+            api_key: Some("sk-test".into()),
+            reasoning_effort: Some("high".into()),
+            preserve_reasoning: None,
+        }
+    }
+
+    /// Pins the literal the main turn (`mod.rs`) and manual `/compact`
+    /// (`app_compaction.rs`) used to build by hand, field for field. If this
+    /// test and those two sites ever disagree again, the copies are back.
+    #[test]
+    fn the_direct_turn_config_is_what_the_hand_built_literal_produced() {
+        let config = App::direct_provider_config(ProviderKind::OpenAiCompat, &llm(), Some(4096));
+
+        assert!(matches!(config.provider, ProviderKind::OpenAiCompat));
+        assert_eq!(config.base_url, "http://localhost:8081");
+        assert_eq!(config.api_key.as_deref(), Some("sk-test"));
+        assert_eq!(config.model_name.as_deref(), Some("qwen3.6-35b"));
+        assert_eq!(config.reasoning_effort.as_deref(), Some("high"));
+        assert_eq!(config.max_tokens, Some(4096));
+
+        // Everything the literals left to `..ProviderConfig::default()`.
+        let default = ProviderConfig::default();
+        assert_eq!(config.temperature, default.temperature);
+        assert_eq!(config.top_p, default.top_p);
+        assert_eq!(config.stop_sequences, default.stop_sequences);
+        assert_eq!(config.vision_supported, default.vision_supported);
+        assert_eq!(config.extra_headers, default.extra_headers);
+        assert_eq!(config.extra_body, default.extra_body);
+    }
+
+    /// The api_format toggle is the only thing that picks the request shape;
+    /// an Anthropic endpoint receiving the OpenAI shape cannot parse it.
+    #[test]
+    fn the_resolved_api_format_decides_the_provider_kind() {
+        let config = App::direct_provider_config(ProviderKind::AnthropicCompat, &llm(), None);
+        assert!(matches!(config.provider, ProviderKind::AnthropicCompat));
+    }
+
+    /// This is the asymmetry the constructor resolved. Before it, `/compact`
+    /// and the title helper honoured `preserve_reasoning` and the main turn
+    /// hardcoded it on — the one path where the toggle costs real money.
+    #[test]
+    fn every_direct_site_honours_the_preserve_reasoning_toggle() {
+        let mut off = llm();
+        off.preserve_reasoning = Some(false);
+        assert!(
+            !App::direct_provider_config(ProviderKind::OpenAiCompat, &off, None).preserve_reasoning
+        );
+
+        let mut on = llm();
+        on.preserve_reasoning = Some(true);
+        assert!(
+            App::direct_provider_config(ProviderKind::OpenAiCompat, &on, None).preserve_reasoning
+        );
+
+        // Absent = on: every config file written before the toggle existed.
+        assert!(
+            App::direct_provider_config(ProviderKind::OpenAiCompat, &llm(), None)
+                .preserve_reasoning
+        );
+    }
+
+    /// No declared cap anywhere must stay "no cap" — the request then omits
+    /// `max_tokens` entirely. There is deliberately no built-in floor, so a
+    /// constructor that invented one would silently truncate every answer.
+    #[test]
+    fn an_undeclared_output_cap_stays_undeclared() {
+        let config = App::direct_provider_config(ProviderKind::OpenAiCompat, &llm(), None);
+        assert_eq!(config.max_tokens, None);
+    }
+
+    /// The main turn resolves the tool mode itself and hands it to the
+    /// `AgentBuilder`. If the constructor started filling this in, compaction
+    /// and title generation — which have always run the text protocol — would
+    /// start emitting native tool calls.
+    #[test]
+    fn the_constructor_does_not_decide_the_tool_mode() {
+        let config = App::direct_provider_config(ProviderKind::OpenAiCompat, &llm(), Some(1024));
+        assert!(config.tool_mode.is_none());
     }
 }

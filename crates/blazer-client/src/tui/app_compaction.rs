@@ -347,16 +347,9 @@ impl App {
                 }
             }
         } else {
-            ProviderConfig {
-                provider: Self::resolved_provider_kind(),
-                base_url: llm.endpoint,
-                api_key: llm.api_key,
-                model_name: Some(llm.model.clone()),
-                reasoning_effort: llm.reasoning_effort,
-                preserve_reasoning: llm.preserve_reasoning.unwrap_or(true),
-                max_tokens: Self::resolved_max_output_tokens(&llm.model),
-                ..ProviderConfig::default()
-            }
+            // Same constructor as the main turn: `/compact` is a real turn on a
+            // different prompt, not a different provider.
+            Self::resolved_direct_provider_config(&llm)
         };
         let provider = create_provider(config);
 

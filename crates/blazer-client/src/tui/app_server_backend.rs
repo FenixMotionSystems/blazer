@@ -347,17 +347,18 @@ impl App {
         }
     }
 
+    /// The DIRECT-mode provider config, despite living in the server-backend
+    /// file: every caller (`backend_complete`'s non-server arm, the model
+    /// picker, `/provider models`) uses it to dial the user's own endpoint, not
+    /// the server. Same constructor as the main turn and `/compact`.
+    ///
+    /// Going through the constructor also gives this path a resolved
+    /// `max_tokens`, which the hand-built literal left at `None`. Inert at all
+    /// three callers: `backend_complete` overwrites it with its own per-call
+    /// cap on the very next line, and `fetch_openai_compat_models` reads only
+    /// `base_url` and `api_key`.
     pub(super) fn active_provider_config() -> std::result::Result<ProviderConfig, String> {
-        let llm = Self::llm_from_env()?;
-        Ok(ProviderConfig {
-            provider: Self::resolved_provider_kind(),
-            base_url: llm.endpoint,
-            api_key: llm.api_key,
-            model_name: Some(llm.model),
-            reasoning_effort: llm.reasoning_effort,
-            preserve_reasoning: llm.preserve_reasoning.unwrap_or(true),
-            ..ProviderConfig::default()
-        })
+        Ok(Self::resolved_direct_provider_config(&Self::llm_from_env()?))
     }
 
     pub(super) fn server_http_base_url(server_url: &str) -> String {
