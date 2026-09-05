@@ -169,6 +169,9 @@ impl LlmProvider for OpenAiResponsesClient {
         let input_extra_body = input.extra_body.clone();
         let config_extra_body = self.config.extra_body.clone();
         let extra_headers = self.config.extra_headers.clone();
+        // See llm::opencode_session_header — per-request, because the provider
+        // config (and the client built from it) is shared across sessions.
+        let session_id = input.session_id.clone();
         let max_tokens = input.max_tokens.or(self.config.max_tokens);
         let temperature = input.temperature.unwrap_or(self.config.temperature);
         // Per-turn wins over the model-wide setting (see ChatInput).
@@ -230,6 +233,12 @@ impl LlmProvider for OpenAiResponsesClient {
                 request = request.bearer_auth(&api_key);
             }
             request = crate::llm::apply_extra_headers(request, &extra_headers);
+            request = crate::llm::apply_opencode_session_header(
+                request,
+                &url,
+                session_id.as_deref(),
+                &extra_headers,
+            );
 
             let response = match request.send().await {
                 Ok(response) => response,

@@ -375,6 +375,20 @@ pub struct ChatInput {
     /// never interpreted. Anything Blazer manages wins over these (see
     /// merge_extra_body).
     pub extra_body: Option<serde_json::Value>,
+    /// The conversation this request belongs to, when the caller knows it.
+    ///
+    /// Lives here and NOT on `ProviderConfig` for the same reason
+    /// `reasoning_effort` moved: a provider config is built once and shared —
+    /// `RuntimeProvider.client` and `client_for_model`'s cache both hand the
+    /// same `Arc<dyn LlmProvider>` to every session — so a session id stored
+    /// there would leak the first session's id onto every other session's
+    /// requests. A conversation id is per-request by nature.
+    ///
+    /// Currently consumed only to derive the `x-opencode-session` header (see
+    /// `opencode_session_header`). `None` falls back to a process-stable id,
+    /// so a caller that does not know its session still sends a well-formed
+    /// header instead of none at all.
+    pub session_id: Option<String>,
 }
 
 /// Health status from a provider's health check.
@@ -1253,6 +1267,123 @@ pub(crate) fn apply_extra_headers(
     req
 }
 
+/// The header OpenCode Go uses to key its prompt cache by conversation.
+///
+/// OpenCode announced on 2026-09-03 that "starting 09/06 requests missing this
+/// header may error", so this is a hard requirement now and not merely the
+/// caching optimization their docs describe. Their docs still say only that it
+/// lets them "optimize prompt caching" — they do NOT specify a value format,
+/// so we send the conversation id we already have and keep it opaque.
+pub(crate) const OPENCODE_SESSION_HEADER: &str = "x-opencode-session";
+
+/// Extract the lowercased host from a URL, without pulling in a URL parser.
+///
+/// Deliberately parses rather than substring-matches: `is_opencode_endpoint`
+/// decides who receives a session identifier, and
+/// `https://opencode.ai@evil.com/` is a request to *evil.com* — userinfo comes
+/// first, so the host is whatever follows the LAST '@'.
+fn url_host(url: &str) -> Option<String> {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+    // The authority ends at the first '/', '?' or '#'.
+    let authority = rest.find(['/', '?', '#']).map_or(rest, |i| &rest[..i]);
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+    // IPv6 literals keep their brackets; any port follows the closing one.
+    let host = match host_port.find(']') {
+        Some(end) => &host_port[..=end],
+        None => host_port.split(':').next().unwrap_or(host_port),
+    };
+    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+}
+
+/// True when this URL is one of OpenCode's own endpoints.
+///
+/// Matches on the HOST, not on the configured provider id: the id is
+/// user-editable (`providers.json`), so an `opencode-go` provider could point
+/// anywhere and a provider named anything else could point at OpenCode. The
+/// path is deliberately not part of the match, so this survives OpenCode
+/// moving `/zen/go/v1` somewhere else; every endpoint on the host is theirs,
+/// so a wider host match cannot hand the identifier to a third party.
+pub(crate) fn is_opencode_endpoint(url: &str) -> bool {
+    url_host(url).is_some_and(|host| host == "opencode.ai" || host.ends_with(".opencode.ai"))
+}
+
+/// Last-resort conversation id: stable for the life of this process.
+///
+/// Used when the caller could not tell us its session (one-shot helpers, the
+/// relay forwarding somebody else's request). A per-process id is a worse
+/// caching hint than a real conversation id, but the 09/06 rule is about the
+/// header being PRESENT — a slightly stale cache partition beats a 4xx.
+fn process_fallback_session_id() -> &'static str {
+    static PROCESS_SESSION_ID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PROCESS_SESSION_ID.get_or_init(|| uuid::Uuid::new_v4().to_string())
+}
+
+/// Turn a session id into something that is legal in an HTTP header value.
+///
+/// Blazer session ids are UUIDs by default, but a host may supply its own and
+/// they are only ever validated as *filesystem*-safe (`is_safe_session_id`),
+/// never as header-safe. A value outside a conservative token set is hashed
+/// instead of dropped: the point is a value that is STABLE for one
+/// conversation and distinct between conversations, and a digest is both.
+fn opencode_session_value(session_id: Option<&str>) -> String {
+    let Some(raw) = session_id.map(str::trim).filter(|id| !id.is_empty()) else {
+        return process_fallback_session_id().to_string();
+    };
+    let token_safe = raw.len() <= 200
+        && raw
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if token_safe {
+        return raw.to_string();
+    }
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(raw.as_bytes());
+    digest.iter().take(16).fold(String::new(), |mut acc, byte| {
+        use std::fmt::Write as _;
+        let _ = write!(acc, "{byte:02x}");
+        acc
+    })
+}
+
+/// Decide the `x-opencode-session` header for one request, if any.
+///
+/// Pure so the policy is testable without a live endpoint. Returns `None` for
+/// every non-OpenCode endpoint (Anthropic, Cerebras, a local llama.cpp) — this
+/// identifier is sent to OpenCode and nobody else — and for a request whose
+/// `extra_headers` already carry the header, because a value the user pinned
+/// through `provider_options` is a deliberate choice and outranks ours.
+pub(crate) fn opencode_session_header(
+    url: &str,
+    session_id: Option<&str>,
+    extra_headers: &[(String, String)],
+) -> Option<(&'static str, String)> {
+    if !is_opencode_endpoint(url) {
+        return None;
+    }
+    if extra_headers
+        .iter()
+        .any(|(name, _)| name.eq_ignore_ascii_case(OPENCODE_SESSION_HEADER))
+    {
+        return None;
+    }
+    Some((OPENCODE_SESSION_HEADER, opencode_session_value(session_id)))
+}
+
+/// Apply [`opencode_session_header`] to a request. Call AFTER
+/// `apply_extra_headers` so a user-supplied value is already on the request.
+pub(crate) fn apply_opencode_session_header(
+    req: reqwest::RequestBuilder,
+    url: &str,
+    session_id: Option<&str>,
+    extra_headers: &[(String, String)],
+) -> reqwest::RequestBuilder {
+    match opencode_session_header(url, session_id, extra_headers) {
+        Some((name, value)) => req.header(name, value),
+        None => req,
+    }
+}
+
 /// Normalize a Blazer server URL into the OpenAI-compatible relay base
 /// URL exposed by `blazer-server`.
 ///
@@ -1828,6 +1959,10 @@ impl LlmProvider for OpenAiCompatClient {
         let input_extra_body = input.extra_body.clone();
         let config_extra_body = self.config.extra_body.clone();
         let extra_headers = self.config.extra_headers.clone();
+        // Which conversation this turn belongs to, for the OpenCode session
+        // header (see opencode_session_header). Per-request: the client we are
+        // running on is shared by every session.
+        let session_id = input.session_id.clone();
         // The round-trip toggle for this provider (see ProviderConfig). Copied
         // out of `self` before the spawn: the task must not borrow the client.
         let preserve_reasoning = self.config.preserve_reasoning;
@@ -2021,6 +2156,12 @@ impl LlmProvider for OpenAiCompatClient {
                             req = req.bearer_auth(&api_key);
                         }
                         req = apply_extra_headers(req, &extra_headers);
+                        req = apply_opencode_session_header(
+                            req,
+                            &url,
+                            session_id.as_deref(),
+                            &extra_headers,
+                        );
 
                         match req.send().await {
                             Ok(resp) if resp.status().is_success() => break resp,
@@ -2957,6 +3098,8 @@ impl LlmProvider for AnthropicCompatClient {
         let input_extra_body = input.extra_body.clone();
         let config_extra_body = self.config.extra_body.clone();
         let extra_headers = self.config.extra_headers.clone();
+        // See opencode_session_header — per-request, never off the shared config.
+        let session_id = input.session_id.clone();
         // Per-turn wins over the model-wide setting (see ChatInput).
         let reasoning_effort = input
             .reasoning_effort
@@ -3059,6 +3202,12 @@ impl LlmProvider for AnthropicCompatClient {
                         .bearer_auth(&api_key);
                 }
                 req = apply_extra_headers(req, &extra_headers);
+                req = apply_opencode_session_header(
+                    req,
+                    &url,
+                    session_id.as_deref(),
+                    &extra_headers,
+                );
 
                 let resp = req
                     .json(&body)
@@ -4872,6 +5021,143 @@ mod native_tool_tests {
         assert_eq!(body["seed"], serde_json::json!(42));
     }
 
+    // ── OpenCode Go session header ───────────────────────────────────────────
+    // OpenCode announced 2026-09-03 that requests without `x-opencode-session`
+    // may error from 09/06. These pin the policy: present for OpenCode, absent
+    // for everyone else, stable per conversation, and never over a user's own.
+
+    fn session_header_of(req: reqwest::RequestBuilder) -> Option<String> {
+        req.build()
+            .unwrap()
+            .headers()
+            .get(OPENCODE_SESSION_HEADER)
+            .map(|value| value.to_str().unwrap().to_string())
+    }
+
+    fn opencode_header(url: &str, session: Option<&str>) -> Option<String> {
+        session_header_of(apply_opencode_session_header(
+            reqwest::Client::new().post(url),
+            url,
+            session,
+            &[],
+        ))
+    }
+
+    #[test]
+    fn opencode_endpoints_are_matched_by_host_not_by_substring() {
+        assert!(is_opencode_endpoint(
+            "https://opencode.ai/zen/go/v1/responses"
+        ));
+        assert!(is_opencode_endpoint("https://opencode.ai/zen/go/v1"));
+        // A path move must not switch the header off.
+        assert!(is_opencode_endpoint(
+            "https://opencode.ai/zen/go/v2/messages"
+        ));
+        assert!(is_opencode_endpoint("https://api.opencode.ai/v1"));
+        // Case and port are not a way around the match.
+        assert!(is_opencode_endpoint("https://OpenCode.AI:443/zen/go/v1"));
+
+        // Everyone else: this identifier is OpenCode's and nobody else's.
+        assert!(!is_opencode_endpoint("https://api.anthropic.com/v1"));
+        assert!(!is_opencode_endpoint("https://api.cerebras.ai/v1"));
+        assert!(!is_opencode_endpoint("http://127.0.0.1:8080/v1"));
+        assert!(!is_opencode_endpoint("http://localhost:11434/v1"));
+        // Lookalike hosts must not match: no leading dot, no suffix trick.
+        assert!(!is_opencode_endpoint("https://notopencode.ai/v1"));
+        assert!(!is_opencode_endpoint("https://opencode.ai.evil.com/v1"));
+        // Userinfo comes FIRST: this is a request to evil.com.
+        assert!(!is_opencode_endpoint("https://opencode.ai@evil.com/v1"));
+        // And the host must not be read out of the path or query.
+        assert!(!is_opencode_endpoint(
+            "https://evil.com/?to=opencode.ai/zen/"
+        ));
+    }
+
+    #[test]
+    fn opencode_gets_the_session_header_and_other_providers_do_not() {
+        assert_eq!(
+            opencode_header(
+                "https://opencode.ai/zen/go/v1/chat/completions",
+                Some("sess-a")
+            ),
+            Some("sess-a".to_string()),
+        );
+        // Not on anyone else's wire.
+        assert_eq!(
+            opencode_header("https://api.anthropic.com/v1/messages", Some("sess-a")),
+            None,
+        );
+        assert_eq!(
+            opencode_header("http://127.0.0.1:8080/v1/chat/completions", Some("sess-a")),
+            None,
+        );
+    }
+
+    #[test]
+    fn the_session_header_is_stable_within_a_session_and_differs_across_sessions() {
+        let url = "https://opencode.ai/zen/go/v1/chat/completions";
+        // Stable: the same conversation asks twice and gets one cache key.
+        assert_eq!(
+            opencode_header(url, Some("sess-a")),
+            opencode_header(url, Some("sess-a"))
+        );
+        // Distinct: two conversations must not share a cache key.
+        assert_ne!(
+            opencode_header(url, Some("sess-a")),
+            opencode_header(url, Some("sess-b"))
+        );
+    }
+
+    #[test]
+    fn a_user_supplied_session_header_is_never_overwritten() {
+        let url = "https://opencode.ai/zen/go/v1/chat/completions";
+        let mine = vec![(
+            "X-OpenCode-Session".to_string(),
+            "pinned-by-user".to_string(),
+        )];
+        // Our value is not added on top of theirs...
+        assert_eq!(
+            opencode_session_header(url, Some("sess-a"), &mine),
+            None,
+            "a value pinned through provider_options outranks ours",
+        );
+        // ...and end to end, theirs is the one on the wire.
+        let req = apply_extra_headers(reqwest::Client::new().post(url), &mine);
+        let req = apply_opencode_session_header(req, url, Some("sess-a"), &mine);
+        assert_eq!(session_header_of(req), Some("pinned-by-user".to_string()));
+    }
+
+    #[test]
+    fn a_request_with_no_known_session_still_sends_a_usable_header() {
+        // The 09/06 rule is about the header being PRESENT. A caller that
+        // cannot name its session (one-shot helper, relay) must not send none.
+        let url = "https://opencode.ai/zen/go/v1/chat/completions";
+        let first = opencode_header(url, None).expect("a fallback header is sent");
+        assert!(!first.is_empty());
+        // Stable for the life of the process, so it is still a usable key.
+        assert_eq!(Some(first), opencode_header(url, Some("   ")));
+    }
+
+    #[test]
+    fn a_session_id_that_is_illegal_in_a_header_is_hashed_not_dropped() {
+        // Session ids are only ever validated as filesystem-safe, so one can
+        // hold bytes no header may carry. It must still produce a value, and
+        // the same value every time for that conversation.
+        let url = "https://opencode.ai/zen/go/v1/chat/completions";
+        let weird = "sesión con espacios\ny salto";
+        let value = opencode_header(url, Some(weird)).expect("hashed, not dropped");
+        assert!(
+            value.chars().all(|c| c.is_ascii_hexdigit()),
+            "value: {value}"
+        );
+        assert_eq!(Some(value), opencode_header(url, Some(weird)));
+        // Still distinct from another conversation.
+        assert_ne!(
+            opencode_header(url, Some(weird)),
+            opencode_header(url, Some("otra sesión ñ"))
+        );
+    }
+
     #[test]
     fn apply_extra_headers_skips_managed_headers_and_applies_the_rest() {
         let built = apply_extra_headers(
@@ -4907,6 +5193,9 @@ mod native_tool_tests {
                 "temperature": 0.99,          // explicit body value beats both
                 "reasoning": {"effort": "low"} // managed → dropped
             })),
+            // Set so the OpenCode plumbing actually runs on this request; the
+            // assertion below is that it declines to fire off-host.
+            session_id: Some("wire-session".into()),
             ..Default::default()
         };
         let client = OpenAiCompatClient::new(ProviderConfig {
@@ -4951,6 +5240,12 @@ mod native_tool_tests {
         assert!(
             !head.contains("bearer raw-override"),
             "raw authorization must never be applied: {head}"
+        );
+        // The OpenCode session id is for OpenCode. This endpoint is a local
+        // test server, so the header must not appear at all.
+        assert!(
+            !head.contains("x-opencode-session"),
+            "the session header must never reach a non-OpenCode endpoint: {head}"
         );
     }
 }

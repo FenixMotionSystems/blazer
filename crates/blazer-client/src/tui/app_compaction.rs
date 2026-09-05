@@ -9,11 +9,19 @@ use super::task_models::{title_request_body, TaskSlot};
 const DIRECT_TITLE_PROMPT: &str = "/no_think You are a title generator. Output ONLY a thread title: one line, ≤50 characters, in the same language as the user message. Nothing else.";
 
 impl App {
+    /// `session_id` is the conversation this call belongs to. A compaction or
+    /// metadata call is deliberately tagged with the SAME session as the
+    /// conversation it summarizes: it is that conversation's traffic, and
+    /// OpenCode Go wants a session on every request from 2026-09-06. (Note it
+    /// shares no prompt prefix with the conversation's turns, so it is worth
+    /// revisiting if OpenCode ever documents what the session key does.)
+    /// `None` still sends a header — a process-stable fallback — never nothing.
     pub(super) async fn backend_complete(
         system: String,
         prompt: String,
         max_tokens: u32,
         requested_model: Option<String>,
+        session_id: Option<String>,
     ) -> std::result::Result<String, String> {
         match Self::resolved_connection_mode().as_str() {
             "server" => {
@@ -60,6 +68,7 @@ impl App {
                 let input = ChatInput {
                     system,
                     messages: vec![LlmChatMessage::text("user", prompt)],
+                    session_id,
                     ..Default::default()
                 };
                 let cancel = CancellationToken::new();
@@ -81,7 +90,11 @@ impl App {
         }
     }
 
-    pub(super) async fn backend_title(message: String) -> std::result::Result<String, String> {
+    /// See [`Self::backend_complete`] for what `session_id` carries.
+    pub(super) async fn backend_title(
+        message: String,
+        session_id: Option<String>,
+    ) -> std::result::Result<String, String> {
         let binding = Self::task_binding(TaskSlot::Title);
         match Self::resolved_connection_mode().as_str() {
             "server" => {
@@ -121,6 +134,7 @@ impl App {
                         "user",
                         truncate_inline(&message, 500),
                     )],
+                    session_id,
                     ..Default::default()
                 };
                 let cancel = CancellationToken::new();
@@ -195,6 +209,7 @@ impl App {
             prompt,
             COMPACTION_RESPONSE_MAX_TOKENS,
             None,
+            old_session.as_ref().map(|session| session.id.clone()),
         )
         .await?;
         // Strip <think>...</think> blocks — local models include reasoning traces.

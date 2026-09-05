@@ -291,8 +291,9 @@ impl App {
             .map(|binding| binding.model().to_string());
 
         tokio::spawn(async move {
+            let meta_session = Some(session_id.clone());
             let backend_result =
-                Self::backend_complete(system, prompt, 512, requested_model).await;
+                Self::backend_complete(system, prompt, 512, requested_model, meta_session).await;
             match &backend_result {
                 Ok(value) => {
                     tracing::warn!(target: "blazer::naming", session_id = %session_id, len = value.len(), "backend_complete OK")
@@ -304,7 +305,9 @@ impl App {
             let metadata_xml = backend_result.ok();
             // Prefer the dedicated title route (separate provider → runs in
             // parallel with the main turn); fall back to the <META> parse.
-            let title = match Self::backend_title(representative_user.clone()).await {
+            let title_session = Some(session_id.clone());
+            let title = match Self::backend_title(representative_user.clone(), title_session).await
+            {
                 Ok(t) if !t.trim().is_empty() => t,
                 _ => metadata_xml
                     .as_deref()

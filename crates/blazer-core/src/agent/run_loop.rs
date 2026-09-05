@@ -218,6 +218,11 @@ impl Agent {
                     tool_choice: None,
                     max_tokens: None,
                     extra_body: None,
+                    // The conversation this turn belongs to. Feeds the
+                    // `x-opencode-session` header, which OpenCode Go requires
+                    // from 2026-09-06; carried per-request because the
+                    // provider client is shared across sessions.
+                    session_id: Some(self.session.session_id().to_string()),
                 };
 
                 // 3. Stream completion. The provider gets a per-call CHILD
