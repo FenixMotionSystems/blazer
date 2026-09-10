@@ -118,12 +118,14 @@ impl App {
         })
     }
 
-    pub(super) fn should_auto_compact(
-        &self,
-        next_user_input: &str,
-    ) -> Option<(blazer_core::CompactionLevel, usize, usize)> {
-        let current_tokens = self.estimated_context_tokens(Some(next_user_input));
-        let max_context_tokens = self.resolved_max_context_tokens();
+    /// Fresh `(current_tokens, window_tokens)` for the pre-submit ladder, or
+    /// `None` when the session is too short to be worth reducing at all.
+    ///
+    /// Read again between every rung: `CompactionLadder` only offers the next
+    /// layer when a NEW measurement still asks for it, which is what makes
+    /// "prune, but only if the summary was not enough" a fact rather than a
+    /// hope.
+    pub(super) fn compaction_measurement(&self, next_user_input: &str) -> Option<(usize, usize)> {
         let enough_history = self.active_session().map_or(0, |s| {
             s.messages
                 .iter()
@@ -137,12 +139,39 @@ impl App {
             return None;
         }
 
-        let level = blazer_core::compaction_level_for(
-            current_tokens,
-            max_context_tokens,
-        )?;
+        Some((
+            self.estimated_context_tokens(Some(next_user_input)),
+            self.resolved_max_context_tokens(),
+        ))
+    }
 
-        Some((level, current_tokens, max_context_tokens))
+    /// Pre-submit context reduction, climbing the ladder in
+    /// `blazer_core::CompactionLevel` order: LLM summary first (so it reads
+    /// complete material), pruning only if that was not enough, emergency trim
+    /// as the floor.
+    ///
+    /// The loop is bounded by the ladder itself — each rung is handed out at
+    /// most once and only upward — so a rung that fails or frees nothing costs
+    /// one extra iteration, never a spin.
+    pub(super) async fn run_pre_submit_compaction_ladder(&mut self, user_input: &str) {
+        let mut ladder =
+            blazer_core::CompactionLadder::new(blazer_core::COMPACTION_RESPONSE_MAX_TOKENS as usize);
+        while let Some((current_tokens, max_tokens)) = self.compaction_measurement(user_input) {
+            let Some(level) = ladder.next_step(current_tokens, max_tokens) else {
+                break;
+            };
+            if let Err(error) = self
+                .compact_current_session(Some(current_tokens), Some(max_tokens), Some(level))
+                .await
+            {
+                self.push_system_message(
+                    i18n::t(&self.lang, "compact-failed", &[("error", &error)]).to_string(),
+                );
+            }
+            // The next measurement has to see what that rung did, never the
+            // snapshot taken before it.
+            self.cached_session_entries = None;
+        }
     }
 
     pub(super) fn compaction_prompt_payload(

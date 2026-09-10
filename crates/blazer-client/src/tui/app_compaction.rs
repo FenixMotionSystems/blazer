@@ -158,9 +158,18 @@ impl App {
         }
     }
 
-    /// Pre-submit automatic compaction (level-driven: Micro/Emergency are fast
-    /// local trims, Auto falls through to an LLM summary). This is distinct
-    /// from manual `/compact`, which now routes entirely through the core
+    /// Runs ONE rung of the pre-submit reduction ladder — the rung
+    /// `run_pre_submit_compaction_ladder` chose, never a rung this method
+    /// picks for itself.
+    ///
+    /// "Micro is the cheap path you take first" is no longer true and the
+    /// branch order below must not be read that way: `Micro` is now the
+    /// SECOND rung (85%), reached only after an LLM summary at 80% failed to
+    /// buy enough room. It is still fast and still needs no model — it is just
+    /// no longer the opening move. See `blazer_core::CompactionLevel` for why
+    /// this departs from the DeepSeek "cheapest layer first" ordering.
+    ///
+    /// Distinct from manual `/compact`, which routes entirely through the core
     /// agent's `force_compaction`/`CompactionReason::Manual` (see
     /// `trigger_manual_compact` below) instead of this client-side
     /// summariser — manual compaction no longer calls this method.
@@ -170,16 +179,16 @@ impl App {
         threshold: Option<usize>,
         level: Option<blazer_core::CompactionLevel>,
     ) -> std::result::Result<String, String> {
-        // Fast path: micro-compact (no LLM required)
+        // Second rung: prune verbose tool results. No LLM.
         if matches!(level, Some(blazer_core::CompactionLevel::Micro)) {
             return self.micro_compact_current_session();
         }
 
-        // Fast path: emergency compact (no LLM required)
+        // Last rung: keep the last N. No LLM, cannot fail.
         if matches!(level, Some(blazer_core::CompactionLevel::Emergency)) {
             return self.emergency_compact_current_session();
         }
-        // Auto-compact falls through to the existing LLM-based path below.
+        // First rung (Auto): the LLM summary path below.
 
         if self.is_agent_busy() {
             return Err(tr!(self, "compact-busy").to_string());

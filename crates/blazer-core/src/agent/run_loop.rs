@@ -4002,10 +4002,18 @@ mod native_loop_tests {
         assert!(list.contains("(last active "), "activity time shown: {list}");
     }
 
-    /// Task 13: mid-turn compaction watcher — when tool results push context
-    /// over the Auto threshold (80%), compaction fires mid-loop.
+    /// Task 13, re-aimed: mid-turn context reduction fires when tool results
+    /// blow past the window.
+    ///
+    /// It used to assert an LLM summary here. It cannot be one: this fixture
+    /// leaves the context at ~230% of a 16 000-token window, and the summariser
+    /// is sent the transcript it is compacting AS a prompt — a call that cannot
+    /// physically fit (`auto_compaction_fits`). The old assertion only passed
+    /// because a scripted provider will happily "answer" a request a real one
+    /// would reject. Past 95% the ladder therefore goes straight to the
+    /// Emergency rung, which needs no model and cannot fail.
     #[tokio::test]
-    async fn mid_turn_compaction_fires_when_tool_results_exceed_threshold() {
+    async fn a_context_past_the_window_takes_the_emergency_rung_not_a_doomed_summary() {
         let dir = tempfile::TempDir::new().unwrap();
         let _blazer_home = blazer_home_guard();
 
@@ -4108,12 +4116,226 @@ mod native_loop_tests {
             events.push(msg);
         }
         assert!(
+            !events.iter().any(|msg| matches!(msg, AgentMessage::Compacting)),
+            "no summariser call may be attempted when the transcript cannot fit in \
+             the very window it would be summarised into"
+        );
+        assert!(
+            agent
+                .history
+                .iter()
+                .any(|message| message.content.contains("emergency compaction")),
+            "the emergency rung is the floor and must actually have run: {:?}",
+            agent
+                .history
+                .iter()
+                .map(|m| m.content.chars().take(60).collect::<String>())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// The FIRST rung, in the band where it is both authorised and possible.
+    ///
+    /// The window is derived FROM the measured history instead of guessed, so
+    /// the test lands in the Auto band (80–85%) by construction rather than by
+    /// luck.
+    #[tokio::test]
+    async fn the_first_rung_is_a_real_summary_and_it_shrinks_the_history() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        // Twelve sizeable turns: comfortably more than keep_recent_messages, so
+        // there is something to summarise.
+        let body = "palabra ".repeat(700);
+        let mut store =
+            crate::session::SessionStore::new_in_dir(dir.path(), "auto-rung-test").unwrap();
+        let mut pairs = Vec::new();
+        for turn in 0..12 {
+            let user = format!("pregunta {turn}: {body}");
+            let assistant = format!("respuesta {turn}: {body}");
+            store
+                .append(&SessionEntry::User {
+                    content: user.clone(),
+                    ts: "2026-01-01T00:00:00Z".into(),
+                    kind: None,
+                })
+                .unwrap();
+            store
+                .append(&SessionEntry::Assistant {
+                    content: assistant.clone(),
+                    ts: "2026-01-01T00:00:01Z".into(),
+                    thinking: None,
+                    input_tokens: None,
+                    output_tokens: None,
+                    model: None,
+                    provider: None,
+                    kind: None,
+                })
+                .unwrap();
+            pairs.push(("user".to_string(), user));
+            pairs.push(("assistant".to_string(), assistant));
+        }
+
+        // 82% of the window: inside the Auto band, below the prune threshold.
+        let measured = crate::compaction::estimate_conversation_tokens(&pairs);
+        let window = ((measured as f32) / 0.82) as usize;
+        // Leaves measured + 2048 + 1024 well under the window, so
+        // `auto_compaction_fits` says yes.
+        let reserve = 2_048;
+        assert!(
+            crate::context_metrics::auto_compaction_fits(measured, window, reserve),
+            "the fixture must make a summariser call possible"
+        );
+
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: "<BRIEF>resumen denso de la sesión</BRIEF>".into(),
+            },
+            done(),
+        ]]));
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("auto-rung-test".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .context_window_tokens(window)
+            .output_reserve_tokens(reserve)
+            .build(event_tx)
+            .expect("agent builds");
+
+        let history_before = agent.history.len();
+        agent
+            .check_and_trigger_compaction()
+            .await
+            .expect("the ladder runs");
+
+        let mut events = Vec::new();
+        while let Ok(msg) = event_rx.try_recv() {
+            events.push(msg);
+        }
+        assert!(
             events.iter().any(|msg| matches!(msg, AgentMessage::Compacting)),
-            "Compacting event must fire mid-loop when tool results exceed threshold"
+            "at 82% the first rung is a real LLM summary"
         );
         assert!(
             events.iter().any(|msg| matches!(msg, AgentMessage::Compacted { .. })),
-            "Compacted event must follow Compacting"
+            "Compacted must follow Compacting"
+        );
+        assert!(
+            agent.history.len() < history_before,
+            "the summary replaces the turns it summarised"
+        );
+        assert!(
+            !agent
+                .history
+                .iter()
+                .any(|message| message.content.contains("omitted by micro-compact")),
+            "82% is the Auto band — NOTHING may be truncated here. This is the \
+             assertion a revert to cheapest-first ordering fails."
+        );
+    }
+
+    /// The fall-through: a summary that did not free enough hands over to the
+    /// prune rung — and the prune rung does not, and cannot, run before it.
+    #[tokio::test]
+    async fn a_summary_that_is_not_enough_falls_through_to_pruning() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        // Small turns to summarise, then four enormous tool results that all
+        // land in the KEPT tail — so the summary is written, and the context is
+        // still too big afterwards. Exactly "compaction ran and was not enough".
+        let huge = "dato ".repeat(4_000);
+        let mut store =
+            crate::session::SessionStore::new_in_dir(dir.path(), "fallthrough-test").unwrap();
+        for turn in 0..10 {
+            store
+                .append(&SessionEntry::User {
+                    content: format!("pregunta {turn}"),
+                    ts: "2026-01-01T00:00:00Z".into(),
+                    kind: None,
+                })
+                .unwrap();
+            store
+                .append(&SessionEntry::Assistant {
+                    content: format!("respuesta {turn}"),
+                    ts: "2026-01-01T00:00:01Z".into(),
+                    thinking: None,
+                    input_tokens: None,
+                    output_tokens: None,
+                    model: None,
+                    provider: None,
+                    kind: None,
+                })
+                .unwrap();
+        }
+        for _ in 0..4 {
+            store
+                .append(&SessionEntry::ToolCall {
+                    name: "bash".into(),
+                    args: serde_json::json!({"command": "ls"}),
+                    result: huge.clone(),
+                    ts: "2026-01-01T00:00:02Z".into(),
+                })
+                .unwrap();
+        }
+
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: "<BRIEF>resumen</BRIEF>".into(),
+            },
+            done(),
+        ]]));
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("fallthrough-test".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .context_window_tokens(1_000_000)
+            .build(event_tx)
+            .expect("agent builds");
+
+        // Size the window FROM the fixture so this lands in the prune band
+        // (85–95%) by construction: the ladder must still open with a summary.
+        let measured = agent.model_facing_context_tokens();
+        agent.compaction_config.max_context_tokens = ((measured as f32) / 0.88) as usize;
+        agent.compaction_config.max_output_tokens = 512;
+        assert_eq!(
+            crate::context_metrics::compaction_level_for(
+                measured,
+                agent.compaction_config.max_context_tokens
+            ),
+            Some(crate::context_metrics::CompactionLevel::Micro),
+            "the fixture must start in the prune band"
+        );
+
+        agent
+            .check_and_trigger_compaction()
+            .await
+            .expect("the ladder runs");
+
+        let mut events = Vec::new();
+        while let Ok(msg) = event_rx.try_recv() {
+            events.push(msg);
+        }
+        assert!(
+            events.iter().any(|msg| matches!(msg, AgentMessage::Compacting)),
+            "even deep in the prune band the summary is ATTEMPTED FIRST — this is \
+             the assertion a revert to cheapest-first ordering fails"
+        );
+        assert!(
+            agent
+                .history
+                .iter()
+                .any(|message| message.content.contains("omitted by micro-compact")),
+            "and pruning then picks up what the summary could not free: {:?}",
+            agent
+                .history
+                .iter()
+                .map(|m| m.content.chars().take(50).collect::<String>())
+                .collect::<Vec<_>>()
         );
     }
 }

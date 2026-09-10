@@ -35,8 +35,8 @@ use tokio_util::sync::CancellationToken;
 use blazer_common::llm::{ChatInput, ChatMessage, LlmProvider, StreamEvent};
 
 use crate::compaction::{
-    check_compaction, estimate_conversation_tokens, estimate_tokens, parse_compaction_output,
-    CompactionConfig, CompactionDecision, COMPACTION_PROMPT,
+    estimate_conversation_tokens, estimate_tokens, parse_compaction_output, CompactionConfig,
+    COMPACTION_PROMPT,
 };
 use crate::hooks::AgentHook;
 use crate::protocol::{AgentMessage, HostMessage, ToolResult};
@@ -1936,13 +1936,64 @@ impl Agent {
         }
     }
 
+    /// Tokens the NEXT request will actually carry, measured from the
+    /// model-facing history.
+    ///
+    /// Deliberately NOT `estimated_context_tokens_now`: that reads
+    /// `cached_context_token_estimate`, which `append_session_entry` only ever
+    /// ADDS to. It is an append-only measure of what the session has cost, so
+    /// it never falls after a compaction — driving the ladder from it would
+    /// re-offer a rung on every single turn once the session had crossed a
+    /// threshold once, and would hand `Micro` an already-pruned history to
+    /// prune again forever. It stays the right number for the UI, which is
+    /// reporting session cost, not deciding what to shed.
+    ///
+    /// (Like `windowed_history`, this counts the conversation only: the system
+    /// prompt and the tool manifest are not in `history` and are not counted.)
+    fn model_facing_context_tokens(&self) -> usize {
+        estimate_conversation_tokens(
+            &self
+                .history
+                .iter()
+                .map(|message| (message.role.clone(), message.content.clone()))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// Climb the context-reduction ladder until the context is small enough or
+    /// there is nothing left to try.
+    ///
+    /// The ORDER is the point (see `CompactionLevel`): summarise first, from
+    /// complete material, and prune only if that was not enough. Every rung is
+    /// followed by a fresh measurement, and `CompactionLadder` hands out each
+    /// rung at most once and only upward — so this loop runs at most three
+    /// iterations even when a rung fails or frees nothing, and it can never
+    /// bounce back down to a layer it already spent.
     async fn check_and_trigger_compaction(&mut self) -> anyhow::Result<()> {
-        let current = self.estimated_context_tokens_now(None);
         let window = self.compaction_config.max_context_tokens;
-        if crate::context_metrics::compaction_level_for(current, window).is_none() {
-            return Ok(());
+        let thresholds = crate::context_metrics::CompactionThresholds::default();
+        // The agent's real summariser budget, not the 8k ceiling: assuming the
+        // ceiling on a 32k window would skip compactions that do fit.
+        let mut ladder = crate::context_metrics::CompactionLadder::new(
+            crate::compaction::compaction_budget(Some(
+                self.compaction_config.max_output_tokens as u32,
+            )) as usize,
+        );
+        while let Some(level) = ladder.next_step(self.model_facing_context_tokens(), window) {
+            match level {
+                crate::context_metrics::CompactionLevel::Auto => {
+                    let _ = self.force_compaction(CompactionReason::Auto).await?;
+                }
+                crate::context_metrics::CompactionLevel::Micro => {
+                    self.history =
+                        crate::compaction::micro_compact_history(&self.history, &thresholds);
+                }
+                crate::context_metrics::CompactionLevel::Emergency => {
+                    self.history =
+                        crate::compaction::emergency_compact_history(&self.history, &thresholds);
+                }
+            }
         }
-        let _ = self.force_compaction(CompactionReason::Auto).await?;
         Ok(())
     }
 
@@ -1950,15 +2001,22 @@ impl Agent {
     /// something beyond keep_recent to summarize), else Ok(false). Used by
     /// the threshold path, the overflow-recovery path, and manual `/compact`.
     ///
-    /// `reason` decides how the "should we bother" gate is applied:
-    /// - `Auto`: respects the normal trigger threshold via `check_compaction`
-    ///   (unchanged from before `CompactionReason` existed — callers only
-    ///   reach here once a threshold/overflow condition already fired).
-    /// - `Manual`: the user explicitly asked for it, so it bypasses the
-    ///   token threshold and compacts whenever there is anything beyond the
-    ///   recent-messages window to summarize — mirroring the old client-side
-    ///   `compact_current_session`'s manual behavior, which never checked the
-    ///   auto-compaction threshold either.
+    /// The "should we bother" decision belongs to the CALLER, not here. There
+    /// is only one structural gate left: is there anything beyond the
+    /// recent-messages window to summarize.
+    ///
+    /// `Auto` used to re-check `CompactionConfig::trigger_threshold()` on top
+    /// of whatever had already decided to call. Those two disagreed badly —
+    /// with a 200k window and 8k max_output the threshold is 192k, i.e. 96%,
+    /// so the ladder would offer `Auto` at 80% and this would decline it. Under
+    /// the fidelity-first order that is not a missed optimisation but the exact
+    /// bug the reorder exists to remove: `Micro` would then get authorised at
+    /// 85% and PRUNE a history no summary had ever seen. The same double gate
+    /// also broke overflow recovery, where the provider has already told us the
+    /// request does not fit and our local estimate says it does.
+    ///
+    /// `reason` therefore only decides what happens AFTER a successful
+    /// compaction — see `compaction_should_continue_turn`.
     async fn force_compaction(&mut self, reason: CompactionReason) -> anyhow::Result<bool> {
         let pairs = self
             .history
@@ -1966,20 +2024,15 @@ impl Agent {
             .map(|message| (message.role.clone(), message.content.clone()))
             .collect::<Vec<_>>();
 
-        let messages_to_compact = match reason {
-            CompactionReason::Auto => {
-                match check_compaction(&pairs, &self.compaction_config, false) {
-                    CompactionDecision::CompactNow {
-                        messages_to_compact,
-                        ..
-                    } => messages_to_compact,
-                    _ => return Ok(false),
-                }
-            }
-            CompactionReason::Manual => pairs
-                .len()
-                .saturating_sub(self.compaction_config.keep_recent_messages),
-        };
+        let messages_to_compact = pairs
+            .len()
+            .saturating_sub(self.compaction_config.keep_recent_messages);
+        tracing::debug!(
+            ?reason,
+            messages_to_compact,
+            history_len = self.history.len(),
+            "compacting the model-facing history"
+        );
 
         if messages_to_compact == 0 || messages_to_compact >= self.history.len() {
             return Ok(false);

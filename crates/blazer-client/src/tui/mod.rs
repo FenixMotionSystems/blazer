@@ -1078,18 +1078,7 @@ impl App {
         }
 
         if !internal_mailbox_turn {
-            if let Some((level, current_tokens, max_tokens)) = self.should_auto_compact(&user_input)
-            {
-                match self
-                    .compact_current_session(Some(current_tokens), Some(max_tokens), Some(level))
-                    .await
-                {
-                    Ok(_) => {}
-                    Err(error) => self.push_system_message(
-                        i18n::t(&self.lang, "compact-failed", &[("error", &error)]).to_string(),
-                    ),
-                }
-            }
+            self.run_pre_submit_compaction_ladder(&user_input).await;
         }
 
         // Push user message, including any image attachments for display

@@ -48,10 +48,13 @@ pub use away_summary::*;
 pub use blazer_common::llm;
 pub use command_queue::*;
 pub use compaction::*;
-pub use compaction::{emergency_compact_entries, micro_compact_entries};
+pub use compaction::{
+    emergency_compact_entries, emergency_compact_history, micro_compact_entries,
+    micro_compact_history,
+};
 pub use context::*;
 pub use context_metrics::*;
-pub use context_metrics::{check_compaction_level, compaction_level_for, CompactionLevel, CompactionThresholds, AUTO_PCT, EMERGENCY_PCT};
+pub use context_metrics::{auto_compaction_fits, check_compaction_level, compaction_level_for, CompactionLadder, CompactionLevel, CompactionThresholds, AUTO_PCT, EMERGENCY_PCT, MICRO_PCT};
 pub use diff::*;
 pub use handshake::*;
 pub use hooks::*;

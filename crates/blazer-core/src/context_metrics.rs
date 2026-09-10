@@ -146,18 +146,42 @@ pub fn compute_context_window_metrics(
     }
 }
 
-/// The 3-level compaction scale. Higher levels are more aggressive.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The 3-layer context-reduction ladder, DECLARED IN THE ORDER IT IS CLIMBED.
+///
+/// The order is the contract, not the percentages. `Ord` is derived from this
+/// declaration (`Auto < Micro < Emergency`) and [`CompactionLadder`] walks it,
+/// so reordering these variants reorders the whole system — which is exactly
+/// why the ordering tests compare *variants*, not numbers. A test that only
+/// asserted `AUTO_PCT == 0.80` would still pass on a build that prunes first.
+///
+/// WHY the model call (Auto) comes BEFORE the free string surgery (Micro):
+/// this deliberately departs from the "capa barata primero" ordering of the
+/// DeepSeek harness (`docs/notes/2026-08-23-deepseek-harness-lecciones.md` §6),
+/// which optimises for *not paying for the model call*. We optimise for
+/// FIDELITY instead. `micro_compact_entries` cuts tool results down to 500
+/// chars; whatever it throws away, no summariser can ever recover. Pruning is
+/// cheap to repeat, but a summary written from mutilated material is
+/// irreversible. So: summarise from complete material first, prune only if that
+/// was not enough. Do NOT "fix" this back to cheapest-first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum CompactionLevel {
-    /// Micro (75%): prune verbose tool outputs in-place. No LLM call.
-    Micro,
-    /// Auto (90%): full LLM summary. Existing behavior.
+    /// Auto (80%): real LLM summary. FIRST rung — the only layer that
+    /// compresses with understanding, so it must see the material whole.
     Auto,
-    /// Emergency (97%): no LLM. Discard all but the last N messages.
+    /// Micro (85%): truncate verbose tool results in place. No LLM call.
+    /// SECOND rung — it only runs when a summary was not enough.
+    Micro,
+    /// Emergency (95%): no LLM. Discard all but the last N messages. Always the
+    /// LAST rung: it is the only layer that cannot fail, so nothing may run
+    /// after it and nothing may make it unreachable.
     Emergency,
 }
 
-/// Configurable thresholds for 3-level compaction.
+/// Configurable thresholds for the 3-layer ladder.
+///
+/// INVARIANT: `auto_pct <= micro_pct <= emergency_pct`. The percentages must
+/// rise in the ladder's own order (see [`CompactionLevel`]) — they say how far
+/// up the ladder we are, they do not decide the order.
 #[derive(Debug, Clone)]
 pub struct CompactionThresholds {
     pub micro_pct: f32,
@@ -177,11 +201,18 @@ pub struct CompactionThresholds {
 impl Default for CompactionThresholds {
     fn default() -> Self {
         Self {
-            micro_pct: 0.75,
-            // TUI / idle path (compaction fired when the user is talking, not mid
-            // agent-loop): full LLM compaction at 78%. The agent's own mid-loop
-            // compaction uses CompactionConfig at 90% ("sí o sí") instead.
-            auto_pct: 0.78,
+            // SECOND rung, and deliberately ABOVE auto_pct: pruning is the
+            // later, more desperate layer now, not the cheap early one. At 85%
+            // of a 200k window there are still ~30k tokens free, which is far
+            // more than the pending turn needs — pruning here is a reaction to
+            // "the summary was not enough", never a routine first move.
+            micro_pct: 0.85,
+            // FIRST rung. 80% of a 200k window leaves 40k tokens for the
+            // summariser request itself (transcript + COMPACTION_PROMPT + up to
+            // COMPACTION_RESPONSE_MAX_TOKENS of summary) and the pending turn.
+            // See `auto_compaction_fits`, which refuses the call on windows
+            // where that arithmetic does not close.
+            auto_pct: 0.80,
             // 95% leaves ~5% headroom (≈13k tokens at 256k) for the model's own
             // think + the compaction summary it generates.
             emergency_pct: 0.95,
@@ -192,13 +223,52 @@ impl Default for CompactionThresholds {
             // prepends a file tree, so 40 000 chars carries every one of them
             // whole. It is a ceiling, not an exemption: beyond it a body is cut
             // like any other result, keeping 30 K head + 10 K tail.
+            //
+            // Re-examined when pruning became the SECOND rung (it was designed
+            // in a3c21a6a when pruning ran first, at 75%) and deliberately
+            // KEPT. The carve-out was never justified by "pruning is early and
+            // cheap": it exists because a `skill_read` body is the contract the
+            // model is mid-execution of, and cutting its middle out leaves the
+            // model working from rules it no longer has — which is just as true
+            // at 85% as at 75%, and harder to notice under load. The real cost
+            // (one pinned body is ~10k of the ~30k tokens still free at 85% of
+            // a 200k window) is bounded by the two limits above plus the
+            // one-live-read-per-contract rule. And the escape hatch survives:
+            // by the time this rung runs, Auto has already summarised the body
+            // WITH understanding, and neither Auto nor Emergency honours the
+            // carve-out — so no skill body is immortal.
             micro_prune_contract_target_chars: 40_000,
             micro_prune_oldest_fraction: 0.5,
         }
     }
 }
 
-/// Determine which compaction level is needed, if any.
+/// The deepest rung whose threshold `ratio` has crossed, walked in LADDER
+/// order.
+///
+/// This replaced an if/else chain ordered by descending percentage. That chain
+/// silently encoded "the cheapest layer has the lowest percentage": with the
+/// fidelity-first order (auto 0.80 < micro 0.85) it returned `Auto` for every
+/// ratio in 0.80..0.95 and `Micro` became unreachable. Walking the ladder makes
+/// the ORDER the thing that decides and the percentages merely say how far up
+/// we are, so the two can never disagree again.
+fn deepest_rung(ratio: f32, auto: f32, micro: f32, emergency: f32) -> Option<CompactionLevel> {
+    let mut reached = None;
+    for (pct, level) in [
+        (auto, CompactionLevel::Auto),
+        (micro, CompactionLevel::Micro),
+        (emergency, CompactionLevel::Emergency),
+    ] {
+        if ratio >= pct {
+            reached = Some(level);
+        }
+    }
+    reached
+}
+
+/// Determine how far up the ladder the context has climbed, if at all.
+/// Note this is the DEEPEST rung reached, not the rung to run next — climbing
+/// starts at the bottom. [`CompactionLadder`] is what decides what to run.
 pub fn check_compaction_level(
     current_tokens: usize,
     max_tokens: usize,
@@ -208,15 +278,12 @@ pub fn check_compaction_level(
         return None;
     }
     let ratio = current_tokens as f32 / max_tokens as f32;
-    if ratio >= thresholds.emergency_pct {
-        Some(CompactionLevel::Emergency)
-    } else if ratio >= thresholds.auto_pct {
-        Some(CompactionLevel::Auto)
-    } else if ratio >= thresholds.micro_pct {
-        Some(CompactionLevel::Micro)
-    } else {
-        None
-    }
+    deepest_rung(
+        ratio,
+        thresholds.auto_pct,
+        thresholds.micro_pct,
+        thresholds.emergency_pct,
+    )
 }
 
 #[cfg(test)]
@@ -224,21 +291,29 @@ mod compaction_level_tests {
     use super::*;
 
     #[test]
-    fn compaction_level_none_when_below_micro() {
+    fn compaction_level_none_when_below_auto() {
         let level = check_compaction_level(7_000, 10_000, &CompactionThresholds::default());
         assert_eq!(level, None);
     }
 
+    // 76% used to mean "prune". Under the fidelity-first order nothing happens
+    // there at all: the first rung is the LLM summary, and it waits for 80%.
     #[test]
-    fn compaction_level_micro_at_75_pct() {
+    fn compaction_level_none_at_76_pct_because_pruning_no_longer_leads() {
         let level = check_compaction_level(7_600, 10_000, &CompactionThresholds::default());
-        assert_eq!(level, Some(CompactionLevel::Micro));
+        assert_eq!(level, None);
     }
 
     #[test]
-    fn compaction_level_auto_at_90_pct() {
-        let level = check_compaction_level(9_100, 10_000, &CompactionThresholds::default());
+    fn compaction_level_auto_at_80_pct() {
+        let level = check_compaction_level(8_000, 10_000, &CompactionThresholds::default());
         assert_eq!(level, Some(CompactionLevel::Auto));
+    }
+
+    #[test]
+    fn compaction_level_micro_at_85_pct() {
+        let level = check_compaction_level(8_500, 10_000, &CompactionThresholds::default());
+        assert_eq!(level, Some(CompactionLevel::Micro));
     }
 
     #[test]
@@ -250,9 +325,25 @@ mod compaction_level_tests {
     #[test]
     fn compaction_thresholds_default_values() {
         let t = CompactionThresholds::default();
-        assert_eq!(t.micro_pct, 0.75);
-        assert_eq!(t.auto_pct, 0.78);
+        assert_eq!(t.auto_pct, 0.80);
+        assert_eq!(t.micro_pct, 0.85);
         assert_eq!(t.emergency_pct, 0.95);
+    }
+
+    // The ORDER, not the numbers. Whoever "fixes" these back to cheapest-first
+    // (prune below compact) fails here even if they keep 0.80/0.85 somewhere.
+    #[test]
+    fn thresholds_rise_in_ladder_order_summary_before_prune() {
+        let t = CompactionThresholds::default();
+        assert!(
+            t.auto_pct < t.micro_pct,
+            "compaction must fire BEFORE pruning: a summary can only be written \
+             from material pruning has not eaten yet"
+        );
+        assert!(
+            t.micro_pct < t.emergency_pct,
+            "emergency stays the last resort"
+        );
     }
 }
 
@@ -264,19 +355,141 @@ mod compaction_level_tests {
 /// call this instead of constructing their own thresholds. Thresholds are
 /// constants — no more 0.78 / 0.82 / 0.90 drift.
 pub const AUTO_PCT: f32 = 0.80;
+/// Pruning is the SECOND rung, so its threshold sits ABOVE `AUTO_PCT`: we only
+/// truncate tool results once a real summary has already been tried and the
+/// context is still too big. See [`CompactionLevel`] for why this departs from
+/// the DeepSeek "cheapest first" ordering.
+pub const MICRO_PCT: f32 = 0.85;
 pub const EMERGENCY_PCT: f32 = 0.95;
 
+/// Room the compaction REQUEST needs beyond the summary itself: the
+/// `COMPACTION_PROMPT` system message plus the per-entry framing the transcript
+/// is rendered with. Deliberately generous — misjudging this low costs a
+/// guaranteed-to-overflow round trip at the worst possible moment.
+pub const COMPACTION_PROMPT_OVERHEAD_TOKENS: usize = 1_024;
+
+/// How far up the ladder the context has climbed. This is a MEASUREMENT, not
+/// an instruction: climbing always starts at the bottom rung, so a context at
+/// 87% reports `Micro` but still gets `Auto` run on it first. Use
+/// [`CompactionLadder`] to decide what to actually run.
 pub fn compaction_level_for(current_tokens: usize, window_tokens: usize) -> Option<CompactionLevel> {
     if window_tokens == 0 {
         return None;
     }
     let ratio = current_tokens as f32 / window_tokens as f32;
-    if ratio >= EMERGENCY_PCT {
-        Some(CompactionLevel::Emergency)
-    } else if ratio >= AUTO_PCT {
-        Some(CompactionLevel::Auto)
-    } else {
-        None
+    deepest_rung(ratio, AUTO_PCT, MICRO_PCT, EMERGENCY_PCT)
+}
+
+/// Whether an LLM compaction can physically be attempted.
+///
+/// The summariser sends the transcript it is compacting as ONE user message and
+/// still needs room for the summary it writes, so its request is roughly
+/// `current + summary_reserve + prompt overhead`. When that does not fit, the
+/// call is not "expensive", it is impossible — and firing it anyway burns a
+/// round trip, returns an error, and leaves the context exactly as over-full as
+/// before. This matters far more now that Auto is the FIRST rung: nothing has
+/// pruned the transcript down before it any more.
+pub fn auto_compaction_fits(
+    current_tokens: usize,
+    window_tokens: usize,
+    summary_reserve_tokens: usize,
+) -> bool {
+    if window_tokens == 0 {
+        return false;
+    }
+    current_tokens
+        .saturating_add(summary_reserve_tokens)
+        .saturating_add(COMPACTION_PROMPT_OVERHEAD_TOKENS)
+        <= window_tokens
+}
+
+/// Drives ONE context-reduction attempt up the ladder.
+///
+/// Callers loop: measure, `next_step`, run that rung, measure again, repeat
+/// until `None`. Three properties make that loop safe:
+///
+/// 1. **Order.** The first rung is always `Auto` (summarise from complete
+///    material), then `Micro` (prune), then `Emergency`. Never the reverse.
+/// 2. **Fall-through is explicit.** A rung is offered only when a FRESH
+///    measurement still says the context has climbed that far — so `Micro`
+///    runs precisely when compaction ran and was not enough.
+/// 3. **It cannot ping-pong.** Each rung is handed out at most once per
+///    attempt and only ever upward, so the loop terminates in at most three
+///    iterations even if a rung fails or frees nothing. A failed rung counts
+///    as spent: a broken summariser is never retried inside the same turn.
+#[derive(Debug, Clone)]
+pub struct CompactionLadder {
+    summary_reserve_tokens: usize,
+    last: Option<CompactionLevel>,
+}
+
+impl CompactionLadder {
+    /// `summary_reserve_tokens` is the caller's real output budget for the
+    /// summariser call (`COMPACTION_RESPONSE_MAX_TOKENS` for the TUI,
+    /// `compaction_budget(max_output)` for the agent) — passed in rather than
+    /// assumed, because assuming the 8k ceiling on a 32k window would skip
+    /// compactions that actually fit.
+    pub fn new(summary_reserve_tokens: usize) -> Self {
+        Self {
+            summary_reserve_tokens,
+            last: None,
+        }
+    }
+
+    /// The rung already spent, if any. For tests and for surfaces that report
+    /// what they did.
+    pub fn last_step(&self) -> Option<CompactionLevel> {
+        self.last
+    }
+
+    /// The next rung to run for a fresh measurement, or `None` when this
+    /// attempt is done.
+    pub fn next_step(
+        &mut self,
+        current_tokens: usize,
+        window_tokens: usize,
+    ) -> Option<CompactionLevel> {
+        let deepest = compaction_level_for(current_tokens, window_tokens)?;
+
+        // Emergency is entered DIRECTLY, skipping the rungs below it. Two
+        // reasons, and both are about the turn that has to happen next:
+        // at >=95% there is no room to send the transcript to a summariser
+        // (`auto_compaction_fits` is false by construction on any sane
+        // reserve), and pruning first could leave us at 94% — under the window
+        // but with no room for the model's ANSWER, which is not a state worth
+        // preserving history for. Emergency's job is to make the next turn
+        // possible, not to be gentle.
+        if deepest == CompactionLevel::Emergency {
+            if self.last == Some(CompactionLevel::Emergency) {
+                // It is deterministic: running it twice yields the same result.
+                return None;
+            }
+            self.last = Some(CompactionLevel::Emergency);
+            return Some(CompactionLevel::Emergency);
+        }
+
+        let mut candidate = match self.last {
+            None => CompactionLevel::Auto,
+            Some(CompactionLevel::Auto) => CompactionLevel::Micro,
+            Some(CompactionLevel::Micro) | Some(CompactionLevel::Emergency) => return None,
+        };
+
+        // A summariser call that cannot fit is not attempted; we fall through
+        // to the free layer instead of burning a round trip on a certain error.
+        if candidate == CompactionLevel::Auto
+            && !auto_compaction_fits(current_tokens, window_tokens, self.summary_reserve_tokens)
+        {
+            candidate = CompactionLevel::Micro;
+        }
+
+        // Never climb past what the measurement authorises: 82% is the Auto
+        // band, and pruning there would be exactly the mistake this reordering
+        // exists to remove.
+        if candidate > deepest {
+            return None;
+        }
+        self.last = Some(candidate);
+        Some(candidate)
     }
 }
 
@@ -295,8 +508,18 @@ mod compaction_level_for_tests {
     }
 
     #[test]
-    fn at_94_9_pct_still_auto() {
-        assert_eq!(compaction_level_for(9_490, 10_000), Some(CompactionLevel::Auto));
+    fn at_84_9_pct_still_auto() {
+        assert_eq!(compaction_level_for(8_490, 10_000), Some(CompactionLevel::Auto));
+    }
+
+    #[test]
+    fn at_85_pct_reaches_micro() {
+        assert_eq!(compaction_level_for(8_500, 10_000), Some(CompactionLevel::Micro));
+    }
+
+    #[test]
+    fn at_94_9_pct_still_micro() {
+        assert_eq!(compaction_level_for(9_490, 10_000), Some(CompactionLevel::Micro));
     }
 
     #[test]
@@ -307,6 +530,175 @@ mod compaction_level_for_tests {
     #[test]
     fn zero_window_returns_none() {
         assert_eq!(compaction_level_for(5_000, 0), None);
+    }
+
+    // The ladder order itself, independent of any percentage. This is the test
+    // a "cheapest layer first" revert fails on.
+    #[test]
+    fn the_ladder_climbs_summary_then_prune_then_emergency() {
+        assert!(CompactionLevel::Auto < CompactionLevel::Micro);
+        assert!(CompactionLevel::Micro < CompactionLevel::Emergency);
+    }
+
+    #[test]
+    fn thresholds_rise_with_the_ladder() {
+        assert!(AUTO_PCT < MICRO_PCT);
+        assert!(MICRO_PCT < EMERGENCY_PCT);
+    }
+}
+
+#[cfg(test)]
+mod compaction_ladder_tests {
+    use super::*;
+
+    /// A window big enough that `auto_compaction_fits` is never the reason a
+    /// rung is skipped — these tests are about ORDER, not arithmetic.
+    const WINDOW: usize = 200_000;
+
+    fn ladder() -> CompactionLadder {
+        CompactionLadder::new(8_192)
+    }
+
+    #[test]
+    fn below_80_pct_nothing_runs() {
+        assert_eq!(ladder().next_step(150_000, WINDOW), None);
+    }
+
+    #[test]
+    fn first_rung_is_always_the_llm_summary() {
+        // 87% is deep in the "prune" band, and pruning STILL does not go first.
+        assert_eq!(
+            ladder().next_step(174_000, WINDOW),
+            Some(CompactionLevel::Auto),
+            "the summariser must see the material before anything truncates it"
+        );
+    }
+
+    #[test]
+    fn pruning_only_follows_a_compaction_that_was_not_enough() {
+        let mut ladder = ladder();
+        assert_eq!(ladder.next_step(174_000, WINDOW), Some(CompactionLevel::Auto));
+        // Re-measured and still at 87%: the summary did not buy enough room.
+        assert_eq!(
+            ladder.next_step(174_000, WINDOW),
+            Some(CompactionLevel::Micro)
+        );
+    }
+
+    #[test]
+    fn a_compaction_that_worked_does_not_prune_afterwards() {
+        let mut ladder = ladder();
+        assert_eq!(ladder.next_step(174_000, WINDOW), Some(CompactionLevel::Auto));
+        // Re-measured at 60%: nothing else to do, and NOTHING gets truncated.
+        assert_eq!(ladder.next_step(120_000, WINDOW), None);
+    }
+
+    #[test]
+    fn staying_inside_the_auto_band_never_authorises_pruning() {
+        let mut ladder = ladder();
+        assert_eq!(ladder.next_step(164_000, WINDOW), Some(CompactionLevel::Auto));
+        // 82%: over the compaction threshold, under the prune threshold. The
+        // old "cheapest first" build would have truncated tool results here.
+        assert_eq!(ladder.next_step(164_000, WINDOW), None);
+    }
+
+    #[test]
+    fn a_single_attempt_terminates_even_when_no_rung_frees_anything() {
+        let mut ladder = ladder();
+        let mut seen = Vec::new();
+        // Worst case: every rung runs and the measurement never moves.
+        for _ in 0..10 {
+            match ladder.next_step(188_000, WINDOW) {
+                Some(level) => seen.push(level),
+                None => break,
+            }
+        }
+        assert_eq!(
+            seen,
+            vec![CompactionLevel::Auto, CompactionLevel::Micro],
+            "each rung is spent once and only ever upward — no ping-pong"
+        );
+    }
+
+    #[test]
+    fn a_failed_rung_is_spent_and_never_retried_in_the_same_attempt() {
+        let mut ladder = ladder();
+        // Caller ran Auto and it errored; the context is unchanged.
+        assert_eq!(ladder.next_step(174_000, WINDOW), Some(CompactionLevel::Auto));
+        assert_eq!(
+            ladder.next_step(174_000, WINDOW),
+            Some(CompactionLevel::Micro),
+            "a broken summariser must not be hammered — climb instead"
+        );
+        assert_eq!(ladder.next_step(174_000, WINDOW), None);
+    }
+
+    #[test]
+    fn emergency_is_entered_directly_without_a_doomed_summariser_call() {
+        assert_eq!(
+            ladder().next_step(192_000, WINDOW),
+            Some(CompactionLevel::Emergency),
+            "at 96% the transcript plus its summary cannot fit — do not try"
+        );
+    }
+
+    #[test]
+    fn emergency_still_fires_after_the_lower_rungs_ran() {
+        let mut ladder = ladder();
+        assert_eq!(ladder.next_step(174_000, WINDOW), Some(CompactionLevel::Auto));
+        assert_eq!(ladder.next_step(174_000, WINDOW), Some(CompactionLevel::Micro));
+        // Spending the lower rungs must never make the last resort unreachable.
+        assert_eq!(
+            ladder.next_step(196_000, WINDOW),
+            Some(CompactionLevel::Emergency)
+        );
+    }
+
+    #[test]
+    fn emergency_runs_once_and_the_attempt_ends() {
+        let mut ladder = ladder();
+        assert_eq!(
+            ladder.next_step(196_000, WINDOW),
+            Some(CompactionLevel::Emergency)
+        );
+        // Even if the trim was not enough (ten enormous recent entries), the
+        // loop stops instead of spinning: emergency is deterministic.
+        assert_eq!(ladder.next_step(196_000, WINDOW), None);
+    }
+
+    #[test]
+    fn a_summariser_call_that_cannot_fit_falls_through_to_pruning() {
+        // 32k window, 8k reserve: 28k transcript + 8k summary + 1k prompt is
+        // 37k — over the window. Auto is impossible, so the ladder prunes.
+        let mut ladder = CompactionLadder::new(8_192);
+        assert_eq!(
+            ladder.next_step(28_000, 32_768),
+            Some(CompactionLevel::Micro)
+        );
+    }
+
+    #[test]
+    fn an_impossible_summariser_call_inside_the_auto_band_does_nothing() {
+        // Same window at 81%: Auto cannot fit and Micro is not authorised yet,
+        // so we wait rather than truncate early. Emergency remains the floor.
+        let mut ladder = CompactionLadder::new(8_192);
+        assert_eq!(ladder.next_step(26_500, 32_768), None);
+    }
+
+    #[test]
+    fn auto_compaction_fits_accounts_for_the_summary_and_the_prompt() {
+        // 200k window at 80%: 160k + 8.192k + 1.024k = 169.2k. Comfortable.
+        assert!(auto_compaction_fits(160_000, 200_000, 8_192));
+        // Same 80% on a 32k window does not close.
+        assert!(!auto_compaction_fits(26_214, 32_768, 8_192));
+        // …but it does with the smaller reserve the agent actually uses.
+        assert!(auto_compaction_fits(26_214, 32_768, 4_096));
+    }
+
+    #[test]
+    fn zero_window_offers_no_rung() {
+        assert_eq!(ladder().next_step(5_000, 0), None);
+        assert!(!auto_compaction_fits(5_000, 0, 8_192));
     }
 }
 

@@ -699,9 +699,11 @@ pub fn micro_compact_entries(
                     ts,
                 } => {
                     // A contract gets a far larger budget, not an exemption:
-                    // micro is the cheap pass that sheds obvious noise, and a
-                    // runaway body must still have a ceiling. Auto (LLM summary)
-                    // and Emergency do not honour this, so nothing is immortal.
+                    // a runaway body must still have a ceiling. Auto (LLM
+                    // summary) and Emergency do not honour this, so nothing is
+                    // immortal — and Auto has already run by the time this
+                    // rung does (see `CompactionLevel`), so the body has had
+                    // its one chance to be preserved with understanding.
                     let target = if live_contracts.contains(&i) {
                         thresholds.micro_prune_contract_target_chars
                     } else {
@@ -723,6 +725,157 @@ pub fn micro_compact_entries(
             }
         })
         .collect()
+}
+
+// ---------------------------------------------------------------------------
+// The same two layers, over the AGENT's model-facing history
+// ---------------------------------------------------------------------------
+//
+// `micro_compact_entries` / `emergency_compact_entries` work on persisted
+// `SessionEntry`s, which is what the TUI holds. The agent's model-facing state
+// is a `Vec<ChatMessage>` rebuilt by `AgentBuilder`, where a tool outcome is a
+// user message whose content is one or more `[Tool: name]\n<body>` sections
+// (`Agent::record_tool_outcome` concatenates a whole iteration's outcomes into
+// ONE message). So the agent needs its own walk over that shape — the POLICY
+// stays shared: same thresholds, same `prune_tool_result`, same
+// `is_governing_tool_result` carve-out.
+
+/// The header `record_tool_outcome` writes in front of every tool outcome.
+const HISTORY_TOOL_HEADER: &str = "[Tool: ";
+
+/// Split a tool-results history message into `(header_line, body)` sections.
+/// Empty when the message is not a tool-results block, so ordinary user and
+/// assistant turns are left completely alone.
+fn history_tool_sections(content: &str) -> Vec<(&str, &str)> {
+    let mut starts = Vec::new();
+    for (index, _) in content.match_indices(HISTORY_TOOL_HEADER) {
+        // Only at a line start: a `[Tool: ` quoted INSIDE a tool result (an
+        // agent reading this very file, say) must not be mistaken for a header.
+        if index == 0 || content.as_bytes()[index - 1] == b'\n' {
+            starts.push(index);
+        }
+    }
+    let mut sections = Vec::new();
+    for (position, start) in starts.iter().enumerate() {
+        let end = starts.get(position + 1).copied().unwrap_or(content.len());
+        let section = &content[*start..end];
+        match section.split_once('\n') {
+            Some((header, body)) => sections.push((header, body)),
+            // A header with no body yet — nothing to prune.
+            None => sections.push((section, "")),
+        }
+    }
+    sections
+}
+
+/// The tool name inside a `[Tool: name]` header line.
+fn history_tool_name(header: &str) -> Option<&str> {
+    header
+        .strip_prefix(HISTORY_TOOL_HEADER)
+        .and_then(|rest| rest.split_once(']'))
+        .map(|(name, _)| name.trim())
+}
+
+/// Micro-compact the agent's model-facing history: truncate oversized tool
+/// results in the oldest `micro_prune_oldest_fraction` of messages.
+///
+/// This is the SECOND rung of the ladder (see `CompactionLevel`), so it only
+/// ever runs after a real summary was attempted and was not enough.
+pub fn micro_compact_history(
+    history: &[blazer_common::llm::ChatMessage],
+    thresholds: &crate::context_metrics::CompactionThresholds,
+) -> Vec<blazer_common::llm::ChatMessage> {
+    let cutoff = ((history.len() as f32) * thresholds.micro_prune_oldest_fraction).floor() as usize;
+
+    // Live contracts, same rule as `live_governing_indices`: only the most
+    // recent read of a given contract keeps the large budget. The agent's
+    // history does not keep the tool ARGUMENTS (only name + result), so the
+    // identity here is (name, first line of the body) — for `skill_read` that
+    // first line names the skill, which is the discriminator that matters.
+    let mut seen = std::collections::HashSet::new();
+    let mut live: std::collections::HashSet<(usize, usize)> = std::collections::HashSet::new();
+    for (message_index, message) in history.iter().enumerate().rev() {
+        for (section_index, (header, body)) in history_tool_sections(&message.content)
+            .into_iter()
+            .enumerate()
+            .rev()
+        {
+            let Some(name) = history_tool_name(header) else {
+                continue;
+            };
+            if !is_governing_tool_result(name) {
+                continue;
+            }
+            let identity = format!("{name}\u{0}{}", body.lines().next().unwrap_or_default());
+            if seen.insert(identity) {
+                live.insert((message_index, section_index));
+            }
+        }
+    }
+
+    history
+        .iter()
+        .enumerate()
+        .map(|(message_index, message)| {
+            if message_index >= cutoff {
+                return message.clone();
+            }
+            let sections = history_tool_sections(&message.content);
+            if sections.is_empty() {
+                return message.clone();
+            }
+            let mut rebuilt = String::with_capacity(message.content.len());
+            let mut changed = false;
+            for (section_index, (header, body)) in sections.into_iter().enumerate() {
+                rebuilt.push_str(header);
+                rebuilt.push('\n');
+                if body.chars().count() > thresholds.micro_prune_threshold_chars {
+                    let target = if live.contains(&(message_index, section_index)) {
+                        thresholds.micro_prune_contract_target_chars
+                    } else {
+                        thresholds.micro_prune_target_chars
+                    };
+                    let pruned = prune_tool_result(body, target);
+                    changed |= pruned != body;
+                    rebuilt.push_str(&pruned);
+                } else {
+                    rebuilt.push_str(body);
+                }
+            }
+            if !changed {
+                return message.clone();
+            }
+            let mut trimmed = message.clone();
+            trimmed.content = rebuilt;
+            trimmed
+        })
+        .collect()
+}
+
+/// Emergency compact the agent's model-facing history: keep only the most
+/// recent N messages behind a header saying what happened.
+///
+/// LAST rung and the only one that cannot fail — no model call, no parsing, no
+/// network. The full history stays on disk in the session JSONL either way.
+pub fn emergency_compact_history(
+    history: &[blazer_common::llm::ChatMessage],
+    thresholds: &crate::context_metrics::CompactionThresholds,
+) -> Vec<blazer_common::llm::ChatMessage> {
+    let keep = thresholds.emergency_keep_messages.min(history.len());
+    let discarded = history.len().saturating_sub(keep);
+    if discarded == 0 {
+        return history.to_vec();
+    }
+    let mut result = vec![blazer_common::llm::ChatMessage::text(
+        "user",
+        format!(
+            "[emergency compaction: {} messages discarded, keeping the {} most recent. \
+             Full history is preserved on disk in the session JSONL file.]",
+            discarded, keep
+        ),
+    )];
+    result.extend_from_slice(&history[history.len() - keep..]);
+    result
 }
 
 /// Emergency compact: keep only the most recent N session entries + a header.
@@ -1381,5 +1534,166 @@ mod multinivel_tests {
         } else {
             panic!("Expected User");
         }
+    }
+}
+
+
+#[cfg(test)]
+mod agent_history_ladder_tests {
+    use super::*;
+    use crate::context_metrics::CompactionThresholds;
+    use blazer_common::llm::ChatMessage;
+
+    fn tool_message(name: &str, body: &str) -> ChatMessage {
+        ChatMessage::text("user", format!("[Tool: {name}]\n{body}\n\n"))
+    }
+
+    fn big(marker: char) -> String {
+        marker.to_string().repeat(4_000)
+    }
+
+    #[test]
+    fn oversized_tool_results_in_the_oldest_half_are_truncated() {
+        let history = vec![
+            tool_message("bash", &big('a')),
+            tool_message("bash", &big('b')),
+            tool_message("bash", &big('c')),
+            tool_message("bash", &big('d')),
+        ];
+        let pruned = micro_compact_history(&history, &CompactionThresholds::default());
+        assert!(
+            pruned[0].content.contains("omitted by micro-compact"),
+            "the oldest half is what this rung sheds"
+        );
+        assert_eq!(
+            pruned[3].content, history[3].content,
+            "the recent half is never touched"
+        );
+    }
+
+    #[test]
+    fn plain_turns_are_left_alone() {
+        let history = vec![
+            ChatMessage::text("user", big('a')),
+            ChatMessage::text("assistant", big('b')),
+            ChatMessage::text("user", "corto"),
+            ChatMessage::text("assistant", "corto"),
+        ];
+        let pruned = micro_compact_history(&history, &CompactionThresholds::default());
+        assert_eq!(pruned[0].content, history[0].content);
+        assert_eq!(pruned[1].content, history[1].content);
+    }
+
+    // `record_tool_outcome` concatenates a whole iteration's outcomes into ONE
+    // user message, so pruning has to work per section or a single big result
+    // drags its neighbours' headers into the truncated middle.
+    #[test]
+    fn every_section_of_a_multi_tool_message_keeps_its_header() {
+        let content = format!(
+            "[Tool: bash]\n{}\n\n[Tool: read_file]\n{}\n\n",
+            big('a'),
+            big('b')
+        );
+        let history = vec![
+            ChatMessage::text("user", content),
+            ChatMessage::text("user", "reciente"),
+        ];
+        let pruned = micro_compact_history(&history, &CompactionThresholds::default());
+        assert!(pruned[0].content.contains("[Tool: bash]"));
+        assert!(pruned[0].content.contains("[Tool: read_file]"));
+        assert_eq!(
+            pruned[0].content.matches("omitted by micro-compact").count(),
+            2,
+            "both results are pruned, independently"
+        );
+    }
+
+    // Judgement call, recorded deliberately: the `skill_read` carve-out SURVIVES
+    // the reordering. Its justification was never "pruning runs early" — it is
+    // that a skill body is the contract the model is mid-execution of, and that
+    // is just as true at 85% as it was at 75%.
+    #[test]
+    fn a_live_skill_body_still_keeps_its_contract_budget() {
+        let body = "diagram-design\n".to_string() + &"x".repeat(20_000);
+        let history = vec![
+            tool_message("skill_read", &body),
+            tool_message("bash", &big('b')),
+            ChatMessage::text("user", "reciente"),
+            ChatMessage::text("assistant", "reciente"),
+        ];
+        let pruned = micro_compact_history(&history, &CompactionThresholds::default());
+        assert!(
+            !pruned[0].content.contains("omitted by micro-compact"),
+            "20k chars is inside the 40k contract budget"
+        );
+        assert!(
+            pruned[1].content.contains("omitted by micro-compact"),
+            "an ordinary result next to it is still cut to 500"
+        );
+    }
+
+    #[test]
+    fn a_superseded_skill_read_goes_back_to_the_ordinary_budget() {
+        let body = "diagram-design\n".to_string() + &"x".repeat(20_000);
+        let history = vec![
+            tool_message("skill_read", &body),
+            tool_message("skill_read", &body),
+            tool_message("bash", "corto"),
+            tool_message("bash", "corto"),
+            ChatMessage::text("user", "reciente"),
+            ChatMessage::text("assistant", "reciente"),
+        ];
+        let pruned = micro_compact_history(&history, &CompactionThresholds::default());
+        assert!(
+            pruned[0].content.contains("omitted by micro-compact"),
+            "an earlier read of the SAME skill is byte-identical redundancy"
+        );
+        assert!(
+            !pruned[1].content.contains("omitted by micro-compact"),
+            "only the live one keeps the contract budget"
+        );
+    }
+
+    #[test]
+    fn emergency_keeps_the_last_n_behind_a_header() {
+        let thresholds = CompactionThresholds {
+            emergency_keep_messages: 3,
+            ..Default::default()
+        };
+        let history = (0..10)
+            .map(|i| ChatMessage::text("user", format!("mensaje {i}")))
+            .collect::<Vec<_>>();
+        let trimmed = emergency_compact_history(&history, &thresholds);
+        assert_eq!(trimmed.len(), 4, "header + the 3 most recent");
+        assert!(trimmed[0].content.contains("emergency compaction"));
+        assert!(trimmed[0].content.contains("7 messages discarded"));
+        assert_eq!(trimmed[3].content, "mensaje 9");
+    }
+
+    #[test]
+    fn emergency_on_a_short_history_is_a_no_op() {
+        let history = vec![
+            ChatMessage::text("user", "uno"),
+            ChatMessage::text("assistant", "dos"),
+        ];
+        let trimmed = emergency_compact_history(&history, &CompactionThresholds::default());
+        assert_eq!(trimmed.len(), 2, "nothing to discard, so no header either");
+    }
+
+    // A `[Tool: ` that a tool RESULT happens to contain (an agent reading this
+    // file, for one) must not be mistaken for a section header.
+    #[test]
+    fn a_tool_header_quoted_mid_line_is_not_a_section() {
+        let content = format!("[Tool: bash]\nprefix [Tool: fake] {}\n\n", big('a'));
+        let history = vec![
+            ChatMessage::text("user", content),
+            ChatMessage::text("user", "reciente"),
+        ];
+        let pruned = micro_compact_history(&history, &CompactionThresholds::default());
+        assert_eq!(
+            pruned[0].content.matches("[Tool: bash]").count(),
+            1,
+            "one real section"
+        );
     }
 }
