@@ -69,9 +69,20 @@ function loadLocale(): Locale {
   return value === 'en' ? 'en' : 'es';
 }
 
+/** Deliberately NOT restored from storage.
+ *
+ *  "Investigar" is an intent for the NEXT turn, not a preference. It used to be
+ *  persisted and never cleared, so it survived switching sessions and even
+ *  closing the browser: you armed it once, and weeks later an ordinary question
+ *  in an unrelated chat silently became a deep-research run. The stored key is
+ *  cleared on load so nobody inherits the old sticky value. */
 function loadDeepResearch(): boolean {
-  if (typeof localStorage === 'undefined') return false;
-  return localStorage.getItem(DEEP_RESEARCH_STORAGE_KEY) === '1';
+  try {
+    localStorage?.removeItem(DEEP_RESEARCH_STORAGE_KEY);
+  } catch {
+    /* private window, blocked storage — nothing to clean up */
+  }
+  return false;
 }
 
 function loadActiveChatId(records: PersistedChatSession[]): string | null {
@@ -290,7 +301,7 @@ function persistLocale(): void {
 
 function persistDeepResearch(): void {
   if (typeof localStorage === 'undefined') return;
-  localStorage.setItem(DEEP_RESEARCH_STORAGE_KEY, app.deepResearch ? '1' : '0');
+  // Intentionally not written back — see `loadDeepResearch`.
 }
 
 export function toggleDeepResearch(): void {
@@ -766,6 +777,10 @@ export function hydrateServerChatSession(session: ChatSession, messages: ChatMes
 
 export function loadChatSession(id: string): void {
   if (app.activeChatId !== id) {
+    // Switching conversations disarms "Investigar". It belongs to the turn you
+    // were about to send, and carrying it into another session turned the next
+    // ordinary question there into a research run with no warning.
+    app.deepResearch = false;
     // If generating, just mark done — the ws layer will drop orphaned chunks via _generatingSessionId
     if (app.isGenerating) {
       const last = app.messages.at(-1);
@@ -814,6 +829,8 @@ export function startNewChat(): void {
   app.activeChatId = null;
   app.isGenerating = false;
   app.researchCard = null;
+  // Armed for the turn you were on, not for whatever you do next.
+  app.deepResearch = false;
   app.canvas = createEmptyCanvas() as CanvasState;
   app.mode = 'chat';
   app.pendingAgentSlug = null;
