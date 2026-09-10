@@ -1,7 +1,7 @@
 <script lang="ts">
   import { slide } from 'svelte/transition';
   import { copyFor } from '$lib/i18n';
-  import { app, openReportCanvas } from '$lib/stores/app.svelte';
+  import { app, openReportCanvas, awaitingUserGate } from '$lib/stores/app.svelte';
   import { ws } from '$lib/stores/ws.svelte';
   import { conn, isServerMode as isServerConnectionMode, serverAssetUrl, effectiveServerUrl } from '$lib/stores/connection.svelte';
   import type { ChatMessage, Attachment, CanvasType } from '$lib/types';
@@ -388,7 +388,7 @@
   </div>
 {/if}
 
-{#if generating || compacting}
+{#if (generating || compacting) && !awaitingUserGate()}
   <div class="msg-wrap typing-indicator-wrap">
     <div class="msg-ava ai"><img src="/favicon.png" alt="AI" style="width:100%;height:100%;object-fit:contain;padding:4px" /></div>
     <div class="msg-body">
@@ -397,7 +397,7 @@
           <span class="compacting-spinner"></span>
           <span>{copy.compactingNote}</span>
         </div>
-      {:else if ws.pendingDeepResearch && app.researchCard?.state !== 'plan'}
+      {:else if ws.pendingDeepResearch}
         <div class="researching-note">
           <span class="researching-spinner"></span>
           <span>{copy.researching}</span>

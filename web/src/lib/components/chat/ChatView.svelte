@@ -2,7 +2,7 @@
   import { tick } from 'svelte';
   import { slide } from 'svelte/transition';
   import { copyFor } from '$lib/i18n';
-  import { app, ensureCanvasState, requestChatSearchFocus } from '$lib/stores/app.svelte';
+  import { app, ensureCanvasState, requestChatSearchFocus, awaitingUserGate } from '$lib/stores/app.svelte';
   import { ws, connectWs, disconnectWs, approveTool, rejectTool, sendRuntimeContext, stopGeneration, toggleIncognitoSessionPersistence } from '$lib/stores/ws.svelte';
   import { conn, isServerMode as isServerConnectionMode, probeServer, serverAssetUrl, effectiveServerUrl } from '$lib/stores/connection.svelte';
   import 'katex/dist/katex.min.css';
@@ -430,7 +430,7 @@
       <div class="canvas-column">
         <CanvasPanel
           canvas={app.canvas}
-          isStreaming={app.isGenerating}
+          isStreaming={app.isGenerating && !awaitingUserGate()}
           onToggleView={toggleCanvasView}
           onClose={closeCanvas}
           onSelectCanvas={selectCanvas}

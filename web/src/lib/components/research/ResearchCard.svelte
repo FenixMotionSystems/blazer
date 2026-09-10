@@ -1,5 +1,6 @@
 <script lang="ts">
   import { copyFor } from '$lib/i18n';
+  import { renderInlineMarkdown } from '$lib/markdown';
   import { app, openResearchCanvas, reportFromMessages } from '$lib/stores/app.svelte';
   import { answerResearchGate } from '$lib/stores/ws.svelte';
 
@@ -76,7 +77,7 @@
     {#if card.steps.length > 0}
       <ul class="rc-steps">
         {#each card.steps as step (step.text)}
-          <li class="rc-step"><span class="rc-box"></span>{step.text}</li>
+          <li class="rc-step"><span class="rc-box"></span>{@html renderInlineMarkdown(step.text)}</li>
         {/each}
       </ul>
     {:else}
@@ -99,7 +100,7 @@
       <ul class="rc-steps">
         {#each card.steps as step (step.text)}
           <li class="rc-step" class:ticked={step.done}>
-            <span class="rc-box" class:checked={step.done}>{step.done ? '✓' : ''}</span>{step.text}
+            <span class="rc-box" class:checked={step.done}>{step.done ? '✓' : ''}</span>{@html renderInlineMarkdown(step.text)}
           </li>
         {/each}
       </ul>

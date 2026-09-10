@@ -423,6 +423,20 @@ export function syncResearchCanvas(card: ResearchCardData): CanvasSnapshot | nul
   return created;
 }
 
+/** The run is alive but blocked on the user's verdict at the plan gate.
+ *
+ *  A third state the UI had no name for. `isGenerating` stays true through the
+ *  gate — the turn really is open, parked inside the tool call that is waiting
+ *  for Aceptar/Rechazar — so every "we are working" affordance fired while the
+ *  agent was doing nothing at all: typing dots under the plan card and a
+ *  "Render actualizándose" chip over a canvas nobody was writing to.
+ *
+ *  Defined once and read by both, rather than repeating the predicate at each
+ *  site — the mistake `ProviderConfig` is still paying for. */
+export function awaitingUserGate(): boolean {
+  return app.researchCard?.state === 'plan';
+}
+
 /** Open the research canvas document in the existing canvas panel (mobile:
  *  the full-screen toggle) — no new panel component. */
 export function openResearchCanvas(card: ResearchCardData): void {

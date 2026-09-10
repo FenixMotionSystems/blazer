@@ -18,6 +18,36 @@ export function escHtml(s: string) {
 // schemes; neutralise javascript:/data:/vbscript: etc. (which would execute on
 // click inside the app's origin). Relative links, anchors, http(s), mailto and
 // tel are permitted. Anything else collapses to '#'.
+/** Inline-only markdown: bold, italic and code spans, nothing else.
+ *
+ *  For one-line strings that live inside an existing element — a plan step in
+ *  a `<li>`, a card label — where the block renderer would inject `<p>` and
+ *  code fences. The research plan card rendered `step.text` raw, so a model
+ *  writing `**Transformers:** ...` (which is what a markdown checklist looks
+ *  like, because the plan file IS markdown) showed the asterisks on screen.
+ *
+ *  Escapes FIRST, then adds tags: the text comes from a model via the plan
+ *  file, so it is untrusted and must never reach the DOM as authored HTML.
+ *  Code spans are lifted out before emphasis so `**` inside them stays
+ *  literal. */
+export function renderInlineMarkdown(raw: string): string {
+  let html = escHtml(raw);
+  const codes: string[] = [];
+  html = html.replace(/`([^`]+)`/g, (_m, code: string) => {
+    codes.push(code);
+    return `\u0000CODE${codes.length - 1}\u0000`;
+  });
+  html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  // Single * or _ around a run with no other marker. Requires a non-word char
+  // (or string edge) outside, so snake_case_names are not italicised.
+  html = html.replace(/(^|[^\w*_])[*_]([^*_\n]+)[*_](?![\w*_])/g, '$1<em>$2</em>');
+  html = html.replace(
+    /\u0000CODE(\d+)\u0000/g,
+    (_m, i: string) => `<code>${codes[Number(i)]}</code>`,
+  );
+  return html;
+}
+
 export function safeUrl(raw: string): string {
   const url = raw.trim();
   // Strip whitespace + ASCII control chars that could smuggle a scheme

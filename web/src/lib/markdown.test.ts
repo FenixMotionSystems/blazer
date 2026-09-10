@@ -1,5 +1,5 @@
 import { test, expect } from 'bun:test';
-import { renderMarkdown, escHtml } from './markdown';
+import { renderMarkdown, escHtml, renderInlineMarkdown } from './markdown';
 
 test('renders #### as an h4 heading', () => {
   const html = renderMarkdown('#### Section title');
@@ -278,4 +278,40 @@ test('a backslash inside a code block is not eaten by the escape pass', () => {
   // parked, so a Windows path lost one of its backslashes.
   const html = renderMarkdown('```python\nprint("C:\\\\ruta")\n```');
   expect(html).toContain('C:\\\\ruta');
+});
+
+// The plan card rendered step.text raw, so a checklist item written as
+// markdown — which is what the plan file is — showed its asterisks on screen.
+test('renderInlineMarkdown renders the bold label a plan step contains', () => {
+  expect(renderInlineMarkdown('**Transformers:** \u00bfCu\u00e1l es el origen?')).toBe(
+    '<strong>Transformers:</strong> \u00bfCu\u00e1l es el origen?',
+  );
+});
+
+test('renderInlineMarkdown renders italics and code spans', () => {
+  expect(renderInlineMarkdown('funcionan *bajo* Transformers')).toBe(
+    'funcionan <em>bajo</em> Transformers',
+  );
+  expect(renderInlineMarkdown('usa `plan_edit` aqu\u00ed')).toBe('usa <code>plan_edit</code> aqu\u00ed');
+});
+
+// Untrusted: a model writes this text into the plan file.
+test('renderInlineMarkdown escapes HTML before adding any tags', () => {
+  expect(renderInlineMarkdown('<img src=x onerror=alert(1)>')).not.toContain('<img');
+  expect(renderInlineMarkdown('a & b < c')).toBe('a &amp; b &lt; c');
+});
+
+test('renderInlineMarkdown leaves snake_case alone', () => {
+  expect(renderInlineMarkdown('el campo max_output_tokens sube')).toBe(
+    'el campo max_output_tokens sube',
+  );
+});
+
+// A `**` inside a code span is literal, so emphasis must not reach into it.
+test('renderInlineMarkdown does not emphasise inside a code span', () => {
+  expect(renderInlineMarkdown('`a**b**c`')).toBe('<code>a**b**c</code>');
+});
+
+test('renderInlineMarkdown adds no block elements', () => {
+  expect(renderInlineMarkdown('una l\u00ednea normal')).toBe('una l\u00ednea normal');
 });
