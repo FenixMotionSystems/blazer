@@ -456,15 +456,17 @@ impl App {
             .ok()
             .and_then(|connection| connection.api_format)
             .map(|f| f.trim().to_lowercase())
-            .filter(|f| matches!(f.as_str(), "openai" | "anthropic"))
+            // `responses` is OpenAI's third wire format, not a flavour of the
+            // second: turns go in `input` and the stream is typed. The core has
+            // spoken it since ProviderKind::OpenAiResponses existed; only this
+            // resolver never offered it, so a direct-mode config pointing at a
+            // /responses endpoint silently got Chat Completions and failed.
+            .filter(|f| matches!(f.as_str(), "openai" | "anthropic" | "responses"))
             .unwrap_or_else(|| "openai".into())
     }
 
     pub(super) fn resolved_provider_kind() -> ProviderKind {
-        match Self::resolved_api_format().as_str() {
-            "anthropic" => ProviderKind::AnthropicCompat,
-            _ => ProviderKind::OpenAiCompat,
-        }
+        provider_kind_for_api_format(&Self::resolved_api_format())
     }
 
     /// Read `[agent.generation]` from a TOML config file path.
@@ -482,6 +484,19 @@ impl App {
                 gen
             })
             .unwrap_or_default()
+    }
+}
+
+/// The wire format a config's `api_format` names.
+///
+/// Pure so it can be tested without a `client.toml` on disk: the resolver that
+/// feeds it reads the file, and a test that needed one would depend on the
+/// developer's own machine.
+pub(super) fn provider_kind_for_api_format(format: &str) -> ProviderKind {
+    match format {
+        "anthropic" => ProviderKind::AnthropicCompat,
+        "responses" => ProviderKind::OpenAiResponses,
+        _ => ProviderKind::OpenAiCompat,
     }
 }
 
@@ -525,6 +540,32 @@ mod tests {
 
     /// The api_format toggle is the only thing that picks the request shape;
     /// an Anthropic endpoint receiving the OpenAI shape cannot parse it.
+    #[test]
+    /// The TUI's direct mode used to filter `api_format` down to
+    /// openai|anthropic, so a config aimed at a /responses endpoint silently
+    /// got Chat Completions and the request failed. The core has spoken the
+    /// third format all along.
+    #[test]
+    fn the_api_format_names_the_wire_format_including_responses() {
+        assert!(matches!(
+            provider_kind_for_api_format("responses"),
+            ProviderKind::OpenAiResponses
+        ));
+        assert!(matches!(
+            provider_kind_for_api_format("anthropic"),
+            ProviderKind::AnthropicCompat
+        ));
+        assert!(matches!(
+            provider_kind_for_api_format("openai"),
+            ProviderKind::OpenAiCompat
+        ));
+        // Anything unrecognised stays on the format most endpoints speak.
+        assert!(matches!(
+            provider_kind_for_api_format("wat"),
+            ProviderKind::OpenAiCompat
+        ));
+    }
+
     #[test]
     fn the_resolved_api_format_decides_the_provider_kind() {
         let config = App::direct_provider_config(ProviderKind::AnthropicCompat, &llm(), None);
