@@ -38,9 +38,62 @@ impl App {
             out.push('\n');
         }
 
+        out.push_str(&self.spend_section(&provider, &model));
         out.push_str(&format!("\nContexto   {}\n", self.context_usage_text()));
         out
     }
+
+    /// What this sitting has cost, when the catalogue can price it.
+    ///
+    /// Silent when it cannot. `cost.rs` returns `None` for a local model or an
+    /// uncatalogued one, and that absence is deliberate: a `0,00 $` beside a
+    /// llama.cpp endpoint is a claim, not a blank.
+    fn spend_section(&self, provider: &str, model: &str) -> String {
+        let spent = self.spent_tokens;
+        if spent.input == 0 && spent.output == 0 {
+            return String::new();
+        }
+
+        let cwd = std::env::current_dir().ok();
+        let Some(estimate) =
+            blazer_common::cost::estimate_turn_cost(cwd.as_deref(), provider, model, &spent)
+        else {
+            return format!(
+                "\nGasto      sin tarifa publicada para este modelo\n\
+                 \x20          {} tok entrada · {} tok salida\n",
+                thousands(spent.input),
+                thousands(spent.output),
+            );
+        };
+
+        let mut out = format!(
+            "\nGasto      {}\n\x20          {} tok entrada · {} tok salida\n",
+            estimate
+                .label()
+                .unwrap_or_else(|| "sin tarifa publicada".to_string()),
+            thousands(spent.input),
+            thousands(spent.output),
+        );
+        // The caveat travels with the number or not at all: an estimate
+        // presented as a figure is a figure.
+        if let Some(caveat) = estimate.caveat() {
+            out.push_str(&format!("\x20          {caveat}\n"));
+        }
+        out
+    }
+}
+
+/// `16648` → `16.648`.
+fn thousands(value: u64) -> String {
+    let digits = value.to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (index, ch) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            out.push('.');
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// One line per window: cuánto queda, y cuándo vuelve.
@@ -139,6 +192,15 @@ mod tests {
         assert_eq!(humanize_secs(3_599), "59 min");
         assert_eq!(humanize_secs(3_600), "1 h 0 min");
         assert_eq!(humanize_secs(90_000), "1 d 1 h");
+    }
+
+    #[test]
+    fn token_counts_are_grouped_so_they_can_be_read() {
+        // Six digits in a row is a number nobody parses at a glance.
+        assert_eq!(thousands(16_648), "16.648");
+        assert_eq!(thousands(999), "999");
+        assert_eq!(thousands(1_000_000), "1.000.000");
+        assert_eq!(thousands(0), "0");
     }
 
     #[test]

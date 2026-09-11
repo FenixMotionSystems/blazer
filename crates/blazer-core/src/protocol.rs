@@ -185,6 +185,18 @@ pub enum AgentMessage {
         last_input_tokens: u64,
         /// Output tokens of the LAST LLM call.
         last_output_tokens: u64,
+        /// Input tokens across EVERY call this turn made, tool loop included.
+        ///
+        /// `tokens_used` already carries their sum, but a price needs the two
+        /// sides apart — output costs several times input everywhere — and
+        /// `last_*` above is one call out of however many an agentic turn
+        /// makes. Pricing from that would undercount a long turn by an order
+        /// of magnitude, which is worse than showing nothing.
+        #[serde(default)]
+        turn_input_tokens: u64,
+        /// Output tokens across every call this turn made.
+        #[serde(default)]
+        turn_output_tokens: u64,
         /// Provider finish reason from the LAST LLM call, when reported.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         finish_reason: Option<String>,

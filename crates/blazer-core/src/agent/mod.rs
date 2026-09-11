@@ -2224,6 +2224,10 @@ impl Agent {
                         compaction_trigger_tokens: self.compaction_config.trigger_threshold(),
                         last_input_tokens: 0,
                         last_output_tokens: 0,
+                        // No model was called on this path, so there is nothing
+                        // to price. Zero is the truth here, not a placeholder.
+                        turn_input_tokens: 0,
+                        turn_output_tokens: 0,
                         finish_reason: None,
                     })
                     .await;

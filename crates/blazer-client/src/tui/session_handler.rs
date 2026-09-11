@@ -686,6 +686,8 @@ impl App {
                 duration_ms,
                 last_input_tokens,
                 last_output_tokens,
+                turn_input_tokens,
+                turn_output_tokens,
                 finish_reason,
                 ..
             } => {
@@ -706,6 +708,11 @@ impl App {
                         self.badge_sweep_started = Some(std::time::Instant::now());
                     }
                 }
+                // Accumulated for EVERY session, not only the visible one: a
+                // swarm member spends the same account, and a bill that
+                // ignores the work done in another pane is not the bill.
+                self.spent_tokens.input += turn_input_tokens;
+                self.spent_tokens.output += turn_output_tokens;
                 if let Some(s) = self.sessions.get_mut(session_id) {
                     if let Some(stream) = s.streaming_response.as_mut() {
                         stream.duration_ms = Some(duration_ms);
@@ -1190,6 +1197,8 @@ mod swarm_panel_lifecycle_tests {
                 compaction_trigger_tokens: 900,
                 last_input_tokens: 10,
                 last_output_tokens: 5,
+                turn_input_tokens: 10,
+                turn_output_tokens: 5,
                 finish_reason: None,
             },
         );

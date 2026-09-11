@@ -566,6 +566,8 @@ impl Agent {
                             compaction_trigger_tokens: self.compaction_config.trigger_threshold(),
                             last_input_tokens: last_call_input_tokens,
                             last_output_tokens: last_call_output_tokens,
+                            turn_input_tokens: total_input_tokens as u64,
+                            turn_output_tokens: total_output_tokens as u64,
                             finish_reason: last_finish_reason.clone(),
                         })
                         .await;
@@ -914,6 +916,8 @@ impl Agent {
                             compaction_trigger_tokens: self.compaction_config.trigger_threshold(),
                             last_input_tokens: last_call_input_tokens,
                             last_output_tokens: last_call_output_tokens,
+                            turn_input_tokens: total_input_tokens as u64,
+                            turn_output_tokens: total_output_tokens as u64,
                             finish_reason: last_finish_reason.clone(),
                         })
                         .await;

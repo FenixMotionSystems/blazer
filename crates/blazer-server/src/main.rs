@@ -3601,6 +3601,11 @@ async fn handle_client_message(
                             compaction_trigger_tokens,
                             last_input_tokens,
                             last_output_tokens,
+                            // The web totals its own spend from these; the
+                            // WebSocket shape has no field for them yet, so
+                            // they stop here rather than being half-forwarded.
+                            turn_input_tokens: _,
+                            turn_output_tokens: _,
                             finish_reason: _,
                         } => {
                             let tps = if duration_ms > 0 {

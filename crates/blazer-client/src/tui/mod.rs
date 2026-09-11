@@ -246,6 +246,12 @@ pub struct App {
     /// so every session on it reports the same figure and the newest answer is
     /// the true one. Empty for the providers that say nothing, which is most.
     pub(crate) usage_windows: Vec<blazer_common::usage::UsageWindow>,
+    /// Tokens spent since this TUI started, across every session.
+    ///
+    /// Not persisted and not per-session on purpose: it answers "what has this
+    /// sitting cost me", which is the question people actually ask, and a
+    /// swarm member spends the same account as the pane in front of you.
+    pub(crate) spent_tokens: blazer_common::cost::TokenUsage,
 
     // Theme
     theme: Theme,
@@ -532,6 +538,7 @@ impl Default for App {
             toasts: Default::default(),
             session_delete_toast: None,
             usage_windows: Vec::new(),
+            spent_tokens: Default::default(),
             theme,
             available_themes,
             active_theme_name,
