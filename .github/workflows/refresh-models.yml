@@ -24,13 +24,60 @@ jobs:
         run: cargo run -p blazer-common --example gen_models_catalog
 
       - name: Open PR if the catalog changed
+        id: pr
         uses: peter-evans/create-pull-request@v6
         with:
           commit-message: "chore(common): refresh models.dev catalog"
           title: "chore: refresh models.dev provider catalog"
           body: |
             Automated refresh of `crates/blazer-common/data/models_dev_catalog.json`
-            from models.dev. Review the diff (new models / context-window changes)
-            and merge if it looks right.
+            from models.dev. Merged automatically — this file is generated from a
+            single known source and nothing hand-written lands in it.
+
+            A push touching only this file does NOT deploy: `deploy.yml` excludes
+            it by path, because the baked catalog is the offline seed and the
+            running server prefers its own 24h live cache.
           branch: chore/refresh-models-dev
           add-paths: crates/blazer-common/data/models_dev_catalog.json
+
+      # Merge it here, in the same run.
+      #
+      # This job used to stop at "PR opened" and wait for a human. PR #8 then
+      # sat open from 2026-07-13 to 2026-09-11 — eight refreshes that ran
+      # green, reported success, and changed nothing, while the catalog in main
+      # went two months stale. A job whose useful output needs a human step
+      # that nobody performs is a job that does not work.
+      #
+      # `gh pr merge --squash`, not `--auto`: GitHub's auto-merge feature is
+      # disabled on this repo (`allow_auto_merge: false`), so `--auto` would
+      # fail. `main` requires no reviews and no status checks, so an immediate
+      # squash is exactly what a human would have clicked.
+      - name: Merge it
+        if: steps.pr.outputs.pull-request-number != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh pr merge "${{ steps.pr.outputs.pull-request-number }}" \
+            --squash --delete-branch --repo "$GITHUB_REPOSITORY"
+
+      # Fail loudly rather than leaving one open.
+      #
+      # The whole point is that these never pile up again, so a merge that did
+      # not happen must turn this run red instead of passing quietly the way
+      # the eight before it did.
+      - name: Verify nothing was left open
+        if: steps.pr.outputs.pull-request-number != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          state=$(gh pr view "${{ steps.pr.outputs.pull-request-number }}" \
+            --repo "$GITHUB_REPOSITORY" --json state --jq .state)
+          echo "PR #${{ steps.pr.outputs.pull-request-number }} state: $state"
+          if [ "$state" != "MERGED" ]; then
+            echo "::error::The catalog refresh PR was not merged. It is open at" \
+                 "${{ steps.pr.outputs.pull-request-url }} — merge it by hand and" \
+                 "fix this step, or the catalog silently rots again."
+            exit 1
+          fi
