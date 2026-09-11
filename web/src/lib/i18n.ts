@@ -194,6 +194,9 @@ export const I18N = {
     chatgptGoTo: 'Ve a',
     chatgptWaiting: 'Esperando a que lo apruebes…',
     chatgptCopyCode: 'Copiar el código',
+    chatgptClickToCopy: 'Pulsa el código para copiarlo',
+    chatgptNeedsDeviceAuth:
+        'Si la página dice que falta habilitarlo: Ajustes de ChatGPT → Seguridad → activa «autorización con código de dispositivo para Codex», y vuelve a empezar.',
     chatgptExpired: 'El código caducó sin aprobarse.',
     chatgptNoServer: 'No hay servidor configurado.',
     chatgptUnreachable: 'No se pudo hablar con el servidor.',
@@ -695,6 +698,9 @@ export const I18N = {
     chatgptGoTo: 'Go to',
     chatgptWaiting: 'Waiting for you to approve…',
     chatgptCopyCode: 'Copy the code',
+    chatgptClickToCopy: 'Click the code to copy it',
+    chatgptNeedsDeviceAuth:
+        'If the page says it is not enabled: ChatGPT Settings → Security → turn on "device code authorization for Codex", then start again.',
     chatgptExpired: 'The code expired without being approved.',
     chatgptNoServer: 'No server configured.',
     chatgptUnreachable: 'Could not reach the server.',

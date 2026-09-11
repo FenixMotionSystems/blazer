@@ -120,11 +120,23 @@
     {@const code = link.user_code}
     {@const uri = link.verification_uri}
     <div class="pending">
-      <p>{copy.chatgptGoTo} <strong>{uri}</strong></p>
+      <p>
+        {copy.chatgptGoTo}
+        <!-- A real link, not text to retype. `noopener` because this opens on
+             a page that holds a login in progress. -->
+        <a href={uri} target="_blank" rel="noopener noreferrer">{uri}</a>
+      </p>
+      <!-- Clicking copies. It always did, but a bare number with a tooltip
+           gives no reason to try, so the affordance is now on screen. -->
       <button class="code" onclick={() => copyCode(code)} title={copy.chatgptCopyCode}>
         {code}
       </button>
-      <p class="hint">{copied ? copy.copied : copy.chatgptWaiting}</p>
+      <p class="hint">{copied ? copy.copied : copy.chatgptClickToCopy}</p>
+      <p class="hint">{copy.chatgptWaiting}</p>
+      <!-- The one prerequisite nobody guesses: the issuer refuses device login
+           until it is switched on per account, and says so on ITS page, after
+           you have already left ours. -->
+      <p class="hint">{copy.chatgptNeedsDeviceAuth}</p>
     </div>
   {:else}
     <div class="row">

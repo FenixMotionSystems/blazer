@@ -57,7 +57,10 @@ pub fn parse_link_state(value: &serde_json::Value) -> ChatGptLink {
             verification_uri: value
                 .get("verification_uri")
                 .and_then(|v| v.as_str())
-                .unwrap_or("https://chatgpt.com/device")
+                // Fallback only. `chatgpt.com/device` used to live here and
+                // 403s — a server too old to send the field would have sent
+                // the user to the ordinary ChatGPT chat.
+                .unwrap_or(blazer_common::chatgpt_oauth::DEFAULT_VERIFICATION_URI)
                 .to_string(),
         },
         Some("error") => ChatGptLink::Error {
@@ -190,14 +193,14 @@ mod tests {
         let value = serde_json::json!({
             "state": "pending",
             "user_code": "FJKT-Q9W2",
-            "verification_uri": "https://chatgpt.com/device",
+            "verification_uri": "https://auth.openai.com/codex/device",
             "interval_secs": 5
         });
         assert_eq!(
             parse_link_state(&value),
             ChatGptLink::Pending {
                 user_code: "FJKT-Q9W2".into(),
-                verification_uri: "https://chatgpt.com/device".into(),
+                verification_uri: "https://auth.openai.com/codex/device".into(),
             }
         );
     }

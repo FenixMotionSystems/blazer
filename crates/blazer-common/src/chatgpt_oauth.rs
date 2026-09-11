@@ -274,9 +274,17 @@ fn device_api_base(issuer: &str) -> String {
 }
 
 /// Where the user types the code. The issuer's own page, not chatgpt.com.
+///
+/// `chatgpt.com/device` answers **403**, and a person who follows it by hand
+/// ends up in the ordinary ChatGPT chat with no idea what went wrong. This one
+/// 302s to the real authorize page.
 pub fn device_verification_url(issuer: &str) -> String {
     format!("{}/codex/device", issuer.trim_end_matches('/'))
 }
+
+/// `device_verification_url(DEFAULT_ISSUER)`, for the callers that have no
+/// issuer to hand (a fallback when an older server omits the field).
+pub const DEFAULT_VERIFICATION_URI: &str = "https://auth.openai.com/codex/device";
 
 /// The redirect URI the device exchange must claim.
 ///
@@ -650,6 +658,22 @@ mod tests {
         assert_eq!(
             device_token_url(DEFAULT_ISSUER),
             "https://auth.openai.com/api/accounts/deviceauth/token"
+        );
+    }
+
+    #[test]
+    fn the_verification_page_is_the_issuers_not_chatgpt_com() {
+        // Measured 2026-09-12: `chatgpt.com/device` answers 403, and a person
+        // who follows it by hand lands in the ordinary ChatGPT chat with no
+        // idea what went wrong. This one 302s to the real authorize page.
+        assert_eq!(
+            device_verification_url(DEFAULT_ISSUER),
+            "https://auth.openai.com/codex/device"
+        );
+        assert_eq!(
+            DEFAULT_VERIFICATION_URI,
+            device_verification_url(DEFAULT_ISSUER),
+            "the constant and the function must not drift apart"
         );
     }
 

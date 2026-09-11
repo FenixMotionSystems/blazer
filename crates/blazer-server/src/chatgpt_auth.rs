@@ -64,7 +64,13 @@ pub enum LinkState {
 }
 
 /// Where the user goes to type the code.
-pub const VERIFICATION_URI: &str = "https://chatgpt.com/device";
+/// Where the user types the code.
+///
+/// `auth.openai.com/codex/device`, which 302s to the real authorize page — NOT
+/// `chatgpt.com/device`, which answers **403** and, followed by hand, just
+/// lands you in the ordinary ChatGPT chat. That was the value here until
+/// 2026-09-12: the login worked and the instructions sent you nowhere.
+pub const VERIFICATION_URI: &str = "https://auth.openai.com/codex/device";
 
 /// In-memory home for the flow in progress.
 ///
