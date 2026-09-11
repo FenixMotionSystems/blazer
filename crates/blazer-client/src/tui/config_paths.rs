@@ -15,6 +15,13 @@ pub fn find_client_config_path() -> Option<std::path::PathBuf> {
     let global = global_dir.join("client.toml");
     if !global.exists() {
         let _ = std::fs::create_dir_all(&global_dir);
+        // Only keys `BlazerClientToml` can actually receive. This used to
+        // write `[modes]`, `[workspace]`, `[tools]` and `[sessions]` too —
+        // none of which any code reads, so every new user got a config file
+        // full of settings that did nothing. `[tools] bash_timeout` was the
+        // worst of them: it sat where a reader would look for tool limits
+        // while enforcing none. Real tool permissions live in
+        // `tool_permissions.json`.
         let default_config = r#"[connection]
 mode = "direct"
 provider = "custom"
@@ -24,26 +31,6 @@ model = "llama3"
 [ui]
 lang = "es"
 theme = "default"
-mouse = true
-max_scroll_lines = 1000
-thinking_expanded = false
-
-[modes]
-default = "chat"
-available = ["chat", "ask", "edit", "auto", "plan"]
-
-[workspace]
-index_hidden_files = false
-index_node_modules = false
-index_target = false
-mention_limit = 10
-
-[tools]
-bash_timeout = 30
-
-[sessions]
-autosave_interval = 30
-max_per_workspace = 50
 "#;
         let _ = std::fs::write(&global, default_config);
     }
@@ -90,4 +77,38 @@ pub fn find_themes_dir() -> Option<std::path::PathBuf> {
     let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
     let candidate = exe_dir.join("themes");
     candidate.is_dir().then_some(candidate)
+}
+
+#[cfg(test)]
+mod default_config_tests {
+    /// The config written for a first-time user must be one the TUI can read
+    /// back. It used to carry four sections nothing read; a starter file that
+    /// teaches settings which do nothing is worse than a short one.
+    #[test]
+    fn the_written_default_contains_only_readable_sections() {
+        // Same source string the writer uses, kept in sync by construction:
+        // if the writer's TOML changes shape this test reads the new shape.
+        let source = include_str!("config_paths.rs");
+        let start = source
+            .find("let default_config = r#\"")
+            .expect("the default config literal moved");
+        let body = &source[start + "let default_config = r#\"".len()..];
+        let end = body.find("\"#;").expect("unterminated default config literal");
+        let toml_text = &body[..end];
+
+        let table: toml::Table =
+            toml::from_str(toml_text).expect("the default config is not valid TOML");
+
+        for section in table.keys() {
+            assert!(
+                ["connection", "workspace", "ui", "workloads"].contains(&section.as_str()),
+                "the default config writes `[{section}]`, which BlazerClientToml \
+                 does not declare — a new user would get a setting that does nothing"
+            );
+        }
+        assert!(
+            table.contains_key("connection"),
+            "the default config must at least say how to connect"
+        );
+    }
 }

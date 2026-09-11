@@ -4812,3 +4812,79 @@ impl ToolPermissions {
         true
     }
 }
+
+/// The shipped example configs must actually parse.
+///
+/// These files are a promise to anyone cloning the repo: copy this, edit the
+/// values, it works. Nothing enforced that promise, and a config example that
+/// silently stopped matching its struct is the first thing an outsider hits
+/// and the last thing anyone here would notice. Written for the OSS release —
+/// see the checklist in docs/PENDING_FIXES.md.
+#[cfg(test)]
+mod shipped_example_configs {
+    use std::path::PathBuf;
+
+    /// Workspace root, from this crate's manifest dir.
+    fn repo_root() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("crates/<name>/ has two ancestors")
+            .to_path_buf()
+    }
+
+    fn read_example(name: &str) -> String {
+        let path = repo_root().join(name);
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("shipped example {} is missing: {e}", path.display()))
+    }
+
+    #[test]
+    fn tool_permissions_example_parses() {
+        let text = read_example("tool_permissions.example.json");
+        let parsed: super::ToolPermissions =
+            serde_json::from_str(&text).expect("tool_permissions.example.json no longer parses");
+        // Not just "it deserialised": serde would happily accept an empty
+        // object for a struct of defaults, which is exactly how an example
+        // rots into saying nothing.
+        assert!(
+            !parsed.auto_execute.tools.is_empty(),
+            "the example lists no auto-executing tools, so it demonstrates nothing"
+        );
+        assert!(
+            !parsed.forbidden.tools.is_empty(),
+            "the example lists no forbidden tools"
+        );
+    }
+
+    #[test]
+    fn auth_store_example_parses() {
+        let text = read_example("blazer-auth.example.json");
+        let parsed: crate::auth::AuthStore =
+            serde_json::from_str(&text).expect("blazer-auth.example.json no longer parses");
+        assert!(
+            !parsed.namespaces.is_empty(),
+            "the example declares no namespaces"
+        );
+    }
+
+    #[test]
+    fn provider_catalog_example_parses() {
+        let text = read_example("blazer-providers.example.json");
+        let entries = crate::llm::parse_provider_catalog_bytes(&text);
+        assert!(
+            !entries.is_empty(),
+            "blazer-providers.example.json parsed to zero providers — the parser \
+             returns an empty Vec rather than an error, so a shape change here \
+             is silent"
+        );
+        for entry in &entries {
+            assert!(!entry.id.trim().is_empty(), "a provider has no id");
+            assert!(
+                !entry.base_url.trim().is_empty(),
+                "provider {} has no base_url",
+                entry.id
+            );
+        }
+    }
+}

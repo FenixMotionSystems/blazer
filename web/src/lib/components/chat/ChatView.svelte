@@ -157,10 +157,18 @@
     const canvas = ensureCanvasState();
     canvas.active = false;
     canvas.userClosed = true;
+    // Immersive mode belongs to the document being read, not to the app.
+    // Left set, the next canvas to arrive — a game, a chart, anything — would
+    // open full-screen over the conversation, which reads as a bug.
+    canvas.expanded = false;
   }
+
 
   function selectCanvas(id: string) {
     const canvas = ensureCanvasState();
+    // Switching to a different artifact is a different document; the reading
+    // mode chosen for the previous one does not carry over.
+    if (canvas.activeCanvasId !== id) canvas.expanded = false;
     canvas.activeCanvasId = id;
     canvas.active = true;
     canvas.userClosed = false;
@@ -248,9 +256,21 @@
 
 
   function onKeydown(e: KeyboardEvent) {
-    if (e.key === 'Escape' && app.isGenerating) {
+    if (e.key !== 'Escape') return;
+    // Stopping a running generation keeps priority: it is the more urgent
+    // thing Escape can mean, and the canvas is still there afterwards.
+    if (app.isGenerating) {
       e.preventDefault();
       stopGeneration();
+      return;
+    }
+    // Leave the immersive view. A view that covers everything and exits only
+    // through a small button in its corner is a trap. It does NOT go on to
+    // close the docked panel — Escape while typing should not take the canvas
+    // away with it.
+    if (app.canvas?.active && app.canvas.expanded) {
+      e.preventDefault();
+      app.canvas.expanded = false;
     }
   }
 </script>

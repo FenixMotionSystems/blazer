@@ -778,3 +778,131 @@ model = "nope"
         assert_eq!(parsed.ui.unwrap().claude_code_skills_enabled, None);
     }
 }
+
+/// The shipped `client.example.toml` must actually describe this struct.
+///
+/// Every section here is an `Option`, so an example whose keys have drifted
+/// still deserialises — to `None` all the way down. Parsing therefore proves
+/// nothing on its own, and these assertions read values back out. The file is
+/// a promise to anyone cloning the repo: copy it, edit it, it works. Written
+/// for the OSS release; see docs/PENDING_FIXES.md.
+#[cfg(test)]
+mod shipped_client_example {
+    use super::BlazerClientToml;
+
+    fn example() -> BlazerClientToml {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("crates/<name>/ has two ancestors")
+            .join("client.example.toml");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("{} is missing: {e}", path.display()));
+        toml::from_str(&text).expect("client.example.toml no longer parses")
+    }
+
+    #[test]
+    fn the_connection_section_still_lands() {
+        let connection = example()
+            .connection
+            .expect("[connection] did not deserialise — the example's keys no longer match");
+        let mode = connection.mode.unwrap_or_default();
+        assert!(
+            ["direct", "server", "offline"].contains(&mode.as_str()),
+            "[connection].mode is `{mode}`, which the TUI does not recognise"
+        );
+    }
+
+    /// Every `[section]` the struct above can actually receive.
+    ///
+    /// Kept beside the test rather than derived, because `Option` fields
+    /// serialise to nothing when unset — there is no way to ask serde what it
+    /// would accept. Adding a field to `BlazerClientToml` means adding it
+    /// here; the cost of that is one line, and the thing it buys is that an
+    /// example cannot document a section nothing reads.
+    const DECLARED_SECTIONS: &[&str] = &["connection", "workspace", "ui", "workloads"];
+
+    #[test]
+    fn the_example_documents_no_section_the_tui_cannot_read() {
+        // This is the check that was missing. The example used to carry
+        // `[modes]`, `[tools]`, `[sessions]` and `[workspace]` keys, none of
+        // which any code read — and `[tools]` listed `bash_forbidden`, which
+        // reads as a safety control and enforced nothing. Real tool
+        // permissions live in tool_permissions.json.
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .unwrap()
+            .join("client.example.toml");
+        let text = std::fs::read_to_string(path).unwrap();
+        let table: toml::Table = toml::from_str(&text).expect("example is valid TOML");
+
+        for section in table.keys() {
+            assert!(
+                DECLARED_SECTIONS.contains(&section.as_str()),
+                "client.example.toml documents `[{section}]`, which \
+                 BlazerClientToml does not declare — so every key under it is \
+                 silently dropped and the example is teaching a setting that \
+                 does not exist"
+            );
+        }
+    }
+
+    #[test]
+    fn commented_out_keys_are_still_real_keys() {
+        // The example teaches mostly through commented lines. A commented key
+        // that no longer exists is the worst kind of rot: uncommenting it is
+        // silently ignored, so the reader concludes the feature is broken.
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .unwrap()
+            .join("client.example.toml");
+        let text = std::fs::read_to_string(path).unwrap();
+
+        // Uncomment everything that looks like `# key = value` and re-parse.
+        // Any key the struct rejects surfaces here instead of in a user's lap.
+        //
+        // Only `# key = value` where key is a valid TOML bare key. Prose is
+        // full of lines like "`direct` = the app embeds the core", and
+        // uncommenting those turns the check into a test of my own heuristic
+        // rather than of the example.
+        fn uncomment(line: &str) -> Option<String> {
+            let rest = line.trim_start().strip_prefix('#')?.trim_start();
+
+            // A commented-out table header is part of the suggestion too:
+            // without it, the keys underneath land in the previous table and
+            // collide there instead of being checked where they belong.
+            if rest.starts_with('[') && rest.ends_with(']') {
+                return Some(rest.to_string());
+            }
+
+            let (key, _) = rest.split_once('=')?;
+            let key = key.trim();
+            let bare = !key.is_empty()
+                && key
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+            // Model ids are quoted keys — slashes and colons and all.
+            let quoted = key.len() >= 2 && key.starts_with('"') && key.ends_with('"');
+            if !bare && !quoted {
+                return None;
+            }
+            Some(rest.to_string())
+        }
+
+        let uncommented: String = text
+            .lines()
+            .map(|line| uncomment(line).unwrap_or_else(|| line.to_string()))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        match toml::from_str::<BlazerClientToml>(&uncommented) {
+            Ok(_) => {}
+            Err(e) => panic!(
+                "a commented-out key in client.example.toml is no longer valid \
+                 (uncommenting the example's own suggestions fails to parse): {e}"
+            ),
+        }
+    }
+}

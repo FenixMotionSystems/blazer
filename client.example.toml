@@ -1,100 +1,94 @@
 # Blazer Client Configuration Example
-# Copy to `blazer-client.toml` in your project root or `~/.blazer/client.toml`.
+#
+# Copy to `blazer-client.toml` in your project root, or to
+# `~/.blazer/client.toml` for a global default. The nearest
+# `blazer-client.toml` walking up from the working directory wins.
+#
+# Every key below is one the TUI actually reads. Unknown keys are preserved on
+# write but do nothing — so if a setting you expect is not here, it does not
+# exist yet rather than being undocumented.
 
 [connection]
-# `direct` = the app embeds the core and talks to the provider itself
-# `server` = the TUI sends chat requests to blazer-server over /ws/chat
-# `offline` = disable LLM calls
+# `direct`  = the TUI embeds the core and talks to the provider itself
+# `server`  = the TUI sends chat requests to blazer-server over /ws/chat
+# `offline` = no LLM calls
 mode = "direct"
-server_url = "http://localhost:8080"
+
+# Where the auth store looks for this client's keys. Namespaces let the TUI and
+# the server hold different credentials for the same provider.
 auth_namespace = "tui"
 
-# Provider IDs are resolved from `.blazer/providers.json`, `blazer-providers.json`,
+# ─── direct mode ────────────────────────────────────────────────────────────
+# Provider ids resolve from `.blazer/providers.json`, `blazer-providers.json`
 # or `BLAZER_PROVIDERS_FILE`. See `blazer-providers.example.json`.
 provider = "openrouter"
 
-# Optional overrides. If omitted, the provider catalog supplies base_url/default_model.
+# Optional. Omitted, the provider catalog supplies base_url and the model.
 # base_url = "${OPENROUTER_BASE_URL:-https://openrouter.ai/api/v1}"
 # model = "${OPENROUTER_MODEL:-google/gemma-4-26b-a4b-it:free}"
 
-# Prefer env vars or the auth store for secrets.
-# Resolution order: api_key -> api_key_env -> auth.json namespace -> shared
+# Wire format. "openai" (default) | "anthropic" | "responses"
+# api_format = "openai"
+
+# Reasoning effort for providers that accept one ("low", "medium", "high"…).
+# reasoning_effort = "medium"
+
+# Send prior-turn reasoning back on the next request. Absent = on.
+# preserve_reasoning = true
+
+# Secrets. Resolution order: api_key -> api_key_env -> auth store namespace ->
+# shared. Prefer the env var or the auth store; a key in a tracked file leaks.
 # api_key_env = "OPENROUTER_API_KEY"
 # api_key = "sk-or-v1-..."
 
-# Explicit env override still wins over TOML:
-# BLAZER_LLM_ENDPOINT
-# BLAZER_LLM_MODEL
-# BLAZER_LLM_API_KEY
+# ─── server mode ────────────────────────────────────────────────────────────
+# server_url = "http://localhost:8080"
+# Which of the SERVER's providers/models to ask for. Ids here name entries in
+# the server's catalog, not the direct one.
+# server_provider = "p100-local"
+# server_model = "qwen3-30b"
+
+# ─── per-model overrides (direct mode) ──────────────────────────────────────
+# Context window per model id. Wins over models.dev autodetect; absent means
+# autodetect. This is the only place a context window can be pinned by hand —
+# there is no global `max_context_tokens`.
+# [connection.model_context_sizes]
+# "google/gemma-4-26b-a4b-it:free" = 32768
+
+# Max output tokens per model id. Wins over the catalog's limit.output and the
+# provider-level maxTokens. Absent falls back to those, then to 4096.
+# [connection.model_output_tokens]
+# "google/gemma-4-26b-a4b-it:free" = 8192
 
 [ui]
-# Theme file (from themes/ directory)
+# Interface language: "es" | "en"
+lang = "es"
+# Theme file from the themes/ directory
 theme = "default"
+# Skills the agent may load. Absent = on. `/skills on|off` writes this key.
+# skills_enabled = true
+# Read-only import of Claude Code skills and memory. Absent = on.
+# claude_code_skills_enabled = true
 
-# Enable mouse support
-mouse = true
+# ─── which model handles which task ─────────────────────────────────────────
+# Split by connection mode on purpose: a provider id only means something
+# inside its own catalog, so one shared table would point at nothing the first
+# time you switched modes.
+# [workloads.direct.title]
+# provider = "openrouter"
+# model = "google/gemma-4-26b-a4b-it:free"
+# [workloads.server.vision]
+# provider = "p100-local"
+# model = "qwen3-vl-8b"
 
-# Scroll history size
-max_scroll_lines = 1000
-
-# Show thinking blocks by default
-thinking_expanded = false
-
-[modes]
-# Default mode when creating new sessions
-default = "rust_embedded"
-
-# Available modes
-available = [
-    "rust_embedded",
-    "typescript",
-    "debug",
-    "architect"
-]
-
-[workspace]
-# Maximum context tokens
-max_context_tokens = 16384
-
-# File indexing
-index_hidden_files = false
-index_node_modules = false
-index_target = false
-
-# @ mention suggestions limit
-mention_limit = 10
-
-[tools]
-# Bash command whitelist (auto-approved)
-bash_allowed = [
-    "ls", "cat", "echo", "pwd", "which",
-    "grep", "find", "wc", "head", "tail",
-    "git status", "git log", "git diff",
-    "cargo check", "cargo test", "bun test"
-]
-
-# Commands that require approval
-bash_approval = [
-    "rm", "mv", "cp", "mkdir",
-    "git commit", "git push",
-    "cargo build", "bun install"
-]
-
-# Never allowed
-bash_forbidden = [
-    "sudo", "su", "dd", "mkfs",
-    "shutdown", "reboot"
-]
-
-# Timeout for bash commands (seconds)
-bash_timeout = 30
-
-[sessions]
-# Database location
-db_path = "~/.local/share/blazer/sessions.db"
-
-# Auto-save interval (seconds)
-autosave_interval = 30
-
-# Maximum sessions per workspace
-max_per_workspace = 50
+# ─── things that are NOT configured here ────────────────────────────────────
+# Tool permissions (which tools auto-run, which need approval, which are
+#   forbidden, and the bash allow/deny lists) live in `tool_permissions.json`.
+#   See `tool_permissions.example.json`. Earlier versions of this file showed a
+#   `[tools]` block with `bash_forbidden` and friends — nothing ever read it,
+#   which made it look like a safety control that was not one.
+# Sessions are JSONL files under the workspace, not a database. There is no
+#   `[sessions]` block.
+# Modes are fixed (`chat`, `ask`, `edit`, `auto`, `plan`) and chosen per
+#   session in the TUI; there is no `[modes]` block.
+# Workspace indexing is not configurable yet; there is no `[workspace]` block.

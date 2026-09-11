@@ -2275,3 +2275,101 @@ active_provider = "main"
         assert!(config.web_filter_model().is_none());
     }
 }
+
+/// The shipped `server.example.toml` must actually describe this struct.
+///
+/// Every field of `Config` is `#[serde(default)]`, so an example that has
+/// drifted entirely still deserialises — into silence. Parsing therefore
+/// proves nothing on its own, and these assertions read values back out.
+/// The file is a promise to anyone cloning the repo: copy it, edit it, it
+/// works. Written for the OSS release; see docs/PENDING_FIXES.md.
+#[cfg(test)]
+mod shipped_server_example {
+    use super::Config;
+
+    fn example() -> Config {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("crates/<name>/ has two ancestors")
+            .join("server.example.toml");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("{} is missing: {e}", path.display()));
+        // `toml::from_str`, not `Config::load`: load() walks the cascade from
+        // the CURRENT directory and reads .env files, which would make this
+        // test depend on whatever the developer happens to have lying around.
+        // The question here is only whether the file matches the struct.
+        toml::from_str(&text).expect("server.example.toml no longer parses")
+    }
+
+    #[test]
+    fn the_example_still_reaches_every_section_it_documents() {
+        let config = example();
+        assert_eq!(config.server.port, 8080, "[server] did not land");
+        assert!(
+            config.server.web_dir.as_deref().is_some_and(|d| !d.is_empty()),
+            "[server].web_dir is unset, so the example serves no web build"
+        );
+        assert!(
+            config
+                .backend
+                .active_provider
+                .as_deref()
+                .is_some_and(|p| !p.is_empty()),
+            "[backend].active_provider is unset — the example would start nothing"
+        );
+        assert!(
+            !config.storage.sessions_dir.is_empty(),
+            "[storage] did not land"
+        );
+        assert!(config.agent.max_iterations > 0, "[agent] did not land");
+        assert!(
+            !config.agent.assistant_name.is_empty(),
+            "[agent].assistant_name is empty"
+        );
+        assert!(
+            config.research.max_tool_calls > 0,
+            "[research] did not land — its keys are the ones most likely to \
+             have been renamed without the example following"
+        );
+    }
+
+    #[test]
+    fn every_documented_provider_is_usable() {
+        let config = example();
+        assert!(
+            config.providers.len() >= 2,
+            "the example shows fewer than two providers, so it stops \
+             demonstrating the thing it exists to demonstrate"
+        );
+        for (id, provider) in &config.providers {
+            assert!(
+                !provider.base_url.is_empty(),
+                "provider `{id}` has no base_url"
+            );
+        }
+    }
+
+    #[test]
+    fn the_active_provider_is_one_the_example_defines() {
+        // The single mistake that makes a copied config fail on first run.
+        let config = example();
+        // The example writes it as `${BLAZER_ACTIVE_PROVIDER:-p100-local}`, so
+        // what matters is the default after `:-` — that is what a reader who
+        // sets no environment actually gets.
+        let raw = config.backend.active_provider.unwrap_or_default();
+        let active = raw
+            .trim_start_matches("${")
+            .rsplit(":-")
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches('}')
+            .to_string();
+        assert!(
+            config.providers.contains_key(&active),
+            "[backend].active_provider resolves to `{active}`, which is not \
+             among the providers the example defines: {:?}",
+            config.providers.keys().collect::<Vec<_>>()
+        );
+    }
+}
