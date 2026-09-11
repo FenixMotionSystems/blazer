@@ -417,6 +417,23 @@ async fn a_reasoning_item_that_never_completes_still_replays_what_arrived() {
     assert_eq!(items[0]["id"], "rs_9");
 }
 
+#[test]
+fn the_chatgpt_subscription_never_receives_a_temperature() {
+    // It answers `400 {"detail":"Unsupported parameter: temperature"}` and
+    // refuses the turn outright. The old guard only skipped temperature when a
+    // reasoning effort was SET, so choosing effort `none` — which reads as
+    // "just answer me" — was exactly what made every request fail.
+    assert!(!accepts_temperature(
+        "https://chatgpt.com/backend-api/codex/responses"
+    ));
+}
+
+#[test]
+fn every_other_responses_endpoint_still_gets_one() {
+    assert!(accepts_temperature("https://opencode.ai/zen/v1/responses"));
+    assert!(accepts_temperature("http://localhost:8081/v1/responses"));
+}
+
 #[tokio::test]
 async fn a_summary_delivered_whole_is_shown_as_thinking() {
     // Measured against Muse on 2026-09-11: the summary arrives inside the

@@ -1,6 +1,8 @@
 use super::*;
 
-use blazer_common::llm::{fetch_openai_compat_models, load_direct_provider_catalog};
+use blazer_common::llm::{
+    fetch_openai_compat_models, fetch_openai_compat_models_with_context, load_direct_provider_catalog,
+};
 
 impl App {
     /// Human labels for a served model list, in the same order.
@@ -174,14 +176,29 @@ impl App {
             _ => match Self::active_provider_config() {
                 Ok(provider_config) => match tokio::task::block_in_place(|| {
                     tokio::runtime::Handle::current()
-                        .block_on(fetch_openai_compat_models(&provider_config))
+                        .block_on(fetch_openai_compat_models_with_context(&provider_config))
                 }) {
-                    Ok(models) => self.open_model_picker_modal(
-                        i18n::t_simple(&self.lang, "model-picker-direct-title").to_string(),
-                        provider_config.base_url.clone(),
-                        models,
-                        provider_config.model_name.clone(),
-                    ),
+                    Ok((models, contexts)) => {
+                        // Record what the endpoint declared, so picking a model
+                        // does not then ask for a number the provider already
+                        // gave us. Only fills gaps: a value the user set with
+                        // `/context` is their decision and outranks this.
+                        let known = Self::current_client_connection()
+                            .map(|connection| connection.model_context_sizes)
+                            .unwrap_or_default();
+                        for (model, window) in &contexts {
+                            if known.contains_key(model) {
+                                continue;
+                            }
+                            let _ = Self::set_direct_model_context(model, Some(*window));
+                        }
+                        self.open_model_picker_modal(
+                            i18n::t_simple(&self.lang, "model-picker-direct-title").to_string(),
+                            provider_config.base_url.clone(),
+                            models,
+                            provider_config.model_name.clone(),
+                        )
+                    }
                     Err(error) => i18n::t(
                         &self.lang,
                         "model-picker-fetch-models-error",

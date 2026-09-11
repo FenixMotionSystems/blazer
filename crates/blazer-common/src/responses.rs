@@ -73,6 +73,20 @@ fn final_output_text(event: &Value) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+/// Whether this endpoint tolerates a `temperature` field at all.
+///
+/// The ChatGPT subscription does not: it answers
+/// `400 {"detail":"Unsupported parameter: temperature"}` and refuses the turn
+/// outright, rather than ignoring the field the way most providers do. Its
+/// models are all reasoning models, so there is nothing to express with it.
+///
+/// The existing guard only skipped temperature when a reasoning effort was
+/// SET — so choosing effort `none`, which reads like "just answer me", was
+/// exactly what made every request fail.
+fn accepts_temperature(url: &str) -> bool {
+    !url.contains("chatgpt.com")
+}
+
 /// The summary lines inside a reasoning item, in order.
 ///
 /// Empty for an item that carries none — which is the normal state on
@@ -330,9 +344,12 @@ impl LlmProvider for OpenAiResponsesClient {
                     // survives a turn — so the round-trip depends on it.
                     body["include"] = json!(["reasoning.encrypted_content"]);
                 }
-                _ => {
+                // Effort "none" or absent. Normally that means a plain request
+                // where temperature applies — but not everywhere.
+                _ if accepts_temperature(&url) => {
                     body["temperature"] = json!(temperature);
                 }
+                _ => {}
             }
             // Raw passthrough LAST: request-level wins over provider-level,
             // both lose to anything managed above (llm::merge_extra_body).

@@ -1546,6 +1546,16 @@ pub struct OpenAiCompatModelsResponse {
 #[derive(Debug, serde::Deserialize)]
 pub struct ChatGptModelEntry {
     pub slug: String,
+    /// What the subscription actually serves — 272 000 today.
+    ///
+    /// NOT `max_context_window` (872 000), which is what the model can do on
+    /// some other plan. Taking the larger number would let a conversation grow
+    /// three times past what this account is allowed to send, and the failure
+    /// would arrive as a rejected turn in the middle of real work.
+    #[serde(default)]
+    pub context_window: Option<u32>,
+    #[serde(default)]
+    pub max_context_window: Option<u32>,
     /// `"list"` for the ones a person may pick, `"hide"` for the internals
     /// (`gpt-reserve`, `codex-auto-review`). Offering those would put models in
     /// the picker that are not meant to be chosen.
@@ -1562,7 +1572,27 @@ pub struct OpenAiCompatModelEntry {
     pub id: String,
 }
 
+/// The model list plus whatever context sizes the endpoint declared.
+///
+/// Split from `fetch_openai_compat_models` rather than replacing it: most
+/// providers say nothing about context here, and the map comes back empty for
+/// them. The ChatGPT subscription is the one that does — and without this its
+/// models arrive with "contexto desconocido", asking the user to type a number
+/// the provider already told us.
+pub async fn fetch_openai_compat_models_with_context(
+    config: &ProviderConfig,
+) -> Result<(Vec<String>, std::collections::BTreeMap<String, u32>)> {
+    let (models, contexts) = fetch_models_inner(config).await?;
+    Ok((models, contexts))
+}
+
 pub async fn fetch_openai_compat_models(config: &ProviderConfig) -> Result<Vec<String>> {
+    Ok(fetch_models_inner(config).await?.0)
+}
+
+async fn fetch_models_inner(
+    config: &ProviderConfig,
+) -> Result<(Vec<String>, std::collections::BTreeMap<String, u32>)> {
     let url = openai_compat_models_url(&config.base_url)?;
     let http = Client::new();
     let mut request = http.get(&url);
@@ -1620,10 +1650,14 @@ pub async fn fetch_openai_compat_models(config: &ProviderConfig) -> Result<Vec<S
         .filter(|entry| entry.visibility.as_deref() != Some("hide"))
         .collect();
     listed.sort_by_key(|entry| entry.priority.unwrap_or(i64::MAX));
+    let mut contexts = std::collections::BTreeMap::new();
     for entry in listed {
         let slug = entry.slug.trim().to_string();
         if slug.is_empty() || models.iter().any(|current| current == &slug) {
             continue;
+        }
+        if let Some(window) = entry.context_window.filter(|size| *size > 0) {
+            contexts.insert(slug.clone(), window);
         }
         models.push(slug);
     }
@@ -1632,7 +1666,7 @@ pub async fn fetch_openai_compat_models(config: &ProviderConfig) -> Result<Vec<S
         return Err(anyhow!("provider returned no models"));
     }
 
-    Ok(models)
+    Ok((models, contexts))
 }
 
 // =============================================================================
@@ -5193,6 +5227,25 @@ mod native_tool_tests {
             vec!["gpt-6-astra", "gpt-5.6-luna", "gpt-5.5"],
             "ranked by the endpoint's own priority, internals dropped"
         );
+    }
+
+    #[test]
+    fn the_served_context_is_read_not_the_models_maximum() {
+        // Measured 2026-09-11: context_window 272000, max_context_window
+        // 872000. The larger number is what the model can do on some other
+        // plan. Taking it would let a conversation grow three times past what
+        // this account may send, and the failure would land mid-task.
+        let body = serde_json::json!({"models": [
+            {"slug": "gpt-5.6-luna", "visibility": "list", "priority": 8,
+             "context_window": 272000, "max_context_window": 872000},
+        ]})
+        .to_string();
+
+        let parsed: OpenAiCompatModelsResponse = serde_json::from_str(&body).unwrap();
+        let entry = &parsed.models[0];
+
+        assert_eq!(entry.context_window, Some(272_000));
+        assert_eq!(entry.max_context_window, Some(872_000));
     }
 
     #[test]
