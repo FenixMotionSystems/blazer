@@ -3,6 +3,7 @@
   import { renderInlineMarkdown } from '$lib/markdown';
   import { app, openResearchCanvas, reportFromMessages } from '$lib/stores/app.svelte';
   import { answerResearchGate } from '$lib/stores/ws.svelte';
+  import { downloadBaseName } from '$lib/downloadName';
 
   let {
     card,
@@ -63,7 +64,10 @@
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = 'informe.md';
+    // Was a hardcoded 'informe.md', so a folder of downloaded research all
+    // collided on one name. The report knows its own title; accents fold to
+    // their base letter rather than to dashes (see downloadName.ts).
+    a.download = `${downloadBaseName(card.reportTitle, 'informe')}.md`;
     a.click();
     URL.revokeObjectURL(url);
   }

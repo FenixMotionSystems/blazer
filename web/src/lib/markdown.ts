@@ -118,10 +118,18 @@ function trimUrlTail(url: string): string {
  * would produce `&amp;amp;` and break every query string.
  */
 export function linkifyBareUrls(html: string): string {
-  // Anchors the rules above already produced are skipped whole: matching inside
-  // one would linkify its own href and nest a tag inside its text.
+  // Two kinds of region are skipped whole.
+  //
+  // Anchors the rules above already produced: matching inside one would
+  // linkify its own href and nest a tag inside its text.
+  //
+  // And any other tag, because a URL can sit in an attribute — `<img
+  // src="https://...">` came out of the image rule earlier in the pipeline and
+  // was being rewritten into `src="<a href=...>...</a>"`, which browsers treat
+  // as a broken path. An attribute value is markup, not prose; only the text
+  // between tags is prose, and only prose gets linkified.
   return html
-    .split(/(<a\b[^>]*>[\s\S]*?<\/a>)/gi)
+    .split(/(<a\b[^>]*>[\s\S]*?<\/a>|<[^>]+>)/gi)
     .map((part, index) => {
       if (index % 2 === 1) return part;
       return part.replace(/https?:\/\/(?:&amp;|[^\s<>&"'`])+/g, (match) => {

@@ -29,14 +29,19 @@
   $effect(() => {
     const c = content;
     const t = type;
+    // Read the theme here, inside the effect, so toggling light/dark re-renders
+    // the frame. The frame is sandboxed without allow-same-origin: the parent's
+    // CSS variables never reach it, so the palette has to be baked into the
+    // srcdoc string on every theme change.
+    const theme = app.theme === 'light' ? 'light' : 'dark';
     if (_timer) clearTimeout(_timer);
     _timer = setTimeout(() => {
       if (t === 'html') {
         _htmlContent = c;
       } else if (t === 'markdown') {
-        _htmlContent = buildMarkdownHtml(c);
+        _htmlContent = buildMarkdownHtml(c, theme);
       } else {
-        _htmlContent = buildCodeHtml(c, language);
+        _htmlContent = buildCodeHtml(c, language, theme);
       }
       updateIframe();
       error = null;
@@ -60,32 +65,87 @@
     }
   }
 
-  function buildMarkdownHtml(md: string): string {
+  // The preview sheet follows Blazer's theme. It used to be a hardcoded white
+  // page on a warm grey mat, which meant a dark UI opened a floodlight in the
+  // middle of the screen. Both palettes are declared here in full rather than
+  // one overriding the other: the frame gets a single flat stylesheet, so
+  // there is no cascade to lean on.
+  type PreviewTheme = 'light' | 'dark';
+
+  const PREVIEW_PALETTES: Record<PreviewTheme, Record<string, string>> = {
+    dark: {
+      mat: '#0c0c0f',
+      page: '#141418',
+      pageBorder: '#26262f',
+      shadow: '0 18px 45px rgba(0,0,0,.5)',
+      text: '#e4e4ed',
+      heading: '#f2f2f8',
+      muted: '#9898ac',
+      rule: '#2a2a33',
+      codeBg: '#222229',
+      codeText: '#d7d7e6',
+      preBg: '#1c1c22',
+      preText: '#e4e4ed',
+      preBar: '#222229',
+      preBarText: '#9898ac',
+      preBorder: '#2a2a33',
+      thBg: '#1c1c22',
+      thText: '#c8c8d8',
+      zebra: '#17171c',
+      link: '#8ab4ff',
+      quoteRule: '#9b87ff',
+    },
+    light: {
+      mat: '#f4f5fa',
+      page: '#ffffff',
+      pageBorder: '#e2e3ee',
+      shadow: '0 18px 45px rgba(41,37,36,.16)',
+      text: '#292524',
+      heading: '#111827',
+      muted: '#78716c',
+      rule: '#d6d3d1',
+      codeBg: '#f1f5f9',
+      codeText: '#0f172a',
+      preBg: '#0f172a',
+      preText: '#e2e8f0',
+      preBar: '#1e293b',
+      preBarText: '#94a3b8',
+      preBorder: '#334155',
+      thBg: '#f5f5f4',
+      thText: '#44403c',
+      zebra: '#fafaf9',
+      link: '#2563eb',
+      quoteRule: '#a78bfa',
+    },
+  };
+
+  function buildMarkdownHtml(md: string, theme: PreviewTheme = 'dark'): string {
     const body = renderMarkdown(md);
+    const c = PREVIEW_PALETTES[theme];
     return `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>
-body{margin:0;background:#e7e5e4;color:#292524;font-family:Inter,ui-sans-serif,system-ui,sans-serif}
-.page{box-sizing:border-box;width:min(820px,calc(100vw - 32px));min-height:calc(100vh - 32px);margin:16px auto;padding:48px 56px;background:#fff;border:1px solid #d6d3d1;box-shadow:0 18px 45px rgba(41,37,36,.16);line-height:1.68}
-h1,h2,h3{color:#111827;margin:1.3em 0 .45em;line-height:1.15}
+body{margin:0;background:${c.mat};color:${c.text};font-family:Inter,ui-sans-serif,system-ui,sans-serif}
+.page{box-sizing:border-box;width:min(820px,calc(100vw - 32px));min-height:calc(100vh - 32px);margin:16px auto;padding:48px 56px;background:${c.page};border:1px solid ${c.pageBorder};box-shadow:${c.shadow};line-height:1.68}
+h1,h2,h3{color:${c.heading};margin:1.3em 0 .45em;line-height:1.15}
 h1{font-size:34px}h2{font-size:24px}h3{font-size:18px}
 /* inline code */
-code{background:#f1f5f9;color:#0f172a;padding:2px 5px;border-radius:4px;font-size:.92em;font-family:ui-monospace,monospace}
-pre code{background:transparent;color:#e2e8f0;padding:0;border-radius:0;font-size:1em}
+code{background:${c.codeBg};color:${c.codeText};padding:2px 5px;border-radius:4px;font-size:.92em;font-family:ui-monospace,monospace}
+pre code{background:transparent;color:${c.preText};padding:0;border-radius:0;font-size:1em}
 /* fenced code blocks */
-.pre-lang{background:#1e293b;color:#94a3b8;padding:4px 12px;border-radius:6px 6px 0 0;font-size:11px;font-family:ui-monospace,monospace;text-transform:uppercase;font-weight:600;letter-spacing:.05em;display:flex;align-items:center;justify-content:space-between;border:1px solid #334155;border-bottom:none}
-.code-copy{display:inline-flex;align-items:center;gap:5px;background:transparent;border:1px solid #334155;border-radius:4px;padding:2px 8px;color:#94a3b8;font-family:ui-monospace,monospace;font-size:10px;cursor:pointer}
-pre{background:#0f172a;color:#e2e8f0;padding:16px;border-radius:0 0 6px 6px;overflow:auto;margin:0 0 8px;border:1px solid #334155;border-top:none;font-family:ui-monospace,monospace;font-size:13px;line-height:1.6}
+.pre-lang{background:${c.preBar};color:${c.preBarText};padding:4px 12px;border-radius:6px 6px 0 0;font-size:11px;font-family:ui-monospace,monospace;text-transform:uppercase;font-weight:600;letter-spacing:.05em;display:flex;align-items:center;justify-content:space-between;border:1px solid ${c.preBorder};border-bottom:none}
+.code-copy{display:inline-flex;align-items:center;gap:5px;background:transparent;border:1px solid ${c.preBorder};border-radius:4px;padding:2px 8px;color:${c.preBarText};font-family:ui-monospace,monospace;font-size:10px;cursor:pointer}
+pre{background:${c.preBg};color:${c.preText};padding:16px;border-radius:0 0 6px 6px;overflow:auto;margin:0 0 8px;border:1px solid ${c.preBorder};border-top:none;font-family:ui-monospace,monospace;font-size:13px;line-height:1.6}
 /* tables */
-.table-wrap{overflow-x:auto;margin:8px 0;border-radius:6px;border:1px solid #d6d3d1}
+.table-wrap{overflow-x:auto;margin:8px 0;border-radius:6px;border:1px solid ${c.rule}}
 table{width:100%;border-collapse:collapse;font-size:14px}
-th,td{padding:8px 12px;border:1px solid #d6d3d1;text-align:left}
-th{background:#f5f5f4;font-weight:600;color:#44403c}
-tr:nth-child(even){background:#fafaf9}
+th,td{padding:8px 12px;border:1px solid ${c.rule};text-align:left}
+th{background:${c.thBg};font-weight:600;color:${c.thText}}
+tr:nth-child(even){background:${c.zebra}}
 /* blockquotes */
-blockquote{border-left:3px solid #a78bfa;padding-left:12px;margin:6px 0;color:#78716c;font-style:italic}
+blockquote{border-left:3px solid ${c.quoteRule};padding-left:12px;margin:6px 0;color:${c.muted};font-style:italic}
 /* hr */
-.md-hr{border:none;border-top:1px solid #d6d3d1;margin:16px 0}
+.md-hr{border:none;border-top:1px solid ${c.rule};margin:16px 0}
 /* links */
-a{color:#2563eb;text-decoration:none}
+a{color:${c.link};text-decoration:none}
 a:hover{text-decoration:underline}
 /* lists */
 ul,ol{padding-left:24px;margin:4px 0}
@@ -94,9 +154,10 @@ li{margin:4px 0;line-height:1.6}
 </style></head><body><main class="page">${body}</main></body></html>`;
   }
 
-  function buildCodeHtml(code: string, lang?: string): string {
+  function buildCodeHtml(code: string, lang?: string, theme: PreviewTheme = 'dark'): string {
     const escaped = escapeHtml(code);
-    return `<!DOCTYPE html><html><head><meta charset="utf-8"><style>body{font-family:'JetBrains Mono',ui-monospace,monospace;color:#d4d4d8;background:#111827;padding:24px;margin:0;font-size:14px;line-height:1.6;white-space:pre-wrap;word-break:break-word}.lang{color:#67e8f9;font-size:12px;margin-bottom:12px;text-transform:uppercase;letter-spacing:.08em}</style></head><body>${lang ? `<div class="lang">${escapeHtml(lang)}</div>` : ''}${escaped}</body></html>`;
+    const c = PREVIEW_PALETTES[theme];
+    return `<!DOCTYPE html><html><head><meta charset="utf-8"><style>body{font-family:'JetBrains Mono',ui-monospace,monospace;color:${c.preText};background:${c.preBg};padding:24px;margin:0;font-size:14px;line-height:1.6;white-space:pre-wrap;word-break:break-word}.lang{color:${c.link};font-size:12px;margin-bottom:12px;text-transform:uppercase;letter-spacing:.08em}</style></head><body>${lang ? `<div class="lang">${escapeHtml(lang)}</div>` : ''}${escaped}</body></html>`;
   }
 
   function escapeHtml(value: string): string {

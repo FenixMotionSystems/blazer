@@ -35,8 +35,12 @@ user's question, using ONLY tool-grounded evidence.
 6. WRITE the report: direct answer first (BLUF), sections per sub-question,
    tables for comparisons. Every factual claim carries [n]; common
    knowledge needs none; never cite a source you did not touch. End with:
-   ### Sources
-   [n] Title — URL
+   ## Sources
+   - [1] Title — URL
+   - [2] Title — URL
+   Each source is its own markdown list item: the leading `- ` is required.
+   Bare `[n] ...` lines are consecutive text, and every renderer folds them
+   into one unreadable paragraph.
 
 Budgets (hard): ≤{max_tool_calls} tool calls. If a budget or the context
 limit trips: write the best report possible with what you have, marking

@@ -1,6 +1,7 @@
 <script lang="ts">
   import type { CanvasState, CanvasSnapshot } from '$lib/types';
   import { activeCanvas } from '$lib/types';
+  import { downloadBaseName } from '$lib/downloadName';
   import CanvasHeader from './CanvasHeader.svelte';
   import CanvasEditor from './CanvasEditor.svelte';
   import CanvasPreview from './CanvasPreview.svelte';
@@ -37,10 +38,7 @@
 
   function downloadSource() {
     if (!current) return;
-    const baseName = (current.title || 'canvas')
-      .toLowerCase()
-      .replace(/[^a-z0-9._-]+/g, '-')
-      .replace(/^-+|-+$/g, '') || 'canvas';
+    const baseName = downloadBaseName(current.title);
     const blob = new Blob([current.content], { type: mimeFor(current) });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
