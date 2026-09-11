@@ -1,8 +1,10 @@
 import { test, expect } from 'bun:test';
 import {
   CANVAS_ERROR_MESSAGE,
+  CANVAS_SECTION_MESSAGE,
   injectErrorReporter,
   parseCanvasErrorReport,
+  parseCanvasSectionReport,
 } from './canvasErrorReporter';
 
 test('the reporter runs before the document own scripts', () => {
@@ -58,4 +60,35 @@ test('a very long message is truncated', () => {
   const parsed = parseCanvasErrorReport({ type: CANVAS_ERROR_MESSAGE, message: long });
   expect(parsed).not.toBeNull();
   expect(parsed!.length).toBe(400);
+});
+
+// --- Section reports: the frame telling the index where the reader is ---
+
+test('a well-formed section report is accepted', () => {
+  expect(parseCanvasSectionReport({ type: CANVAS_SECTION_MESSAGE, id: 'resumen-ejecutivo' })).toBe(
+    'resumen-ejecutivo'
+  );
+});
+
+test('anything that is not a section report is rejected', () => {
+  expect(parseCanvasSectionReport(null)).toBeNull();
+  expect(parseCanvasSectionReport('resumen')).toBeNull();
+  expect(parseCanvasSectionReport({ type: CANVAS_ERROR_MESSAGE, id: 'x' })).toBeNull();
+  expect(parseCanvasSectionReport({ type: CANVAS_SECTION_MESSAGE })).toBeNull();
+  expect(parseCanvasSectionReport({ type: CANVAS_SECTION_MESSAGE, id: 42 })).toBeNull();
+  expect(parseCanvasSectionReport({ type: CANVAS_SECTION_MESSAGE, id: '   ' })).toBeNull();
+});
+
+test('an oversized id is rejected rather than truncated', () => {
+  // Truncating would hand the caller a plausible-looking id it might match.
+  // The frame is the contained side; a malformed report is simply not one.
+  const long = { type: CANVAS_SECTION_MESSAGE, id: 'a'.repeat(200) };
+  expect(parseCanvasSectionReport(long)).toBeNull();
+});
+
+test('the frame can be asked to print and to scroll', () => {
+  const html = injectErrorReporter('<html><head></head><body></body></html>');
+  expect(html).toContain('window.print()');
+  expect(html).toContain('scrollIntoView');
+  expect(html).toContain(CANVAS_SECTION_MESSAGE);
 });

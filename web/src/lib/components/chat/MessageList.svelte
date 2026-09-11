@@ -1019,6 +1019,70 @@
 .msg-wrap :global(h1), .msg-wrap :global(h2), .msg-wrap :global(h3) {
   margin: 10px 0 5px; color: var(--text); font-weight: 600;
 }
+/* Citations and the source list a research report ends with. */
+.msg-wrap :global(sup.cite) {
+  line-height: 0;
+  font-size: 0.72em;
+  margin-left: 1px;
+}
+.msg-wrap :global(sup.cite a) {
+  color: var(--accent);
+  text-decoration: none;
+  padding: 0 2px;
+  border-radius: 3px;
+  background: var(--accent-soft);
+}
+.msg-wrap :global(sup.cite a:hover) {
+  background: var(--accent);
+  color: #fff;
+}
+.msg-wrap :global(ul.report-sources) {
+  list-style: none;
+  padding-left: 0;
+  margin: 6px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+/* Flex, not grid: a site with no favicon.ico has its <img> remove itself, and
+   a fixed icon column would leave a hole exactly where the icon isn't. */
+.msg-wrap :global(li.report-source) {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 6px;
+  margin: 0;
+}
+.msg-wrap :global(li.report-source .src-n) {
+  color: var(--text-3);
+  font-size: 0.85em;
+  min-width: 1.5em;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+.msg-wrap :global(li.report-source .src-favicon) {
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  align-self: center;
+}
+.msg-wrap :global(li.report-source .src-text) {
+  flex: 1 1 12ch;
+  min-width: 0;
+}
+.msg-wrap :global(li.report-source .src-url) {
+  flex: 1 0 100%;
+  margin-left: calc(1.5em + 6px);
+  color: var(--text-3);
+  font-size: 0.85em;
+  text-decoration: none;
+  overflow-wrap: anywhere;
+}
+.msg-wrap :global(li.report-source .src-url:hover) {
+  color: var(--accent);
+  text-decoration: underline;
+}
+
 .msg-wrap :global(h1) { font-size: 1.25em; }
 .msg-wrap :global(h2) { font-size: 1.15em; }
 .msg-wrap :global(h3) { font-size: 1.05em; }

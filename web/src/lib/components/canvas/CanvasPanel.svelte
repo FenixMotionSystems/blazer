@@ -3,6 +3,7 @@
   import { activeCanvas } from '$lib/types';
   import { downloadBaseName } from '$lib/downloadName';
   import { exportMenuFor, requestDocx, type ExportFormat } from '$lib/canvasExport';
+  import { tableOfContents } from '$lib/tableOfContents';
   import { conn, effectiveServerUrl, serverAuthHeaders } from '$lib/stores/connection.svelte';
   import CanvasHeader from './CanvasHeader.svelte';
   import CanvasEditor from './CanvasEditor.svelte';
@@ -39,6 +40,28 @@
   }
 
   let previewRef = $state<CanvasPreview | null>(null);
+  let activeSection = $state<string | null>(null);
+
+  /** The index is worth its width only for a document with real structure and
+   *  only in the immersive view, where there is room for it beside the sheet.
+   *  Docked, the panel is already narrow enough that the chat is squeezed. */
+  const toc = $derived(
+    canvas.expanded && current?.type === 'markdown' && canvas.viewMode === 'preview'
+      ? tableOfContents(current.content ?? '')
+      : []
+  );
+  const showToc = $derived(toc.length >= 3);
+
+  function goToSection(id: string) {
+    activeSection = id;
+    previewRef?.scrollToSection(id);
+  }
+
+  /** The frame is the untrusted side, so a reported id is only honoured when
+   *  the index this side built already contains it. */
+  function noteSection(id: string) {
+    if (toc.some((entry) => entry.id === id)) activeSection = id;
+  }
   let exportState = $state<'idle' | 'working' | 'copied' | 'failed'>('idle');
   let exportError = $state<string | null>(null);
 
@@ -126,10 +149,37 @@
     {exportState}
     {exportError}
     onExport={runExport}
+    expanded={canvas.expanded === true}
+    onToggleExpand={() => (canvas.expanded = !canvas.expanded)}
   />
-  <div class="canvas-body">
+  <div class="canvas-body" class:with-toc={showToc}>
+    {#if showToc}
+      <nav class="canvas-toc" aria-label="Tabla de contenidos">
+        <div class="toc-label">Tabla de contenidos</div>
+        <ul>
+          {#each toc as entry (entry.id)}
+            <li>
+              <button
+                class="toc-entry"
+                class:lvl1={entry.level === 1}
+                class:lvl3={entry.level === 3}
+                class:active={activeSection === entry.id}
+                onclick={() => goToSection(entry.id)}
+              >{entry.text}</button>
+            </li>
+          {/each}
+        </ul>
+      </nav>
+    {/if}
     {#if canvas.viewMode === 'preview'}
-      <CanvasPreview bind:this={previewRef} content={current?.content ?? ''} type={current?.type ?? 'html'} language={current?.language} {isStreaming} />
+      <CanvasPreview
+        bind:this={previewRef}
+        content={current?.content ?? ''}
+        type={current?.type ?? 'html'}
+        language={current?.language}
+        {isStreaming}
+        onSectionChange={noteSection}
+      />
     {:else}
       <CanvasEditor snapshot={current} {isStreaming} onEdited={onCanvasEdited} />
     {/if}
@@ -159,6 +209,56 @@
     min-height: 0;
     overflow: hidden;
     border-radius: 0 0 14px 14px;
+  }
+  /* The index sits BESIDE the sheet rather than over it. ChatGPT overlays a
+     panel on hover because its reading column is centred in the viewport with
+     room to spare; here the sheet is already the width of the panel, and an
+     overlay would cover the text the reader is using it to find. */
+  .canvas-body.with-toc {
+    display: flex;
+    align-items: stretch;
+  }
+  .canvas-toc {
+    flex: 0 0 clamp(180px, 15vw, 260px);
+    overflow-y: auto;
+    padding: 18px 10px 18px 16px;
+    border-right: 1px solid var(--border);
+    background: color-mix(in srgb, var(--surface) 60%, transparent);
+  }
+  .canvas-toc ul { list-style: none; margin: 0; padding: 0; }
+  .canvas-toc li { margin: 0; }
+  .toc-label {
+    font-size: 10px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--text-3);
+    margin-bottom: 10px;
+  }
+  .toc-entry {
+    display: block;
+    width: 100%;
+    text-align: left;
+    border: none;
+    background: transparent;
+    font-family: inherit;
+    font-size: 12.5px;
+    line-height: 1.4;
+    color: var(--text-2);
+    padding: 5px 8px 5px 10px;
+    border-left: 2px solid transparent;
+    border-radius: 0 5px 5px 0;
+    cursor: pointer;
+  }
+  .toc-entry.lvl1 { font-weight: 600; color: var(--text); }
+  .toc-entry.lvl3 { padding-left: 22px; font-size: 11.5px; color: var(--text-3); }
+  .toc-entry:hover { background: var(--surface-2); color: var(--text); }
+  .toc-entry.active { border-left-color: var(--accent); color: var(--accent); }
+
+  .canvas-body.with-toc :global(.canvas-preview) { flex: 1; min-width: 0; }
+
+  @media (max-width: 900px) {
+    /* Below this the sheet itself needs the whole width. */
+    .canvas-toc { display: none; }
   }
 
 </style>

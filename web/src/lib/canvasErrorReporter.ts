@@ -106,13 +106,79 @@ export const STORAGE_SHIM_JS = `(function(){
  */
 export const CANVAS_PRINT_MESSAGE = 'blazer:canvas-print';
 
+/** Message the parent sends to scroll the frame to a section anchor.
+ *
+ *  The section index lives outside the frame — it is built from the markdown
+ *  source, because a null-origin frame's DOM cannot be read from here. So the
+ *  index asks, and the frame scrolls itself. */
+export const CANVAS_SCROLL_MESSAGE = 'blazer:canvas-scroll';
+
+/** Message the frame sends up as the reader scrolls past a heading.
+ *
+ *  Without it the index can only highlight whatever was last clicked, which
+ *  is a claim about where the reader is that stops being true the moment they
+ *  scroll. The frame is the only thing that knows, so the frame reports. */
+export const CANVAS_SECTION_MESSAGE = 'blazer:canvas-section';
+
+/** Recognise a section report without trusting the rest of the message. */
+export function parseCanvasSectionReport(data: unknown): string | null {
+  if (typeof data !== 'object' || data === null) return null;
+  const candidate = data as Record<string, unknown>;
+  if (candidate.type !== CANVAS_SECTION_MESSAGE) return null;
+  const id = candidate.id;
+  if (typeof id !== 'string') return null;
+  const trimmed = id.trim();
+  // An id is a slug this app generated; bound it and let the caller match it
+  // against the index it already has rather than trusting it as a selector.
+  return trimmed && trimmed.length <= 80 ? trimmed : null;
+}
+
 const PRINT_BRIDGE = `<script>(function(){
   addEventListener('message', function(e){
     if (e.source !== parent) return;
     var d = e.data;
-    if (!d || d.type !== ${JSON.stringify(CANVAS_PRINT_MESSAGE)}) return;
-    try { window.focus(); window.print(); } catch (err) {}
+    if (!d) return;
+    if (d.type === ${JSON.stringify(CANVAS_PRINT_MESSAGE)}) {
+      try { window.focus(); window.print(); } catch (err) {}
+      return;
+    }
+    if (d.type === ${JSON.stringify(CANVAS_SCROLL_MESSAGE)}) {
+      try {
+        var el = document.getElementById(String(d.id));
+        if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      } catch (err) {}
+    }
   });
+
+  // Report the section the reader is in. Plain scroll maths rather than an
+  // IntersectionObserver: the question is "which heading is the last one
+  // above the fold", and an observer answers a different question (which are
+  // visible) that needs the same maths afterwards anyway.
+  function currentSection(){
+    var heads = document.querySelectorAll('h1[id],h2[id],h3[id]');
+    var found = null;
+    for (var i = 0; i < heads.length; i++) {
+      if (heads[i].getBoundingClientRect().top <= 120) found = heads[i].id;
+      else break;
+    }
+    return found || (heads[0] ? heads[0].id : null);
+  }
+  var last = null, queued = false;
+  function tell(){
+    queued = false;
+    var id = currentSection();
+    if (!id || id === last) return;
+    last = id;
+    try { parent.postMessage({ type: ${JSON.stringify(CANVAS_SECTION_MESSAGE)}, id: id }, '*'); } catch (e) {}
+  }
+  addEventListener('scroll', function(){
+    // Coalesced to one report per frame: a scroll fires far more often than
+    // the index can usefully change.
+    if (queued) return;
+    queued = true;
+    requestAnimationFrame(tell);
+  }, { passive: true });
+  addEventListener('load', tell);
 })();</script>`;
 
 const STORAGE_SHIM = `<script>${STORAGE_SHIM_JS}</script>`;

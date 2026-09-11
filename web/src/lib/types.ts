@@ -227,6 +227,11 @@ export interface CanvasState {
   /** True once the user explicitly closed the canvas panel; suppresses auto-reopen
    *  until a new canvas arrives. */
   userClosed?: boolean;
+  /** Immersive mode: the panel covers the whole view instead of sitting
+   *  beside the chat. A long report is a document, and reading one in a
+   *  side panel with the conversation competing beside it is the wrong shape
+   *  — this is the mode that earns the permanent section index. */
+  expanded?: boolean;
 }
 
 export function createEmptyCanvas(): CanvasState {

@@ -16,6 +16,8 @@
     exportState = 'idle',
     exportError = null,
     onExport,
+    expanded = false,
+    onToggleExpand,
   }: {
     canvas: CanvasState;
     onToggleView: () => void;
@@ -28,6 +30,8 @@
     exportState?: 'idle' | 'working' | 'copied' | 'failed';
     exportError?: string | null;
     onExport?: (format: ExportFormat) => void;
+    expanded?: boolean;
+    onToggleExpand?: () => void;
   } = $props();
 
   const current = $derived(activeCanvas(canvas));
@@ -106,6 +110,24 @@
         onclick={() => canvas.viewMode !== 'preview' && onToggleView()}
       >{copy.canvasPreviewTab}</button>
     </div>
+    {#if onToggleExpand}
+      <button
+        class="ch-icon-btn"
+        onclick={onToggleExpand}
+        title={expanded ? copy.canvasCollapse : copy.canvasExpand}
+        aria-pressed={expanded}
+      >
+        {#if expanded}
+          <svg viewBox="0 0 16 16" fill="currentColor">
+            <path d="M9.5 2a.5.5 0 0 1 .5.5V5h2.5a.5.5 0 0 1 0 1h-3a.5.5 0 0 1-.5-.5v-3a.5.5 0 0 1 .5-.5zM6 9.5a.5.5 0 0 0-.5-.5h-3a.5.5 0 0 0 0 1H5v2.5a.5.5 0 0 0 1 0v-3z"/>
+          </svg>
+        {:else}
+          <svg viewBox="0 0 16 16" fill="currentColor">
+            <path d="M10 2.5a.5.5 0 0 1 .5-.5h3a.5.5 0 0 1 .5.5v3a.5.5 0 0 1-1 0V3h-2.5a.5.5 0 0 1-.5-.5zM2 10.5a.5.5 0 0 1 .5.5V13h2.5a.5.5 0 0 1 0 1h-3a.5.5 0 0 1-.5-.5v-3a.5.5 0 0 1 .5-.5z"/>
+          </svg>
+        {/if}
+      </button>
+    {/if}
     <div class="ch-export">
       <button
         class="ch-icon-btn"

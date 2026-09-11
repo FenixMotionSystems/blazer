@@ -6,6 +6,8 @@
   import { renderMarkdown } from '$lib/markdown';
   import {
     CANVAS_PRINT_MESSAGE,
+    CANVAS_SCROLL_MESSAGE,
+    parseCanvasSectionReport,
     injectErrorReporter,
     parseCanvasErrorReport,
   } from '$lib/canvasErrorReporter';
@@ -16,11 +18,15 @@
     type,
     language,
     isStreaming = false,
+    onSectionChange,
   }: {
     content: string;
     type: CanvasType;
     language?: string;
     isStreaming?: boolean;
+    /** Fired as the reader scrolls past a heading, so the section index can
+     *  show where they are rather than where they last clicked. */
+    onSectionChange?: (id: string) => void;
   } = $props();
 
   let iframeEl = $state<HTMLIFrameElement | null>(null);
@@ -59,6 +65,11 @@
    *  panel above calls this through `bind:this`. */
   export function printPreview(): void {
     iframeEl?.contentWindow?.postMessage({ type: CANVAS_PRINT_MESSAGE }, '*');
+  }
+
+  /** Scroll the frame to a section anchor — the index's click target. */
+  export function scrollToSection(id: string): void {
+    iframeEl?.contentWindow?.postMessage({ type: CANVAS_SCROLL_MESSAGE, id }, '*');
   }
 
   function updateIframe() {
@@ -107,6 +118,9 @@
       zebra: '#17171c',
       link: '#8ab4ff',
       quoteRule: '#9b87ff',
+      cite: '#a99bff',
+      citeBg: 'rgba(155,135,255,0.16)',
+      chip: '#8a8a9e',
     },
     light: {
       mat: '#f4f5fa',
@@ -129,6 +143,9 @@
       zebra: '#fafaf9',
       link: '#2563eb',
       quoteRule: '#a78bfa',
+      cite: '#5b46d6',
+      citeBg: 'rgba(112,89,240,0.12)',
+      chip: '#78716c',
     },
   };
 
@@ -163,6 +180,19 @@ a:hover{text-decoration:underline}
 /* lists */
 ul,ol{padding-left:24px;margin:4px 0}
 li{margin:4px 0;line-height:1.6}
+/* citations */
+sup.cite{line-height:0;font-size:.7em;margin-left:1px}
+sup.cite a{color:${c.cite};background:${c.citeBg};text-decoration:none;padding:1px 3px;border-radius:3px}
+sup.cite a:hover{background:${c.cite};color:${c.page}}
+/* the source list a report ends with — flex, so a favicon that fails to load
+   and removes itself does not leave a hole where it would have been */
+ul.report-sources{list-style:none;padding-left:0;margin:10px 0;display:flex;flex-direction:column;gap:8px}
+li.report-source{display:flex;flex-wrap:wrap;align-items:baseline;gap:2px 7px;margin:0}
+li.report-source .src-n{color:${c.chip};font-size:.85em;min-width:1.6em;text-align:right;font-variant-numeric:tabular-nums}
+li.report-source .src-favicon{width:15px;height:15px;border-radius:3px;align-self:center}
+li.report-source .src-text{flex:1 1 14ch;min-width:0}
+li.report-source .src-url{flex:1 0 100%;margin-left:calc(1.6em + 7px);color:${c.chip};font-size:.85em;text-decoration:none;overflow-wrap:anywhere}
+li.report-source .src-url:hover{color:${c.link};text-decoration:underline}
 @media(max-width:640px){.page{width:100%;min-height:100vh;margin:0;border:0;padding:28px}}
 /* Print — this is what "Exportar a PDF" produces.
    Browsers drop background colours when printing but keep text colour, so the
@@ -180,6 +210,8 @@ li{margin:4px 0;line-height:1.6}
   pre{border-color:#cbd5e1}
   .pre-lang{background:#e2e8f0;color:#475569;border-color:#cbd5e1}
   .code-copy{display:none}
+  sup.cite a{background:none;color:#1a0dab}
+  li.report-source .src-n,li.report-source .src-url{color:#475569}
   .table-wrap{border-color:#94a3b8;overflow:visible}
   th{background:#f1f5f9;color:#111}
   th,td{border-color:#94a3b8}
@@ -212,7 +244,12 @@ li{margin:4px 0;line-height:1.6}
     const onMessage = (event: MessageEvent) => {
       if (iframeEl && event.source !== iframeEl.contentWindow) return;
       const reported = parseCanvasErrorReport(event.data);
-      if (reported) error = reported;
+      if (reported) {
+        error = reported;
+        return;
+      }
+      const section = parseCanvasSectionReport(event.data);
+      if (section) onSectionChange?.(section);
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);

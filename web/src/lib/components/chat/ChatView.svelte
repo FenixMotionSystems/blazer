@@ -426,8 +426,8 @@
     </div><!-- .chat-column -->
 
     {#if app.canvas?.active}
-      <div class="canvas-scrim" aria-hidden="true"></div>
-      <div class="canvas-column">
+      <div class="canvas-scrim" class:expanded={app.canvas.expanded} aria-hidden="true"></div>
+      <div class="canvas-column" class:expanded={app.canvas.expanded}>
         <CanvasPanel
           canvas={app.canvas}
           isStreaming={app.isGenerating && !awaitingUserGate()}
@@ -519,6 +519,30 @@
   animation: canvas-pop-in 0.34s cubic-bezier(0.16, 1, 0.3, 1) both;
   transform-origin: top right;
 }
+/* Immersive mode: the report takes the whole view.
+   A long report is a document, and reading one in a side panel with the
+   conversation competing beside it is the wrong shape. Everything below —
+   the width clamps, the chat's padding-right, the responsive breakpoints —
+   is about sharing the screen, so expanded overrides the lot from one place
+   rather than being threaded through each rule. */
+.canvas-column.expanded {
+  inset: 0;
+  width: auto;
+  max-width: none;
+  z-index: 40;
+  animation: canvas-expand-in 0.26s cubic-bezier(0.16, 1, 0.3, 1) both;
+  transform-origin: center;
+}
+.canvas-scrim.expanded {
+  display: block;
+  z-index: 39;
+  background: var(--bg);
+}
+@keyframes canvas-expand-in {
+  from { opacity: 0.6; transform: scale(0.985); }
+  to   { opacity: 1; transform: scale(1); }
+}
+
 @keyframes canvas-pop-in {
   from { opacity: 0; transform: translate3d(24px, -10px, 0) scale(0.975); }
   to   { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }

@@ -1,5 +1,12 @@
 import katex from 'katex';
 import { normalizeRunnableLang } from './codeRunner';
+import {
+  faviconFor,
+  hostFor,
+  linkifyCitations,
+  splitReportSources,
+  type ReportSource,
+} from './reportCitations';
 
 // Escapes the five HTML-significant characters. The quotes MUST be escaped:
 // escHtml is used for attribute VALUES (href/src/alt) built from untrusted model
@@ -143,7 +150,105 @@ export function linkifyBareUrls(html: string): string {
     .join('');
 }
 
+/** A slug allocator for one document.
+ *
+ *  Repeated headings cannot all answer to the same anchor, so the second
+ *  "Fuentes" becomes `fuentes-2`. State is per-document, which is why this is
+ *  a factory: two renders of the same text must produce the same ids, and a
+ *  module-level counter would drift with every call.
+ */
+export function createSlugger(): (text: string) => string {
+  const used = new Map<string, number>();
+  return (text: string) => {
+    const base = headingSlug(text);
+    const seen = used.get(base) ?? 0;
+    used.set(base, seen + 1);
+    return seen === 0 ? base : `${base}-${seen + 1}`;
+  };
+}
+
+/** Anchor id for a heading, derived from its visible text.
+ *
+ *  Accents fold rather than vanish, for the same reason download filenames
+ *  fold them: `#evoluci-n` is a worse anchor than `#evolucion`. Any HTML the
+ *  heading already contains is stripped — an id is plain text.
+ */
+export function headingSlug(text: string): string {
+  const plain = text
+    .replace(/<[^>]+>/g, '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+  let slug = '';
+  for (const ch of plain) {
+    if (/[a-z0-9]/.test(ch)) slug += ch;
+    else if (!slug.endsWith('-')) slug += '-';
+  }
+  slug = slug.replace(/-+$/, '').slice(0, 60).replace(/-+$/, '');
+  return slug || 'seccion';
+}
+
+/** Render a report's sources as a list that can be linked into and scanned.
+ *
+ *  Not left to the generic list renderer: each entry needs an id for its
+ *  citation to target, the site's favicon, and its host shown separately from
+ *  the title. The `[n]` stays visible — it is the handle the prose refers to.
+ */
+function renderSourceSection(
+  heading: string,
+  sources: ReportSource[],
+  slugger: (text: string) => string
+): string {
+  const level = (heading.match(/^#{1,4}/) ?? ['##'])[0].length;
+  const tag = `h${Math.min(level, 3)}`;
+  const label = heading.replace(/^#{1,4}\s*/, '').trim();
+
+  const items = sources
+    .map((source) => {
+      const favicon = faviconFor(source.url);
+      const host = hostFor(source.url);
+      // `this.remove()` rather than a hidden placeholder: a site with no
+      // favicon.ico should leave no gap where an icon would have been.
+      const icon = favicon
+        ? `<img class="src-favicon" src="${escHtml(favicon)}" alt="" loading="lazy" onerror="this.remove()">`
+        : '';
+      return (
+        `<li class="report-source" id="fuente-${source.n}">` +
+        `<span class="src-n">${source.n}</span>` +
+        icon +
+        `<span class="src-text">${renderInlineMarkdown(source.text)}</span>` +
+        `<a class="src-url" href="${escHtml(source.url)}" target="_blank" rel="noopener noreferrer">${escHtml(host || source.url)}</a>` +
+        `</li>`
+      );
+    })
+    .join('');
+
+  return `<${tag} id="${slugger(label)}">${escHtml(label)}</${tag}><ul class="report-sources">${items}</ul>`;
+}
+
+/**
+ * Render markdown, with research reports getting live citations.
+ *
+ * A document is treated as a report only when it actually ends in a parseable
+ * sources list; anything else goes straight through the ordinary renderer, so
+ * a chat message containing `[1]` is left exactly as it was.
+ */
 export function renderMarkdown(rawText: string): string {
+  const report = splitReportSources(rawText);
+  // ONE slugger for the whole document, shared across the split: the sources
+  // heading is rendered separately, and a body section also called "Fuentes"
+  // has to have already claimed the plain `fuentes` anchor by the time the
+  // real list asks for one.
+  const slugger = createSlugger();
+  if (!report) return renderMarkdownCore(rawText, slugger);
+  const body = linkifyCitations(renderMarkdownCore(report.body, slugger), report.sources, escHtml);
+  return body + renderSourceSection(report.heading, report.sources, slugger);
+}
+
+function renderMarkdownCore(
+  rawText: string,
+  slugger: (text: string) => string = createSlugger()
+): string {
   let html = rawText
     .replace(/^\s*\n+/, '')
     .replace(/\n+\s*$/, '')
@@ -250,9 +355,19 @@ export function renderMarkdown(rawText: string): string {
     .replace(/^###### (.*$)/gim, '<h6>$1</h6>')
     .replace(/^##### (.*$)/gim, '<h5>$1</h5>')
     .replace(/^#### (.*$)/gim, '<h4>$1</h4>')
-    .replace(/^### (.*$)/gim, '<h3>$1</h3>')
-    .replace(/^## (.*$)/gim, '<h2>$1</h2>')
-    .replace(/^# (.*$)/gim, '<h1>$1</h1>')
+    // Headings carry an id. Two things need one: a citation's superscript has
+    // to point at its source entry, and the canvas builds its table of
+    // contents from these anchors.
+    //
+    // ONE pass over all three levels, not three passes by level. Three passes
+    // number duplicate slugs in level order, and the index — which reads the
+    // document top to bottom — would then disagree about which "Fuentes" is
+    // `fuentes-2`, sending that entry to an anchor nothing carries.
+    .replace(
+      /^(#{1,3}) (.*$)/gim,
+      (_m, hashes: string, t: string) =>
+        `<h${hashes.length} id="${slugger(t)}">${t}</h${hashes.length}>`
+    )
     .replace(/^\s*(?:-{3,}|_{3,}|\*{3,})\s*$/gim, '<hr class="md-hr">')
     .replace(/\*\*(.*?)\*\*/g, '<strong>$1</strong>')
     .replace(/\*(.*?)\*/g, '<em>$1</em>')
