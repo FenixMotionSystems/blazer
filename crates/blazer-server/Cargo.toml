@@ -62,6 +62,6 @@ sha2.workspace = true
 dirs = "6.0.0"
 csv = "1"
 calamine = "0.35"
-
-[dev-dependencies]
+# Runtime, not just tests: the Word export writes pandoc's output to a temp
+# file and reads it back (pandoc will not stream a docx to stdout).
 tempfile = "3"

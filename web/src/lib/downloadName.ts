@@ -16,6 +16,9 @@ export function downloadBaseName(title: string | null | undefined, fallback = 'c
       .replace(/[\u0300-\u036f]/g, '')
       .toLowerCase()
       .replace(/[^a-z0-9._-]+/g, '-')
+      // A dash is itself allowed, so "a -- b" keeps its own dashes and gains
+      // one per space: "a---b". Collapse runs before trimming the ends.
+      .replace(/-{2,}/g, '-')
       .replace(/^-+|-+$/g, '') || fallback
   );
 }

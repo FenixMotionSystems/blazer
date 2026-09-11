@@ -446,6 +446,10 @@ pub(crate) async fn capabilities_handler(State(state): State<Arc<AppState>>) -> 
         "assistantName": state.config.agent.assistant_name,
         "defaultSurface": state.config.agent.default_surface.as_str(),
         "defaultWorkload": state.config.agent.default_workload.as_str(),
+        // Word export shells out to pandoc; say up front whether this host
+        // has it, so the client greys the menu entry instead of offering a
+        // download that 503s.
+        "docxExport": crate::doc_convert::export::docx_export_available(),
         "hostToolDiscovery": true,
         "serverToolFamilies": ["workspace", "attachments", "artifacts", "execution", "memory", "policy"],
         "attachments": {

@@ -18,6 +18,10 @@ describe('downloadBaseName', () => {
     expect(downloadBaseName('日本語 report')).toBe('report');
   });
 
+  it('collapses runs of dashes, including ones the title supplied itself', () => {
+    expect(downloadBaseName('¿¡Qué  --  tal!?')).toBe('que-tal');
+  });
+
   it('keeps dots, underscores and dashes', () => {
     expect(downloadBaseName('REPORT_C.md — v2')).toBe('report_c.md-v2');
   });

@@ -94,6 +94,27 @@ export const STORAGE_SHIM_JS = `(function(){
   }
 })();`;
 
+/**
+ * Message the parent sends to ask the frame to print itself.
+ *
+ * Printing is how "Exportar a PDF" works: the browser's own print dialog
+ * already renders the sheet exactly as shown and lets the reader choose paper
+ * size and margins — a server-side PDF would mean dragging LaTeX into the
+ * image for a worse result. The parent cannot call `print()` on a null-origin
+ * frame, so it asks and the frame obliges. The frame's sandbox needs
+ * `allow-modals` for `print()` to do anything at all.
+ */
+export const CANVAS_PRINT_MESSAGE = 'blazer:canvas-print';
+
+const PRINT_BRIDGE = `<script>(function(){
+  addEventListener('message', function(e){
+    if (e.source !== parent) return;
+    var d = e.data;
+    if (!d || d.type !== ${JSON.stringify(CANVAS_PRINT_MESSAGE)}) return;
+    try { window.focus(); window.print(); } catch (err) {}
+  });
+})();</script>`;
+
 const STORAGE_SHIM = `<script>${STORAGE_SHIM_JS}</script>`;
 
 const REPORTER = `<script>(function(){
@@ -128,7 +149,7 @@ const REPORTER = `<script>(function(){
 export function injectErrorReporter(html: string): string {
   if (!html) return html;
 
-  const preamble = STORAGE_SHIM + REPORTER;
+  const preamble = STORAGE_SHIM + REPORTER + PRINT_BRIDGE;
 
   const head = html.match(/<head\b[^>]*>/i);
   if (head?.index !== undefined) {

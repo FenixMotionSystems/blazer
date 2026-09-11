@@ -2,19 +2,57 @@
   import { copyFor } from '$lib/i18n';
   import type { CanvasState } from '$lib/types';
   import { activeCanvas } from '$lib/types';
+  import type { ExportFormat } from '$lib/canvasExport';
   import { app } from '$lib/stores/app.svelte';
   const copy = $derived(copyFor(app.locale));
 
-  let { canvas, onToggleView, onClose, onSelectCanvas, onDownload }: {
+  let {
+    canvas,
+    onToggleView,
+    onClose,
+    onSelectCanvas,
+    onDownload,
+    exportMenu = [],
+    exportState = 'idle',
+    exportError = null,
+    onExport,
+  }: {
     canvas: CanvasState;
     onToggleView: () => void;
     onClose: () => void;
     onSelectCanvas: (id: string) => void;
     onDownload: () => void;
+    /** Empty for artifacts whose download is a file, not a decision — an HTML
+     *  page downloads as HTML on click, with no menu in the way. */
+    exportMenu?: ExportFormat[];
+    exportState?: 'idle' | 'working' | 'copied' | 'failed';
+    exportError?: string | null;
+    onExport?: (format: ExportFormat) => void;
   } = $props();
 
   const current = $derived(activeCanvas(canvas));
   let menuOpen = $state(false);
+  let exportOpen = $state(false);
+
+  const exportLabels = $derived<Record<ExportFormat, string>>({
+    copy: copy.canvasExportCopy,
+    markdown: copy.canvasExportMarkdown,
+    word: copy.canvasExportWord,
+    pdf: copy.canvasExportPdf,
+  });
+
+  function handleDownloadClick() {
+    if (exportMenu.length === 0) {
+      onDownload();
+      return;
+    }
+    exportOpen = !exportOpen;
+  }
+
+  function pick(format: ExportFormat) {
+    exportOpen = false;
+    onExport?.(format);
+  }
   const languageLabel = $derived((current?.language || current?.type || 'html').toUpperCase());
 
   function handleTitleClick(e: MouseEvent) {
@@ -68,12 +106,39 @@
         onclick={() => canvas.viewMode !== 'preview' && onToggleView()}
       >{copy.canvasPreviewTab}</button>
     </div>
-    <button class="ch-icon-btn" onclick={onDownload} title={copy.canvasDownloadSource} disabled={!current?.content}>
-      <svg viewBox="0 0 16 16" fill="currentColor">
-        <path d="M.5 9.9a.5.5 0 0 1 .5.5v2.5a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-2.5a.5.5 0 0 1 1 0v2.5a2 2 0 0 1-2 2H2a2 2 0 0 1-2-2v-2.5a.5.5 0 0 1 .5-.5z"/>
-        <path d="M7.646 11.854a.5.5 0 0 0 .708 0l3-3a.5.5 0 0 0-.708-.708L8.5 10.293V1.5a.5.5 0 0 0-1 0v8.793L5.354 8.146a.5.5 0 1 0-.708.708l3 3z"/>
-      </svg>
-    </button>
+    <div class="ch-export">
+      <button
+        class="ch-icon-btn"
+        class:busy={exportState === 'working'}
+        class:ok={exportState === 'copied'}
+        class:bad={exportState === 'failed'}
+        onclick={handleDownloadClick}
+        title={exportError
+          ?? (exportMenu.length > 0 ? copy.canvasExportMenu : copy.canvasDownloadSource)}
+        disabled={!current?.content || exportState === 'working'}
+      >
+        {#if exportState === 'copied'}
+          <svg viewBox="0 0 16 16" fill="currentColor">
+            <path d="M13.854 3.646a.5.5 0 0 1 0 .708l-7 7a.5.5 0 0 1-.708 0l-3.5-3.5a.5.5 0 1 1 .708-.708L6.5 10.293l6.646-6.647a.5.5 0 0 1 .708 0z"/>
+          </svg>
+        {:else}
+          <svg viewBox="0 0 16 16" fill="currentColor">
+            <path d="M.5 9.9a.5.5 0 0 1 .5.5v2.5a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-2.5a.5.5 0 0 1 1 0v2.5a2 2 0 0 1-2 2H2a2 2 0 0 1-2-2v-2.5a.5.5 0 0 1 .5-.5z"/>
+            <path d="M7.646 11.854a.5.5 0 0 0 .708 0l3-3a.5.5 0 0 0-.708-.708L8.5 10.293V1.5a.5.5 0 0 0-1 0v8.793L5.354 8.146a.5.5 0 1 0-.708.708l3 3z"/>
+          </svg>
+        {/if}
+      </button>
+      {#if exportOpen && exportMenu.length > 0}
+        <!-- svelte-ignore a11y_click_events_have_key_events -->
+        <!-- svelte-ignore a11y_no_static_element_interactions -->
+        <div class="ch-export-backdrop" onclick={() => (exportOpen = false)}></div>
+        <div class="ch-export-menu">
+          {#each exportMenu as format (format)}
+            <button class="ch-export-opt" onclick={() => pick(format)}>{exportLabels[format]}</button>
+          {/each}
+        </div>
+      {/if}
+    </div>
     <button class="ch-icon-btn" onclick={onClose} title={copy.canvasClose}>
       <svg viewBox="0 0 16 16" fill="currentColor">
         <path d="M4.646 4.646a.5.5 0 0 1 .708 0L8 7.293l2.646-2.647a.5.5 0 0 1 .708.708L8.707 8l2.647 2.646a.5.5 0 0 1-.708.708L8 8.707l-2.646 2.647a.5.5 0 0 1-.708-.708L7.293 8 4.646 5.354a.5.5 0 0 1 0-.708z"/>
@@ -157,6 +222,27 @@
   }
   .ch-icon-btn:hover:not(:disabled) { background: var(--surface-2); color: var(--text); }
   .ch-icon-btn:disabled { opacity: 0.35; cursor: default; }
+  .ch-icon-btn.busy { color: var(--accent); }
+  .ch-icon-btn.ok { color: var(--green); }
+  .ch-icon-btn.bad { color: var(--red); }
+
+  .ch-export { position: relative; display: inline-flex; }
+  /* Catches the next click anywhere so the menu closes, without a document
+     listener that would fight the button's own toggle. */
+  .ch-export-backdrop { position: fixed; inset: 0; z-index: 9998; }
+  .ch-export-menu {
+    position: absolute; top: 100%; right: 0; margin-top: 6px;
+    background: var(--surface, #1e1e2e); border: 1px solid var(--border-2);
+    border-radius: var(--r-sm, 7px); padding: 4px; z-index: 9999;
+    min-width: 190px; box-shadow: 0 10px 30px rgba(0,0,0,0.45);
+    display: flex; flex-direction: column; gap: 2px;
+  }
+  .ch-export-opt {
+    padding: 7px 10px; border: none; border-radius: 5px; background: transparent;
+    color: var(--text-2); font-size: 13px; font-family: inherit; cursor: pointer;
+    text-align: left; white-space: nowrap;
+  }
+  .ch-export-opt:hover { background: var(--surface-2); color: var(--text); }
   .ch-icon-btn svg { width: 14px; height: 14px; }
 
   @media (max-width: 768px) {

@@ -94,6 +94,18 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     build-essential \
     && rm -rf /var/lib/apt/lists/*
 
+# pandoc, for exporting a report to Word. Debian bookworm ships 2.17; the
+# upstream .deb is current and is a single self-contained binary. Word export
+# is the only thing that needs it, and the docx writer is native — no LaTeX,
+# which is why this costs ~34 MB instead of ~2 GB. PDF export deliberately
+# stays in the browser's print dialog for exactly that reason.
+ARG PANDOC_VERSION=3.11
+RUN curl -fsSL -o /tmp/pandoc.deb \
+      "https://github.com/jgm/pandoc/releases/download/${PANDOC_VERSION}/pandoc-${PANDOC_VERSION}-1-amd64.deb" \
+    && dpkg -i /tmp/pandoc.deb \
+    && rm /tmp/pandoc.deb \
+    && pandoc --version | head -1
+
 WORKDIR /opt/blazer
 
 COPY --from=builder /build/target/release/blazer-server ./bin/blazer-server

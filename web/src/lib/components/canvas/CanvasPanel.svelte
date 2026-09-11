@@ -2,6 +2,8 @@
   import type { CanvasState, CanvasSnapshot } from '$lib/types';
   import { activeCanvas } from '$lib/types';
   import { downloadBaseName } from '$lib/downloadName';
+  import { exportMenuFor, requestDocx, type ExportFormat } from '$lib/canvasExport';
+  import { conn, effectiveServerUrl, serverAuthHeaders } from '$lib/stores/connection.svelte';
   import CanvasHeader from './CanvasHeader.svelte';
   import CanvasEditor from './CanvasEditor.svelte';
   import CanvasPreview from './CanvasPreview.svelte';
@@ -36,24 +38,98 @@
     return 'text/plain;charset=utf-8';
   }
 
-  function downloadSource() {
-    if (!current) return;
-    const baseName = downloadBaseName(current.title);
-    const blob = new Blob([current.content], { type: mimeFor(current) });
+  let previewRef = $state<CanvasPreview | null>(null);
+  let exportState = $state<'idle' | 'working' | 'copied' | 'failed'>('idle');
+  let exportError = $state<string | null>(null);
+
+  const exportMenu = $derived(
+    exportMenuFor({
+      type: current?.type,
+      viewMode: canvas.viewMode === 'code' ? 'code' : 'preview',
+      docxAvailable: conn.caps?.docxExport === true,
+    })
+  );
+
+  function saveBlob(blob: Blob, filename: string) {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${baseName}.${extensionFor(current)}`;
+    a.download = filename;
     a.click();
     URL.revokeObjectURL(url);
+  }
+
+  function downloadSource() {
+    if (!current) return;
+    saveBlob(
+      new Blob([current.content], { type: mimeFor(current) }),
+      `${downloadBaseName(current.title)}.${extensionFor(current)}`
+    );
+  }
+
+  /** Flash a transient state on the button and always return to idle, so a
+   *  failure cannot leave the menu stuck saying "Preparando…". */
+  function flash(next: 'copied' | 'failed', message?: string) {
+    exportState = next;
+    exportError = message ?? null;
+    setTimeout(() => {
+      exportState = 'idle';
+      exportError = null;
+    }, next === 'failed' ? 4000 : 1500);
+  }
+
+  async function runExport(format: ExportFormat) {
+    if (!current) return;
+    if (format === 'markdown') {
+      downloadSource();
+      return;
+    }
+    if (format === 'pdf') {
+      previewRef?.printPreview();
+      return;
+    }
+    if (format === 'copy') {
+      try {
+        await navigator.clipboard.writeText(current.content);
+        flash('copied');
+      } catch (e) {
+        flash('failed', (e as Error).message);
+      }
+      return;
+    }
+    // Word — the only format that needs the server.
+    exportState = 'working';
+    try {
+      const blob = await requestDocx(
+        current.content,
+        current.title,
+        effectiveServerUrl(),
+        fetch,
+        serverAuthHeaders()
+      );
+      saveBlob(blob, `${downloadBaseName(current.title, 'informe')}.docx`);
+      exportState = 'idle';
+    } catch (e) {
+      flash('failed', (e as Error).message);
+    }
   }
 </script>
 
 <div class="canvas-panel">
-  <CanvasHeader {canvas} {onToggleView} {onClose} {onSelectCanvas} onDownload={downloadSource} />
+  <CanvasHeader
+    {canvas}
+    {onToggleView}
+    {onClose}
+    {onSelectCanvas}
+    onDownload={downloadSource}
+    {exportMenu}
+    {exportState}
+    {exportError}
+    onExport={runExport}
+  />
   <div class="canvas-body">
     {#if canvas.viewMode === 'preview'}
-      <CanvasPreview content={current?.content ?? ''} type={current?.type ?? 'html'} language={current?.language} {isStreaming} />
+      <CanvasPreview bind:this={previewRef} content={current?.content ?? ''} type={current?.type ?? 'html'} language={current?.language} {isStreaming} />
     {:else}
       <CanvasEditor snapshot={current} {isStreaming} onEdited={onCanvasEdited} />
     {/if}

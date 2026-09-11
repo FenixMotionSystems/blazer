@@ -1,3 +1,10 @@
+// `serde_json::json!` expands one level of macro recursion per key, and the
+// capabilities payload in backend_handlers.rs has enough keys to exhaust the
+// 128 default — adding a single field to it is what tripped this. Raising the
+// limit here beats splitting that object into pieces nobody would keep
+// together.
+#![recursion_limit = "256"]
+
 // mimalloc returns freed memory to the OS (glibc retains it), keeping the server's
 // RSS tracking live usage instead of ballooning under tool-call load.
 #[global_allocator]
@@ -1261,6 +1268,10 @@ async fn main() -> Result<()> {
         .route("/api/sessions", get(list_sessions_handler))
         .route("/api/sessions/{id}", delete(delete_session_handler))
         .route("/api/sessions/{id}/export", get(export_session_handler))
+        .route(
+            "/api/export/docx",
+            post(crate::doc_convert::export::docx_export_handler),
+        )
         .route("/api/sessions/{id}/rename", post(rename_session_handler))
         .route(
             "/api/sessions/import",

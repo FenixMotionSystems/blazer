@@ -9,6 +9,7 @@ export interface ServerCapabilities {
   vision:      boolean;   // image/audio analysis
   webSearch:   boolean;   // server-side web search
   oracleCall:  boolean;   // cloud escalation
+  docxExport?: boolean;   // server has pandoc, so Word export works
   agentModel:  string;
   providerId?: string;
   providerLabel?: string;

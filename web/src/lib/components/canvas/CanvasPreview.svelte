@@ -4,7 +4,11 @@
   import { onMount } from 'svelte';
   import type { CanvasType } from '$lib/types';
   import { renderMarkdown } from '$lib/markdown';
-  import { injectErrorReporter, parseCanvasErrorReport } from '$lib/canvasErrorReporter';
+  import {
+    CANVAS_PRINT_MESSAGE,
+    injectErrorReporter,
+    parseCanvasErrorReport,
+  } from '$lib/canvasErrorReporter';
   const copy = $derived(copyFor(app.locale));
 
   let {
@@ -47,6 +51,15 @@
       error = null;
     }, 200);
   });
+
+  /** Ask the frame to print itself — the PDF export path.
+   *
+   *  The parent cannot reach into a null-origin frame, so it posts and the
+   *  injected bridge calls `print()` there (see canvasErrorReporter.ts). The
+   *  panel above calls this through `bind:this`. */
+  export function printPreview(): void {
+    iframeEl?.contentWindow?.postMessage({ type: CANVAS_PRINT_MESSAGE }, '*');
+  }
 
   function updateIframe() {
     if (!iframeEl) return;
@@ -151,6 +164,29 @@ a:hover{text-decoration:underline}
 ul,ol{padding-left:24px;margin:4px 0}
 li{margin:4px 0;line-height:1.6}
 @media(max-width:640px){.page{width:100%;min-height:100vh;margin:0;border:0;padding:28px}}
+/* Print — this is what "Exportar a PDF" produces.
+   Browsers drop background colours when printing but keep text colour, so the
+   dark palette would send #e4e4ed text onto white paper: a blank-looking page.
+   Print always goes to ink on paper, whatever the screen is showing. */
+@media print{
+  body{background:#fff;color:#111}
+  .page{width:auto;min-height:0;margin:0;padding:0;border:0;box-shadow:none;background:#fff}
+  h1,h2,h3{color:#000}
+  h1,h2,h3,table,pre,blockquote{break-inside:avoid;page-break-inside:avoid}
+  h1,h2,h3{break-after:avoid;page-break-after:avoid}
+  a{color:#1a0dab}
+  code{background:#f1f5f9;color:#0f172a}
+  pre,pre code{background:#f8fafc;color:#0f172a}
+  pre{border-color:#cbd5e1}
+  .pre-lang{background:#e2e8f0;color:#475569;border-color:#cbd5e1}
+  .code-copy{display:none}
+  .table-wrap{border-color:#94a3b8;overflow:visible}
+  th{background:#f1f5f9;color:#111}
+  th,td{border-color:#94a3b8}
+  tr:nth-child(even){background:#fff}
+  blockquote{color:#334155}
+  .md-hr{border-top-color:#cbd5e1}
+}
 </style></head><body><main class="page">${body}</main></body></html>`;
   }
 
@@ -214,7 +250,7 @@ li{margin:4px 0;line-height:1.6}
     <iframe
       bind:this={iframeEl}
       class="canvas-iframe"
-      sandbox="allow-scripts"
+      sandbox="allow-scripts allow-modals"
       title={copy.canvasPreviewFrame}
       onload={onIframeLoad}
     ></iframe>
