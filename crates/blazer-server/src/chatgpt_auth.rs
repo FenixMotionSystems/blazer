@@ -185,6 +185,60 @@ pub async fn unlink_handler(State(state): State<Arc<AppState>>) -> impl IntoResp
 ///
 /// Detached on purpose — see the module docs: the client's connection is not
 /// what keeps a login alive.
+/// Make the freshly linked account selectable as a provider.
+///
+/// Storing the token is not the whole job. Until this ran, linking from the web
+/// reported success and left nothing to choose: the credential sat in
+/// `auth.json` while `providers.json` had no `chatgpt` entry, so no route could
+/// ever resolve to it. Linking an account IS adding a provider — the only thing
+/// that differs is how it proves who it is.
+///
+/// The endpoint and wire format are not passed here: `to_provider_config_for`
+/// overwrites both for this id, because they are first-party facts rather than
+/// settings. Registering it is what puts the id on the map.
+async fn register_subscription_provider(state: &Arc<AppState>) {
+    if state
+        .backend
+        .provider_handle_for("chatgpt", None)
+        .await
+        .is_ok()
+    {
+        // Already registered — a re-link of the same account. The token just
+        // changed underneath it, and `ensure_chatgpt_credential_fresh` picks
+        // that up on the next turn.
+        return;
+    }
+
+    let request = crate::backend::AddProviderRequest {
+        id: "chatgpt".into(),
+        label: Some("ChatGPT (suscripción)".into()),
+        provider: Some("responses".into()),
+        source: None,
+        base_url: Some(oauth::SUBSCRIPTION_ENDPOINT.to_string()),
+        model_name: Some(oauth::DEFAULT_SUBSCRIPTION_MODEL.to_string()),
+        // Neither: the credential is an OAuth token resolved from the store per
+        // request. A key or an env var written here would be a second, staler
+        // source for the same secret.
+        api_key: None,
+        api_key_env: None,
+        vision_supported: None,
+    };
+
+    match state.backend.add_provider(request).await {
+        Ok(_) => tracing::info!(
+            target: "blazer::auth",
+            "ChatGPT subscription registered as a provider"
+        ),
+        // The account is linked either way; say what is missing rather than
+        // failing the login that already succeeded.
+        Err(error) => tracing::error!(
+            target: "blazer::auth",
+            %error,
+            "ChatGPT linked but the provider could not be registered — add it by hand"
+        ),
+    }
+}
+
 fn spawn_poller(state: Arc<AppState>, pending: PendingLogin) {
     tokio::spawn(async move {
         let http = reqwest::Client::new();
@@ -236,6 +290,7 @@ fn spawn_poller(state: Arc<AppState>, pending: PendingLogin) {
                             "ChatGPT linked but the credential could not be saved"
                         ),
                     }
+                    register_subscription_provider(&state).await;
                     *state.chatgpt_login.write().await = None;
                     return;
                 }

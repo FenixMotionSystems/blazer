@@ -641,6 +641,42 @@ impl LlmConfig {
             })
             .collect();
         let extra_body = lowered.body.map(serde_json::Value::Object);
+        // The ChatGPT subscription is an account, not a provider with a base
+        // URL: the endpoint is first-party and fixed, the credential is an
+        // OAuth token from the store, and it needs an account header beside the
+        // bearer. Overwriting rather than defaulting is deliberate — whatever
+        // `providers.json` holds for this id is either stale or a guess, and a
+        // subscription request must not inherit it.
+        //
+        // Reads the store, never refreshes: renewal is async and belongs to
+        // `ensure_chatgpt_credential_fresh`, which writes the new token back
+        // here for this function to find.
+        if provider_id == "chatgpt" {
+            let stored = blazer_common::auth::AuthStore::load().ok().and_then(|store| {
+                store
+                    .get_oauth_token("server", "chatgpt")
+                    .and_then(blazer_common::chatgpt_oauth::StoredTokens::from_credential)
+            });
+            if let Some(tokens) = stored {
+                return blazer_common::llm::ProviderConfig {
+                    provider: blazer_common::llm::ProviderKind::OpenAiResponses,
+                    base_url: blazer_common::chatgpt_oauth::SUBSCRIPTION_ENDPOINT.to_string(),
+                    extra_headers: tokens.extra_headers(),
+                    api_key: Some(tokens.access_token),
+                    model_name: self.api_model_name(provider_id),
+                    temperature: self.temperature,
+                    max_tokens: self.max_output_tokens_for_active_model(),
+                    top_p: self.top_p,
+                    stop_sequences: self.stop_sequences.clone(),
+                    reasoning_effort: self.reasoning_effort_for_active_model(),
+                    vision_supported: self.vision_supported_for_active_model(),
+                    tool_mode: Some(self.tool_mode_for_active_model()),
+                    preserve_reasoning: self.preserve_reasoning.unwrap_or(true),
+                    extra_body,
+                };
+            }
+        }
+
         blazer_common::llm::ProviderConfig {
             provider: blazer_common::llm::ProviderKind::from_str(&self.provider),
             base_url,
@@ -2146,6 +2182,104 @@ apiKey = "sk-from-options"
         let cfg: LlmConfig = toml::from_str(PROVIDER_TOML).unwrap();
         let resolved = cfg.to_provider_config_for("main");
         assert_eq!(resolved.base_url, "http://localhost:8081");
+    }
+
+    /// Point the auth store at a scratch file holding one ChatGPT account.
+    ///
+    /// Takes the crate-wide env lock and an `EnvOverride` that restores the
+    /// variable on drop, both from `backend::tests`. Not a local pair: the
+    /// backend's own tests redirect the same store through `BLAZER_AUTH_FILE`,
+    /// and `default_auth_store_path` reads `CODEX_AUTH_FILE` first — so a
+    /// second lock would be no lock, and forgetting the restore would point
+    /// every later test at this scratch file.
+    fn scratch_chatgpt_store(
+        name: &str,
+        account_id: Option<&str>,
+    ) -> (
+        crate::backend::tests::EnvOverride,
+        std::sync::MutexGuard<'static, ()>,
+    ) {
+        let guard = crate::backend::tests::env_lock()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let path = std::env::temp_dir().join(format!(
+            "blazer-cfg-auth-{}-{}-{name}.json",
+            std::process::id(),
+// Removed from this history: it came from another project and was rewritten later.
+        ));
+        let _ = std::fs::remove_file(&path);
+        let override_guard = crate::backend::tests::EnvOverride::set("CODEX_AUTH_FILE", &path);
+        let mut store = blazer_common::auth::AuthStore::default();
+        store.set_oauth_token(
+            "server",
+            "chatgpt",
+            blazer_common::chatgpt_oauth::StoredTokens {
+                access_token: "at-subscription".into(),
+                refresh_token: Some("rt".into()),
+                expires_at: Some(9_000_000_000),
+                account_id: account_id.map(ToOwned::to_owned),
+            }
+            .to_credential(),
+        );
+        store.save().unwrap();
+        (override_guard, guard)
+    }
+
+    #[test]
+    fn the_chatgpt_id_overwrites_whatever_the_config_file_holds() {
+        // A subscription is an account, not a provider with a base URL. What
+        // `providers.json` carries for this id is stale or a guess, and a
+        // request on a subscription must not inherit it.
+        let (_env, _guard) = scratch_chatgpt_store("cfg-chatgpt", Some("acct-xyz"));
+        let cfg: LlmConfig = toml::from_str(&format!(
+            r#"
+{PROVIDER_TOML}
+provider = "openai_compat"
+model_name = "gpt-5"
+"#
+        ))
+        .unwrap();
+
+        let resolved = cfg.to_provider_config_for("chatgpt");
+
+        assert_eq!(
+            resolved.provider,
+            blazer_common::llm::ProviderKind::OpenAiResponses,
+            "the subscription only answers on /responses"
+        );
+        assert_eq!(
+            resolved.base_url,
+            blazer_common::chatgpt_oauth::SUBSCRIPTION_ENDPOINT,
+            "not the localhost:8081 the file says"
+        );
+        assert_eq!(resolved.api_key.as_deref(), Some("at-subscription"));
+        assert_eq!(
+            resolved.extra_headers,
+            vec![(
+                blazer_common::chatgpt_oauth::ACCOUNT_HEADER.to_string(),
+                "acct-xyz".to_string()
+            )],
+            "the bearer alone looks valid and gets rejected"
+        );
+    }
+
+    #[test]
+    fn another_provider_id_is_untouched_by_the_chatgpt_arm() {
+        // The override keys off the id alone, so a linked account must not
+        // rewrite every other provider on the box.
+        let (_env, _guard) = scratch_chatgpt_store("cfg-other", None);
+        let cfg: LlmConfig = toml::from_str(&format!(
+            r#"
+{PROVIDER_TOML}
+provider = "openai_compat"
+"#
+        ))
+        .unwrap();
+
+        let resolved = cfg.to_provider_config_for("main");
+
+        assert_eq!(resolved.base_url, "http://localhost:8081");
+        assert_ne!(resolved.api_key.as_deref(), Some("at-subscription"));
     }
 
     #[test]

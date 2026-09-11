@@ -534,7 +534,62 @@ impl BackendManager {
         }
     }
 
+    /// Renew the ChatGPT subscription token and rebuild its client if it moved.
+    ///
+    /// Necessary because the credential is baked into the client when the
+    /// client is created, and this one expires in about an hour. Refreshing the
+    /// store alone would leave every handle holding a dead bearer until the
+    /// next restart — the provider would work for an hour after each deploy and
+    /// then 401 with no obvious cause.
+    ///
+    /// A no-op unless a `chatgpt` provider is registered, so servers that never
+    /// linked an account pay one map lookup.
+    async fn ensure_chatgpt_credential_fresh(&self) {
+        if !self.providers.read().await.contains_key("chatgpt") {
+            return;
+        }
+
+        let now = chrono::Utc::now().timestamp();
+        let http = reqwest::Client::new();
+        let credential =
+            match blazer_common::chatgpt_oauth::subscription_credential(&http, "server", now).await
+            {
+                Ok(Some(credential)) => credential,
+                // No account linked, or the refresh failed. Either way the
+                // existing config is what we have; the request goes out on it
+                // and the provider's own error is more informative than
+                // anything invented here.
+                Ok(None) => return,
+                Err(error) => {
+                    tracing::warn!("chatgpt: could not refresh the subscription token: {error}");
+                    return;
+                }
+            };
+
+        // Rebuild only when the token actually moved. `subscription_credential`
+        // returns the stored one untouched on the common path, and rebuilding a
+        // client per turn would throw away connection reuse for nothing.
+        {
+            let providers = self.providers.read().await;
+            let unchanged = providers
+                .get("chatgpt")
+                .and_then(|runtime| runtime.config.api_key.as_deref())
+                == Some(credential.access_token.as_str());
+            if unchanged {
+                return;
+            }
+        }
+
+        let mut providers = self.providers.write().await;
+        let Some(runtime) = providers.get_mut("chatgpt") else {
+            return;
+        };
+        runtime.config.api_key = Some(credential.access_token);
+        runtime.client = create_provider(runtime.config.to_provider_config_for("chatgpt"));
+    }
+
     pub async fn route_handles(&self) -> Result<BackendRouteHandles> {
+        self.ensure_chatgpt_credential_fresh().await;
         let active_id = self.active_provider_id.read().await.clone();
         let configured_fim_provider_id = self.fim_provider_id.read().await.clone();
         let configured_vision_provider_id = self.vision_provider_id.read().await.clone();
@@ -604,6 +659,7 @@ impl BackendManager {
         provider_id: &str,
         model_override: Option<&str>,
     ) -> Result<BackendProviderHandle> {
+        self.ensure_chatgpt_credential_fresh().await;
         let mut handle = {
             let providers = self.providers.read().await;
             Self::provider_handle_from_map(&providers, provider_id)?
@@ -653,6 +709,7 @@ impl BackendManager {
         if model.is_empty() {
             return Err(anyhow!("model name is empty"));
         }
+        self.ensure_chatgpt_credential_fresh().await;
         let active_id = self.active_provider_id.read().await.clone();
         let providers = self.providers.read().await;
 
@@ -1831,7 +1888,7 @@ fn dedupe_models(models: Vec<String>) -> Vec<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     // Serializes the env-var mutation below so parallel tests don't race on
@@ -1842,18 +1899,29 @@ mod tests {
     use std::sync::{Mutex, OnceLock};
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    fn env_lock() -> &'static Mutex<()> {
+    /// One lock for the crate, not for this module.
+    ///
+    /// `pub(crate)` because `config::tests` redirects the SAME auth store —
+    /// `default_auth_store_path` reads `CODEX_AUTH_FILE` before
+    /// `BLAZER_AUTH_FILE`, so a second lock over a second variable would leave
+    /// two sets of tests racing over one resolved path.
+    pub(crate) fn env_lock() -> &'static Mutex<()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| Mutex::new(()))
     }
 
-    struct EnvOverride {
+    /// Sets an env var and puts back whatever was there on drop.
+    ///
+    /// The restore is the point: a test that leaves `CODEX_AUTH_FILE` pointing
+    /// at its own scratch file silently redirects every later test in the same
+    /// process, including ones that set a different variable entirely.
+    pub(crate) struct EnvOverride {
         name: &'static str,
         previous: Option<OsString>,
     }
 
     impl EnvOverride {
-        fn set(name: &'static str, value: &std::path::Path) -> Self {
+        pub(crate) fn set(name: &'static str, value: &std::path::Path) -> Self {
             let previous = std::env::var_os(name);
             // SAFETY: backend tests serialize access to process environment.
             unsafe {
