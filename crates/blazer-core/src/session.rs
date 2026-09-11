@@ -731,6 +731,51 @@ fn write_index_atomic(index_path: &Path, entries: &[SessionIndexEntry]) -> anyho
     Ok(())
 }
 
+/// Delete one session: its directory and its index entry.
+///
+/// Both halves matter and neither is enough alone. Removing only the directory
+/// leaves a ghost in the picker that fails to load; removing only the index
+/// entry hides a session that still occupies disk and reappears the moment the
+/// index is rebuilt. Returns whether anything was actually removed, so a caller
+/// can tell "deleted" from "was not there" instead of reporting success either
+/// way.
+///
+/// The id is validated before it is joined onto a path: it reaches here from a
+/// picker whose entries come off disk, and `../..` must never let a delete walk
+/// out of the sessions directory.
+pub fn delete_session_in_dir(
+    base_dir: impl AsRef<Path>,
+    session_id: &str,
+) -> anyhow::Result<bool> {
+    if !is_safe_session_id(session_id) {
+        anyhow::bail!("unsafe session id: {session_id}");
+    }
+    let base_dir = base_dir.as_ref();
+    let dir = session_dir(base_dir, session_id);
+
+    let mut removed = false;
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir)
+            .map_err(|e| anyhow::anyhow!("removing session dir {}: {e}", dir.display()))?;
+        removed = true;
+    }
+
+    let index_path = base_dir.join("index.json");
+    if index_path.exists() {
+        let data = std::fs::read_to_string(&index_path).unwrap_or_default();
+        let mut entries: Vec<SessionIndexEntry> =
+            serde_json::from_str(&data).unwrap_or_default();
+        let before = entries.len();
+        entries.retain(|entry| entry.id != session_id);
+        if entries.len() != before {
+            write_index_atomic(&index_path, &entries)?;
+            removed = true;
+        }
+    }
+
+    Ok(removed)
+}
+
 pub fn update_session_index_in_dir(
     base_dir: impl AsRef<Path>,
     session_id: &str,
@@ -3140,5 +3185,114 @@ mod message_kind_tests {
             .find(|message| matches!(message.role, MessageRole::User))
             .expect("the user message must survive the load");
         assert!(user.kind.is_none());
+    }
+
+}
+
+#[cfg(test)]
+mod delete_session_tests {
+    use super::*;
+
+    fn make_session(base: &Path, id: &str) {
+        let dir = session_dir(base, id);
+        std::fs::create_dir_all(dir.join("state")).unwrap();
+        std::fs::write(dir.join("conversation.jsonl"), "{}\n").unwrap();
+    }
+
+    fn index_ids(base: &Path) -> Vec<String> {
+        load_session_index_in_dir(base)
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect()
+    }
+
+    #[test]
+    fn removes_both_the_directory_and_the_index_entry() {
+        // Either half alone leaves the user worse off: a directory with no
+        // index entry is invisible but still on disk, and an index entry with
+        // no directory is a picker row that fails to open.
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        make_session(base, "aaaaaaaa-0000-0000-0000-000000000001");
+        make_session(base, "bbbbbbbb-0000-0000-0000-000000000002");
+        update_session_index_in_dir(
+            base,
+            "aaaaaaaa-0000-0000-0000-000000000001",
+            None,
+            Some("uno"),
+            None,
+            None,
+        )
+        .unwrap();
+        update_session_index_in_dir(
+            base,
+            "bbbbbbbb-0000-0000-0000-000000000002",
+            None,
+            Some("dos"),
+            None,
+            None,
+        )
+        .unwrap();
+
+        let removed =
+            delete_session_in_dir(base, "aaaaaaaa-0000-0000-0000-000000000001").unwrap();
+
+        assert!(removed);
+        assert!(!session_dir(base, "aaaaaaaa-0000-0000-0000-000000000001").exists());
+        assert_eq!(
+            index_ids(base),
+            vec!["bbbbbbbb-0000-0000-0000-000000000002".to_string()],
+            "the sibling must survive untouched"
+        );
+        assert!(
+            session_dir(base, "bbbbbbbb-0000-0000-0000-000000000002").exists(),
+            "deleting one session must not touch another"
+        );
+    }
+
+    #[test]
+    fn deleting_an_unknown_session_reports_that_nothing_happened() {
+        // "false" rather than an error: nothing is wrong, there was simply
+        // nothing there — and the caller must not claim it deleted something.
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(!delete_session_in_dir(
+            tmp.path(),
+            "cccccccc-0000-0000-0000-000000000003"
+        )
+        .unwrap());
+    }
+
+    #[test]
+    fn an_orphaned_index_entry_can_still_be_cleared() {
+        // The picker lists the index, so an entry whose directory is already
+        // gone is exactly the row a user most wants to delete.
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path();
+        update_session_index_in_dir(
+            base,
+            "dddddddd-0000-0000-0000-000000000004",
+            None,
+            Some("huerfana"),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(delete_session_in_dir(base, "dddddddd-0000-0000-0000-000000000004").unwrap());
+        assert!(index_ids(base).is_empty());
+    }
+
+    #[test]
+    fn a_traversing_id_is_refused_before_it_touches_the_filesystem() {
+        let tmp = tempfile::tempdir().unwrap();
+        let victim = tmp.path().join("keepme");
+        std::fs::create_dir_all(&victim).unwrap();
+        for id in ["../keepme", "..", "a/b", ""] {
+            assert!(
+                delete_session_in_dir(tmp.path(), id).is_err(),
+                "{id:?} must be refused"
+            );
+        }
+        assert!(victim.exists(), "nothing outside the sessions dir may be removed");
     }
 }

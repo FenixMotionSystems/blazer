@@ -1055,6 +1055,7 @@ pub fn help_entries() -> Vec<HelpEntry> {
         HelpEntry { category: HelpCategory::Modo, title_key: "help-mode-plan-title", summary_key: "help-mode-plan-summary", detail_key: "help-mode-plan-detail" },
         // Shortcuts
         HelpEntry { category: HelpCategory::Atajo, title_key: "help-key-enter-title", summary_key: "help-key-enter-summary", detail_key: "help-key-enter-detail" },
+        HelpEntry { category: HelpCategory::Atajo, title_key: "help-key-ctrl-d-title", summary_key: "help-key-ctrl-d-summary", detail_key: "help-key-ctrl-d-detail" },
         HelpEntry { category: HelpCategory::Atajo, title_key: "help-key-shift-enter-title", summary_key: "help-key-shift-enter-summary", detail_key: "help-key-shift-enter-detail" },
         HelpEntry { category: HelpCategory::Atajo, title_key: "help-key-ctrl-enter-title", summary_key: "help-key-ctrl-enter-summary", detail_key: "help-key-ctrl-enter-detail" },
         HelpEntry { category: HelpCategory::Atajo, title_key: "help-key-ctrl-shift-enter-title", summary_key: "help-key-ctrl-shift-enter-summary", detail_key: "help-key-ctrl-shift-enter-detail" },
@@ -1134,6 +1135,33 @@ pub struct SessionPickerModal {
     pub regex_error: Option<String>,
     pub selected: usize,
     pub scroll: usize,
+    /// Session id armed by a first Ctrl+D; a second one on the SAME row
+    /// deletes it. Two presses rather than a yes/no dialog because the list is
+    /// a filter box — every letter types into it, so a `y` prompt would have
+    /// to steal a key the user is mid-search with. Storing the id, not the
+    /// index, means arrow keys or a new filter disarm it by simply no longer
+    /// matching: you cannot arm one row and delete another.
+    pub pending_delete: Option<String>,
+}
+
+impl SessionPickerModal {
+    /// The entry under the cursor, if the filter left anything to point at.
+    pub fn highlighted(&self) -> Option<&SessionIndexEntry> {
+        let idx = *self.filtered_indices.get(self.selected)?;
+        self.entries.get(idx)
+    }
+
+    /// Ctrl+D. Arms the highlighted row, or returns its id when that row was
+    /// already armed.
+    pub fn press_delete(&mut self) -> Option<String> {
+        let id = self.highlighted()?.id.clone();
+        if self.pending_delete.as_deref() == Some(id.as_str()) {
+            self.pending_delete = None;
+            return Some(id);
+        }
+        self.pending_delete = Some(id);
+        None
+    }
 }
 
 #[derive(Clone)]
@@ -2417,6 +2445,11 @@ pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) 
         .map(|(i, &idx)| {
             let entry = &modal.entries[idx];
             let is_selected = i == modal.selected;
+            // Armed by a first Ctrl+D. The row turns danger-coloured and its
+            // status glyph becomes a cross, so "one more press deletes this"
+            // is visible on the row itself and not only in a message that
+            // scrolls away.
+            let is_armed = modal.pending_delete.as_deref() == Some(entry.id.as_str());
 
             let title_style = if is_selected {
                 Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
@@ -2450,7 +2483,12 @@ pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) 
             // In-progress → animated rotating circle (accent); finished → a
             // clear static green ✓ so the two states are unmistakable.
             let is_running = running_ids.contains(&entry.id);
-            let marker = if is_running {
+            let marker = if is_armed {
+                // Single-width on purpose: a 🗑 emoji renders two cells wide in
+                // most terminals and would shunt every armed row one column
+                // out of line with its neighbours.
+                "✗ ".to_string()
+            } else if is_running {
                 format!("{} ", spinner)
             } else {
                 "✓ ".to_string()
@@ -2479,7 +2517,9 @@ pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) 
                     preview_style,
                 )]),
             ])
-            .style(if is_selected {
+            .style(if is_armed {
+                Style::default().bg(theme.error).fg(theme.bg)
+            } else if is_selected {
                 Style::default().bg(theme.primary).fg(theme.bg)
             } else {
                 Style::default()

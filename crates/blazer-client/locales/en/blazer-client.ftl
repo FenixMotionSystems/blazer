@@ -72,6 +72,11 @@ tool-processing = Processing…
 # Session picker
 # ==============================================================================
 session-picker-title = Sessions
+session-delete-arm = Ctrl+D again to delete «{ $title }». Any other key cancels.
+session-deleted = Session deleted: { $title }
+session-delete-failed = Could not delete the session: { $error }
+session-delete-active = You cannot delete the session you are in. Switch to another first.
+session-delete-nothing = No session is selected.
 no-saved-sessions = No saved sessions. Use /new to create one.
 no-title = Untitled
 session-loaded = Session loaded: { $title }
@@ -891,6 +896,13 @@ help-mode-plan-detail = The agent can only read files and plan. No modifications
 
 # Shortcuts
 help-key-enter-title = Enter
+help-key-ctrl-d-title = Ctrl+D
+help-key-ctrl-d-summary = In the session picker: delete the highlighted session.
+help-key-ctrl-d-detail =
+    Inside /sessions, Ctrl+D arms the highlighted session and a second Ctrl+D
+    on that same row deletes it: its folder and its index entry both go.
+    Moving row or typing in the filter cancels. The session you are in cannot
+    be deleted; switch to another first.
 help-key-enter-summary = Send the current input.
 help-key-enter-detail = Submits the current input text to the agent. If a modal is open, confirms the selection.
 

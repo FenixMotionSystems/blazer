@@ -67,6 +67,7 @@ impl App {
                     regex_error: None,
                     selected,
                     scroll: 0,
+                    pending_delete: None,
                 }));
                 self.modal_scroll = 0;
                 String::new()
@@ -77,6 +78,69 @@ impl App {
                 &[("error", &error)],
             )
             .to_string(),
+        }
+    }
+
+    /// Ctrl+D in the session picker: arm, then delete.
+    ///
+    /// Returns the message to show. Refuses the session currently open —
+    /// deleting the transcript being written into is a different, messier
+    /// operation than "remove an old chat", and quietly doing it would leave
+    /// the running agent writing to a file that no longer has a home.
+    pub(super) fn session_picker_delete(&mut self) -> Option<String> {
+        let active_id = self
+            .active_session()
+            .and_then(|session| session.session.as_ref())
+            .map(|session| session.id.clone());
+
+        let Some(AppModal::SessionPicker(modal)) = self.modal.as_mut() else {
+            return None;
+        };
+        let Some(highlighted) = modal.highlighted().map(|entry| entry.id.clone()) else {
+            return Some(i18n::t_simple(&self.lang, "session-delete-nothing").to_string());
+        };
+        if active_id.as_deref() == Some(highlighted.as_str()) {
+            modal.pending_delete = None;
+            return Some(i18n::t_simple(&self.lang, "session-delete-active").to_string());
+        }
+
+        let Some(id) = modal.press_delete() else {
+            let title = modal
+                .highlighted()
+                .and_then(|entry| entry.title.clone())
+                .unwrap_or_else(|| highlighted.clone());
+            return Some(
+                i18n::t(&self.lang, "session-delete-arm", &[("title", &title)]).to_string(),
+            );
+        };
+
+        let title = modal
+            .entries
+            .iter()
+            .find(|entry| entry.id == id)
+            .and_then(|entry| entry.title.clone())
+            .unwrap_or_else(|| id.clone());
+        let sessions_dir = Self::local_sessions_dir();
+        match blazer_core::delete_session_in_dir(&sessions_dir, &id) {
+            Ok(_) => {
+                // Rebuild from disk rather than patching the in-memory list:
+                // the index is the source of truth and a stale row here is the
+                // exact ghost this feature exists to remove.
+                if let Some(AppModal::SessionPicker(modal)) = self.modal.as_mut() {
+                    modal.entries.retain(|entry| entry.id != id);
+                    modal.selected = modal.selected.min(modal.entries.len().saturating_sub(1));
+                    Self::refilter_session_picker(modal);
+                }
+                Some(i18n::t(&self.lang, "session-deleted", &[("title", &title)]).to_string())
+            }
+            Err(error) => Some(
+                i18n::t(
+                    &self.lang,
+                    "session-delete-failed",
+                    &[("error", &error.to_string())],
+                )
+                .to_string(),
+            ),
         }
     }
 
@@ -142,6 +206,10 @@ impl App {
             modal.filter.pop();
         }
 
+        // Typing is not confirming: changing the filter cancels a pending
+        // delete, so the row under the cursor after a search is never one
+        // press from being removed.
+        modal.pending_delete = None;
         Self::refilter_session_picker(modal);
         true
     }
@@ -170,6 +238,11 @@ impl App {
         let len = modal.filtered_indices.len() as isize;
         let current = modal.selected as isize;
         modal.selected = (current + delta).clamp(0, len - 1) as usize;
+        // Moving off a row disarms it. Matching by id already prevents arming
+        // one row and deleting another, but leaving the arm set means walking
+        // away and coming back would delete on a SINGLE press — the opposite
+        // of what two presses are for.
+        modal.pending_delete = None;
         true
     }
 
@@ -308,5 +381,78 @@ impl App {
         };
         let idx = *modal.filtered_indices.get(modal.selected)?;
         modal.entries.get(idx).cloned()
+    }
+
+}
+
+#[cfg(test)]
+mod delete_arming_tests {
+    use crate::tui::modals::SessionPickerModal;
+    use blazer_core::SessionIndexEntry;
+
+    fn entry(id: &str) -> SessionIndexEntry {
+        SessionIndexEntry {
+            id: id.to_string(),
+            title: Some(format!("titulo {id}")),
+            preview: None,
+            project_dir: None,
+            agent_slug: None,
+            parent_session_id: None,
+            created_at: String::new(),
+            last_updated: String::new(),
+        }
+    }
+
+    fn modal(ids: &[&str]) -> SessionPickerModal {
+        let entries: Vec<_> = ids.iter().map(|id| entry(id)).collect();
+        SessionPickerModal {
+            title: String::new(),
+            subtitle: String::new(),
+            filtered_indices: (0..entries.len()).collect(),
+            entries,
+            filter: String::new(),
+            regex_error: None,
+            selected: 0,
+            scroll: 0,
+            pending_delete: None,
+        }
+    }
+
+    #[test]
+    fn the_first_press_arms_and_the_second_deletes() {
+        let mut m = modal(&["a", "b"]);
+        assert_eq!(m.press_delete(), None, "one press must never delete");
+        assert_eq!(m.pending_delete.as_deref(), Some("a"));
+        assert_eq!(m.press_delete().as_deref(), Some("a"));
+        assert_eq!(m.pending_delete, None, "the arm is spent once it fires");
+    }
+
+    #[test]
+    fn arming_one_row_cannot_delete_another() {
+        // The arm stores an id, not an index, so a press on a different row
+        // re-arms rather than firing at whatever happens to be highlighted.
+        let mut m = modal(&["a", "b"]);
+        m.press_delete();
+        m.selected = 1;
+        assert_eq!(m.press_delete(), None, "must re-arm, not delete b");
+        assert_eq!(m.pending_delete.as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn an_empty_list_has_nothing_to_arm() {
+        let mut m = modal(&[]);
+        assert_eq!(m.press_delete(), None);
+        assert_eq!(m.pending_delete, None);
+        assert!(m.highlighted().is_none());
+    }
+
+    #[test]
+    fn the_highlight_follows_the_filter_not_the_raw_list() {
+        let mut m = modal(&["a", "b", "c"]);
+        m.filtered_indices = vec![2];
+        m.selected = 0;
+        assert_eq!(m.highlighted().map(|e| e.id.as_str()), Some("c"));
+        m.press_delete();
+        assert_eq!(m.pending_delete.as_deref(), Some("c"));
     }
 }

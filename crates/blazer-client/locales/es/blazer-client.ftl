@@ -72,6 +72,11 @@ tool-processing = Procesando…
 # Session picker
 # ==============================================================================
 session-picker-title = Sesiones
+session-delete-arm = Ctrl+D otra vez para borrar «{ $title }». Cualquier otra tecla cancela.
+session-deleted = Sesion borrada: { $title }
+session-delete-failed = No se pudo borrar la sesion: { $error }
+session-delete-active = No puedes borrar la sesion abierta. Cambia a otra primero.
+session-delete-nothing = No hay ninguna sesion seleccionada.
 no-saved-sessions = No hay sesiones guardadas. Usa /new para crear una.
 no-title = Sin título
 session-loaded = Sesión cargada: { $title }
@@ -891,6 +896,13 @@ help-mode-plan-detail = El agente solo puede leer archivos y planificar. No se p
 
 # Shortcuts
 help-key-enter-title = Enter
+help-key-ctrl-d-title = Ctrl+D
+help-key-ctrl-d-summary = En el selector de sesiones: borrar la sesion resaltada.
+help-key-ctrl-d-detail =
+    Dentro de /sessions, Ctrl+D arma la sesion resaltada y un segundo Ctrl+D
+    sobre esa misma la borra: se van su carpeta y su entrada del indice.
+    Moverse de fila o escribir en el filtro cancela. La sesion abierta no se
+    puede borrar; cambia a otra primero.
 help-key-enter-summary = Enviar el input actual.
 help-key-enter-detail = Envía el texto de input actual al agente. Si un modal está abierto, confirma la selección.
 

@@ -514,6 +514,20 @@ where
                                 app.clear_selection();
                             }
                             match (key.code, key.modifiers) {
+                                // Ctrl+D twice on the same row deletes a saved
+                                // session, the way opencode does it. It has to
+                                // be a modifier: the picker filters as you
+                                // type, so a bare letter would be swallowed by
+                                // the search box before it could ever mean
+                                // "delete".
+                                (KeyCode::Char('d'), KeyModifiers::CONTROL)
+                                    if matches!(app.modal, Some(AppModal::SessionPicker(_))) =>
+                                {
+                                    if let Some(message) = app.session_picker_delete() {
+                                        app.push_system_message(message);
+                                    }
+                                    continue;
+                                }
                                 (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
                                     if let Some(selected_input) = app.input_selection_text() {
                                         if !selected_input.trim().is_empty() {
