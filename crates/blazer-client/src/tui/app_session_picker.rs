@@ -1,6 +1,7 @@
 use super::*;
 
 use super::text_utils::{delete_range, previous_word_boundary};
+use super::toast::ToastKind;
 use blazer_common::Session;
 use blazer_common::{ChatMessage, MessageRole};
 use blazer_core::{load_protocol_session as load_local_protocol_session, SessionIndexEntry};
@@ -83,13 +84,19 @@ impl App {
 
     /// Ctrl+D in the session picker: arm, then delete.
     ///
-    /// Returns the message to show. Refuses any session with a RUNNING agent,
+    /// Returns the toast to raise — kind and text. It returns rather than
+    /// pushes so the decision stays testable without an `App`, and so the
+    /// caller can route the repeated "armed" message onto one toast instead of
+    /// stacking a new card per press.
+    ///
+    /// This used to return a bare String that the run loop pushed into the
+    /// conversation. Refuses any session with a RUNNING agent,
     /// not merely the one on screen: the TUI drives several at once (swarm
     /// members, background turns), and deleting the transcript an agent is
     /// mid-write into would leave it writing to a file with no home. The
     /// picker already marks these with a spinner, so the rule the user sees
     /// and the rule enforced here are the same one.
-    pub(super) fn session_picker_delete(&mut self) -> Option<String> {
+    pub(super) fn session_picker_delete(&mut self) -> Option<(ToastKind, String)> {
         let running_ids: std::collections::HashSet<String> = self
             .sessions
             .values()
@@ -105,15 +112,24 @@ impl App {
             return None;
         };
         let Some(highlighted) = modal.highlighted().map(|entry| entry.id.clone()) else {
-            return Some(i18n::t_simple(&self.lang, "session-delete-nothing").to_string());
+            return Some((
+                ToastKind::Info,
+                i18n::t_simple(&self.lang, "session-delete-nothing").to_string(),
+            ));
         };
         if running_ids.contains(&highlighted) {
             modal.pending_delete = None;
-            return Some(i18n::t_simple(&self.lang, "session-delete-running").to_string());
+            return Some((
+                ToastKind::Warning,
+                i18n::t_simple(&self.lang, "session-delete-running").to_string(),
+            ));
         }
         if active_id.as_deref() == Some(highlighted.as_str()) {
             modal.pending_delete = None;
-            return Some(i18n::t_simple(&self.lang, "session-delete-active").to_string());
+            return Some((
+                ToastKind::Warning,
+                i18n::t_simple(&self.lang, "session-delete-active").to_string(),
+            ));
         }
 
         let Some(id) = modal.press_delete() else {
@@ -121,9 +137,10 @@ impl App {
                 .highlighted()
                 .and_then(|entry| entry.title.clone())
                 .unwrap_or_else(|| highlighted.clone());
-            return Some(
+            return Some((
+                ToastKind::Warning,
                 i18n::t(&self.lang, "session-delete-arm", &[("title", &title)]).to_string(),
-            );
+            ));
         };
 
         let title = modal
@@ -143,17 +160,42 @@ impl App {
                     modal.selected = modal.selected.min(modal.entries.len().saturating_sub(1));
                     Self::refilter_session_picker(modal);
                 }
-                Some(i18n::t(&self.lang, "session-deleted", &[("title", &title)]).to_string())
+                Some((
+                    ToastKind::Success,
+                    i18n::t(&self.lang, "session-deleted", &[("title", &title)]).to_string(),
+                ))
             }
-            Err(error) => Some(
+            Err(error) => Some((
+                ToastKind::Error,
                 i18n::t(
                     &self.lang,
                     "session-delete-failed",
                     &[("error", &error.to_string())],
                 )
                 .to_string(),
-            ),
+            )),
         }
+    }
+
+    /// Raise the toast `session_picker_delete` asked for.
+    ///
+    /// Warnings reuse one card. Holding Ctrl+D re-arms the same delete over and
+    /// over, and a fresh toast per press would fill the stack with four copies
+    /// of one sentence and evict everything else. Anything conclusive —
+    /// deleted, failed — gets its own card, because those are events rather
+    /// than a state being restated.
+    pub(super) fn raise_session_delete_toast(&mut self, kind: ToastKind, message: String) {
+        if kind != ToastKind::Warning {
+            self.session_delete_toast = None;
+            self.toasts.push(kind, "Sesiones", message);
+            return;
+        }
+        if let Some(id) = self.session_delete_toast {
+            if self.toasts.refresh(id, message.clone()) {
+                return;
+            }
+        }
+        self.session_delete_toast = Some(self.toasts.push(kind, "Sesiones", message));
     }
 
     pub(super) fn refilter_session_picker(modal: &mut SessionPickerModal) {

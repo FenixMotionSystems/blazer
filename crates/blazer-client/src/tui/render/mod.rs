@@ -4,6 +4,7 @@ pub mod height_cache;
 pub mod input;
 pub mod splash;
 pub mod subagents;
+pub mod toasts;
 pub mod todos;
 pub mod utils;
 
@@ -179,6 +180,12 @@ pub fn ui(f: &mut Frame, app: &mut App) {
     render_mode_popup(f, layout[3], app, &theme);
 
     render_modals(f, app, &theme);
+
+    // Last, so it lands on top of everything including modals. That is the
+    // requirement, not an accident of ordering: the warning a modal raises has
+    // to be readable while that modal is still open.
+    app.toasts.expire(std::time::Instant::now());
+    toasts::render_toasts(f, app, &theme);
 }
 
 fn render_swarm_spawn_approval_modal(

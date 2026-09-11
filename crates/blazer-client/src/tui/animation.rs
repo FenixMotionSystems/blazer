@@ -200,6 +200,13 @@ impl App {
         if self.scroll_anim.is_some() {
             return true;
         }
+        // A draining progress bar is an animation. Without this the bar would
+        // only move on the idle 1s redraw, which on a 3s toast is three visible
+        // jumps — and the toast could outlive its TTL until something else
+        // asked for a frame.
+        if self.toasts.needs_animation() {
+            return true;
+        }
         if self
             .matrix_started
             .is_some_and(|t| t.elapsed() < MATRIX_DUR)

@@ -1,5 +1,8 @@
+pub mod hints;
+
 use crate::tr;
 use crate::tui::agents_config_io::{NewProfile, ProfileEntry};
+use crate::tui::modals::hints::{fit_hints, hint_line, Hint};
 use crate::tui::models::*;
 use crate::tui::theme::Theme;
 use crate::tui::tools_ui::ToolModal;
@@ -1569,11 +1572,12 @@ pub fn render_model_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
 
     f.render_widget(Clear, area);
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .title(format!(" {} ", modal.title))
-        .border_style(Style::default().fg(theme.primary));
+    let block = hints::picker_block(
+        modal.title.clone(),
+        &[("escribe", "filtrar"), ("↑↓", "mover"), ("Enter", "elegir"), ("Esc", "cerrar")],
+        area.width,
+        theme,
+    );
 
     f.render_widget(block, area);
 
@@ -1682,11 +1686,12 @@ pub fn render_theme_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
 
     f.render_widget(Clear, area);
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .title(format!(" {} ", modal.title))
-        .border_style(Style::default().fg(theme.primary));
+    let block = hints::picker_block(
+        modal.title.clone(),
+        &hints::LIST_HINTS,
+        area.width,
+        theme,
+    );
     f.render_widget(block, area);
 
     let inner = area.inner(ratatui::layout::Margin {
@@ -1861,11 +1866,12 @@ pub fn render_effort_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
 
     f.render_widget(Clear, area);
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .title(format!(" {} ", modal.title))
-        .border_style(Style::default().fg(theme.primary));
+    let block = hints::picker_block(
+        modal.title.clone(),
+        &[("escribe", "filtrar"), ("↑↓", "mover"), ("Enter", "elegir"), ("Esc", "cerrar")],
+        area.width,
+        theme,
+    );
 
     f.render_widget(block, area);
 
@@ -1950,11 +1956,19 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
 
     f.render_widget(Clear, area);
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .title(format!(" {} ", modal.title))
-        .border_style(Style::default().fg(theme.primary));
+    // Ctrl+K is the one worth advertising here: a provider that already has a
+    // key gives no other way to reach the key field.
+    let block = hints::picker_block(
+        modal.title.clone(),
+        &[
+            ("Ctrl+K", "clave"),
+            ("↑↓", "mover"),
+            ("Enter", "elegir"),
+            ("Esc", "cerrar"),
+        ],
+        area.width,
+        theme,
+    );
 
     f.render_widget(block, area);
 
@@ -2393,10 +2407,22 @@ pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) 
 
     f.render_widget(Clear, area);
 
+    // The keys this modal answers to, most important first. Ctrl+D leads
+    // because it is the one nobody can guess and the one with consequences.
+    let session_hints: [Hint; 4] = [
+        ("Ctrl+D", "borrar ×2"),
+        ("↑↓", "mover"),
+        ("Enter", "abrir"),
+        ("Esc", "cerrar"),
+    ];
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
         .title(format!(" {} ", modal.title))
+        .title_bottom(hint_line(
+            &fit_hints(&session_hints, area.width.saturating_sub(2) as usize),
+            theme,
+        ))
         .border_style(Style::default().fg(theme.primary));
 
     f.render_widget(block, area);
@@ -2542,11 +2568,12 @@ pub fn render_mcp_action_picker_modal(f: &mut Frame, app: &mut App, theme: &Them
 
     f.render_widget(Clear, area);
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .title(format!(" {} ", modal.title))
-        .border_style(Style::default().fg(theme.primary));
+    let block = hints::picker_block(
+        modal.title.clone(),
+        &hints::LIST_HINTS,
+        area.width,
+        theme,
+    );
 
     f.render_widget(block, area);
 
@@ -3311,11 +3338,12 @@ pub fn render_task_models_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
 
     f.render_widget(Clear, area);
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .title(" Modelos por tarea ")
-        .border_style(Style::default().fg(theme.primary));
+    let block = hints::picker_block(
+        "Modelos por tarea",
+        &hints::LIST_HINTS,
+        area.width,
+        theme,
+    );
     f.render_widget(block, area);
 
     let inner = area.inner(ratatui::layout::Margin {

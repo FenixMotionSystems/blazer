@@ -523,8 +523,13 @@ where
                                 (KeyCode::Char('d'), KeyModifiers::CONTROL)
                                     if matches!(app.modal, Some(AppModal::SessionPicker(_))) =>
                                 {
-                                    if let Some(message) = app.session_picker_delete() {
-                                        app.push_system_message(message);
+                                    if let Some((kind, message)) = app.session_picker_delete() {
+                                        // A toast, not a chat message. This is
+                                        // the state of an open modal: it must
+                                        // be readable over that modal and gone
+                                        // when it stops being true, neither of
+                                        // which the transcript can do.
+                                        app.raise_session_delete_toast(kind, message);
                                     }
                                     continue;
                                 }
@@ -740,7 +745,14 @@ where
                                         app.active_goal_objective = None;
                                         app.push_system_message(tr!(app, "generation-cancelled"));
                                     } else {
-                                        if app.mention_popup_selected.is_some() {
+                                        // A toast on screen takes Esc before the
+                                        // popups do, and only when no modal is
+                                        // open and nothing is generating: those
+                                        // meanings of Esc matter more, and a
+                                        // Critical toast simply waits for them.
+                                        if app.toasts.dismiss_newest() {
+                                            // dismissed one; nothing else this press
+                                        } else if app.mention_popup_selected.is_some() {
                                             app.mention_popup_selected = None;
                                         } else if app.command_menu_selected.is_some() {
                                             app.command_menu_selected = None;

@@ -12,6 +12,7 @@ pub mod session_state;
 pub mod subagent_names;
 
 pub mod render;
+pub mod toast;
 
 pub mod i18n;
 
@@ -227,6 +228,17 @@ pub(crate) enum SubAgentView {
 pub struct App {
     // Connection state
     status: AppStatus,
+
+    /// Transient notifications, drawn over everything including modals.
+    ///
+    /// The surface modal state belongs on. Before this existed, a modal's
+    /// warnings went to `push_system_message` and became part of the
+    /// conversation — persisted, re-rendered on every scroll, and uploaded by
+    /// `/sync push`.
+    pub(crate) toasts: crate::tui::toast::Toasts,
+    /// The card the session picker's "armed"/"refused" warnings reuse, so
+    /// holding Ctrl+D restates one message instead of stacking four.
+    pub(crate) session_delete_toast: Option<u64>,
 
     // Theme
     theme: Theme,
@@ -510,6 +522,8 @@ impl Default for App {
         Self {
             mode_menu_selected: None,
             status: AppStatus::Starting,
+            toasts: Default::default(),
+            session_delete_toast: None,
             theme,
             available_themes,
             active_theme_name,
