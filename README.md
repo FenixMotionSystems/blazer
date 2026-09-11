@@ -83,7 +83,7 @@ cp client.example.toml blazer-client.toml # mode = "direct" or "server"
 ## Configuration
 
 - **`blazer-server.toml`** — `[server]` host/port + `web_dir`; `[providers.*]` (local llama.cpp, OpenRouter, MiniMax, …); `[storage]` data dirs; `[agent]` behaviour. Secrets come from `api_key_env` or `~/.blazer/auth.json`, never the file.
-- **`blazer-client.toml`** — TUI: `connection.mode` (`direct`/`server`/`offline`), theme, tool allow/approve lists.
+- **`blazer-client.toml`** — TUI: `connection.mode` (`direct`/`server`/`offline`), which provider/model each mode uses, language and theme, the skills toggle, and per-model context/output-token overrides. Tool permissions are **not** here — they live in `tool_permissions.json`.
 - **`blazer-providers.example.json`** — the provider catalog (copy and edit).
 
 See `server.example.toml` / `client.example.toml` for fully commented examples.
@@ -98,7 +98,7 @@ Blazer is used daily; it's also moving fast. Honest state:
 | `blazer-server` + `/ws/chat`, direct & server modes | ✅ working |
 | Self-improving skills (auto-author, outcome scoring, prune) | ✅ working |
 | Custom **Agentes** (instructions + tool policy + per-project knowledge, built via a conversational builder) | ✅ working — create/edit agents, upload knowledge (docx/pdf/xlsx → text) |
-| Knowledge **RAG** (semantic retrieval over an agent's knowledge, server-side) | 🆕 landing — `blazer-rag` engine (chunk + embed + LanceDB), prompt manifest + `knowledge_search` tool |
+| Knowledge **RAG** (semantic retrieval over an agent's knowledge, server-side) | ✅ working — `blazer-rag` engine (chunk + embed + LanceDB), prompt manifest + `knowledge_search` tool, wired into the server's tool roster |
 | Sub-agents & **swarm** (spawn focused child agents — blocking / async / parallel) | ⚙️ working |
 | **Coder** (autonomous coding jobs that ingest spec docs and push to a branch) | 🧪 newer, less battle-tested |
 | Terminal UI | ⚙️ working, rougher edges |
