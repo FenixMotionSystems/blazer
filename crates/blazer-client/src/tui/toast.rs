@@ -114,11 +114,15 @@ pub struct Toasts {
 
 /// Above this, the oldest non-persistent ones are dropped.
 ///
-/// Four, not the reference's fifty: a browser can scroll a notification column
-/// and a terminal cannot, so a fifth toast would push the first off the top
-/// where it is unreadable anyway. Persistent ones are never dropped to make
-/// room — the point of `Critical` is that it waits.
-const MAX_VISIBLE: usize = 4;
+/// Three, not the reference's fifty. A browser can scroll a notification
+/// column; a terminal cannot, so anything beyond what fits on screen is not a
+/// queue, it is invisible. And the arithmetic is unforgiving: a card is five
+/// rows plus a gap, so on an ordinary 24-row terminal three already reach row
+/// 21. Four would guarantee that the last one is never drawn.
+///
+/// Persistent ones are never dropped to make room — the point of `Critical` is
+/// that it waits.
+const MAX_VISIBLE: usize = 3;
 
 impl Toasts {
     /// Push a toast with the kind's default lifetime.
@@ -283,8 +287,13 @@ mod tests {
         assert_eq!(toasts.iter().count(), MAX_VISIBLE);
         assert_eq!(
             toasts.iter().next().unwrap().title,
-            "t2",
-            "the two oldest were dropped, not the newest"
+            "t3",
+            "the oldest went, not the newest"
+        );
+        assert_eq!(
+            toasts.iter().last().unwrap().title,
+            "t5",
+            "the newest is always kept"
         );
     }
 

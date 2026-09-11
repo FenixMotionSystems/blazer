@@ -233,6 +233,123 @@ fn render_one(f: &mut Frame, area: Rect, toast: &Toast, theme: &Theme, now: Inst
 }
 
 #[cfg(test)]
+mod render_tests {
+    use super::*;
+    use crate::tui::toast::ToastKind;
+    use crate::tui::App;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    /// Draw the stack and return the screen as one string.
+    ///
+    /// The point is less what it contains than that it draws at all: every
+    /// bug this can catch — a rect past the edge, a negative bar width, a
+    /// zero-height inner area — is a panic that would take the TUI down with
+    /// it, and none of them are reachable from the pure helpers above.
+    fn screen_with(w: u16, h: u16, build: impl FnOnce(&mut App)) -> String {
+        let mut app = App::default();
+        build(&mut app);
+        let theme = app.theme.clone();
+        let backend = TestBackend::new(w, h);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| render_toasts(f, &app, &theme))
+            .expect("the toast overlay must not panic");
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn a_toast_draws_its_title_and_body() {
+        let screen = screen_with(80, 24, |app| {
+            app.toasts
+                .push(ToastKind::Warning, "Sesiones", "No puedes borrar la abierta");
+        });
+
+        assert!(screen.contains("Sesiones"), "title missing");
+        assert!(screen.contains("No puedes borrar"), "body missing");
+        assert!(screen.contains('!'), "the warning icon is there");
+    }
+
+    #[test]
+    fn a_full_stack_fits_on_an_ordinary_terminal() {
+        // The cap exists so this holds: on 80x24 every toast the stack keeps
+        // is actually drawn. A cap whose last card never renders is a queue
+        // into a void.
+        let screen = screen_with(80, 24, |app| {
+            for i in 0..5 {
+                app.toasts
+                    .push(ToastKind::Error, format!("Error {i}"), "algo ha fallado");
+            }
+        });
+
+        assert!(screen.contains("Error 2"), "the oldest kept one is drawn");
+        assert!(screen.contains("Error 4"), "and so is the newest");
+    }
+
+    #[test]
+    fn a_terminal_too_small_draws_nothing_instead_of_tearing() {
+        // Reachable by dragging a window narrow mid-session. Anything drawn at
+        // this size lands on top of a modal as garbage.
+        let screen = screen_with(20, 6, |app| {
+            app.toasts.push(ToastKind::Info, "t", "cuerpo");
+        });
+
+        assert!(!screen.contains("cuerpo"), "nothing was drawn: {screen:?}");
+    }
+
+    #[test]
+    fn a_short_terminal_clips_the_overflow_rather_than_drawing_past_the_edge() {
+        // Two five-row cards do not fit in nine rows below the top margin. The
+        // one that does not fit waits its turn; drawing it anyway would write
+        // outside the buffer.
+        let screen = screen_with(80, 9, |app| {
+            app.toasts.push(ToastKind::Info, "T0", "c");
+            app.toasts.push(ToastKind::Info, "T1", "c");
+        });
+
+        assert!(screen.contains("T0"), "the first one still shows");
+        assert!(!screen.contains("T1"), "the second was held back");
+    }
+
+    #[test]
+    fn a_very_long_body_stays_inside_the_card() {
+        let screen = screen_with(80, 24, |app| {
+            app.toasts.push(
+                ToastKind::Error,
+                "Fallo",
+                "una explicación larguísima que no cabe de ninguna manera en una \
+                 tarjeta estrecha y que por tanto tiene que recortarse sola sin \
+                 desbordar el borde ni romper la caja que la contiene",
+            );
+        });
+
+        // The card is capped at MAX_WIDTH, so the left of the screen stays
+        // clear. Chunked by CHARS and not bytes: the border glyphs are
+        // multi-byte, and slicing the buffer by bytes cuts them in half and
+        // fails for a reason that has nothing to do with layout.
+        let cells: Vec<char> = screen.chars().collect();
+        for row in cells.chunks(80) {
+            assert!(
+                row.iter().take(20).all(|ch| *ch == ' '),
+                "content spilled left of the card: {:?}",
+                row.iter().collect::<String>()
+            );
+        }
+    }
+
+    #[test]
+    fn an_empty_stack_draws_nothing_at_all() {
+        let screen = screen_with(80, 24, |_| {});
+        assert!(screen.trim().is_empty());
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
