@@ -2253,14 +2253,18 @@ model_name = "gpt-5"
             "not the localhost:8081 the file says"
         );
         assert_eq!(resolved.api_key.as_deref(), Some("at-subscription"));
-        assert_eq!(
-            resolved.extra_headers,
-            vec![(
+        assert!(
+            resolved.extra_headers.contains(&(
                 blazer_common::chatgpt_oauth::ACCOUNT_HEADER.to_string(),
                 "acct-xyz".to_string()
-            )],
-            "the bearer alone looks valid and gets rejected"
+            )),
+            "the bearer alone looks valid and gets rejected: {:?}",
+            resolved.extra_headers
         );
+        // And the server identifies itself as Blazer too, not as Codex.
+        assert!(resolved
+            .extra_headers
+            .contains(&("originator".to_string(), "blazer".to_string())));
     }
 
     #[test]

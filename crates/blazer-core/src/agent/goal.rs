@@ -168,8 +168,11 @@ pub async fn run_goal_judge(
             // Text protocol here — the judge never requests native tool calls.
             blazer_common::llm::StreamEvent::ToolCalls(_) => {}
             // One-shot call: there is no next turn to replay reasoning into, so
-            // there is nothing to preserve it for.
-            blazer_common::llm::StreamEvent::Reasoning(_) => {}
+            // there is nothing to preserve it for. Same for the subscription
+            // windows — the surface that shows those reads them from the main
+            // turn, not from the judge.
+            blazer_common::llm::StreamEvent::Reasoning(_)
+            | blazer_common::llm::StreamEvent::Usage(_) => {}
         }
     }
 

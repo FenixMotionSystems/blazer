@@ -416,6 +416,14 @@ pub enum StreamEvent {
     /// human to read, this is the replayable artefact (a signature, an encrypted
     /// blob) that must reach the next request untouched.
     Reasoning(ReasoningTrace),
+    /// What the provider says is left of the subscription, when it says
+    /// anything.
+    ///
+    /// Emitted once per turn, as soon as the response headers arrive — before
+    /// the first token, because that is when the numbers exist and waiting
+    /// would only delay them. Most providers send nothing and this event never
+    /// fires; that is the ordinary case and not a failure.
+    Usage(Vec<crate::usage::UsageWindow>),
     Done {
         tokens_predicted: usize,
         tokens_evaluated: usize,

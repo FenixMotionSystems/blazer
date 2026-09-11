@@ -81,8 +81,10 @@ impl App {
                         StreamEvent::Error { message } => return Err(message),
                         // Text protocol here — title/summary never requests native tool calls.
                         StreamEvent::ToolCalls(_) => {}
-                        // One-shot helper: no next turn to replay reasoning into.
-                        StreamEvent::Reasoning(_) => {}
+                        // One-shot helper: no next turn to replay reasoning
+                        // into, and the bar takes its windows from the main
+                        // turn rather than from a compaction.
+                        StreamEvent::Reasoning(_) | StreamEvent::Usage(_) => {}
                     }
                 }
                 Ok(content)
@@ -147,8 +149,10 @@ impl App {
                         StreamEvent::Error { message } => return Err(message),
                         // Text protocol here — title generation never requests native tool calls.
                         StreamEvent::ToolCalls(_) => {}
-                        // One-shot helper: no next turn to replay reasoning into.
-                        StreamEvent::Reasoning(_) => {}
+                        // One-shot helper: no next turn to replay reasoning
+                        // into, and the bar takes its windows from the main
+                        // turn rather than from a compaction.
+                        StreamEvent::Reasoning(_) | StreamEvent::Usage(_) => {}
                     }
                 }
                 let candidate = content.lines().next().unwrap_or("").trim().to_string();

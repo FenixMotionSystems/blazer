@@ -269,7 +269,9 @@ async fn reflect(input: SkillReflectionInput) -> ReflectionOutcome {
                 // catch-all `break` meant any provider that put one of these
                 // ahead of the text truncated the reflection to nothing.
                 // Mirrors how the Goal-mode judge drains its stream.
-                StreamEvent::Reasoning(_) | StreamEvent::ToolCalls(_) => {}
+                StreamEvent::Reasoning(_)
+                | StreamEvent::ToolCalls(_)
+                | StreamEvent::Usage(_) => {}
             }
         }
         (out, error)

@@ -17,6 +17,7 @@ pub fn agent_message_kind(msg: &AgentMessage) -> &'static str {
         AgentMessage::ToolCallPending { .. } => "ToolCallPending",
         AgentMessage::ToolProgress { .. } => "ToolProgress",
         AgentMessage::AskUserQuestion { .. } => "AskUserQuestion",
+        AgentMessage::UsageWindows(_) => "UsageWindows",
         AgentMessage::ToolCompleted { .. } => "ToolCompleted",
         AgentMessage::SubAgentResult { .. } => "SubAgentResult",
         AgentMessage::SwarmEvent { .. } => "SwarmEvent",

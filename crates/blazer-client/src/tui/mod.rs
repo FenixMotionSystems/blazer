@@ -51,6 +51,7 @@ mod app_session_picker;
 mod app_session_state;
 mod app_sync_modal;
 mod app_theme;
+mod app_usage;
 mod app_tool_approval;
 mod app_undo_redo;
 mod app_task_models_modal;
@@ -239,6 +240,12 @@ pub struct App {
     /// The card the session picker's "armed"/"refused" warnings reuse, so
     /// holding Ctrl+D restates one message instead of stacking four.
     pub(crate) session_delete_toast: Option<u64>,
+    /// What the active provider last said is left of the subscription.
+    ///
+    /// On the App and not on a session: the allowance belongs to the account,
+    /// so every session on it reports the same figure and the newest answer is
+    /// the true one. Empty for the providers that say nothing, which is most.
+    pub(crate) usage_windows: Vec<blazer_common::usage::UsageWindow>,
 
     // Theme
     theme: Theme,
@@ -524,6 +531,7 @@ impl Default for App {
             status: AppStatus::Starting,
             toasts: Default::default(),
             session_delete_toast: None,
+            usage_windows: Vec::new(),
             theme,
             available_themes,
             active_theme_name,

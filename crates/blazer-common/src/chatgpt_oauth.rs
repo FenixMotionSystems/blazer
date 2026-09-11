@@ -67,6 +67,17 @@ pub fn build_authorize_url(issuer: &str, pkce: &PkceCodes, state: &str) -> Strin
         ("code_challenge", &pkce.code_challenge),
         ("code_challenge_method", "S256"),
         ("id_token_add_organizations", "true"),
+        // Say who we are.
+        //
+        // The client id belongs to Codex CLI and there is no other to use, so
+        // without this Blazer is indistinguishable from Codex on the wire.
+        // OpenCode — an OSS client doing exactly this, publicly — sends
+        // `originator: "opencode"` here and as a request header, which is how a
+        // third-party client identifies itself while borrowing that id.
+        //
+        // Honesty aside, it is also the practical prerequisite for permission:
+        // OpenAI cannot approve a client it cannot tell apart from its own.
+        ("originator", ORIGINATOR),
         ("state", state),
     ];
     let qs = query
@@ -357,6 +368,14 @@ pub fn classify_device_poll(status: u16) -> DevicePollOutcome {
     }
 }
 
+/// How Blazer names itself to OpenAI, in the authorize URL and on every
+/// subscription request.
+///
+/// Not decoration. The `client_id` above is Codex CLI's — there is no other one
+/// to use — so this is the only field that says the request came from Blazer
+/// rather than from Codex. OpenCode sets it to `opencode` for the same reason.
+pub const ORIGINATOR: &str = "blazer";
+
 /// The header name the subscription backend routes on. Capital `ID`, matching
 /// what the official client sends — HTTP header names are case-insensitive so
 /// this changes nothing functionally, but copying it wrong is a small lie that
@@ -388,11 +407,34 @@ impl StoredTokens {
     /// An account id we never learned yields no header at all, which fails
     /// visibly at the provider instead of sending an empty one that looks valid.
     pub fn extra_headers(&self) -> Vec<(String, String)> {
-        self.account_id
+        // `originator` on every request, not just the login: it is how the
+        // provider tells Blazer from Codex, and a client that identifies itself
+        // only while signing in is indistinguishable afterwards — which is
+        // exactly when it matters.
+        let mut headers = vec![
+            ("originator".to_string(), ORIGINATOR.to_string()),
+            (
+                "User-Agent".to_string(),
+                format!(
+                    "{ORIGINATOR}/{} ({} {})",
+                    env!("CARGO_PKG_VERSION"),
+                    std::env::consts::OS,
+                    std::env::consts::ARCH
+                ),
+            ),
+        ];
+        // An account id we never learned yields no header at all, which fails
+        // visibly at the provider instead of sending an empty one that looks
+        // valid.
+        if let Some(id) = self
+            .account_id
             .as_deref()
-            .filter(|id| !id.trim().is_empty())
-            .map(|id| vec![(ACCOUNT_HEADER.to_string(), id.to_string())])
-            .unwrap_or_default()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
+            headers.push((ACCOUNT_HEADER.to_string(), id.to_string()));
+        }
+        headers
     }
 }
 
@@ -789,9 +831,12 @@ mod tests {
             .expect("a linked account");
 
         assert_eq!(found.access_token, "at-live");
-        assert_eq!(
-            found.extra_headers,
-            vec![(ACCOUNT_HEADER.to_string(), "acct-abc123".to_string())]
+        assert!(
+            found
+                .extra_headers
+                .contains(&(ACCOUNT_HEADER.to_string(), "acct-abc123".to_string())),
+            "the bearer alone looks valid and gets rejected: {:?}",
+            found.extra_headers
         );
         let _ = std::fs::remove_file(&path);
     }
@@ -926,7 +971,16 @@ mod tests {
             expires_at: None,
             account_id: None,
         };
-        assert!(tokens.extra_headers().is_empty());
+        let headers = tokens.extra_headers();
+        assert!(
+            !headers
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case(ACCOUNT_HEADER)),
+            "no account header at all: {headers:?}"
+        );
+        // The ones that do not depend on the account are still there — they
+        // say who is calling, which is true regardless.
+        assert!(headers.iter().any(|(name, _)| name == "originator"));
     }
 
     #[test]
@@ -940,10 +994,44 @@ mod tests {
             expires_at: None,
             account_id: Some("acct-abc123".into()),
         };
-        assert_eq!(
-            tokens.extra_headers(),
-            vec![("ChatGPT-Account-ID".to_string(), "acct-abc123".to_string())]
+        let headers = tokens.extra_headers();
+        assert!(
+            headers.contains(&("ChatGPT-Account-ID".to_string(), "acct-abc123".to_string())),
+            "{headers:?}"
         );
+    }
+
+    #[test]
+    fn every_request_says_it_came_from_blazer() {
+        // The client id belongs to Codex CLI and there is no other to use, so
+        // `originator` is the only field distinguishing us from it. OpenCode
+        // does the same for the same reason — and OpenAI cannot approve a
+        // client it cannot tell apart from its own.
+        let tokens = StoredTokens {
+            access_token: "at".into(),
+            refresh_token: None,
+            expires_at: None,
+            account_id: None,
+        };
+        let headers = tokens.extra_headers();
+
+        assert!(headers.contains(&("originator".to_string(), "blazer".to_string())));
+        let agent = headers
+            .iter()
+            .find(|(name, _)| name == "User-Agent")
+            .map(|(_, value)| value.clone())
+            .expect("a user agent");
+        assert!(agent.starts_with("blazer/"), "{agent}");
+    }
+
+    #[test]
+    fn the_authorize_url_names_us_too() {
+        // Not just on requests: the login itself is where the provider first
+        // sees who is asking.
+        let pkce = generate_pkce();
+        let url = build_authorize_url(DEFAULT_ISSUER, &pkce, "state-1");
+
+        assert!(url.contains("originator=blazer"), "{url}");
     }
 
     #[test]

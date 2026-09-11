@@ -112,6 +112,16 @@ pub enum AgentMessage {
     #[serde(rename = "tool_call_pending")]
     ToolCallPending { name: String },
 
+    /// What the provider says is left of the subscription, when it says
+    /// anything.
+    ///
+    /// Rides the same channel as everything else so the web gets it over the
+    /// WebSocket for free, with no second transport to keep in step. Clients
+    /// that do not know the variant ignore it, which is the existing
+    /// forward-compat rule for this enum.
+    #[serde(rename = "usage_windows")]
+    UsageWindows(Vec<blazer_common::usage::UsageWindow>),
+
     /// Tool execution progress update
     ToolProgress {
         tool_id: String,

@@ -379,6 +379,12 @@ impl LlmProvider for OpenAiResponsesClient {
                     return;
                 }
             };
+            // Before the status check on purpose: a 429 is exactly the moment
+            // the user most needs to see what is left and when it comes back.
+            let windows = crate::usage::windows_from_codex_headers(response.headers());
+            if !windows.is_empty() {
+                let _ = tx.send(StreamEvent::Usage(windows)).await;
+            }
             if !response.status().is_success() {
                 let status = response.status().as_u16();
                 let detail = response.text().await.unwrap_or_default();

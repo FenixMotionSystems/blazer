@@ -689,6 +689,7 @@ cmddesc-computer-use = Toggle computer-use tools (screenshot, mouse, keyboard)
 cmddesc-browser = Toggle browser tools (headed Chromium automation)
 cmddesc-exa = Configure the Exa API key (web search)
 cmddesc-context = View/declare the active model's context (tokens)
+cmddesc-usage = Subscription usage and context for the active provider
 cmddesc-maxoutput = View/declare the active model's max output (tokens)
 cmddesc-skills = Turn the agent's skills on/off (no args: current state)
 cmddesc-theme = List/switch color theme (no args: picker modal)

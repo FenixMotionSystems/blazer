@@ -441,7 +441,9 @@ fn sse_payload_for_event(event: Option<StreamEvent>, had_tool_calls: &mut bool) 
         // Signed and Encrypted traces stay off for a different reason: they
         // cannot be expressed as Chat Completions text at all, and flattening
         // a signature is what invalidates it.
-        Some(StreamEvent::Reasoning(_)) => SsePayload::Skip,
+        // Same for the windows: no field for them in this shape, and the
+        // server's own allowance is not the caller's business.
+        Some(StreamEvent::Reasoning(_)) | Some(StreamEvent::Usage(_)) => SsePayload::Skip,
         Some(StreamEvent::ToolCalls(calls)) => {
             *had_tool_calls = true;
             let tool_calls: Vec<serde_json::Value> = calls
@@ -512,7 +514,11 @@ async fn aggregate_completion(mut rx: mpsc::Receiver<StreamEvent>) -> Response {
             // Same rule as the streaming path: no reasoning on this wire,
             // because plain reasoning is already inside `content` as `<think>`
             // tokens and a `reasoning_content` field would be its second copy.
-            StreamEvent::Reasoning(_) => {}
+            //
+            // Subscription windows stay off this wire too: it speaks OpenAI's
+            // chat-completions shape, which has no field for them, and the
+            // server's own account is not the caller's business.
+            StreamEvent::Reasoning(_) | StreamEvent::Usage(_) => {}
             StreamEvent::Done {
                 tokens_predicted,
                 tokens_evaluated,

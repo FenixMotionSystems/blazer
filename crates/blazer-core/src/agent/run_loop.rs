@@ -355,6 +355,20 @@ impl Agent {
                         StreamEvent::Reasoning(trace) => {
                             iteration_reasoning = Some(trace);
                         }
+                        // Straight through to the client. Arrives before the
+                        // first token, so the bar updates while the answer is
+                        // still being written rather than after it lands.
+                        StreamEvent::Usage(windows) => {
+                            if self
+                                .event_tx
+                                .send(AgentMessage::UsageWindows(windows))
+                                .await
+                                .is_err()
+                            {
+                                self.host_rx = host_rx;
+                                return Ok(());
+                            }
+                        }
                         StreamEvent::Token { content } => {
                             full_response.push_str(&content);
                             for msg in parser.feed(&content) {

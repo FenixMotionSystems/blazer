@@ -598,8 +598,9 @@ pub(crate) async fn complete_with_handle(
             StreamEvent::Error { message } => return Err(anyhow::anyhow!(message)),
             // Text protocol here — title generation never requests native tool calls.
             StreamEvent::ToolCalls(_) => {}
-            // One-shot helper: no next turn to replay reasoning into.
-            StreamEvent::Reasoning(_) => {}
+            // One-shot helper: no next turn to replay reasoning into, and no
+            // surface here waiting for subscription windows.
+            StreamEvent::Reasoning(_) | StreamEvent::Usage(_) => {}
         }
     }
 

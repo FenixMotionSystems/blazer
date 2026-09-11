@@ -1079,8 +1079,9 @@ pub(crate) async fn backend_complete_handler(
             }
             // Text protocol here — backend_complete never requests native tool calls.
             StreamEvent::ToolCalls(_) => {}
-            // One-shot helper: no next turn to replay reasoning into.
-            StreamEvent::Reasoning(_) => {}
+            // One-shot helper: no next turn to replay reasoning into, and no
+            // surface on this path waiting for subscription windows.
+            StreamEvent::Reasoning(_) | StreamEvent::Usage(_) => {}
         }
     }
 

@@ -240,6 +240,35 @@ pub(super) fn render_top_bar(f: &mut ratatui::Frame, area: Rect, app: &mut App, 
     } else {
         right_width
     };
+    // Subscription windows go LEFT of the context meter, and they are what
+    // gets coloured: the context refills every conversation, the allowance
+    // does not. Shows what is LEFT, because that is the question being asked.
+    let windows = blazer_common::usage::windows_for_status_bar(&app.usage_windows);
+    let mut usage_spans: Vec<Span> = Vec::new();
+    for window in &windows {
+        let color = match blazer_common::usage::pressure_of(window.used_percent) {
+            blazer_common::usage::UsagePressure::Critical => theme.error,
+            blazer_common::usage::UsagePressure::Warn => theme.warning,
+            blazer_common::usage::UsagePressure::Calm => theme.fg_dim,
+        };
+        usage_spans.push(Span::styled(
+            format!("{} {:.0}%", window.label, window.remaining_percent()),
+            Style::default().fg(color),
+        ));
+        usage_spans.push(Span::styled(" · ", Style::default().fg(theme.fg_dim)));
+    }
+    let usage_width: usize = usage_spans
+        .iter()
+        .map(|span| span.content.chars().count())
+        .sum();
+    // Only when they fit beside the meter. A truncated percentage is a number
+    // that reads as a different number.
+    let text_budget = if usage_width > 0 && text_budget > usage_width + METER_MIN_TEXT {
+        right_spans.splice(0..0, usage_spans);
+        text_budget - usage_width
+    } else {
+        text_budget
+    };
     right_spans.push(Span::styled(
         truncate_inline(&right_text, text_budget),
         Style::default().fg(theme.fg_dim),

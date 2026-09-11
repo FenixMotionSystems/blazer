@@ -197,6 +197,9 @@ async fn streams_text_reasoning_and_tool_calls() {
             // This helper only collects text and calls, so the trace is ignored
             // here — the round-trip has its own tests.
             StreamEvent::Reasoning(_) => {}
+            // Most providers report no subscription windows; this helper is
+            // about text and calls either way.
+            StreamEvent::Usage(_) => {}
             StreamEvent::Error { message } => panic!("unexpected error: {message}"),
         }
     }

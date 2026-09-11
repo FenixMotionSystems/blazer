@@ -966,6 +966,10 @@ impl App {
                     });
                 }
             }
+            "/usage" | "/uso" => {
+                let message = self.usage_report();
+                self.push_system_message(message);
+            }
             "/thinking" | "/t" => {
                 if let Some(s) = self.active_session_mut() {
                     s.show_thinking = !s.show_thinking;

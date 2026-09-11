@@ -35,6 +35,13 @@ impl App {
         }
 
         match msg {
+            // What the provider says is left. Kept on the App rather than on
+            // the session: the allowance belongs to the account, so two
+            // sessions on the same subscription report the same figure and the
+            // newest answer is the true one.
+            AgentMessage::UsageWindows(windows) => {
+                self.usage_windows = windows;
+            }
             AgentMessage::ThinkingChunk(content) => {
                 let should_roll = self
                     .sessions

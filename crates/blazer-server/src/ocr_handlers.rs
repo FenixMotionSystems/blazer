@@ -241,8 +241,9 @@ pub(crate) async fn ocr_handler(
                 }
                 // Text protocol here — OCR never requests native tool calls.
                 Some(StreamEvent::ToolCalls(_)) => {}
-                // One-shot helper: no next turn to replay reasoning into.
-                Some(StreamEvent::Reasoning(_)) => {}
+                // One-shot helper: no next turn to replay reasoning into, and
+                // OCR has no bar to update.
+                Some(StreamEvent::Reasoning(_)) | Some(StreamEvent::Usage(_)) => {}
             }
         }
         pages.push(OcrPageOut {

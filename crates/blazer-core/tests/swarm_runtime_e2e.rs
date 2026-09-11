@@ -120,6 +120,8 @@ async fn run_provider(
             // model said and how often it called a tool, and the trace is
             // neither.
             StreamEvent::Reasoning(_) => {}
+            // Same: subscription windows are neither.
+            StreamEvent::Usage(_) => {}
             StreamEvent::Done { .. } => return Ok((text, tool_calls)),
             StreamEvent::Error { message } => return Err(message),
         }
