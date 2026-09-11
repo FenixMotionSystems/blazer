@@ -354,6 +354,127 @@ async fn reasoning_items_from_the_stream_are_captured_verbatim() {
     );
 }
 
+#[tokio::test]
+async fn the_encrypted_blob_is_taken_from_done_not_from_added() {
+    // Measured against OpenCode Zen's Muse on 2026-09-11: `added` carries the
+    // item with NO `encrypted_content` and `done` carries 5522 bytes of it.
+    // Listening only to `added` replayed an empty shell on every following
+    // turn — the round-trip this mechanism exists for was sending nothing back.
+    const ITEM_SSE: &str = concat!(
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"status\":\"in_progress\",\"summary\":[]}}\n\n",
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"status\":\"completed\",\"summary\":[],\"encrypted_content\":\"gAAAAABm-real-blob-\"}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n",
+    );
+    let (base, _server) = spawn_sse_server(ITEM_SSE).await;
+    let mut input = chat_input();
+    input.reasoning_effort = Some("high".into());
+    let client = OpenAiResponsesClient::new(config(&base));
+
+    let mut rx = client.stream_completion(input, CancellationToken::new());
+    let mut captured: Option<ReasoningTrace> = None;
+    while let Some(event) = rx.recv().await {
+        if let StreamEvent::Reasoning(trace) = event {
+            captured = Some(trace);
+        }
+    }
+
+    let ReasoningTrace::Encrypted { items } = captured.expect("reasoning item captured") else {
+        panic!("the captured trace must be the Encrypted variant");
+    };
+    assert_eq!(items.len(), 1, "one item, not one per event: {items:?}");
+    assert_eq!(
+        items[0]["encrypted_content"], "gAAAAABm-real-blob-",
+        "the blob from `done` won over the shell from `added`"
+    );
+    assert_eq!(items[0]["status"], "completed");
+}
+
+#[tokio::test]
+async fn a_reasoning_item_that_never_completes_still_replays_what_arrived() {
+    // A stream cut short after `added` leaves a shell. Keeping it beats
+    // dropping it: the provider is the only reader of these, and an item it
+    // recognises by id is more use than a gap.
+    const ITEM_SSE: &str = concat!(
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_9\",\"summary\":[]}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n",
+    );
+    let (base, _server) = spawn_sse_server(ITEM_SSE).await;
+    let mut input = chat_input();
+    input.reasoning_effort = Some("high".into());
+    let client = OpenAiResponsesClient::new(config(&base));
+
+    let mut rx = client.stream_completion(input, CancellationToken::new());
+    let mut captured: Option<ReasoningTrace> = None;
+    while let Some(event) = rx.recv().await {
+        if let StreamEvent::Reasoning(trace) = event {
+            captured = Some(trace);
+        }
+    }
+
+    let ReasoningTrace::Encrypted { items } = captured.expect("reasoning item captured") else {
+        panic!("the captured trace must be the Encrypted variant");
+    };
+    assert_eq!(items[0]["id"], "rs_9");
+}
+
+#[tokio::test]
+async fn two_distinct_reasoning_items_are_both_kept() {
+    // The de-duplication keys on id, so it must not collapse a turn that
+    // genuinely reasoned twice into one item.
+    const ITEM_SSE: &str = concat!(
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_a\",\"encrypted_content\":\"aaa\"}}\n\n",
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":2,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_b\",\"encrypted_content\":\"bbb\"}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n",
+    );
+    let (base, _server) = spawn_sse_server(ITEM_SSE).await;
+    let mut input = chat_input();
+    input.reasoning_effort = Some("high".into());
+    let client = OpenAiResponsesClient::new(config(&base));
+
+    let mut rx = client.stream_completion(input, CancellationToken::new());
+    let mut captured: Option<ReasoningTrace> = None;
+    while let Some(event) = rx.recv().await {
+        if let StreamEvent::Reasoning(trace) = event {
+            captured = Some(trace);
+        }
+    }
+
+    let ReasoningTrace::Encrypted { items } = captured.expect("reasoning items captured") else {
+        panic!("the captured trace must be the Encrypted variant");
+    };
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["encrypted_content"], "aaa");
+    assert_eq!(items[1]["encrypted_content"], "bbb");
+}
+
+#[tokio::test]
+async fn a_finished_message_item_is_not_mistaken_for_reasoning() {
+    // `output_item.done` fires for messages too. Sweeping those into the
+    // reasoning trace would replay the assistant's own text as an opaque
+    // provider item.
+    const ITEM_SSE: &str = concat!(
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"msg_1\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"hola\"}]}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n",
+    );
+    let (base, _server) = spawn_sse_server(ITEM_SSE).await;
+    let mut input = chat_input();
+    input.reasoning_effort = Some("high".into());
+    let client = OpenAiResponsesClient::new(config(&base));
+
+    let mut rx = client.stream_completion(input, CancellationToken::new());
+    let mut captured: Option<ReasoningTrace> = None;
+    while let Some(event) = rx.recv().await {
+        if let StreamEvent::Reasoning(trace) = event {
+            captured = Some(trace);
+        }
+    }
+
+    assert!(
+        captured.is_none(),
+        "a message item is not reasoning: {captured:?}"
+    );
+}
+
 // ── Salvage from the terminal event ──────────────────────────────────────────
 //
 // Observed on 2026-09-11 against OpenCode Zen's Muse: a turn reported

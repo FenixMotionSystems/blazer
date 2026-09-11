@@ -73,6 +73,28 @@ fn final_output_text(event: &Value) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+/// Record a reasoning item, letting a later, fuller copy replace an earlier one.
+///
+/// The same item arrives twice — once as a shell on `output_item.added`, once
+/// complete on `output_item.done` — so matching on `id` is what keeps the list
+/// one-entry-per-item instead of two. An item with no id at all is appended
+/// rather than dropped: an unknown shape is better replayed than discarded,
+/// since the provider is the only one that can read it.
+fn upsert_reasoning_item(items: &mut Vec<Value>, item: Value) {
+    let id = item.get("id").and_then(Value::as_str).map(str::to_string);
+    let Some(id) = id else {
+        items.push(item);
+        return;
+    };
+    match items
+        .iter()
+        .position(|existing| existing.get("id").and_then(Value::as_str) == Some(id.as_str()))
+    {
+        Some(index) => items[index] = item,
+        None => items.push(item),
+    }
+}
+
 /// Tool calls from the same terminal event, for the case where the arguments
 /// never streamed either.
 ///
@@ -423,14 +445,44 @@ impl LlmProvider for OpenAiResponsesClient {
                                         }
                                         // Reasoning items are captured whole for
                                         // replay, never read into a typed shape.
+                                        //
+                                        // On `added` the item is a shell: id,
+                                        // status, an empty summary and NO
+                                        // `encrypted_content` — the blob only
+                                        // exists on `done` below. Kept anyway so
+                                        // a stream cut short still replays the
+                                        // item's identity; `done` supersedes it.
                                         if item
                                             .and_then(|i| i.get("type"))
                                             .and_then(Value::as_str)
                                             == Some("reasoning")
                                         {
                                             if let Some(item) = item.cloned() {
-                                                encrypted_items.push(item);
+                                                upsert_reasoning_item(&mut encrypted_items, item);
                                             }
+                                        }
+                                    }
+                                    // Where the reasoning actually arrives.
+                                    //
+                                    // Measured against OpenCode Zen's Muse on
+                                    // 2026-09-11: `added` carries 0 bytes of
+                                    // `encrypted_content` and `done` carries
+                                    // 5522. Listening only to `added` meant
+                                    // every replayed reasoning item was an
+                                    // empty shell — the round-trip this whole
+                                    // mechanism exists for was sending nothing
+                                    // back, on every multi-turn conversation.
+                                    "response.output_item.done" => {
+                                        let Some(item) = event.get("item") else {
+                                            continue;
+                                        };
+                                        if item.get("type").and_then(Value::as_str)
+                                            == Some("reasoning")
+                                        {
+                                            upsert_reasoning_item(
+                                                &mut encrypted_items,
+                                                item.clone(),
+                                            );
                                         }
                                     }
                                     "response.function_call_arguments.delta" => {
