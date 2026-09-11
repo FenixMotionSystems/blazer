@@ -31,13 +31,30 @@ struct MdProvider {
 /// (Anthropic, Google, etc.) — but the `npm` SDK package reveals the protocol.
 fn resolve_from_npm(npm: &str, _id: &str) -> Option<(String, String)> {
     // (base_url, provider_kind)
+    // ORDER MATTERS: matching is by prefix, and "@ai-sdk/openai-compatible"
+    // starts with "@ai-sdk/openai". Without the guard below, a provider
+    // shipping the compatibility shim would be handed OpenAI's own base URL
+    // and have its traffic pointed at api.openai.com. No provider in the
+    // catalogue is shaped that way today (all of them declare `api`), so this
+    // is a guard rather than a live fix — but it is one line and the failure
+    // it prevents is sending someone's prompts to the wrong company.
+    if npm.starts_with("@ai-sdk/openai-compatible") {
+        return None;
+    }
     let known: &[(&str, &str, &str)] = &[
         (
             "@ai-sdk/anthropic",
             "https://api.anthropic.com/v1",
             "anthropic",
         ),
-        ("@ai-sdk/openai", "https://api.openai.com/v1", "openai"),
+        // The official OpenAI SDK speaks the RESPONSES API, not Chat
+        // Completions — they are two different packages and this is the one
+        // that moved. Mapping it to "openai" (Chat Completions) was wrong for
+        // every provider that reaches here through `npm`: harmless against
+        // OpenAI itself, which still serves both, and fatal against anyone
+        // Responses-only. `@ai-sdk/openai-compatible` is the Chat Completions
+        // shim and is handled above.
+        ("@ai-sdk/openai", "https://api.openai.com/v1", "responses"),
         (
             "@ai-sdk/google",
             "https://generativelanguage.googleapis.com/v1beta",
@@ -91,6 +108,49 @@ struct MdModel {
     /// never do.
     #[serde(default)]
     cost: Option<crate::cost::ModelCost>,
+    /// Per-model SDK override. models.dev puts a `provider` block on a MODEL
+    /// when that model is not served the way the rest of its provider is —
+    /// 301 models across the catalogue carry one. Dropping it is what made
+    /// OpenCode Zen half-work: its Muse models are `@ai-sdk/openai`
+    /// (Responses) while its Nemotron models are not.
+    #[serde(default)]
+    provider: Option<MdModelProvider>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct MdModelProvider {
+    #[serde(default)]
+    npm: Option<String>,
+}
+
+/// The wire format an SDK package implies, for a package named on a MODEL.
+///
+/// Deliberately separate from `resolve_from_npm`, which answers a different
+/// question (where does a whole provider live, when models.dev omits `api`)
+/// and whose answers are base URLs. Here the provider's URL is already known;
+/// only the request shape is in question.
+///
+/// `@ai-sdk/openai` means the official OpenAI SDK, which posts to `/responses`
+/// — confirmed by capturing OpenCode's own request for
+/// `muse-spark-1.3-contributor-free`: `POST /v1/responses`, turns in `input`,
+/// `max_output_tokens`. `@ai-sdk/openai-compatible` is the Chat Completions
+/// shim. Anything unrecognised yields None, leaving the provider-wide format
+/// in charge — an unknown package must not silently change how a request is
+/// sent.
+fn wire_format_for_model_npm(npm: &str) -> Option<&'static str> {
+    // Longest prefix first: "@ai-sdk/openai-compatible" also starts with
+    // "@ai-sdk/openai", and matching that first would send every Chat
+    // Completions model to /responses.
+    if npm.starts_with("@ai-sdk/openai-compatible") {
+        return Some("openai");
+    }
+    if npm.starts_with("@ai-sdk/anthropic") {
+        return Some("anthropic");
+    }
+    if npm.starts_with("@ai-sdk/openai") {
+        return Some("responses");
+    }
+    None
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -141,6 +201,7 @@ pub fn map_models_dev(api_json: &str) -> Result<Vec<DirectProviderCatalogEntry>>
         let mut models: Vec<String> = Vec::new();
         let mut model_context_sizes = BTreeMap::new();
         let mut model_output_tokens = BTreeMap::new();
+        let mut model_api_formats = BTreeMap::new();
         let mut model_vision_support = BTreeMap::new();
         let mut model_reasoning_support = BTreeMap::new();
         let mut model_tool_call = BTreeMap::new();
@@ -166,6 +227,14 @@ pub fn map_models_dev(api_json: &str) -> Result<Vec<DirectProviderCatalogEntry>>
             model_vision_support.insert(mid.clone(), vision);
             model_reasoning_support.insert(mid.clone(), m.reasoning);
             model_tool_call.insert(mid.clone(), m.tool_call);
+            if let Some(format) = m
+                .provider
+                .as_ref()
+                .and_then(|provider| provider.npm.as_deref())
+                .and_then(wire_format_for_model_npm)
+            {
+                model_api_formats.insert(mid.clone(), format.to_string());
+            }
         }
         models.sort();
 
@@ -189,6 +258,7 @@ pub fn map_models_dev(api_json: &str) -> Result<Vec<DirectProviderCatalogEntry>>
             model_names,
             model_context_sizes,
             model_output_tokens,
+            model_api_formats,
             temperature: None,
             max_tokens: None,
             top_p: None,
@@ -457,6 +527,43 @@ mod tests {
         assert_eq!(groq.provider.as_deref(), Some("openai"));
         assert_eq!(groq.api_key_env.as_deref(), Some("GROQ_API_KEY"));
         assert!(groq.models.contains(&"llama-3.3-70b".to_string()));
+    }
+
+    #[test]
+    fn the_official_openai_sdk_resolves_to_responses_not_chat() {
+        // Two packages, two APIs: "@ai-sdk/openai-compatible" is Chat
+        // Completions, "@ai-sdk/openai" is the Responses API. This mapping
+        // used to say Chat Completions for both, which is invisible against
+        // OpenAI (it serves both) and fatal against a Responses-only host.
+        let json = r#"{
+          "openai": { "id": "openai", "npm": "@ai-sdk/openai", "env": ["OPENAI_API_KEY"],
+                      "models": { "gpt-5": {} } }
+        }"#;
+        let entries = map_models_dev(json).expect("parse");
+        let openai = entries.iter().find(|e| e.id == "openai").expect("present");
+        assert_eq!(openai.base_url, "https://api.openai.com/v1");
+        assert_eq!(openai.provider.as_deref(), Some("responses"));
+        assert_eq!(
+            crate::llm::ProviderKind::from_str("responses"),
+            crate::llm::ProviderKind::OpenAiResponses,
+            "the kind string must be one the parser recognises"
+        );
+    }
+
+    #[test]
+    fn the_compat_shim_never_inherits_openais_base_url() {
+        // Prefix matching: "@ai-sdk/openai-compatible" starts with
+        // "@ai-sdk/openai". Falling through would point a third party's
+        // traffic at api.openai.com.
+        let json = r#"{
+          "somehost": { "id": "somehost", "npm": "@ai-sdk/openai-compatible",
+                        "models": { "m": {} } }
+        }"#;
+        let entries = map_models_dev(json).expect("parse");
+        assert!(
+            !entries.iter().any(|e| e.id == "somehost"),
+            "a compat provider with no api URL must be skipped, never given OpenAI's"
+        );
     }
 
     #[test]
@@ -775,5 +882,113 @@ mod tests {
         assert!(cache_is_stale(now - 7200, now, 3600));
         // missing timestamp (0) → stale
         assert!(cache_is_stale(0, now, 3600));
+    }
+
+    /// The bug this whole map exists for.
+    ///
+    /// OpenCode Zen serves two wire formats at once. Before the per-model
+    /// `provider` block was parsed, every one of its models inherited Chat
+    /// Completions, and asking for Muse that way came back as a bare
+    /// `500 Internal server error` with nothing to diagnose from.
+    #[test]
+    fn opencode_muse_is_responses_and_nemotron_is_not() {
+        let json = r#"{
+          "opencode": {
+            "id": "opencode",
+            "api": "https://opencode.ai/zen/v1",
+            "models": {
+              "muse-spark-1.3-contributor-free": {
+                "name": "Muse Spark 1.3 Free",
+                "provider": { "npm": "@ai-sdk/openai" },
+                "cost": { "input": 0, "output": 0 }
+              },
+              "nemotron-3.5-lightning-free": {
+                "name": "Nemotron 3.5 Lightning Free",
+                "cost": { "input": 0, "output": 0 }
+              },
+              "claude-opus-5": {
+                "provider": { "npm": "@ai-sdk/anthropic" }
+              }
+            }
+          }
+        }"#;
+        let entries = map_models_dev(json).expect("catalogue parses");
+        let entry = entries
+            .iter()
+            .find(|e| e.id == "opencode")
+            .expect("opencode present");
+
+        assert_eq!(
+            entry.model_api_formats.get("muse-spark-1.3-contributor-free"),
+            Some(&"responses".to_string()),
+            "Muse must resolve to the Responses API"
+        );
+        assert_eq!(
+            entry.model_api_formats.get("claude-opus-5"),
+            Some(&"anthropic".to_string())
+        );
+        assert!(
+            !entry
+                .model_api_formats
+                .contains_key("nemotron-3.5-lightning-free"),
+            "a model with no per-model package must inherit the provider format, \
+             not be pinned to one"
+        );
+    }
+
+    #[test]
+    fn the_compatible_shim_is_not_mistaken_for_the_official_sdk() {
+        // "@ai-sdk/openai-compatible" starts with "@ai-sdk/openai". Matching
+        // in the wrong order would send every Chat Completions model to
+        // /responses — the exact inverse of the bug being fixed.
+        assert_eq!(
+            wire_format_for_model_npm("@ai-sdk/openai-compatible"),
+            Some("openai")
+        );
+        assert_eq!(wire_format_for_model_npm("@ai-sdk/openai"), Some("responses"));
+        assert_eq!(
+            wire_format_for_model_npm("@ai-sdk/openai@3.0.88"),
+            Some("responses")
+        );
+    }
+
+    #[test]
+    fn an_unknown_package_changes_nothing() {
+        // Silence beats a guess: an unrecognised SDK leaves the provider-wide
+        // format in charge rather than reshaping the request on a hunch.
+        assert_eq!(wire_format_for_model_npm("@ai-sdk/some-new-thing"), None);
+        assert_eq!(wire_format_for_model_npm(""), None);
+    }
+
+    /// Against the real catalogue when it has been fetched. Skipped otherwise,
+    /// so the suite never depends on the network.
+    #[test]
+    fn the_live_catalogue_agrees_when_present() {
+        let Some(path) = cache_path() else { return };
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        let Ok(cache) = serde_json::from_str::<CacheFile>(&text) else {
+            return;
+        };
+        let Some(entry) = cache.providers.iter().find(|e| e.id == "opencode") else {
+            return;
+        };
+        if !entry.models.iter().any(|m| m.contains("muse-spark")) {
+            return; // catalogue predates Muse
+        }
+        if entry.model_api_formats.is_empty() {
+            // Cache written by a parser that did not know about per-model
+            // formats. It is stale by definition and the next refresh fixes
+            // it; failing here would just be reporting the age of a file.
+            return;
+        }
+        for model in entry.models.iter().filter(|m| m.contains("muse-spark")) {
+            assert_eq!(
+                entry.model_api_formats.get(model),
+                Some(&"responses".to_string()),
+                "{model} should be Responses in the live catalogue"
+            );
+        }
     }
 }

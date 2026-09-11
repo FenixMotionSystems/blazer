@@ -663,3 +663,155 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"{\"access_token\":\"s2\"}");
     }
 }
+
+// ─── "this provider wants a key after all" ───────────────────────────────────
+
+/// Whether a failed provider response means *no usable credentials were sent*.
+///
+/// Blazer lets you pick a provider without an API key, because some serve real
+/// completions to anonymous requests — measured 2026-09-11 against every
+/// provider in models.dev that publishes a zero-cost model and a public API
+/// URL: 64 probed, and exactly three let an unauthenticated request through
+/// (`opencode`, `kilo`, `ovhcloud`). The other 61 want a key. So the question
+/// is not answered up front; it is answered by the first real request, and
+/// this is where that answer is read.
+///
+/// **The status code alone is not enough.** From that same survey:
+///
+/// - `iflowcn` answers **HTTP 200** with `{"status":"434","msg":"Invalid
+///   apiKey…"}` — an auth failure wearing a success code. Trusting the status
+///   would hand the user an empty reply and no reason for it.
+/// - `poe` answers **400** with "You didn't provide an API key".
+/// - `scnet-token-plan` answers **400** with "Authorization格式错误" (wrong
+///   Authorization format).
+///
+/// So: 401 and 403 are taken at face value, and for any other status the body
+/// is searched for the provider saying it wanted credentials. False positives
+/// are cheap here — the worst case is offering a key prompt to someone who did
+/// not need one, and they can dismiss it. A false negative is the expensive
+/// one: a silent empty answer.
+pub fn looks_like_missing_credentials(status: u16, body: &str) -> bool {
+    if status == 401 || status == 403 {
+        return true;
+    }
+    // A 2xx that carries no complaint is simply a success.
+    if status == 429 || (200..300).contains(&status) || (400..500).contains(&status) {
+        return body_blames_credentials(body);
+    }
+    false
+}
+
+/// Does this response body say the request lacked credentials?
+///
+/// Matched case-insensitively on the phrases providers actually used, plus the
+/// Chinese "Authorization格式错误" which contains the ASCII word anyway. Kept to
+/// phrases rather than the bare word "key", which appears in perfectly ordinary
+/// completions and in unrelated errors ("unknown key in request").
+fn body_blames_credentials(body: &str) -> bool {
+    let haystack = body.to_ascii_lowercase();
+    const PHRASES: &[&str] = &[
+        "api key",
+        "apikey",
+        "api_key",
+        "authorization",
+        "unauthorized",
+        "authentication",
+        "missing credentials",
+        "no credentials",
+        "invalid token",
+        "missing token",
+        "auth error",
+        "autherror",
+    ];
+    PHRASES.iter().any(|needle| haystack.contains(needle))
+}
+
+#[cfg(test)]
+mod missing_credentials_tests {
+    use super::looks_like_missing_credentials;
+
+    // Every fixture below is a real body captured on 2026-09-11 by probing the
+    // provider without an Authorization header. They are here because each one
+    // broke a simpler rule someone would reasonably have written first.
+
+    #[test]
+    fn a_plain_401_needs_no_body() {
+        assert!(looks_like_missing_credentials(401, ""));
+        assert!(looks_like_missing_credentials(403, ""));
+    }
+
+    #[test]
+    fn openrouter_401_is_recognised() {
+        assert!(looks_like_missing_credentials(
+            401,
+            r#"{"error":{"message":"No cookie auth credentials found","code":401}}"#
+        ));
+    }
+
+    #[test]
+    fn iflowcn_hides_an_auth_error_inside_a_200() {
+        // The case that kills status-only logic.
+        assert!(looks_like_missing_credentials(
+            200,
+            r#"{"status":"434","msg":"Invalid apiKey，get your apiKey from ..."}"#
+        ));
+    }
+
+    #[test]
+    fn poe_and_scnet_report_it_as_a_400() {
+        assert!(looks_like_missing_credentials(
+            400,
+            r#"{"error": {"message": "You didn't provide an API key."}}"#
+        ));
+        assert!(looks_like_missing_credentials(
+            400,
+            r#"{"error":{"message":"Authorization格式错误，正确格式为Bearer <key>"}}"#
+        ));
+    }
+
+    #[test]
+    fn a_real_completion_is_not_an_auth_failure() {
+        // ovhcloud and kilo both answered like this, anonymously.
+        assert!(!looks_like_missing_credentials(
+            200,
+            r#"{"id":"chatcmpl-97c2b9fa","choices":[{"index":0,"message":{"content":"OK"}}]}"#
+        ));
+    }
+
+    #[test]
+    fn a_rate_limit_is_not_a_missing_key() {
+        // opencode: the request was ACCEPTED without credentials and then
+        // throttled. Prompting for a key here would be a lie about the cause.
+        assert!(!looks_like_missing_credentials(
+            429,
+            r#"{"type":"error","error":{"type":"FreeUsageLimitError","message":"Rate limit exceeded. Please try again later."}}"#
+        ));
+    }
+
+    #[test]
+    fn other_failures_are_left_alone() {
+        assert!(!looks_like_missing_credentials(404, "404 page not found"));
+        assert!(!looks_like_missing_credentials(
+            410,
+            r#"{"title":"Gone","status":410}"#
+        ));
+        assert!(!looks_like_missing_credentials(
+            500,
+            "<html><head><title>Amazon</title>"
+        ));
+        // A model complaint is not a credential complaint.
+        assert!(!looks_like_missing_credentials(
+            400,
+            r#"{"error":{"message":"Model glm-5-free is not supported"}}"#
+        ));
+    }
+
+    #[test]
+    fn the_word_key_alone_does_not_trigger_it() {
+        // "key" appears in ordinary errors; only credential phrases count.
+        assert!(!looks_like_missing_credentials(
+            400,
+            r#"{"error":{"message":"unknown key 'temperatur' in request"}}"#
+        ));
+    }
+}

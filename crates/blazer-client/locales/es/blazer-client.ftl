@@ -209,6 +209,9 @@ provider-api-key-saved-server-with-model = API key guardada y provider activo en
 provider-api-key-saved-but-select-error = API key guardada pero no se pudo cambiar el provider: { $error }
 provider-api-key-save-error-server = No se pudo guardar la API key en el server: { $error }
 provider-api-key-saved-direct = API key guardada para { $provider } y provider activado.
+provider-selected-without-key = Provider { $provider } activado SIN API key. Verás solo lo que sirva sin credenciales; si hace falta una, te la pediré al primer intento.
+provider-api-key-required-server = El provider del server necesita su API key: vuelve a abrir el selector y escríbela.
+provider-needs-api-key = { $provider } sí necesita API key. Escribe /provider { $provider } para introducirla.
 provider-api-key-save-error-direct = No se pudo guardar la API key: { $error }
 provider-added-server = Provider '{ $provider }' añadido al server y API key guardada.
 provider-add-error-server = No se pudo añadir el provider al server: { $error }
@@ -794,9 +797,16 @@ help-cmd-provider-title = /provider
 help-cmd-provider-summary = Abrir el selector de providers.
 help-cmd-provider-detail = Gestiona providers LLM. Subcomandos: models (listar), api-key (establecer/limpiar), disconnect, oracle. Sin argumentos abre el selector de providers.
 
+help-filter-hint = escribe para filtrar (regex)
+
 help-cmd-server-title = /server
-help-cmd-server-summary = Guardar la URL del blazer-server.
-help-cmd-server-detail = Configura el endpoint remoto del blazer-server para operación en modo servidor.
+help-cmd-server-summary = Cambiar entre modo server y modo directo.
+help-cmd-server-detail =
+    `/server <url>` pasa a modo server y guarda ese endpoint.
+    `/server direct` (o `off`, `disable`) vuelve a modo directo, donde la TUI
+    habla con el proveedor ella misma.
+    El resumen antes decía solo "guardar la URL", así que la única forma
+    documentada de volver a directo era no existir.
 
 help-cmd-login-title = /login
 help-cmd-login-summary = Iniciar sesión en el blazer-server (guarda el JWT).

@@ -348,8 +348,40 @@ impl App {
         let provider_id = step.provider_id.clone();
         let api_key = step.input.trim().to_string();
 
-        if api_key.is_empty() && step.source != ProviderPickerSource::ServerAddable {
-            return true;
+        // An empty key used to swallow the Enter here and return with no
+        // message: the key looked broken, and a provider that serves
+        // anonymous requests (opencode, kilo, ovhcloud — the three of 64
+        // measured on 2026-09-11) was unreachable through this modal even
+        // though `/provider <id>` typed by hand switched to it fine. The two
+        // paths now agree: skipping the key selects the provider, and whether
+        // it actually needed one is settled by the first request, not guessed
+        // at here. See `looks_like_missing_credentials`.
+        if api_key.is_empty() {
+            if step.source == ProviderPickerSource::ServerAddable {
+                // The server's add-provider flow writes a provider record
+                // rather than switching this client; it has its own
+                // validation, so let it through unchanged.
+            } else if step.source == ProviderPickerSource::Direct {
+                self.close_modal();
+                self.handle_command(&format!("/provider {}", provider_id));
+                self.push_system_message(
+                    i18n::t(
+                        &self.lang,
+                        "provider-selected-without-key",
+                        &[("provider", &provider_id)],
+                    )
+                    .to_string(),
+                );
+                return true;
+            } else {
+                // Server mode: the server holds the credential, and clearing
+                // it from here would silently unconfigure a working backend.
+                self.close_modal();
+                self.push_system_message(
+                    i18n::t_simple(&self.lang, "provider-api-key-required-server").to_string(),
+                );
+                return true;
+            }
         }
 
         let msg = match step.source {

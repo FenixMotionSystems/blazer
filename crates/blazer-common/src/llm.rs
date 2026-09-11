@@ -582,6 +582,24 @@ pub struct DirectProviderCatalogEntry {
     /// `model_context_sizes`. Beats the provider-level `max_tokens` below.
     #[serde(default)]
     pub model_output_tokens: BTreeMap<String, u32>,
+    /// Per-model wire format ("responses", "anthropic", "openai"), keyed by
+    /// model id.
+    ///
+    /// One provider can serve several formats at once, and models.dev says so
+    /// per model rather than per provider — `provider.npm` on the model names
+    /// the SDK package that talks to it. OpenCode Zen is the case that forced
+    /// this: `muse-spark-1.3-contributor-free` is `@ai-sdk/openai`, served
+    /// only over `/responses`, while `nemotron-3.5-lightning-free` has no
+    /// per-model package and answers on `/chat/completions`. Asking for Muse
+    /// on chat/completions returns a bare `500 Internal server error` — their
+    /// router finds no entry for the format and falls through to a catch-all
+    /// (verified 2026-09-11 against the live endpoint and their own
+    /// `routes/zen/util/handler.ts`).
+    ///
+    /// Empty means "use the provider-wide format", which is what every
+    /// single-format provider wants.
+    #[serde(default)]
+    pub model_api_formats: BTreeMap<String, String>,
     #[serde(default)]
     pub temperature: Option<f32>,
     #[serde(default)]
@@ -926,6 +944,7 @@ fn seed_direct_provider_catalog() -> Vec<DirectProviderCatalogEntry> {
             model_names: Default::default(),
             model_context_sizes: BTreeMap::new(),
             model_output_tokens: BTreeMap::new(),
+            model_api_formats: BTreeMap::new(),
             temperature: None,
             max_tokens: None,
             top_p: None,

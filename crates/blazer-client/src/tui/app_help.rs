@@ -221,4 +221,84 @@ mod tests {
         assert_eq!(clamp(2, 2), 1);
         let _ = &mut m;
     }
+
+    /// The real catalogue, resolved through the real Spanish strings.
+    ///
+    /// The unit tests above use synthetic entries, which cannot catch the bug
+    /// that actually bit: a summary that does not contain the word a reader
+    /// would search for.
+    fn es() -> unic_langid::LanguageIdentifier {
+        "es".parse().expect("es is a valid language tag")
+    }
+
+    fn find_real(query: &str) -> Vec<String> {
+        let all = crate::tui::modals::help_entries();
+        let mut m = crate::tui::modals::HelpModal {
+            filtered_indices: (0..all.len()).collect(),
+            all,
+            filter: query.to_string(),
+            selected: 0,
+            scroll: 0,
+            detail_open: false,
+            regex_error: None,
+        };
+        let resolve = |k: &str| crate::tui::i18n::t_simple(&es(), k).to_string();
+        App::refilter_help(&mut m, &resolve);
+        assert!(m.regex_error.is_none(), "regex rejected: {query}");
+        m.filtered_indices
+            .iter()
+            .map(|&i| resolve(m.all[i].title_key))
+            .collect()
+    }
+
+    #[test]
+    fn searching_for_direct_mode_finds_the_command_that_does_it() {
+        // The bug, exactly as it happened: `/server direct` is how you leave
+        // server mode, but the help summary said only "guardar la URL del
+        // blazer-server" — so searching the help for the thing you want found
+        // nothing, and fifty entries had to be read by eye.
+        let hits = find_real("directo");
+        assert!(
+            hits.iter().any(|t| t == "/server"),
+            "searching 'directo' did not surface /server; got {hits:?}"
+        );
+    }
+
+    #[test]
+    fn the_filter_narrows_and_is_case_insensitive() {
+        let all = find_real("");
+        let some = find_real("SERVER");
+        assert!(!all.is_empty());
+        assert!(some.len() < all.len(), "filter did not narrow anything");
+        assert!(some.iter().any(|t| t == "/server"));
+    }
+
+    #[test]
+    fn several_fragments_must_all_match() {
+        // Whitespace-separated fragments are ANDed, which is what makes the
+        // search usable on a list this long.
+        let one = find_real("modo");
+        let two = find_real("modo server");
+        assert!(two.len() <= one.len());
+        assert!(two.iter().any(|t| t == "/server"));
+    }
+
+    #[test]
+    fn a_broken_regex_reports_instead_of_matching_everything() {
+        let all = crate::tui::modals::help_entries();
+        let mut m = crate::tui::modals::HelpModal {
+            filtered_indices: (0..all.len()).collect(),
+            all,
+            filter: "(".to_string(),
+            selected: 0,
+            scroll: 0,
+            detail_open: false,
+            regex_error: None,
+        };
+        App::refilter_help(&mut m, |k: &str| {
+            crate::tui::i18n::t_simple(&es(), k).to_string()
+        });
+        assert!(m.regex_error.is_some());
+        assert!(m.filtered_indices.is_empty());
+    }
 }

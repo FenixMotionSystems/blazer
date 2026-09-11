@@ -451,7 +451,37 @@ impl App {
             .unwrap_or_else(|| "direct".into())
     }
 
+    /// The wire format models.dev declares for this exact model, if any.
+    ///
+    /// One provider can serve several at once: OpenCode Zen answers
+    /// `muse-spark-*-contributor-free` only on `/responses` and its Nemotron
+    /// models only on `/chat/completions`. A single `[connection].api_format`
+    /// cannot express that — set it for one and the other breaks — so the
+    /// catalogue decides per model and the config setting becomes the fallback
+    /// for models the catalogue says nothing about.
+    fn catalog_api_format_for_active_model() -> Option<String> {
+        let provider_id = Self::current_client_direct_provider_id()?;
+        let connection = Self::current_client_connection().ok()?;
+        let model = connection
+            .model_name
+            .or(connection.model)
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty())?;
+        let cwd = std::env::current_dir().ok();
+        blazer_common::llm::load_direct_provider_catalog(cwd.as_deref())
+            .into_iter()
+            .find(|entry| entry.id == provider_id)?
+            .model_api_formats
+            .get(&model)
+            .cloned()
+    }
+
     pub(super) fn resolved_api_format() -> String {
+        // The catalogue first: it knows what this model actually speaks, and a
+        // stale hand-set `api_format` should not override a fact.
+        if let Some(format) = Self::catalog_api_format_for_active_model() {
+            return format;
+        }
         Self::current_client_connection()
             .ok()
             .and_then(|connection| connection.api_format)

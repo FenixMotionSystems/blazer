@@ -1778,10 +1778,25 @@ pub fn render_help_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     if !modal.filtered_indices.is_empty() {
         state.select(Some(modal.selected));
     }
+    // The filter has always been a regex — it just never said so. With an
+    // empty filter the title read " /help — " and stopped, so the search was
+    // invisible: Javiju went looking for how to leave server mode through
+    // fifty-odd entries without knowing he could type "server" and see three.
     let title = if let Some(err) = &modal.regex_error {
         format!(" /help — filtro inválido: {} ", err)
+    } else if modal.filter.trim().is_empty() {
+        format!(
+            " /help — {} · {} ",
+            resolve("help-filter-hint"),
+            modal.all.len()
+        )
     } else {
-        format!(" /help — {} ", modal.filter)
+        format!(
+            " /help — {} · {}/{} ",
+            modal.filter,
+            modal.filtered_indices.len(),
+            modal.all.len()
+        )
     };
     let list = List::new(rows)
         .block(

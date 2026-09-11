@@ -209,6 +209,9 @@ provider-api-key-saved-server-with-model = API key saved and provider active on 
 provider-api-key-saved-but-select-error = API key saved but could not switch provider: { $error }
 provider-api-key-save-error-server = Could not save API key on server: { $error }
 provider-api-key-saved-direct = API key saved for { $provider } and provider activated.
+provider-selected-without-key = Provider { $provider } activated WITHOUT an API key. You will only see what it serves without credentials; if one turns out to be needed, you will be asked on the first attempt.
+provider-api-key-required-server = The server's provider needs its API key: reopen the picker and type it.
+provider-needs-api-key = { $provider } does need an API key. Type /provider { $provider } to enter it.
 provider-api-key-save-error-direct = Could not save API key: { $error }
 provider-added-server = Provider '{ $provider }' added to server and API key saved.
 provider-add-error-server = Could not add provider to server: { $error }
@@ -794,9 +797,16 @@ help-cmd-provider-title = /provider
 help-cmd-provider-summary = Open the provider selector.
 help-cmd-provider-detail = Manages LLM providers. Subcommands: models (list), api-key (set/clear), disconnect, oracle. Opens the provider picker without arguments.
 
+help-filter-hint = type to filter (regex)
+
 help-cmd-server-title = /server
-help-cmd-server-summary = Save the blazer-server URL.
-help-cmd-server-detail = Configures the remote blazer-server endpoint for server-mode operation.
+help-cmd-server-summary = Switch between server mode and direct mode.
+help-cmd-server-detail =
+    `/server <url>` switches to server mode and saves that endpoint.
+    `/server direct` (or `off`, `disable`) returns to direct mode, where the
+    TUI talks to the provider itself.
+    The summary used to say only "save the URL", which left the way back to
+    direct mode undocumented.
 
 help-cmd-login-title = /login
 help-cmd-login-summary = Log in to blazer-server (saves the JWT).
