@@ -267,6 +267,10 @@ fn spawn_poller(state: Arc<AppState>, pending: PendingLogin) {
                 &http,
                 issuer,
                 &pending.device_auth_id,
+                // Required by the endpoint: polling without it never reports
+                // approval, so the login sits "waiting" until it times out on
+                // a code the user already typed in.
+                &pending.user_code,
                 now_unix(),
             )
             .await

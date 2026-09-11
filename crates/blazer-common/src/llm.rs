@@ -1495,6 +1495,16 @@ pub fn openai_compat_models_url(base_url: &str) -> Result<String> {
         return Err(anyhow!("provider base_url cannot be empty"));
     }
 
+    // A base that already names the endpoint — the ChatGPT subscription's
+    // `.../backend-api/codex/responses` — is a full path, not a root to append
+    // a version to. Appending produced `.../responses/v1/models`, which is not
+    // a route anywhere and came back as a 403 HTML page: a nonsense URL that
+    // read like an authorization failure and sent the search in the wrong
+    // direction entirely.
+    if let Some(root) = base.strip_suffix("/responses") {
+        return Ok(format!("{root}/models"));
+    }
+
     if base.ends_with("/v1") {
         Ok(format!("{}/models", base))
     } else {
@@ -1526,6 +1536,13 @@ pub async fn fetch_openai_compat_models(config: &ProviderConfig) -> Result<Vec<S
     {
         request = request.bearer_auth(api_key);
     }
+
+    // The same extra headers a completion carries. Listing models used to send
+    // the bearer alone, which is a complete-looking credential that some
+    // providers reject: the ChatGPT subscription needs its account header here
+    // exactly as it does on `/responses`, and answered 403 with an HTML page
+    // without it.
+    request = apply_extra_headers(request, &config.extra_headers);
 
     let response = request
         .send()
@@ -5063,6 +5080,45 @@ mod native_tool_tests {
         );
         // Unmanaged keys still pass through in the same call.
         assert_eq!(body["seed"], serde_json::json!(42));
+    }
+
+    // ── Model listing URLs ───────────────────────────────────────────────────
+
+    #[test]
+    fn a_base_naming_the_endpoint_is_not_given_a_version_segment() {
+        // The ChatGPT subscription's base IS a full path. Appending `/v1/models`
+        // built `.../responses/v1/models`, a route that exists nowhere and
+        // answered 403 with an HTML page — which reads as an authorization
+        // failure and sent the whole investigation the wrong way.
+        assert_eq!(
+            openai_compat_models_url("https://chatgpt.com/backend-api/codex/responses").unwrap(),
+            "https://chatgpt.com/backend-api/codex/models"
+        );
+    }
+
+    #[test]
+    fn an_ordinary_base_still_gets_its_version_segment() {
+        assert_eq!(
+            openai_compat_models_url("https://opencode.ai/zen").unwrap(),
+            "https://opencode.ai/zen/v1/models"
+        );
+        assert_eq!(
+            openai_compat_models_url("https://opencode.ai/zen/v1").unwrap(),
+            "https://opencode.ai/zen/v1/models"
+        );
+    }
+
+    #[test]
+    fn a_trailing_slash_does_not_change_the_answer() {
+        assert_eq!(
+            openai_compat_models_url("https://chatgpt.com/backend-api/codex/responses/").unwrap(),
+            "https://chatgpt.com/backend-api/codex/models"
+        );
+    }
+
+    #[test]
+    fn an_empty_base_is_refused_rather_than_building_a_bare_path() {
+        assert!(openai_compat_models_url("   ").is_err());
     }
 
     // ── OpenCode Go session header ───────────────────────────────────────────

@@ -263,12 +263,35 @@ pub const DEVICE_CODE_MAX_WAIT_SECS: u64 = 15 * 60;
 /// into a busy loop against the auth server.
 pub const DEVICE_CODE_DEFAULT_INTERVAL_SECS: u64 = 5;
 
+/// Where the device endpoints live: under `/api/accounts`, not at the root.
+///
+/// Getting this wrong does not 404 — `https://auth.openai.com/deviceauth/*` is
+/// behind a Cloudflare bot challenge and answers **403 with an HTML page**,
+/// which reads exactly like "the flow was rejected" and sent this whole feature
+/// looking for an authorization problem that did not exist.
+fn device_api_base(issuer: &str) -> String {
+    format!("{}/api/accounts", issuer.trim_end_matches('/'))
+}
+
+/// Where the user types the code. The issuer's own page, not chatgpt.com.
+pub fn device_verification_url(issuer: &str) -> String {
+    format!("{}/codex/device", issuer.trim_end_matches('/'))
+}
+
+/// The redirect URI the device exchange must claim.
+///
+/// Never opened by anyone: the issuer requires the value it bound the
+/// authorization code to, and for this flow that is its own callback path.
+fn device_redirect_uri(issuer: &str) -> String {
+    format!("{}/deviceauth/callback", issuer.trim_end_matches('/'))
+}
+
 pub fn device_usercode_url(issuer: &str) -> String {
-    format!("{}/deviceauth/usercode", issuer.trim_end_matches('/'))
+    format!("{}/deviceauth/usercode", device_api_base(issuer))
 }
 
 pub fn device_token_url(issuer: &str) -> String {
-    format!("{}/deviceauth/token", issuer.trim_end_matches('/'))
+    format!("{}/deviceauth/token", device_api_base(issuer))
 }
 
 /// What the user has to type, and where.
@@ -277,14 +300,29 @@ pub struct DeviceCodeStart {
     pub device_auth_id: String,
     #[serde(alias = "user_code", alias = "usercode")]
     pub user_code: String,
+    /// Seconds between polls — and the live endpoint sends it as the STRING
+    /// `"5"`, not the number `5`. Typed loosely because a stricter shape fails
+    /// the whole deserialization, turning a working login into "respuesta
+    /// ilegible" over a field that only paces a loop.
     #[serde(default)]
-    pub interval: Option<u64>,
+    pub interval: Option<serde_json::Value>,
 }
 
 impl DeviceCodeStart {
+    /// Seconds between polls, accepting the number or the string form.
+    ///
+    /// Clamped to something sane at both ends: a `0` would busy-loop against
+    /// the auth server, and an absurd value would make the login look hung.
     pub fn poll_interval_secs(&self) -> u64 {
         self.interval
+            .as_ref()
+            .and_then(|value| match value {
+                serde_json::Value::Number(number) => number.as_u64(),
+                serde_json::Value::String(text) => text.trim().parse::<u64>().ok(),
+                _ => None,
+            })
             .filter(|seconds| *seconds > 0)
+            .map(|seconds| seconds.min(60))
             .unwrap_or(DEVICE_CODE_DEFAULT_INTERVAL_SECS)
     }
 }
@@ -359,15 +397,23 @@ pub async fn start_device_login(
     http: &reqwest::Client,
     issuer: &str,
 ) -> Result<DeviceCodeStart> {
+    // JSON, not a form. The endpoint answers 403 to a form-encoded body, which
+    // is indistinguishable from the Cloudflare challenge served at the wrong
+    // path — two different mistakes with one misleading status code.
     let response = http
         .post(device_usercode_url(issuer))
-        .form(&[("client_id", CLIENT_ID)])
+        .json(&serde_json::json!({ "client_id": CLIENT_ID }))
         .send()
         .await?;
     if !response.status().is_success() {
+        let status = response.status().as_u16();
+        let hint = if status == 403 {
+            " — a 403 here is usually the bot challenge on the wrong path, not a rejected client"
+        } else {
+            ""
+        };
         return Err(anyhow!(
-            "device login could not be started: HTTP {}",
-            response.status().as_u16()
+            "device login could not be started: HTTP {status}{hint}"
         ));
     }
     Ok(response.json::<DeviceCodeStart>().await?)
@@ -387,14 +433,18 @@ pub async fn poll_device_login(
     http: &reqwest::Client,
     issuer: &str,
     device_auth_id: &str,
+    user_code: &str,
     now_unix: i64,
 ) -> Result<DevicePoll> {
     let response = http
         .post(device_token_url(issuer))
-        .form(&[
-            ("client_id", CLIENT_ID),
-            ("device_auth_id", device_auth_id),
-        ])
+        .json(&serde_json::json!({
+            "device_auth_id": device_auth_id,
+            // Required. Polling without it never reports approval, so the
+            // login would sit "waiting" until it timed out on a code the user
+            // had already typed in.
+            "user_code": user_code,
+        }))
         .send()
         .await?;
     // Status is all there is to go on: this issuer signals "not approved yet"
@@ -403,7 +453,14 @@ pub async fn poll_device_login(
     match classify_device_poll(response.status().as_u16()) {
         DevicePollOutcome::Pending => Ok(DevicePoll::Pending),
         DevicePollOutcome::Ready => {
-            let tokens = response.json::<TokenResponse>().await?;
+            // Approval does NOT hand over tokens. It hands over an
+            // authorization code plus the PKCE pair the issuer generated for
+            // it, and those still have to be exchanged — the same
+            // `/oauth/token` call the browser flow makes, with the issuer's own
+            // callback as the redirect_uri, because that is what the code was
+            // bound to.
+            let approved = response.json::<DeviceApproval>().await?;
+            let tokens = exchange_device_code(http, issuer, &approved).await?;
             Ok(DevicePoll::Approved(StoredTokens::from_response(
                 tokens, now_unix,
             )))
@@ -413,6 +470,43 @@ pub async fn poll_device_login(
             response.status().as_u16()
         )),
     }
+}
+
+/// What the device endpoint returns once the user approves.
+#[derive(Debug, Clone, Deserialize)]
+pub struct DeviceApproval {
+    pub authorization_code: String,
+    pub code_verifier: String,
+    #[serde(default)]
+    pub code_challenge: String,
+}
+
+/// Trade an approved device authorization for real tokens.
+async fn exchange_device_code(
+    http: &reqwest::Client,
+    issuer: &str,
+    approved: &DeviceApproval,
+) -> Result<TokenResponse> {
+    let response = http
+        .post(token_endpoint(issuer))
+        .form(&[
+            ("grant_type", "authorization_code"),
+            ("code", approved.authorization_code.as_str()),
+            ("redirect_uri", device_redirect_uri(issuer).as_str()),
+            ("client_id", CLIENT_ID),
+            ("code_verifier", approved.code_verifier.as_str()),
+        ])
+        .send()
+        .await?;
+    if !response.status().is_success() {
+        let status = response.status().as_u16();
+        let body = response.text().await.unwrap_or_default();
+        return Err(anyhow!(
+            "device code exchange failed: HTTP {status}: {}",
+            body.chars().take(300).collect::<String>()
+        ));
+    }
+    Ok(response.json::<TokenResponse>().await?)
 }
 
 /// Trade a refresh token for a fresh access token.
@@ -538,6 +632,92 @@ mod tests {
             std::env::set_var("CODEX_AUTH_FILE", &path);
         }
         (path, guard)
+    }
+
+    #[test]
+    fn the_device_endpoints_live_under_the_accounts_api() {
+        // Measured 2026-09-11: the root paths are behind a Cloudflare bot
+        // challenge and answer 403 with an HTML page, which reads exactly like
+        // a rejected client. The working paths carry `/api/accounts`.
+        assert_eq!(
+            device_usercode_url(DEFAULT_ISSUER),
+            "https://auth.openai.com/api/accounts/deviceauth/usercode"
+        );
+        assert_eq!(
+            device_token_url(DEFAULT_ISSUER),
+            "https://auth.openai.com/api/accounts/deviceauth/token"
+        );
+    }
+
+    #[test]
+    fn the_device_exchange_claims_the_issuers_own_callback() {
+        // Never opened by anyone — but the code was bound to it, so the
+        // exchange has to name it or the token endpoint refuses.
+        assert_eq!(
+            device_redirect_uri(DEFAULT_ISSUER),
+            "https://auth.openai.com/deviceauth/callback"
+        );
+    }
+
+    #[test]
+    fn the_poll_interval_accepts_the_string_the_endpoint_actually_sends() {
+        // The live response carries `"interval": "5"`. A u64 field fails the
+        // whole deserialization, turning a working login into "respuesta
+        // ilegible" over a field that only paces a loop.
+        let start: DeviceCodeStart = serde_json::from_value(serde_json::json!({
+            "device_auth_id": "deviceauth_1",
+            "user_code": "7TOC-LIOXE",
+            "interval": "5",
+        }))
+        .expect("the live shape parses");
+
+        assert_eq!(start.poll_interval_secs(), 5);
+    }
+
+    #[test]
+    fn a_numeric_or_missing_interval_still_works() {
+        let numeric: DeviceCodeStart = serde_json::from_value(serde_json::json!({
+            "device_auth_id": "d", "user_code": "c", "interval": 7,
+        }))
+        .unwrap();
+        assert_eq!(numeric.poll_interval_secs(), 7);
+
+        let absent: DeviceCodeStart = serde_json::from_value(serde_json::json!({
+            "device_auth_id": "d", "user_code": "c",
+        }))
+        .unwrap();
+        assert_eq!(absent.poll_interval_secs(), DEVICE_CODE_DEFAULT_INTERVAL_SECS);
+    }
+
+    #[test]
+    fn a_zero_or_absurd_interval_cannot_busy_loop_or_hang() {
+        let zero: DeviceCodeStart = serde_json::from_value(serde_json::json!({
+            "device_auth_id": "d", "user_code": "c", "interval": 0,
+        }))
+        .unwrap();
+        assert_eq!(zero.poll_interval_secs(), DEVICE_CODE_DEFAULT_INTERVAL_SECS);
+
+        let absurd: DeviceCodeStart = serde_json::from_value(serde_json::json!({
+            "device_auth_id": "d", "user_code": "c", "interval": 99999,
+        }))
+        .unwrap();
+        assert_eq!(absurd.poll_interval_secs(), 60, "clamped, not obeyed");
+    }
+
+    #[test]
+    fn approval_is_an_authorization_code_not_a_token() {
+        // The step this flow was missing entirely: approval hands over a code
+        // plus the issuer's own PKCE pair, and those still have to be exchanged
+        // at /oauth/token. Parsing it as a token response found nothing.
+        let approval: DeviceApproval = serde_json::from_value(serde_json::json!({
+            "authorization_code": "ac_123",
+            "code_verifier": "ver",
+            "code_challenge": "chal",
+        }))
+        .expect("the approval shape parses");
+
+        assert_eq!(approval.authorization_code, "ac_123");
+        assert_eq!(approval.code_verifier, "ver");
     }
 
     #[tokio::test]
