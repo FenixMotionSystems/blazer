@@ -83,11 +83,19 @@ impl App {
 
     /// Ctrl+D in the session picker: arm, then delete.
     ///
-    /// Returns the message to show. Refuses the session currently open —
-    /// deleting the transcript being written into is a different, messier
-    /// operation than "remove an old chat", and quietly doing it would leave
-    /// the running agent writing to a file that no longer has a home.
+    /// Returns the message to show. Refuses any session with a RUNNING agent,
+    /// not merely the one on screen: the TUI drives several at once (swarm
+    /// members, background turns), and deleting the transcript an agent is
+    /// mid-write into would leave it writing to a file with no home. The
+    /// picker already marks these with a spinner, so the rule the user sees
+    /// and the rule enforced here are the same one.
     pub(super) fn session_picker_delete(&mut self) -> Option<String> {
+        let running_ids: std::collections::HashSet<String> = self
+            .sessions
+            .values()
+            .filter(|session| session.is_agent_running)
+            .filter_map(|session| session.session.as_ref().map(|entry| entry.id.clone()))
+            .collect();
         let active_id = self
             .active_session()
             .and_then(|session| session.session.as_ref())
@@ -99,6 +107,10 @@ impl App {
         let Some(highlighted) = modal.highlighted().map(|entry| entry.id.clone()) else {
             return Some(i18n::t_simple(&self.lang, "session-delete-nothing").to_string());
         };
+        if running_ids.contains(&highlighted) {
+            modal.pending_delete = None;
+            return Some(i18n::t_simple(&self.lang, "session-delete-running").to_string());
+        }
         if active_id.as_deref() == Some(highlighted.as_str()) {
             modal.pending_delete = None;
             return Some(i18n::t_simple(&self.lang, "session-delete-active").to_string());

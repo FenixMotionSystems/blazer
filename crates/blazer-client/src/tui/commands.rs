@@ -893,12 +893,31 @@ impl App {
                                 .server_url
                                 .unwrap_or_else(|| "http://localhost:8080".into());
                             let mode = connection.mode.unwrap_or_else(|| "direct".into());
+                            // The ws URL carries `?token=<server API token>`.
+                            // Printing it put a live credential into the chat
+                            // — which is persisted to conversation.jsonl and
+                            // uploaded by `/sync push`, so the secret left the
+                            // machine. Only the shape is useful here; the last
+                            // four characters are enough to tell two tokens
+                            // apart.
+                            let ws = crate::tui::utils::redact_url_token(
+                                &Self::server_chat_ws_url(&server_url),
+                            );
+                            // In direct mode the server fields are configured
+                            // but unused. Saying so beats listing them as if
+                            // they were what the TUI is talking to.
+                            let note = if mode == "direct" {
+                                "\n(en modo directo estos datos del server estan guardados pero no se usan)"
+                            } else {
+                                ""
+                            };
                             format!(
-                                "Modo de conexion: {}\nserver_url: {}\nws: {}\nfile: {}\nUsa /server <http://host:8080> para ir por server o /server direct para volver a directo.",
+                                "Modo de conexion: {}\nserver_url: {}\nws: {}\nfile: {}{}\nUsa /server <http://host:8080> para ir por server o /server direct para volver a directo.",
                                 mode,
                                 server_url,
-                                Self::server_chat_ws_url(&server_url),
-                                path.display()
+                                ws,
+                                path.display(),
+                                note
                             )
                         }
                         Err(error) => format!("No se pudo leer server_url: {}", error),

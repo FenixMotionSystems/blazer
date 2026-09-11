@@ -162,11 +162,26 @@ impl App {
 
         let label = effort.as_deref().unwrap_or("auto");
 
-        // Warn if the chosen effort isn't valid for the current provider/model
+        // Warn if the chosen effort isn't valid for the current provider/model.
+        //
+        // Catalogue first, same as the picker. Judging by the heuristic table
+        // told Javiju that `xhigh` "may not be supported" on a model whose
+        // models.dev entry lists it explicitly — a warning that is wrong is
+        // worse than none, because the next real one gets ignored too.
         let provider_warning = if let Some(effort_str) = effort.as_deref() {
             let (provider_id, model) = self.active_provider_and_model();
-            let (valid, provider_name) = valid_efforts_for_provider(&provider_id, &model);
-            if !valid.contains(&effort_str) {
+            let (valid, provider_name): (Vec<String>, String) =
+                match Self::catalog_effort_values(&provider_id, &model) {
+                    Some(values) => (values, model.clone()),
+                    None => {
+                        let (valid, name) = valid_efforts_for_provider(&provider_id, &model);
+                        (
+                            valid.iter().map(|value| value.to_string()).collect(),
+                            name.to_string(),
+                        )
+                    }
+                };
+            if !valid.iter().any(|value| value == effort_str) {
                 let valid_joined = valid.join(" | ");
                 Some(format!(
                     "  {}",
@@ -174,7 +189,7 @@ impl App {
                         self,
                         "effort-not-valid",
                         effort = effort_str,
-                        provider = provider_name,
+                        provider = &provider_name,
                         valid = valid_joined
                     )
                 ))
@@ -386,12 +401,12 @@ impl App {
             EffortPickerOption {
                 label: "max".into(),
                 value: Some("max".into()),
-                detail: "maximo en providers que lo traduzcan".into(),
+                detail: "el escalon mas alto".into(),
             },
             EffortPickerOption {
                 label: "xhigh".into(),
                 value: Some("xhigh".into()),
-                detail: "variante extendida si el modelo la soporta".into(),
+                detail: "un escalon por encima de high".into(),
             },
         ]
     }

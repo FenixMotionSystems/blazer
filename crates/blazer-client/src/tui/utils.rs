@@ -791,3 +791,53 @@ mod goal_command_tests {
         assert!(msg.contains("soft_criteria"));
     }
 }
+
+/// Replace the value of a `token=` query parameter with a masked stand-in.
+///
+/// The chat transcript is written to `conversation.jsonl` and `/sync push`
+/// uploads it, so anything printed there leaves the machine. A URL is still
+/// useful to see — host, path, whether a token is attached at all — but its
+/// credential is not, and `mask_secret` keeps the last four characters so two
+/// tokens can still be told apart.
+pub fn redact_url_token(url: &str) -> String {
+    let Some(at) = url.find("token=") else {
+        return url.to_string();
+    };
+    let value_start = at + "token=".len();
+    let value_end = url[value_start..]
+        .find('&')
+        .map(|offset| value_start + offset)
+        .unwrap_or(url.len());
+    format!(
+        "{}{}{}",
+        &url[..value_start],
+        mask_secret(&url[value_start..value_end]),
+        &url[value_end..]
+    )
+}
+
+#[cfg(test)]
+mod redact_url_token_tests {
+    use super::redact_url_token;
+
+    #[test]
+    fn the_token_is_masked_and_the_rest_survives() {
+        let masked = redact_url_token("ws://server:8181/ws/chat?token=REDACTED");
+        assert!(masked.starts_with("ws://server:8181/ws/chat?token="));
+        assert!(!masked.contains("iPK1hQiKn0aWQNbXQZnKNUYnBRkfFCM_"));
+        assert!(masked.ends_with("FCM_"), "the tail stays, to tell tokens apart: {masked}");
+    }
+
+    #[test]
+    fn a_token_followed_by_other_params_keeps_them() {
+        let masked = redact_url_token("ws://h/ws?token=secretsecret&surface=tui");
+        assert!(masked.ends_with("&surface=tui"));
+        assert!(!masked.contains("secretsecret"));
+    }
+
+    #[test]
+    fn a_url_with_no_token_is_untouched() {
+        let url = "ws://server:8181/ws/chat";
+        assert_eq!(redact_url_token(url), url);
+    }
+}

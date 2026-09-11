@@ -76,6 +76,7 @@ session-delete-arm = Ctrl+D again to delete «{ $title }». Any other key cancel
 session-deleted = Session deleted: { $title }
 session-delete-failed = Could not delete the session: { $error }
 session-delete-active = You cannot delete the session you are in. Switch to another first.
+session-delete-running = That session has a running agent. Let it finish or cancel it before deleting.
 session-delete-nothing = No session is selected.
 no-saved-sessions = No saved sessions. Use /new to create one.
 no-title = Untitled

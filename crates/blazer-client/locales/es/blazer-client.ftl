@@ -76,6 +76,7 @@ session-delete-arm = Ctrl+D otra vez para borrar «{ $title }». Cualquier otra 
 session-deleted = Sesion borrada: { $title }
 session-delete-failed = No se pudo borrar la sesion: { $error }
 session-delete-active = No puedes borrar la sesion abierta. Cambia a otra primero.
+session-delete-running = Esa sesion tiene un agente trabajando. Espera a que termine o cancelala antes de borrarla.
 session-delete-nothing = No hay ninguna sesion seleccionada.
 no-saved-sessions = No hay sesiones guardadas. Usa /new para crear una.
 no-title = Sin título
