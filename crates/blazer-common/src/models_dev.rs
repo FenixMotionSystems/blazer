@@ -365,10 +365,36 @@ pub fn cache_is_stale(written_at: u64, now: u64, ttl: u64) -> bool {
     written_at == 0 || now.saturating_sub(written_at) >= ttl
 }
 
+/// True when the cache was written by a parser that knew less than this one.
+///
+/// Age is not the only way a cache goes wrong. One written minutes ago by the
+/// previous build is missing whatever the current build learned to read, and
+/// since the cache wins over the baked snapshot, it actively hides the better
+/// data for a full TTL.
+pub fn cache_schema_is_outdated(schema_version: u32) -> bool {
+    schema_version < CACHE_SCHEMA_VERSION
+}
+
+/// Bumped whenever the parser learns to extract a field it did not before.
+///
+/// Without this, a cache stays "fresh" for 24h after being written by an older
+/// build — and because the cache is preferred over the baked snapshot, a
+/// perfectly good snapshot gets shadowed by a file that is merely recent. It
+/// bit twice on 2026-09-11: first `model_api_formats`, then
+/// `model_effort_values`, each time presenting as "the fix did not work" when
+/// the fix was fine and the cache was simply written by yesterday's parser.
+///
+/// 1 = pre-versioning (absent field), 2 = per-model wire format + effort ladder.
+const CACHE_SCHEMA_VERSION: u32 = 2;
+
 /// The refreshed cache contents (entries + the unix timestamp we wrote it).
 #[derive(serde::Serialize, serde::Deserialize)]
 struct CacheFile {
     fetched_at: u64,
+    /// Absent in every cache written before versioning existed, which `default`
+    /// turns into 0 — correctly older than any real version, so those refresh.
+    #[serde(default)]
+    schema_version: u32,
     providers: Vec<DirectProviderCatalogEntry>,
 }
 
@@ -380,11 +406,26 @@ pub fn cached_entries() -> Vec<DirectProviderCatalogEntry> {
     let Ok(text) = std::fs::read_to_string(&path) else {
         return Vec::new();
     };
+    // A cache from an older parser is treated as absent, not as truth: it
+    // would otherwise shadow the baked snapshot — which DOES carry the newer
+    // fields — until the next refresh landed.
     let mut entries = serde_json::from_str::<CacheFile>(&text)
-        .map(|c| c.providers)
+        .ok()
+        .filter(|cache| !cache_schema_is_outdated(cache.schema_version))
+        .map(|cache| cache.providers)
         .unwrap_or_default();
     apply_baked_tool_mode_overrides(&mut entries);
     entries
+}
+
+fn cached_schema_version() -> u32 {
+    let Some(path) = cache_path() else { return 0 };
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return 0;
+    };
+    serde_json::from_str::<CacheFile>(&text)
+        .map(|cache| cache.schema_version)
+        .unwrap_or(0)
 }
 
 fn cached_fetched_at() -> u64 {
@@ -458,6 +499,7 @@ pub async fn refresh_cache() -> Result<usize> {
         }
         let file = CacheFile {
             fetched_at: now_secs(),
+            schema_version: CACHE_SCHEMA_VERSION,
             providers,
         };
         std::fs::write(&path, serde_json::to_vec_pretty(&file)?)?;
@@ -467,7 +509,9 @@ pub async fn refresh_cache() -> Result<usize> {
 
 /// Refresh only if the cache is missing or older than `REFRESH_TTL_SECS`.
 pub async fn refresh_cache_if_stale() -> Result<()> {
-    if cache_is_stale(cached_fetched_at(), now_secs(), REFRESH_TTL_SECS) {
+    if cache_is_stale(cached_fetched_at(), now_secs(), REFRESH_TTL_SECS)
+        || cache_schema_is_outdated(cached_schema_version())
+    {
         let _ = refresh_cache().await;
     }
     Ok(())

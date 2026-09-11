@@ -1598,18 +1598,20 @@ pub fn render_model_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
             } else {
                 Style::default().fg(theme.fg)
             };
-            // The secondary text needs the highlight's BACKGROUND too, not
-            // just its foreground. Without `.bg`, a selected row painted the
-            // model id in `theme.bg` over the *panel's* background — the same
-            // colour — so choosing a model made its id vanish. The label
-            // survived only because its span carries `row_style`, and this
-            // branch returns early instead of applying `.style(row_style)` to
-            // the whole item, so nothing filled the gap.
+            // Secondary text on a SELECTED row is not dimmed: it takes the
+            // highlight's own colours, exactly like the label.
+            //
+            // Two bugs lived here. First the span had the highlight's
+            // foreground but not its background, so a selected model's id was
+            // painted dark-on-dark and disappeared. Adding the background
+            // fixed that but kept `Modifier::DIM`, which blends the foreground
+            // toward the background — dark text on a light highlight came out
+            // washed out and still hard to read. On a highlighted row,
+            // legibility beats hierarchy: the highlight already says which row
+            // is selected, so the subtitle has nothing left to signal by being
+            // faint.
             let dim_style = if is_selected {
-                Style::default()
-                    .bg(theme.primary)
-                    .fg(theme.bg)
-                    .add_modifier(Modifier::DIM)
+                Style::default().bg(theme.primary).fg(theme.bg)
             } else {
                 Style::default().fg(theme.fg_dim)
             };
@@ -1884,10 +1886,7 @@ pub fn render_effort_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
                 Style::default().fg(theme.fg)
             };
             let detail_style = if is_selected {
-                Style::default()
-                    .bg(theme.primary)
-                    .fg(theme.bg)
-                    .add_modifier(Modifier::DIM)
+                Style::default().bg(theme.primary).fg(theme.bg)
             } else {
                 Style::default().fg(theme.fg_dim)
             };
@@ -2428,10 +2427,7 @@ pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) 
             };
 
             let date_style = if is_selected {
-                Style::default()
-                    .bg(theme.primary)
-                    .fg(theme.bg)
-                    .add_modifier(Modifier::DIM)
+                Style::default().bg(theme.primary).fg(theme.bg)
             } else {
                 Style::default().fg(theme.fg_dim)
             };
