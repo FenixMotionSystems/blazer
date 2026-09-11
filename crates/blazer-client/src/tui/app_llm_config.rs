@@ -63,11 +63,53 @@ impl App {
     /// (main turn, `/compact`) or `task_models::relay_provider_config`
     /// (per-task models) instead.
     pub(super) fn resolved_direct_provider_config(llm: &ResolvedLlmConfig) -> ProviderConfig {
-        Self::direct_provider_config(
+        let mut config = Self::direct_provider_config(
             Self::resolved_provider_kind(),
             llm,
             Self::resolved_max_output_tokens(&llm.model),
-        )
+        );
+        Self::apply_chatgpt_subscription(&mut config);
+        config
+    }
+
+    /// Point the config at the ChatGPT subscription when that is the active
+    /// provider.
+    ///
+    /// A subscription is not a provider you can describe in `client.toml`: the
+    /// endpoint is fixed and first-party, the credential is an OAuth token that
+    /// expires hourly, and it needs an account header alongside the bearer. So
+    /// the three fields are overwritten here from the credential store rather
+    /// than read from the file — a stale `base_url` or `api_key` left over from
+    /// the previous provider must not survive into a subscription request.
+    ///
+    /// Silent when no account is linked: the request then goes out on whatever
+    /// the config held and fails at the provider with its own message, which is
+    /// the same thing that happens for any unconfigured provider. Announcing it
+    /// here would mean this pure-ish constructor growing a channel to the UI.
+    fn apply_chatgpt_subscription(config: &mut ProviderConfig) {
+        use blazer_common::chatgpt_oauth as oauth;
+
+        if Self::current_client_direct_provider_id().as_deref() != Some("chatgpt") {
+            return;
+        }
+
+        // Blocking here is honest: the common path reads a small file and
+        // returns, because `refreshed_if_needed` does nothing until the token is
+        // within minutes of expiry. The rare slow path is a token exchange the
+        // turn cannot proceed without anyway.
+        let credential = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(async {
+                let http = reqwest::Client::new();
+                oauth::subscription_credential(&http, "tui", chrono::Utc::now().timestamp()).await
+            })
+        });
+
+        if let Ok(Some(credential)) = credential {
+            config.provider = ProviderKind::OpenAiResponses;
+            config.base_url = oauth::SUBSCRIPTION_ENDPOINT.to_string();
+            config.api_key = Some(credential.access_token);
+            config.extra_headers = credential.extra_headers;
+        }
     }
 
     pub(super) fn resolve_api_key(

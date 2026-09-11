@@ -103,6 +103,19 @@ fn open_in_browser(url: &str) -> bool {
 }
 
 impl App {
+    /// Whether this machine holds a linked ChatGPT account.
+    ///
+    /// Reads the store rather than caching in `App`: linking happens in a
+    /// blocking call inside the same frame that asks, so a cached flag would be
+    /// stale exactly when it is consulted. `false` on a store that will not
+    /// open — an unreadable store cannot authenticate anything, so offering to
+    /// link is the useful answer.
+    pub(super) fn chatgpt_account_linked() -> bool {
+        blazer_common::auth::AuthStore::load()
+            .ok()
+            .is_some_and(|store| store.get_oauth_token(NAMESPACE, PROVIDER_ID).is_some())
+    }
+
     /// `/chatgpt` in direct mode: browser, loopback, done.
     pub(super) fn link_chatgpt_direct(&mut self) -> String {
         let pkce = oauth::generate_pkce();

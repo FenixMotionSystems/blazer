@@ -353,3 +353,99 @@ async fn reasoning_items_from_the_stream_are_captured_verbatim() {
         "the encrypted blob is not inspected or rewritten"
     );
 }
+
+// ── Salvage from the terminal event ──────────────────────────────────────────
+//
+// Observed on 2026-09-11 against OpenCode Zen's Muse: a turn reported
+// "out: 127" tokens and rendered "el modelo no devolvió texto", because the
+// stream carried no `output_text.delta` and the parser read only `usage` off
+// `response.completed`. The answer was in the event we threw away.
+
+#[test]
+fn text_is_recovered_when_no_delta_ever_arrived() {
+    let event = serde_json::json!({
+        "type": "response.completed",
+        "response": {
+            "output": [
+                {"type": "message", "role": "assistant", "content": [
+                    {"type": "output_text", "text": "hola, "},
+                    {"type": "output_text", "text": "qué tal"}
+                ]}
+            ],
+            "usage": {"input_tokens": 10, "output_tokens": 127}
+        }
+    });
+
+    assert_eq!(final_output_text(&event).as_deref(), Some("hola, qué tal"));
+}
+
+#[test]
+fn reasoning_only_output_yields_no_text_rather_than_an_empty_token() {
+    // A response that reasoned and said nothing is a real outcome. Emitting an
+    // empty token for it would add a blank assistant turn to the transcript.
+    let event = serde_json::json!({
+        "type": "response.completed",
+        "response": {
+            "output": [{"type": "reasoning", "summary": [], "encrypted_content": "gAAA"}],
+            "usage": {"output_tokens": 127}
+        }
+    });
+
+    assert!(final_output_text(&event).is_none());
+}
+
+#[test]
+fn a_refusal_is_not_passed_off_as_the_answer() {
+    // Refusals ride on their own content type. Sweeping them into the text
+    // would present the provider's reason for declining as the model's reply.
+    let event = serde_json::json!({
+        "type": "response.completed",
+        "response": {
+            "output": [{"type": "message", "content": [
+                {"type": "refusal", "refusal": "no puedo ayudar con eso"}
+            ]}]
+        }
+    });
+
+    assert!(final_output_text(&event).is_none());
+}
+
+#[test]
+fn a_terminal_event_without_an_output_array_is_not_a_panic() {
+    // `response.incomplete` on a cut-off turn can arrive with usage and
+    // nothing else.
+    let event = serde_json::json!({
+        "type": "response.incomplete",
+        "response": {"usage": {"output_tokens": 3}}
+    });
+
+    assert!(final_output_text(&event).is_none());
+    let mut calls = BTreeMap::new();
+    salvage_final_calls(&event, &mut calls);
+    assert!(calls.is_empty());
+}
+
+#[test]
+fn tool_calls_are_recovered_from_the_terminal_event_too() {
+    // Same failure mode, worse consequence: a dropped tool call is a turn that
+    // silently does nothing instead of one that renders blank.
+    let event = serde_json::json!({
+        "type": "response.completed",
+        "response": {
+            "output": [
+                {"type": "reasoning", "encrypted_content": "gAAA"},
+                {"type": "function_call", "call_id": "call_1", "name": "read_file",
+                 "arguments": "{\"path\":\"a.md\"}"}
+            ]
+        }
+    });
+
+    let mut calls = BTreeMap::new();
+    salvage_final_calls(&event, &mut calls);
+
+    assert_eq!(calls.len(), 1);
+    let call = calls.get(&1).expect("keyed by position in output");
+    assert_eq!(call.id, "call_1");
+    assert_eq!(call.name, "read_file");
+    assert_eq!(call.arguments, "{\"path\":\"a.md\"}");
+}

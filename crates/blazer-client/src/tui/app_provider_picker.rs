@@ -202,6 +202,26 @@ impl App {
             return self.begin_provider_picker_api_key_edit();
         }
 
+        // An account links before it can be selected. `requires_api_key` cannot
+        // express this — it asks whether an env var is declared, and an account
+        // has none — so this entry gets its own arm rather than falling through
+        // to `/provider chatgpt` with nothing to authenticate with.
+        if entry.source == ProviderPickerSource::ChatGptAccount {
+            if !Self::chatgpt_account_linked() {
+                self.open_chatgpt_modal();
+                // Direct mode links in place and returns; server mode leaves a
+                // device-code modal open to poll. Selecting the provider is
+                // right only in the first case, which is exactly "an account
+                // exists now that did not a moment ago".
+                if !Self::chatgpt_account_linked() {
+                    return true;
+                }
+            }
+            self.close_modal();
+            self.handle_command("/provider chatgpt");
+            return true;
+        }
+
         if entry.requires_api_key() && !entry.api_key_configured {
             return self.begin_provider_picker_api_key_edit();
         }
@@ -932,7 +952,31 @@ impl App {
                     .unwrap_or_default();
                 let no_default_model =
                     i18n::t_simple(&self.lang, "provider-no-default-model").to_string();
-                let entries = load_direct_provider_catalog(cwd.as_deref())
+                // First, above the catalogue: an account is the one entry here
+                // that cannot be described by a base URL and a key, so it would
+                // never appear otherwise. Until 2026-09-11 it was pushed only
+                // in the server branch, which made the direct-mode redirect
+                // flow — the better of the two, and the one this machine can
+                // actually run — unreachable from the UI.
+                let chatgpt_linked = Self::chatgpt_account_linked();
+                let mut entries = vec![ProviderPickerEntry {
+                    label: "ChatGPT (suscripción)".to_string(),
+                    detail: if chatgpt_linked {
+                        "Cuenta vinculada · sin clave de API".to_string()
+                    } else {
+                        "Vincula tu cuenta — abre el navegador, sin clave de API".to_string()
+                    },
+                    provider_id: "chatgpt".into(),
+                    current: current_provider.as_deref() == Some("chatgpt"),
+                    source: ProviderPickerSource::ChatGptAccount,
+                    api_key_configured: chatgpt_linked,
+                    api_key_env: None,
+                    provider_kind: None,
+                    base_url: None,
+                    model_name: None,
+                    configured: chatgpt_linked,
+                }];
+                entries.extend(load_direct_provider_catalog(cwd.as_deref())
                     .into_iter()
                     .map(|entry| {
                         let api_key_configured = if let Some(ref k) = entry.api_key {
@@ -966,8 +1010,7 @@ impl App {
                             api_key_configured,
                             configured,
                         }
-                    })
-                    .collect::<Vec<_>>();
+                    }));
                 self.open_provider_picker_modal(
                     i18n::t_simple(&self.lang, "provider-picker-title"),
                     "Modo directo",

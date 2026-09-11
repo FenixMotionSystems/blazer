@@ -321,6 +321,15 @@ pub const ACCOUNT_HEADER: &str = "ChatGPT-Account-ID";
 /// this is a first-party path, not a base URL a user picks.
 pub const SUBSCRIPTION_ENDPOINT: &str = "https://chatgpt.com/backend-api/codex/responses";
 
+/// What a freshly linked account starts on, until `/model` says otherwise.
+///
+/// A default is needed because the subscription has no catalogue entry to take
+/// one from, and inheriting the previous provider's model would send something
+/// like `muse-spark-1.3-contributor-free` to OpenAI. This one is a starting
+/// point, not a claim about what the account can reach — the model picker
+/// overrides it and the provider rejects anything it does not serve.
+pub const DEFAULT_SUBSCRIPTION_MODEL: &str = "gpt-5";
+
 impl StoredTokens {
     /// The extra headers a request on this credential must carry.
     ///
@@ -463,9 +472,180 @@ pub async fn refreshed_if_needed(
     ))
 }
 
+/// What a request on a ChatGPT subscription needs: the bearer string and the
+/// routing header that goes with it.
+///
+/// Returned as a pair rather than as a `ProviderConfig` so this crate does not
+/// have to know which surface is asking — the TUI, the server and FenixPad all
+/// build their own config around the same two values.
+#[derive(Debug, Clone)]
+pub struct SubscriptionCredential {
+    pub access_token: String,
+    pub extra_headers: Vec<(String, String)>,
+}
+
+/// Load the linked ChatGPT account for `namespace`, renewing it if it is close
+/// to expiry, and hand back what a request needs.
+///
+/// The renewal is written back to the store before returning. Skipping that
+/// write would "work" for one process and then expire again in the next one,
+/// which looks exactly like a broken login and is not.
+///
+/// `Ok(None)` means no account is linked in this namespace — a state the caller
+/// reports as "link an account", distinct from `Err`, which means one is linked
+/// and something went wrong renewing it.
+pub async fn subscription_credential(
+    http: &reqwest::Client,
+    namespace: &str,
+    now_unix: i64,
+) -> Result<Option<SubscriptionCredential>> {
+    let mut store = crate::auth::AuthStore::load()?;
+    let Some(credential) = store.get_oauth_token(namespace, "chatgpt") else {
+        return Ok(None);
+    };
+    let tokens = StoredTokens::from_credential(credential)
+        .ok_or_else(|| anyhow!("the stored ChatGPT credential is not an OAuth token"))?;
+
+    let tokens = match refreshed_if_needed(http, DEFAULT_ISSUER, &tokens, now_unix).await? {
+        Some(renewed) => {
+            store.set_oauth_token(namespace, "chatgpt", renewed.to_credential());
+            store.save()?;
+            renewed
+        }
+        None => tokens,
+    };
+
+    Ok(Some(SubscriptionCredential {
+        extra_headers: tokens.extra_headers(),
+        access_token: tokens.access_token,
+    }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Point the auth store at a scratch file and return its path.
+    ///
+    /// Takes the auth module's process-wide env lock via the returned guard, so
+    /// these tests cannot race the ones in `auth.rs` over `CODEX_AUTH_FILE`.
+    fn scratch_store(name: &str) -> (std::path::PathBuf, std::sync::MutexGuard<'static, ()>) {
+        let guard = crate::auth::tests::env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let path = crate::auth::tests::unique_temp_path(name);
+        let _ = std::fs::remove_file(&path);
+        // SAFETY: the guard above serializes every test that touches this var.
+        unsafe {
+            std::env::set_var("CODEX_AUTH_FILE", &path);
+        }
+        (path, guard)
+    }
+
+    #[tokio::test]
+    async fn no_linked_account_is_not_an_error() {
+        // The caller distinguishes "link an account" from "the link is broken",
+        // and collapsing the first into an Err would make an ordinary, expected
+        // state read as a failure in the UI.
+        let (path, _guard) = scratch_store("chatgpt-absent");
+        let http = reqwest::Client::new();
+
+        let found = subscription_credential(&http, "tui", 1_000).await.unwrap();
+
+        assert!(found.is_none());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn a_live_token_is_returned_with_its_account_header() {
+        // The header is the half that is easy to drop: the bearer alone looks
+        // like a complete credential and the backend rejects it, which is the
+        // failure the account-id comment in `extra_headers` warns about.
+        let (path, _guard) = scratch_store("chatgpt-live");
+        let mut store = crate::auth::AuthStore::default();
+        store.set_oauth_token(
+            "tui",
+            "chatgpt",
+            StoredTokens {
+                access_token: "at-live".into(),
+                refresh_token: Some("rt".into()),
+                expires_at: Some(9_000_000_000),
+                account_id: Some("acct-abc123".into()),
+            }
+            .to_credential(),
+        );
+        store.save().unwrap();
+        let http = reqwest::Client::new();
+
+        let found = subscription_credential(&http, "tui", 1_000)
+            .await
+            .unwrap()
+            .expect("a linked account");
+
+        assert_eq!(found.access_token, "at-live");
+        assert_eq!(
+            found.extra_headers,
+            vec![(ACCOUNT_HEADER.to_string(), "acct-abc123".to_string())]
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn the_servers_account_is_not_visible_to_the_tui() {
+        // Same namespacing rule the store enforces, checked at the level that
+        // actually spends the subscription: a TUI must never quietly bill a
+        // token that was linked for Aura.
+        let (path, _guard) = scratch_store("chatgpt-namespaced");
+        let mut store = crate::auth::AuthStore::default();
+        store.set_oauth_token(
+            "server",
+            "chatgpt",
+            StoredTokens {
+                access_token: "at-server".into(),
+                refresh_token: None,
+                expires_at: Some(9_000_000_000),
+                account_id: None,
+            }
+            .to_credential(),
+        );
+        store.save().unwrap();
+        let http = reqwest::Client::new();
+
+        assert!(subscription_credential(&http, "tui", 1_000)
+            .await
+            .unwrap()
+            .is_none());
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn a_dead_stored_token_surfaces_as_an_error_not_a_bearer() {
+        // Reporting it beats sending a dead token: the provider's answer to
+        // that is a 401 with no hint that the fix is signing in again. The
+        // sibling test below pins the same rule on `refreshed_if_needed`; this
+        // one pins that the store path does not swallow it.
+        let (path, _guard) = scratch_store("chatgpt-dead");
+        let mut store = crate::auth::AuthStore::default();
+        store.set_oauth_token(
+            "tui",
+            "chatgpt",
+            StoredTokens {
+                access_token: "at-dead".into(),
+                refresh_token: None,
+                expires_at: Some(1_000),
+                account_id: None,
+            }
+            .to_credential(),
+        );
+        store.save().unwrap();
+        let http = reqwest::Client::new();
+
+        let error = subscription_credential(&http, "tui", 9_000_000_000)
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("expired"), "unexpected message: {error}");
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[tokio::test]
     async fn a_healthy_token_is_left_alone_and_writes_nothing() {

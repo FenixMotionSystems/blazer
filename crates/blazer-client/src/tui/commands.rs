@@ -751,10 +751,40 @@ impl App {
                         let catalog = std::env::current_dir()
                             .ok()
                             .and_then(|cwd| resolve_direct_provider(Some(&cwd), &provider_trimmed));
+                        // The ChatGPT subscription is not in the models.dev
+                        // catalogue and never will be: it is an account, not a
+                        // provider you can point a base URL at. Without this
+                        // arm the switch would keep the PREVIOUS provider's
+                        // base_url, model and api_key_env, and the first
+                        // request would carry OpenCode's model to OpenAI's
+                        // backend on a Kimi environment variable.
+                        let is_chatgpt = provider_trimmed == "chatgpt";
                         match self.update_client_connection(|connection| {
                             connection.mode = Some("direct".into());
                             connection.provider = Some(provider_trimmed.clone());
-                            if let Some(entry) = catalog {
+                            if is_chatgpt {
+                                connection.base_url = Some(
+                                    blazer_common::chatgpt_oauth::SUBSCRIPTION_ENDPOINT.to_string(),
+                                );
+                                connection.api_format = Some("responses".into());
+                                // The credential is an OAuth token from the
+                                // store, resolved per request. Any key or env
+                                // var left here belongs to another provider.
+                                connection.api_key = None;
+                                connection.api_key_env = None;
+                                let model_is_openai = connection
+                                    .model_name
+                                    .as_deref()
+                                    .or(connection.model.as_deref())
+                                    .is_some_and(|model| model.starts_with("gpt-"));
+                                if !model_is_openai {
+                                    connection.model = Some(
+                                        blazer_common::chatgpt_oauth::DEFAULT_SUBSCRIPTION_MODEL
+                                            .to_string(),
+                                    );
+                                    connection.model_name = None;
+                                }
+                            } else if let Some(entry) = catalog {
                                 connection.base_url = Some(entry.base_url);
                                 if connection
                                     .api_key

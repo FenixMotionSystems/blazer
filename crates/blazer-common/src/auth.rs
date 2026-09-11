@@ -486,7 +486,7 @@ mod oauth_store_tests {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::{Mutex, OnceLock};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -503,12 +503,19 @@ mod tests {
         assert_eq!(normalize_http_base_url("  http://h/  "), "http://h");
     }
 
-    fn env_lock() -> &'static Mutex<()> {
+    /// One lock for the whole process, shared with every other test module that
+    /// redirects the auth store through `CODEX_AUTH_FILE`.
+    ///
+    /// `pub(crate)` rather than private on purpose: a second module defining its
+    /// own lock would give two sets of tests two different mutexes over the same
+    /// process-wide environment, which is no lock at all. `chatgpt_oauth`'s
+    /// tests take this one.
+    pub(crate) fn env_lock() -> &'static Mutex<()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| Mutex::new(()))
     }
 
-    fn unique_temp_path(name: &str) -> PathBuf {
+    pub(crate) fn unique_temp_path(name: &str) -> PathBuf {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()

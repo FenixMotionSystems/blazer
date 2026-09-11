@@ -47,6 +47,73 @@ struct PendingCall {
     arguments: String,
 }
 
+/// The assistant text inside a terminal `response.completed` / `.incomplete`
+/// event, concatenated across items.
+///
+/// Pure so the salvage can be pinned without a live provider: the whole reason
+/// this exists is a shape nobody predicted, and a test is how the next one gets
+/// caught. Returns `None` rather than `Some("")` so the caller can tell "no
+/// text in this response" from "empty string", and never emits an empty token.
+fn final_output_text(event: &Value) -> Option<String> {
+    let text = event
+        .get("response")
+        .and_then(|response| response.get("output"))
+        .and_then(Value::as_array)?
+        .iter()
+        .filter(|item| item.get("type").and_then(Value::as_str) == Some("message"))
+        .filter_map(|item| item.get("content").and_then(Value::as_array))
+        .flatten()
+        // `output_text` is the assistant's own text. Refusals carry their
+        // reason on a different type and are deliberately not swept up here:
+        // presenting one as the answer would misreport what happened.
+        .filter(|part| part.get("type").and_then(Value::as_str) == Some("output_text"))
+        .filter_map(|part| part.get("text").and_then(Value::as_str))
+        .collect::<String>();
+
+    (!text.is_empty()).then_some(text)
+}
+
+/// Tool calls from the same terminal event, for the case where the arguments
+/// never streamed either.
+///
+/// Keyed by position in `output` so the ordering matches what the delta path
+/// builds from `output_index`.
+fn salvage_final_calls(event: &Value, calls: &mut BTreeMap<u64, PendingCall>) {
+    let Some(output) = event
+        .get("response")
+        .and_then(|response| response.get("output"))
+        .and_then(Value::as_array)
+    else {
+        return;
+    };
+
+    for (index, item) in output.iter().enumerate() {
+        if item.get("type").and_then(Value::as_str) != Some("function_call") {
+            continue;
+        }
+        calls.insert(
+            index as u64,
+            PendingCall {
+                id: item
+                    .get("call_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                name: item
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+                arguments: item
+                    .get("arguments")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            },
+        );
+    }
+}
+
 impl OpenAiResponsesClient {
     pub fn new(config: ProviderConfig) -> Self {
         Self {
@@ -279,6 +346,9 @@ impl LlmProvider for OpenAiResponsesClient {
             let mut tok_eval = 0usize;
             let mut finish_reason: Option<String> = None;
             let mut done = false;
+            // Did any delta actually reach the caller? Drives the salvage at
+            // `response.completed` — see the comment there.
+            let mut emitted_text = false;
 
             'outer: loop {
                 tokio::select! {
@@ -313,6 +383,7 @@ impl LlmProvider for OpenAiResponsesClient {
                                             reasoning_open = false;
                                         }
                                         if let Some(delta) = event.get("delta").and_then(Value::as_str) {
+                                            emitted_text = true;
                                             if tx.send(StreamEvent::Token { content: delta.to_string() }).await.is_err() {
                                                 break 'outer;
                                             }
@@ -372,6 +443,38 @@ impl LlmProvider for OpenAiResponsesClient {
                                         }
                                     }
                                     "response.completed" | "response.incomplete" => {
+                                        // The terminal event carries the whole
+                                        // response, not just the usage — and
+                                        // when no delta arrived, it is the only
+                                        // place the text exists.
+                                        //
+                                        // That happens: a provider may send the
+                                        // message as a single `output_item.done`
+                                        // instead of deltas, or name its text
+                                        // event something this match does not
+                                        // list. Reading usage and discarding
+                                        // `response.output` produced the worst
+                                        // possible symptom — "el modelo no
+                                        // devolvió texto" over a turn whose own
+                                        // token counter said out: 127. The
+                                        // answer had arrived and we dropped it.
+                                        //
+                                        // Only a fallback: when deltas did
+                                        // arrive, replaying this would print
+                                        // the response twice.
+                                        if !emitted_text {
+                                            if let Some(text) = final_output_text(&event) {
+                                                if reasoning_open {
+                                                    let _ = tx.send(StreamEvent::Token { content: "</think>".into() }).await;
+                                                    reasoning_open = false;
+                                                }
+                                                emitted_text = true;
+                                                let _ = tx.send(StreamEvent::Token { content: text }).await;
+                                            }
+                                        }
+                                        if calls.is_empty() {
+                                            salvage_final_calls(&event, &mut calls);
+                                        }
                                         if let Some(usage) = event
                                             .get("response")
                                             .and_then(|r| r.get("usage"))
