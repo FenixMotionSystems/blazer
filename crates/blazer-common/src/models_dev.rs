@@ -115,6 +115,30 @@ struct MdModel {
     /// (Responses) while its Nemotron models are not.
     #[serde(default)]
     provider: Option<MdModelProvider>,
+    /// Per-model reasoning ladder. models.dev ships it as a list of option
+    /// groups; only the one of `type: "effort"` carries the values Blazer's
+    /// effort picker deals in.
+    #[serde(default)]
+    reasoning_options: Vec<MdReasoningOption>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct MdReasoningOption {
+    /// `Option`, not `String`: the catalogue really does ship
+    /// `"type": null` on some entries, and a bare `#[serde(default)]` does not
+    /// cover an explicit null — it covers an absent key. Getting this wrong
+    /// aborts the parse of the WHOLE 4 MB document, which is how a field
+    /// nobody reads can take the entire catalogue down.
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
+    /// `Vec<Option<String>>`: the array itself contains nulls. Sarvam-105B
+    /// ships `"values":[null,"low","medium","high"]`, and `Vec<String>` makes
+    /// that abort the whole 4 MB parse — every provider lost, over one entry
+    /// in one field. A null is a rung the catalogue could not name; it is
+    /// dropped rather than guessed at, and the picker's own "Auto" already
+    /// covers "let the provider decide".
+    #[serde(default)]
+    values: Vec<Option<String>>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -202,6 +226,7 @@ pub fn map_models_dev(api_json: &str) -> Result<Vec<DirectProviderCatalogEntry>>
         let mut model_context_sizes = BTreeMap::new();
         let mut model_output_tokens = BTreeMap::new();
         let mut model_api_formats = BTreeMap::new();
+        let mut model_effort_values = BTreeMap::new();
         let mut model_vision_support = BTreeMap::new();
         let mut model_reasoning_support = BTreeMap::new();
         let mut model_tool_call = BTreeMap::new();
@@ -227,6 +252,21 @@ pub fn map_models_dev(api_json: &str) -> Result<Vec<DirectProviderCatalogEntry>>
             model_vision_support.insert(mid.clone(), vision);
             model_reasoning_support.insert(mid.clone(), m.reasoning);
             model_tool_call.insert(mid.clone(), m.tool_call);
+            if let Some(values) = m
+                .reasoning_options
+                .iter()
+                .find(|option| option.kind.as_deref() == Some("effort"))
+                .map(|option| {
+                    option
+                        .values
+                        .iter()
+                        .filter_map(|value| value.clone())
+                        .collect::<Vec<_>>()
+                })
+                .filter(|values| !values.is_empty())
+            {
+                model_effort_values.insert(mid.clone(), values);
+            }
             if let Some(format) = m
                 .provider
                 .as_ref()
@@ -259,6 +299,7 @@ pub fn map_models_dev(api_json: &str) -> Result<Vec<DirectProviderCatalogEntry>>
             model_context_sizes,
             model_output_tokens,
             model_api_formats,
+            model_effort_values,
             temperature: None,
             max_tokens: None,
             top_p: None,
@@ -933,6 +974,63 @@ mod tests {
                 .contains_key("nemotron-3.5-lightning-free"),
             "a model with no per-model package must inherit the provider format, \
              not be pinned to one"
+        );
+    }
+
+    #[test]
+    fn the_effort_ladder_is_read_per_model() {
+        // The two Muse variants differ by exactly one rung, and no
+        // name-matching heuristic could tell them apart: the free one rejects
+        // `max` with a 400 while its paid sibling accepts it.
+        let json = r#"{
+          "opencode": {
+            "id": "opencode", "api": "https://opencode.ai/zen/v1",
+            "models": {
+              "muse-free": { "reasoning_options": [{"type":"effort","values":["minimal","low","medium","high","xhigh"]}] },
+              "muse-paid": { "reasoning_options": [{"type":"effort","values":["minimal","low","medium","high","xhigh","max"]}] },
+              "nemotron":  { "reasoning_options": [] }
+            }
+          }
+        }"#;
+        let entry = map_models_dev(json)
+            .expect("parses")
+            .into_iter()
+            .find(|e| e.id == "opencode")
+            .expect("present");
+
+        assert!(!entry.model_effort_values["muse-free"].contains(&"max".to_string()));
+        assert!(entry.model_effort_values["muse-paid"].contains(&"max".to_string()));
+        assert!(
+            !entry.model_effort_values.contains_key("nemotron"),
+            "an empty ladder is 'unknown', not 'no efforts allowed' — the \
+             caller must fall back, not offer nothing"
+        );
+    }
+
+    #[test]
+    fn a_null_inside_the_ladder_does_not_take_the_catalogue_down() {
+        // Real shape, from Sarvam-105B: `"values":[null,"low",...]`. Typed as
+        // Vec<String> this aborts the parse of the entire 4 MB document — 200
+        // providers lost over one entry in one field nothing had read before.
+        let json = r#"{
+          "sarvam": {
+            "id": "sarvam", "api": "https://api.sarvam.ai/v1",
+            "models": {
+              "sarvam-105b": { "reasoning_options": [{"type":"effort","values":[null,"low","medium","high"]}] },
+              "other": { "reasoning_options": [{"type":null,"values":["low"]}] }
+            }
+          }
+        }"#;
+        let entries = map_models_dev(json).expect("a null must not abort the parse");
+        let entry = entries.iter().find(|e| e.id == "sarvam").expect("present");
+        assert_eq!(
+            entry.model_effort_values["sarvam-105b"],
+            vec!["low", "medium", "high"],
+            "the null rung is dropped, the rest survives"
+        );
+        assert!(
+            !entry.model_effort_values.contains_key("other"),
+            "an option group with no type is not the effort group"
         );
     }
 

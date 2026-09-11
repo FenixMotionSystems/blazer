@@ -600,6 +600,19 @@ pub struct DirectProviderCatalogEntry {
     /// single-format provider wants.
     #[serde(default)]
     pub model_api_formats: BTreeMap<String, String>,
+    /// The reasoning-effort values a model actually accepts, keyed by model id.
+    ///
+    /// Not every model in a provider takes the same ladder, and the difference
+    /// is not cosmetic: OpenCode Zen rejects `max` on
+    /// `muse-spark-1.3-contributor-free` with a 400 while its paid sibling
+    /// accepts it. models.dev publishes the list per model
+    /// (`reasoning_options[].values`), so offering anything else is guessing
+    /// on the user's behalf and being told off by the provider.
+    ///
+    /// Empty means the catalogue says nothing, and the full built-in ladder
+    /// stays on offer — absence of information is not a restriction.
+    #[serde(default)]
+    pub model_effort_values: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub temperature: Option<f32>,
     #[serde(default)]
@@ -945,6 +958,7 @@ fn seed_direct_provider_catalog() -> Vec<DirectProviderCatalogEntry> {
             model_context_sizes: BTreeMap::new(),
             model_output_tokens: BTreeMap::new(),
             model_api_formats: BTreeMap::new(),
+            model_effort_values: BTreeMap::new(),
             temperature: None,
             max_tokens: None,
             top_p: None,

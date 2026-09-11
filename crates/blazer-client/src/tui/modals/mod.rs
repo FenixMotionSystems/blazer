@@ -1598,8 +1598,18 @@ pub fn render_model_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
             } else {
                 Style::default().fg(theme.fg)
             };
+            // The secondary text needs the highlight's BACKGROUND too, not
+            // just its foreground. Without `.bg`, a selected row painted the
+            // model id in `theme.bg` over the *panel's* background — the same
+            // colour — so choosing a model made its id vanish. The label
+            // survived only because its span carries `row_style`, and this
+            // branch returns early instead of applying `.style(row_style)` to
+            // the whole item, so nothing filled the gap.
             let dim_style = if is_selected {
-                Style::default().fg(theme.bg).add_modifier(Modifier::DIM)
+                Style::default()
+                    .bg(theme.primary)
+                    .fg(theme.bg)
+                    .add_modifier(Modifier::DIM)
             } else {
                 Style::default().fg(theme.fg_dim)
             };
@@ -1874,7 +1884,10 @@ pub fn render_effort_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
                 Style::default().fg(theme.fg)
             };
             let detail_style = if is_selected {
-                Style::default().fg(theme.bg).add_modifier(Modifier::DIM)
+                Style::default()
+                    .bg(theme.primary)
+                    .fg(theme.bg)
+                    .add_modifier(Modifier::DIM)
             } else {
                 Style::default().fg(theme.fg_dim)
             };
@@ -2415,7 +2428,10 @@ pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) 
             };
 
             let date_style = if is_selected {
-                Style::default().fg(theme.bg).add_modifier(Modifier::DIM)
+                Style::default()
+                    .bg(theme.primary)
+                    .fg(theme.bg)
+                    .add_modifier(Modifier::DIM)
             } else {
                 Style::default().fg(theme.fg_dim)
             };

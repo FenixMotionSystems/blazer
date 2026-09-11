@@ -641,6 +641,7 @@ model-active-server = Modelo activo en server: { $model }  ·  provider: { $prov
 model-change-server-failed = No se pudo cambiar el modelo en el server: { $error }
 model-no-active-provider = No se pudo resolver el provider activo del server.
 model-active-saved = Modelo activo: { $model }  —  guardado en { $path }
+effort-dropped-for-model = Reasoning effort quitado: { $model } no acepta '{ $effort }'. Vuelve a elegirlo con /effort.
 model-save-failed = No se pudo guardar el modelo: { $error }
 model-context-unknown = { $msg }\n\nEl contexto de '{ $model }' es desconocido. Decláralo con: /context <tokens>
 context-command-usage = Uso: /context <tokens>  |  /context clear

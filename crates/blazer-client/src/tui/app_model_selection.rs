@@ -313,7 +313,27 @@ impl App {
                 connection.model_name = None;
             }) {
                 Ok(path) => {
-                    tr!(self, "model-active-saved", model = trimmed, path = path).to_string()
+                    let saved =
+                        tr!(self, "model-active-saved", model = trimmed, path = path).to_string();
+                    // A saved effort outlives the model it was chosen for. Not
+                    // offering `max` in the picker is not enough: the value is
+                    // already in client.toml and goes out on the next request,
+                    // which is how a model switch turned into
+                    // `reasoning_effort 'max' is not supported`. Drop it here,
+                    // and say so — silently changing a setting the user picked
+                    // is worse than the error.
+                    match self.clamp_effort_to_model() {
+                        Some(dropped) => format!(
+                            "{saved}\n{}",
+                            tr!(
+                                self,
+                                "effort-dropped-for-model",
+                                effort = dropped,
+                                model = trimmed
+                            )
+                        ),
+                        None => saved,
+                    }
                 }
                 Err(error) => tr!(self, "model-save-failed", error = error).to_string(),
             },
@@ -380,11 +400,77 @@ impl App {
     /// combination actually supports (`valid_efforts_for_provider`), instead
     /// of showing all 7 levels for every provider regardless of what the
     /// upstream API accepts.
+    /// The reasoning ladder models.dev publishes for this exact model.
+    ///
+    /// Preferred over `valid_efforts_for_provider`, which is a hand-written
+    /// table of substring guesses ("contains deepseek", "contains kimi"). The
+    /// catalogue states the answer per model, and the difference is not
+    /// academic: OpenCode Zen accepts `max` on `muse-spark-1.3` and rejects it
+    /// on `muse-spark-1.3-contributor-free` with
+    /// `reasoning_effort 'max' is not supported ... Supported values:
+    /// [minimal, low, medium, high, xhigh]`. No name-matching rule could have
+    /// told those two apart.
+    pub(super) fn catalog_effort_values(provider_id: &str, model: &str) -> Option<Vec<String>> {
+        let model = model.trim();
+        if provider_id.is_empty() || model.is_empty() {
+            return None;
+        }
+        let cwd = std::env::current_dir().ok();
+        blazer_common::llm::load_direct_provider_catalog(cwd.as_deref())
+            .into_iter()
+            .find(|entry| entry.id == provider_id)?
+            .model_effort_values
+            .get(model)
+            .cloned()
+            .filter(|values| !values.is_empty())
+    }
+
+    /// Drop a stored reasoning effort the active model does not accept.
+    ///
+    /// Returns the value that was dropped, so the caller can tell the user.
+    /// Only acts when the catalogue actually lists a ladder for the model:
+    /// silence there means "unknown", and clearing a working setting on a
+    /// guess would be worse than leaving it.
+    pub(super) fn clamp_effort_to_model(&mut self) -> Option<String> {
+        let connection = Self::current_client_connection().ok()?;
+        let effort = connection
+            .reasoning_effort
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())?
+            .to_string();
+        let provider_id = Self::current_client_direct_provider_id()?;
+        let model = connection
+            .model_name
+            .or(connection.model)
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty())?;
+        let values = Self::catalog_effort_values(&provider_id, &model)?;
+        if values.iter().any(|allowed| allowed == &effort) {
+            return None;
+        }
+        self.update_client_connection(|connection| {
+            connection.reasoning_effort = None;
+        })
+        .ok()?;
+        Some(effort)
+    }
+
     fn filter_effort_options_for_provider(
         options: Vec<EffortPickerOption>,
         provider_id: &str,
         model: &str,
     ) -> Vec<EffortPickerOption> {
+        // The catalogue is a fact; the table below is a heuristic. Facts first.
+        if let Some(values) = Self::catalog_effort_values(provider_id, model) {
+            return options
+                .into_iter()
+                .filter(|opt| match opt.value.as_deref() {
+                    None => true,
+                    Some(value) => values.iter().any(|allowed| allowed == value),
+                })
+                .collect();
+        }
         let (valid, _provider_name) = valid_efforts_for_provider(provider_id, model);
         options
             .into_iter()
