@@ -207,12 +207,22 @@ impl App {
         // has none — so this entry gets its own arm rather than falling through
         // to `/provider chatgpt` with nothing to authenticate with.
         if entry.source == ProviderPickerSource::ChatGptAccount {
+            // Only direct mode may read the local store to answer "is it
+            // linked?". In server mode the account lives on the server, in its
+            // own namespace, and this machine's copy says nothing about it —
+            // so an account linked here in direct mode and then switched to
+            // server would otherwise select a provider the server has never
+            // heard of. In server mode the entry means one thing only: start
+            // the device login. Once that succeeds the server registers the
+            // provider and it arrives as an ordinary row.
+            if Self::resolved_connection_mode() == "server" {
+                self.open_chatgpt_modal();
+                return true;
+            }
             if !Self::chatgpt_account_linked() {
                 self.open_chatgpt_modal();
-                // Direct mode links in place and returns; server mode leaves a
-                // device-code modal open to poll. Selecting the provider is
-                // right only in the first case, which is exactly "an account
-                // exists now that did not a moment ago".
+                // Direct mode links in place and returns. Selecting is right
+                // only when an account exists now that did not a moment ago.
                 if !Self::chatgpt_account_linked() {
                     return true;
                 }
@@ -869,19 +879,28 @@ impl App {
                         // command of its own: adding an account is adding a
                         // provider, and the only thing that differs is how it
                         // proves who it is.
-                        entries.push(ProviderPickerEntry {
-                            label: "ChatGPT (suscripción)".to_string(),
-                            detail: "Vincula tu cuenta — sin clave de API".to_string(),
-                            provider_id: "chatgpt".into(),
-                            current: false,
-                            source: ProviderPickerSource::ChatGptAccount,
-                            api_key_configured: true,
-                            api_key_env: None,
-                            provider_kind: None,
-                            base_url: None,
-                            model_name: None,
-                            configured: false,
-                        });
+                        //
+                        // Only while there is nothing to select. Since the
+                        // server registers `chatgpt` on a successful link, the
+                        // real provider arrives in `state.providers` above and
+                        // pushing this too would put TWO rows with the same id
+                        // in the list — one that selects it and one that
+                        // re-runs a device login for an account already linked.
+                        if should_offer_chatgpt_link(&state.providers) {
+                            entries.push(ProviderPickerEntry {
+                                label: "ChatGPT (suscripción)".to_string(),
+                                detail: "Vincula tu cuenta — sin clave de API".to_string(),
+                                provider_id: "chatgpt".into(),
+                                current: false,
+                                source: ProviderPickerSource::ChatGptAccount,
+                                api_key_configured: false,
+                                api_key_env: None,
+                                provider_kind: None,
+                                base_url: None,
+                                model_name: None,
+                                configured: false,
+                            });
+                        }
 
                         entries.push(ProviderPickerEntry {
                             label: i18n::t_simple(&self.lang, "provider-custom").to_string(),
@@ -1022,5 +1041,60 @@ impl App {
 
     pub(super) fn update_provider_picker_filter_word(&mut self, _backspace: bool) -> bool {
         matches!(self.modal, Some(AppModal::ProviderPicker(_)))
+    }
+}
+
+/// Whether the server-mode picker should offer "link a ChatGPT account".
+///
+/// Only while the server has no `chatgpt` provider. Since a successful link
+/// registers one, offering it afterwards would put two rows carrying the same
+/// id in the list: one that selects the provider and one that starts a device
+/// login for an account already linked.
+///
+/// Pure so it can be pinned without a live server — the regression it guards
+/// against is invisible until an account is actually linked, which is exactly
+/// the state a test can reach and a developer usually cannot.
+pub(super) fn should_offer_chatgpt_link(providers: &[ServerBackendProviderView]) -> bool {
+    !providers.iter().any(|provider| provider.id == "chatgpt")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Built through serde rather than as a literal: this is the shape the
+    /// server actually sends, and going through the deserializer exercises the
+    /// `#[serde(default)]` fields instead of hand-picking values for them.
+    fn provider(id: &str) -> ServerBackendProviderView {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "label": id,
+            "provider": "openai_compat",
+            "baseUrl": "http://localhost:8081",
+            "activeModel": null,
+            "models": [],
+            "contextSize": null,
+        }))
+        .expect("the fixture matches the wire shape")
+    }
+
+    #[test]
+    fn the_link_entry_is_offered_while_no_account_is_registered() {
+        assert!(should_offer_chatgpt_link(&[provider("opencode-go")]));
+    }
+
+    #[test]
+    fn the_link_entry_disappears_once_the_server_registered_the_account() {
+        // Otherwise the list holds two rows with id "chatgpt": the real
+        // provider, and a device login for an account that is already linked.
+        assert!(!should_offer_chatgpt_link(&[
+            provider("opencode-go"),
+            provider("chatgpt"),
+        ]));
+    }
+
+    #[test]
+    fn an_empty_server_still_offers_the_link() {
+        assert!(should_offer_chatgpt_link(&[]));
     }
 }
