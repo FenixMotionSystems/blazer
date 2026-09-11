@@ -363,10 +363,14 @@ pub const SUBSCRIPTION_ENDPOINT: &str = "https://chatgpt.com/backend-api/codex/r
 ///
 /// A default is needed because the subscription has no catalogue entry to take
 /// one from, and inheriting the previous provider's model would send something
-/// like `muse-spark-1.3-contributor-free` to OpenAI. This one is a starting
-/// point, not a claim about what the account can reach — the model picker
-/// overrides it and the provider rejects anything it does not serve.
-pub const DEFAULT_SUBSCRIPTION_MODEL: &str = "gpt-5";
+/// like `muse-spark-1.3-contributor-free` to OpenAI.
+///
+/// `gpt-6-astra` because that is what the account's own model list ranks first
+/// (`priority: 1`), checked live on 2026-09-11 rather than guessed — the
+/// previous value here was `gpt-5`, which the subscription does not serve at
+/// all. The list it does serve is `gpt-6-astra`, three `gpt-5.6-*` and
+/// `gpt-5.5`; `/provider models` shows it, ranked, without the internals.
+pub const DEFAULT_SUBSCRIPTION_MODEL: &str = "gpt-6-astra";
 
 impl StoredTokens {
     /// The extra headers a request on this credential must carry.

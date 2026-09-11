@@ -1489,6 +1489,15 @@ pub fn direct_provider_preset(provider: &str) -> Option<&'static DirectProviderP
         .find(|preset| preset.id == alias)
 }
 
+/// What we declare to the ChatGPT model endpoint as our client version.
+///
+/// A capability gate, not an identity claim: every model carries a
+/// `minimal_client_version` and anything below it is filtered out silently.
+/// Measured 2026-09-11 — `0.60.0` returned `{"models":[]}` on an account that
+/// serves seven, which reads as "no access" rather than "you asked as an old
+/// client".
+pub const CHATGPT_CLIENT_VERSION: &str = "1.0.0";
+
 pub fn openai_compat_models_url(base_url: &str) -> Result<String> {
     let base = base_url.trim().trim_end_matches('/');
     if base.is_empty() {
@@ -1502,6 +1511,16 @@ pub fn openai_compat_models_url(base_url: &str) -> Result<String> {
     // read like an authorization failure and sent the search in the wrong
     // direction entirely.
     if let Some(root) = base.strip_suffix("/responses") {
+        if root.contains("chatgpt.com") {
+            // `client_version` is REQUIRED — without it the endpoint answers
+            // 400 — and it gates the list: each model declares a
+            // `minimal_client_version`, and a low value silently returns
+            // `{"models":[]}`, which looks like an account with no access at
+            // all rather than a filter we tripped. Sent high on purpose.
+            return Ok(format!(
+                "{root}/models?client_version={CHATGPT_CLIENT_VERSION}"
+            ));
+        }
         return Ok(format!("{root}/models"));
     }
 
@@ -1516,6 +1535,26 @@ pub fn openai_compat_models_url(base_url: &str) -> Result<String> {
 pub struct OpenAiCompatModelsResponse {
     #[serde(default)]
     pub data: Vec<OpenAiCompatModelEntry>,
+    /// The ChatGPT subscription's own shape: `models[].slug` instead of
+    /// `data[].id`. Same endpoint role, different vocabulary — so with only
+    /// `data` the list parsed cleanly into nothing and reported "provider
+    /// returned no models" on an account serving seven.
+    #[serde(default)]
+    pub models: Vec<ChatGptModelEntry>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+pub struct ChatGptModelEntry {
+    pub slug: String,
+    /// `"list"` for the ones a person may pick, `"hide"` for the internals
+    /// (`gpt-reserve`, `codex-auto-review`). Offering those would put models in
+    /// the picker that are not meant to be chosen.
+    #[serde(default)]
+    pub visibility: Option<String>,
+    /// Lower sorts first — the endpoint's own ranking, with `1` on the model it
+    /// considers the headline one.
+    #[serde(default)]
+    pub priority: Option<i64>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -1570,6 +1609,23 @@ pub async fn fetch_openai_compat_models(config: &ProviderConfig) -> Result<Vec<S
             continue;
         }
         models.push(id);
+    }
+
+    // The ChatGPT shape, in the endpoint's own ranking and without the
+    // internals. Appended rather than merged: a response carries one shape or
+    // the other, never both.
+    let mut listed: Vec<&ChatGptModelEntry> = parsed
+        .models
+        .iter()
+        .filter(|entry| entry.visibility.as_deref() != Some("hide"))
+        .collect();
+    listed.sort_by_key(|entry| entry.priority.unwrap_or(i64::MAX));
+    for entry in listed {
+        let slug = entry.slug.trim().to_string();
+        if slug.is_empty() || models.iter().any(|current| current == &slug) {
+            continue;
+        }
+        models.push(slug);
     }
 
     if models.is_empty() {
@@ -5090,10 +5146,62 @@ mod native_tool_tests {
         // built `.../responses/v1/models`, a route that exists nowhere and
         // answered 403 with an HTML page — which reads as an authorization
         // failure and sent the whole investigation the wrong way.
-        assert_eq!(
-            openai_compat_models_url("https://chatgpt.com/backend-api/codex/responses").unwrap(),
-            "https://chatgpt.com/backend-api/codex/models"
+        assert!(
+            openai_compat_models_url("https://chatgpt.com/backend-api/codex/responses")
+                .unwrap()
+                .starts_with("https://chatgpt.com/backend-api/codex/models?"),
+            "the endpoint path replaces the base, it is not appended to it"
         );
+    }
+
+    #[test]
+    fn the_chatgpt_models_url_carries_the_required_client_version() {
+        // Without it the endpoint answers 400; with one too low it answers
+        // `{"models":[]}`, which looks like an account with no access.
+        let url =
+            openai_compat_models_url("https://chatgpt.com/backend-api/codex/responses").unwrap();
+        assert!(
+            url.contains("client_version="),
+            "the gate is in the query: {url}"
+        );
+    }
+
+    #[test]
+    fn the_chatgpt_model_shape_is_read_and_ranked() {
+        // `models[].slug`, not `data[].id`. With only `data` this parsed
+        // cleanly into nothing and reported "provider returned no models" on
+        // an account serving seven.
+        let body = serde_json::json!({"models": [
+            {"slug": "gpt-5.5", "visibility": "list", "priority": 12},
+            {"slug": "gpt-reserve", "visibility": "hide", "priority": 3},
+            {"slug": "gpt-6-astra", "visibility": "list", "priority": 1},
+            {"slug": "gpt-5.6-luna", "visibility": "list", "priority": 8},
+        ]})
+        .to_string();
+
+        let parsed: OpenAiCompatModelsResponse = serde_json::from_str(&body).unwrap();
+        let mut listed: Vec<&ChatGptModelEntry> = parsed
+            .models
+            .iter()
+            .filter(|entry| entry.visibility.as_deref() != Some("hide"))
+            .collect();
+        listed.sort_by_key(|entry| entry.priority.unwrap_or(i64::MAX));
+        let slugs: Vec<&str> = listed.iter().map(|entry| entry.slug.as_str()).collect();
+
+        assert_eq!(
+            slugs,
+            vec!["gpt-6-astra", "gpt-5.6-luna", "gpt-5.5"],
+            "ranked by the endpoint's own priority, internals dropped"
+        );
+    }
+
+    #[test]
+    fn the_openai_shape_still_parses_unchanged() {
+        let body = serde_json::json!({"data": [{"id": "kimi-k2"}]}).to_string();
+        let parsed: OpenAiCompatModelsResponse = serde_json::from_str(&body).unwrap();
+
+        assert_eq!(parsed.data.len(), 1);
+        assert!(parsed.models.is_empty());
     }
 
     #[test]
@@ -5112,7 +5220,7 @@ mod native_tool_tests {
     fn a_trailing_slash_does_not_change_the_answer() {
         assert_eq!(
             openai_compat_models_url("https://chatgpt.com/backend-api/codex/responses/").unwrap(),
-            "https://chatgpt.com/backend-api/codex/models"
+            openai_compat_models_url("https://chatgpt.com/backend-api/codex/responses").unwrap()
         );
     }
 
