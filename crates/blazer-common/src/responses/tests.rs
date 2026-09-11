@@ -418,6 +418,111 @@ async fn a_reasoning_item_that_never_completes_still_replays_what_arrived() {
 }
 
 #[tokio::test]
+async fn a_summary_delivered_whole_is_shown_as_thinking() {
+    // Measured against Muse on 2026-09-11: the summary arrives inside the
+    // `output_item.done` item, never as `reasoning_summary_text.delta`. The
+    // parser listened only for the deltas, so a turn that reasoned for 458
+    // tokens reported "thinking 0" and showed nothing — asked for, billed,
+    // dropped.
+    const ITEM_SSE: &str = concat!(
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"Multiplicando paso a paso.\"}],\"encrypted_content\":\"blob\"}}\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"391\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n",
+    );
+    let (base, _server) = spawn_sse_server(ITEM_SSE).await;
+    let mut input = chat_input();
+    input.reasoning_effort = Some("high".into());
+    let client = OpenAiResponsesClient::new(config(&base));
+
+    let mut rx = client.stream_completion(input, CancellationToken::new());
+    let mut text = String::new();
+    while let Some(event) = rx.recv().await {
+        if let StreamEvent::Token { content } = event {
+            text.push_str(&content);
+        }
+    }
+
+    assert!(
+        text.contains("<think>Multiplicando paso a paso.</think>"),
+        "the summary was shown: {text:?}"
+    );
+    assert!(text.contains("391"), "and the answer still came through");
+}
+
+#[tokio::test]
+async fn several_summary_entries_become_separate_thinking_blocks() {
+    // `summary` is an array because the model may reason in separate passes.
+    // Running them together would read as one confused thought.
+    const ITEM_SSE: &str = concat!(
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"Primero.\"},{\"type\":\"summary_text\",\"text\":\"Después.\"}]}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n",
+    );
+    let (base, _server) = spawn_sse_server(ITEM_SSE).await;
+    let mut input = chat_input();
+    input.reasoning_effort = Some("high".into());
+    let client = OpenAiResponsesClient::new(config(&base));
+
+    let mut rx = client.stream_completion(input, CancellationToken::new());
+    let mut text = String::new();
+    while let Some(event) = rx.recv().await {
+        if let StreamEvent::Token { content } = event {
+            text.push_str(&content);
+        }
+    }
+
+    assert_eq!(text, "<think>Primero.</think><think>Después.</think>");
+}
+
+#[tokio::test]
+async fn a_streamed_summary_is_not_repeated_by_the_item() {
+    // Providers that DO stream the summary must not then get it a second time
+    // from `done` — the reader would see the same thought twice.
+    const ITEM_SSE: &str = concat!(
+        "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"pensando\"}\n\n",
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"pensando\"}]}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n",
+    );
+    let (base, _server) = spawn_sse_server(ITEM_SSE).await;
+    let mut input = chat_input();
+    input.reasoning_effort = Some("high".into());
+    let client = OpenAiResponsesClient::new(config(&base));
+
+    let mut rx = client.stream_completion(input, CancellationToken::new());
+    let mut text = String::new();
+    while let Some(event) = rx.recv().await {
+        if let StreamEvent::Token { content } = event {
+            text.push_str(&content);
+        }
+    }
+
+    assert_eq!(text.matches("pensando").count(), 1, "shown once: {text:?}");
+}
+
+#[tokio::test]
+async fn an_empty_summary_produces_no_thinking_block_at_all() {
+    // The state on `output_item.added`, and on any request that did not ask
+    // for a summary. An empty `<think></think>` renders as a stray block.
+    const ITEM_SSE: &str = concat!(
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[],\"encrypted_content\":\"blob\"}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n",
+    );
+    let (base, _server) = spawn_sse_server(ITEM_SSE).await;
+    let mut input = chat_input();
+    input.reasoning_effort = Some("high".into());
+    let client = OpenAiResponsesClient::new(config(&base));
+
+    let mut rx = client.stream_completion(input, CancellationToken::new());
+    let mut text = String::new();
+    while let Some(event) = rx.recv().await {
+        if let StreamEvent::Token { content } = event {
+            text.push_str(&content);
+        }
+    }
+
+    assert!(!text.contains("<think>"), "no stray block: {text:?}");
+}
+
+#[tokio::test]
 async fn two_distinct_reasoning_items_are_both_kept() {
     // The de-duplication keys on id, so it must not collapse a turn that
     // genuinely reasoned twice into one item.

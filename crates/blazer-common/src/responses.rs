@@ -73,6 +73,28 @@ fn final_output_text(event: &Value) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
+/// The summary lines inside a reasoning item, in order.
+///
+/// Empty for an item that carries none — which is the normal state on
+/// `output_item.added`, and also whenever the request did not ask for a
+/// summary. Blank entries are dropped so they cannot produce an empty
+/// `<think></think>` that renders as a stray empty block.
+fn summary_texts(item: &Value) -> Vec<String> {
+    item.get("summary")
+        .and_then(Value::as_array)
+        .map(|parts| {
+            parts
+                .iter()
+                .filter(|part| part.get("type").and_then(Value::as_str) == Some("summary_text"))
+                .filter_map(|part| part.get("text").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Record a reasoning item, letting a later, fuller copy replace an earlier one.
 ///
 /// The same item arrives twice — once as a shell on `output_item.added`, once
@@ -371,6 +393,9 @@ impl LlmProvider for OpenAiResponsesClient {
             // Did any delta actually reach the caller? Drives the salvage at
             // `response.completed` — see the comment there.
             let mut emitted_text = false;
+            // Same question for the reasoning summary, which some providers
+            // stream and others only deliver whole on `output_item.done`.
+            let mut emitted_reasoning = false;
 
             'outer: loop {
                 tokio::select! {
@@ -419,6 +444,7 @@ impl LlmProvider for OpenAiResponsesClient {
                                                 let _ = tx.send(StreamEvent::Token { content: "<think>".into() }).await;
                                                 reasoning_open = true;
                                             }
+                                            emitted_reasoning = true;
                                             let _ = tx.send(StreamEvent::Token { content: delta.to_string() }).await;
                                         }
                                     }
@@ -479,6 +505,35 @@ impl LlmProvider for OpenAiResponsesClient {
                                         if item.get("type").and_then(Value::as_str)
                                             == Some("reasoning")
                                         {
+                                            // The visible half of the same item.
+                                            //
+                                            // Modern reasoning models keep the
+                                            // real chain of thought server-side
+                                            // and return only a summary, and
+                                            // this provider delivers that
+                                            // summary WHOLE, here, rather than
+                                            // as `reasoning_summary_text.delta`
+                                            // events. Listening only for the
+                                            // deltas meant the summary was
+                                            // asked for, billed, and then
+                                            // silently dropped — "thinking 0"
+                                            // on a turn that had reasoned for
+                                            // 458 tokens.
+                                            //
+                                            // One block per entry: `summary` is
+                                            // an array because the model may
+                                            // reason in separate passes, and
+                                            // running them together would read
+                                            // as one confused thought.
+                                            if !emitted_reasoning {
+                                                for text in summary_texts(item) {
+                                                    let _ = tx
+                                                        .send(StreamEvent::Token {
+                                                            content: format!("<think>{text}</think>"),
+                                                        })
+                                                        .await;
+                                                }
+                                            }
                                             upsert_reasoning_item(
                                                 &mut encrypted_items,
                                                 item.clone(),
