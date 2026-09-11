@@ -93,22 +93,59 @@ impl App {
             return;
         }
 
-        // Blocking here is honest: the common path reads a small file and
-        // returns, because `refreshed_if_needed` does nothing until the token is
-        // within minutes of expiry. The rare slow path is a token exchange the
-        // turn cannot proceed without anyway.
-        let credential = tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(async {
-                let http = reqwest::Client::new();
-                oauth::subscription_credential(&http, "tui", chrono::Utc::now().timestamp()).await
-            })
-        });
+        // Reading the store needs no runtime; renewing the token does. This
+        // constructor is called from sync paths too (`active_provider_config`
+        // serves `/provider models` and the title pass), and both
+        // `block_in_place` and `Handle::current` PANIC outside a runtime — on a
+        // current-thread runtime the first one panics as well. A panic here
+        // takes the whole TUI down over a credential that was merely stale.
+        //
+        // So: refresh when there is a multi-threaded runtime to do it on, and
+        // otherwise send what is stored. A token a few minutes past its expiry
+        // earns a 401 the user can act on; that is strictly better than losing
+        // the session, and the next turn through the async path renews it.
+        let stored = blazer_common::auth::AuthStore::load()
+            .ok()
+            .and_then(|store| {
+                store
+                    .get_oauth_token("tui", "chatgpt")
+                    .and_then(oauth::StoredTokens::from_credential)
+            });
+        let Some(stored) = stored else {
+            return;
+        };
 
-        if let Ok(Some(credential)) = credential {
-            config.provider = ProviderKind::OpenAiResponses;
-            config.base_url = oauth::SUBSCRIPTION_ENDPOINT.to_string();
-            config.api_key = Some(credential.access_token);
-            config.extra_headers = credential.extra_headers;
+        let now = chrono::Utc::now().timestamp();
+        // MultiThread specifically: `block_in_place` panics on a current-thread
+        // runtime as surely as it does with no runtime at all.
+        let can_block = matches!(
+            tokio::runtime::Handle::try_current().map(|handle| handle.runtime_flavor()),
+            Ok(tokio::runtime::RuntimeFlavor::MultiThread)
+        );
+        let fresh = if stored.needs_refresh(now) && can_block {
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(async {
+                    let http = reqwest::Client::new();
+                    oauth::subscription_credential(&http, "tui", now).await
+                })
+            })
+            .ok()
+            .flatten()
+        } else {
+            None
+        };
+
+        config.provider = ProviderKind::OpenAiResponses;
+        config.base_url = oauth::SUBSCRIPTION_ENDPOINT.to_string();
+        match fresh {
+            Some(credential) => {
+                config.api_key = Some(credential.access_token);
+                config.extra_headers = credential.extra_headers;
+            }
+            None => {
+                config.extra_headers = stored.extra_headers();
+                config.api_key = Some(stored.access_token);
+            }
         }
     }
 
