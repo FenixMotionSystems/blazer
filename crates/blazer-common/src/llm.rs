@@ -611,6 +611,16 @@ pub struct DirectProviderCatalogEntry {
     /// Only consulted when the resolved mode is `ToolMode::Auto`.
     #[serde(default)]
     pub model_tool_call: BTreeMap<String, bool>,
+    /// Per-model prices (dollars per million tokens) from models.dev's `cost`,
+    /// and the place a hand-written providers.json pins its own. A model absent
+    /// from this map is *unpriced*, which is a different fact from free: local
+    /// endpoints and models the catalogue has no `cost` for must render no cost
+    /// widget at all, so nothing here may default a missing model to zero.
+    /// The `alias` accepts the snake_case spelling too, because these entries
+    /// get written by hand and the rest of the cost fields are models.dev's
+    /// snake_case names.
+    #[serde(default, alias = "model_costs")]
+    pub model_costs: BTreeMap<String, crate::cost::ModelCost>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -926,6 +936,7 @@ fn seed_direct_provider_catalog() -> Vec<DirectProviderCatalogEntry> {
             model_reasoning_support: BTreeMap::new(),
             model_tool_modes: BTreeMap::new(),
             model_tool_call: BTreeMap::new(),
+            model_costs: BTreeMap::new(),
         })
         .collect()
 }

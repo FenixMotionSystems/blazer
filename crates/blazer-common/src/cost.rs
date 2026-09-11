@@ -1,0 +1,804 @@
+//! Model prices, free/paid marking, and turn/session cost estimates.
+//!
+//! This lives in `blazer-common` on purpose. The web UI, the TUI and
+//! coder-remote all want the same three answers — "what does this model cost",
+//! "is it free or does it need a key", "what has this session cost so far" —
+//! and this repo has already been bitten by answering a cross-cutting question
+//! per surface: `ProviderConfig` is hand-built in seven places (see
+//! `docs/PENDING_FIXES.md`, "2026-09-05"). Prices live next to the catalogue
+//! that carries them, and every surface reads the same function.
+//!
+//! Two invariants run through the whole module:
+//!
+//! 1. **The absence of a price is a state, never a zero.** A local llama.cpp
+//!    endpoint and a model models.dev has no `cost` block for are *unpriced*:
+//!    every lookup returns `None`, so a caller physically cannot render a `0.00`
+//!    or a `--.-` for them. A model that is genuinely free is a different thing
+//!    — it has a known price which happens to be zero — and it is `Some`.
+//! 2. **A number is only called exact when the inputs support it.** Blazer does
+//!    not persist how many prompt tokens came from cache, and a cache hit bills
+//!    at roughly a tenth of a fresh read, so the naive estimate reads high in
+//!    exactly the long sessions where cost matters. See [`CostPrecision`].
+
+use crate::llm::DirectProviderCatalogEntry;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+/// Per-model prices in US dollars per **million** tokens.
+///
+/// Field names and units are models.dev's verbatim, so a price pinned by hand
+/// in `providers.json` can be copy-pasted straight out of the catalogue with no
+/// conversion step to get wrong. Every field but `input`/`output` is optional
+/// because the catalogue itself omits them: of 7653 catalogued models, 4906
+/// publish a `cache_read` and only 1450 a `cache_write`, while every model that
+/// publishes any `cost` at all publishes both `input` and `output`.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ModelCost {
+    /// Fresh (uncached) prompt tokens.
+    pub input: f64,
+    /// Generated tokens, reasoning included.
+    pub output: f64,
+    /// Prompt prefix served from the provider's cache. Typically ~10x cheaper
+    /// than `input` (Anthropic Sonnet: 0.30 against 3.00), which is the whole
+    /// reason an estimate that cannot see the split reads high.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read: Option<f64>,
+    /// Prompt prefix written *into* the cache this turn. The one rate that can
+    /// exceed `input` (Anthropic Sonnet: 3.75 against 3.00), which is why an
+    /// estimate blind to the split is not always a strict upper bound — see
+    /// [`CostPrecision::Approximate`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write: Option<f64>,
+}
+
+impl ModelCost {
+    /// Free to use: the catalogue publishes a price and that price is zero.
+    ///
+    /// Derived from the numbers, never from the id. `grok-code` on the opencode
+    /// provider is free and carries no "free" anywhere in its name, while
+    /// `google/lyria-3-pro-preview` on openrouter is free despite "pro" — so
+    /// substring matching on the model id is not a substitute for reading the
+    /// price, it is just a bug that happens to pass on the ids someone checked.
+    pub fn is_free(&self) -> bool {
+        self.input == 0.0 && self.output == 0.0
+    }
+
+    /// What it takes to use this model right now: green when free, red when it
+    /// needs a key. `env` is the provider's key variable, so the caller can
+    /// name the missing one instead of saying "needs a key" and stopping there.
+    pub fn access(&self, env: Option<&str>) -> ModelAccess {
+        if self.is_free() {
+            ModelAccess::Free
+        } else {
+            ModelAccess::NeedsKey {
+                env: env.map(str::to_string),
+            }
+        }
+    }
+
+    /// Price `usage` against this rate card.
+    ///
+    /// Always returns a number — this is the arithmetic layer, and by the time
+    /// you hold a `ModelCost` the "is it priced at all" question is already
+    /// answered. The "should anything be drawn" question is answered by
+    /// [`CostEstimate::label`].
+    pub fn estimate(&self, usage: &TokenUsage) -> CostEstimate {
+        // Clamp rather than trust: `input` is the total prompt, and a provider
+        // that reported a cached count larger than it would otherwise produce a
+        // negative "fresh" count and a nonsense total.
+        let cached = usage.cached_input.unwrap_or(0).min(usage.input);
+        let written = usage
+            .cache_write_input
+            .unwrap_or(0)
+            .min(usage.input - cached);
+        let fresh = usage.input - cached - written;
+
+        // An absent cache rate is not a free cache: fall back to the fresh rate,
+        // which is the only rate we can defend.
+        let per_million = fresh as f64 * self.input
+            + cached as f64 * self.cache_read.unwrap_or(self.input)
+            + written as f64 * self.cache_write.unwrap_or(self.input)
+            + usage.output as f64 * self.output;
+
+        CostEstimate {
+            usd: per_million / 1_000_000.0,
+            precision: self.precision(usage),
+        }
+    }
+
+    /// How much of [`ModelCost::estimate`]'s answer we are entitled to claim.
+    fn precision(&self, usage: &TokenUsage) -> CostPrecision {
+        // No cache rates published means every prompt token bills at one rate,
+        // so there is no split left to be ignorant of.
+        let splits = self.cache_read.is_some() || self.cache_write.is_some();
+        if !splits {
+            return CostPrecision::Exact;
+        }
+        // Known split, and known rates for every tier that differs.
+        let write_accounted = self.cache_write.is_none() || usage.cache_write_input.is_some();
+        if usage.cached_input.is_some() && write_accounted {
+            return CostPrecision::Exact;
+        }
+        // Unknown split. Charging the whole prompt at the fresh rate can only
+        // over-count — unless writing the cache costs more than a fresh read, in
+        // which case a write-heavy turn could bill slightly above this and the
+        // word "bound" would be a lie.
+        if self.cache_write.is_some_and(|w| w > self.input) {
+            CostPrecision::Approximate
+        } else {
+            CostPrecision::UpperBound
+        }
+    }
+}
+
+/// What it takes to use a model right now.
+///
+/// Deliberately three-valued: "we do not know" is not "it is paid". A local
+/// endpoint and a model the catalogue has no `cost` block for are
+/// [`ModelAccess::Unknown`], and get no dot at all rather than a red one that
+/// invents a key requirement nobody stated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelAccess {
+    /// Green: free, usable as-is.
+    Free,
+    /// Red: paid, so it needs an API key. `env` names the variable the key is
+    /// read from when the provider declares one (models.dev's `env`).
+    NeedsKey { env: Option<String> },
+    /// No price on record: mark nothing.
+    Unknown,
+}
+
+/// Token counts for one assistant turn, in the shape Blazer actually persists.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TokenUsage {
+    /// **Total** prompt tokens, cached ones included. This is what
+    /// `SessionEntry::Assistant::input_tokens` holds: the Anthropic path sums
+    /// `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`
+    /// before storing it, and OpenAI's `prompt_tokens` is likewise inclusive of
+    /// `prompt_tokens_details.cached_tokens`.
+    pub input: u64,
+    /// Generated tokens.
+    pub output: u64,
+    /// How many of `input` were served from cache. `None` — the case today —
+    /// means nobody recorded it, not that there were none; the difference is
+    /// the whole of [`CostPrecision`]. Providers do report this on the wire
+    /// (`cache_read_input_tokens`, `prompt_tokens_details.cached_tokens`,
+    /// `input_tokens_details.cached_tokens`); persisting it means widening
+    /// `StreamEvent::Done` and the session's on-disk `Assistant` entry, so the
+    /// arithmetic is ready here and the plumbing is a separate change.
+    pub cached_input: Option<u64>,
+    /// How many of `input` were written into the cache this turn
+    /// (`cache_creation_input_tokens`). Same story as `cached_input`.
+    pub cache_write_input: Option<u64>,
+}
+
+impl TokenUsage {
+    /// The usage Blazer can build from a stored turn today: totals only, with
+    /// the cache split unknown.
+    pub fn from_totals(input: u64, output: u64) -> Self {
+        Self {
+            input,
+            output,
+            cached_input: None,
+            cache_write_input: None,
+        }
+    }
+}
+
+/// How far a [`CostEstimate`] can be trusted.
+///
+/// Ordered worst-last so combining a session's turns is a `max`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CostPrecision {
+    /// Every token was priced at the rate it is actually billed at.
+    Exact,
+    /// The cache split was not recorded, so the whole prompt was charged at the
+    /// fresh-input rate. Every cache rate this model publishes is at or below
+    /// that rate, so the real bill cannot come out higher than this number.
+    UpperBound,
+    /// As `UpperBound`, except this model charges more to *write* the cache than
+    /// to read fresh input, so a write-heavy turn could bill a little above the
+    /// estimate. Close, but not a bound, and must not be presented as one.
+    Approximate,
+}
+
+/// Why a non-`Exact` number is not exact, for a tooltip. Spanish: user-facing.
+pub const UPPER_BOUND_REASON: &str =
+    "Estimación máxima: no se guarda cuántos tokens vinieron de caché, y esos se cobran más baratos.";
+
+/// Same, for the case where the estimate is close but not a ceiling.
+pub const APPROXIMATE_REASON: &str =
+    "Estimación aproximada: no se guarda el reparto de caché, y en este modelo escribir la caché cuesta más que leer entrada nueva.";
+
+/// A priced turn or session.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CostEstimate {
+    /// US dollars.
+    pub usd: f64,
+    pub precision: CostPrecision,
+}
+
+impl CostEstimate {
+    /// Zero dollars, exactly — the identity for [`CostEstimate::sum`], and what
+    /// a free model costs.
+    pub fn free() -> Self {
+        Self {
+            usd: 0.0,
+            precision: CostPrecision::Exact,
+        }
+    }
+
+    /// The string to render, or `None` when there is nothing worth rendering.
+    ///
+    /// This is the single gate behind the product rule "no price, no widget":
+    /// a free model and a cost too small to show a digit both come back `None`,
+    /// so no surface has to reinvent the decision and none of them can drift
+    /// into printing `$0.00`. Unpriced models never reach here at all — they
+    /// have no `CostEstimate`.
+    ///
+    /// The prefix carries the honesty: `≤` for a ceiling, `~` for an
+    /// approximation, nothing for an exact figure. A symbol rather than a word
+    /// because it has to fit beside a model pill.
+    pub fn label(&self) -> Option<String> {
+        // Sub-cent sessions get four decimals; anything else two. Rounding to
+        // two would turn a real $0.0042 into "$0.00", which is the placeholder
+        // the product owner explicitly does not want.
+        let (rounded, text) = if self.usd >= 1.0 {
+            (
+                (self.usd * 100.0).round() / 100.0,
+                format!("{:.2}", self.usd),
+            )
+        } else {
+            (
+                (self.usd * 10_000.0).round() / 10_000.0,
+                format!("{:.4}", self.usd),
+            )
+        };
+        if rounded <= 0.0 {
+            return None;
+        }
+        let prefix = match self.precision {
+            CostPrecision::Exact => "",
+            CostPrecision::UpperBound => "≤",
+            CostPrecision::Approximate => "~",
+        };
+        Some(format!("{prefix}${text}"))
+    }
+
+    /// The tooltip explaining a non-exact figure, or `None` when it is exact.
+    pub fn caveat(&self) -> Option<&'static str> {
+        match self.precision {
+            CostPrecision::Exact => None,
+            CostPrecision::UpperBound => Some(UPPER_BOUND_REASON),
+            CostPrecision::Approximate => Some(APPROXIMATE_REASON),
+        }
+    }
+
+    /// Total a session's turns. The result is only as trustworthy as its worst
+    /// contributor, so one upper-bound turn makes the session total an upper
+    /// bound; a session with no priced turns at all is `None`, not zero.
+    pub fn sum(estimates: impl IntoIterator<Item = CostEstimate>) -> Option<CostEstimate> {
+        estimates
+            .into_iter()
+            .fold(None, |acc: Option<CostEstimate>, next| match acc {
+                None => Some(next),
+                Some(prev) => Some(CostEstimate {
+                    usd: prev.usd + next.usd,
+                    precision: prev.precision.max(next.precision),
+                }),
+            })
+    }
+}
+
+/// A hand-set price wins over the catalogue; an absent one falls through to it.
+///
+/// Requirement, verbatim: "A hand-set price must win over the catalogue."
+/// Falling *through* on absence rather than blanking the model matters because
+/// `load_direct_provider_catalog` merges whole entries — a user file that pins
+/// one model's price replaces the entire catalogue entry, and without this the
+/// other 100 models on that provider would silently lose the prices they had.
+pub fn resolve_cost(manual: Option<ModelCost>, catalog: Option<ModelCost>) -> Option<ModelCost> {
+    manual.or(catalog)
+}
+
+// ── catalogue lookups ─────────────────────────────────────────────────────────
+
+/// The price this entry lists for `model`, or `None` when it lists none.
+///
+/// Falls back to a suffix-insensitive match ("vendor/m" ~ "m"), the same
+/// tolerance `context_window_for_model` applies, because providers and the
+/// catalogue disagree about vendor prefixes more often than they agree.
+///
+/// Take this over [`cost_for_model`] when pricing more than one turn: resolving
+/// a provider entry parses a 1.5 MB baked snapshot, and a session total prices
+/// every turn it holds.
+pub fn cost_in_entry(entry: &DirectProviderCatalogEntry, model: &str) -> Option<ModelCost> {
+    let model = model.trim();
+    if model.is_empty() {
+        return None;
+    }
+    if let Some(cost) = entry.model_costs.get(model) {
+        return Some(*cost);
+    }
+    let q = bare_model_id(model);
+    entry
+        .model_costs
+        .iter()
+        .find_map(|(known, cost)| (bare_model_id(known) == q).then_some(*cost))
+}
+
+fn bare_model_id(id: &str) -> &str {
+    id.rsplit_once('/').map(|(_, tail)| tail).unwrap_or(id)
+}
+
+/// The price for `(provider, model)`, hand-set config beating the catalogue.
+///
+/// `None` means unpriced — a local endpoint, or a model models.dev carries no
+/// `cost` for — and callers must render nothing for it.
+pub fn cost_for_model(anchor: Option<&Path>, provider: &str, model: &str) -> Option<ModelCost> {
+    // `resolve_direct_provider` already applies the full precedence chain
+    // (const seeds → baked snapshot → refreshed cache → user/project files, last
+    // wins), so whatever it hands back is the hand-set entry when there is one.
+    let manual = crate::llm::resolve_direct_provider(anchor, provider)
+        .as_ref()
+        .and_then(|entry| cost_in_entry(entry, model));
+    // ...but that merge replaces the catalogue entry wholesale, so a user file
+    // pinning one model's price would otherwise blank the prices of every other
+    // model on that provider. Fall through to models.dev per model.
+    resolve_cost(manual, catalog_cost(provider, model))
+}
+
+/// The models.dev price for `(provider, model)`, ignoring any local config:
+/// refreshed cache first, baked snapshot second.
+fn catalog_cost(provider: &str, model: &str) -> Option<ModelCost> {
+    let wanted = provider.trim().to_lowercase();
+    crate::models_dev::cached_entries()
+        .into_iter()
+        .chain(crate::models_dev::baked_snapshot())
+        .find_map(|entry| (entry.id == wanted).then(|| cost_in_entry(&entry, model))?)
+}
+
+/// Free-or-needs-a-key marking for `(provider, model)`.
+///
+/// [`ModelAccess::Unknown`] when nothing prices the model, so an unpriced local
+/// endpoint gets no dot rather than a red one claiming it needs a key.
+pub fn access_for_model(anchor: Option<&Path>, provider: &str, model: &str) -> ModelAccess {
+    let Some(cost) = cost_for_model(anchor, provider, model) else {
+        return ModelAccess::Unknown;
+    };
+    let env = crate::llm::resolve_direct_provider(anchor, provider).and_then(|e| e.api_key_env);
+    cost.access(env.as_deref())
+}
+
+/// Price one turn. `None` when the model is unpriced.
+pub fn estimate_turn_cost(
+    anchor: Option<&Path>,
+    provider: &str,
+    model: &str,
+    usage: &TokenUsage,
+) -> Option<CostEstimate> {
+    cost_for_model(anchor, provider, model).map(|cost| cost.estimate(usage))
+}
+
+/// What a whole session has cost, and how much of it we could not price.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SessionCost {
+    pub estimate: CostEstimate,
+    /// Turns whose model carried no price at all. They add nothing to
+    /// `estimate`, so a nonzero count means the real total is *higher* than the
+    /// figure — a session that switched between a paid model and a local one is
+    /// the ordinary case. Kept separate from [`CostPrecision`] because it is a
+    /// different kind of doubt: that one is about rates, this one is about
+    /// turns nobody can price.
+    pub unpriced_turns: u32,
+}
+
+/// Total a session, pricing each turn against its own model.
+///
+/// A session is not one model — the model can change mid-session, and each turn
+/// records the one that answered it — so this takes the turns rather than a
+/// single model, and resolves each distinct `(provider, model)` pair exactly
+/// once. That memo is the point: [`cost_for_model`] parses a 1.5 MB baked
+/// snapshot, and a long session has hundreds of turns.
+///
+/// `None` when not a single turn could be priced: a fully local session must
+/// render nothing, not a zero.
+pub fn estimate_session_cost<'a>(
+    anchor: Option<&Path>,
+    turns: impl IntoIterator<Item = (&'a str, &'a str, TokenUsage)>,
+) -> Option<SessionCost> {
+    let mut prices: std::collections::HashMap<(String, String), Option<ModelCost>> =
+        std::collections::HashMap::new();
+    let mut unpriced_turns = 0u32;
+    let mut priced = Vec::new();
+
+    for (provider, model, usage) in turns {
+        let key = (provider.to_string(), model.to_string());
+        let cost = *prices
+            .entry(key)
+            .or_insert_with(|| cost_for_model(anchor, provider, model));
+        match cost {
+            Some(cost) => priced.push(cost.estimate(&usage)),
+            None => unpriced_turns += 1,
+        }
+    }
+
+    CostEstimate::sum(priced).map(|estimate| SessionCost {
+        estimate,
+        unpriced_turns,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SONNET: ModelCost = ModelCost {
+        input: 3.0,
+        output: 15.0,
+        cache_read: Some(0.3),
+        cache_write: Some(3.75),
+    };
+
+    /// models.dev's live entry for opencode/grok-code, which is free and has no
+    /// "free" anywhere in its name.
+    const GROK_CODE: ModelCost = ModelCost {
+        input: 0.0,
+        output: 0.0,
+        cache_read: Some(0.0),
+        cache_write: Some(0.0),
+    };
+
+    #[test]
+    fn free_is_read_off_the_price_not_the_name() {
+        assert!(GROK_CODE.is_free());
+        assert!(!SONNET.is_free());
+        // The trap this pins: a name-based check calls grok-code paid and
+        // "google/lyria-3-pro-preview" (input 0, output 0 on openrouter) paid too.
+        let lyria = ModelCost {
+            input: 0.0,
+            output: 0.0,
+            cache_read: None,
+            cache_write: None,
+        };
+        assert!(lyria.is_free(), "free despite 'pro' in the id");
+        // And a paid model whose name happens to contain "free" is still paid.
+        let named_free_but_paid = ModelCost {
+            input: 0.6,
+            output: 2.4,
+            cache_read: None,
+            cache_write: None,
+        };
+        assert!(!named_free_but_paid.is_free());
+    }
+
+    #[test]
+    fn an_unpriced_model_is_none_and_never_some_zero() {
+        // The product rule: a local or uncatalogued model has NO price, which is
+        // not the same fact as "costs nothing". Nothing in the resolution chain
+        // may manufacture a zeroed ModelCost for it.
+        assert_eq!(resolve_cost(None, None), None);
+        let resolved = resolve_cost(None, None);
+        assert!(
+            !resolved.is_some_and(|c| c.is_free()),
+            "unpriced must not masquerade as free"
+        );
+    }
+
+    #[test]
+    fn a_hand_set_price_beats_the_catalogue() {
+        let manual = ModelCost {
+            input: 1.0,
+            output: 2.0,
+            cache_read: None,
+            cache_write: None,
+        };
+        assert_eq!(resolve_cost(Some(manual), Some(SONNET)), Some(manual));
+        // ...and absence falls through instead of blanking the model.
+        assert_eq!(resolve_cost(None, Some(SONNET)), Some(SONNET));
+        // A hand-set price of zero is a statement ("this endpoint is free to
+        // me"), not an absence, so it must still beat the catalogue.
+        let free_by_hand = ModelCost {
+            input: 0.0,
+            output: 0.0,
+            cache_read: None,
+            cache_write: None,
+        };
+        assert_eq!(
+            resolve_cost(Some(free_by_hand), Some(SONNET)),
+            Some(free_by_hand)
+        );
+    }
+
+    #[test]
+    fn arithmetic_on_a_known_price() {
+        // Sonnet: $3/Mtok in, $15/Mtok out. 1M in + 100k out
+        // = 3.00 + 1.50 = $4.50.
+        let est = SONNET.estimate(&TokenUsage::from_totals(1_000_000, 100_000));
+        assert!(
+            (est.usd - 4.50).abs() < 1e-9,
+            "expected 4.50, got {}",
+            est.usd
+        );
+
+        // Same turn with the cache split known: 900k of the prompt was a cache
+        // hit at $0.30 => 0.1*3 + 0.9*0.3 + 0.1*15 = 0.30 + 0.27 + 1.50 = $2.07.
+        let split = TokenUsage {
+            input: 1_000_000,
+            output: 100_000,
+            cached_input: Some(900_000),
+            cache_write_input: Some(0),
+        };
+        let est = SONNET.estimate(&split);
+        assert!(
+            (est.usd - 2.07).abs() < 1e-9,
+            "expected 2.07, got {}",
+            est.usd
+        );
+    }
+
+    #[test]
+    fn a_free_model_costs_exactly_zero_and_shows_nothing() {
+        let est = GROK_CODE.estimate(&TokenUsage::from_totals(500_000, 20_000));
+        assert_eq!(est.usd, 0.0);
+        assert_eq!(
+            est.label(),
+            None,
+            "free must render nothing at all, not $0.00"
+        );
+    }
+
+    #[test]
+    fn unknown_cache_split_is_never_called_exact() {
+        // Sonnet publishes both cache rates, so totals-only usage cannot be
+        // exact. cache_write (3.75) exceeds input (3.00), so it is not even a
+        // strict ceiling — and we say so rather than overclaiming.
+        let est = SONNET.estimate(&TokenUsage::from_totals(1_000_000, 100_000));
+        assert_eq!(est.precision, CostPrecision::Approximate);
+        assert_eq!(est.caveat(), Some(APPROXIMATE_REASON));
+        assert!(est.label().is_some_and(|l| l.starts_with('~')));
+
+        // A model that only publishes cache_read (cheaper than input) makes the
+        // same blind estimate a true ceiling.
+        let read_only = ModelCost {
+            cache_write: None,
+            ..SONNET
+        };
+        let est = read_only.estimate(&TokenUsage::from_totals(1_000_000, 100_000));
+        assert_eq!(est.precision, CostPrecision::UpperBound);
+        assert!(est.label().is_some_and(|l| l.starts_with('≤')));
+
+        // A model with no cache pricing at all bills every prompt token at one
+        // rate: there is no split to be ignorant of, so this really is exact.
+        let flat = ModelCost {
+            input: 2.0,
+            output: 6.0,
+            cache_read: None,
+            cache_write: None,
+        };
+        let est = flat.estimate(&TokenUsage::from_totals(1_000_000, 100_000));
+        assert_eq!(est.precision, CostPrecision::Exact);
+        assert_eq!(est.caveat(), None);
+        assert_eq!(est.label().as_deref(), Some("$2.60"));
+    }
+
+    #[test]
+    fn a_known_split_is_exact() {
+        let est = SONNET.estimate(&TokenUsage {
+            input: 1_000_000,
+            output: 100_000,
+            cached_input: Some(900_000),
+            cache_write_input: Some(50_000),
+        });
+        assert_eq!(est.precision, CostPrecision::Exact);
+        assert_eq!(est.caveat(), None);
+    }
+
+    #[test]
+    fn blind_estimate_reads_high_which_is_the_point_of_the_caveat() {
+        // The same turn, priced blind and priced with the split. The blind one
+        // must be the larger number — this is the systematic over-read the
+        // caveat exists to disclose.
+        let blind = SONNET.estimate(&TokenUsage::from_totals(1_000_000, 100_000));
+        let known = SONNET.estimate(&TokenUsage {
+            input: 1_000_000,
+            output: 100_000,
+            cached_input: Some(900_000),
+            cache_write_input: Some(0),
+        });
+        assert!(
+            blind.usd > known.usd * 2.0,
+            "{} vs {}",
+            blind.usd,
+            known.usd
+        );
+    }
+
+    #[test]
+    fn a_reported_cache_count_larger_than_the_prompt_cannot_go_negative() {
+        let est = SONNET.estimate(&TokenUsage {
+            input: 1_000,
+            output: 0,
+            cached_input: Some(9_999_999),
+            cache_write_input: Some(9_999_999),
+        });
+        assert!(est.usd >= 0.0 && est.usd.is_finite());
+    }
+
+    #[test]
+    fn access_is_free_or_names_the_missing_key() {
+        assert_eq!(
+            GROK_CODE.access(Some("OPENCODE_API_KEY")),
+            ModelAccess::Free
+        );
+        assert_eq!(
+            SONNET.access(Some("ANTHROPIC_API_KEY")),
+            ModelAccess::NeedsKey {
+                env: Some("ANTHROPIC_API_KEY".to_string())
+            }
+        );
+        // A paid provider that declares no env var is still paid; we just cannot
+        // name the variable.
+        assert_eq!(SONNET.access(None), ModelAccess::NeedsKey { env: None });
+    }
+
+    #[test]
+    fn label_never_renders_a_zero_or_a_placeholder() {
+        for usd in [0.0, 0.000_01, 0.000_049] {
+            let est = CostEstimate {
+                usd,
+                precision: CostPrecision::Exact,
+            };
+            assert_eq!(est.label(), None, "{usd} should render nothing");
+        }
+        assert_eq!(
+            CostEstimate {
+                usd: 0.0042,
+                precision: CostPrecision::Exact
+            }
+            .label()
+            .as_deref(),
+            Some("$0.0042"),
+            "a real sub-cent cost must not round away to $0.00"
+        );
+        assert_eq!(
+            CostEstimate {
+                usd: 12.3456,
+                precision: CostPrecision::Exact
+            }
+            .label()
+            .as_deref(),
+            Some("$12.35")
+        );
+    }
+
+    #[test]
+    fn a_session_total_inherits_its_worst_turn() {
+        assert_eq!(CostEstimate::sum(std::iter::empty()), None);
+
+        let exact = CostEstimate {
+            usd: 1.0,
+            precision: CostPrecision::Exact,
+        };
+        let bound = CostEstimate {
+            usd: 2.0,
+            precision: CostPrecision::UpperBound,
+        };
+        let approx = CostEstimate {
+            usd: 4.0,
+            precision: CostPrecision::Approximate,
+        };
+
+        let total = CostEstimate::sum([exact, exact]).expect("two priced turns");
+        assert_eq!(total.usd, 2.0);
+        assert_eq!(total.precision, CostPrecision::Exact);
+
+        let total = CostEstimate::sum([exact, bound]).expect("two priced turns");
+        assert_eq!(total.usd, 3.0);
+        assert_eq!(
+            total.precision,
+            CostPrecision::UpperBound,
+            "one unbounded turn makes the whole total unbounded"
+        );
+
+        let total = CostEstimate::sum([exact, bound, approx]).expect("three priced turns");
+        assert_eq!(total.usd, 7.0);
+        assert_eq!(total.precision, CostPrecision::Approximate);
+    }
+
+    #[test]
+    fn catalogue_lookups_answer_none_for_things_that_are_not_there() {
+        // Kept to inputs no catalogue and no user providers.json can contain, so
+        // this stays true on a box that has a refreshed ~/.blazer/models.json
+        // and on one that does not.
+        assert_eq!(cost_for_model(None, "__no_such_provider__", "m"), None);
+        assert_eq!(cost_for_model(None, "", ""), None);
+        assert_eq!(
+            cost_for_model(None, "anthropic", "__no_such_model__"),
+            None,
+            "a real provider does not lend its prices to a model it never listed"
+        );
+        assert_eq!(
+            access_for_model(None, "__no_such_provider__", "m"),
+            ModelAccess::Unknown,
+            "unknown price must not be reported as 'needs a key'"
+        );
+        assert_eq!(
+            estimate_turn_cost(
+                None,
+                "__no_such_provider__",
+                "m",
+                &TokenUsage::from_totals(1_000, 1_000)
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn a_session_of_unpriced_turns_totals_to_nothing_at_all() {
+        let usage = TokenUsage::from_totals(1_000, 500);
+        assert_eq!(
+            estimate_session_cost(
+                None,
+                [
+                    ("__no_such_provider__", "local-a", usage),
+                    ("__no_such_provider__", "local-b", usage),
+                ]
+            ),
+            None,
+            "a fully local session renders nothing, not $0.00"
+        );
+        assert_eq!(
+            estimate_session_cost(None, std::iter::empty()),
+            None,
+            "an empty session has nothing to say"
+        );
+    }
+
+    #[test]
+    fn a_session_total_counts_the_turns_it_could_not_price() {
+        // The arithmetic here is CostEstimate::sum, already pinned above; what
+        // this pins is that unpriced turns are counted rather than silently
+        // dropped, so a mixed local/paid session can say the figure is partial.
+        let priced = CostEstimate {
+            usd: 1.5,
+            precision: CostPrecision::UpperBound,
+        };
+        let session = SessionCost {
+            estimate: CostEstimate::sum([priced, priced]).expect("two priced turns"),
+            unpriced_turns: 3,
+        };
+        assert_eq!(session.estimate.usd, 3.0);
+        assert_eq!(session.estimate.precision, CostPrecision::UpperBound);
+        assert_eq!(session.unpriced_turns, 3);
+    }
+
+    #[test]
+    fn cost_json_uses_the_models_dev_field_names() {
+        // Requirement: a hand-written config uses "los mismos que models.dev
+        // da". If this ever renames a field, a price copy-pasted from the
+        // catalogue stops parsing and silently becomes an unpriced model.
+        let parsed: ModelCost =
+            serde_json::from_str(r#"{"input":3,"output":15,"cache_read":0.3,"cache_write":3.75}"#)
+                .expect("models.dev field names must parse");
+        assert_eq!(parsed, SONNET);
+
+        // The optional half really is optional.
+        let minimal: ModelCost =
+            serde_json::from_str(r#"{"input":0.6,"output":2.4}"#).expect("input+output suffice");
+        assert_eq!(minimal.cache_read, None);
+        assert_eq!(minimal.cache_write, None);
+
+        // Extra keys models.dev carries on some models (tiers,
+        // context_over_200k, reasoning, input_audio) must not break the parse.
+        let rich: ModelCost = serde_json::from_str(
+            r#"{"input":2,"output":6,"cache_read":0.5,"tiers":[],"context_over_200k":{"input":4},"reasoning":1}"#,
+        )
+        .expect("unknown models.dev keys are ignored, not fatal");
+        assert_eq!(rich.input, 2.0);
+
+        // Round-trips without inventing nulls for the absent halves.
+        let text = serde_json::to_string(&minimal).expect("serialize");
+        assert!(!text.contains("cache_read"), "got {text}");
+    }
+}

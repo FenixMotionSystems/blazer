@@ -83,6 +83,14 @@ struct MdModel {
     /// Native tool-calling support flag from models.dev (`tool_call`).
     #[serde(default)]
     tool_call: bool,
+    /// Dollars per million tokens. Absent for 436 of the catalogue's 7653
+    /// models, and absence has to survive as absence: a model with no `cost`
+    /// block is unpriced, which is NOT the same as one priced at zero. Parsing
+    /// it into a zeroed struct would turn "we don't know" into "it's free" and
+    /// put a `$0.00` on screen, which is the one thing the cost widget must
+    /// never do.
+    #[serde(default)]
+    cost: Option<crate::cost::ModelCost>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -137,8 +145,14 @@ pub fn map_models_dev(api_json: &str) -> Result<Vec<DirectProviderCatalogEntry>>
         let mut model_reasoning_support = BTreeMap::new();
         let mut model_tool_call = BTreeMap::new();
         let mut model_names = BTreeMap::new();
+        let mut model_costs = BTreeMap::new();
         for (mid, m) in &p.models {
             models.push(mid.clone());
+            // Only insert when the catalogue actually published a price. A model
+            // missing from this map is unpriced and renders nothing.
+            if let Some(cost) = m.cost {
+                model_costs.insert(mid.clone(), cost);
+            }
             if let Some(name) = m.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) {
                 model_names.insert(mid.clone(), name.to_string());
             }
@@ -185,6 +199,7 @@ pub fn map_models_dev(api_json: &str) -> Result<Vec<DirectProviderCatalogEntry>>
             model_reasoning_support,
             model_tool_modes: BTreeMap::new(),
             model_tool_call,
+            model_costs,
         });
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));
@@ -617,6 +632,137 @@ mod tests {
             ams.model_context_sizes.get("mimo-v2.5"),
             Some(&1_048_576),
             "mimo-v2.5 context must ALSO be present (this is the bug)"
+        );
+    }
+
+    /// Prices have to survive the parse, and — the part that is easy to get
+    /// wrong — a model with no `cost` block has to survive it as *absent*.
+    /// 436 of the catalogue's 7653 models have no `cost`; parsing those into a
+    /// zeroed price would mark every one of them free and green.
+    #[test]
+    fn maps_cost_per_model_and_keeps_absence_absent() {
+        // Shapes taken verbatim from the live catalogue: anthropic publishes all
+        // four rates, an openrouter free model publishes only input/output, and
+        // some models publish no cost at all.
+        let api_json = r#"{
+          "anthropic": {
+            "id": "anthropic", "api": "https://api.anthropic.com/v1",
+            "env": ["ANTHROPIC_API_KEY"],
+            "models": {
+              "claude-sonnet-4-6": {
+                "cost": {"input": 3, "output": 15, "cache_read": 0.3, "cache_write": 3.75}
+              },
+              "unpriced-preview": { "limit": { "context": 200000 } }
+            }
+          },
+          "opencode": {
+            "id": "opencode", "api": "https://opencode.ai/zen/v1",
+            "env": ["OPENCODE_API_KEY"],
+            "models": {
+              "grok-code": {"cost": {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}},
+              "grok-4.5": {
+                "cost": {"input": 2, "output": 6, "cache_read": 0.3,
+                         "tiers": [{"input": 4, "output": 12, "tier": {"type": "context", "size": 200000}}],
+                         "context_over_200k": {"input": 4, "output": 12, "cache_read": 0.6}}
+              }
+            }
+          }
+        }"#;
+
+        let entries = map_models_dev(api_json).expect("parse");
+        let anthropic = entries.iter().find(|e| e.id == "anthropic").expect("entry");
+
+        let sonnet = anthropic
+            .model_costs
+            .get("claude-sonnet-4-6")
+            .expect("a priced model carries its price");
+        assert_eq!(sonnet.input, 3.0);
+        assert_eq!(sonnet.output, 15.0);
+        assert_eq!(sonnet.cache_read, Some(0.3));
+        assert_eq!(sonnet.cache_write, Some(3.75));
+        assert!(!sonnet.is_free());
+
+        assert!(
+            !anthropic.model_costs.contains_key("unpriced-preview"),
+            "no cost block means UNPRICED, never a zeroed price"
+        );
+        // The model still exists — it is only its price that is unknown.
+        assert!(anthropic.models.contains(&"unpriced-preview".to_string()));
+
+        let opencode = entries.iter().find(|e| e.id == "opencode").expect("entry");
+        assert!(
+            opencode
+                .model_costs
+                .get("grok-code")
+                .expect("grok-code is priced (at zero)")
+                .is_free(),
+            "grok-code is free and has no 'free' in its name — substring \
+             matching on the id is not a substitute for reading the price"
+        );
+        // Tiered pricing carries keys we do not model; the base rates still parse.
+        let grok45 = opencode.model_costs.get("grok-4.5").expect("priced");
+        assert_eq!(grok45.input, 2.0);
+        assert!(!grok45.is_free());
+
+        // The provider's key variable is what names the missing key in the UI.
+        assert_eq!(opencode.api_key_env.as_deref(), Some("OPENCODE_API_KEY"));
+    }
+
+    /// End-to-end over the entry: the price a caller actually resolves for a
+    /// model, and the free/needs-key marking derived from it plus the
+    /// provider's `env`.
+    #[test]
+    fn entry_lookup_prices_models_and_marks_access() {
+        use crate::cost::{cost_in_entry, ModelAccess, ModelCost};
+
+        let api_json = r#"{
+          "opencode": {
+            "id": "opencode", "api": "https://opencode.ai/zen/v1",
+            "env": ["OPENCODE_API_KEY"],
+            "models": {
+              "grok-code": {"cost": {"input": 0, "output": 0}},
+              "claude-opus-5": {"cost": {"input": 5, "output": 25, "cache_read": 0.5}},
+              "local-ish": {}
+            }
+          }
+        }"#;
+        let entry = map_models_dev(api_json)
+            .expect("parse")
+            .into_iter()
+            .find(|e| e.id == "opencode")
+            .expect("entry");
+        let env = entry.api_key_env.as_deref();
+
+        assert_eq!(
+            cost_in_entry(&entry, "grok-code").map(|c| c.access(env)),
+            Some(ModelAccess::Free),
+            "free → green, no key needed"
+        );
+        assert_eq!(
+            cost_in_entry(&entry, "claude-opus-5").map(|c| c.access(env)),
+            Some(ModelAccess::NeedsKey {
+                env: Some("OPENCODE_API_KEY".to_string())
+            }),
+            "paid → red, and we can name the variable"
+        );
+        assert_eq!(
+            cost_in_entry(&entry, "local-ish"),
+            None,
+            "unpriced stays None so no widget is drawn"
+        );
+        assert_eq!(cost_in_entry(&entry, ""), None);
+        assert_eq!(cost_in_entry(&entry, "not-a-model"), None);
+
+        // Suffix tolerance: the served id often carries a vendor prefix the
+        // catalogue does not (or the other way round).
+        assert_eq!(
+            cost_in_entry(&entry, "anthropic/claude-opus-5"),
+            Some(ModelCost {
+                input: 5.0,
+                output: 25.0,
+                cache_read: Some(0.5),
+                cache_write: None,
+            })
         );
     }
 
