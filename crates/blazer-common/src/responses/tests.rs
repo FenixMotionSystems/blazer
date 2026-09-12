@@ -71,6 +71,15 @@ fn tools_are_flat_not_nested_under_function() {
     assert_eq!(tools[0]["type"], "function");
     assert_eq!(tools[0]["name"], "read_file");
     assert!(tools[0].get("function").is_none());
+    // `strict` is required on a function tool. Omitting it is a 400 with
+    // nothing executed — the first native request to ChatGPT was exactly that.
+    // `false` because `strict` demands every property appear in `required` and
+    // `additionalProperties: false`, which our schemas do not do.
+    assert_eq!(
+        tools[0]["strict"], false,
+        "the field whose absence the endpoint refuses: {:?}",
+        tools[0]
+    );
 
     let mut empty = chat_input();
     empty.tools = Some(vec![]);

@@ -241,6 +241,12 @@ impl OpenAiResponsesClient {
                         "type": "function",
                         "name": tool.name,
                         "description": tool.description,
+                        // Required by the Responses API on a function tool, and
+                        // its absence is a 400 with no tools executed. `false`
+                        // on purpose: `strict` demands every property be listed
+                        // in `required` and `additionalProperties: false`, and
+                        // our schemas do neither. Codex sends `false` here too.
+                        "strict": false,
                         "parameters": tool.parameters,
                     })
                 })
@@ -325,9 +331,12 @@ impl LlmProvider for OpenAiResponsesClient {
             }
             if let Some(tools) = Self::build_tools(&input) {
                 body["tools"] = json!(tools);
-                if let Some(choice) = input.tool_choice.clone() {
-                    body["tool_choice"] = choice;
-                }
+                // Both always sent once there are tools, matching codex. The
+                // endpoint wants to be told how to choose and whether it may
+                // call several at once; leaving them out is part of what made
+                // the first native request a 400.
+                body["tool_choice"] = input.tool_choice.clone().unwrap_or_else(|| json!("auto"));
+                body["parallel_tool_calls"] = json!(false);
             }
             // Recorded further down, once the body is complete — see the
             // `wire_log` call after the reasoning block. Capturing what we SEND
@@ -409,6 +418,18 @@ impl LlmProvider for OpenAiResponsesClient {
             if !response.status().is_success() {
                 let status = response.status().as_u16();
                 let detail = response.text().await.unwrap_or_default();
+                // The body of a refusal says exactly which field the endpoint
+                // did not accept, and it was the one thing the capture did not
+                // keep — so a 400 could only be read off the user's screen,
+                // truncated to 500 characters.
+                if crate::wire_log::enabled() {
+                    crate::wire_log::record(
+                        crate::wire_log::Wire::HttpError,
+                        &url,
+                        &model,
+                        &format!("{status} {detail}"),
+                    );
+                }
                 let _ = tx
                     .send(StreamEvent::Error {
                         message: format!(
