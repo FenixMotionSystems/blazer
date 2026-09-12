@@ -211,50 +211,16 @@ fn render_swarm_spawn_approval_modal(
         " Swarm Spawn Approval ".to_string()
     };
 
-    // P1b — adaptive height. Each batch spec renders as a head + a detail
-    // (possibly wrapped), plus a blank and a hint. The single-member view is
-    // a fixed compact card (~10 lines). Clamp the result to 80% of the
-    // terminal height so we never overflow even with very small windows.
-    let needed = if m.is_batch() {
-        (m.specs.len() as u16).saturating_mul(2).saturating_add(2).max(10)
-    } else {
-        10
-    };
-    let max_h = (f.area().height as u32 * 80 / 100) as u16;
-    let target_h = needed.min(max_h).max(10).min(f.area().height);
-
-    // P1b — wider (70% instead of 60%) so long objectives wrap less.
-    let popup_v = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(f.area().height.saturating_sub(target_h) / 2),
-            Constraint::Length(target_h),
-            Constraint::Length(f.area().height.saturating_sub(target_h) / 2),
-        ])
-        .split(f.area());
-    let popup_h = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage(15),
-            Constraint::Percentage(70),
-            Constraint::Percentage(15),
-        ])
-        .split(popup_v[1]);
-    let area = popup_h[1];
-    app.modal_rendered_area = Some(area);
-
-    let block = Block::default()
-        .title(title)
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(theme.accent));
-    f.render_widget(Clear, area);
-    f.render_widget(block.clone(), area);
-
-    // P1a — use the block's own inner() so the title and 4 borders are
-    // respected (Block::default().borders(NONE).inner(area) returns area
-    // unchanged, which is exactly the bug that ate the title row).
-    let inner = block.inner(area);
+    // Width first — it does not depend on the content — so the lines can be
+    // measured against the width they will actually be wrapped to, and the
+    // height taken from the measurement instead of from a guess.
+    //
+    // The guess was `specs * 2 + 2`: one row for an agent's head and one for
+    // its objective. Objectives run to several sentences and wrap to six or
+    // eight rows apiece, so a four-agent batch asked for ten rows and needed
+    // forty. The box came out a slot with the text scrolling inside it.
+    let popup_width = (f.area().width as u32 * 70 / 100) as u16;
+    let inner_width = popup_width.saturating_sub(2).max(1);
 
     let cursor = m.cursor;
     let lines: Vec<Line> = if m.is_batch() {
@@ -323,6 +289,54 @@ fn render_swarm_spawn_approval_modal(
 
     let text = ratatui::text::Text::from(lines.clone());
     let paragraph = Paragraph::new(text).wrap(Wrap { trim: false });
+
+    // Now the box can be sized to what the text really occupies: the wrapped
+    // count plus the two border rows, never under ten, never over 80% of the
+    // screen (past that it stops being a dialogue and starts being the page).
+    let wrapped = paragraph.line_count(inner_width) as u16;
+    let max_h = (f.area().height as u32 * 80 / 100) as u16;
+    let target_h = wrapped
+        .saturating_add(2)
+        .max(10)
+        .min(max_h.max(10))
+        .min(f.area().height);
+
+    let popup_v = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(f.area().height.saturating_sub(target_h) / 2),
+            Constraint::Length(target_h),
+            Constraint::Length(f.area().height.saturating_sub(target_h) / 2),
+        ])
+        .split(f.area());
+    let popup_h = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(15),
+            Constraint::Percentage(70),
+            Constraint::Percentage(15),
+        ])
+        .split(popup_v[1]);
+    let area = popup_h[1];
+    app.modal_rendered_area = Some(area);
+
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        // The interior is painted in the theme's own background. Without this
+        // the cleared cells keep the terminal's default, which on most themes
+        // is a different shade from the chat behind it — the panel read as a
+        // lighter grey card floating over a black transcript.
+        .style(Style::default().bg(theme.bg))
+        .border_style(Style::default().fg(theme.accent));
+    f.render_widget(Clear, area);
+    f.render_widget(block.clone(), area);
+
+    // P1a — use the block's own inner() so the title and 4 borders are
+    // respected (Block::default().borders(NONE).inner(area) returns area
+    // unchanged, which is exactly the bug that ate the title row).
+    let inner = block.inner(area);
 
     // P1c — auto-scroll so the cursor's head line stays visible. Compute
     // total wrapped line count and the cursor's wrapped offset, then
@@ -463,6 +477,33 @@ mod swarm_spawn_approval_render_tests {
             .map(|cell| cell.symbol())
             .collect();
         (screen, area, buffer_width)
+    }
+
+    #[test]
+    fn long_objectives_get_a_tall_box_not_a_slot() {
+        // Six agents whose objectives wrap to several rows each. The height
+        // used to be `specs * 2 + 2` — one row per head, one per objective —
+        // so this asked for fourteen rows and needed far more. On a tall
+        // terminal the box came out a thin slot with the text scrolling
+        // inside it, which is how Javiju saw it: "super fino".
+        let (_screen, area, _buf_w) = render_with_size(120, 60);
+
+        assert!(
+            area.height > 14,
+            "the box was sized by the old guess, not by the text: {}",
+            area.height
+        );
+        // Still a dialogue, not the whole screen.
+        assert!(area.height <= 48, "taller than 80% of 60 rows: {}", area.height);
+    }
+
+    #[test]
+    fn a_short_terminal_still_clamps_instead_of_overflowing() {
+        // The measurement must never win over the screen it has to fit in.
+        let (_screen, area, _buf_w) = render_with_size(80, 20);
+
+        assert!(area.height <= 20, "drew past the terminal: {}", area.height);
+        assert!(area.y + area.height <= 20, "bottom fell off the screen");
     }
 
     #[test]
