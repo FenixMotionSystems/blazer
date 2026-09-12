@@ -8,6 +8,30 @@ use super::task_models::{title_request_body, TaskSlot};
 /// (one line, short, same language as the user message).
 const DIRECT_TITLE_PROMPT: &str = "/no_think You are a title generator. Output ONLY a thread title: one line, ≤50 characters, in the same language as the user message. Nothing else.";
 
+/// Output budget for the title call when it rides the active provider.
+///
+/// `/no_think` is a request, not a guarantee — a reasoning model may think
+/// anyway, and anything it spends thinking comes out of this. Generous enough
+/// that the answer still fits afterwards.
+const DIRECT_TITLE_MAX_TOKENS: u32 = 256;
+
+/// Pull a title out of whatever the model actually said.
+///
+/// Not simply `lines().next()`: a reasoning model can open with a thinking
+/// block, or with a blank line, and the first line is then empty or internal
+/// monologue. Thinking is stripped first, then the first line with something
+/// on it is the candidate — and the sanitizer still has the last word, so a
+/// model that answered with the prompt's own placeholder is rejected here as
+/// it always was.
+fn title_from_completion(content: &str) -> Option<String> {
+    let visible = blazer_core::strip_thinking_blocks(content);
+    visible
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .and_then(blazer_core::sanitize_session_title)
+}
+
 impl App {
     /// `session_id` is the conversation this call belongs to. A compaction or
     /// metadata call is deliberately tagged with the SAME session as the
@@ -118,16 +142,36 @@ impl App {
                     .ok_or_else(|| "missing title in response".to_string())
             }
             _ => {
-                // A direct-mode preference dials the chosen endpoint itself;
-                // without one, the title route stays server-only as before.
+                // A binding for the Title slot dials that endpoint; without one
+                // the ACTIVE provider does it.
                 //
-                // Through `task_provider_config` rather than assembled here: the
-                // catalog's config carries the provider KIND and the
-                // namespace-resolved key, and a hand-built one carries neither —
-                // which sent OpenAI-shaped requests to Anthropic endpoints and no
-                // key at all to every `api_key_env` provider.
-                let Some(config) = Self::task_provider_config(TaskSlot::Title) else {
-                    return Err("title route requires server mode".to_string());
+                // It used to give up here and return "title route requires
+                // server mode", so a direct-mode session fell back to naming
+                // itself after its own first message — a session opened with
+                // "hola" was called "hola" forever. The dedicated call is the
+                // whole reason titles read like titles, and there is no reason
+                // it should depend on having configured a second provider.
+                //
+                // Through `task_provider_config` when there IS a binding rather
+                // than assembling one here: the catalog's config carries the
+                // provider KIND and the namespace-resolved key, and a
+                // hand-built one carries neither — which sent OpenAI-shaped
+                // requests to Anthropic endpoints and no key at all to every
+                // `api_key_env` provider.
+                let config = match Self::task_provider_config(TaskSlot::Title) {
+                    Some(config) => config,
+                    None => {
+                        let mut config = Self::active_provider_config()?;
+                        config.temperature = 0.2;
+                        // Deliberately not the 32 the server's title provider
+                        // uses. That number assumes a small, non-reasoning
+                        // model; the active provider in direct mode is usually
+                        // a reasoning one, which would spend the whole budget
+                        // thinking and return an empty string. Room to think
+                        // costs nothing when the model answers in six words.
+                        config.max_tokens = Some(DIRECT_TITLE_MAX_TOKENS);
+                        config
+                    }
                 };
                 let provider = create_provider(config);
                 let input = ChatInput {
@@ -155,8 +199,7 @@ impl App {
                         StreamEvent::Reasoning(_) | StreamEvent::Usage(_) => {}
                     }
                 }
-                let candidate = content.lines().next().unwrap_or("").trim().to_string();
-                blazer_core::sanitize_session_title(&candidate)
+                title_from_completion(&content)
                     .ok_or_else(|| "title rejected by sanitizer".to_string())
             }
         }
@@ -524,6 +567,57 @@ async fn backend_post_with_retry(
                 return Err(error.to_string());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod direct_title_tests {
+    use super::title_from_completion;
+
+    #[test]
+    fn a_plain_answer_is_the_title() {
+        assert_eq!(
+            title_from_completion("Depurar errores 500 en producción").as_deref(),
+            Some("Depurar errores 500 en producción")
+        );
+    }
+
+    #[test]
+    fn a_leading_blank_line_does_not_become_the_title() {
+        // `lines().next()` used to return "" here and the title was dropped.
+        assert_eq!(
+            title_from_completion("\n\nRefactor del servicio de usuarios").as_deref(),
+            Some("Refactor del servicio de usuarios")
+        );
+    }
+
+    #[test]
+    fn a_reasoning_model_that_thinks_first_still_gets_a_title() {
+        // `/no_think` is a request, not a guarantee. This is the case the
+        // direct-mode route actually hits, because the active provider there
+        // is usually a reasoning model.
+        let raw = "<think>El usuario quiere un título. Voy a resumir.</think>\nConexión de Postgres a la API";
+        assert_eq!(
+            title_from_completion(raw).as_deref(),
+            Some("Conexión de Postgres a la API")
+        );
+    }
+
+    #[test]
+    fn the_prompt_template_echoed_back_is_still_refused() {
+        // The sanitizer keeps the last word, and a model that repeats the
+        // placeholder instead of filling it in must not name the session.
+        assert_eq!(title_from_completion("<TITLE>2-6 word title</TITLE>"), None);
+    }
+
+    #[test]
+    fn nothing_usable_yields_nothing() {
+        assert_eq!(title_from_completion(""), None);
+        assert_eq!(title_from_completion("   \n  \n"), None);
+        assert_eq!(
+            title_from_completion("<think>solo pensamiento</think>"),
+            None
+        );
     }
 }
 
