@@ -1067,6 +1067,7 @@ pub fn help_entries() -> Vec<HelpEntry> {
         HelpEntry { category: HelpCategory::Atajo, title_key: "help-key-esc-title", summary_key: "help-key-esc-summary", detail_key: "help-key-esc-detail" },
         HelpEntry { category: HelpCategory::Atajo, title_key: "help-key-ctrl-c-title", summary_key: "help-key-ctrl-c-summary", detail_key: "help-key-ctrl-c-detail" },
         HelpEntry { category: HelpCategory::Atajo, title_key: "help-key-up-down-title", summary_key: "help-key-up-down-summary", detail_key: "help-key-up-down-detail" },
+        HelpEntry { category: HelpCategory::Atajo, title_key: "help-key-ctrl-up-down-title", summary_key: "help-key-ctrl-up-down-summary", detail_key: "help-key-ctrl-up-down-detail" },
         HelpEntry { category: HelpCategory::Atajo, title_key: "help-key-1-2-3-title", summary_key: "help-key-1-2-3-summary", detail_key: "help-key-1-2-3-detail" },
         HelpEntry { category: HelpCategory::Atajo, title_key: "help-key-alt-w-title", summary_key: "help-key-alt-w-summary", detail_key: "help-key-alt-w-detail" },
         HelpEntry { category: HelpCategory::Atajo, title_key: "help-key-tab-backtab-title", summary_key: "help-key-tab-backtab-summary", detail_key: "help-key-tab-backtab-detail" },

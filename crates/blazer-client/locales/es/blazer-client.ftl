@@ -937,8 +937,11 @@ help-key-ctrl-c-summary = Salir de la aplicación (presionar dos veces).
 help-key-ctrl-c-detail = La primera pulsación muestra una confirmación de salida. La segunda dentro de 2 segundos cierra la aplicación.
 
 help-key-up-down-title = Flechas arriba/abajo
-help-key-up-down-summary = Navegar menús y listas.
-help-key-up-down-detail = Mueve la selección arriba o abajo en cualquier menú, selector o lista abierto.
+help-key-up-down-summary = Mover el cursor en el input; en los bordes, historial.
+help-key-up-down-detail = Con un menú o selector abierto, mueven la selección. En el input mueven el cursor entre las líneas del texto que estás escribiendo; al llegar arriba del todo recuperan el mensaje anterior, y abajo del todo el siguiente. Nunca mueven la pantalla: eso es Ctrl+flechas. Si mantienes pulsada la flecha arriba con texto a medias, el salto al historial se frena para no sustituir lo que escribías — suéltala y vuelve a pulsar.
+help-key-ctrl-up-down-title = Ctrl+flechas arriba/abajo
+help-key-ctrl-up-down-summary = Mover la pantalla línea a línea.
+help-key-ctrl-up-down-detail = Desplaza la conversación una línea cada vez, sin tocar el cursor ni el historial. Para saltos grandes usa Re Pág / Av Pág.
 
 help-key-1-2-3-title = 1 / 2 / 3
 help-key-1-2-3-summary = Aprobar / Aprobar sesión / Denegar tool.

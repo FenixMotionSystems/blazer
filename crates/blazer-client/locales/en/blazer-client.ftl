@@ -937,8 +937,11 @@ help-key-ctrl-c-summary = Quit the application (press twice).
 help-key-ctrl-c-detail = First press shows an exit confirmation. Second press within 2 seconds exits the application.
 
 help-key-up-down-title = Up/Down arrows
-help-key-up-down-summary = Navigate menus and lists.
-help-key-up-down-detail = Moves the selection up or down in any open menu, picker, or list.
+help-key-up-down-summary = Move the input cursor; at the edges, history.
+help-key-up-down-detail = With a menu or picker open, they move the selection. In the input they move the cursor between the lines of what you are writing; past the top they recall the previous message, past the bottom the next one. They never move the screen — that is Ctrl+arrows. Holding Up with an unsent draft stops short of the history so it cannot replace what you were writing: release and press again.
+help-key-ctrl-up-down-title = Ctrl+Up/Down arrows
+help-key-ctrl-up-down-summary = Move the screen one line at a time.
+help-key-ctrl-up-down-detail = Scrolls the transcript a line at a time, leaving the cursor and the history alone. For bigger jumps use PageUp / PageDown.
 
 help-key-1-2-3-title = 1 / 2 / 3
 help-key-1-2-3-summary = Approve / Approve session / Deny tool.

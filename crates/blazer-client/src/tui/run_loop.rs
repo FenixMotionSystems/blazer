@@ -1806,6 +1806,27 @@ where
                                         modifiers.contains(KeyModifiers::SHIFT),
                                     );
                                 }
+                                // Ctrl+↑/↓ move the SCREEN. Bare arrows never do.
+                                //
+                                // Three things wanted the arrow keys and only
+                                // two of them are about where you are typing.
+                                // The order Javiju set: the cursor inside the
+                                // input box first, the message history second,
+                                // and the transcript last — and the transcript
+                                // is the one that gets a modifier, because it
+                                // is the only one you ask for deliberately
+                                // rather than reach for while writing.
+                                //
+                                // These arms MUST stay above `(KeyCode::Up, _)`:
+                                // a match takes the first arm that fits, and
+                                // that one fits every modifier including this
+                                // one. Same shape as the Delete bug.
+                                (KeyCode::Up, KeyModifiers::CONTROL) => {
+                                    app.scroll_up_by(1);
+                                }
+                                (KeyCode::Down, KeyModifiers::CONTROL) => {
+                                    app.scroll_down_by(1);
+                                }
                                 (KeyCode::Up, _) => {
                                     if app.handle_task_models_key(key) {
                                         continue;
@@ -1881,17 +1902,6 @@ where
                                         };
                                     } else if app.move_input_cursor_vertical(-1) {
                                         app.scroll_to_bottom();
-                                    } else if app.modal.is_none()
-                                        && !app.is_scrolled_to_bottom()
-                                        && app
-                                            .active_session()
-                                            .map_or(true, |s| s.input.trim().is_empty())
-                                    {
-                                        // Reading mode (scrolled up, empty input):
-                                        // arrows nudge the transcript one line at a
-                                        // time (2026-07-05 live finding). At the
-                                        // bottom, Up keeps recalling input history.
-                                        app.scroll_up_by(1);
                                     } else {
                                         let at_start =
                                             app.active_session().map_or(false, |s| s.input_cursor == 0);
@@ -1923,11 +1933,12 @@ where
                                         if at_start && has_draft && held {
                                             app.hint_history_is_held();
                                         } else if at_start {
-                                            if !app.history_prev() {
-                                                app.scroll_up();
-                                            }
-                                        } else {
-                                            app.scroll_up();
+                                            // Nothing further up to reach: the
+                                            // transcript is Ctrl's now, so the
+                                            // end of the history is simply the
+                                            // end rather than a handoff into
+                                            // scrolling the screen.
+                                            app.history_prev();
                                         }
                                     }
                                 }
@@ -2001,21 +2012,12 @@ where
                                         app.approval_selected = (app.approval_selected + 1) % 3;
                                     } else if app.move_input_cursor_vertical(1) {
                                         app.scroll_to_bottom();
-                                    } else if app.modal.is_none()
-                                        && !app.is_scrolled_to_bottom()
-                                        && app
-                                            .active_session()
-                                            .map_or(true, |s| s.input.trim().is_empty())
-                                    {
-                                        // Reading mode: symmetric one-line nudge down;
-                                        // reaching the bottom restores history-recall.
-                                        app.scroll_down_by(1);
                                     } else {
                                         let at_end = app
                                             .active_session()
                                             .map_or(false, |s| s.input_cursor == s.input.len());
-                                        if !at_end || !app.history_next() {
-                                            app.scroll_down();
+                                        if at_end {
+                                            app.history_next();
                                         }
                                     }
                                 }
