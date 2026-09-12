@@ -329,6 +329,11 @@ impl LlmProvider for OpenAiResponsesClient {
                     body["tool_choice"] = choice;
                 }
             }
+            // Recorded further down, once the body is complete — see the
+            // `wire_log` call after the reasoning block. Capturing what we SEND
+            // is the half that was missing: the frames alone show a model
+            // mixing its native `to=tool` syntax into our XML protocol without
+            // showing what we asked it for.
             // Reasoning models reject `temperature`; only send it when the
             // request isn't a reasoning one.
             match effort.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
@@ -355,6 +360,22 @@ impl LlmProvider for OpenAiResponsesClient {
             // both lose to anything managed above (llm::merge_extra_body).
             crate::llm::merge_extra_body(&mut body, input_extra_body.as_ref());
             crate::llm::merge_extra_body(&mut body, config_extra_body.as_ref());
+
+            // The body exactly as it goes out, after every passthrough layer.
+            //
+            // Only the responses came back before this, which is half a
+            // conversation: a model mixing its native `to=tool_name` syntax
+            // into our XML protocol tells you nothing until you can see which
+            // of the two we actually asked it for. Redaction happens inside
+            // `record`.
+            if crate::wire_log::enabled() {
+                crate::wire_log::record(
+                    crate::wire_log::Wire::Request,
+                    &url,
+                    &model,
+                    &body.to_string(),
+                );
+            }
 
             let mut request = http.post(&url).json(&body);
             if !api_key.trim().is_empty() {

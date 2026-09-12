@@ -286,25 +286,27 @@ fn build_message_lines(
                 lines.push(thinking_header);
 
                 if !is_collapsed {
-                    for raw in thinking.lines() {
-                        if raw.is_empty() {
-                            let blank =
-                                Line::from(Span::styled("▌ ", Style::default().fg(theme.accent)));
-                            current_y += visual_height_of(&blank, inner.width as usize);
-                            lines.push(blank);
-                        } else {
-                            push_wrapped_prefixed_lines(
-                                lines,
-                                &mut current_y,
-                                "▌ ",
-                                Style::default().fg(theme.accent),
-                                raw,
-                                Style::default()
-                                    .fg(theme.thinking_text)
-                                    .add_modifier(Modifier::ITALIC),
-                                inner.width as usize,
-                            );
-                        }
+                    // Markdown, on the thinking's own quiet base style.
+                    //
+                    // This was plain text, and that was an assumption rather
+                    // than a decision: reasoning used to be prose. Summarised
+                    // reasoning is not — OpenAI's arrives as a run of
+                    // `**headings**` — so the markers were showing through
+                    // literally. Rendering them keeps the dim italic base, so
+                    // the block still reads as secondary to the answer; bold
+                    // just stops being four asterisks.
+                    for rendered_line in render_markdown_prefixed(
+                        thinking,
+                        inner.width as usize,
+                        "▌ ",
+                        Style::default().fg(theme.accent),
+                        Style::default()
+                            .fg(theme.thinking_text)
+                            .add_modifier(Modifier::ITALIC),
+                        theme,
+                    ) {
+                        current_y += visual_height_of(&rendered_line, inner.width as usize);
+                        lines.push(rendered_line);
                     }
                 }
             }
@@ -939,27 +941,21 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                     ),
                 ]));
                 current_y += 1;
-                // Remaining thinking lines (multi-line, word-wrapped)
-                for raw in stream.thinking.lines() {
-                    if raw.is_empty() {
-                        lines.push(Line::from(Span::styled(
-                            "▌ ",
-                            Style::default().fg(theme.accent),
-                        )));
-                        current_y += 1;
-                    } else {
-                        push_wrapped_prefixed_lines(
-                            lines,
-                            &mut current_y,
-                            "▌ ",
-                            Style::default().fg(theme.accent),
-                            raw,
-                            Style::default()
-                                .fg(theme.thinking_text)
-                                .add_modifier(Modifier::ITALIC),
-                            inner.width as usize,
-                        );
-                    }
+                // Same markdown treatment as a finalized message's thinking, so
+                // the block does not change appearance the moment it stops
+                // streaming.
+                for rendered_line in render_markdown_prefixed(
+                    &stream.thinking,
+                    inner.width as usize,
+                    "▌ ",
+                    Style::default().fg(theme.accent),
+                    Style::default()
+                        .fg(theme.thinking_text)
+                        .add_modifier(Modifier::ITALIC),
+                    theme,
+                ) {
+                    current_y += visual_height_of(&rendered_line, inner.width as usize);
+                    lines.push(rendered_line);
                 }
             }
 

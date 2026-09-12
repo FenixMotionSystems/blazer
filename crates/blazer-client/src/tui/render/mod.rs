@@ -194,7 +194,6 @@ fn render_swarm_spawn_approval_modal(
     theme: &crate::tui::theme::Theme,
 ) {
     use ratatui::{
-        layout::{Constraint, Direction, Layout},
         style::{Modifier, Style},
         text::{Line, Span},
         widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap},
@@ -211,16 +210,17 @@ fn render_swarm_spawn_approval_modal(
         " Swarm Spawn Approval ".to_string()
     };
 
-    // Width first — it does not depend on the content — so the lines can be
-    // measured against the width they will actually be wrapped to, and the
-    // height taken from the measurement instead of from a guess.
+    // The same box every other picker gets.
     //
-    // The guess was `specs * 2 + 2`: one row for an agent's head and one for
-    // its objective. Objectives run to several sentences and wrap to six or
-    // eight rows apiece, so a four-agent batch asked for ten rows and needed
-    // forty. The box came out a slot with the text scrolling inside it.
-    let popup_width = (f.area().width as u32 * 70 / 100) as u16;
-    let inner_width = popup_width.saturating_sub(2).max(1);
+    // This one used to size itself, badly: `specs * 2 + 2` assumed one row for
+    // an agent's head and one for its objective, but objectives run to several
+    // sentences and wrap to six or eight rows apiece — so a four-agent batch
+    // asked for ten rows and needed forty, and the modal came out a slot with
+    // the text scrolling inside it. Measuring the text properly would fix the
+    // arithmetic and still leave this the one modal whose shape moves around.
+    // A standard box is simpler and matches everything else; the content
+    // scrolls when it does not fit, which every other list already does.
+    let area = crate::tui::modals::centered_rect(70, 70, f.area());
 
     let cursor = m.cursor;
     let lines: Vec<Line> = if m.is_batch() {
@@ -290,34 +290,6 @@ fn render_swarm_spawn_approval_modal(
     let text = ratatui::text::Text::from(lines.clone());
     let paragraph = Paragraph::new(text).wrap(Wrap { trim: false });
 
-    // Now the box can be sized to what the text really occupies: the wrapped
-    // count plus the two border rows, never under ten, never over 80% of the
-    // screen (past that it stops being a dialogue and starts being the page).
-    let wrapped = paragraph.line_count(inner_width) as u16;
-    let max_h = (f.area().height as u32 * 80 / 100) as u16;
-    let target_h = wrapped
-        .saturating_add(2)
-        .max(10)
-        .min(max_h.max(10))
-        .min(f.area().height);
-
-    let popup_v = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(f.area().height.saturating_sub(target_h) / 2),
-            Constraint::Length(target_h),
-            Constraint::Length(f.area().height.saturating_sub(target_h) / 2),
-        ])
-        .split(f.area());
-    let popup_h = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage(15),
-            Constraint::Percentage(70),
-            Constraint::Percentage(15),
-        ])
-        .split(popup_v[1]);
-    let area = popup_h[1];
     app.modal_rendered_area = Some(area);
 
     let block = Block::default()
@@ -480,29 +452,26 @@ mod swarm_spawn_approval_render_tests {
     }
 
     #[test]
-    fn long_objectives_get_a_tall_box_not_a_slot() {
-        // Six agents whose objectives wrap to several rows each. The height
-        // used to be `specs * 2 + 2` — one row per head, one per objective —
-        // so this asked for fourteen rows and needed far more. On a tall
-        // terminal the box came out a thin slot with the text scrolling
-        // inside it, which is how Javiju saw it: "super fino".
-        let (_screen, area, _buf_w) = render_with_size(120, 60);
-
-        assert!(
-            area.height > 14,
-            "the box was sized by the old guess, not by the text: {}",
-            area.height
-        );
-        // Still a dialogue, not the whole screen.
-        assert!(area.height <= 48, "taller than 80% of 60 rows: {}", area.height);
+    fn the_box_is_the_standard_one_every_other_picker_gets() {
+        // It used to size itself from `specs * 2 + 2`, which assumed an
+        // objective fits on one row. They wrap to six or eight, so a batch
+        // asked for ten rows and needed forty — "super fino". It now takes the
+        // same 70×70 box as the rest and scrolls when the content is longer.
+        for (w, h) in [(120u16, 60u16), (80, 24)] {
+            let (_screen, area, _buf_w) = render_with_size(w, h);
+            let expected = crate::tui::modals::centered_rect(
+                70,
+                70,
+                ratatui::layout::Rect::new(0, 0, w, h),
+            );
+            assert_eq!(area, expected, "not the standard box at {w}x{h}");
+        }
     }
 
     #[test]
-    fn a_short_terminal_still_clamps_instead_of_overflowing() {
-        // The measurement must never win over the screen it has to fit in.
+    fn a_short_terminal_never_draws_past_the_screen() {
         let (_screen, area, _buf_w) = render_with_size(80, 20);
 
-        assert!(area.height <= 20, "drew past the terminal: {}", area.height);
         assert!(area.y + area.height <= 20, "bottom fell off the screen");
     }
 
