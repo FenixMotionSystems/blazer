@@ -206,15 +206,58 @@ impl OpenAiResponsesClient {
     fn build_input(input: &ChatInput, preserve_reasoning: bool) -> Vec<Value> {
         let mut items = Vec::new();
         for message in &input.messages {
+            // A tool result is NOT a message here.
+            //
+            // Chat Completions carries one as `role: "tool"`; the Responses API
+            // has no such role and refuses the whole request:
+            //
+            //   invalid type tool, supported values are assistant, system,
+            //   developer and user
+            //
+            // It wants a `function_call_output` item instead. Nothing hit this
+            // while the text protocol was in use — tool results rode inside
+            // ordinary user text — so the first native turn was the first turn
+            // that ever produced a `tool` role, and it 400'd before running
+            // anything.
+            if message.role == "tool" {
+                items.push(json!({
+                    "type": "function_call_output",
+                    "call_id": message.tool_call_id.clone().unwrap_or_default(),
+                    "output": message.content,
+                }));
+                continue;
+            }
+
             let content_type = if message.role == "assistant" {
                 "output_text"
             } else {
                 "input_text"
             };
-            items.push(json!({
-                "role": message.role,
-                "content": [{"type": content_type, "text": message.content}],
-            }));
+            // An assistant turn that called tools may carry no text at all, and
+            // an empty content item is itself rejected.
+            if !message.content.is_empty() || message.tool_calls.is_none() {
+                items.push(json!({
+                    "role": message.role,
+                    "content": [{"type": content_type, "text": message.content}],
+                }));
+            }
+            // The call itself is a sibling item, not part of the message. Its
+            // `call_id` is what pairs it with the output above on the next turn.
+            if let Some(calls) = message.tool_calls.as_ref() {
+                for call in calls {
+                    items.push(json!({
+                        "type": "function_call",
+                        "call_id": call.id,
+                        "name": call.name,
+                        // A string, always: the API takes the raw JSON text,
+                        // not a parsed object.
+                        "arguments": match &call.arguments {
+                            Value::String(raw) => raw.clone(),
+                            other => other.to_string(),
+                        },
+                    }));
+                }
+            }
             if preserve_reasoning {
                 if let Some(crate::llm::ReasoningTrace::Encrypted { items: encrypted }) =
                     message.reasoning_trace.as_ref()

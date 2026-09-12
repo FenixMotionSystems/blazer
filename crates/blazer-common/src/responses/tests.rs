@@ -87,6 +87,84 @@ fn tools_are_flat_not_nested_under_function() {
 }
 
 #[test]
+fn a_tool_result_becomes_a_function_call_output_not_a_tool_role() {
+    // The live 400, in one assertion:
+    //
+    //   invalid type tool, supported values are assistant, system, developer
+    //   and user
+    //
+    // Chat Completions carries a tool result as `role: "tool"`. The Responses
+    // API has no such role and refuses the entire request — so the first turn
+    // that ever used native calling died before executing anything.
+    let mut input = chat_input();
+    input.messages = vec![
+        ChatMessage {
+            role: "assistant".into(),
+            content: String::new(),
+            tool_calls: Some(vec![crate::llm::NativeToolCall {
+                id: "call_1".into(),
+                name: "read_file".into(),
+                arguments: serde_json::json!({"path": "a.rs"}),
+            }]),
+            ..ChatMessage::text("assistant", "")
+        },
+        ChatMessage {
+            role: "tool".into(),
+            content: "fn main() {}".into(),
+            tool_call_id: Some("call_1".into()),
+            ..ChatMessage::text("tool", "")
+        },
+    ];
+
+    let items = OpenAiResponsesClient::build_input(&input, false);
+
+    assert!(
+        items.iter().all(|item| item["role"] != "tool"),
+        "a tool role reaches the wire and the request is refused: {items:?}"
+    );
+    let call = items
+        .iter()
+        .find(|item| item["type"] == "function_call")
+        .expect("the call itself is a sibling item");
+    assert_eq!(call["call_id"], "call_1");
+    assert_eq!(call["name"], "read_file");
+    assert!(
+        call["arguments"].is_string(),
+        "arguments go as raw JSON text, not a parsed object: {call:?}"
+    );
+    let output = items
+        .iter()
+        .find(|item| item["type"] == "function_call_output")
+        .expect("the result is an output item");
+    assert_eq!(output["call_id"], "call_1", "call_id is what pairs them");
+    assert_eq!(output["output"], "fn main() {}");
+}
+
+#[test]
+fn an_assistant_turn_that_only_called_tools_sends_no_empty_text() {
+    // An empty content item is refused in its own right.
+    let mut input = chat_input();
+    input.messages = vec![ChatMessage {
+        role: "assistant".into(),
+        content: String::new(),
+        tool_calls: Some(vec![crate::llm::NativeToolCall {
+            id: "c1".into(),
+            name: "list_dir".into(),
+            arguments: serde_json::json!({}),
+        }]),
+        ..ChatMessage::text("assistant", "")
+    }];
+
+    let items = OpenAiResponsesClient::build_input(&input, false);
+
+    assert!(
+        items.iter().all(|item| item.get("content").is_none()),
+        "an empty message went out anyway: {items:?}"
+    );
+    assert_eq!(items.len(), 1, "just the call: {items:?}");
+}
+
+#[test]
 fn encrypted_reasoning_items_are_echoed_back_verbatim() {
     // The whole point of the Responses half of the round-trip: Blazer sends
     // `store: false`, so the server keeps nothing and the encrypted items are
