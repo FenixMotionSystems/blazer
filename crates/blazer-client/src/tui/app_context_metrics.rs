@@ -152,10 +152,20 @@ impl App {
         self.cached_max_context_tokens = Some(max_ctx);
 
         // Cache session entries (avoids disk I/O + message conversion per frame).
-        let entries = self.session_entries_for_current_context();
+        //
+        // Refilled only when the message count actually moved. It used to call
+        // the CACHED getter and store the result back — and on a hit that
+        // getter returns `cached.clone()`, so every single frame deep-copied
+        // the whole transcript and then replaced the cache with a copy of
+        // itself. On a long session that is megabytes of string allocation per
+        // frame, twenty-five times a second while anything is animating, to
+        // arrive at exactly the bytes already held.
         let msg_count = self.active_session().map_or(0, |s| s.messages.len());
-        self.cached_session_entries_msg_count = msg_count;
-        self.cached_session_entries = Some(entries);
+        if self.cached_session_entries.is_none() || msg_count != self.cached_session_entries_msg_count
+        {
+            self.cached_session_entries = Some(self.session_entries_for_current_context_uncached());
+            self.cached_session_entries_msg_count = msg_count;
+        }
 
         // Cache system prompt (avoids rebuilding tool defs + permission prompt per frame).
         if let Some(prompt) = self.current_system_prompt_for_metrics() {
@@ -476,6 +486,57 @@ pub(crate) fn resolve_context_from_map(
                 .unwrap_or(false);
         (matches && *size > 0).then_some(*size as usize)
     })
+}
+
+#[cfg(test)]
+mod entry_cache_tests {
+    use super::App;
+    use blazer_core::session::SessionEntry;
+
+    fn sentinel() -> SessionEntry {
+        SessionEntry::User {
+            content: "centinela".to_string(),
+            ts: "2026-09-13T00:00:00Z".to_string(),
+            kind: None,
+        }
+    }
+
+    #[test]
+    fn an_unchanged_transcript_is_not_rebuilt() {
+        // The defect, pinned: this runs before every draw, and it used to
+        // refill the cache with a deep copy of itself each time. If the
+        // sentinel survives, nothing was rebuilt.
+        let mut app = App::default();
+        let message_count = app.active_session().map_or(0, |s| s.messages.len());
+        app.cached_session_entries = Some(vec![sentinel()]);
+        app.cached_session_entries_msg_count = message_count;
+
+        app.update_context_caches();
+
+        let cached = app.cached_session_entries.as_ref().expect("cache dropped");
+        assert_eq!(cached.len(), 1, "the cache was rebuilt behind our back");
+        assert!(
+            matches!(&cached[0], SessionEntry::User { content, .. } if content == "centinela"),
+            "the cache was replaced rather than left alone"
+        );
+    }
+
+    #[test]
+    fn a_changed_transcript_does_get_rebuilt() {
+        // The other half: the cheap path must not become a stale path.
+        let mut app = App::default();
+        app.cached_session_entries = Some(vec![sentinel()]);
+        // A count that cannot match the session's real one.
+        app.cached_session_entries_msg_count = 9_999;
+
+        app.update_context_caches();
+
+        let cached = app.cached_session_entries.as_ref().expect("cache dropped");
+        assert!(
+            !matches!(cached.first(), Some(SessionEntry::User { content, .. }) if content == "centinela"),
+            "a changed message count must refresh the entries"
+        );
+    }
 }
 
 #[cfg(test)]
