@@ -1074,17 +1074,29 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                     ),
                 ]));
                 current_y += 1;
-            } else {
+            } else if !content.is_empty() {
+                // Empty content still went through the markdown renderer, which
+                // returns one blank prefixed line for it — a row of gutter with
+                // nothing beside it.
                 push_stream_lines(lines, &mut current_y, content);
             }
 
-            let (cursor_char, cursor_style) = if cursor_blink_on {
-                ("▌", Style::default().fg(theme.accent))
-            } else {
-                ("▌", Style::default().fg(theme.bg))
-            };
-            lines.push(Line::from(Span::styled(cursor_char, cursor_style)));
-            current_y += 1;
+            // The caret marks where streaming text is landing. With no text it
+            // marks nothing, and it was drawn unconditionally — so a turn parked
+            // on an approval showed a bar blinking on a blank line under the
+            // tool, with the empty content line above it. That is the two-to-
+            // three line gap between a tool and its permission prompt, and the
+            // one in the middle that blinks.
+            let awaiting_approval = session.map_or(false, |s| !s.pending_approvals.is_empty());
+            if !content.is_empty() && !awaiting_approval {
+                let (cursor_char, cursor_style) = if cursor_blink_on {
+                    ("▌", Style::default().fg(theme.accent))
+                } else {
+                    ("▌", Style::default().fg(theme.bg))
+                };
+                lines.push(Line::from(Span::styled(cursor_char, cursor_style)));
+                current_y += 1;
+            }
         } // end has_content
     }
 
