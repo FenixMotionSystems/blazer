@@ -157,6 +157,20 @@ pub struct BlazerClientTomlConnection {
     pub api_key_env: Option<String>,
     /// "openai" (default) | "anthropic"
     pub api_format: Option<String>,
+    /// How tool calls are asked for: `"auto"` (default), `"native"`, `"text"`.
+    ///
+    /// `auto` uses native calling wherever the model catalogue says the model
+    /// supports it, and the text protocol everywhere else. `text` forces the
+    /// XML `<tool_call>` protocol — the right answer for a local model or an
+    /// endpoint that does not implement function calling. `native` forces it on
+    /// for an endpoint the catalogue does not know about.
+    ///
+    /// Here rather than hard-coded because which models cope with which
+    /// protocol is exactly the kind of thing that changes under us: a frontier
+    /// model drilled on its own harness's format gets confused by a foreign
+    /// one, and nobody can predict from here which endpoint a user will point
+    /// Blazer at next.
+    pub tool_mode: Option<String>,
     /// OpenAI-compatible reasoning effort ("low", "medium", "high", "max", ...).
     /// Intentionally FLAT (not a per-model map like the server's
     /// `model_reasoning_efforts`): a direct-mode `[connection]` block is one

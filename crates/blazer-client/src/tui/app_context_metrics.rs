@@ -271,27 +271,66 @@ impl App {
         DEFAULT_UNDECLARED_CONTEXT_FLOOR
     }
 
-    /// Resolve the tool-calling mode for the direct-mode (provider, model):
-    /// per-model override from the direct-provider catalog (e.g. k3 → native),
-    /// otherwise the text protocol. Server mode leaves the resolution to the
-    /// server side, so this only applies to direct connections.
+    /// Resolve the tool-calling mode for the direct-mode (provider, model).
+    ///
+    /// Order: the user's `[connection] tool_mode` wins outright, then the
+    /// catalogue's per-model override, then `auto` — native wherever the
+    /// catalogue says the model supports tool calls, text everywhere else.
+    ///
+    /// This used to hand `resolve_tool_mode` a provider default of `None`,
+    /// which meant the ladder could only ever reach `Auto` through a per-model
+    /// catalogue entry — and there are none, for any provider. So the whole
+    /// mechanism existed, was tested, and resolved to `Text` for every model in
+    /// the world, including the 200 providers whose `modelToolCall` flags were
+    /// being downloaded and cached the entire time.
+    ///
+    /// Server mode leaves the resolution to the server side, so this only
+    /// applies to direct connections.
     pub(super) fn resolved_tool_mode(model: &str) -> blazer_common::llm::ToolMode {
+        use blazer_common::llm::ToolMode;
+
+        if let Some(forced) = Self::client_toml_tool_mode() {
+            return forced;
+        }
         let Some(pid) = Self::current_client_direct_provider_id() else {
-            return blazer_common::llm::ToolMode::Text;
+            return ToolMode::Text;
         };
         let cwd = std::env::current_dir().ok();
-        let Some(entry) = load_direct_provider_catalog(cwd.as_deref())
+        let entry = load_direct_provider_catalog(cwd.as_deref())
             .into_iter()
-            .find(|entry| entry.id == pid)
-        else {
-            return blazer_common::llm::ToolMode::Text;
+            .find(|entry| entry.id == pid);
+        let Some(entry) = entry else {
+            // Not in the catalogue at all. That is every subscription endpoint
+            // Blazer adds itself — ChatGPT among them — and returning `Text`
+            // here is why the one provider with hard evidence that it wants
+            // native calling was the one guaranteed not to get it.
+            //
+            // The wire format answers it instead: an endpoint we speak the
+            // Responses API to is OpenAI's own, and native IS its shape.
+            return match Self::resolved_api_format().as_str() {
+                "responses" => ToolMode::Native,
+                _ => ToolMode::Text,
+            };
         };
         blazer_common::llm::resolve_tool_mode(
             Some(&entry),
-            None,
+            Some(ToolMode::Auto),
             entry.model_tool_call.get(model).copied(),
             model,
         )
+    }
+
+    /// `[connection] tool_mode`, when the user set one.
+    fn client_toml_tool_mode() -> Option<blazer_common::llm::ToolMode> {
+        use blazer_common::llm::ToolMode;
+        let raw = Self::current_client_connection().ok()?.tool_mode?;
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "native" => Some(ToolMode::Native),
+            "text" => Some(ToolMode::Text),
+            "auto" => Some(ToolMode::Auto),
+            // An unreadable value is not a reason to pick something for them.
+            _ => None,
+        }
     }
 
     /// Resolve the max output tokens for the direct-mode (provider, model):

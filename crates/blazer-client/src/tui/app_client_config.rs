@@ -108,6 +108,10 @@ These extras are additive. Prefer local tools for all file and workspace operati
                     api_key: None,
                     api_key_env: None,
                     api_format: None,
+                    // Absent, not "auto": leaving it out is what lets the
+                    // resolution ladder run. Writing a value here would freeze
+                    // whatever today's default is into every new config file.
+                    tool_mode: None,
                     reasoning_effort: current
                         .as_ref()
                         .and_then(|cfg| cfg.reasoning_effort.clone()),

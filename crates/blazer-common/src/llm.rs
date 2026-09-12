@@ -3901,6 +3901,35 @@ mod native_tool_tests {
     }
 
     #[test]
+    fn auto_as_the_provider_default_is_what_makes_the_flag_matter() {
+        // The gap this closes. `resolved_tool_mode` handed this function a
+        // provider default of `None`, so the ladder could only reach `Auto`
+        // through a per-model catalogue override — and no provider has one. The
+        // whole mechanism resolved to `Text` for every model on earth while 200
+        // providers' `modelToolCall` flags sat in the cache unread.
+        assert_eq!(
+            resolve_tool_mode(None, None, Some(true), "m"),
+            ToolMode::Text,
+            "this is what it did before: a supported model still got text"
+        );
+        assert_eq!(
+            resolve_tool_mode(None, Some(ToolMode::Auto), Some(true), "m"),
+            ToolMode::Native,
+            "with Auto as the default the flag finally decides"
+        );
+        assert_eq!(
+            resolve_tool_mode(None, Some(ToolMode::Auto), Some(false), "m"),
+            ToolMode::Text,
+            "and a model that cannot do it stays on the text protocol"
+        );
+        assert_eq!(
+            resolve_tool_mode(None, Some(ToolMode::Auto), None, "m"),
+            ToolMode::Text,
+            "an unknown model is not a guess — text is the safe floor"
+        );
+    }
+
+    #[test]
     fn resolve_tool_mode_prefers_per_model_override() {
         let entry = catalog_with_tool_modes(&[("m1", ToolMode::Native), ("m2", ToolMode::Text)]);
         // Per-model override beats the provider default, in both directions.
