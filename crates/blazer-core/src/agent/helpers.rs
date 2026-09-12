@@ -208,7 +208,15 @@ pub(super) fn looks_like_malformed_tool_call(visible_response: &str) -> bool {
     NAMES.iter().any(|name| {
         visible_response.match_indices(name).any(|(at, _)| {
             let before = &visible_response[..at];
-            let window = &before[before.len().saturating_sub(MAX_WRAPPER_BYTES)..];
+            // Byte window, snapped to a character boundary before slicing.
+            // The same arithmetic in parser.rs killed a swarm coordinator by
+            // cutting through an 'í'; this copy runs on EVERY assistant reply,
+            // so on a Spanish conversation it was the likelier of the two.
+            let window_start = crate::tools::parser::floor_char_boundary(
+                before,
+                before.len().saturating_sub(MAX_WRAPPER_BYTES),
+            );
+            let window = &before[window_start..];
             match window.rfind('<') {
                 // An intervening `>` means the `<` already closed its own tag.
                 Some(open) => !window[open..].contains('>'),

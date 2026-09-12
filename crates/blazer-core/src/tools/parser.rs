@@ -382,6 +382,26 @@ fn find_tag(text: &str, closing: bool) -> Option<(usize, usize)> {
         .min_by_key(|(index, _)| *index)
 }
 
+/// Round `index` DOWN to the nearest character boundary in `text`.
+///
+/// `MAX_TAG_WRAPPER_BYTES` counts bytes, so subtracting it from a length lands
+/// wherever it lands — and slicing a `str` at a byte that sits inside a
+/// character is a panic, not an error. It took one accented word in the right
+/// position to kill a swarm coordinator mid-run:
+///
+/// > thread 'tokio-rt-worker' panicked at parser.rs:397:35:
+/// > start byte index 134 is not a char boundary; it is inside 'í'
+///
+/// Walking back at most three bytes reaches a boundary for any UTF-8 sequence.
+/// (`str::floor_char_boundary` does exactly this but is still unstable.)
+pub(crate) fn floor_char_boundary(text: &str, index: usize) -> usize {
+    let mut index = index.min(text.len());
+    while index > 0 && !text.is_char_boundary(index) {
+        index -= 1;
+    }
+    index
+}
+
 fn find_tag_named(text: &str, name: &str, closing: bool) -> Option<(usize, usize)> {
     let mut from = 0;
     while let Some(hit) = text[from..].find(name) {
@@ -393,7 +413,7 @@ fn find_tag_named(text: &str, name: &str, closing: bool) -> Option<(usize, usize
             continue;
         }
         let before = &text[..at];
-        let window_start = before.len().saturating_sub(MAX_TAG_WRAPPER_BYTES);
+        let window_start = floor_char_boundary(before, before.len().saturating_sub(MAX_TAG_WRAPPER_BYTES));
         if let Some(open) = before[window_start..].rfind('<') {
             let open = window_start + open;
             let wrapper = &text[open + 1..at];
@@ -1513,6 +1533,92 @@ pub fn is_read_only(tool: &ToolType) -> bool {
             | ToolType::CanvasEdit
             | ToolType::KnowledgeSearch
     )
+}
+
+#[cfg(test)]
+mod char_boundary_tests {
+    use super::*;
+
+    #[test]
+    fn an_index_inside_a_character_walks_back_to_its_start() {
+        // "í" is two bytes: 1 and 2 are inside it, 0 and 3 are boundaries.
+        let text = "aíb";
+        assert_eq!(floor_char_boundary(text, 0), 0);
+        assert_eq!(floor_char_boundary(text, 1), 1);
+        assert_eq!(floor_char_boundary(text, 2), 1, "landed inside the í");
+        assert_eq!(floor_char_boundary(text, 3), 3);
+    }
+
+    #[test]
+    fn an_index_past_the_end_is_clamped() {
+        assert_eq!(floor_char_boundary("abc", 99), 3);
+    }
+
+    #[test]
+    fn a_four_byte_character_is_walked_back_from_any_offset() {
+        // An emoji is the worst case: three of its four bytes are interior.
+        let text = "🙂";
+        for index in 0..=4 {
+            let floored = floor_char_boundary(text, index);
+            assert!(text.is_char_boundary(floored), "index {index} -> {floored}");
+        }
+    }
+
+    #[test]
+    fn accented_prose_before_a_tag_does_not_panic() {
+        // The live crash, reproduced — and the arithmetic is deliberate, not a
+        // sprinkle of accents and hope. An earlier version of this test put the
+        // accents in a PREFIX, so the fixed 24-byte window always landed in the
+        // ASCII tail and it passed even with the fix removed. It guarded
+        // nothing.
+        //
+        // To land inside a character, a two-byte one must START at
+        // `before.len() - 25`. With `before` = "á" + 22 ASCII + "<", that is
+        // 2 + 22 + 1 = 25 bytes, so the window opens at byte 1 — the second
+        // half of the "á".
+        //
+        //   thread 'tokio-rt-worker' panicked at parser.rs:397:35:
+        //   start byte index 134 is not a char boundary; it is inside 'í'
+        let text = format!("á{}<tool_call>{{}}</tool_call>", "a".repeat(22));
+        let before_len = text.find("tool_call").expect("tag present");
+        assert_eq!(before_len, 25, "the construction must put the window mid-char");
+
+        // Panics here without `floor_char_boundary`.
+        let _ = find_tag(&text, false);
+        let _ = find_tag(&text, true);
+    }
+
+    #[test]
+    fn no_length_of_accented_prose_can_panic() {
+        // Belt and braces over the arithmetic above: sweep every filler length
+        // and every character width, so a future change to
+        // MAX_TAG_WRAPPER_BYTES cannot quietly move the window off the case the
+        // test above pins.
+        for filler in 0..40 {
+            for accent in ["á", "…", "🙂"] {
+                for tail in 0..6 {
+                    let text = format!(
+                        "{}{}{}<tool_call>{{}}</tool_call>",
+                        "x".repeat(filler),
+                        accent,
+                        "a".repeat(tail)
+                    );
+                    let _ = find_tag(&text, false);
+                    let _ = find_tag(&text, true);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_tag_is_still_found_when_accents_precede_it() {
+        // Not just "does not panic": it must still do its job.
+        let text = "después asumiré la síntesis.<tool_call>";
+        assert!(
+            find_tag(text, false).is_some(),
+            "an opening tag after accented prose must still be found"
+        );
+    }
 }
 
 #[cfg(test)]
