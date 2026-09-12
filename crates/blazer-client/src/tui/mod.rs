@@ -925,7 +925,20 @@ impl App {
     /// terminals like VSCode/xterm where the key combo never reaches the app) so
     /// both actually interrupt mid-turn instead of one silently enqueuing behind
     /// the turn (the "En cola:[User has steered...]" bug).
-    fn interrupt_and_queue_steer(&mut self, steer_msg: String) {
+    /// Tear the current turn down so a queued command can start a new one.
+    ///
+    /// One place, because there were two and they had already drifted. Steering
+    /// and rejecting a tool both stop the turn and hand the queue a message to
+    /// send instead — and both cleared the host channel, the run flag, the
+    /// stream and the pending approvals while leaving `is_agent_running`
+    /// standing. That is the flag `active_input_should_wait` reads, so the
+    /// message was popped off the queue, handed to `handle_submit`, told the
+    /// session was busy, and pushed straight back on. It rode that loop
+    /// forever with the status bar reading Ready.
+    ///
+    /// Anything that stops a turn early belongs here rather than in a third
+    /// copy of these seven lines.
+    pub(super) fn abandon_active_turn(&mut self) {
         if let Some(s) = self.active_session_mut() {
             if let Some(tx) = &s.agent_host_tx {
                 let _ = tx.send(HostMessage::Cancel);
@@ -937,8 +950,13 @@ impl App {
             s.streaming_response = None;
             s.pending_approvals.clear();
             s.suppress_next_empty_stream_warning = true;
+            s.is_agent_running = false;
         }
         self.status = AppStatus::Ready;
+    }
+
+    fn interrupt_and_queue_steer(&mut self, steer_msg: String) {
+        self.abandon_active_turn();
         self.command_queue.push(
             QueuedCommand::UserMessage(steer_msg),
             CommandPriority::Interrupt,
@@ -1918,6 +1936,54 @@ fn open_image_externally(path: &str) {
         cmd.arg(path);
     }
     let _ = cmd.spawn();
+}
+
+#[cfg(test)]
+mod abandon_turn_tests {
+    use super::{App, AppStatus};
+
+    #[test]
+    fn the_session_is_no_longer_busy_afterwards() {
+        // The bug this exists for, in one assertion. Steering and rejecting a
+        // tool both stop the turn and hand the queue something to send instead.
+        // Both cleared the host channel, the run flag, the stream and the
+        // pending approvals — and left `is_agent_running` standing, which is
+        // the flag the send gate reads. The queued message was popped, told the
+        // session was busy, and pushed back on, forever.
+        let mut app = App::default();
+        app.status = AppStatus::Generating;
+        if let Some(s) = app.active_session_mut() {
+            s.is_agent_running = true;
+        }
+
+        app.abandon_active_turn();
+
+        assert!(
+            !app.active_input_should_wait(),
+            "the queue would refuse to drain and the message would loop"
+        );
+        assert!(matches!(app.status, AppStatus::Ready));
+        assert!(app
+            .active_session()
+            .map_or(true, |s| !s.is_agent_running && s.agent_host_tx.is_none()));
+    }
+
+    #[test]
+    fn a_steer_lands_in_the_queue_ready_to_drain() {
+        let mut app = App::default();
+        app.status = AppStatus::Generating;
+        if let Some(s) = app.active_session_mut() {
+            s.is_agent_running = true;
+        }
+
+        app.interrupt_and_queue_steer("nueva dirección".into());
+
+        assert_eq!(app.command_queue.len(), 1);
+        assert!(
+            !app.active_input_should_wait(),
+            "queued but unsendable is the whole defect"
+        );
+    }
 }
 
 #[cfg(test)]

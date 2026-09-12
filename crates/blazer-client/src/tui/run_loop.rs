@@ -1028,34 +1028,11 @@ where
                                                     );
                                                 }
 
-                                                // Abort current generation immediately so the queued rejection takes effect!
-                                                if let Some(s) = app.active_session_mut() {
-                                                    if let Some(tx) = &s.agent_host_tx {
-                                                        let _ = tx.send(HostMessage::Cancel);
-                                                    }
-                                                    s.agent_host_tx = None;
-                                                    if let Some(f) = s.agent_run_active.take() {
-                                                        f.store(false, std::sync::atomic::Ordering::Relaxed);
-                                                    }
-                                                    s.streaming_response = None;
-                                                    s.pending_approvals.clear();
-                                                    s.suppress_next_empty_stream_warning = true;
-                                                    // The flag the send gate actually reads.
-                                                    //
-                                                    // Everything else about the turn was torn
-                                                    // down here and this one was left standing,
-                                                    // so `active_input_should_wait()` kept
-                                                    // answering "busy": the rejection was popped
-                                                    // off the queue, handed to `handle_submit`,
-                                                    // and pushed straight back on. It rode that
-                                                    // loop forever while the status bar said
-                                                    // Ready and the message sat in the box
-                                                    // reading "En cola" — which is exactly what
-                                                    // the system line above promises will NOT
-                                                    // happen.
-                                                    s.is_agent_running = false;
-                                                }
-                                                app.status = AppStatus::Ready;
+                                                // Abort current generation immediately so the
+                                                // queued rejection takes effect. Shared with
+                                                // steering — see `abandon_active_turn`, which
+                                                // exists because these two had drifted apart.
+                                                app.abandon_active_turn();
                                                 app.push_system_message(tr!(app, "tool-rejected-stop"));
                                             } else {
                                                 match app.approval_selected {
