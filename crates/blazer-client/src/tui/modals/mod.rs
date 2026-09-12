@@ -1956,19 +1956,41 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
 
     f.render_widget(Clear, area);
 
-    // Ctrl+K is the one worth advertising here: a provider that already has a
-    // key gives no other way to reach the key field.
-    let block = hints::picker_block(
-        modal.title.clone(),
-        &[
+    // One hint line, on the border, and context-aware.
+    //
+    // There were two: a static one here and an older row inside the modal that
+    // changes with the selected entry. They disagreed — the static one never
+    // mentioned Del — and the inline one cost a row of list. Keeping the
+    // context sensitivity and putting it on the frame is strictly better than
+    // either, so the hints are computed from the selection before the block is
+    // built.
+    //
+    // Ctrl+K earns its place: a provider that already has a key offers no other
+    // route to the key field.
+    let selected_source = modal
+        .filtered_indices
+        .get(modal.selected)
+        .and_then(|idx| modal.entries.get(*idx))
+        .map(|entry| entry.source);
+    let picker_hints: Vec<hints::Hint> = match selected_source {
+        Some(ProviderPickerSource::Custom) => {
+            vec![("Enter", "configurar"), ("↑↓", "mover"), ("Esc", "cerrar")]
+        }
+        Some(ProviderPickerSource::ServerAddable) => vec![
+            ("Enter", "añadir"),
             ("Ctrl+K", "clave"),
             ("↑↓", "mover"),
-            ("Enter", "elegir"),
             ("Esc", "cerrar"),
         ],
-        area.width,
-        theme,
-    );
+        _ => vec![
+            ("Enter", "activar"),
+            ("Ctrl+K", "clave"),
+            ("Del", "desconectar"),
+            ("↑↓", "mover"),
+            ("Esc", "cerrar"),
+        ],
+    };
+    let block = hints::picker_block(modal.title.clone(), &picker_hints, area.width, theme);
 
     f.render_widget(block, area);
 
@@ -2199,22 +2221,9 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
             .with_offset(offset);
         f.render_stateful_widget(List::new(items), chunks[2], &mut state);
 
-        let selected_source = modal
-            .filtered_indices
-            .get(modal.selected)
-            .and_then(|idx| modal.entries.get(*idx))
-            .map(|entry| entry.source);
-        let help = if selected_source == Some(ProviderPickerSource::Custom) {
-            crate::tui::i18n::t_simple(&lang, "provider-picker-help-custom").to_string()
-        } else if selected_source == Some(ProviderPickerSource::ServerAddable) {
-            crate::tui::i18n::t_simple(&lang, "provider-picker-help-addable").to_string()
-        } else {
-            crate::tui::i18n::t_simple(&lang, "provider-picker-help-default").to_string()
-        };
-        f.render_widget(
-            Paragraph::new(help).style(Style::default().fg(theme.fg_dim)),
-            chunks[3],
-        );
+        // The help row that used to live here now rides the bottom border,
+        // where it costs no height and cannot be scrolled away from. `chunks[3]`
+        // is left empty rather than removed so the list keeps its own geometry.
     }
 }
 

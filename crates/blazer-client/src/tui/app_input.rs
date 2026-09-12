@@ -148,6 +148,47 @@ impl App {
         true
     }
 
+    /// Whether this Up came from holding the key rather than pressing it.
+    ///
+    /// Two signals, because neither is enough alone. A terminal speaking the
+    /// kitty keyboard protocol says `KeyEventKind::Repeat` outright and that is
+    /// the truth; most terminals say `Press` for every repeat and give nothing
+    /// away, so the fallback is the gap since the last one. Auto-repeat fires
+    /// every 30-40 ms after its initial delay, and nobody presses a key twice
+    /// inside 250 ms on purpose — so a shorter gap is a held key and a longer
+    /// one is a decision.
+    pub(super) fn arrow_up_is_held(&mut self, kind: crossterm::event::KeyEventKind) -> bool {
+        const HELD_WITHIN: std::time::Duration = std::time::Duration::from_millis(250);
+        let now = std::time::Instant::now();
+        let held = kind == crossterm::event::KeyEventKind::Repeat
+            || self
+                .last_arrow_up
+                .is_some_and(|previous| now.duration_since(previous) < HELD_WITHIN);
+        self.last_arrow_up = Some(now);
+        held
+    }
+
+    /// Say why Up stopped instead of recalling a previous prompt.
+    ///
+    /// A toast rather than a chat message: it is the state of a keypress, it
+    /// stops being true the moment the box is empty, and it must be readable
+    /// without scrolling the transcript. Reuses one card, so leaning on Up
+    /// restates the same sentence instead of stacking a wall of them.
+    pub(super) fn hint_history_is_held(&mut self) {
+        let text = "Suelta ↑ y púlsalo otra vez para recuperar un mensaje anterior. \
+                    Sustituiría lo que estás escribiendo.";
+        if let Some(id) = self.history_hint_toast {
+            if self.toasts.refresh(id, text) {
+                return;
+            }
+        }
+        self.history_hint_toast = Some(self.toasts.push(
+            crate::tui::toast::ToastKind::Info,
+            "Historial",
+            text,
+        ));
+    }
+
     /// Navigate to the next sent message, or restore the draft. Returns true if navigated.
     /// Only called when cursor is at input.len() and move_input_cursor_vertical returned false.
     pub(super) fn history_next(&mut self) -> bool {

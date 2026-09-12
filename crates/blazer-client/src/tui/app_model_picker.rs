@@ -1,8 +1,6 @@
 use super::*;
 
-use blazer_common::llm::{
-    fetch_openai_compat_models, fetch_openai_compat_models_with_context, load_direct_provider_catalog,
-};
+use blazer_common::llm::{fetch_openai_compat_models_with_context, load_direct_provider_catalog};
 
 impl App {
     /// Human labels for a served model list, in the same order.

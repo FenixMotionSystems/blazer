@@ -240,6 +240,12 @@ pub struct App {
     /// The card the session picker's "armed"/"refused" warnings reuse, so
     /// holding Ctrl+D restates one message instead of stacking four.
     pub(crate) session_delete_toast: Option<u64>,
+    /// The card that explains why Up stopped, reused so leaning on the key
+    /// restates one sentence instead of stacking a wall of them.
+    pub(crate) history_hint_toast: Option<u64>,
+    /// When the last Up arrived, to tell a held key from a fresh press on the
+    /// terminals that report both as `Press`.
+    pub(crate) last_arrow_up: Option<Instant>,
     /// What the active provider last said is left of the subscription.
     ///
     /// On the App and not on a session: the allowance belongs to the account,
@@ -537,6 +543,8 @@ impl Default for App {
             status: AppStatus::Starting,
             toasts: Default::default(),
             session_delete_toast: None,
+            history_hint_toast: None,
+            last_arrow_up: None,
             usage_windows: Vec::new(),
             spent_tokens: Default::default(),
             theme,

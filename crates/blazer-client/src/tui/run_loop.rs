@@ -1884,7 +1884,38 @@ where
                                     } else {
                                         let at_start =
                                             app.active_session().map_or(false, |s| s.input_cursor == 0);
-                                        if !at_start || !app.history_prev() {
+                                        // Recalling a previous prompt REPLACES
+                                        // what is being written. Holding Up
+                                        // through an eleven-line draft reaches
+                                        // the top and then swaps it out on the
+                                        // very next repeat — an accident, never
+                                        // an intention. The draft is stashed and
+                                        // Down brings it back, but a rescue
+                                        // nobody knows about is not a defence.
+                                        //
+                                        // So the jump is refused while the key
+                                        // is HELD, and allowed on a press of its
+                                        // own. Not a modifier: the gesture
+                                        // people already make is to stop
+                                        // pressing and press again, and asking
+                                        // for a chord instead would be teaching
+                                        // a new habit to solve a problem that
+                                        // the old one already expresses.
+                                        //
+                                        // An empty box skips all of this — there
+                                        // is nothing to lose, and recalling
+                                        // history is what Up is FOR there.
+                                        let has_draft = app
+                                            .active_session()
+                                            .map_or(false, |s| !s.input.trim().is_empty());
+                                        let held = app.arrow_up_is_held(key.kind);
+                                        if at_start && has_draft && held {
+                                            app.hint_history_is_held();
+                                        } else if at_start {
+                                            if !app.history_prev() {
+                                                app.scroll_up();
+                                            }
+                                        } else {
                                             app.scroll_up();
                                         }
                                     }
