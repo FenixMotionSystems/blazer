@@ -440,6 +440,23 @@ impl LlmProvider for OpenAiResponsesClient {
                                 if data.is_empty() || data == "[DONE]" {
                                     continue;
                                 }
+                                // Capture the frame before anything interprets it.
+                                //
+                                // `BLAZER_WIRE_LOG` covered the chat-completions
+                                // path only, so the Responses API — the one
+                                // ChatGPT subscriptions speak, and the one whose
+                                // reasoning arrives in a shape nobody documents
+                                // — was the single path you could not observe.
+                                // That is backwards: it is the path where the
+                                // surprises live.
+                                if crate::wire_log::enabled() {
+                                    crate::wire_log::record(
+                                        crate::wire_log::Wire::Frame,
+                                        &url,
+                                        &model,
+                                        data,
+                                    );
+                                }
                                 let Ok(event) = serde_json::from_str::<Value>(data) else {
                                     continue;
                                 };

@@ -2410,6 +2410,11 @@ impl LlmProvider for OpenAiCompatClient {
                 let mut finish_reason: Option<String> = None;
                 let mut saw_data_frame = false;
                 let mut saw_visible_delta = false;
+                // Whether any answer text has reached the token stream yet.
+                // Once it has, a `<think>` opened afterwards meets a renderer
+                // whose thinking block is already closed, and the tags come out
+                // as literal text in the reply.
+                let mut emitted_text = false;
                 let mut saw_done_marker = false;
                 let mut last_stream_detail: Option<String> = None;
                 // Native tool-call deltas indexed by their `index` field.
@@ -2477,12 +2482,51 @@ impl LlmProvider for OpenAiCompatClient {
                                                 .filter(|text| !text.is_empty());
                                             if let Some(reasoning) = reasoning {
                                                 saw_visible_delta = true;
+                                                // A new summary heading starts its own
+                                                // paragraph.
+                                                //
+                                                // Relays that hand us whole summary PARTS
+                                                // rather than a character stream deliver
+                                                // "**Planning the swarm**" and "**Designing
+                                                // the roles**" as two deltas, and appending
+                                                // them raw produced "**A****B**" — which
+                                                // markdown reads as one unterminated bold
+                                                // run, so the whole rest of the block came
+                                                // out mangled. Only a delta that OPENS with
+                                                // `**` is treated this way, so a provider
+                                                // streaming character by character is
+                                                // untouched.
+                                                let starts_heading = reasoning.starts_with("**")
+                                                    && !plain_reasoning.is_empty()
+                                                    && !plain_reasoning.ends_with('\n');
+                                                let separator = if starts_heading { "\n\n" } else { "" };
+                                                plain_reasoning.push_str(separator);
                                                 plain_reasoning.push_str(reasoning);
-                                                if !reasoning_open {
-                                                    let _ = tx.send(StreamEvent::Token { content: "<think>".into() }).await;
-                                                    reasoning_open = true;
+                                                // Reasoning that arrives AFTER the answer has
+                                                // started never reaches the token stream.
+                                                //
+                                                // A turn with tool calls reasons again once
+                                                // the reply is underway, and a `<think>`
+                                                // opened at that point meets a renderer whose
+                                                // thinking block is already closed — so the
+                                                // tags land in the answer as literal
+                                                // `<think>…</think>`, which is what Javiju
+                                                // saw on 2026-09-12. responses.rs already
+                                                // refuses this; the chat-completions path
+                                                // never learned. It is still accumulated
+                                                // above, so the trace keeps it; only the
+                                                // rendering is dropped.
+                                                if !emitted_text {
+                                                    if !reasoning_open {
+                                                        let _ = tx.send(StreamEvent::Token { content: "<think>".into() }).await;
+                                                        reasoning_open = true;
+                                                    }
+                                                    let _ = tx
+                                                        .send(StreamEvent::Token {
+                                                            content: format!("{separator}{reasoning}"),
+                                                        })
+                                                        .await;
                                                 }
-                                                let _ = tx.send(StreamEvent::Token { content: reasoning.to_string() }).await;
                                             }
 
                                             let content = delta
@@ -2491,6 +2535,7 @@ impl LlmProvider for OpenAiCompatClient {
                                                 .filter(|text| !text.is_empty());
                                             if let Some(content) = content {
                                                 saw_visible_delta = true;
+                                                emitted_text = true;
                                                 if reasoning_open {
                                                     let _ = tx.send(StreamEvent::Token { content: "</think>".into() }).await;
                                                     reasoning_open = false;
