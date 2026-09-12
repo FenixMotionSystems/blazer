@@ -74,9 +74,18 @@ fn blazer_dir() -> Option<PathBuf> {
 
 /// How many providers have a stored credential, without reading any of them.
 ///
-/// The file is a map of namespace → provider → secret. We count the leaves and
-/// name the providers, which is enough to answer "did my key get saved?" and
-/// says nothing that would be dangerous in a screenshot.
+/// The file is `{"namespaces": {<namespace>: {<provider>: …}}}`. The wrapper is
+/// easy to miss — the first version of this function read the top level as the
+/// namespace map and duly reported "3 — server, shared, tui", which are the
+/// namespaces, presented as though they were the providers. Running `doctor`
+/// once is what caught it, which is the argument for running a diagnostic
+/// against real data before believing it.
+///
+/// A file without the wrapper is read as the bare map, so an older layout
+/// still reports something true rather than nothing.
+///
+/// We count the leaves and name the providers: enough to answer "did my key
+/// get saved?", and safe in a screenshot.
 fn credential_summary(path: &Path) -> Check {
     if !path.exists() {
         return Check::plain("credenciales", "ninguna guardada todavía");
@@ -88,8 +97,9 @@ fn credential_summary(path: &Path) -> Check {
         return Check::warn("credenciales", "el fichero existe pero no es JSON válido");
     };
 
+    let namespaces = parsed.get("namespaces").unwrap_or(&parsed);
     let mut providers: Vec<String> = Vec::new();
-    if let Some(namespaces) = parsed.as_object() {
+    if let Some(namespaces) = namespaces.as_object() {
         for namespace in namespaces.values() {
             if let Some(entries) = namespace.as_object() {
                 for name in entries.keys() {
@@ -226,6 +236,32 @@ mod tests {
     fn a_missing_credential_file_is_not_an_alarm() {
         let check = credential_summary(Path::new("/no/existe/auth.json"));
         assert!(matches!(check.state, State::Plain));
+    }
+
+    #[test]
+    fn the_namespaces_wrapper_is_seen_through_to_the_providers() {
+        // The shape a real auth.json has. Reading the top level instead of
+        // descending reports the namespace names as if they were providers,
+        // which is exactly what the first version of this did.
+        let dir = scratch("wrapped");
+        let path = dir.join("auth.json");
+        std::fs::write(
+            &path,
+            r#"{"namespaces":{"tui":{"chatgpt":{"k":"v"},"minimax":{"k":"v"}},"server":{"minimax":{"k":"v"}}}}"#,
+        )
+        .unwrap();
+
+        let check = credential_summary(&path);
+
+        assert!(check.value.contains("chatgpt"), "{}", check.value);
+        assert!(check.value.contains("minimax"), "{}", check.value);
+        assert!(
+            !check.value.contains("tui") && !check.value.contains("server"),
+            "namespaces are not providers: {}",
+            check.value
+        );
+        assert!(check.value.starts_with('2'), "{}", check.value);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
