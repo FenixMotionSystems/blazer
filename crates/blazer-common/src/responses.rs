@@ -476,10 +476,56 @@ impl LlmProvider for OpenAiResponsesClient {
                                             }
                                         }
                                     }
+                                    // Where one summary part ends and the next
+                                    // begins — the PROVIDER's boundary, not a
+                                    // guess at one.
+                                    //
+                                    // Each `…summary_text.delta` carries a whole
+                                    // part ("**Planning swarm-based repo
+                                    // analysis**"), never a character, so
+                                    // appending them raw ran `**A**` into `**B**`
+                                    // as `**A****B**` — which markdown reads as
+                                    // one unterminated bold run, mangling
+                                    // everything after it.
+                                    //
+                                    // The first attempt at this sniffed for a
+                                    // delta starting with `**`. A capture of the
+                                    // real traffic (BLAZER_WIRE_LOG, 2026-09-12)
+                                    // showed the API already announces each part
+                                    // with its own `summary_index`, so there is
+                                    // no need to guess: 20 deltas came with 20 of
+                                    // these.
+                                    "response.reasoning_summary_part.added" => {
+                                        if reasoning_open && emitted_reasoning && !emitted_text {
+                                            let _ = tx
+                                                .send(StreamEvent::Token {
+                                                    content: "\n\n".into(),
+                                                })
+                                                .await;
+                                        }
+                                    }
                                     // Only the summary is ever returned; the raw
                                     // chain of thought stays server-side.
                                     "response.reasoning_summary_text.delta" => {
                                         if let Some(delta) = event.get("delta").and_then(Value::as_str) {
+                                            // The guards below were written for
+                                            // `output_item.done` and never reached
+                                            // here, which is why the answer kept
+                                            // coming out with markup in it: ChatGPT
+                                            // does NOT send its summary in one
+                                            // item, it sends these deltas, and this
+                                            // arm had neither of them.
+                                            //
+                                            // Reasoning after the answer has begun
+                                            // opens a `<think>` the renderer's
+                                            // block is already past, so the tags
+                                            // land in the reply as text. These
+                                            // models reason, speak, and reason
+                                            // again — so this is the common case
+                                            // here, not an edge.
+                                            if emitted_text {
+                                                continue;
+                                            }
                                             if !reasoning_open {
                                                 let _ = tx.send(StreamEvent::Token { content: "<think>".into() }).await;
                                                 reasoning_open = true;

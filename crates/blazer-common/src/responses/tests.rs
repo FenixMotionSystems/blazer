@@ -497,6 +497,81 @@ async fn several_summary_entries_become_separate_thinking_blocks() {
 }
 
 #[tokio::test]
+async fn streamed_summary_parts_are_separated_not_run_together() {
+    // ChatGPT does not send its summary in one item — it sends these deltas,
+    // one per PART, each opening with its own `**heading**`. Appending them raw
+    // produced `**A****B**`, which markdown reads as a single unterminated bold
+    // run that mangles everything after it. Seen live 2026-09-12 against
+    // chatgpt.com/backend-api/codex/responses.
+    // Frame shapes copied from a real capture against
+    // chatgpt.com/backend-api/codex/responses, including the `summary_part.added`
+    // that announces each part — the boundary this relies on.
+    const SSE: &str = concat!(
+        "data: {\"type\":\"response.reasoning_summary_part.added\",\"summary_index\":0,\"part\":{\"type\":\"summary_text\",\"text\":\"\"}}\n\n",
+        "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"**Planning swarm-based repo analysis**\"}\n\n",
+        "data: {\"type\":\"response.reasoning_summary_part.added\",\"summary_index\":1,\"part\":{\"type\":\"summary_text\",\"text\":\"\"}}\n\n",
+        "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"**Preparing to read AGENTS.md**\"}\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Voy a leer las instrucciones.\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n",
+    );
+    let (base, _server) = spawn_sse_server(SSE).await;
+    let mut input = chat_input();
+    input.reasoning_effort = Some("high".into());
+    let client = OpenAiResponsesClient::new(config(&base));
+
+    let mut rx = client.stream_completion(input, CancellationToken::new());
+    let mut text = String::new();
+    while let Some(event) = rx.recv().await {
+        if let StreamEvent::Token { content } = event {
+            text.push_str(&content);
+        }
+    }
+
+    assert!(
+        !text.contains("****"),
+        "two headings ran together: {text:?}"
+    );
+    assert_eq!(
+        text,
+        "<think>**Planning swarm-based repo analysis**\n\n**Preparing to read AGENTS.md**</think>Voy a leer las instrucciones."
+    );
+}
+
+#[tokio::test]
+async fn a_streamed_summary_after_the_answer_is_dropped_not_printed() {
+    // The same rule as the item path, on the arm ChatGPT actually uses. These
+    // models reason, speak, and reason AGAIN, so this is the common case here
+    // and not an edge — the guard existed only on `output_item.done`, which is
+    // why the answer kept arriving with `<think>…</think>` inside it.
+    const SSE: &str = concat!(
+        "data: {\"type\":\"response.reasoning_summary_part.added\",\"summary_index\":0,\"part\":{\"type\":\"summary_text\",\"text\":\"\"}}\n\n",
+        "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"**Planning**\"}\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Voy a leer las instrucciones.\"}\n\n",
+        "data: {\"type\":\"response.reasoning_summary_part.added\",\"summary_index\":1,\"part\":{\"type\":\"summary_text\",\"text\":\"\"}}\n\n",
+        "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"**Correcting tool call execution**\"}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n",
+    );
+    let (base, _server) = spawn_sse_server(SSE).await;
+    let mut input = chat_input();
+    input.reasoning_effort = Some("high".into());
+    let client = OpenAiResponsesClient::new(config(&base));
+
+    let mut rx = client.stream_completion(input, CancellationToken::new());
+    let mut text = String::new();
+    while let Some(event) = rx.recv().await {
+        if let StreamEvent::Token { content } = event {
+            text.push_str(&content);
+        }
+    }
+
+    assert!(
+        !text.contains("Correcting tool call execution"),
+        "late reasoning reached the answer: {text:?}"
+    );
+    assert_eq!(text, "<think>**Planning**</think>Voy a leer las instrucciones.");
+}
+
+#[tokio::test]
 async fn a_summary_arriving_after_the_answer_is_dropped_not_printed() {
     // A turn with tool calls reasons AGAIN once the answer has begun. A
     // `<think>` opened at that point reaches a renderer whose thinking block is
