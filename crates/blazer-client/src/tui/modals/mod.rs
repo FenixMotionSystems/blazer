@@ -1777,10 +1777,10 @@ pub fn render_help_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     let resolve = |k: &str| crate::tui::i18n::t_simple(&lang, k).to_string();
 
     let area = centered_rect(80, 80, f.area());
-    app.modal_rendered_area = Some(area);
-    f.render_widget(Clear, area);
 
     if modal.detail_open {
+        app.modal_rendered_area = Some(area);
+        f.render_widget(Clear, area);
         let idx = modal
             .filtered_indices
             .get(modal.selected)
@@ -1827,30 +1827,43 @@ pub fn render_help_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     // empty filter the title read " /help — " and stopped, so the search was
     // invisible: Javiju went looking for how to leave server mode through
     // fifty-odd entries without knowing he could type "server" and see three.
+    // No outer padding: `picker_block` adds it, and adding it twice pushes the
+    // title off-centre against every other modal's.
     let title = if let Some(err) = &modal.regex_error {
-        format!(" /help — filtro inválido: {} ", err)
+        format!("/help — filtro inválido: {}", err)
     } else if modal.filter.trim().is_empty() {
         format!(
-            " /help — {} · {} ",
+            "/help — {} · {}",
             resolve("help-filter-hint"),
             modal.all.len()
         )
     } else {
         format!(
-            " /help — {} · {}/{} ",
+            "/help — {} · {}/{}",
             modal.filter,
             modal.filtered_indices.len(),
             modal.all.len()
         )
     };
+    // Shrink to what the list actually needs, then draw.
+    //
+    // The box was a flat 80% of the screen whether it held six entries or
+    // eighty, so filtering down to a handful left most of the frame empty and
+    // the result read as a rendering fault rather than as a short list.
+    let area = shrink_to_content(area, rows.len() as u16);
+    app.modal_rendered_area = Some(area);
+    f.render_widget(Clear, area);
+
+    // The same frame every other picker wears. Help was the one modal with no
+    // legend at all — the irony being that it is the modal you open to find
+    // out what the keys are, and it never said that Enter opens the detail.
     let list = List::new(rows)
-        .block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(BorderType::Rounded)
-                .title(title)
-                .border_style(Style::default().fg(theme.primary)),
-        )
+        .block(hints::picker_block(
+            title,
+            &[("↑↓", "mover"), ("Enter", "detalle"), ("Esc", "cerrar")],
+            area.width,
+            theme,
+        ))
         .highlight_style(Style::default().bg(theme.primary).fg(theme.bg));
     f.render_stateful_widget(list, area, &mut state);
 }
@@ -4172,9 +4185,59 @@ pub fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
 // Removed from this history: it came from another project and was rewritten later.
 }
 
+/// Trim a modal down to the height its content needs, keeping it centred.
+///
+/// `centered_rect` hands out a fixed share of the screen, so a list of six
+/// entries and a list of eighty drew the same box and the short one left most
+/// of the frame blank. `rows` is the content height; the two borders are added
+/// here. Never grows past the rect it was given, and never goes under three
+/// rows, which is the least that can hold a border and a line between them.
+pub fn shrink_to_content(area: Rect, rows: u16) -> Rect {
+    let wanted = rows.saturating_add(2).max(3);
+    if wanted >= area.height {
+        return area;
+    }
+    Rect {
+        x: area.x,
+        y: area.y + (area.height - wanted) / 2,
+        width: area.width,
+        height: wanted,
+    }
+}
+
 #[cfg(test)]
 mod help_tests {
     use super::*;
+
+    #[test]
+    fn a_short_list_gets_a_short_box() {
+        let area = Rect::new(0, 0, 40, 30);
+
+        let shrunk = shrink_to_content(area, 6);
+
+        assert_eq!(shrunk.height, 8, "six rows plus two borders");
+        assert_eq!(shrunk.width, area.width, "width is not ours to change");
+        // Still centred: the space it gave back is split above and below.
+        assert_eq!(shrunk.y, 11);
+    }
+
+    #[test]
+    fn a_long_list_keeps_the_whole_box() {
+        let area = Rect::new(0, 0, 40, 30);
+
+        let shrunk = shrink_to_content(area, 200);
+
+        assert_eq!(shrunk, area, "content taller than the screen must not grow it");
+    }
+
+    #[test]
+    fn an_empty_list_still_has_a_frame() {
+        // A filter that matches nothing leaves zero rows; a zero-height box
+        // would draw as a single line of border with no inside.
+        let shrunk = shrink_to_content(Rect::new(0, 0, 40, 30), 0);
+
+        assert_eq!(shrunk.height, 3);
+    }
 
     #[test]
     fn help_table_is_nonempty_and_keys_are_unique() {
