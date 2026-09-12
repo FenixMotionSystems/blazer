@@ -61,13 +61,51 @@ impl App {
         }
     }
 
+    /// Real token counts for the session currently on screen, falling back to
+    /// the App-global counters when that session has none of its own.
+    ///
+    /// The header must describe the pane you are looking at. Reading the
+    /// globals directly meant a sub-agent's header showed whatever the last
+    /// response to arrive happened to be — another agent's numbers, presented
+    /// as its own — or, once a session switch had reset them, just "ctx est".
+    /// Both views set `active_session_id` to the session they draw before
+    /// rendering the top bar, so resolving through it covers the full window
+    /// and the focused panel of the overview alike.
+    pub(super) fn displayed_token_counts(&self) -> (u64, u64, usize) {
+        match self.active_session() {
+            Some(s) if s.last_input_tokens > 0 || s.last_response_tokens_used > 0 => (
+                s.last_input_tokens,
+                s.last_output_tokens,
+                s.last_response_tokens_used,
+            ),
+            _ => (
+                self.last_input_tokens,
+                self.last_output_tokens,
+                self.last_response_tokens_used,
+            ),
+        }
+    }
+
+    /// Cache key for the header's context text. It folds in WHICH session is
+    /// being described: without that, switching panes kept a neighbour's
+    /// numbers on screen until some count happened to change.
+    fn context_usage_hash(&self) -> u64 {
+        let (input, output, used) = self.displayed_token_counts();
+        let mut hash = input
+            .wrapping_mul(31)
+            .wrapping_add(output)
+            .wrapping_add(used as u64);
+        if let Some(id) = self.active_session_id.as_deref() {
+            for byte in id.as_bytes() {
+                hash = hash.wrapping_mul(131).wrapping_add(*byte as u64);
+            }
+        }
+        hash
+    }
+
     pub(super) fn context_usage_text(&self) -> String {
         // Invalidate cache when token counts change (new LLM response arrived).
-        let hash = self
-            .last_input_tokens
-            .wrapping_mul(31)
-            .wrapping_add(self.last_output_tokens)
-            .wrapping_add(self.last_response_tokens_used as u64);
+        let hash = self.context_usage_hash();
         if let Some(ref cached) = self.cached_context_usage_text {
             if self.cached_context_usage_hash == hash {
                 return cached.clone();
@@ -82,11 +120,7 @@ impl App {
     /// `context_usage_text()`, exposed for the graphical meter in the top bar.
     /// Shares the text cache's hash so both stay in sync within a frame.
     pub(super) fn context_usage_pct(&self) -> usize {
-        let hash = self
-            .last_input_tokens
-            .wrapping_mul(31)
-            .wrapping_add(self.last_output_tokens)
-            .wrapping_add(self.last_response_tokens_used as u64);
+        let hash = self.context_usage_hash();
         if self.cached_context_usage_text.is_some() && self.cached_context_usage_hash == hash {
             return self.cached_context_usage_pct;
         }
@@ -95,20 +129,21 @@ impl App {
 
     fn compute_context_usage_text_inner(&self, _hash: u64) -> (String, usize) {
         let max_ctx = self.resolved_max_context_tokens();
+        let (input_tokens, output_tokens, response_tokens_used) = self.displayed_token_counts();
 
         // Use real API token counts when available (like OpenCode).
-        // last_input_tokens = prompt tokens of the last LLM call = real context in use.
-        if self.last_input_tokens > 0 {
-            let pct = ((self.last_input_tokens as f64 / max_ctx as f64) * 100.0).round() as usize;
+        // input_tokens = prompt tokens of the last LLM call = real context in use.
+        if input_tokens > 0 {
+            let pct = ((input_tokens as f64 / max_ctx as f64) * 100.0).round() as usize;
             let pct = pct.min(999);
             return (
                 format!(
                     "{}/{} · {}% · in {} out {}",
-                    compact_token_count(self.last_input_tokens),
+                    compact_token_count(input_tokens),
                     compact_token_count(max_ctx as u64),
                     pct,
-                    compact_token_count(self.last_input_tokens),
-                    compact_token_count(self.last_output_tokens),
+                    compact_token_count(input_tokens),
+                    compact_token_count(output_tokens),
                 ),
                 pct,
             );
@@ -123,7 +158,7 @@ impl App {
             None,
             system_prompt.as_deref(),
             DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
-            Some(self.last_response_tokens_used),
+            Some(response_tokens_used),
         );
         // Same denominator as the real-count path above (% of the FULL max):
         // showing percent-of-threshold under the same "%" label made

@@ -2164,6 +2164,50 @@ mod session_switch_token_counter_tests {
             "stale response-token count from the previous session leaked into the header"
         );
     }
+
+    // Reported live 2026-09-12: a sub-agent's header could only ever say
+    // "ctx est". The real counts the provider reports are kept in App-global
+    // fields that (see the test above) are wiped on every session switch, so a
+    // member's numbers were discarded the moment they arrived for a pane the
+    // user wasn't looking at. They now live on the session, and the header
+    // resolves them through whichever session it is describing.
+    #[test]
+    fn each_session_keeps_its_own_real_token_counts() {
+        let mut app = App::default();
+        let member_id = "zzzz-member".to_string();
+        app.sessions.insert(
+            member_id.clone(),
+            session_state::TuiSessionState::new(member_id.clone()),
+        );
+
+        // The coordinator ran a turn; the member ran a much bigger one.
+        let coordinator_id = app.active_session_id.clone().unwrap();
+        {
+            let s = app.sessions.get_mut(&coordinator_id).unwrap();
+            s.last_input_tokens = 12_000;
+            s.last_output_tokens = 300;
+        }
+        {
+            let s = app.sessions.get_mut(&member_id).unwrap();
+            s.last_input_tokens = 198_000;
+            s.last_output_tokens = 1_100;
+        }
+
+        assert_eq!(
+            app.displayed_token_counts(),
+            (12_000, 300, 0),
+            "the header must describe the session it is drawing"
+        );
+
+        // The header points itself at the member (full window, or the
+        // highlighted panel of the overview) before rendering.
+        app.active_session_id = Some(member_id);
+        assert_eq!(
+            app.displayed_token_counts(),
+            (198_000, 1_100, 0),
+            "a member's own real counts, not a neighbour's and not an estimate"
+        );
+    }
 }
 
 #[cfg(test)]

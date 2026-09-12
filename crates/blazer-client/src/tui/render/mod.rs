@@ -84,10 +84,22 @@ pub fn ui(f: &mut Frame, app: &mut App) {
         ])
         .split(f.area());
 
-    // For SubAgentFull: show the sub-agent's session info in the standard topbar.
+    // Whose session the top bar describes — model, context, token counts.
+    // SubAgentFull is the member's own window. In the overview the answer is
+    // the HIGHLIGHTED panel, the one Alt walks between: the header is the only
+    // place with room for "what is it doing and how much context does it have",
+    // and pointing it at the coordinator instead made every panel look alike.
     let original_active = app.active_session_id.clone();
-    if let SubAgentView::SubAgentFull(ref sid) = app.sub_agent_view.clone() {
-        app.active_session_id = Some(sid.clone());
+    match &app.sub_agent_view.clone() {
+        SubAgentView::SubAgentFull(sid) => app.active_session_id = Some(sid.clone()),
+        SubAgentView::SubAgents => {
+            if let Some(focus) = app.sub_agent_focus.clone() {
+                if app.sessions.contains_key(&focus) {
+                    app.active_session_id = Some(focus);
+                }
+            }
+        }
+        SubAgentView::Coordinator => {}
     }
     render_top_bar(f, layout[0], app, &theme);
     app.active_session_id = original_active;

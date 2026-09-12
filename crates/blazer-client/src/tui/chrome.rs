@@ -446,14 +446,20 @@ fn status_summary(app: &App, theme: &Theme) -> (&'static str, String, ratatui::s
         return ("⚠", tr!(app, "pending").to_string(), theme.warning);
     }
 
-    // Looking at ONE member's own tab: report that member, not the app.
-    // `app.status` is a single value for the whole TUI, so a finished
-    // sub-agent's pane kept saying "Generando…" for as long as any sibling was
-    // still working — there was no way to tell from its own tab whether it had
-    // finished (reported live 2026-09-12). The grid's mini-topbar already
-    // derives this per session; this is the same reading, for the footer.
-    if let crate::tui::SubAgentView::SubAgentFull(sid) = &app.sub_agent_view {
-        if let Some(member) = app.sessions.get(sid) {
+    // Looking at ONE member — its own window, or the highlighted panel of the
+    // overview: report that member, not the app. `app.status` is a single
+    // value for the whole TUI, so a finished sub-agent kept saying
+    // "Generando…" for as long as any sibling was still working — there was no
+    // way to tell from its own tab whether it had finished (reported live
+    // 2026-09-12). The grid's mini-topbar already derives this per session;
+    // this is the same reading, for the footer.
+    let inspected_member = match &app.sub_agent_view {
+        crate::tui::SubAgentView::SubAgentFull(sid) => Some(sid.clone()),
+        crate::tui::SubAgentView::SubAgents => app.sub_agent_focus.clone(),
+        crate::tui::SubAgentView::Coordinator => None,
+    };
+    if let Some(sid) = inspected_member {
+        if let Some(member) = app.sessions.get(&sid) {
             if member.agent_errored {
                 return ("✗", tr!(app, "status-subagent-failed").to_string(), theme.error);
             }

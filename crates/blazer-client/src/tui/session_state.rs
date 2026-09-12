@@ -19,6 +19,14 @@ pub struct TuiSessionState {
     pub input_history: Vec<String>,
     pub input_history_index: Option<usize>,
     pub input_draft: String,
+    /// Real token counts reported by the provider for THIS session's last
+    /// response. The App-global twins are display-only and are reset on every
+    /// session switch, so a swarm member's real numbers used to be thrown away
+    /// the moment they arrived for a non-viewed pane — which is why a member's
+    /// header could only ever say "ctx est" (reported live 2026-09-12).
+    pub last_input_tokens: u64,
+    pub last_output_tokens: u64,
+    pub last_response_tokens_used: usize,
     pub scroll_offset: usize,
     /// `max_scroll` from the last frame that rendered THIS session. The
     /// follow-the-stream check ("was I at the bottom before the transcript
@@ -99,6 +107,9 @@ impl TuiSessionState {
             input_history: vec![],
             input_history_index: None,
             input_draft: String::new(),
+            last_input_tokens: 0,
+            last_output_tokens: 0,
+            last_response_tokens_used: 0,
             // Born pinned to the bottom. An empty transcript has max_scroll 0,
             // so this is identical to 0 for the main session — but a sub-agent
             // session is created with its whole prompt already in it, and

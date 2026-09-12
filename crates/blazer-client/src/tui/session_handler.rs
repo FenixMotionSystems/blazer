@@ -691,6 +691,18 @@ impl App {
                 finish_reason,
                 ..
             } => {
+                // Every session keeps its OWN real counts, viewed or not. The
+                // App-global twins below are reset on each session switch, so
+                // storing only those threw a member's numbers away the instant
+                // they arrived for a pane the user wasn't looking at — and the
+                // member's header was left with nothing but an estimate.
+                if let Some(s) = self.sessions.get_mut(session_id) {
+                    s.last_response_tokens_used = tokens_used;
+                    if last_input_tokens > 0 {
+                        s.last_input_tokens = last_input_tokens;
+                        s.last_output_tokens = last_output_tokens;
+                    }
+                }
                 // These counters are App-global (header display only), so only a
                 // response for the CURRENTLY VIEWED session should update them —
                 // otherwise a background swarm member finishing overwrites the
