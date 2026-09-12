@@ -71,13 +71,13 @@ fn tools_are_flat_not_nested_under_function() {
     assert_eq!(tools[0]["type"], "function");
     assert_eq!(tools[0]["name"], "read_file");
     assert!(tools[0].get("function").is_none());
-    // `strict` is required on a function tool. Omitting it is a 400 with
-    // nothing executed — the first native request to ChatGPT was exactly that.
-    // `false` because `strict` demands every property appear in `required` and
-    // `additionalProperties: false`, which our schemas do not do.
+    // `strict` is optional, and must stay FALSE. `strict: true` enforces the
+    // schema through structured outputs: every property in `required`,
+    // `additionalProperties: false`. Our schemas do neither, so flipping this
+    // would turn working tools into rejected ones.
     assert_eq!(
         tools[0]["strict"], false,
-        "the field whose absence the endpoint refuses: {:?}",
+        "strict: true would require schemas we do not write: {:?}",
         tools[0]
     );
 

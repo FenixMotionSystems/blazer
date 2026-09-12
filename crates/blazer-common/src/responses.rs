@@ -284,11 +284,20 @@ impl OpenAiResponsesClient {
                         "type": "function",
                         "name": tool.name,
                         "description": tool.description,
-                        // Required by the Responses API on a function tool, and
-                        // its absence is a 400 with no tools executed. `false`
-                        // on purpose: `strict` demands every property be listed
-                        // in `required` and `additionalProperties: false`, and
-                        // our schemas do neither. Codex sends `false` here too.
+                        // NOT required — the API asks only for `type`, `name`
+                        // and `parameters`. Sent explicitly, and `false`,
+                        // because `strict: true` enforces the schema through
+                        // structured outputs: every property must appear in
+                        // `required` and `additionalProperties` must be false.
+                        // Our schemas do neither, so opting in would turn
+                        // working tools into rejected ones. Codex sends `false`
+                        // for the same reason.
+                        //
+                        // (An earlier version of this comment claimed its
+                        // absence caused a 400. It did not — that was
+                        // `role: "tool"` in the input. Left corrected rather
+                        // than deleted because the wrong reason is the kind of
+                        // thing that gets copied.)
                         "strict": false,
                         "parameters": tool.parameters,
                     })
