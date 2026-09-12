@@ -814,6 +814,7 @@ impl Agent {
                             self.oracle_used_this_turn,
                             self.recent_toolcall_signatures.len(),
                             &self.permission_mode,
+                            self.is_subagent,
                         )
                     {
                         let propose_keep = self.workspace_exec_used_this_turn

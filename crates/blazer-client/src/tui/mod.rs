@@ -953,6 +953,14 @@ impl App {
             s.is_agent_running = false;
         }
         self.status = AppStatus::Ready;
+        // A cancellation IS a turn boundary. Without this, a mailbox wake that
+        // arrived while the turn was running stays parked in
+        // `mailbox_wake_pending` — the only other drains are this session's own
+        // ResponseComplete/ToolComplete/Error, and a cancelled turn emits none
+        // of them.
+        if let Some(session_key) = self.active_session_id.clone() {
+            self.schedule_mailbox_follow_up(&session_key);
+        }
     }
 
     fn interrupt_and_queue_steer(&mut self, steer_msg: String) {

@@ -748,20 +748,25 @@ where
                                                 }
                                             }
                                         }
+                                        // The shared teardown, NOT a fourth
+                                        // hand-written copy. This one used to
+                                        // inline every field and forgot exactly
+                                        // one: `is_agent_running`. It stayed
+                                        // true forever after Esc, and the swarm
+                                        // wake path reads it as "busy" — so a
+                                        // cancelled coordinator parked every
+                                        // incoming member message in
+                                        // `mailbox_wake_pending` and was drained
+                                        // only by events from its own turn,
+                                        // which would never come again.
+                                        // Permanently deaf to its own swarm
+                                        // (reported live 2026-09-12: cancelled
+                                        // 20:52, messages at 20:56 and 20:58,
+                                        // still idle at 20:59).
+                                        app.abandon_active_turn();
                                         if let Some(s) = app.active_session_mut() {
-                                            if let Some(tx) = &s.agent_host_tx {
-                                                let _ = tx.send(HostMessage::Cancel);
-                                            }
-                                            s.agent_host_tx = None;
-                                            if let Some(f) = s.agent_run_active.take() {
-                                                f.store(false, std::sync::atomic::Ordering::Relaxed);
-                                            }
-                                            s.pending_approvals.clear();
                                             s.pending_user_question = None;
-                                            s.suppress_next_empty_stream_warning = true;
-                                            s.streaming_response = None;
                                         }
-                                        app.status = AppStatus::Ready;
                                         app.deny_input = None;
                                         app.active_goal_objective = None;
                                         app.push_system_message(tr!(app, "generation-cancelled"));

@@ -446,6 +446,30 @@ fn status_summary(app: &App, theme: &Theme) -> (&'static str, String, ratatui::s
         return ("⚠", tr!(app, "pending").to_string(), theme.warning);
     }
 
+    // Looking at ONE member's own tab: report that member, not the app.
+    // `app.status` is a single value for the whole TUI, so a finished
+    // sub-agent's pane kept saying "Generando…" for as long as any sibling was
+    // still working — there was no way to tell from its own tab whether it had
+    // finished (reported live 2026-09-12). The grid's mini-topbar already
+    // derives this per session; this is the same reading, for the footer.
+    if let crate::tui::SubAgentView::SubAgentFull(sid) = &app.sub_agent_view {
+        if let Some(member) = app.sessions.get(sid) {
+            if member.agent_errored {
+                return ("✗", tr!(app, "status-subagent-failed").to_string(), theme.error);
+            }
+            if !member.pending_approvals.is_empty() {
+                return ("⚠", tr!(app, "pending").to_string(), theme.warning);
+            }
+            if !member.is_agent_running && member.streaming_response.is_none() {
+                return (
+                    "✓",
+                    tr!(app, "status-subagent-done").to_string(),
+                    theme.success,
+                );
+            }
+        }
+    }
+
     match &app.status {
         AppStatus::Starting => ("◐", tr!(app, "status-starting").to_string(), theme.warning),
         AppStatus::Ready => ("◉", tr!(app, "status-ready").to_string(), theme.success),

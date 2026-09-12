@@ -104,14 +104,32 @@ Do not duplicate an existing skill from this list:\n{}",
 
 /// Whether the post-turn reflection should run at all. Mirrors the old inline
 /// gate: needs some signal of real work, and never runs in Plan mode.
+///
+/// Sub-agents are excluded (reported live 2026-09-12: a swarm member wrote
+/// `auditable-readout-pilot` into the user's global library on its own). Three
+/// reasons, in order of weight:
+///
+/// * **Cost.** Each reflection is a full model call of its own. It ran at the
+///   end of EVERY member turn, so a five-member swarm paid five invisible
+///   calls per round on top of the work itself.
+/// * **Partial view.** A member only ever sees its delegated fragment, never
+///   the user's actual request — so it distils from the wrong context.
+/// * **Nobody reads it.** The notice lands in the member's own transcript, a
+///   pane the user may never open, and in auto mode the skill is already
+///   written by then.
+///
+/// The coordinator still reflects, and it sees every member's result, so
+/// genuinely reusable work is not lost — it is distilled once, by the agent
+/// that knows what was asked.
 pub(super) fn skill_reflection_should_run(
     used_skills: bool,
     oracle_used: bool,
     toolcall_signature_count: usize,
     mode: &PermissionMode,
+    is_subagent: bool,
 ) -> bool {
     let did_work = used_skills || oracle_used || toolcall_signature_count >= 2;
-    did_work && *mode != PermissionMode::Plan
+    did_work && *mode != PermissionMode::Plan && !is_subagent
 }
 
 pub(super) fn skill_proposal_notice(name: &str, desc: &str) -> String {
@@ -461,28 +479,56 @@ mod tests {
             false,
             false,
             1,
-            &PermissionMode::default()
+            &PermissionMode::default(),
+            false
         ));
         // plan mode never reflects
         assert!(!skill_reflection_should_run(
             true,
             false,
             5,
-            &PermissionMode::Plan
+            &PermissionMode::Plan,
+            false
         ));
         // oracle used → reflect
         assert!(skill_reflection_should_run(
             false,
             true,
             0,
-            &PermissionMode::default()
+            &PermissionMode::default(),
+            false
         ));
         // >=2 tool signatures → reflect
         assert!(skill_reflection_should_run(
             false,
             false,
             2,
-            &PermissionMode::default()
+            &PermissionMode::default(),
+            false
+        ));
+    }
+
+    // Reported live 2026-09-12: a swarm member authored and (in auto mode)
+    // SAVED `auditable-readout-pilot` into the global skill library by itself.
+    // Every member reflecting at the end of every turn also meant one extra
+    // model call per member per round, paid invisibly.
+    #[test]
+    fn a_sub_agent_never_reflects_however_much_work_it_did() {
+        // Same inputs that make a coordinator reflect...
+        assert!(skill_reflection_should_run(
+            true,
+            true,
+            9,
+            &PermissionMode::BypassPermissions,
+            false
+        ));
+        // ...produce nothing at all for a member.
+        assert!(!skill_reflection_should_run(
+            true,
+            true,
+            9,
+            &PermissionMode::BypassPermissions,
+            true
         ));
     }
 }

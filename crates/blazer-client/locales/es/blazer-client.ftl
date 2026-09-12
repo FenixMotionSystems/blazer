@@ -21,6 +21,8 @@ status-ready = Listo
 status-connected = Conectado
 status-generating = Generando…
 status-reasoning = Razonando…
+status-subagent-done = Subagente terminado
+status-subagent-failed = Subagente caído
 status-error = Error
 status-offline = Modo offline activo
 # P11 — anuncio temprano del nombre de la tool: el modelo está

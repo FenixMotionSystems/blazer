@@ -659,6 +659,50 @@ mod tests {
         assert_eq!(hub.pending_for_session(&target).unwrap(), 2);
     }
 
+    // Reported live 2026-09-12. The coordinator hung on a swarm_message, the
+    // user pressed Esc expecting member messages to wake it back up, and from
+    // then on NOTHING reached it: members sent at 20:56 and 20:58, the
+    // coordinator sat idle at 20:59.
+    //
+    // Esc had its own hand-written copy of the turn teardown that cleared every
+    // field except `is_agent_running`. The wake path reads that flag as "busy",
+    // so every arriving message parked in `mailbox_wake_pending`, whose only
+    // drains are this session's own turn events — and a cancelled turn emits
+    // none. Permanently deaf.
+    #[tokio::test]
+    async fn a_cancelled_coordinator_still_wakes_for_its_members() {
+        let root = TempDir::new().unwrap();
+        let hub = blazer_core::MailboxHub::for_root(root.path()).unwrap();
+        let target = AgentSessionId::new();
+        let mut app = App::default();
+        app.sessions.clear();
+        let mut state = state_with_canonical_id("coordinator", &target);
+        state.is_agent_running = true; // mid-turn, hung on a swarm_message
+        app.sessions.insert("coordinator".into(), state);
+        app.active_session_id = Some("coordinator".into());
+        app.attach_mailbox_hub(hub.clone());
+
+        // The user presses Esc.
+        app.abandon_active_turn();
+        assert!(
+            !app.sessions["coordinator"].is_agent_running,
+            "cancelling must leave the session idle, not merely look idle"
+        );
+
+        // A member reports in afterwards.
+        let mut subscription = hub.subscribe();
+        hub.send_event(&event_to(&target, 1)).unwrap();
+        while let Some(signal) = subscription.try_next() {
+            app.handle_mailbox_signal(signal);
+        }
+        app.process_next_targeted_wake().await;
+
+        assert!(
+            !app.sessions["coordinator"].mailbox_wake_pending,
+            "the message must reach the coordinator, not park forever"
+        );
+    }
+
     #[test]
     fn attaching_after_restart_schedules_known_pending_mail() {
         let root = TempDir::new().unwrap();

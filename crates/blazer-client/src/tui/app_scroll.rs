@@ -94,13 +94,22 @@ impl App {
     /// counts as bottom; before the first render there's nothing to preserve,
     /// so that also counts as bottom.
     pub(crate) fn is_scrolled_to_bottom(&self) -> bool {
-        let Some(offset) = self.active_session().map(|s| s.scroll_offset) else {
+        let Some(session) = self.active_session() else {
             return true;
         };
-        match &self.scroll_area {
-            Some(area) => offset >= area.max_scroll,
-            None => true,
+        // The session's OWN last max, never `self.scroll_area`: that field
+        // holds whatever chat rendered last, and the swarm grid leaves it
+        // pointing at a sub-agent panel. `pin_session_to_bottom_unless_reading`
+        // only consults this for the session being viewed — which is the
+        // coordinator, even while the grid is on screen — so the coordinator
+        // was the ONE session compared against a stranger's line count. It
+        // read "the user has scrolled up", refused to pin, and froze for good
+        // while every sub-agent kept following (reported live 2026-09-12:
+        // "no va pero solo en el padre, los otros sí").
+        if session.last_max_scroll == 0 {
+            return true; // nothing rendered yet, or nothing to scroll
         }
+        session.scroll_offset >= session.last_max_scroll
     }
 
     /// Pin a session's transcript to the bottom UNLESS it's the session the
@@ -415,6 +424,7 @@ mod reading_position_tests {
         });
         if let Some(s) = app.active_session_mut() {
             s.scroll_offset = 100; // reading somewhere in the middle
+            s.last_max_scroll = 476;
         }
         app
     }
@@ -427,8 +437,43 @@ mod reading_position_tests {
             s.scroll_offset = 476;
         }
         assert!(app.is_scrolled_to_bottom(), "offset == max_scroll is bottom");
-        app.scroll_area = None;
+        if let Some(s) = app.active_session_mut() {
+            s.last_max_scroll = 0;
+        }
         assert!(app.is_scrolled_to_bottom(), "no rendered frame counts as bottom");
+    }
+
+    // Reported live 2026-09-12: with the swarm grid open, the coordinator
+    // stopped following its own transcript and stayed frozen on an old
+    // message, while every sub-agent kept up. `is_scrolled_to_bottom` read the
+    // app-global `scroll_area`, which the grid leaves holding the LAST panel
+    // drawn. The coordinator is the only session that reaches that check
+    // (sub-agents aren't "being viewed", so they pin unconditionally), so it
+    // was the only one judged against a stranger's line count.
+    #[test]
+    fn the_coordinator_still_follows_after_the_grid_left_a_panel_in_scroll_area() {
+        let mut app = scrolled_up_app();
+        let active = app.active_session_id.clone().unwrap();
+        // Coordinator sits exactly at its own bottom.
+        if let Some(s) = app.active_session_mut() {
+            s.scroll_offset = 476;
+            s.last_max_scroll = 476;
+        }
+        // A sub-agent panel rendered last: taller transcript, bigger max.
+        app.scroll_area = Some(ScrollArea {
+            area: Rect::new(0, 0, 40, 10),
+            total_lines: 4000,
+            visible_height: 10,
+            max_scroll: 3990,
+        });
+
+        app.pin_session_to_bottom_unless_reading(&active);
+
+        assert_eq!(
+            app.active_session().unwrap().scroll_offset,
+            usize::MAX,
+            "the coordinator was at ITS bottom, so the event must pin it"
+        );
     }
 
     // The 2026-07-05 live finding: swarm/tool events forced scroll_offset=MAX
