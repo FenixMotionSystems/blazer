@@ -813,11 +813,21 @@ impl App {
                                 }
                             }
                         }) {
-                            Ok(path) => format!(
-                                "Provider activo: {}  —  guardado en {}",
-                                provider_name.trim(),
-                                path
-                            ),
+                            Ok(path) => {
+                                // Ask the new provider what its models hold,
+                                // now, while the user is here and expecting a
+                                // moment's work. Leaving it until they happen
+                                // to open `/model` means the context reads as
+                                // unknown in between, and "abre el selector una
+                                // vez" is not something anyone should have to
+                                // know.
+                                self.refresh_declared_contexts();
+                                format!(
+                                    "Provider activo: {}  —  guardado en {}",
+                                    provider_name.trim(),
+                                    path
+                                )
+                            }
                             Err(error) => format!("No se pudo guardar el provider: {}", error),
                         }
                     }

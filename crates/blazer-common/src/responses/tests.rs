@@ -490,7 +490,39 @@ async fn several_summary_entries_become_separate_thinking_blocks() {
         }
     }
 
-    assert_eq!(text, "<think>Primero.</think><think>Después.</think>");
+    // One block, entries separated by a blank line. A tag pair per entry ran
+    // `**A**` and `**B**` together into `**A****B**`, which markdown reads as a
+    // single unterminated run — seen live on 2026-09-12.
+    assert_eq!(text, "<think>Primero.\n\nDespués.</think>");
+}
+
+#[tokio::test]
+async fn a_summary_arriving_after_the_answer_is_dropped_not_printed() {
+    // A turn with tool calls reasons AGAIN once the answer has begun. A
+    // `<think>` opened at that point reaches a renderer whose thinking block is
+    // already closed, so the tags land in the reply as literal text — which is
+    // exactly what Javiju saw. Losing a late summary beats printing markup into
+    // the answer.
+    const ITEM_SSE: &str = concat!(
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Voy a revisar el plan.\"}\n\n",
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_2\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"Corrigiendo la llamada\"}]}}\n\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n",
+    );
+    let (base, _server) = spawn_sse_server(ITEM_SSE).await;
+    let mut input = chat_input();
+    input.reasoning_effort = Some("high".into());
+    let client = OpenAiResponsesClient::new(config(&base));
+
+    let mut rx = client.stream_completion(input, CancellationToken::new());
+    let mut text = String::new();
+    while let Some(event) = rx.recv().await {
+        if let StreamEvent::Token { content } = event {
+            text.push_str(&content);
+        }
+    }
+
+    assert!(!text.contains("<think>"), "no stray markup: {text:?}");
+    assert_eq!(text, "Voy a revisar el plan.");
 }
 
 #[tokio::test]

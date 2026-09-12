@@ -34,6 +34,46 @@ impl App {
             .collect()
     }
 
+    /// Write down the context sizes an endpoint declared, filling gaps only.
+    ///
+    /// A value the user set with `/context` is their decision and outranks
+    /// this; only models we know nothing about get one.
+    pub(super) fn record_declared_contexts(contexts: &std::collections::BTreeMap<String, u32>) {
+        if contexts.is_empty() {
+            return;
+        }
+        let known = Self::current_client_connection()
+            .map(|connection| connection.model_context_sizes)
+            .unwrap_or_default();
+        for (model, window) in contexts {
+            if known.contains_key(model) {
+                continue;
+            }
+            let _ = Self::set_direct_model_context(model, Some(*window));
+        }
+    }
+
+    /// Ask the active provider what contexts its models have, and write them
+    /// down.
+    ///
+    /// Called when switching TO a provider, not only when browsing its models:
+    /// otherwise the context stays unknown until the user happens to open the
+    /// picker, and "abre `/model` una vez" is not something anybody should
+    /// have to know. Best-effort — a provider that cannot be reached, or one
+    /// that declares nothing, simply leaves the gap it already had.
+    pub(super) fn refresh_declared_contexts(&mut self) {
+        let Ok(config) = Self::active_provider_config() else {
+            return;
+        };
+        let fetched = tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current()
+                .block_on(fetch_openai_compat_models_with_context(&config))
+        });
+        if let Ok((_, contexts)) = fetched {
+            Self::record_declared_contexts(&contexts);
+        }
+    }
+
     pub(super) fn open_model_picker_modal(
         &mut self,
         title: impl Into<String>,
@@ -179,19 +219,7 @@ impl App {
                         .block_on(fetch_openai_compat_models_with_context(&provider_config))
                 }) {
                     Ok((models, contexts)) => {
-                        // Record what the endpoint declared, so picking a model
-                        // does not then ask for a number the provider already
-                        // gave us. Only fills gaps: a value the user set with
-                        // `/context` is their decision and outranks this.
-                        let known = Self::current_client_connection()
-                            .map(|connection| connection.model_context_sizes)
-                            .unwrap_or_default();
-                        for (model, window) in &contexts {
-                            if known.contains_key(model) {
-                                continue;
-                            }
-                            let _ = Self::set_direct_model_context(model, Some(*window));
-                        }
+                        Self::record_declared_contexts(&contexts);
                         self.open_model_picker_modal(
                             i18n::t_simple(&self.lang, "model-picker-direct-title").to_string(),
                             provider_config.base_url.clone(),

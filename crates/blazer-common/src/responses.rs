@@ -548,11 +548,34 @@ impl LlmProvider for OpenAiResponsesClient {
                                             // reason in separate passes, and
                                             // running them together would read
                                             // as one confused thought.
-                                            if !emitted_reasoning {
-                                                for text in summary_texts(item) {
+                                            // `!emitted_text` is the other half,
+                                            // and it is not an optimisation.
+                                            // A turn with tool calls reasons
+                                            // AGAIN after the answer has begun,
+                                            // and a `<think>` opened at that
+                                            // point reaches a renderer whose
+                                            // thinking block is already closed
+                                            // — so the tags land in the reply
+                                            // as literal text. Losing a late
+                                            // summary beats printing markup
+                                            // into the answer.
+                                            if !emitted_reasoning && !emitted_text {
+                                                let summaries = summary_texts(item);
+                                                if !summaries.is_empty() {
+                                                    // One block, entries
+                                                    // separated by a blank
+                                                    // line. Emitting a tag pair
+                                                    // per entry ran `**A**` and
+                                                    // `**B**` together into
+                                                    // `**A****B**`, which
+                                                    // markdown reads as one
+                                                    // unterminated run.
                                                     let _ = tx
                                                         .send(StreamEvent::Token {
-                                                            content: format!("<think>{text}</think>"),
+                                                            content: format!(
+                                                                "<think>{}</think>",
+                                                                summaries.join("\n\n")
+                                                            ),
                                                         })
                                                         .await;
                                                 }

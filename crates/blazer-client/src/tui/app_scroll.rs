@@ -187,10 +187,20 @@ impl App {
     /// step (typically ±3) for wheel ticks.
     pub(crate) fn wheel_scroll_under_cursor(&mut self, col: u16, row: u16, delta: isize) {
         if self.modal.is_some() {
-            // Pickers keep their own mouse handling; the run loop
-            // already routes their selection. We just smooth-scroll
-            // the chat if no picker took it.
-            self.smooth_scroll_lines(delta);
+            // Whatever the modal is, the wheel scrolls IT — the same route the
+            // arrows take, which already knows how each one moves: pickers
+            // shift their selection, everything else its `modal_scroll`.
+            //
+            // This used to smooth-scroll the chat instead, on the assumption
+            // that pickers handle their own mouse. They do; a tool-result modal
+            // does not, so the wheel over a 306-line file moved the transcript
+            // hidden BEHIND it, while the modal's own footer promised
+            // "Scroll: ↑↓ o rueda".
+            if delta < 0 {
+                self.scroll_up_by((-delta) as usize);
+            } else {
+                self.scroll_down_by(delta as usize);
+            }
             return;
         }
         // (b) swarm panel under the cursor?
