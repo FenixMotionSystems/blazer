@@ -189,7 +189,7 @@ pub async fn execute_bash_with_log_and_notify(
     // explicitly so it doesn't become an orphan process, and remember that it
     // timed out — otherwise a killed command is indistinguishable from one that
     // finished, and the model reads the partial log as if the command completed.
-    let timed_out = match spawn_shell_child(&shell_cmd, args.cwd.as_deref()) {
+    let timed_out = match spawn_shell_child(&shell_cmd, args.cwd.as_deref(), &log_path) {
         Ok(mut child) => {
             match tokio::time::timeout(
                 tokio::time::Duration::from_secs(timeout_seconds),
@@ -299,9 +299,27 @@ fn shell_escape(s: &str) -> String {
 
 /// Spawns a shell child process for the given command string without waiting.
 /// Returns the `Child` handle so the caller can wait on it (and kill it if needed).
+///
+/// `log_path` receives the SHELL'S OWN stdio, which is not the same thing as
+/// the command's output. Callers wrap the model's command as
+/// `( cmd ) > log 2>&1`, but that redirection only exists once bash has parsed
+/// the line. A syntax error or a heredoc warning is emitted *during* parsing,
+/// on the shell's own stderr — which tokio inherits by default. Two things
+/// followed from that (both seen live 2026-09-12):
+///
+/// * the text was painted straight onto the terminal, over the TUI, tearing
+///   the swarm grid apart without killing a single agent, and
+/// * it never reached the log, so the model re-ran the same broken heredoc
+///   blind to the reason.
+///
+/// Pointing the shell's fds at the log file fixes both at once: the diagnostic
+/// is captured where the model will read it, and nothing touches the terminal.
+/// stdin is /dev/null — an inherited stdin would have the child competing with
+/// the TUI for the user's keystrokes.
 fn spawn_shell_child(
     cmd: &str,
     cwd: Option<&std::path::Path>,
+    log_path: &std::path::Path,
 ) -> anyhow::Result<tokio::process::Child> {
     let mut command = match ShellKind::detect() {
         ShellKind::Bash => {
@@ -330,6 +348,21 @@ fn spawn_shell_child(
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
+
+    if let Some(parent) = log_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)?;
+    // One handle per fd: a File can only be consumed once by Stdio.
+    let log_err = log.try_clone()?;
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::from(log))
+        .stderr(std::process::Stdio::from(log_err));
+
     Ok(command.spawn()?)
 }
 
@@ -371,7 +404,7 @@ async fn spawn_background_task(
             command, log_path_str
         ),
     };
-    let mut child = spawn_shell_child(&shell_cmd, cwd)?;
+    let mut child = spawn_shell_child(&shell_cmd, cwd, &log_path)?;
 
     let pid = child.id();
     let task = crate::tools::task_registry::BackgroundTask {
@@ -718,6 +751,39 @@ mod tests {
         assert!(!old_nested.exists(), "and so does one a level down");
         assert!(fresh_nested.exists(), "a recent file stays, wherever it is");
         assert!(nested.is_dir(), "the directory itself is never removed");
+    }
+
+    // Reported live 2026-09-12: an unterminated heredoc made bash print
+    // "aviso: el documento-aquí ... está delimitado por fin-de-fichero" and a
+    // syntax error straight onto the terminal, shredding the swarm grid. The
+    // shell emits those while PARSING, before `( cmd ) > log 2>&1` exists, so
+    // they rode the inherited stderr to the screen and never reached the log.
+    // Both halves matter: nothing may touch the terminal, and the model has to
+    // be able to read why its command failed.
+    #[tokio::test]
+    async fn a_shell_syntax_error_lands_in_the_log_instead_of_the_terminal() {
+        if !matches!(ShellKind::detect(), ShellKind::Bash) {
+            return; // the diagnostic wording is bash's own
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("run.log");
+
+        // An unterminated heredoc: bash cannot parse it, so it never runs and
+        // never applies any redirection written inside the command.
+        let child = spawn_shell_child(
+            "( cat <<'PY'\nno terminator here\n ) > /dev/null 2>&1",
+            None,
+            &log_path,
+        );
+        let mut child = child.expect("the shell must spawn");
+        let _ = child.wait().await;
+
+        let logged = std::fs::read_to_string(&log_path).unwrap_or_default();
+        assert!(
+            logged.contains("bash:"),
+            "the shell's own diagnostic must be captured in the log, \
+             not written to the terminal; log was: {logged:?}"
+        );
     }
 
     #[tokio::test]

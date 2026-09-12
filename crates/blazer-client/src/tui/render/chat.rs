@@ -1332,8 +1332,13 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
     let visible_height = inner.height as usize;
     let max_scroll = total_visual_lines.saturating_sub(visible_height);
 
-    // Compute scroll position locally using immutable reads
-    let prev_max = app.scroll_area.as_ref().map(|s| s.max_scroll);
+    // Compute scroll position locally using immutable reads.
+    // `prev_max` MUST come from this session, not from `app.scroll_area`: that
+    // field holds whatever chat was drawn last, and the swarm grid draws one
+    // per panel per frame. Reading it there compared each panel's offset
+    // against a neighbour's line count, so panels stopped following the
+    // stream and had to be scrolled by hand (reported live 2026-09-12).
+    let prev_max = session.map(|sess| sess.last_max_scroll);
     let current_scroll = session.map_or(0, |sess| sess.scroll_offset);
     let mut final_scroll = current_scroll;
     if let Some(pm) = prev_max {
@@ -1439,6 +1444,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
     // persist the final scroll offset.
     if let Some(s) = app.active_session_mut() {
         s.scroll_offset = final_scroll;
+        s.last_max_scroll = max_scroll;
     }
 
     // Store scroll info for click handling
@@ -1861,6 +1867,107 @@ mod scroll_bottom_tests {
         assert!(
             screen.contains("MARCADOR-FINAL-VISIBLE"),
             "the transcript tail must be visible when pinned to the bottom"
+        );
+    }
+
+    // Reported live 2026-09-12: in the swarm grid the sub-agent panels showed
+    // the START of each chat and never followed the stream — "hay que
+    // scrollear todo el rato". Cause: the follow check read `prev_max` from
+    // the app-global `scroll_area`, so with several chats drawn per frame each
+    // panel was compared against its NEIGHBOUR's line count. A panel drawn
+    // after a longer one saw `current_scroll < prev_max` and froze at the top.
+    //
+    // This drives two real renders in the same frame sequence, the long one
+    // first, and asserts the short one still lands on its own tail.
+    #[test]
+    fn a_panel_follows_its_own_tail_when_another_chat_renders_first() {
+        fn seed(app: &mut App, id: &str, count: usize, marker: &str) {
+            let mut sess = crate::tui::session_state::TuiSessionState::new(id.into());
+            let filler = "palabra-larguisima-imparable ".repeat(6);
+            for i in 0..count {
+                sess.messages.push(ChatMessage {
+                    id: format!("{id}-{i}"),
+                    role: MessageRole::Assistant,
+                    content: filler.clone(),
+                    thinking: None,
+                    tools: vec![],
+                    attachments: vec![],
+                    timestamp: chrono::Utc::now(),
+                    kind: None,
+                });
+            }
+            sess.messages.push(ChatMessage {
+                id: format!("{id}-tail"),
+                role: MessageRole::Assistant,
+                content: marker.into(),
+                thinking: None,
+                tools: vec![],
+                attachments: vec![],
+                timestamp: chrono::Utc::now(),
+                kind: None,
+            });
+            app.sessions.insert(id.into(), sess);
+        }
+
+        let mut app = App::default();
+        // "largo" is much taller than "corto": with the old app-global
+        // `prev_max`, "corto" inherited "largo"'s max_scroll.
+        seed(&mut app, "largo", 40, "COLA-DEL-LARGO");
+        seed(&mut app, "corto", 6, "COLA-DEL-CORTO");
+
+        let theme = Theme::default();
+        let backend = TestBackend::new(64, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        let mut frame = |app: &mut App, terminal: &mut Terminal<TestBackend>| -> String {
+            terminal
+                .draw(|f| {
+                    // Long panel first, exactly like the grid's draw order.
+                    for id in ["largo", "corto"] {
+                        app.active_session_id = Some(id.to_string());
+                        render_chat_area(f, f.area(), app, &theme);
+                    }
+                })
+                .unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|cell| cell.symbol())
+                .collect()
+        };
+
+        // Frame 1 settles both sessions at their own bottom and turns the
+        // pinned sentinel into a CONCRETE offset — which is the state the
+        // follow check actually has to reason about.
+        frame(&mut app, &mut terminal);
+        let settled = app.sessions["corto"].scroll_offset;
+        assert_ne!(
+            settled,
+            usize::MAX,
+            "frame 1 must leave a concrete offset, or this test proves nothing"
+        );
+        assert!(settled > 0, "corto must overflow its viewport");
+
+        // The stream advances: one more chunk arrives in the short panel.
+        let tail = ChatMessage {
+            id: "corto-nuevo".into(),
+            role: MessageRole::Assistant,
+            content: "CHUNK-RECIEN-LLEGADO ".repeat(8),
+            thinking: None,
+            tools: vec![],
+            attachments: vec![],
+            timestamp: chrono::Utc::now(),
+            kind: None,
+        };
+        app.sessions.get_mut("corto").unwrap().messages.push(tail);
+
+        let screen = frame(&mut app, &mut terminal);
+        assert!(
+            screen.contains("CHUNK-RECIEN-LLEGADO"),
+            "the panel drawn after a longer one must follow its own stream; \
+             screen was:\n{screen}"
         );
     }
 

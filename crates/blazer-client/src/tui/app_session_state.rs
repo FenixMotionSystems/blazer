@@ -75,6 +75,17 @@ pub(super) fn slash_command_is_ui_only(command: &str) -> bool {
             // cannot affect it — no reason to queue it behind one.
             | "/skills"
             | "/sk"
+            // Reads counters already in memory and prints them. Reported live
+            // 2026-09-12: asking "how much quota is left" while a swarm ran
+            // sat "En cola" until the whole run ended — exactly when the answer
+            // stops being useful.
+            | "/usage"
+            | "/uso"
+            // Repaint-only: theme and language touch rendering, never the turn.
+            | "/theme"
+            | "/th"
+            | "/lang"
+            | "/language"
     )
 }
 
@@ -1322,6 +1333,19 @@ mod routing_tests {
             "/search", "/s",
         ] {
             assert!(slash_command_is_ui_only(cmd), "{cmd} must be UI-only");
+        }
+    }
+
+    #[test]
+    fn read_only_commands_skip_the_queue_while_busy() {
+        // Reported live 2026-09-12: `/usage` queued behind a swarm run. It only
+        // formats counters already held in memory — waiting for the turn to end
+        // defeats the point of asking mid-run. Theme and language are repaints.
+        for cmd in ["/usage", "/uso", "/theme", "/th", "/lang", "/language"] {
+            assert!(slash_command_is_ui_only(cmd), "{cmd} must be UI-only");
+            // Their arms live in the SYNC handler; flagging them async would
+            // route them to a dispatcher with no arm for them.
+            assert!(!command_needs_async(cmd), "{cmd} must not route to async");
         }
     }
 

@@ -20,6 +20,12 @@ pub struct TuiSessionState {
     pub input_history_index: Option<usize>,
     pub input_draft: String,
     pub scroll_offset: usize,
+    /// `max_scroll` from the last frame that rendered THIS session. The
+    /// follow-the-stream check ("was I at the bottom before the transcript
+    /// grew?") needs the previous total for the same session; reading it from
+    /// the app-global `scroll_area` breaks the moment a frame draws more than
+    /// one chat, which is every frame of the swarm grid.
+    pub last_max_scroll: usize,
     pub show_thinking: bool,
     pub pending_approvals: Vec<PendingApproval>,
     pub pending_user_question: Option<PendingUserQuestion>,
@@ -93,7 +99,13 @@ impl TuiSessionState {
             input_history: vec![],
             input_history_index: None,
             input_draft: String::new(),
-            scroll_offset: 0,
+            // Born pinned to the bottom. An empty transcript has max_scroll 0,
+            // so this is identical to 0 for the main session — but a sub-agent
+            // session is created with its whole prompt already in it, and
+            // starting at row 0 left it showing the prompt forever while the
+            // answer streamed off-screen (reported live 2026-09-12).
+            scroll_offset: usize::MAX,
+            last_max_scroll: 0,
             show_thinking: true,
             pending_approvals: vec![],
             pending_user_question: None,
