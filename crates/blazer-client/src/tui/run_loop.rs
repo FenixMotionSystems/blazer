@@ -1061,7 +1061,18 @@ where
                                         }
                                     }
                                 }
-                                (KeyCode::Delete, KeyModifiers::NONE) => {
+                                // Guarded on the picker being OPEN, which it was
+                                // not. A `match` stops at the first arm that
+                                // fits, and this one fit every bare Delete
+                                // anywhere: when the function declined — which
+                                // is always, with no provider picker on screen
+                                // — the body simply ended, the match was over,
+                                // and the arm below that deletes a character
+                                // was never reached. Delete did nothing in the
+                                // input box at all.
+                                (KeyCode::Delete, KeyModifiers::NONE)
+                                    if matches!(app.modal, Some(AppModal::ProviderPicker(_))) =>
+                                {
                                     if app.disconnect_current_provider_picker_entry().await {
                                         continue;
                                     }
