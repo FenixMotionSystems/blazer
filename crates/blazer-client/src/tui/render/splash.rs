@@ -16,7 +16,7 @@ pub fn render_startup(f: &mut Frame, app: &App, theme: &Theme) {
 
     // Matrix rain background
     f.render_widget(
-        Paragraph::new(matrix_rain_lines(area, app.frame_count, bg)),
+        Paragraph::new(matrix_rain_lines(area, app.anim_frame(), bg)),
         area,
     );
 
@@ -57,7 +57,7 @@ pub fn render_startup(f: &mut Frame, app: &App, theme: &Theme) {
         1,
     );
 
-    let dots = ".".repeat((app.frame_count as usize / 5) % 4);
+    let dots = ".".repeat((app.anim_frame() as usize / 5) % 4);
     f.render_widget(
         Paragraph::new(format!("{}{}", tr!(app, "startup-message"), dots))
             .alignment(Alignment::Center)

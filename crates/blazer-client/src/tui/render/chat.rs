@@ -765,7 +765,14 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
     let messages = session.map(|s| &s.messages).unwrap_or(&empty_messages);
 
     let mut pending_clickables: Vec<PendingClickable> = Vec::new();
-    let frame_count = app.frame_count;
+    // The SAME blink phase the input box uses, on the wall clock.
+    //
+    // These three cursors used to compute their own from `frame_count`, which
+    // counts run-loop iterations rather than time — so they blinked faster
+    // whenever the mouse moved, while the real input cursor two panels away
+    // kept its steady cadence. Two implementations of one effect, one of them
+    // right, and the wrong one visibly disagreeing with it on screen.
+    let cursor_blink_on = app.cursor_blink_on;
     let now = Instant::now();
     let approval_selected = app.approval_selected;
     let deny_input = app.deny_input.clone();
@@ -1071,7 +1078,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                 push_stream_lines(lines, &mut current_y, content);
             }
 
-            let (cursor_char, cursor_style) = if frame_count % 20 < 10 {
+            let (cursor_char, cursor_style) = if cursor_blink_on {
                 ("▌", Style::default().fg(theme.accent))
             } else {
                 ("▌", Style::default().fg(theme.bg))
@@ -1163,7 +1170,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
 
         // Deny-with-reason input box (shown when option 3 is active)
         if let Some(ref di) = deny_input {
-            let cursor_char = if frame_count % 20 < 10 { "█" } else { " " };
+            let cursor_char = if cursor_blink_on { "█" } else { " " };
             let before = &di[..deny_input_cursor];
             let after = &di[deny_input_cursor..];
             let input_display = format!("{}{}{}", before, cursor_char, after);
@@ -1272,7 +1279,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
 
             // Show text input below when freeform option is selected
             if is_freeform_sel {
-                let cursor_ch = if frame_count % 20 < 10 { "█" } else { " " };
+                let cursor_ch = if cursor_blink_on { "█" } else { " " };
                 let fi = &question.freeform_input;
                 let fc = question.freeform_cursor;
                 let before = &fi[..fc];

@@ -49,6 +49,16 @@ where
     let mut last_modal_was_image_preview = false;
     // Persists across iterations: set by events/state changes, cleared after draw.
     let mut needs_redraw = true; // draw on first frame
+    // Hover moved the highlight and nothing else did.
+    //
+    // Kept apart from `needs_redraw` because the two deserve different
+    // urgency. A keystroke has to appear instantly. A hover highlight only has
+    // to keep up with a hand, and it arrives once per terminal CELL the
+    // pointer crosses — so sweeping the mouse over an 80-column window asked
+    // for eighty full redraws as fast as the events landed. On Windows, where
+    // ConPTY makes every redraw expensive (the reason this loop buffers a whole
+    // frame into one write), that is the "always been slow" complaint.
+    let mut hover_dirty = false;
     let (backend_refresh_tx, mut backend_refresh_rx) = tokio::sync::mpsc::unbounded_channel::<
         std::result::Result<ServerBackendStateView, String>,
     >();
@@ -101,7 +111,6 @@ where
             last_modal_was_image_preview = true;
         }
 
-        app.frame_count = app.frame_count.wrapping_add(1);
 
         // Clear expired exit prompt
         if app.exit_prompt_until.map_or(false, |t| Instant::now() >= t) {
@@ -114,7 +123,12 @@ where
                                  // Wait until animation is fully done AND a minimum time has elapsed.
                                  // Hard cap at 3 s so slow machines don't get stuck.
             let elapsed = start_time.elapsed();
-            let anim_done = app.frame_count >= SPLASH_DONE_FRAME;
+            // On the clock, like every other effect. As a run-loop count this
+            // read "50 frames at ~50 ms" in its comment and was nothing of the
+            // sort — it advanced with events, so a splash that happened to
+            // catch some mouse movement reached "done" early. The 1500 ms
+            // floor below hid it, which is why it was never noticed.
+            let anim_done = app.anim_frame() >= SPLASH_DONE_FRAME;
             if elapsed > Duration::from_millis(3000)
                 || (elapsed > Duration::from_millis(1500) && anim_done)
             {
@@ -286,13 +300,20 @@ where
         } else if is_streaming {
             last_draw_time.elapsed() >= Duration::from_millis(100)
         } else {
-            needs_redraw || last_draw_time.elapsed() >= Duration::from_millis(1000)
+            // Hover gets a floor; everything else still draws on demand, so
+            // typing stays instant and only the highlight is coalesced.
+            needs_redraw
+                || (hover_dirty
+                    && last_draw_time.elapsed()
+                        >= Duration::from_millis(animation::ANIM_FRAME_MS))
+                || last_draw_time.elapsed() >= Duration::from_millis(1000)
         };
         if should_draw {
             app.update_context_caches();
             terminal.draw(|f| render::ui(f, &mut app))?;
             last_draw_time = Instant::now();
             needs_redraw = false;
+            hover_dirty = false;
         }
 
         if app.pending_selection_copy {
@@ -2265,10 +2286,15 @@ where
                                 if app.modal.is_some()
                                     && app.handle_modal_hover(mouse.column, mouse.row)
                                 {
-                                    needs_redraw = true;
+                                    hover_dirty = true;
                                 }
                                 if target_changed {
-                                    needs_redraw = true;
+                                    // `hover_dirty`, not `needs_redraw`: this
+                                    // fires once per cell the pointer crosses,
+                                    // and asking for an immediate full redraw
+                                    // each time is what made the interface
+                                    // crawl under the mouse on Windows.
+                                    hover_dirty = true;
                                 }
                             }
                             MouseEventKind::Up(crossterm::event::MouseButton::Left) => {

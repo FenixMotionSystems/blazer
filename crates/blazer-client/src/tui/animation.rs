@@ -193,6 +193,27 @@ impl App {
     /// redraws at ~25 fps; when false it keeps the power-saving idle pacing
     /// (event-driven + 1 Hz clock tick). Mirrors the splash precedent, which
     /// forces redraws while `!startup_complete`.
+    /// A frame number derived from the clock, for effects that want to count
+    /// frames rather than do easing math.
+    ///
+    /// `frame_count` is NOT this. It counts iterations of the run loop, and the
+    /// run loop iterates once per event as well as once per timeout — so at
+    /// rest it advances about four times a second and while the mouse is moving
+    /// it advances as fast as the terminal reports movement, which is easily
+    /// twenty times quicker. Anything phrased as `frame_count % n` therefore
+    /// ran at the speed of the user's hand: the splash rain fell faster and the
+    /// cursor blinked faster whenever the pointer crossed the window.
+    ///
+    /// This advances once per `ANIM_FRAME_MS` of real time and nothing else,
+    /// which is what the rest of this module already promised at the top of the
+    /// file.
+    pub(crate) fn anim_frame(&self) -> u64 {
+        (Instant::now()
+            .saturating_duration_since(self.anim_epoch)
+            .as_millis() as u64)
+            / ANIM_FRAME_MS
+    }
+
     pub(crate) fn wants_animation_frame(&self) -> bool {
         if !self.startup_complete {
             return true;
@@ -386,6 +407,57 @@ impl App {
     /// keyboard line scrolls) so the animation never fights them.
     pub(crate) fn cancel_smooth_scroll(&mut self) {
         self.scroll_anim = None;
+    }
+}
+
+#[cfg(test)]
+mod anim_clock_tests {
+    use super::*;
+
+    #[test]
+    fn the_frame_number_comes_from_the_clock_and_not_from_being_asked() {
+        // The whole defect in one assertion: calling this a thousand times in
+        // a row must not advance it, because a run loop spinning on mouse
+        // events is exactly that — a thousand calls in no time at all.
+        let app = App::default();
+
+        let first = app.anim_frame();
+        for _ in 0..1000 {
+            let _ = app.anim_frame();
+        }
+
+        assert_eq!(
+            app.anim_frame(),
+            first,
+            "anim_frame advanced by being read; it must only advance with time"
+        );
+    }
+
+    #[test]
+    fn it_advances_once_real_time_passes() {
+        let mut app = App::default();
+
+        // Move the epoch back instead of sleeping: same arithmetic, no test
+        // that takes a tenth of a second to prove a division.
+        app.anim_epoch = Instant::now() - Duration::from_millis(ANIM_FRAME_MS * 7);
+
+        assert_eq!(app.anim_frame(), 7);
+    }
+
+    #[test]
+    fn the_splash_gate_is_reached_by_waiting_not_by_working() {
+        // SPLASH_DONE_FRAME used to be compared against a run-loop counter, so
+        // a busy splash reached it early. Pin the duration it now means.
+        let mut app = App::default();
+
+        app.anim_epoch = Instant::now() - Duration::from_millis(ANIM_FRAME_MS * SPLASH_DONE_FRAME);
+        assert!(app.anim_frame() >= SPLASH_DONE_FRAME);
+
+        app.anim_epoch = Instant::now() - Duration::from_millis(100);
+        assert!(
+            app.anim_frame() < SPLASH_DONE_FRAME,
+            "a tenth of a second must not finish the splash"
+        );
     }
 }
 

@@ -270,7 +270,11 @@ pub struct App {
     pub(crate) lang: LanguageIdentifier,
 
     // Animation state
-    frame_count: u64,
+    //
+    // There was a `frame_count` here, incremented once per run-loop iteration.
+    // Nothing may reintroduce it: the loop turns once per EVENT as well as once
+    // per timeout, so any effect phrased against it ran at the speed of the
+    // user's mouse. `anim_frame()` is the replacement and it reads the clock.
     /// Wall-clock-driven input cursor blink phase. Toggled by the run loop on a
     /// fixed cadence so the blink is independent of the (event-driven) redraw rate.
     cursor_blink_on: bool,
@@ -551,7 +555,6 @@ impl Default for App {
             available_themes,
             active_theme_name,
             lang: i18n::resolve_lang(),
-            frame_count: 0,
             cursor_blink_on: true,
             anim_epoch: Instant::now(),
             scroll_anim: None,
