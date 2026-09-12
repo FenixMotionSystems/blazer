@@ -130,7 +130,13 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
             .unwrap_or_else(|| tr!(app, "queue-empty").into());
         let queue_line = Line::from(vec![
             Span::styled("⏳ ", Style::default().fg(theme.warning)),
-            Span::styled(tr!(app, "in-queue"), Style::default().fg(theme.warning)),
+            // The space belongs here, not in the locale: Fluent trims trailing
+            // whitespace off a value, so "En cola: " arrived as "En cola:" and
+            // the preview came out welded to the colon.
+            Span::styled(
+                format!("{} ", tr!(app, "in-queue")),
+                Style::default().fg(theme.warning),
+            ),
             Span::styled(preview, Style::default().fg(theme.fg)),
             Span::styled(
                 format!("  {}", tr!(app, "queue-edit-hint")),

@@ -393,21 +393,46 @@ pub(super) fn render_status_bar(f: &mut ratatui::Frame, area: Rect, app: &mut Ap
 /// `fg=theme.bg` so it reads as an actionable tag (think button), with
 /// a single-space gutter between chips. Tokens that already start with
 /// '/' (slash commands) are left un-chipped and rendered dim.
+/// The shortcut legend in the status bar: key bright, label quiet, no card.
+///
+/// It used to draw every token as a filled chip with `fg = theme.bg` — the
+/// BACKGROUND colour as the text colour, on a `bg_alt` card only a shade
+/// lighter. Dark on dark: the legend was there the whole time and could not be
+/// read, which is why nobody noticed the approval hints were untranslated
+/// either.
+///
+/// Same language as a modal's bottom border (`modals::hints::hint_line`): the
+/// key in the accent colour so the eye finds it, the words after it dim. One
+/// legend style in the whole interface instead of two.
 fn chip_spans(text: &str, theme: &Theme) -> Vec<Span<'static>> {
     let mut out: Vec<Span<'static>> = Vec::new();
-    let mut first = true;
-    for token in text.split_whitespace() {
-        if !first {
-            out.push(Span::raw(" "));
+    // Groups are "Enter confirmar", "Esc cancelar" — the first word is the key
+    // and whatever follows describes it.
+    for (group_index, group) in text.split('·').enumerate() {
+        let group = group.trim();
+        if group.is_empty() {
+            continue;
         }
-        first = false;
-        if token.starts_with('/') {
-            out.push(Span::styled(token.to_string(), Style::default().fg(theme.fg_dim)));
-        } else {
+        if group_index > 0 {
             out.push(Span::styled(
-                format!(" {} ", token),
-                Style::default().fg(theme.bg).bg(theme.bg_alt),
+                " · ",
+                Style::default().fg(theme.fg_dim).add_modifier(Modifier::DIM),
             ));
+        }
+        for (token_index, token) in group.split_whitespace().enumerate() {
+            if token_index > 0 {
+                out.push(Span::raw(" "));
+            }
+            let style = if token.starts_with('/') {
+                Style::default().fg(theme.fg_dim)
+            } else if token_index == 0 {
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme.fg_dim)
+            };
+            out.push(Span::styled(token.to_string(), style));
         }
     }
     out
@@ -611,28 +636,48 @@ mod status_chip_tests {
     use super::*;
     use crate::tui::theme::Theme;
 
-    // P5b — shortcut_text gets rendered as chips. Two adjacent tokens
-    // must come out as two separate Spans with backgrounds set (a chip
-    // is `bg = theme.bg_alt, fg = theme.bg`); a leading '/' command
-    // stays as a dim Span.
     #[test]
-    fn chip_spans_split_tokens_and_keep_slash_commands_dim() {
+    fn the_key_is_bright_and_what_it_does_is_quiet() {
         let theme = Theme::default();
-        let spans = chip_spans("^C salir /help /model", &theme);
+        let spans = chip_spans("Enter confirmar", &theme);
 
-        // 4 tokens + 3 single-space gutters between them
-        assert_eq!(spans.len(), 4 + 3, "spans: {spans:?}");
+        assert_eq!(spans[0].content, "Enter");
+        assert_eq!(spans[0].style.fg, Some(theme.accent));
+        assert_eq!(spans[2].content, "confirmar");
+        assert_eq!(spans[2].style.fg, Some(theme.fg_dim));
+    }
 
-        // ^C — first token, becomes a chip with bg=bg_alt
-        let first = &spans[0];
-        assert!(first.content == " ^C ", "first content was {:?}", first.content);
-        assert_eq!(first.style.bg, Some(theme.bg_alt));
-        assert_eq!(first.style.fg, Some(theme.bg));
-        // /help — slash command, dim
-        let help = &spans[3];
-        assert!(help.content == " ", "help[3] should be a gutter, got {:?}", help.content);
-        let help_actual = &spans[4];
-        assert!(help_actual.content == "/help");
-        assert_eq!(help_actual.style.fg, Some(theme.fg_dim));
+    #[test]
+    fn nothing_is_painted_in_the_background_colour() {
+        // The defect, pinned. Every token used to be drawn `fg = theme.bg` on a
+        // `bg_alt` card — dark on dark, unreadable, and invisible to any test
+        // that only counted spans.
+        let theme = Theme::default();
+
+        let spans = chip_spans("↑↓ navegar · Enter confirmar · Esc cancelar", &theme);
+
+        for span in &spans {
+            assert_ne!(
+                span.style.fg,
+                Some(theme.bg),
+                "text painted in the background colour: {span:?}"
+            );
+            assert_eq!(span.style.bg, None, "no card behind the legend: {span:?}");
+        }
+    }
+
+    #[test]
+    fn separators_survive_and_slash_commands_stay_dim() {
+        let theme = Theme::default();
+
+        let rendered: String = chip_spans("↑↓ navegar · Esc cancelar", &theme)
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
+        assert_eq!(rendered, "↑↓ navegar · Esc cancelar");
+
+        let help = chip_spans("/help", &theme);
+        assert_eq!(help[0].content, "/help");
+        assert_eq!(help[0].style.fg, Some(theme.fg_dim));
     }
 }

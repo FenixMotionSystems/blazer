@@ -1040,6 +1040,20 @@ where
                                                     s.streaming_response = None;
                                                     s.pending_approvals.clear();
                                                     s.suppress_next_empty_stream_warning = true;
+                                                    // The flag the send gate actually reads.
+                                                    //
+                                                    // Everything else about the turn was torn
+                                                    // down here and this one was left standing,
+                                                    // so `active_input_should_wait()` kept
+                                                    // answering "busy": the rejection was popped
+                                                    // off the queue, handed to `handle_submit`,
+                                                    // and pushed straight back on. It rode that
+                                                    // loop forever while the status bar said
+                                                    // Ready and the message sat in the box
+                                                    // reading "En cola" — which is exactly what
+                                                    // the system line above promises will NOT
+                                                    // happen.
+                                                    s.is_agent_running = false;
                                                 }
                                                 app.status = AppStatus::Ready;
                                                 app.push_system_message(tr!(app, "tool-rejected-stop"));
