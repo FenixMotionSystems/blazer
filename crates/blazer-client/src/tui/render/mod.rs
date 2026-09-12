@@ -196,8 +196,9 @@ fn render_swarm_spawn_approval_modal(
     use ratatui::{
         style::{Modifier, Style},
         text::{Line, Span},
-        widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap},
+        widgets::{Clear, Paragraph, Wrap},
     };
+    use crate::tui::modals::hints;
 
     let m = match &app.modal {
         Some(AppModal::SwarmSpawnApproval(m)) => m,
@@ -238,10 +239,32 @@ fn render_swarm_spawn_approval_modal(
             } else {
                 ratatui::style::Style::default()
             };
-            lines.push(Line::from(Span::styled(
-                format!(" {cursor} {checkbox} [{}]", spec.agent_type),
-                head_style,
-            )));
+            // Coloured the way the other pickers colour a row, instead of one
+            // undifferentiated white line: the cursor and the tick in the
+            // accent, the agent's role in the primary, so the eye finds where
+            // it is and what each entry is without reading the words.
+            let marker_style = if i == m.cursor {
+                Style::default()
+                    .fg(theme.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(theme.fg_dim)
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {cursor} "), marker_style),
+                Span::styled(
+                    format!("{checkbox} "),
+                    Style::default().fg(if m.selected.get(i).copied().unwrap_or(false) {
+                        theme.success
+                    } else {
+                        theme.fg_dim
+                    }),
+                ),
+                Span::styled(
+                    spec.agent_type.clone(),
+                    head_style.fg(theme.primary).add_modifier(Modifier::BOLD),
+                ),
+            ]));
             let mut detail = format!("      {}", spec.objective);
             if !spec.workspace.is_empty() {
                 detail.push_str(&format!("  ({})", spec.workspace));
@@ -251,13 +274,8 @@ fn render_swarm_spawn_approval_modal(
                 ratatui::style::Style::default().add_modifier(Modifier::DIM),
             )));
         }
-        lines.push(Line::from(Span::raw("")));
-        lines.push(Line::from(Span::styled(
-            " [↑/↓] Move   [Space] Toggle   [Enter] Approve selected   [Esc] Reject all",
-            ratatui::style::Style::default()
-                .fg(theme.accent)
-                .add_modifier(Modifier::DIM),
-        )));
+        // No legend line here any more — it rides the bottom border, where a
+        // long list cannot scroll it out of sight.
         lines
     } else {
         // Single-member view: the legacy compact card (Enter approves, Esc rejects).
@@ -292,16 +310,29 @@ fn render_swarm_spawn_approval_modal(
 
     app.modal_rendered_area = Some(area);
 
-    let block = Block::default()
-        .title(title)
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        // The interior is painted in the theme's own background. Without this
-        // the cleared cells keep the terminal's default, which on most themes
-        // is a different shade from the chat behind it — the panel read as a
-        // lighter grey card floating over a black transcript.
-        .style(Style::default().bg(theme.bg))
-        .border_style(Style::default().fg(theme.accent));
+    // Hints on the bottom border, like every other picker.
+    //
+    // They used to be the LAST line of the content, which works only while the
+    // content fits. Five agents with real objectives scroll for pages, so the
+    // legend was pushed off the bottom and the modal appeared to have none at
+    // all — the one modal you reach without knowing how you got there.
+    //
+    // `picker_block` also paints no background, which is the right answer here:
+    // nothing else in the interface paints one either, so the chat behind shows
+    // the terminal's own. Setting `theme.bg` on this block is what made the
+    // panel a lighter card floating over a darker transcript — that comment
+    // claimed to be fixing the mismatch and was causing it.
+    let block = hints::picker_block(
+        title.trim(),
+        &[
+            ("↑↓", "mover"),
+            ("Espacio", "marcar"),
+            ("Enter", "aprobar"),
+            ("Esc", "rechazar"),
+        ],
+        area.width,
+        theme,
+    );
     f.render_widget(Clear, area);
     f.render_widget(block.clone(), area);
 
@@ -449,6 +480,20 @@ mod swarm_spawn_approval_render_tests {
             .map(|cell| cell.symbol())
             .collect();
         (screen, area, buffer_width)
+    }
+
+    #[test]
+    fn the_legend_survives_a_list_too_long_to_fit() {
+        // It used to be the LAST line of the content, so five agents with real
+        // objectives pushed it off the bottom and the modal looked as though it
+        // had no shortcuts at all. On the border it cannot be scrolled away.
+        // `render_with_size` builds six long specs on purpose.
+        let (screen, _area, _buf_w) = render_with_size(120, 30);
+
+        assert!(
+            screen.contains("mover") && screen.contains("Esc"),
+            "the legend is not on screen with a list that overflows"
+        );
     }
 
     #[test]
