@@ -21,8 +21,11 @@ use ratatui::{backend::CrosstermBackend, Terminal};
 use std::io::{self, BufWriter};
 use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
+mod cli;
+mod doctor;
 mod logrotate;
 mod tui;
+mod update;
 mod workspace;
 
 #[cfg(feature = "demo")]
@@ -75,6 +78,33 @@ mod tests {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // What this process is gets decided BEFORE anything touches the terminal
+    // or the disk. `blazer --version` used to rotate the log, sweep the temp
+    // directory, refresh the model catalog and enter the alternate screen on
+    // its way to printing one line — and with no TTY attached it never got
+    // that far, failing with ENXIO instead. Everything below this block is the
+    // interactive path and only the interactive path.
+    let argv: Vec<String> = std::env::args().skip(1).collect();
+    match cli::parse(&argv) {
+        Ok(cli::Cli::Tui) => {}
+        Ok(cli::Cli::Version) => {
+            print!("{}", cli::version_text());
+            return Ok(());
+        }
+        Ok(cli::Cli::Help) => {
+            print!("{}", cli::help_text());
+            return Ok(());
+        }
+        Ok(cli::Cli::Update { check_only }) => return update::run_cli(check_only).await,
+        Ok(cli::Cli::Doctor) => return doctor::run().await,
+        Err(error) => {
+            eprint!("{}", cli::error_text(&error));
+            // 2, not 1: by convention a usage error is distinct from a command
+            // that ran and failed, and wrapper scripts do tell them apart.
+            std::process::exit(2);
+        }
+    }
+
     // File logger — writes to ~/.blazer/tui.log so the TUI screen isn't polluted.
     // Enable with: RUST_LOG=debug cargo run -p blazer-client
     // Tail live:   tail -f ~/.blazer/tui.log

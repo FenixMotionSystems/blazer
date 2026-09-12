@@ -1,0 +1,288 @@
+//! `blazer doctor` — the facts a bug report needs, gathered for you.
+//!
+//! Added alongside `version` rather than after it, because the two are asked
+//! for together: "what version are you on and how is it set up" is one
+//! question wearing two hats, and the second half is the half people get wrong
+//! when they answer by hand.
+//!
+//! NOTHING here prints a secret. Credentials are reported as present or
+//! absent and counted by provider name; the values never leave the file. A
+//! diagnostic people are expected to paste into a public issue has to be safe
+//! to paste into a public issue.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+
+use crate::cli::Paint;
+
+/// One line of the report.
+struct Check {
+    label: String,
+    value: String,
+    state: State,
+}
+
+enum State {
+    Good,
+    Warn,
+    Plain,
+}
+
+impl Check {
+    fn good(label: &str, value: impl Into<String>) -> Self {
+        Self {
+            label: label.to_string(),
+            value: value.into(),
+            state: State::Good,
+        }
+    }
+
+    fn warn(label: &str, value: impl Into<String>) -> Self {
+        Self {
+            label: label.to_string(),
+            value: value.into(),
+            state: State::Warn,
+        }
+    }
+
+    fn plain(label: &str, value: impl Into<String>) -> Self {
+        Self {
+            label: label.to_string(),
+            value: value.into(),
+            state: State::Plain,
+        }
+    }
+
+    fn render(&self, paint: &Paint) -> String {
+        let mark = match self.state {
+            State::Good => paint.good("✓"),
+            State::Warn => paint.warn("!"),
+            State::Plain => paint.dim("·"),
+        };
+        format!("{} {:<14} {}", mark, paint.dim(&self.label), self.value)
+    }
+}
+
+fn home() -> Option<PathBuf> {
+    dirs::home_dir()
+}
+
+fn blazer_dir() -> Option<PathBuf> {
+    home().map(|home| home.join(".blazer"))
+}
+
+/// How many providers have a stored credential, without reading any of them.
+///
+/// The file is a map of namespace → provider → secret. We count the leaves and
+/// name the providers, which is enough to answer "did my key get saved?" and
+/// says nothing that would be dangerous in a screenshot.
+fn credential_summary(path: &Path) -> Check {
+    if !path.exists() {
+        return Check::plain("credenciales", "ninguna guardada todavía");
+    }
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Check::warn("credenciales", format!("{} no se puede leer", path.display()));
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Check::warn("credenciales", "el fichero existe pero no es JSON válido");
+    };
+
+    let mut providers: Vec<String> = Vec::new();
+    if let Some(namespaces) = parsed.as_object() {
+        for namespace in namespaces.values() {
+            if let Some(entries) = namespace.as_object() {
+                for name in entries.keys() {
+                    if !providers.contains(name) {
+                        providers.push(name.clone());
+                    }
+                }
+            }
+        }
+    }
+    providers.sort();
+
+    if providers.is_empty() {
+        Check::plain("credenciales", "el fichero existe pero está vacío")
+    } else {
+        Check::good(
+            "credenciales",
+            format!("{} — {}", providers.len(), providers.join(", ")),
+        )
+    }
+}
+
+fn log_summary(path: &Path) -> Check {
+    match std::fs::metadata(path) {
+        Ok(meta) => {
+            let megabytes = meta.len() as f64 / (1024.0 * 1024.0);
+            let value = format!("{} ({megabytes:.1} MB)", path.display());
+            if megabytes > 50.0 {
+                Check::warn("registro", value)
+            } else {
+                Check::plain("registro", value)
+            }
+        }
+        Err(_) => Check::plain("registro", "todavía no se ha escrito nada"),
+    }
+}
+
+fn workspace_summary(dir: &Path) -> Check {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Check::plain("workspaces", "ninguno todavía");
+    };
+    let count = entries.filter_map(Result::ok).count();
+    Check::plain("workspaces", format!("{count} en {}", dir.display()))
+}
+
+/// Run the report.
+pub async fn run() -> Result<()> {
+    let paint = Paint::new();
+    let mut checks: Vec<Check> = Vec::new();
+
+    checks.push(Check::good("versión", crate::cli::version_number()));
+    if let Some(sha) = option_env!("BLAZER_GIT_SHA") {
+        checks.push(Check::plain("commit", sha));
+    }
+    checks.push(Check::plain(
+        "plataforma",
+        format!("{} {}", std::env::consts::OS, std::env::consts::ARCH),
+    ));
+
+    match std::env::current_exe() {
+        Ok(path) => checks.push(Check::good("binario", path.display().to_string())),
+        Err(error) => checks.push(Check::warn("binario", error.to_string())),
+    }
+
+    match blazer_dir() {
+        Some(dir) if dir.is_dir() => {
+            checks.push(Check::good("carpeta", dir.display().to_string()));
+            checks.push(credential_summary(&dir.join("auth.json")));
+            checks.push(log_summary(&dir.join("tui.log")));
+            checks.push(workspace_summary(&dir.join("workspaces")));
+        }
+        Some(dir) => checks.push(Check::plain(
+            "carpeta",
+            format!("{} — se creará al primer arranque", dir.display()),
+        )),
+        None => checks.push(Check::warn("carpeta", "no encuentro tu directorio personal")),
+    }
+
+    checks.push(Check::plain("terminal", terminal_description()));
+
+    println!();
+    for check in &checks {
+        println!("  {}", check.render(&paint));
+    }
+
+    // The update check goes last and on its own, because it is the only line
+    // that needs the network and the only one that can hang.
+    println!();
+    match crate::update::check(crate::cli::version_number()).await {
+        crate::update::UpdateStatus::UpToDate { .. } => {
+            println!("  {} {:<14} al día", paint.good("✓"), paint.dim("versión"));
+        }
+        crate::update::UpdateStatus::Available(release) => {
+            println!(
+                "  {} {:<14} hay una {} disponible",
+                paint.warn("!"),
+                paint.dim("versión"),
+                release.version
+            );
+        }
+        crate::update::UpdateStatus::Unknown { reason } => {
+            println!("  {} {:<14} {}", paint.dim("·"), paint.dim("versión"), reason);
+        }
+    }
+    println!();
+
+    Ok(())
+}
+
+/// What the terminal says it is.
+///
+/// `TERM` and `COLORTERM` explain most rendering complaints on their own — a
+/// missing `COLORTERM` is why somebody's themes look flat, and it is the first
+/// thing to ask for and the last thing anyone thinks to include.
+fn terminal_description() -> String {
+    let term = std::env::var("TERM").unwrap_or_else(|_| "(sin TERM)".into());
+    match std::env::var("COLORTERM") {
+        Ok(colour) if !colour.is_empty() => format!("{term} · {colour}"),
+        _ => format!("{term} · sin COLORTERM (colores limitados)"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("blazer-doctor-{name}-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn a_missing_credential_file_is_not_an_alarm() {
+        let check = credential_summary(Path::new("/no/existe/auth.json"));
+        assert!(matches!(check.state, State::Plain));
+    }
+
+    #[test]
+    fn credentials_are_counted_and_named_but_never_printed() {
+        let dir = scratch("secrets");
+        let path = dir.join("auth.json");
+        std::fs::write(
+            &path,
+            r#"{"default":{"openai":"sk-SUPERSECRETO","anthropic":"sk-OTRO"}}"#,
+        )
+        .unwrap();
+
+        let check = credential_summary(&path);
+
+        assert!(check.value.contains("openai"), "{}", check.value);
+        assert!(check.value.contains("anthropic"), "{}", check.value);
+        assert!(check.value.starts_with('2'), "{}", check.value);
+        assert!(
+            !check.value.contains("SUPERSECRETO") && !check.value.contains("sk-"),
+            "a doctor report is meant to be pasted in public: {}",
+            check.value
+        );
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_same_provider_in_two_namespaces_is_counted_once() {
+        let dir = scratch("dupes");
+        let path = dir.join("auth.json");
+        std::fs::write(
+            &path,
+            r#"{"a":{"openai":"x"},"b":{"openai":"y","groq":"z"}}"#,
+        )
+        .unwrap();
+
+        let check = credential_summary(&path);
+
+        assert!(check.value.starts_with('2'), "{}", check.value);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_corrupt_credential_file_is_reported_rather_than_ignored() {
+        let dir = scratch("corrupt");
+        let path = dir.join("auth.json");
+        std::fs::write(&path, "{esto no es json").unwrap();
+
+        let check = credential_summary(&path);
+
+        assert!(matches!(check.state, State::Warn));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn the_terminal_line_survives_a_bare_environment() {
+        // Never panics and never returns empty, whatever the environment is:
+        // this line exists for the people whose environment is broken.
+        assert!(!terminal_description().is_empty());
+    }
+}
