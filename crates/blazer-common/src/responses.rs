@@ -87,6 +87,21 @@ fn accepts_temperature(url: &str) -> bool {
     !url.contains("chatgpt.com")
 }
 
+/// Whether this endpoint tolerates `max_output_tokens`.
+///
+/// Same story as `accepts_temperature`, same endpoint, same shape of refusal:
+/// `400 {"detail":"Unsupported parameter: max_output_tokens"}`. The ChatGPT
+/// subscription endpoint is a restricted variant of the Responses API, not the
+/// whole thing — it rejects fields outright instead of ignoring them.
+///
+/// It only surfaced on compaction (reported live 2026-09-14: "Automatic
+/// compaction failed"), because an ordinary turn sends no output cap while
+/// compaction sets an explicit budget. So a session on this provider could
+/// never compact, and would simply grow until it hit the wall.
+fn accepts_max_output_tokens(url: &str) -> bool {
+    !url.contains("chatgpt.com")
+}
+
 /// The summary lines inside a reasoning item, in order.
 ///
 /// Empty for an item that carries none — which is the normal state on
@@ -379,7 +394,9 @@ impl LlmProvider for OpenAiResponsesClient {
                 body["instructions"] = json!(input.system);
             }
             if let Some(max) = max_tokens {
-                body["max_output_tokens"] = json!(max);
+                if accepts_max_output_tokens(&url) {
+                    body["max_output_tokens"] = json!(max);
+                }
             }
             if let Some(tools) = Self::build_tools(&input) {
                 body["tools"] = json!(tools);

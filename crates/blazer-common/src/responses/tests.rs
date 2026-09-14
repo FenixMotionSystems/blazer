@@ -525,6 +525,61 @@ fn every_other_responses_endpoint_still_gets_one() {
 }
 
 #[tokio::test]
+async fn the_chatgpt_subscription_never_receives_a_max_output_tokens() {
+    // Same endpoint, same shape of refusal as temperature:
+    // `400 {"detail":"Unsupported parameter: max_output_tokens"}`.
+    //
+    // It only ever showed up on compaction (reported live 2026-09-14:
+    // "Automatic compaction failed"), because an ordinary turn sends no output
+    // cap while compaction sets an explicit budget. A session on this provider
+    // therefore could NEVER compact — it just grew until it hit the wall.
+    //
+    // This asserts on the BODY WE SEND, not on the predicate: a test that only
+    // checks `accepts_max_output_tokens` passes just as happily when nothing
+    // calls it, which is precisely the wiring that was missing.
+    //
+    // The odd path is the point — the guard matches "chatgpt.com" anywhere in
+    // the URL, so putting it in the path lets a local mock stand in for the
+    // real endpoint and still take the production branch.
+    let (base, server) = spawn_sse_server(
+        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n",
+    )
+    .await;
+    let mut cfg = config(&format!("{base}/chatgpt.com/responses"));
+    cfg.max_tokens = Some(4096);
+    let client = OpenAiResponsesClient::new(cfg);
+
+    let mut rx = client.stream_completion(chat_input(), CancellationToken::new());
+    while rx.recv().await.is_some() {}
+
+    let body: serde_json::Value = serde_json::from_str(&server.await.unwrap()).unwrap();
+    assert!(
+        body.get("max_output_tokens").is_none(),
+        "the ChatGPT subscription refuses this field outright; body was {body}"
+    );
+}
+
+#[tokio::test]
+async fn every_other_responses_endpoint_still_gets_its_output_cap() {
+    let (base, server) = spawn_sse_server(
+        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n",
+    )
+    .await;
+    let mut cfg = config(&base);
+    cfg.max_tokens = Some(4096);
+    let client = OpenAiResponsesClient::new(cfg);
+
+    let mut rx = client.stream_completion(chat_input(), CancellationToken::new());
+    while rx.recv().await.is_some() {}
+
+    let body: serde_json::Value = serde_json::from_str(&server.await.unwrap()).unwrap();
+    assert_eq!(
+        body["max_output_tokens"], 4096,
+        "every real Responses endpoint accepts the cap — it must survive there"
+    );
+}
+
+#[tokio::test]
 async fn a_summary_delivered_whole_is_shown_as_thinking() {
     // Measured against Muse on 2026-09-11: the summary arrives inside the
     // `output_item.done` item, never as `reasoning_summary_text.delta`. The

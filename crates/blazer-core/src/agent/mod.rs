@@ -2779,6 +2779,21 @@ impl Agent {
             .peer_registry(std::sync::Arc::clone(&self.running_subagents))
             .use_builtin_agent(agent_type)
             .resolved_runtime(&runtime)
+            // Same durable runtime as the host, exactly as `spawn_swarm_member`
+            // does it. Without this the child is built with `durable_events:
+            // None`, and EVERY `swarm_message` it sends — to a sibling or to the
+            // coordinator — fails with "durable swarm runtime is unavailable".
+            //
+            // It looked random in use because it depends on WHICH tool created
+            // the agent: members spawned by `swarm_spawn` got a mailbox and
+            // could talk, members spawned by the `sub_agent` tool never could
+            // (reported live 2026-09-14, after a 3-agent audit where both
+            // sibling PING/PONG attempts failed on this exact string).
+            .durable_event_root_opt(
+                self.durable_events
+                    .as_ref()
+                    .map(|(hub, _)| hub.runtime_root()),
+            )
             // The child's permission mode comes from its agent-type definition:
             // read-only types (investigate/plan/explore/review → Plan) get
             // writes/bash HARD-BLOCKED, while execute runs full-access
@@ -3266,6 +3281,17 @@ impl Agent {
             .peer_registry(std::sync::Arc::clone(&self.running_subagents))
             .use_builtin_agent(&agent_type)
             .resolved_runtime(&runtime)
+            // A resumed member is REBUILT, so it needs the durable runtime
+            // handed to it again — the mailbox its predecessor had does not
+            // come back on its own. Without this, resuming an agent silently
+            // downgraded it: it could still be driven and still report back,
+            // but every `swarm_message` it tried died on "durable swarm
+            // runtime is unavailable".
+            .durable_event_root_opt(
+                self.durable_events
+                    .as_ref()
+                    .map(|(hub, _)| hub.runtime_root()),
+            )
             .injection_receiver(inject_rx)
             .host_message_receiver(member_host_rx)
             .native_vision_supported(self.native_vision_supported.unwrap_or(false))
@@ -7284,6 +7310,55 @@ mod swarm_message_to_coordinator_tests {
             member_id,
             _sessions: sessions,
             _runtime: runtime,
+        }
+    }
+
+    /// Both spawn paths must hand the child the host's durable runtime.
+    ///
+    /// This is a SOURCE check, not a behavioural one, and deliberately so: the
+    /// bug was two sibling code paths that had to stay in sync and silently
+    /// didn't. `spawn_swarm_member` (used by `swarm_spawn`) passed the durable
+    /// root; `handle_subagent_call` (the `sub_agent` tool) forgot it, so its
+    /// children were built with `durable_events: None` and every
+    /// `swarm_message` they sent died on "durable swarm runtime is
+    /// unavailable" — sibling OR coordinator. In use it looked random, because
+    /// whether messaging worked depended on which tool had created the agent.
+    ///
+    /// A behavioural test would need a live provider and a full spawn; this
+    /// catches the only way the bug can come back, which is someone adding a
+    /// third spawn path or dropping the line from one of these two.
+    #[test]
+    fn every_spawn_path_gives_the_child_the_durable_runtime() {
+        let source = include_str!("mod.rs");
+        for function in [
+            "async fn spawn_swarm_member",
+            "async fn handle_subagent_call",
+            // A resumed member is REBUILT from scratch, so it is a spawn path
+            // like any other. Missing it meant resuming an agent silently took
+            // its mailbox away — which is why the failure looked like it came
+            // from the resume rather than from birth.
+            "async fn handle_sub_agent_resume",
+        ] {
+            let start = source
+                .find(function)
+                .unwrap_or_else(|| panic!("{function} must exist — did it get renamed?"));
+            // Bounded by where the NEXT method begins, so the window is exactly
+            // this function however long it grows. A fixed byte window silently
+            // stopped short of the builder chain and reported a false failure.
+            let body = &source[start + function.len()..];
+            let end = body
+                .find("\n    async fn ")
+                .into_iter()
+                .chain(body.find("\n    fn "))
+                .min()
+                .unwrap_or(body.len());
+            let window = &body[..end];
+            assert!(
+                window.contains(".durable_event_root_opt("),
+                "{function} must pass the host's durable runtime to the child, \
+                 or its swarm_message calls all fail with \
+                 \"durable swarm runtime is unavailable\""
+            );
         }
     }
 
