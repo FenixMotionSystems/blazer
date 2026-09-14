@@ -1090,11 +1090,26 @@ impl Agent {
     async fn wait_for_tool_approval(
         &mut self,
         tool_id: &str,
+        doom_loop: bool,
     ) -> anyhow::Result<ToolApprovalDecision> {
         // Members carry a host channel for steer/cancel delivery, but nobody
         // answers approvals on it — keep the pre-host no-op (auto-approve,
         // they run bypass anyway) instead of blocking forever.
         if self.is_subagent {
+            // …except when the doom-loop detector fired. Its ONLY remedy is
+            // "force user approval", and for a member that auto-approve makes
+            // it a no-op: the guard notices the loop, asks for a hand, and its
+            // own hand says yes. A member stuck on a failing tool then repeats
+            // it forever (measured live 2026-09-14: the same swarm_message
+            // failure re-reported every few seconds from 13:56 to 13:59, only
+            // stopped by swarm_close).
+            //
+            // Refusing the call is what actually breaks the cycle: the refusal
+            // reaches the model as a tool result, changing the context it is
+            // looping on, and the work it already did survives.
+            if doom_loop {
+                return Ok(ToolApprovalDecision::Rejected);
+            }
             return Ok(ToolApprovalDecision::Approved);
         }
         let Some(mut host_rx) = self.host_rx.take() else {
@@ -7360,6 +7375,46 @@ mod swarm_message_to_coordinator_tests {
                  \"durable swarm runtime is unavailable\""
             );
         }
+    }
+
+    /// The doom-loop guard must actually bite on a member.
+    ///
+    /// Its only remedy is "force user approval", and a member auto-approves —
+    /// so the guard fired, asked for a hand, and its own hand said yes. The
+    /// member then repeated the failing call forever: measured live
+    /// 2026-09-14, the same swarm_message failure re-reported every few seconds
+    /// from 13:56 to 13:59, and only `swarm_close` stopped it.
+    #[tokio::test]
+    async fn a_looping_member_is_refused_instead_of_auto_approved() {
+        let mut harness = member_with_coordinator();
+
+        // Normal call: nobody is there to ask, so it runs. Unchanged.
+        assert!(
+            matches!(
+                harness
+                    .agent
+                    .wait_for_tool_approval("tool-1", false)
+                    .await
+                    .unwrap(),
+                ToolApprovalDecision::Approved
+            ),
+            "a member with no loop must still run its tools unattended"
+        );
+
+        // Third identical batch in a row: the call must be refused, so the
+        // refusal reaches the model as a tool result and breaks the cycle.
+        assert!(
+            matches!(
+                harness
+                    .agent
+                    .wait_for_tool_approval("tool-1", true)
+                    .await
+                    .unwrap(),
+                ToolApprovalDecision::Rejected
+            ),
+            "auto-approve must not swallow the loop guard — that is what made \
+             a stuck member repeat a failing tool until swarm_close"
+        );
     }
 
     /// The coordinator is not a registry member, so `resolve_member_id` can

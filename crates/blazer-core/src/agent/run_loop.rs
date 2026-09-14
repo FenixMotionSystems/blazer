@@ -1182,7 +1182,7 @@ impl Agent {
                     let mut precomputed_is_error = false;
 
                     if requires_approval {
-                        match self.wait_for_tool_approval(&tool_id).await {
+                        match self.wait_for_tool_approval(&tool_id, doom_loop_detected).await {
                             Ok(ToolApprovalDecision::Approved) => {
                                 approval_origin = "approved_by_user".to_string();
                                 self.set_state(AgentState::ExecutingTool {
@@ -1233,8 +1233,18 @@ impl Agent {
                                 .await?;
                             }
                             Ok(ToolApprovalDecision::Rejected) => {
-                                let reason =
-                                    "La herramienta fue rechazada por el usuario.".to_string();
+                                // The model reads this as the tool's result, so
+                                // it has to say what actually happened. Calling
+                                // a loop-break "rejected by the user" would send
+                                // it looking for a user who never spoke.
+                                let reason = if doom_loop_detected {
+                                    "Esta misma llamada ha fallado tres veces seguidas. \
+                                     No la repitas: usa otra vía o informa de lo que ya \
+                                     tengas con lo que falta por hacer."
+                                        .to_string()
+                                } else {
+                                    "La herramienta fue rechazada por el usuario.".to_string()
+                                };
                                 let _ = self
                                     .event_tx
                                     .send(AgentMessage::ToolCompleted {
