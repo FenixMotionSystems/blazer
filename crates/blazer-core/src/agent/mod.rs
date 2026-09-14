@@ -386,6 +386,33 @@ fn allows_tool_without_host_approval_pure(
     }
 }
 
+/// Resolve a swarm id the way git resolves a short hash: an exact match wins,
+/// otherwise a UNIQUE prefix does, and an ambiguous one is refused by name.
+/// Pure — the caller supplies the swarms it can see.
+///
+/// This exists because the swarm tools print 8-character ids and used to
+/// demand all 36 back (see `Agent::resolve_swarm_id`), so the only identifier
+/// an agent could read from a tool was one no tool would take.
+pub(crate) fn match_swarm_id_prefix(
+    raw: &str,
+    known: &[crate::swarm_event::SwarmId],
+) -> Result<crate::swarm_event::SwarmId, String> {
+    let raw = raw.trim();
+    let matches: Vec<&crate::swarm_event::SwarmId> = known
+        .iter()
+        .filter(|id| id.as_str().starts_with(raw))
+        .collect();
+    match matches.len() {
+        1 => Ok(matches[0].clone()),
+        0 => Err(format!(
+            "unknown swarm_id {raw:?} — run swarm_list to see the swarms this session can reach"
+        )),
+        n => Err(format!(
+            "ambiguous swarm_id {raw:?}: {n} swarms share that prefix, pass more characters"
+        )),
+    }
+}
+
 /// Whether a stream error should be recovered by compacting and retrying the
 /// turn, rather than surfaced as a hard failure. Only for a genuine context
 /// overflow, only once per turn (no infinite compact/retry), and only when
@@ -3140,9 +3167,9 @@ impl Agent {
             .and_then(|v| v.as_str())
             .filter(|id| !id.trim().is_empty())
         {
-            Some(raw) => match raw.parse::<crate::swarm_event::SwarmId>() {
+            Some(raw) => match self.resolve_swarm_id(raw) {
                 Ok(id) => Some(id),
-                Err(_) => return format!("sub_agent_resume: invalid swarm_id {raw:?}"),
+                Err(why) => return format!("sub_agent_resume: {why}"),
             },
             None => None,
         };
@@ -3884,6 +3911,44 @@ impl Agent {
         Some(store)
     }
 
+    /// Parse a `swarm_id` argument, accepting either the full UUID or the
+    /// short prefix the swarm tools PRINT.
+    ///
+    /// Reported live 2026-09-14: `swarm_list` answered
+    /// `Swarm 5ae75aa9 [active] coordinator 026a16a3 — 2 members`, the agent
+    /// fed `5ae75aa9` straight back, and the same tool replied
+    /// `swarm_list: invalid swarm_id "5ae75aa9"`. Every swarm tool truncates
+    /// to 8 characters on the way out and demanded all 36 on the way in, and
+    /// nothing in any output carried the long form — so the only identifier
+    /// the agent could ever see was one none of them accepted.
+    ///
+    /// Prefixes resolve like git short hashes: unique wins, ambiguous is
+    /// refused by name rather than silently picking one.
+    fn resolve_swarm_id(&self, raw: &str) -> Result<crate::swarm_event::SwarmId, String> {
+        let raw = raw.trim();
+        if let Ok(id) = raw.parse::<crate::swarm_event::SwarmId>() {
+            return Ok(id);
+        }
+        let store = self
+            .swarm_store()
+            .ok_or_else(|| format!("invalid swarm_id {raw:?}"))?;
+        let listing = store
+            .list_swarms(
+                crate::swarm_store::SwarmScope::All,
+                &crate::swarm_store::SwarmFilter {
+                    include_closed: true,
+                    ..Default::default()
+                },
+            )
+            .map_err(|_| format!("invalid swarm_id {raw:?}"))?;
+        let known: Vec<crate::swarm_event::SwarmId> = listing
+            .records()
+            .iter()
+            .map(|swarm| swarm.swarm_id.clone())
+            .collect();
+        match_swarm_id_prefix(raw, &known)
+    }
+
     /// This coordinator's current swarm: the most recently updated ACTIVE
     /// swarm it created. Store-backed, so it survives the coordinator's Agent
     /// being rebuilt for every turn.
@@ -4013,7 +4078,7 @@ impl Agent {
                 .and_then(|v| v.as_str())
                 .filter(|id| !id.trim().is_empty())
             {
-                match raw_swarm.parse::<crate::swarm_event::SwarmId>() {
+                match self.resolve_swarm_id(raw_swarm) {
                     Ok(swarm_id) => {
                         let in_swarm = store
                             .members_for_swarm(&swarm_id)
@@ -4030,7 +4095,7 @@ impl Agent {
                             );
                         }
                     }
-                    Err(_) => return format!("swarm_message: invalid swarm_id {raw_swarm:?}"),
+                    Err(why) => return format!("swarm_message: {why}"),
                 }
             }
         }
@@ -4519,10 +4584,10 @@ impl Agent {
             .and_then(|v| v.as_str())
             .filter(|id| !id.trim().is_empty())
         {
-            Some(raw) => match raw.parse::<crate::swarm_event::SwarmId>() {
+            Some(raw) => match self.resolve_swarm_id(raw) {
                 Ok(id) => Some(id),
-                Err(_) => {
-                    return format!("swarm_spawn: invalid swarm_id {raw:?}");
+                Err(why) => {
+                    return format!("swarm_spawn: {why}");
                 }
             },
             None => match self.swarm_store().and_then(|store| {
@@ -4614,9 +4679,9 @@ impl Agent {
             .and_then(|v| v.as_str())
             .filter(|id| !id.trim().is_empty())
         {
-            Some(raw) => match raw.parse::<crate::swarm_event::SwarmId>() {
+            Some(raw) => match self.resolve_swarm_id(raw) {
                 Ok(id) => Some(id),
-                Err(_) => return format!("swarm_add: invalid swarm_id {raw:?}"),
+                Err(why) => return format!("swarm_add: {why}"),
             },
             None => match self.current_swarm_id() {
                 Some(id) => Some(id),
@@ -4881,9 +4946,9 @@ impl Agent {
                 .and_then(|v| v.as_str())
                 .filter(|id| !id.trim().is_empty())
             {
-                Some(raw) => match raw.parse::<crate::swarm_event::SwarmId>() {
+                Some(raw) => match self.resolve_swarm_id(raw) {
                     Ok(id) => Some(id),
-                    Err(_) => return format!("swarm_close: invalid swarm_id {raw:?}"),
+                    Err(why) => return format!("swarm_close: {why}"),
                 },
                 None => self.current_swarm_id(),
             };
@@ -5696,9 +5761,9 @@ impl Agent {
             .and_then(|v| v.as_str())
             .filter(|id| !id.trim().is_empty())
         {
-            Some(raw) => match raw.parse::<crate::swarm_event::SwarmId>() {
+            Some(raw) => match self.resolve_swarm_id(raw) {
                 Ok(id) => Some(id),
-                Err(_) => return format!("swarm_list: invalid swarm_id {raw:?}"),
+                Err(why) => return format!("swarm_list: {why}"),
             },
             None => None,
         };
@@ -8256,5 +8321,69 @@ mod child_profile_override_tests {
         )
         .expect("same mode resolves");
         assert_eq!(resolved, PermissionMode::Plan);
+    }
+}
+
+#[cfg(test)]
+mod swarm_id_prefix_tests {
+    use super::*;
+    use crate::swarm_event::SwarmId;
+
+    /// Exactly what every swarm tool prints: the first 8 characters.
+    fn as_printed(id: &SwarmId) -> String {
+        id.as_str()[..8.min(id.as_str().len())].to_string()
+    }
+
+    /// The loop that was broken, closed. `swarm_list` answers
+    /// `Swarm 5ae75aa9 [active] …`; feeding `5ae75aa9` back used to return
+    /// `swarm_list: invalid swarm_id "5ae75aa9"` — the tool rejecting its own
+    /// output, with no way for the agent to learn the long form.
+    #[test]
+    fn what_the_tools_print_is_what_the_tools_accept() {
+        let swarm = SwarmId::new();
+        let known = vec![swarm.clone(), SwarmId::new()];
+        let printed = as_printed(&swarm);
+
+        assert_eq!(
+            match_swarm_id_prefix(&printed, &known).expect("the printed id must resolve"),
+            swarm,
+            "the 8-char id swarm_list prints did not resolve back to the swarm"
+        );
+    }
+
+    #[test]
+    fn the_full_uuid_still_resolves() {
+        let swarm = SwarmId::new();
+        let known = vec![swarm.clone()];
+        assert_eq!(
+            match_swarm_id_prefix(swarm.as_str(), &known).unwrap(),
+            swarm
+        );
+    }
+
+    /// Two swarms sharing a prefix must be refused by name, never silently
+    /// resolved to whichever the store listed first.
+    #[test]
+    fn an_ambiguous_prefix_is_refused_rather_than_guessed() {
+        let a = SwarmId::new();
+        let b = SwarmId::new();
+        let known = vec![a.clone(), b.clone()];
+        // Every UUID starts with a hex digit, so the empty-ish prefix that
+        // matches both is the shared one: use a 0-length prefix.
+        let err = match_swarm_id_prefix("", &known).expect_err("must not guess");
+        assert!(
+            err.contains("ambiguous") && err.contains('2'),
+            "expected an ambiguity error naming the count, got: {err}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_prefix_points_at_swarm_list() {
+        let known = vec![SwarmId::new()];
+        let err = match_swarm_id_prefix("zzzzzzzz", &known).expect_err("must not resolve");
+        assert!(
+            err.contains("unknown") && err.contains("swarm_list"),
+            "the error must tell the agent where to find a real id, got: {err}"
+        );
     }
 }

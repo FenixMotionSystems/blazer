@@ -16,6 +16,16 @@ impl App {
         }
     }
 
+    /// Ctrl+L: ask the run loop to rewrite every cell on the next draw.
+    pub(super) fn request_full_repaint(&mut self) {
+        self.full_repaint_requested = true;
+    }
+
+    /// Consume a pending full-repaint request. `true` at most once per Ctrl+L.
+    pub(crate) fn take_full_repaint_request(&mut self) -> bool {
+        std::mem::take(&mut self.full_repaint_requested)
+    }
+
     pub(super) fn scroll_to_bottom(&mut self) {
         self.cancel_smooth_scroll();
         if let Some(s) = self.active_session_mut() {
@@ -224,17 +234,25 @@ impl App {
             })
             .cloned()
         {
+            // The panel's OWN last max, recorded by its render, with the
+            // app-global `scroll_area` only as the pre-first-frame fallback.
+            // `scroll_area` holds whatever chat drew LAST, so clamping every
+            // panel against it capped a long panel at a short neighbour's
+            // bottom and let a short one scroll into empty space below its own
+            // transcript (P12c left this "approximate" when sessions had no
+            // max of their own; they do now — `last_max_scroll`).
+            let global_max = self.scroll_area.map_or(0, |a| a.max_scroll);
             if let Some(s) = self.sessions.get_mut(&session_id) {
                 // Direct (non-smooth) scroll: the focus stays where it
                 // is, only the panel under the cursor reacts. Keep the
                 // existing in-flight smooth-scroll on the active
                 // session intact — the user is just looking, not
                 // steering.
-                // approximate clamp: main chat metrics (the grid stores
-                // no per-panel scroll areas today) — P12c.
-                let max_scroll = self
-                    .scroll_area
-                    .map_or(0, |a| a.max_scroll);
+                let max_scroll = if s.last_max_scroll > 0 {
+                    s.last_max_scroll
+                } else {
+                    global_max
+                };
                 // P12b — resolve the pinned-at-bottom sentinel BEFORE
                 // applying the delta, in BOTH directions: with the raw
                 // usize::MAX a wheel-up `saturating_sub` stays glued to

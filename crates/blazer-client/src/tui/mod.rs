@@ -342,6 +342,10 @@ pub struct App {
     // one). Repopulated each frame by `render_subagents_grid`.
     swarm_panel_rects: Vec<(String, Rect)>,
 
+    // Ctrl+L asked for the whole screen to be rewritten, not just the cells
+    // ratatui believes changed. Consumed by the run loop on the next draw.
+    full_repaint_requested: bool,
+
     // Scroll area info for click handling
     scroll_area: Option<ScrollArea>,
 
@@ -573,6 +577,7 @@ impl Default for App {
             hover_pos: None,
             scrollbar_drag: None,
             swarm_panel_rects: vec![],
+            full_repaint_requested: false,
             scroll_area: None,
             modal: None,
             modal_scroll: 0,
@@ -951,6 +956,23 @@ impl App {
             s.pending_approvals.clear();
             s.suppress_next_empty_stream_warning = true;
             s.is_agent_running = false;
+            // The tool cards in flight when the turn died. Nothing else will
+            // ever close them: their Success/Error event comes from the turn we
+            // just cancelled, and it emits none. So they kept their spinner
+            // forever while the status bar read "Listo" — reported live
+            // 2026-09-14 as "swarm_list a veces se queda esperando
+            // infinitamente", and worst for the slow tools, because a tool
+            // slow enough to be worth cancelling is the one you cancel.
+            for message in &mut s.messages {
+                for tool in &mut message.tools {
+                    if matches!(
+                        tool.status,
+                        ToolStatus::Running { .. } | ToolStatus::Pending | ToolStatus::AwaitingApproval
+                    ) {
+                        tool.status = ToolStatus::Rejected;
+                    }
+                }
+            }
         }
         self.status = AppStatus::Ready;
         // A cancellation IS a turn boundary. Without this, a mailbox wake that
@@ -2625,5 +2647,81 @@ mod memory_manifest_tests {
             v["memory"]["global"].as_str().unwrap(),
             "/tmp/global_memory"
         );
+    }
+}
+
+#[cfg(test)]
+mod cancelled_turn_tool_card_tests {
+    use super::*;
+    use blazer_common::{ChatMessage, MessageRole, ToolExecution, ToolStatus};
+
+    fn message_with_tool(status: ToolStatus) -> ChatMessage {
+        ChatMessage {
+            id: "m1".into(),
+            role: MessageRole::Assistant,
+            content: String::new(),
+            thinking: None,
+            tools: vec![ToolExecution {
+                id: "t1".into(),
+                tool_name: "swarm_list".into(),
+                args: serde_json::json!({}),
+                status,
+                result: None,
+            }],
+            attachments: vec![],
+            timestamp: chrono::Utc::now(),
+            kind: None,
+        }
+    }
+
+    /// Reported live 2026-09-14: "swarm_list a veces se queda esperando
+    /// infinitamente". The tool was not hung — the TURN had been cancelled
+    /// while it ran. `abandon_active_turn` cleared the stream, the approvals
+    /// and the run flag but never touched the tool cards, and nothing else
+    /// ever would: the Success/Error event that closes a card is emitted by
+    /// the turn that was just torn down. So the spinner ran forever under a
+    /// status bar reading "Listo".
+    #[test]
+    fn cancelling_a_turn_closes_the_tool_card_it_was_running() {
+        let mut app = App::default();
+        let active = app.active_session_id.clone().expect("default session");
+        app.sessions
+            .get_mut(&active)
+            .unwrap()
+            .messages
+            .push(message_with_tool(ToolStatus::Running {
+                percent: 0,
+                elapsed_ms: 1_200,
+            }));
+
+        app.abandon_active_turn();
+
+        let status = &app.sessions[&active].messages[0].tools[0].status;
+        assert!(
+            !matches!(status, ToolStatus::Running { .. }),
+            "the cancelled tool kept spinning: {status:?}"
+        );
+        assert!(matches!(status, ToolStatus::Rejected));
+        assert_eq!(app.status, AppStatus::Ready);
+    }
+
+    /// A tool that already finished keeps the outcome it earned — cancelling
+    /// the turn must not rewrite history.
+    #[test]
+    fn a_finished_tool_card_survives_the_cancellation_untouched() {
+        let mut app = App::default();
+        let active = app.active_session_id.clone().expect("default session");
+        app.sessions
+            .get_mut(&active)
+            .unwrap()
+            .messages
+            .push(message_with_tool(ToolStatus::Success { duration_ms: 42 }));
+
+        app.abandon_active_turn();
+
+        assert!(matches!(
+            app.sessions[&active].messages[0].tools[0].status,
+            ToolStatus::Success { duration_ms: 42 }
+        ));
     }
 }

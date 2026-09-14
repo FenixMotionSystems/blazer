@@ -127,11 +127,10 @@ pub fn render_subagents_grid(
 
     // (session_id, panel rect) of every rendered panel; converted into
     // click-to-focus regions after the loop (see render_subagent_panel docs).
+    // P7d — the wheel arm dispatches by cursor position against these rects.
+    // `ui` clears them at the top of every frame (including the frames this
+    // function never runs on), so all that is left here is to fill them in.
     let mut panel_regions: Vec<(String, Rect)> = Vec::with_capacity(ids.len());
-    // P7d — repopulate the swarm panel rects every frame so the wheel
-    // arm can dispatch by cursor position. Cleared first so closed
-    // panels don't linger in the list.
-    app.swarm_panel_rects.clear();
 
     if ids.len() == 1 {
         if let Some(rect) = render_subagent_panel(f, area, app, &ids[0], true, theme) {

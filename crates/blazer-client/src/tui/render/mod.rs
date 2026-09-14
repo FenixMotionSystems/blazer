@@ -43,6 +43,18 @@ fn input_visual_lines(input: &str, available_width: usize) -> usize {
 pub fn ui(f: &mut Frame, app: &mut App) {
     let theme = app.theme.clone();
 
+    // P7d — the wheel dispatches by cursor position against these rects, so a
+    // rect that outlives its panel steals the wheel from whatever is drawn in
+    // its place. Cleared HERE, once per frame, rather than inside
+    // `render_subagents_grid`: that function returns early when the last
+    // member goes idle, and `ui` then collapses the view back to the
+    // coordinator — so the rects of a finished swarm survived, covering the
+    // coordinator's own chat, and every wheel tick in the parent scrolled a
+    // dead sub-agent's session instead. Reported live 2026-09-14: "scroll roto
+    // al volver al padre", and only in the padre, because in the grid the
+    // rects still matched the panels under them.
+    app.swarm_panel_rects.clear();
+
     if !app.startup_complete {
         render_startup(f, app, &theme);
         return;
@@ -590,6 +602,97 @@ mod swarm_spawn_approval_render_tests {
         assert!(
             screen.contains("[x]"),
             "selected checkbox should be visible in the modal viewport",
+        );
+    }
+}
+
+#[cfg(test)]
+mod swarm_panel_rect_lifetime_tests {
+    use super::*;
+    use crate::tui::session_state::TuiSessionState;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    fn draw(app: &mut App) {
+        let backend = TestBackend::new(100, 30);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| ui(f, app)).unwrap();
+    }
+
+    // Reported live 2026-09-14: "sigo con scroll roto al volver al padre desde
+    // alt w". The swarm panel rects are the wheel's dispatch table — a hit
+    // scrolls THAT panel's session instead of the active one. They were only
+    // ever cleared inside `render_subagents_grid`, which returns early the
+    // moment the last member goes idle, and `ui` then collapses the view back
+    // to the coordinator. So a finished swarm's rects stayed on the table,
+    // covering the coordinator's own chat, and every wheel tick in the parent
+    // moved a dead sub-agent's transcript instead. Only the parent, because in
+    // the grid the rects still matched the panels drawn under them.
+    #[test]
+    fn a_finished_swarm_leaves_no_rects_to_steal_the_parents_wheel() {
+        let mut app = App::default();
+        app.startup_complete = true;
+        let coord = app.active_session_id.clone().expect("default active session");
+
+        // The coordinator needs a transcript taller than the viewport, or
+        // there is no scroll for the wheel to steal in the first place.
+        if let Some(s) = app.sessions.get_mut(&coord) {
+            for i in 0..60 {
+                s.messages.push(blazer_common::ChatMessage {
+                    id: format!("coord-{i}"),
+                    role: blazer_common::MessageRole::Assistant,
+                    content: format!("linea de coordinador numero {i}"),
+                    thinking: None,
+                    tools: vec![],
+                    attachments: vec![],
+                    timestamp: chrono::Utc::now(),
+                    kind: None,
+                });
+            }
+            s.scroll_offset = 30;
+            s.last_max_scroll = 100;
+        }
+
+        let mut child = TuiSessionState::new("child".into());
+        child.is_subagent = true;
+        child.parent_session_id = Some(coord.clone());
+        child.spawned_at = Some(std::time::Instant::now());
+        child.is_agent_running = true; // live → gets a panel
+        app.sessions.insert("child".into(), child);
+        app.sub_agent_view = SubAgentView::SubAgents;
+
+        draw(&mut app);
+        assert!(
+            !app.swarm_panel_rects.is_empty(),
+            "the live member must register a panel rect to begin with"
+        );
+
+        // The member finishes. `ui` collapses back to the coordinator and
+        // `render_subagents_grid` is never reached again.
+        app.sessions.get_mut("child").unwrap().is_agent_running = false;
+        draw(&mut app);
+
+        assert!(
+            matches!(app.sub_agent_view, SubAgentView::Coordinator),
+            "the view must collapse once no member is live"
+        );
+        assert!(
+            app.swarm_panel_rects.is_empty(),
+            "a finished swarm left {} rect(s) behind; the wheel will dispatch \
+             the parent's scroll to a dead sub-agent",
+            app.swarm_panel_rects.len()
+        );
+
+        // The symptom itself: a wheel tick over the chat must move the
+        // coordinator, not the corpse.
+        let child_before = app.sessions["child"].scroll_offset;
+        app.wheel_scroll_under_cursor(50, 15, -3);
+        assert_eq!(
+            app.sessions["child"].scroll_offset, child_before,
+            "the wheel reached a finished sub-agent's session"
+        );
+        assert!(
+            app.scroll_anim.is_some(),
+            "the wheel must smooth-scroll the coordinator's own transcript"
         );
     }
 }

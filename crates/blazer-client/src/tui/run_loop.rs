@@ -310,6 +310,18 @@ where
         };
         if should_draw {
             app.update_context_caches();
+            // Ctrl+L — throw away what we believe is on screen and write every
+            // cell again. ratatui only sends the cells that CHANGED since the
+            // last frame, which is correct right up until the terminal and
+            // ratatui disagree about how wide a glyph is: the row desyncs, and
+            // every cell the diff considers unchanged is never rewritten, so
+            // the stray characters sit there for good (reported live
+            // 2026-09-14: single letters floating in empty space).
+            // `Terminal::clear` marks the whole screen dirty, which resyncs
+            // it whatever caused the drift.
+            if app.take_full_repaint_request() {
+                terminal.clear()?;
+            }
             terminal.draw(|f| render::ui(f, &mut app))?;
             last_draw_time = Instant::now();
             needs_redraw = false;
@@ -1093,6 +1105,16 @@ where
                                     if app.disconnect_current_provider_picker_entry().await {
                                         continue;
                                     }
+                                }
+                                (KeyCode::Char('l' | 'L'), KeyModifiers::CONTROL) => {
+                                    // Ctrl+L — the convention every terminal
+                                    // program shares: repaint. Handled before
+                                    // any modal/filter branch so it works from
+                                    // wherever the drawing went wrong, which is
+                                    // the only moment anyone reaches for it.
+                                    app.request_full_repaint();
+                                    needs_redraw = true;
+                                    continue;
                                 }
                                 (KeyCode::Char('k' | 'K'), KeyModifiers::CONTROL) => {
                                     // Ctrl+K edits the API key of the selected provider.
