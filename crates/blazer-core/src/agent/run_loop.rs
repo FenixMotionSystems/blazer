@@ -7614,6 +7614,76 @@ mod swarm_scope_tests {
         );
     }
 
+    /// A coordinator resuming ITS OWN member needs no rescue.
+    ///
+    /// Spawning a member takes out a lease in the coordinator's name, so the
+    /// resume path found a lease and refused with "owned by another live
+    /// host" — where the other host was itself. Reported live 2026-09-14: an
+    /// agent showing as `closed` still refused until `takeover=true`, which
+    /// made ownership look broken when it was only mis-attributed.
+    ///
+    /// The refusal for a genuinely different host is deliberate and is covered
+    /// by `cross_session_rescue_requires_takeover` right below.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_coordinator_resumes_its_own_member_without_takeover() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = provider_for(2);
+        let (mut agent, _hub, coordinator_sid) =
+            coordinator(sessions.path(), runtime.path(), provider.clone());
+        let _members = members_guard(&agent);
+        let (swarm, sids) = spawn_batch(&mut agent, &["my own member"]).await;
+        let swarm = swarm.expect("the swarm exists");
+        let sid = sids[0].clone();
+        wait_for_completion_notification(&mut agent).await;
+        // Resume is only for CLOSED sessions; a live one is steered instead.
+        agent.running_subagents.close(&sid);
+
+        // Put the member under a LIVE lease held by THIS coordinator — the
+        // state a real spawn leaves behind, and the one that made resume
+        // report someone else's ownership.
+        let member_id: AgentSessionId = sid.parse().unwrap();
+        let coordinator_id: AgentSessionId = coordinator_sid.clone();
+        let store = SwarmStore::new(runtime.path()).unwrap();
+        store
+            .acquire_lease(
+                &member_id,
+                &coordinator_id,
+                &swarm,
+                chrono::Duration::hours(1),
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .read_lease(&member_id)
+                .unwrap()
+                .expect("the lease is live")
+                .coordinator_session_id,
+            coordinator_id,
+            "the lease must be ours, or this test proves nothing"
+        );
+
+        // No takeover flag: this is our member and we are still the owner.
+        let resumed = agent
+            .handle_sub_agent_resume(&serde_json::json!({
+                "session_id": sid,
+                "task": "carry on",
+            }))
+            .await;
+
+        assert!(
+            !resumed.contains("owned by another live host"),
+            "a coordinator must not be told its own member belongs to someone \
+             else: {resumed}"
+        );
+        assert!(resumed.contains("resumed"), "the resume must go through: {resumed}");
+
+        wait_for_completion_notification(&mut agent).await;
+        agent.running_subagents.close(&sid);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn cross_session_rescue_requires_takeover() {
         let sessions = tempfile::TempDir::new().unwrap();

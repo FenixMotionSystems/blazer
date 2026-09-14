@@ -3195,6 +3195,24 @@ impl Agent {
                             chrono::Duration::hours(1),
                         );
                     }
+                    // OUR OWN lease is not someone else's. The coordinator that
+                    // spawned a member holds its lease, so resuming your own
+                    // member hit "owned by another live host" — where the other
+                    // host was you (reported live 2026-09-14: an agent showing
+                    // as closed still refused resume until takeover=true).
+                    // Renewing it is the whole of what resuming needs.
+                    Ok(Some(lease)) if lease.coordinator_session_id == coordinator_id => {
+                        let _ = store.takeover_lease(
+                            &member_id,
+                            &coordinator_id,
+                            swarm_id,
+                            chrono::Duration::hours(1),
+                        );
+                    }
+                    // A DIFFERENT coordinator still holds it. That refusal is
+                    // deliberate and stays: the store treats a missed heartbeat
+                    // as weak evidence of a dead owner, so a member is only
+                    // taken from another host when someone asks for it by name.
                     Ok(Some(_)) => {
                         return "sub_agent_resume: this member is owned by another live host; pass takeover=true to rescue it"
                             .to_string();
