@@ -415,6 +415,7 @@ impl App {
                         let tool_name2 = tool_name.clone();
                         let args2 = args.clone();
                         self.auto_execute_or_approve_tool(
+                            session_id,
                             tool_id2,
                             tool_name2,
                             args2,

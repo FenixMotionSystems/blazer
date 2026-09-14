@@ -390,20 +390,25 @@ impl App {
     /// Direct mode: send ApproveTool so the local agent proceeds.
     /// Server mode: execute the tool locally and send the result back, so the
     /// server agent skips its own execution and continues immediately.
+    ///
+    /// `session_id` is the session that ASKED — never the one on screen.
+    /// Reported live 2026-09-14: a coordinator called `sub_agent`, the new
+    /// child took the focus, and six seconds later the coordinator's
+    /// `sub_agent_inject` arrived with `is_active=false`. This resolved the
+    /// session from `active_session_id`, so the `ApproveTool` went down the
+    /// CHILD's host channel, the child ignored an id it never issued, and the
+    /// coordinator's core sat in `wait_for_tool_approval` for good — the tool
+    /// card read "waiting" and nothing else ever happened.
     pub(super) fn auto_execute_or_approve_tool(
         &self,
+        session_id: &str,
         tool_id: String,
         tool_name: String,
         args: serde_json::Value,
         requires_approval: bool,
     ) {
-        let s = match self
-            .active_session_id
-            .as_ref()
-            .and_then(|id| self.sessions.get(id))
-        {
-            Some(s) => s,
-            None => return,
+        let Some(s) = self.sessions.get(session_id) else {
+            return;
         };
         // Direct mode: if the agent marked the request as not requiring approval,
         // it is already executing. Do not enqueue a stale approval message.
@@ -426,8 +431,7 @@ impl App {
                     .session
                     .as_ref()
                     .map(|session| session.id.clone())
-                    .or_else(|| self.active_session_id.clone())
-                    .unwrap_or_default();
+                    .unwrap_or_else(|| session_id.to_string());
                 self.execute_or_forward_server_tool(
                     ws_tx,
                     tool_type,
@@ -544,5 +548,49 @@ mod open_tool_modal_tests {
         let tool = App::tool_execution_with_output("read_file", "fn main() {}\n");
         app.open_tool_modal(&tool);
         assert!(matches!(app.modal, Some(AppModal::Tool(_))));
+    }
+}
+
+#[cfg(test)]
+mod auto_approval_routing_tests {
+    use super::*;
+    use crate::tui::session_state::TuiSessionState;
+
+    /// Reported live 2026-09-14 ("se queda como waiting"): the coordinator's
+    /// `sub_agent_inject` was auto-approved while the child it had just
+    /// spawned held the focus. The approval was routed by `active_session_id`,
+    /// so it went down the child's host channel and the coordinator's core
+    /// waited on an approval that never came.
+    #[test]
+    fn the_approval_reaches_the_session_that_asked_not_the_one_on_screen() {
+        let mut app = App::default();
+        let (parent_tx, mut parent_rx) = tokio::sync::mpsc::unbounded_channel::<HostMessage>();
+        let (child_tx, mut child_rx) = tokio::sync::mpsc::unbounded_channel::<HostMessage>();
+
+        let mut parent = TuiSessionState::new("parent".into());
+        parent.agent_host_tx = Some(parent_tx);
+        let mut child = TuiSessionState::new("child".into());
+        child.agent_host_tx = Some(child_tx);
+        app.sessions.insert("parent".into(), parent);
+        app.sessions.insert("child".into(), child);
+        // The freshly spawned child is on screen.
+        app.active_session_id = Some("child".into());
+
+        app.auto_execute_or_approve_tool(
+            "parent",
+            "tool-inject-1".into(),
+            "sub_agent_inject".into(),
+            serde_json::json!({}),
+            true,
+        );
+
+        match parent_rx.try_recv() {
+            Ok(HostMessage::ApproveTool { tool_id }) => assert_eq!(tool_id, "tool-inject-1"),
+            other => panic!("the coordinator never got its approval: {other:?}"),
+        }
+        assert!(
+            child_rx.try_recv().is_err(),
+            "the approval was delivered to the session on screen instead"
+        );
     }
 }
