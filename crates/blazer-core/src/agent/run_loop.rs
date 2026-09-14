@@ -7684,6 +7684,44 @@ mod swarm_scope_tests {
         agent.running_subagents.close(&sid);
     }
 
+    /// The two tools must not bounce the caller between them.
+    ///
+    /// `sub_agent_resume` answers a live member with "use sub_agent_inject".
+    /// By the time that call lands the member may have finished and left the
+    /// registry, so inject answered "no reachable swarm agent" and stopped
+    /// there — a dead end (reported live 2026-09-14). A closed member has to
+    /// be pointed back at resume.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn inject_sends_a_closed_member_back_to_resume() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = provider_for(2);
+        let (mut agent, _hub, _coordinator_sid) =
+            coordinator(sessions.path(), runtime.path(), provider.clone());
+        let _members = members_guard(&agent);
+        let (_swarm, sids) = spawn_batch(&mut agent, &["a member that finishes"]).await;
+        let sid = sids[0].clone();
+        wait_for_completion_notification(&mut agent).await;
+        // Closing removes it from the registry — exactly the state that made
+        // inject's advice run out.
+        agent.running_subagents.close(&sid);
+
+        let answer = agent
+            .handle_subagent_inject(&serde_json::json!({
+                "session_id": sid,
+                "message": "one more thing",
+            }))
+            .await;
+
+        assert!(
+            answer.contains("sub_agent_resume"),
+            "a closed member must be pointed at resume, not left at \
+             'no reachable': {answer}"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn cross_session_rescue_requires_takeover() {
         let sessions = tempfile::TempDir::new().unwrap();

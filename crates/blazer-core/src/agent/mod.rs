@@ -2936,7 +2936,30 @@ impl Agent {
         };
         let session_id = match self.running_subagents.resolve_member_id(&raw_id) {
             Ok(id) => id,
-            Err(e) => return e,
+            Err(error) => {
+                // The two tools used to bounce the caller between them:
+                // `sub_agent_resume` says "still live — use sub_agent_inject",
+                // and by the time that call lands the member has finished and
+                // left the registry, so inject answers "no reachable swarm
+                // agent" and stops there (reported live 2026-09-14). The
+                // guidance was a snapshot that expired between one call and
+                // the next.
+                //
+                // Resume already names inject when a member is live; this is
+                // the other half, so a closed member sends you somewhere real
+                // instead of into a dead end.
+                let subagent_dir = crate::session::blazer_dir()
+                    .join("sessions")
+                    .join("subagent");
+                if resolve_closed_subagent_session(&subagent_dir, &raw_id).is_ok() {
+                    return format!(
+                        "sub_agent_inject: {raw_id} is no longer live — it has closed. \
+                         Bring it back with sub_agent_resume (it keeps its history), \
+                         or spawn a new member."
+                    );
+                }
+                return error;
+            }
         };
         let message = match args.get("message").and_then(|v| v.as_str()) {
             Some(m) => m.to_string(),
