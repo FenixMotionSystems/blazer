@@ -2966,9 +2966,9 @@
       },
       "modelCosts": {
         "deepseek-v4-flash": {
-          "cache_read": 0.0077,
-          "input": 0.242,
-          "output": 0.726
+          "cache_read": 0.0033,
+          "input": 0.165,
+          "output": 0.66
         },
         "deepseek-v4-flash-vision-exp": {
           "cache_read": 0.0077,
@@ -3079,7 +3079,7 @@
       },
       "modelToolModes": {},
       "modelVisionSupport": {
-        "deepseek-v4-flash": false,
+        "deepseek-v4-flash": true,
         "deepseek-v4-flash-vision-exp": true,
         "deepseek-v4-pro": false,
         "glm-5.2": false,
@@ -3122,6 +3122,8 @@
       "modelContextSizes": {
         "claude-opus-4-8": 1000000,
         "claude-opus-5": 1000000,
+        "deepseek-v4-flash": 1000000,
+        "glm-5.3": 1000000,
         "gpt-5.6-sol": 1050000
       },
       "modelCosts": {},
@@ -3140,6 +3142,16 @@
           "xhigh",
           "max"
         ],
+        "deepseek-v4-flash": [
+          "low",
+          "high",
+          "max"
+        ],
+        "glm-5.3": [
+          "low",
+          "high",
+          "max"
+        ],
         "gpt-5.6-sol": [
           "none",
           "low",
@@ -3152,33 +3164,45 @@
       "modelNames": {
         "claude-opus-4-8": "Claude Opus 4.8",
         "claude-opus-5": "Claude Opus 5",
+        "deepseek-v4-flash": "DeepSeek V4 Flash",
+        "glm-5.3": "GLM-5.3",
         "gpt-5.6-sol": "GPT-5.6 Sol"
       },
       "modelOutputTokens": {
         "claude-opus-4-8": 128000,
         "claude-opus-5": 128000,
+        "deepseek-v4-flash": 384000,
+        "glm-5.3": 131072,
         "gpt-5.6-sol": 128000
       },
       "modelReasoningEfforts": {},
       "modelReasoningSupport": {
         "claude-opus-4-8": true,
         "claude-opus-5": true,
+        "deepseek-v4-flash": true,
+        "glm-5.3": true,
         "gpt-5.6-sol": true
       },
       "modelToolCall": {
         "claude-opus-4-8": true,
         "claude-opus-5": true,
+        "deepseek-v4-flash": true,
+        "glm-5.3": true,
         "gpt-5.6-sol": true
       },
       "modelToolModes": {},
       "modelVisionSupport": {
         "claude-opus-4-8": true,
         "claude-opus-5": true,
+        "deepseek-v4-flash": false,
+        "glm-5.3": false,
         "gpt-5.6-sol": true
       },
       "models": [
         "claude-opus-4-8",
         "claude-opus-5",
+        "deepseek-v4-flash",
+        "glm-5.3",
         "gpt-5.6-sol"
       ],
       "provider": "openai_compat",
@@ -8224,6 +8248,7 @@
         "deepseek-ai/DeepSeek-V4-Flash-0731": 1048576,
         "deepseek-ai/DeepSeek-V4-Pro": 1048576,
         "deepseek-ai/DeepSeek-V4-Pro-0813": 1048576,
+        "deepseek-ai/DeepSeek-V4.1-Flash": 1048576,
         "moonshotai/Kimi-K2.5": 262000,
         "moonshotai/Kimi-K2.6": 262000,
         "moonshotai/Kimi-K2.7-Code": 262000,
@@ -8264,6 +8289,11 @@
         "deepseek-ai/DeepSeek-V4-Pro-0813": {
           "input": 1.32,
           "output": 3.96
+        },
+        "deepseek-ai/DeepSeek-V4.1-Flash": {
+          "cache_read": 0.03,
+          "input": 0.3,
+          "output": 1.2
         },
         "moonshotai/Kimi-K2.5": {
           "cache_read": 0.12,
@@ -8371,6 +8401,12 @@
           "high",
           "max"
         ],
+        "deepseek-ai/DeepSeek-V4.1-Flash": [
+          "none",
+          "low",
+          "high",
+          "max"
+        ],
         "moonshotai/Kimi-K3": [
           "none",
           "low",
@@ -8437,6 +8473,7 @@
         "deepseek-ai/DeepSeek-V4-Flash-0731": "DeepSeek V4 Flash 0731",
         "deepseek-ai/DeepSeek-V4-Pro": "DeepSeek V4 Pro",
         "deepseek-ai/DeepSeek-V4-Pro-0813": "DeepSeek V4 Pro 0813",
+        "deepseek-ai/DeepSeek-V4.1-Flash": "DeepSeek V4.1 Flash",
         "moonshotai/Kimi-K2.5": "Kimi K2.5",
         "moonshotai/Kimi-K2.6": "Kimi K2.6",
         "moonshotai/Kimi-K2.7-Code": "Kimi K2.7 Code",
@@ -8461,6 +8498,7 @@
         "deepseek-ai/DeepSeek-V4-Flash-0731": 384000,
         "deepseek-ai/DeepSeek-V4-Pro": 262144,
         "deepseek-ai/DeepSeek-V4-Pro-0813": 262144,
+        "deepseek-ai/DeepSeek-V4.1-Flash": 32768,
         "moonshotai/Kimi-K2.5": 262000,
         "moonshotai/Kimi-K2.6": 262000,
         "moonshotai/Kimi-K2.7-Code": 262000,
@@ -8486,6 +8524,7 @@
         "deepseek-ai/DeepSeek-V4-Flash-0731": true,
         "deepseek-ai/DeepSeek-V4-Pro": true,
         "deepseek-ai/DeepSeek-V4-Pro-0813": true,
+        "deepseek-ai/DeepSeek-V4.1-Flash": true,
         "moonshotai/Kimi-K2.5": true,
         "moonshotai/Kimi-K2.6": true,
         "moonshotai/Kimi-K2.7-Code": true,
@@ -8510,6 +8549,7 @@
         "deepseek-ai/DeepSeek-V4-Flash-0731": true,
         "deepseek-ai/DeepSeek-V4-Pro": true,
         "deepseek-ai/DeepSeek-V4-Pro-0813": true,
+        "deepseek-ai/DeepSeek-V4.1-Flash": true,
         "moonshotai/Kimi-K2.5": true,
         "moonshotai/Kimi-K2.6": true,
         "moonshotai/Kimi-K2.7-Code": true,
@@ -8535,6 +8575,7 @@
         "deepseek-ai/DeepSeek-V4-Flash-0731": false,
         "deepseek-ai/DeepSeek-V4-Pro": false,
         "deepseek-ai/DeepSeek-V4-Pro-0813": false,
+        "deepseek-ai/DeepSeek-V4.1-Flash": true,
         "moonshotai/Kimi-K2.5": true,
         "moonshotai/Kimi-K2.6": true,
         "moonshotai/Kimi-K2.7-Code": true,
@@ -8559,6 +8600,7 @@
         "deepseek-ai/DeepSeek-V4-Flash-0731",
         "deepseek-ai/DeepSeek-V4-Pro",
         "deepseek-ai/DeepSeek-V4-Pro-0813",
+        "deepseek-ai/DeepSeek-V4.1-Flash",
         "moonshotai/Kimi-K2.5",
         "moonshotai/Kimi-K2.6",
         "moonshotai/Kimi-K2.7-Code",
@@ -8776,6 +8818,7 @@
         "glm-5.3": 1000000,
         "glm-5.3-flash": 1000000,
         "gpt-5.6-luna": 1050000,
+        "muse-spark-1.3-contributor": 1048576,
         "nemotron-3-ultra-550b-a55b:free": 1000000
       },
       "modelCosts": {
@@ -8802,6 +8845,10 @@
         "gpt-5.6-luna": {
           "input": 0.06,
           "output": 0.37
+        },
+        "muse-spark-1.3-contributor": {
+          "input": 0.1,
+          "output": 0.2
         },
         "nemotron-3-ultra-550b-a55b:free": {
           "input": 0.0,
@@ -8838,6 +8885,13 @@
           "xhigh",
           "max"
         ],
+        "muse-spark-1.3-contributor": [
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ],
         "nemotron-3-ultra-550b-a55b:free": [
           "none",
           "medium",
@@ -8851,6 +8905,7 @@
         "glm-5.3": "GLM-5.3",
         "glm-5.3-flash": "GLM-5.3-Flash",
         "gpt-5.6-luna": "GPT-5.6 Luna",
+        "muse-spark-1.3-contributor": "Muse Spark 1.3 Contributor",
         "nemotron-3-ultra-550b-a55b:free": "Nemotron 3 Ultra (free)"
       },
       "modelOutputTokens": {
@@ -8860,6 +8915,7 @@
         "glm-5.3": 131072,
         "glm-5.3-flash": 131072,
         "gpt-5.6-luna": 128000,
+        "muse-spark-1.3-contributor": 943718,
         "nemotron-3-ultra-550b-a55b:free": 128000
       },
       "modelReasoningEfforts": {},
@@ -8870,6 +8926,7 @@
         "glm-5.3": true,
         "glm-5.3-flash": true,
         "gpt-5.6-luna": true,
+        "muse-spark-1.3-contributor": true,
         "nemotron-3-ultra-550b-a55b:free": true
       },
       "modelToolCall": {
@@ -8879,6 +8936,7 @@
         "glm-5.3": true,
         "glm-5.3-flash": true,
         "gpt-5.6-luna": true,
+        "muse-spark-1.3-contributor": true,
         "nemotron-3-ultra-550b-a55b:free": true
       },
       "modelToolModes": {},
@@ -8889,6 +8947,7 @@
         "glm-5.3": false,
         "glm-5.3-flash": true,
         "gpt-5.6-luna": true,
+        "muse-spark-1.3-contributor": true,
         "nemotron-3-ultra-550b-a55b:free": false
       },
       "models": [
@@ -8898,6 +8957,7 @@
         "glm-5.3",
         "glm-5.3-flash",
         "gpt-5.6-luna",
+        "muse-spark-1.3-contributor",
         "nemotron-3-ultra-550b-a55b:free"
       ],
       "provider": "openai_compat",
@@ -9438,6 +9498,7 @@
       "modelContextSizes": {
         "cline-pass/deepseek-v4-flash": 1000000,
         "cline-pass/deepseek-v4-pro": 1000000,
+        "cline-pass/deepseek-v4.1-flash": 1000000,
         "cline-pass/glm-5.2": 1000000,
         "cline-pass/glm-5.3": 1000000,
         "cline-pass/glm-5.3-flash": 1000000,
@@ -9461,6 +9522,11 @@
           "cache_read": 0.0145,
           "input": 1.74,
           "output": 3.48
+        },
+        "cline-pass/deepseek-v4.1-flash": {
+          "cache_read": 0.003,
+          "input": 0.15,
+          "output": 0.6
         },
         "cline-pass/glm-5.2": {
           "cache_read": 0.26,
@@ -9535,6 +9601,13 @@
           "xhigh"
         ],
         "cline-pass/deepseek-v4-pro": [
+          "none",
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ],
+        "cline-pass/deepseek-v4.1-flash": [
           "none",
           "low",
           "medium",
@@ -9625,6 +9698,7 @@
       "modelNames": {
         "cline-pass/deepseek-v4-flash": "DeepSeek V4 Flash",
         "cline-pass/deepseek-v4-pro": "DeepSeek V4 Pro",
+        "cline-pass/deepseek-v4.1-flash": "DeepSeek V4.1 Flash",
         "cline-pass/glm-5.2": "GLM-5.2",
         "cline-pass/glm-5.3": "GLM-5.3",
         "cline-pass/glm-5.3-flash": "cline-pass/glm-5.3-flash",
@@ -9641,6 +9715,7 @@
       "modelOutputTokens": {
         "cline-pass/deepseek-v4-flash": 384000,
         "cline-pass/deepseek-v4-pro": 384000,
+        "cline-pass/deepseek-v4.1-flash": 384000,
         "cline-pass/glm-5.2": 131072,
         "cline-pass/glm-5.3": 131072,
         "cline-pass/glm-5.3-flash": 131072,
@@ -9658,6 +9733,7 @@
       "modelReasoningSupport": {
         "cline-pass/deepseek-v4-flash": true,
         "cline-pass/deepseek-v4-pro": true,
+        "cline-pass/deepseek-v4.1-flash": true,
         "cline-pass/glm-5.2": true,
         "cline-pass/glm-5.3": true,
         "cline-pass/glm-5.3-flash": true,
@@ -9674,6 +9750,7 @@
       "modelToolCall": {
         "cline-pass/deepseek-v4-flash": true,
         "cline-pass/deepseek-v4-pro": true,
+        "cline-pass/deepseek-v4.1-flash": true,
         "cline-pass/glm-5.2": true,
         "cline-pass/glm-5.3": true,
         "cline-pass/glm-5.3-flash": true,
@@ -9691,6 +9768,7 @@
       "modelVisionSupport": {
         "cline-pass/deepseek-v4-flash": false,
         "cline-pass/deepseek-v4-pro": false,
+        "cline-pass/deepseek-v4.1-flash": true,
         "cline-pass/glm-5.2": false,
         "cline-pass/glm-5.3": false,
         "cline-pass/glm-5.3-flash": true,
@@ -9707,6 +9785,7 @@
       "models": [
         "cline-pass/deepseek-v4-flash",
         "cline-pass/deepseek-v4-pro",
+        "cline-pass/deepseek-v4.1-flash",
         "cline-pass/glm-5.2",
         "cline-pass/glm-5.3",
         "cline-pass/glm-5.3-flash",
@@ -10694,9 +10773,9 @@
           "output": 0.495
         },
         "deepseek-v4-flash-0731": {
-          "cache_read": 0.03,
-          "input": 0.13,
-          "output": 0.28
+          "cache_read": 0.014,
+          "input": 0.09,
+          "output": 0.17
         },
         "deepseek-v4-pro": {
           "cache_read": 0.432,
@@ -10803,9 +10882,9 @@
           "output": 3.899
         },
         "glm-5.3-flash": {
-          "cache_read": 0.05,
-          "input": 0.201,
-          "output": 0.5
+          "cache_read": 0.018,
+          "input": 0.1,
+          "output": 0.35
         },
         "glm-5v-turbo": {
           "cache_read": 0.296,
@@ -11104,9 +11183,9 @@
           "output": 6.0
         },
         "qwen3.8-27b": {
-          "cache_read": 0.111,
-          "input": 0.334,
-          "output": 2.451
+          "cache_read": 0.04,
+          "input": 0.1,
+          "output": 0.4
         },
         "qwen3.8-flash-next": {
           "cache_read": 0.05,
@@ -11346,7 +11425,7 @@
         "gemini-3.6-flash": "Gemini 3.6 Flash",
         "gemini-3.7-flash": "Gemini 3.7 Flash",
         "gemini-3.8-flash": "Gemini 3.8 Flash",
-        "gemma-3-27b-it": "gemma-3-27b-it",
+        "gemma-3-27b-it": "Gemma 3 27B IT",
         "gemma-4-26b-a4b-it": "Gemma 4 26B A4B IT",
         "gemma-4-31b-it": "Gemma 4 31B IT",
         "glm-4.7-flash": "GLM-4.7-Flash",
@@ -14416,6 +14495,7 @@
         "Qwen/Qwen3.7-Max": 256000,
         "Qwen/Qwen3.8-2.4T-A95B": 262144,
         "Qwen/Qwen3.8-27B": 262144,
+        "Qwen/Qwen3.8-Flash": 1000000,
         "Qwen/Qwen3.8-Max": 256000,
         "XiaomiMiMo/MiMo-V2.5": 262144,
         "XiaomiMiMo/MiMo-V2.5-Pro": 1048576,
@@ -14567,6 +14647,11 @@
           "cache_read": 0.04,
           "input": 0.4,
           "output": 3.0
+        },
+        "Qwen/Qwen3.8-Flash": {
+          "cache_read": 0.0141,
+          "input": 0.113,
+          "output": 0.382
         },
         "Qwen/Qwen3.8-Max": {
           "cache_read": 0.206,
@@ -14877,6 +14962,7 @@
         "Qwen/Qwen3.7-Max": "Qwen3.7 Max",
         "Qwen/Qwen3.8-2.4T-A95B": "Qwen3.8 2.4T A95B",
         "Qwen/Qwen3.8-27B": "Qwen3.8 27B",
+        "Qwen/Qwen3.8-Flash": "Qwen3.8 Flash",
         "Qwen/Qwen3.8-Max": "Qwen3.8 Max",
         "XiaomiMiMo/MiMo-V2.5": "MiMo-V2.5",
         "XiaomiMiMo/MiMo-V2.5-Pro": "MiMo-V2.5-Pro",
@@ -14946,6 +15032,7 @@
         "Qwen/Qwen3.7-Max": 65536,
         "Qwen/Qwen3.8-2.4T-A95B": 131072,
         "Qwen/Qwen3.8-27B": 32768,
+        "Qwen/Qwen3.8-Flash": 131072,
         "Qwen/Qwen3.8-Max": 131072,
         "XiaomiMiMo/MiMo-V2.5": 16384,
         "XiaomiMiMo/MiMo-V2.5-Pro": 16384,
@@ -15016,6 +15103,7 @@
         "Qwen/Qwen3.7-Max": false,
         "Qwen/Qwen3.8-2.4T-A95B": true,
         "Qwen/Qwen3.8-27B": true,
+        "Qwen/Qwen3.8-Flash": false,
         "Qwen/Qwen3.8-Max": false,
         "XiaomiMiMo/MiMo-V2.5": true,
         "XiaomiMiMo/MiMo-V2.5-Pro": true,
@@ -15085,6 +15173,7 @@
         "Qwen/Qwen3.7-Max": true,
         "Qwen/Qwen3.8-2.4T-A95B": true,
         "Qwen/Qwen3.8-27B": true,
+        "Qwen/Qwen3.8-Flash": true,
         "Qwen/Qwen3.8-Max": true,
         "XiaomiMiMo/MiMo-V2.5": true,
         "XiaomiMiMo/MiMo-V2.5-Pro": true,
@@ -15155,6 +15244,7 @@
         "Qwen/Qwen3.7-Max": false,
         "Qwen/Qwen3.8-2.4T-A95B": false,
         "Qwen/Qwen3.8-27B": true,
+        "Qwen/Qwen3.8-Flash": true,
         "Qwen/Qwen3.8-Max": true,
         "XiaomiMiMo/MiMo-V2.5": true,
         "XiaomiMiMo/MiMo-V2.5-Pro": false,
@@ -15224,6 +15314,7 @@
         "Qwen/Qwen3.7-Max",
         "Qwen/Qwen3.8-2.4T-A95B",
         "Qwen/Qwen3.8-27B",
+        "Qwen/Qwen3.8-Flash",
         "Qwen/Qwen3.8-Max",
         "XiaomiMiMo/MiMo-V2.5",
         "XiaomiMiMo/MiMo-V2.5-Pro",
@@ -15680,9 +15771,9 @@
           "output": 2.2
         },
         "glm-5.3": {
-          "cache_read": 0.26,
-          "input": 1.4,
-          "output": 4.4
+          "cache_read": 0.2,
+          "input": 0.95,
+          "output": 3.4
         },
         "glm-5.3-flash": {
           "cache_read": 0.03,
@@ -16424,7 +16515,7 @@
         "glm-5": 64000,
         "glm-5.1": 163840,
         "glm-5.2": 262144,
-        "glm-5.3": 1048576,
+        "glm-5.3": 128000,
         "glm-5.3-flash": 1048576,
         "gte-large-en-v1.5": 1024,
         "kimi-k2.5": 262144,
@@ -17209,10 +17300,22 @@
         "amazon/amazon.nova-micro-v1:0@us": 128000,
         "amazon/amazon.nova-pro-v1:0": 300000,
         "amazon/amazon.nova-pro-v1:0@us": 300000,
+        "amazon/google.gemma-3-12b-it": 128000,
+        "amazon/google.gemma-3-12b-it@us": 128000,
+        "amazon/google.gemma-3-27b-it": 128000,
+        "amazon/google.gemma-3-27b-it@us": 128000,
+        "amazon/google.gemma-3-4b-it": 128000,
+        "amazon/google.gemma-3-4b-it@us": 128000,
         "amazon/mistral.pixtral-large-2502-v1:0": 128000,
         "amazon/mistral.pixtral-large-2502-v1:0@us": 128000,
+        "amazon/mistral.voxtral-mini-3b-2507": 128000,
+        "amazon/mistral.voxtral-mini-3b-2507@us": 128000,
+        "amazon/mistral.voxtral-small-24b-2507": 128000,
+        "amazon/mistral.voxtral-small-24b-2507@us": 128000,
         "amazon/moonshot.kimi-k2-thinking": 128000,
         "amazon/moonshotai.kimi-k2.5": 262144,
+        "amazon/openai.gpt-oss-safeguard-20b": 128000,
+        "amazon/openai.gpt-oss-safeguard-20b@us": 128000,
         "amazon/zai.glm-4.7-flash": 200000,
         "amazon/zai.glm-4.7-flash@us": 200000,
         "anthropic/claude-fable-5": 1000000,
@@ -17260,6 +17363,9 @@
         "deepinfra/deepseek-ai/DeepSeek-V4-Flash-0731": 1048576,
         "deepinfra/deepseek-ai/DeepSeek-V4-Pro-0813": 1048576,
         "deepinfra/deepseek-ai/DeepSeek-V4.1-Flash": 1048576,
+        "deepinfra/google/gemma-3-12b-it": 131072,
+        "deepinfra/google/gemma-3-27b-it": 131072,
+        "deepinfra/google/gemma-3-4b-it": 131072,
         "deepinfra/meta-llama/Llama-3.2-11B-Vision-Instruct": 131072,
         "deepinfra/meta-llama/Llama-3.3-70B-Instruct": 131072,
         "deepinfra/meta-llama/Llama-Guard-3-8B": 131072,
@@ -17311,6 +17417,8 @@
         "google/gemini-pro-latest": 1048576,
         "groq/openai/gpt-oss-120b": 131072,
         "groq/openai/gpt-oss-20b": 131072,
+        "groq/openai/gpt-oss-safeguard-20b": 131072,
+        "infomaniak/mistralai/Ministral-3-14B-Instruct-2512": 100000,
         "ionos/meta-llama/Llama-3.3-70B-Instruct": 128000,
         "ionos/openai/gpt-oss-120b": 131072,
         "minimax/MiniMax-M2": 204800,
@@ -17336,6 +17444,7 @@
         "moonshot/kimi-k3": 1048576,
         "nebius/deepseek-ai/DeepSeek-V4-Flash-0731": 1024000,
         "nebius/deepseek-ai/DeepSeek-V4-Pro-0813": 979000,
+        "nebius/google/gemma-3-27b-it": 110000,
         "nebius/meta-llama/Llama-3.3-70B-Instruct": 131072,
         "nebius/nvidia/Nemotron-3-Ultra-550b-a55b": 1048576,
         "nebius/nvidia/nemotron-3-super-120b-a12b": 262144,
@@ -17385,6 +17494,7 @@
         "perplexityai/sonar-reasoning-pro": 128000,
         "qwen/deepseek-v4-flash-0731": 1000000,
         "qwen/deepseek-v4-pro-0813": 1000000,
+        "qwen/deepseek-v4.1-flash": 1000000,
         "qwen/qwen-max": 32768,
         "qwen/qwen-vl-max": 131072,
         "qwen/qwen-vl-plus": 131072,
@@ -17408,13 +17518,16 @@
         "qwen/qwen3.8-max-0902": 1000000,
         "qwen/qwq-plus": 131072,
         "scaleway/deepseek-v4-flash-0731": 256000,
+        "scaleway/gemma-3-27b-it": 40000,
         "scaleway/gpt-oss-120b": 128000,
         "scaleway/llama-3.3-70b-instruct": 128000,
         "tensorx/deepseek/deepseek-v4-flash-0731": 1048576,
         "tensorx/deepseek/deepseek-v4-pro-0813": 1048576,
+        "tensorx/deepseek/deepseek-v4.1-flash": 1048576,
         "tensorx/moonshotai/kimi-k2.5": 262144,
         "together_ai/deepseek-ai/DeepSeek-V4-Flash-0731": 1048576,
         "together_ai/deepseek-ai/DeepSeek-V4-Pro-0813": 1048576,
+        "together_ai/deepseek-ai/DeepSeek-V4.1-Flash": 1048576,
         "together_ai/meta-models/Muse-Glimmer-30B": 131072,
         "together_ai/openai/gpt-oss-120b": 131072,
         "together_ai/openai/gpt-oss-20b": 131072,
@@ -17489,6 +17602,30 @@
           "input": 0.8,
           "output": 3.2
         },
+        "amazon/google.gemma-3-12b-it": {
+          "input": 0.09,
+          "output": 0.29
+        },
+        "amazon/google.gemma-3-12b-it@us": {
+          "input": 0.09,
+          "output": 0.29
+        },
+        "amazon/google.gemma-3-27b-it": {
+          "input": 0.23,
+          "output": 0.38
+        },
+        "amazon/google.gemma-3-27b-it@us": {
+          "input": 0.23,
+          "output": 0.38
+        },
+        "amazon/google.gemma-3-4b-it": {
+          "input": 0.04,
+          "output": 0.08
+        },
+        "amazon/google.gemma-3-4b-it@us": {
+          "input": 0.04,
+          "output": 0.08
+        },
         "amazon/mistral.pixtral-large-2502-v1:0": {
           "input": 2.0,
           "output": 6.0
@@ -17497,6 +17634,22 @@
           "input": 2.0,
           "output": 6.0
         },
+        "amazon/mistral.voxtral-mini-3b-2507": {
+          "input": 0.04,
+          "output": 0.04
+        },
+        "amazon/mistral.voxtral-mini-3b-2507@us": {
+          "input": 0.04,
+          "output": 0.04
+        },
+        "amazon/mistral.voxtral-small-24b-2507": {
+          "input": 0.1,
+          "output": 0.3
+        },
+        "amazon/mistral.voxtral-small-24b-2507@us": {
+          "input": 0.1,
+          "output": 0.3
+        },
         "amazon/moonshot.kimi-k2-thinking": {
           "input": 0.6,
           "output": 2.5
@@ -17504,6 +17657,14 @@
         "amazon/moonshotai.kimi-k2.5": {
           "input": 0.6,
           "output": 3.0
+        },
+        "amazon/openai.gpt-oss-safeguard-20b": {
+          "input": 0.07,
+          "output": 0.2
+        },
+        "amazon/openai.gpt-oss-safeguard-20b@us": {
+          "input": 0.07,
+          "output": 0.2
         },
         "amazon/zai.glm-4.7-flash": {
           "input": 0.07,
@@ -17743,8 +17904,20 @@
         },
         "deepinfra/deepseek-ai/DeepSeek-V4.1-Flash": {
           "cache_read": 0.006,
-          "input": 0.3,
-          "output": 1.2
+          "input": 0.2,
+          "output": 0.6
+        },
+        "deepinfra/google/gemma-3-12b-it": {
+          "input": 0.05,
+          "output": 0.15
+        },
+        "deepinfra/google/gemma-3-27b-it": {
+          "input": 0.08,
+          "output": 0.16
+        },
+        "deepinfra/google/gemma-3-4b-it": {
+          "input": 0.05,
+          "output": 0.1
         },
         "deepinfra/meta-llama/Llama-3.2-11B-Vision-Instruct": {
           "input": 0.345,
@@ -18001,13 +18174,22 @@
           "input": 0.075,
           "output": 0.3
         },
+        "groq/openai/gpt-oss-safeguard-20b": {
+          "cache_read": 0.0375,
+          "input": 0.075,
+          "output": 0.3
+        },
+        "infomaniak/mistralai/Ministral-3-14B-Instruct-2512": {
+          "input": 0.34776,
+          "output": 0.46368
+        },
         "ionos/meta-llama/Llama-3.3-70B-Instruct": {
-          "input": 0.75504,
-          "output": 0.75504
+          "input": 0.75348,
+          "output": 0.75348
         },
         "ionos/openai/gpt-oss-120b": {
-          "input": 0.17424,
-          "output": 0.75504
+          "input": 0.17388,
+          "output": 0.75348
         },
         "minimax/MiniMax-M2": {
           "input": 0.3,
@@ -18119,6 +18301,11 @@
           "cache_read": 1.32,
           "input": 1.32,
           "output": 3.96
+        },
+        "nebius/google/gemma-3-27b-it": {
+          "cache_read": 0.1,
+          "input": 0.1,
+          "output": 0.3
         },
         "nebius/meta-llama/Llama-3.3-70B-Instruct": {
           "cache_read": 0.13,
@@ -18241,7 +18428,6 @@
           "output": 1.25
         },
         "openai/gpt-5.4-pro": {
-          "cache_read": 3.0,
           "input": 30.0,
           "output": 180.0
         },
@@ -18251,7 +18437,6 @@
           "output": 30.0
         },
         "openai/gpt-5.5-pro": {
-          "cache_read": 3.0,
           "input": 30.0,
           "output": 180.0
         },
@@ -18291,7 +18476,6 @@
           "output": 4.5
         },
         "openai/gpt-pro-latest": {
-          "cache_read": 3.0,
           "input": 30.0,
           "output": 180.0
         },
@@ -18348,12 +18532,16 @@
           "output": 8.0
         },
         "qwen/deepseek-v4-flash-0731": {
-          "input": 0.176,
-          "output": 0.528
+          "input": 0.352,
+          "output": 1.056
         },
         "qwen/deepseek-v4-pro-0813": {
-          "input": 0.5808,
-          "output": 1.7424
+          "input": 1.122,
+          "output": 3.366
+        },
+        "qwen/deepseek-v4.1-flash": {
+          "input": 0.3,
+          "output": 1.2
         },
         "qwen/qwen-max": {
           "cache_read": 0.32,
@@ -18465,16 +18653,20 @@
           "output": 2.4
         },
         "scaleway/deepseek-v4-flash-0731": {
-          "input": 0.46464,
-          "output": 0.92928
+          "input": 0.46368,
+          "output": 0.92736
+        },
+        "scaleway/gemma-3-27b-it": {
+          "input": 0.287125,
+          "output": 0.57425
         },
         "scaleway/gpt-oss-120b": {
-          "input": 0.17424,
-          "output": 0.69696
+          "input": 0.17388,
+          "output": 0.69552
         },
         "scaleway/llama-3.3-70b-instruct": {
-          "input": 1.045439,
-          "output": 1.045439
+          "input": 1.04328,
+          "output": 1.04328
         },
         "tensorx/deepseek/deepseek-v4-flash-0731": {
           "cache_read": 0.0625,
@@ -18485,6 +18677,11 @@
           "cache_read": 0.5,
           "input": 2.0,
           "output": 4.0
+        },
+        "tensorx/deepseek/deepseek-v4.1-flash": {
+          "cache_read": 0.125,
+          "input": 0.5,
+          "output": 1.5
         },
         "tensorx/moonshotai/kimi-k2.5": {
           "cache_read": 0.125,
@@ -18500,6 +18697,11 @@
           "cache_read": 0.13,
           "input": 1.32,
           "output": 3.96
+        },
+        "together_ai/deepseek-ai/DeepSeek-V4.1-Flash": {
+          "cache_read": 0.006,
+          "input": 0.3,
+          "output": 1.2
         },
         "together_ai/meta-models/Muse-Glimmer-30B": {
           "cache_read": 0.04,
@@ -18763,6 +18965,16 @@
         }
       },
       "modelEffortValues": {
+        "amazon/openai.gpt-oss-safeguard-20b": [
+          "low",
+          "medium",
+          "high"
+        ],
+        "amazon/openai.gpt-oss-safeguard-20b@us": [
+          "low",
+          "medium",
+          "high"
+        ],
         "anthropic/claude-fable-5": [
           "low",
           "medium",
@@ -19194,6 +19406,11 @@
           "medium",
           "high"
         ],
+        "groq/openai/gpt-oss-safeguard-20b": [
+          "low",
+          "medium",
+          "high"
+        ],
         "ionos/openai/gpt-oss-120b": [
           "low",
           "medium",
@@ -19446,6 +19663,12 @@
           "high",
           "max"
         ],
+        "qwen/deepseek-v4.1-flash": [
+          "none",
+          "low",
+          "high",
+          "max"
+        ],
         "qwen/qwen3.8-2.4t-a95b": [
           "low",
           "medium",
@@ -19499,6 +19722,12 @@
           "high",
           "max"
         ],
+        "tensorx/deepseek/deepseek-v4.1-flash": [
+          "none",
+          "low",
+          "high",
+          "max"
+        ],
         "together_ai/deepseek-ai/DeepSeek-V4-Flash-0731": [
           "none",
           "low",
@@ -19506,6 +19735,12 @@
           "max"
         ],
         "together_ai/deepseek-ai/DeepSeek-V4-Pro-0813": [
+          "none",
+          "low",
+          "high",
+          "max"
+        ],
+        "together_ai/deepseek-ai/DeepSeek-V4.1-Flash": [
           "none",
           "low",
           "high",
@@ -19723,10 +19958,22 @@
         "amazon/amazon.nova-micro-v1:0@us": "Nova Micro (US)",
         "amazon/amazon.nova-pro-v1:0": "Nova Pro",
         "amazon/amazon.nova-pro-v1:0@us": "Nova Pro (US)",
+        "amazon/google.gemma-3-12b-it": "Gemma 3 12B IT (Amazon Bedrock)",
+        "amazon/google.gemma-3-12b-it@us": "Gemma 3 12B IT (Amazon Bedrock, US)",
+        "amazon/google.gemma-3-27b-it": "Gemma 3 27B IT (Amazon Bedrock)",
+        "amazon/google.gemma-3-27b-it@us": "Gemma 3 27B IT (Amazon Bedrock, US)",
+        "amazon/google.gemma-3-4b-it": "Gemma 3 4B IT (Amazon Bedrock)",
+        "amazon/google.gemma-3-4b-it@us": "Gemma 3 4B IT (Amazon Bedrock, US)",
         "amazon/mistral.pixtral-large-2502-v1:0": "Pixtral Large (25.02) (Amazon Bedrock)",
         "amazon/mistral.pixtral-large-2502-v1:0@us": "Pixtral Large (25.02) (Amazon Bedrock, US)",
+        "amazon/mistral.voxtral-mini-3b-2507": "Voxtral Mini 3B 2507 (Amazon Bedrock)",
+        "amazon/mistral.voxtral-mini-3b-2507@us": "Voxtral Mini 3B 2507 (Amazon Bedrock, US)",
+        "amazon/mistral.voxtral-small-24b-2507": "Voxtral Small 24B 2507 (Amazon Bedrock)",
+        "amazon/mistral.voxtral-small-24b-2507@us": "Voxtral Small 24B 2507 (Amazon Bedrock, US)",
         "amazon/moonshot.kimi-k2-thinking": "Kimi K2 Thinking (Amazon Bedrock)",
         "amazon/moonshotai.kimi-k2.5": "Kimi K2.5 (Amazon Bedrock)",
+        "amazon/openai.gpt-oss-safeguard-20b": "GPT OSS Safeguard 20B (Amazon Bedrock)",
+        "amazon/openai.gpt-oss-safeguard-20b@us": "GPT OSS Safeguard 20B (Amazon Bedrock, US)",
         "amazon/zai.glm-4.7-flash": "GLM-4.7-Flash (Amazon Bedrock)",
         "amazon/zai.glm-4.7-flash@us": "GLM-4.7-Flash (Amazon Bedrock, US)",
         "anthropic/claude-fable-5": "Claude Fable 5",
@@ -19774,6 +20021,9 @@
         "deepinfra/deepseek-ai/DeepSeek-V4-Flash-0731": "DeepSeek V4 Flash 0731 (Deep Infra)",
         "deepinfra/deepseek-ai/DeepSeek-V4-Pro-0813": "DeepSeek V4 Pro 0813 (Deep Infra)",
         "deepinfra/deepseek-ai/DeepSeek-V4.1-Flash": "DeepSeek V4.1 Flash (Deep Infra)",
+        "deepinfra/google/gemma-3-12b-it": "Gemma 3 12B IT (Deep Infra)",
+        "deepinfra/google/gemma-3-27b-it": "Gemma 3 27B IT (Deep Infra)",
+        "deepinfra/google/gemma-3-4b-it": "Gemma 3 4B IT (Deep Infra)",
         "deepinfra/meta-llama/Llama-3.2-11B-Vision-Instruct": "Llama-3.2-11B-Vision-Instruct (Deep Infra)",
         "deepinfra/meta-llama/Llama-3.3-70B-Instruct": "Llama-3.3-70B-Instruct (Deep Infra)",
         "deepinfra/meta-llama/Llama-Guard-3-8B": "Llama-Guard-3-8B (Deep Infra)",
@@ -19825,6 +20075,8 @@
         "google/gemini-pro-latest": "Gemini Pro Latest (Gemini 3.1 Pro Preview)",
         "groq/openai/gpt-oss-120b": "GPT OSS 120B (Groq)",
         "groq/openai/gpt-oss-20b": "GPT OSS 20B (Groq)",
+        "groq/openai/gpt-oss-safeguard-20b": "GPT OSS Safeguard 20B (Groq)",
+        "infomaniak/mistralai/Ministral-3-14B-Instruct-2512": "Ministral 3 14B (Infomaniak)",
         "ionos/meta-llama/Llama-3.3-70B-Instruct": "Llama-3.3-70B-Instruct (IONOS)",
         "ionos/openai/gpt-oss-120b": "GPT OSS 120B (IONOS)",
         "minimax/MiniMax-M2": "MiniMax-M2",
@@ -19850,6 +20102,7 @@
         "moonshot/kimi-k3": "Kimi K3",
         "nebius/deepseek-ai/DeepSeek-V4-Flash-0731": "DeepSeek V4 Flash 0731 (Nebius)",
         "nebius/deepseek-ai/DeepSeek-V4-Pro-0813": "DeepSeek V4 Pro 0813 (Nebius)",
+        "nebius/google/gemma-3-27b-it": "Gemma 3 27B IT (Nebius)",
         "nebius/meta-llama/Llama-3.3-70B-Instruct": "Llama-3.3-70B-Instruct (Nebius)",
         "nebius/nvidia/Nemotron-3-Ultra-550b-a55b": "Nemotron 3 Ultra 550B A55B (Nebius)",
         "nebius/nvidia/nemotron-3-super-120b-a12b": "Nemotron 3 Super 120B A12B (Nebius)",
@@ -19899,6 +20152,7 @@
         "perplexityai/sonar-reasoning-pro": "Sonar Reasoning Pro",
         "qwen/deepseek-v4-flash-0731": "DeepSeek V4 Flash 0731 (Alibaba)",
         "qwen/deepseek-v4-pro-0813": "DeepSeek V4 Pro 0813 (Alibaba)",
+        "qwen/deepseek-v4.1-flash": "DeepSeek V4.1 Flash (Alibaba)",
         "qwen/qwen-max": "Qwen Max",
         "qwen/qwen-vl-max": "Qwen-VL Max",
         "qwen/qwen-vl-plus": "Qwen-VL Plus",
@@ -19922,13 +20176,16 @@
         "qwen/qwen3.8-max-0902": "Qwen3.8 Max 0902",
         "qwen/qwq-plus": "QwQ Plus",
         "scaleway/deepseek-v4-flash-0731": "DeepSeek V4 Flash 0731 (Scaleway)",
+        "scaleway/gemma-3-27b-it": "Gemma 3 27B IT (Scaleway)",
         "scaleway/gpt-oss-120b": "GPT OSS 120B (Scaleway)",
         "scaleway/llama-3.3-70b-instruct": "Llama-3.3-70B-Instruct (Scaleway)",
         "tensorx/deepseek/deepseek-v4-flash-0731": "DeepSeek V4 Flash 0731 (TensorX)",
         "tensorx/deepseek/deepseek-v4-pro-0813": "DeepSeek V4 Pro 0813 (TensorX)",
+        "tensorx/deepseek/deepseek-v4.1-flash": "DeepSeek V4.1 Flash (TensorX)",
         "tensorx/moonshotai/kimi-k2.5": "Kimi K2.5 (TensorX)",
         "together_ai/deepseek-ai/DeepSeek-V4-Flash-0731": "DeepSeek V4 Flash 0731 (Together AI)",
         "together_ai/deepseek-ai/DeepSeek-V4-Pro-0813": "DeepSeek V4 Pro 0813 (Together AI)",
+        "together_ai/deepseek-ai/DeepSeek-V4.1-Flash": "DeepSeek V4.1 Flash (Together AI)",
         "together_ai/meta-models/Muse-Glimmer-30B": "Muse Glimmer 30B (Together AI)",
         "together_ai/openai/gpt-oss-120b": "GPT OSS 120B (Together AI)",
         "together_ai/openai/gpt-oss-20b": "GPT OSS 20B (Together AI)",
@@ -19985,10 +20242,22 @@
         "amazon/amazon.nova-micro-v1:0@us": 10000,
         "amazon/amazon.nova-pro-v1:0": 10000,
         "amazon/amazon.nova-pro-v1:0@us": 10000,
+        "amazon/google.gemma-3-12b-it": 131072,
+        "amazon/google.gemma-3-12b-it@us": 131072,
+        "amazon/google.gemma-3-27b-it": 131072,
+        "amazon/google.gemma-3-27b-it@us": 131072,
+        "amazon/google.gemma-3-4b-it": 131072,
+        "amazon/google.gemma-3-4b-it@us": 131072,
         "amazon/mistral.pixtral-large-2502-v1:0": 8192,
         "amazon/mistral.pixtral-large-2502-v1:0@us": 8192,
+        "amazon/mistral.voxtral-mini-3b-2507": 32768,
+        "amazon/mistral.voxtral-mini-3b-2507@us": 32768,
+        "amazon/mistral.voxtral-small-24b-2507": 32768,
+        "amazon/mistral.voxtral-small-24b-2507@us": 32768,
         "amazon/moonshot.kimi-k2-thinking": 262144,
         "amazon/moonshotai.kimi-k2.5": 262144,
+        "amazon/openai.gpt-oss-safeguard-20b": 131072,
+        "amazon/openai.gpt-oss-safeguard-20b@us": 131072,
         "amazon/zai.glm-4.7-flash": 131072,
         "amazon/zai.glm-4.7-flash@us": 131072,
         "anthropic/claude-fable-5": 128000,
@@ -20036,6 +20305,9 @@
         "deepinfra/deepseek-ai/DeepSeek-V4-Flash-0731": 384000,
         "deepinfra/deepseek-ai/DeepSeek-V4-Pro-0813": 384000,
         "deepinfra/deepseek-ai/DeepSeek-V4.1-Flash": 384000,
+        "deepinfra/google/gemma-3-12b-it": 131072,
+        "deepinfra/google/gemma-3-27b-it": 131072,
+        "deepinfra/google/gemma-3-4b-it": 131072,
         "deepinfra/meta-llama/Llama-3.2-11B-Vision-Instruct": 4096,
         "deepinfra/meta-llama/Llama-3.3-70B-Instruct": 4096,
         "deepinfra/meta-llama/Llama-Guard-3-8B": 4096,
@@ -20087,6 +20359,8 @@
         "google/gemini-pro-latest": 65536,
         "groq/openai/gpt-oss-120b": 32768,
         "groq/openai/gpt-oss-20b": 32768,
+        "groq/openai/gpt-oss-safeguard-20b": 131072,
+        "infomaniak/mistralai/Ministral-3-14B-Instruct-2512": 262144,
         "ionos/meta-llama/Llama-3.3-70B-Instruct": 4096,
         "ionos/openai/gpt-oss-120b": 32768,
         "minimax/MiniMax-M2": 131072,
@@ -20112,6 +20386,7 @@
         "moonshot/kimi-k3": 131072,
         "nebius/deepseek-ai/DeepSeek-V4-Flash-0731": 384000,
         "nebius/deepseek-ai/DeepSeek-V4-Pro-0813": 384000,
+        "nebius/google/gemma-3-27b-it": 131072,
         "nebius/meta-llama/Llama-3.3-70B-Instruct": 4096,
         "nebius/nvidia/Nemotron-3-Ultra-550b-a55b": 128000,
         "nebius/nvidia/nemotron-3-super-120b-a12b": 262144,
@@ -20161,6 +20436,7 @@
         "perplexityai/sonar-reasoning-pro": 4096,
         "qwen/deepseek-v4-flash-0731": 384000,
         "qwen/deepseek-v4-pro-0813": 384000,
+        "qwen/deepseek-v4.1-flash": 384000,
         "qwen/qwen-max": 8192,
         "qwen/qwen-vl-max": 8192,
         "qwen/qwen-vl-plus": 8192,
@@ -20184,13 +20460,16 @@
         "qwen/qwen3.8-max-0902": 131072,
         "qwen/qwq-plus": 8192,
         "scaleway/deepseek-v4-flash-0731": 384000,
+        "scaleway/gemma-3-27b-it": 131072,
         "scaleway/gpt-oss-120b": 32768,
         "scaleway/llama-3.3-70b-instruct": 4096,
         "tensorx/deepseek/deepseek-v4-flash-0731": 384000,
         "tensorx/deepseek/deepseek-v4-pro-0813": 384000,
+        "tensorx/deepseek/deepseek-v4.1-flash": 384000,
         "tensorx/moonshotai/kimi-k2.5": 262144,
         "together_ai/deepseek-ai/DeepSeek-V4-Flash-0731": 384000,
         "together_ai/deepseek-ai/DeepSeek-V4-Pro-0813": 384000,
+        "together_ai/deepseek-ai/DeepSeek-V4.1-Flash": 384000,
         "together_ai/meta-models/Muse-Glimmer-30B": 131072,
         "together_ai/openai/gpt-oss-120b": 32768,
         "together_ai/openai/gpt-oss-20b": 32768,
@@ -20248,10 +20527,22 @@
         "amazon/amazon.nova-micro-v1:0@us": false,
         "amazon/amazon.nova-pro-v1:0": false,
         "amazon/amazon.nova-pro-v1:0@us": false,
+        "amazon/google.gemma-3-12b-it": false,
+        "amazon/google.gemma-3-12b-it@us": false,
+        "amazon/google.gemma-3-27b-it": false,
+        "amazon/google.gemma-3-27b-it@us": false,
+        "amazon/google.gemma-3-4b-it": false,
+        "amazon/google.gemma-3-4b-it@us": false,
         "amazon/mistral.pixtral-large-2502-v1:0": false,
         "amazon/mistral.pixtral-large-2502-v1:0@us": false,
+        "amazon/mistral.voxtral-mini-3b-2507": false,
+        "amazon/mistral.voxtral-mini-3b-2507@us": false,
+        "amazon/mistral.voxtral-small-24b-2507": false,
+        "amazon/mistral.voxtral-small-24b-2507@us": false,
         "amazon/moonshot.kimi-k2-thinking": true,
         "amazon/moonshotai.kimi-k2.5": true,
+        "amazon/openai.gpt-oss-safeguard-20b": true,
+        "amazon/openai.gpt-oss-safeguard-20b@us": true,
         "amazon/zai.glm-4.7-flash": true,
         "amazon/zai.glm-4.7-flash@us": true,
         "anthropic/claude-fable-5": true,
@@ -20299,6 +20590,9 @@
         "deepinfra/deepseek-ai/DeepSeek-V4-Flash-0731": true,
         "deepinfra/deepseek-ai/DeepSeek-V4-Pro-0813": true,
         "deepinfra/deepseek-ai/DeepSeek-V4.1-Flash": true,
+        "deepinfra/google/gemma-3-12b-it": false,
+        "deepinfra/google/gemma-3-27b-it": false,
+        "deepinfra/google/gemma-3-4b-it": false,
         "deepinfra/meta-llama/Llama-3.2-11B-Vision-Instruct": false,
         "deepinfra/meta-llama/Llama-3.3-70B-Instruct": false,
         "deepinfra/meta-llama/Llama-Guard-3-8B": false,
@@ -20350,6 +20644,8 @@
         "google/gemini-pro-latest": true,
         "groq/openai/gpt-oss-120b": true,
         "groq/openai/gpt-oss-20b": true,
+        "groq/openai/gpt-oss-safeguard-20b": true,
+        "infomaniak/mistralai/Ministral-3-14B-Instruct-2512": false,
         "ionos/meta-llama/Llama-3.3-70B-Instruct": false,
         "ionos/openai/gpt-oss-120b": true,
         "minimax/MiniMax-M2": true,
@@ -20375,6 +20671,7 @@
         "moonshot/kimi-k3": true,
         "nebius/deepseek-ai/DeepSeek-V4-Flash-0731": true,
         "nebius/deepseek-ai/DeepSeek-V4-Pro-0813": true,
+        "nebius/google/gemma-3-27b-it": false,
         "nebius/meta-llama/Llama-3.3-70B-Instruct": false,
         "nebius/nvidia/Nemotron-3-Ultra-550b-a55b": true,
         "nebius/nvidia/nemotron-3-super-120b-a12b": true,
@@ -20424,6 +20721,7 @@
         "perplexityai/sonar-reasoning-pro": true,
         "qwen/deepseek-v4-flash-0731": true,
         "qwen/deepseek-v4-pro-0813": true,
+        "qwen/deepseek-v4.1-flash": true,
         "qwen/qwen-max": false,
         "qwen/qwen-vl-max": false,
         "qwen/qwen-vl-plus": false,
@@ -20447,13 +20745,16 @@
         "qwen/qwen3.8-max-0902": true,
         "qwen/qwq-plus": true,
         "scaleway/deepseek-v4-flash-0731": true,
+        "scaleway/gemma-3-27b-it": false,
         "scaleway/gpt-oss-120b": true,
         "scaleway/llama-3.3-70b-instruct": false,
         "tensorx/deepseek/deepseek-v4-flash-0731": true,
         "tensorx/deepseek/deepseek-v4-pro-0813": true,
+        "tensorx/deepseek/deepseek-v4.1-flash": true,
         "tensorx/moonshotai/kimi-k2.5": true,
         "together_ai/deepseek-ai/DeepSeek-V4-Flash-0731": true,
         "together_ai/deepseek-ai/DeepSeek-V4-Pro-0813": true,
+        "together_ai/deepseek-ai/DeepSeek-V4.1-Flash": true,
         "together_ai/meta-models/Muse-Glimmer-30B": true,
         "together_ai/openai/gpt-oss-120b": true,
         "together_ai/openai/gpt-oss-20b": true,
@@ -20510,10 +20811,22 @@
         "amazon/amazon.nova-micro-v1:0@us": true,
         "amazon/amazon.nova-pro-v1:0": true,
         "amazon/amazon.nova-pro-v1:0@us": true,
+        "amazon/google.gemma-3-12b-it": false,
+        "amazon/google.gemma-3-12b-it@us": false,
+        "amazon/google.gemma-3-27b-it": false,
+        "amazon/google.gemma-3-27b-it@us": false,
+        "amazon/google.gemma-3-4b-it": false,
+        "amazon/google.gemma-3-4b-it@us": false,
         "amazon/mistral.pixtral-large-2502-v1:0": true,
         "amazon/mistral.pixtral-large-2502-v1:0@us": true,
+        "amazon/mistral.voxtral-mini-3b-2507": false,
+        "amazon/mistral.voxtral-mini-3b-2507@us": false,
+        "amazon/mistral.voxtral-small-24b-2507": false,
+        "amazon/mistral.voxtral-small-24b-2507@us": false,
         "amazon/moonshot.kimi-k2-thinking": false,
         "amazon/moonshotai.kimi-k2.5": true,
+        "amazon/openai.gpt-oss-safeguard-20b": false,
+        "amazon/openai.gpt-oss-safeguard-20b@us": false,
         "amazon/zai.glm-4.7-flash": true,
         "amazon/zai.glm-4.7-flash@us": true,
         "anthropic/claude-fable-5": true,
@@ -20561,6 +20874,9 @@
         "deepinfra/deepseek-ai/DeepSeek-V4-Flash-0731": true,
         "deepinfra/deepseek-ai/DeepSeek-V4-Pro-0813": true,
         "deepinfra/deepseek-ai/DeepSeek-V4.1-Flash": true,
+        "deepinfra/google/gemma-3-12b-it": true,
+        "deepinfra/google/gemma-3-27b-it": true,
+        "deepinfra/google/gemma-3-4b-it": true,
         "deepinfra/meta-llama/Llama-3.2-11B-Vision-Instruct": false,
         "deepinfra/meta-llama/Llama-3.3-70B-Instruct": true,
         "deepinfra/meta-llama/Llama-Guard-3-8B": false,
@@ -20612,6 +20928,8 @@
         "google/gemini-pro-latest": true,
         "groq/openai/gpt-oss-120b": true,
         "groq/openai/gpt-oss-20b": true,
+        "groq/openai/gpt-oss-safeguard-20b": true,
+        "infomaniak/mistralai/Ministral-3-14B-Instruct-2512": false,
         "ionos/meta-llama/Llama-3.3-70B-Instruct": false,
         "ionos/openai/gpt-oss-120b": false,
         "minimax/MiniMax-M2": true,
@@ -20637,6 +20955,7 @@
         "moonshot/kimi-k3": true,
         "nebius/deepseek-ai/DeepSeek-V4-Flash-0731": true,
         "nebius/deepseek-ai/DeepSeek-V4-Pro-0813": true,
+        "nebius/google/gemma-3-27b-it": true,
         "nebius/meta-llama/Llama-3.3-70B-Instruct": true,
         "nebius/nvidia/Nemotron-3-Ultra-550b-a55b": true,
         "nebius/nvidia/nemotron-3-super-120b-a12b": true,
@@ -20686,6 +21005,7 @@
         "perplexityai/sonar-reasoning-pro": false,
         "qwen/deepseek-v4-flash-0731": true,
         "qwen/deepseek-v4-pro-0813": true,
+        "qwen/deepseek-v4.1-flash": true,
         "qwen/qwen-max": false,
         "qwen/qwen-vl-max": false,
         "qwen/qwen-vl-plus": false,
@@ -20709,13 +21029,16 @@
         "qwen/qwen3.8-max-0902": true,
         "qwen/qwq-plus": false,
         "scaleway/deepseek-v4-flash-0731": true,
+        "scaleway/gemma-3-27b-it": false,
         "scaleway/gpt-oss-120b": true,
         "scaleway/llama-3.3-70b-instruct": true,
         "tensorx/deepseek/deepseek-v4-flash-0731": true,
         "tensorx/deepseek/deepseek-v4-pro-0813": true,
+        "tensorx/deepseek/deepseek-v4.1-flash": true,
         "tensorx/moonshotai/kimi-k2.5": true,
         "together_ai/deepseek-ai/DeepSeek-V4-Flash-0731": true,
         "together_ai/deepseek-ai/DeepSeek-V4-Pro-0813": true,
+        "together_ai/deepseek-ai/DeepSeek-V4.1-Flash": true,
         "together_ai/meta-models/Muse-Glimmer-30B": true,
         "together_ai/openai/gpt-oss-120b": true,
         "together_ai/openai/gpt-oss-20b": true,
@@ -20773,10 +21096,22 @@
         "amazon/amazon.nova-micro-v1:0@us": false,
         "amazon/amazon.nova-pro-v1:0": true,
         "amazon/amazon.nova-pro-v1:0@us": true,
+        "amazon/google.gemma-3-12b-it": true,
+        "amazon/google.gemma-3-12b-it@us": true,
+        "amazon/google.gemma-3-27b-it": true,
+        "amazon/google.gemma-3-27b-it@us": true,
+        "amazon/google.gemma-3-4b-it": true,
+        "amazon/google.gemma-3-4b-it@us": true,
         "amazon/mistral.pixtral-large-2502-v1:0": false,
         "amazon/mistral.pixtral-large-2502-v1:0@us": false,
+        "amazon/mistral.voxtral-mini-3b-2507": false,
+        "amazon/mistral.voxtral-mini-3b-2507@us": false,
+        "amazon/mistral.voxtral-small-24b-2507": false,
+        "amazon/mistral.voxtral-small-24b-2507@us": false,
         "amazon/moonshot.kimi-k2-thinking": false,
         "amazon/moonshotai.kimi-k2.5": true,
+        "amazon/openai.gpt-oss-safeguard-20b": false,
+        "amazon/openai.gpt-oss-safeguard-20b@us": false,
         "amazon/zai.glm-4.7-flash": false,
         "amazon/zai.glm-4.7-flash@us": false,
         "anthropic/claude-fable-5": true,
@@ -20824,6 +21159,9 @@
         "deepinfra/deepseek-ai/DeepSeek-V4-Flash-0731": false,
         "deepinfra/deepseek-ai/DeepSeek-V4-Pro-0813": false,
         "deepinfra/deepseek-ai/DeepSeek-V4.1-Flash": true,
+        "deepinfra/google/gemma-3-12b-it": true,
+        "deepinfra/google/gemma-3-27b-it": true,
+        "deepinfra/google/gemma-3-4b-it": true,
         "deepinfra/meta-llama/Llama-3.2-11B-Vision-Instruct": true,
         "deepinfra/meta-llama/Llama-3.3-70B-Instruct": false,
         "deepinfra/meta-llama/Llama-Guard-3-8B": false,
@@ -20875,6 +21213,8 @@
         "google/gemini-pro-latest": true,
         "groq/openai/gpt-oss-120b": false,
         "groq/openai/gpt-oss-20b": false,
+        "groq/openai/gpt-oss-safeguard-20b": false,
+        "infomaniak/mistralai/Ministral-3-14B-Instruct-2512": false,
         "ionos/meta-llama/Llama-3.3-70B-Instruct": false,
         "ionos/openai/gpt-oss-120b": false,
         "minimax/MiniMax-M2": false,
@@ -20900,6 +21240,7 @@
         "moonshot/kimi-k3": true,
         "nebius/deepseek-ai/DeepSeek-V4-Flash-0731": false,
         "nebius/deepseek-ai/DeepSeek-V4-Pro-0813": false,
+        "nebius/google/gemma-3-27b-it": true,
         "nebius/meta-llama/Llama-3.3-70B-Instruct": false,
         "nebius/nvidia/Nemotron-3-Ultra-550b-a55b": false,
         "nebius/nvidia/nemotron-3-super-120b-a12b": false,
@@ -20949,6 +21290,7 @@
         "perplexityai/sonar-reasoning-pro": true,
         "qwen/deepseek-v4-flash-0731": false,
         "qwen/deepseek-v4-pro-0813": false,
+        "qwen/deepseek-v4.1-flash": true,
         "qwen/qwen-max": false,
         "qwen/qwen-vl-max": true,
         "qwen/qwen-vl-plus": true,
@@ -20972,13 +21314,16 @@
         "qwen/qwen3.8-max-0902": true,
         "qwen/qwq-plus": false,
         "scaleway/deepseek-v4-flash-0731": false,
+        "scaleway/gemma-3-27b-it": true,
         "scaleway/gpt-oss-120b": false,
         "scaleway/llama-3.3-70b-instruct": false,
         "tensorx/deepseek/deepseek-v4-flash-0731": false,
         "tensorx/deepseek/deepseek-v4-pro-0813": false,
+        "tensorx/deepseek/deepseek-v4.1-flash": true,
         "tensorx/moonshotai/kimi-k2.5": true,
         "together_ai/deepseek-ai/DeepSeek-V4-Flash-0731": false,
         "together_ai/deepseek-ai/DeepSeek-V4-Pro-0813": false,
+        "together_ai/deepseek-ai/DeepSeek-V4.1-Flash": true,
         "together_ai/meta-models/Muse-Glimmer-30B": true,
         "together_ai/openai/gpt-oss-120b": false,
         "together_ai/openai/gpt-oss-20b": false,
@@ -21035,10 +21380,22 @@
         "amazon/amazon.nova-micro-v1:0@us",
         "amazon/amazon.nova-pro-v1:0",
         "amazon/amazon.nova-pro-v1:0@us",
+        "amazon/google.gemma-3-12b-it",
+        "amazon/google.gemma-3-12b-it@us",
+        "amazon/google.gemma-3-27b-it",
+        "amazon/google.gemma-3-27b-it@us",
+        "amazon/google.gemma-3-4b-it",
+        "amazon/google.gemma-3-4b-it@us",
         "amazon/mistral.pixtral-large-2502-v1:0",
         "amazon/mistral.pixtral-large-2502-v1:0@us",
+        "amazon/mistral.voxtral-mini-3b-2507",
+        "amazon/mistral.voxtral-mini-3b-2507@us",
+        "amazon/mistral.voxtral-small-24b-2507",
+        "amazon/mistral.voxtral-small-24b-2507@us",
         "amazon/moonshot.kimi-k2-thinking",
         "amazon/moonshotai.kimi-k2.5",
+        "amazon/openai.gpt-oss-safeguard-20b",
+        "amazon/openai.gpt-oss-safeguard-20b@us",
         "amazon/zai.glm-4.7-flash",
         "amazon/zai.glm-4.7-flash@us",
         "anthropic/claude-fable-5",
@@ -21086,6 +21443,9 @@
         "deepinfra/deepseek-ai/DeepSeek-V4-Flash-0731",
         "deepinfra/deepseek-ai/DeepSeek-V4-Pro-0813",
         "deepinfra/deepseek-ai/DeepSeek-V4.1-Flash",
+        "deepinfra/google/gemma-3-12b-it",
+        "deepinfra/google/gemma-3-27b-it",
+        "deepinfra/google/gemma-3-4b-it",
         "deepinfra/meta-llama/Llama-3.2-11B-Vision-Instruct",
         "deepinfra/meta-llama/Llama-3.3-70B-Instruct",
         "deepinfra/meta-llama/Llama-Guard-3-8B",
@@ -21137,6 +21497,8 @@
         "google/gemini-pro-latest",
         "groq/openai/gpt-oss-120b",
         "groq/openai/gpt-oss-20b",
+        "groq/openai/gpt-oss-safeguard-20b",
+        "infomaniak/mistralai/Ministral-3-14B-Instruct-2512",
         "ionos/meta-llama/Llama-3.3-70B-Instruct",
         "ionos/openai/gpt-oss-120b",
         "minimax/MiniMax-M2",
@@ -21162,6 +21524,7 @@
         "moonshot/kimi-k3",
         "nebius/deepseek-ai/DeepSeek-V4-Flash-0731",
         "nebius/deepseek-ai/DeepSeek-V4-Pro-0813",
+        "nebius/google/gemma-3-27b-it",
         "nebius/meta-llama/Llama-3.3-70B-Instruct",
         "nebius/nvidia/Nemotron-3-Ultra-550b-a55b",
         "nebius/nvidia/nemotron-3-super-120b-a12b",
@@ -21211,6 +21574,7 @@
         "perplexityai/sonar-reasoning-pro",
         "qwen/deepseek-v4-flash-0731",
         "qwen/deepseek-v4-pro-0813",
+        "qwen/deepseek-v4.1-flash",
         "qwen/qwen-max",
         "qwen/qwen-vl-max",
         "qwen/qwen-vl-plus",
@@ -21234,13 +21598,16 @@
         "qwen/qwen3.8-max-0902",
         "qwen/qwq-plus",
         "scaleway/deepseek-v4-flash-0731",
+        "scaleway/gemma-3-27b-it",
         "scaleway/gpt-oss-120b",
         "scaleway/llama-3.3-70b-instruct",
         "tensorx/deepseek/deepseek-v4-flash-0731",
         "tensorx/deepseek/deepseek-v4-pro-0813",
+        "tensorx/deepseek/deepseek-v4.1-flash",
         "tensorx/moonshotai/kimi-k2.5",
         "together_ai/deepseek-ai/DeepSeek-V4-Flash-0731",
         "together_ai/deepseek-ai/DeepSeek-V4-Pro-0813",
+        "together_ai/deepseek-ai/DeepSeek-V4.1-Flash",
         "together_ai/meta-models/Muse-Glimmer-30B",
         "together_ai/openai/gpt-oss-120b",
         "together_ai/openai/gpt-oss-20b",
@@ -21316,6 +21683,7 @@
         "deepseek-v4-pro-0813": 1000000,
         "fugu-ultra-v1-0": 1000000,
         "fugu-ultra-v1-1": 1000000,
+        "fugu-ultra-v2-0": 1000000,
         "gemma-3-27b": 128000,
         "gemma-4-26b-a4b": 262144,
         "glm-4-5-flash": 200000,
@@ -21401,6 +21769,11 @@
           "output": 45.0
         },
         "fugu-ultra-v1-1": {
+          "cache_read": 0.5,
+          "input": 5.0,
+          "output": 30.0
+        },
+        "fugu-ultra-v2-0": {
           "cache_read": 0.5,
           "input": 5.0,
           "output": 30.0
@@ -21708,6 +22081,11 @@
           "xhigh",
           "max"
         ],
+        "fugu-ultra-v2-0": [
+          "high",
+          "xhigh",
+          "max"
+        ],
         "gemma-4-26b-a4b": [
           "none",
           "low",
@@ -21942,6 +22320,7 @@
         "deepseek-v4-pro-0813": "DeepSeek V4 Pro 0813",
         "fugu-ultra-v1-0": "Fugu Ultra v1.0",
         "fugu-ultra-v1-1": "Fugu Ultra v1.1",
+        "fugu-ultra-v2-0": "Fugu Ultra v2.0",
         "gemma-3-27b": "Gemma 3 27B",
         "gemma-4-26b-a4b": "Gemma 4 26B-A4B",
         "glm-4-5-flash": "GLM 4.5 Flash",
@@ -22003,6 +22382,7 @@
         "deepseek-v4-pro-0813": 393216,
         "fugu-ultra-v1-0": 131072,
         "fugu-ultra-v1-1": 131072,
+        "fugu-ultra-v2-0": 131072,
         "gemma-3-27b": 8192,
         "gemma-4-26b-a4b": 32768,
         "glm-4-5-flash": 98304,
@@ -22065,6 +22445,7 @@
         "deepseek-v4-pro-0813": true,
         "fugu-ultra-v1-0": true,
         "fugu-ultra-v1-1": true,
+        "fugu-ultra-v2-0": true,
         "gemma-3-27b": false,
         "gemma-4-26b-a4b": true,
         "glm-4-5-flash": true,
@@ -22126,6 +22507,7 @@
         "deepseek-v4-pro-0813": true,
         "fugu-ultra-v1-0": true,
         "fugu-ultra-v1-1": true,
+        "fugu-ultra-v2-0": true,
         "gemma-3-27b": false,
         "gemma-4-26b-a4b": true,
         "glm-4-5-flash": true,
@@ -22188,6 +22570,7 @@
         "deepseek-v4-pro-0813": false,
         "fugu-ultra-v1-0": true,
         "fugu-ultra-v1-1": true,
+        "fugu-ultra-v2-0": true,
         "gemma-3-27b": true,
         "gemma-4-26b-a4b": true,
         "glm-4-5-flash": false,
@@ -22249,6 +22632,7 @@
         "deepseek-v4-pro-0813",
         "fugu-ultra-v1-0",
         "fugu-ultra-v1-1",
+        "fugu-ultra-v2-0",
         "gemma-3-27b",
         "gemma-4-26b-a4b",
         "glm-4-5-flash",
@@ -25650,6 +26034,8 @@
         "meta/llama-3.3-70b-instruct-maas": "openai",
         "meta/llama-4-maverick-17b-128e-instruct-maas": "openai",
         "moonshotai/kimi-k2-thinking-maas": "openai",
+        "openai/gpt-oss-120b-maas": "openai",
+        "openai/gpt-oss-20b-maas": "openai",
         "qwen/qwen3-235b-a22b-instruct-2507-maas": "openai",
         "xai/grok-4.1-fast-non-reasoning": "openai",
         "xai/grok-4.1-fast-reasoning": "openai",
@@ -26738,6 +27124,7 @@
       "modelApiFormats": {},
       "modelContextSizes": {
         "deepseek-v4-flash-0731": 1000000,
+        "deepseek-v4.1-flash": 1000000,
         "devstral-2-123b-instruct-2512": 200000,
         "gemma-3-27b-it": 40000,
         "gemma4": 262144,
@@ -26782,6 +27169,11 @@
           "cache_read": 0.0456,
           "input": 0.1596,
           "output": 0.399
+        },
+        "deepseek-v4.1-flash": {
+          "cache_read": 0.0127776,
+          "input": 0.255552,
+          "output": 1.27776
         },
         "devstral-2-123b-instruct-2512": {
           "input": 0.57,
@@ -26960,6 +27352,13 @@
           "medium",
           "high"
         ],
+        "deepseek-v4.1-flash": [
+          "none",
+          "minimal",
+          "low",
+          "medium",
+          "high"
+        ],
         "gemma4": [
           "none",
           "minimal",
@@ -27120,6 +27519,7 @@
       },
       "modelNames": {
         "deepseek-v4-flash-0731": "DeepSeek V4 Flash 0731",
+        "deepseek-v4.1-flash": "DeepSeek V4.1 Flash",
         "devstral-2-123b-instruct-2512": "Devstral 2",
         "gemma-3-27b-it": "Gemma 3 27B",
         "gemma4": "gemma4",
@@ -27161,6 +27561,7 @@
       },
       "modelOutputTokens": {
         "deepseek-v4-flash-0731": 384000,
+        "deepseek-v4.1-flash": 384000,
         "devstral-2-123b-instruct-2512": 16384,
         "gemma-3-27b-it": 8192,
         "gemma4": 32768,
@@ -27203,6 +27604,7 @@
       "modelReasoningEfforts": {},
       "modelReasoningSupport": {
         "deepseek-v4-flash-0731": true,
+        "deepseek-v4.1-flash": true,
         "devstral-2-123b-instruct-2512": false,
         "gemma-3-27b-it": false,
         "gemma4": true,
@@ -27244,6 +27646,7 @@
       },
       "modelToolCall": {
         "deepseek-v4-flash-0731": true,
+        "deepseek-v4.1-flash": true,
         "devstral-2-123b-instruct-2512": true,
         "gemma-3-27b-it": true,
         "gemma4": true,
@@ -27286,6 +27689,7 @@
       "modelToolModes": {},
       "modelVisionSupport": {
         "deepseek-v4-flash-0731": false,
+        "deepseek-v4.1-flash": true,
         "devstral-2-123b-instruct-2512": false,
         "gemma-3-27b-it": true,
         "gemma4": true,
@@ -27327,6 +27731,7 @@
       },
       "models": [
         "deepseek-v4-flash-0731",
+        "deepseek-v4.1-flash",
         "devstral-2-123b-instruct-2512",
         "gemma-3-27b-it",
         "gemma4",
@@ -30009,19 +30414,19 @@
           "output": 1.2
         },
         "gemma-4-26b-a4b-it": {
-          "cache_read": 0.061,
-          "input": 0.122,
-          "output": 0.42
+          "cache_read": 0.051,
+          "input": 0.102,
+          "output": 0.356
         },
         "glm-5": {
           "cache_read": 0.43,
           "input": 0.86,
-          "output": 2.784
+          "output": 2.752
         },
         "glm-5.1": {
-          "cache_read": 0.663,
-          "input": 1.326,
-          "output": 4.22
+          "cache_read": 0.659,
+          "input": 1.318,
+          "output": 4.308
         },
         "glm-5.2": {
           "cache_read": 0.152432,
@@ -30039,9 +30444,9 @@
           "output": 0.5444
         },
         "gpt-oss-120b": {
-          "cache_read": 0.089,
-          "input": 0.178,
-          "output": 0.68
+          "cache_read": 0.084,
+          "input": 0.168,
+          "output": 0.66
         },
         "inkling": {
           "cache_read": 0.185096,
@@ -30079,14 +30484,14 @@
           "output": 1.0386
         },
         "llama-4-maverick-17b-128e-instruct-fp8": {
-          "cache_read": 0.137,
-          "input": 0.274,
-          "output": 0.8992
+          "cache_read": 0.1275,
+          "input": 0.255,
+          "output": 0.8365
         },
         "minimax-m2.7": {
-          "cache_read": 0.202,
-          "input": 0.404,
-          "output": 1.496
+          "cache_read": 0.198,
+          "input": 0.396,
+          "output": 1.464
         },
         "minimax-m3": {
           "cache_read": 0.064239,
@@ -34816,8 +35221,8 @@
         "deepseek/deepseek-v4-flash": 1024000,
         "deepseek/deepseek-v4-flash-0731": 1048576,
         "deepseek/deepseek-v4-flash-vision-exp": 1048576,
-        "deepseek/deepseek-v4-pro": 1024000,
-        "deepseek/deepseek-v4-pro-0813": 1048576,
+        "deepseek/deepseek-v4-pro": 1048576,
+        "deepseek/deepseek-v4-pro-0813": 1024000,
         "deepseek/deepseek-v4.1-flash": 1048576,
         "dots-studio/dots-3-note-preview:free": 512000,
         "google/gemini-2.5-flash": 1048576,
@@ -34845,7 +35250,7 @@
         "google/gemma-3-12b-it": 131072,
         "google/gemma-3-27b-it": 131072,
         "google/gemma-3-4b-it": 131072,
-        "google/gemma-4-26b-a4b-it": 131072,
+        "google/gemma-4-26b-a4b-it": 262144,
         "google/gemma-4-31b-it": 262144,
         "google/lyria-3-clip-preview": 1048576,
         "google/lyria-3-pro-preview": 1048576,
@@ -34858,7 +35263,10 @@
         "inclusionai/ling-3.0-flash-fin": 262144,
         "inclusionai/ling-3.0-flash-fin:free": 262144,
         "inclusionai/ling-3.0-flash-sante:free": 262144,
+        "inclusionai/ling-3.0-flash-vl": 131072,
         "inclusionai/ling-3.0-flash-vl:free": 262144,
+        "inference-net/schematron-v2-small": 128000,
+        "inference-net/schematron-v2-turbo": 128000,
         "kilo-auto/balanced": 1000000,
         "kilo-auto/efficient": 1000000,
         "kilo-auto/free": 256000,
@@ -34890,7 +35298,7 @@
         "minimax/minimax-m2": 204800,
         "minimax/minimax-m2-her": 65536,
         "minimax/minimax-m2.1": 204800,
-        "minimax/minimax-m2.5": 204800,
+        "minimax/minimax-m2.5": 200000,
         "minimax/minimax-m2.7": 204800,
         "minimax/minimax-m3": 524288,
         "mistralai/codestral-2508": 256000,
@@ -34930,7 +35338,7 @@
         "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free": 256000,
         "nvidia/nemotron-3-super-120b-a12b": 262144,
         "nvidia/nemotron-3-super-120b-a12b:free": 262144,
-        "nvidia/nemotron-3-ultra-550b-a55b": 256000,
+        "nvidia/nemotron-3-ultra-550b-a55b": 202800,
         "nvidia/nemotron-3-ultra-550b-a55b:free": 1000000,
         "nvidia/nemotron-3.5-content-safety": 131072,
         "nvidia/nemotron-3.5-content-safety:free": 128000,
@@ -35017,12 +35425,12 @@
         "qwen/qwen-plus": 1000000,
         "qwen/qwen-plus-2025-07-28": 1000000,
         "qwen/qwen2.5-vl-72b-instruct": 128000,
-        "qwen/qwen3-14b": 131072,
+        "qwen/qwen3-14b": 40960,
         "qwen/qwen3-235b-a22b": 131072,
         "qwen/qwen3-235b-a22b-2507": 262144,
         "qwen/qwen3-235b-a22b-thinking-2507": 131072,
         "qwen/qwen3-30b-a3b": 40960,
-        "qwen/qwen3-30b-a3b-instruct-2507": 262144,
+        "qwen/qwen3-30b-a3b-instruct-2507": 128000,
         "qwen/qwen3-30b-a3b-thinking-2507": 81920,
         "qwen/qwen3-32b": 40960,
         "qwen/qwen3-8b": 131072,
@@ -35059,7 +35467,7 @@
         "qwen/qwen3.7-max": 1000000,
         "qwen/qwen3.7-plus": 1000000,
         "qwen/qwen3.8-2.4t-a95b": 1000000,
-        "qwen/qwen3.8-27b": 1000000,
+        "qwen/qwen3.8-27b": 262144,
         "qwen/qwen3.8-flash": 1000000,
         "qwen/qwen3.8-max-0902": 1000000,
         "rekaai/reka-edge": 16384,
@@ -35091,10 +35499,9 @@
         "thedrummer/cydonia-24b-v4.1": 131072,
         "thedrummer/skyfall-36b-v2": 32768,
         "thedrummer/unslopnemo-12b": 1024000,
-        "thinkingmachines/inkling": 1048576,
+        "thinkingmachines/inkling": 524288,
         "thinkingmachines/inkling-small": 524288,
         "thinkingmachines/inkling-small:free": 1048576,
-        "thinkingmachines/inkling:free": 1048576,
         "undi95/remm-slerp-l2-13b": 6144,
         "upstage/solar-pro-3": 131072,
         "upstage/solar-pro4": 524288,
@@ -35117,8 +35524,8 @@
         "z-ai/glm-5": 198000,
         "z-ai/glm-5-turbo": 202752,
         "z-ai/glm-5.1": 200000,
-        "z-ai/glm-5.2": 1000000,
-        "z-ai/glm-5.3": 1048576,
+        "z-ai/glm-5.2": 1048576,
+        "z-ai/glm-5.3": 1048575,
         "z-ai/glm-5.3-flash": 1048576,
         "z-ai/glm-5v-turbo": 202752,
         "~anthropic/claude-fable-latest": 1000000,
@@ -35129,8 +35536,11 @@
         "~google/gemini-flash-latest": 1048576,
         "~google/gemini-pro-latest": 1048576,
         "~moonshotai/kimi-latest": 1048576,
-        "~openai/gpt-latest": 1050000,
+        "~openai/gpt-astra-latest": 1050000,
+        "~openai/gpt-luna-latest": 1050000,
         "~openai/gpt-mini-latest": 400000,
+        "~openai/gpt-sol-latest": 1050000,
+        "~openai/gpt-terra-latest": 1050000,
         "~x-ai/grok-latest": 500000,
         "~z-ai/glm-flash-latest": 1048576,
         "~z-ai/glm-latest": 1048576
@@ -35600,9 +36010,24 @@
           "input": 0.0,
           "output": 0.0
         },
+        "inclusionai/ling-3.0-flash-vl": {
+          "cache_read": 0.012,
+          "input": 0.06,
+          "output": 0.18
+        },
         "inclusionai/ling-3.0-flash-vl:free": {
           "input": 0.0,
           "output": 0.0
+        },
+        "inference-net/schematron-v2-small": {
+          "cache_read": 0.05,
+          "input": 0.05,
+          "output": 0.23
+        },
+        "inference-net/schematron-v2-turbo": {
+          "cache_read": 0.03,
+          "input": 0.03,
+          "output": 0.15
         },
         "kilo-auto/balanced": {
           "cache_read": 0.0325,
@@ -35949,9 +36374,8 @@
           "output": 0.0
         },
         "nvidia/nemotron-3.5-lightning": {
-          "cache_read": 0.04,
-          "input": 0.08,
-          "output": 0.2
+          "input": 0.065,
+          "output": 0.18
         },
         "nvidia/nemotron-3.5-lightning:free": {
           "input": 0.0,
@@ -36695,10 +37119,6 @@
           "input": 0.0,
           "output": 0.0
         },
-        "thinkingmachines/inkling:free": {
-          "input": 0.0,
-          "output": 0.0
-        },
         "undi95/remm-slerp-l2-13b": {
           "input": 0.35,
           "output": 0.65
@@ -36851,9 +37271,9 @@
           "output": 10.0
         },
         "~deepseek/deepseek-v4-flash-latest": {
-          "cache_read": 0.013,
-          "input": 0.05,
-          "output": 0.16
+          "cache_read": 0.00112,
+          "input": 0.0352,
+          "output": 0.1056
         },
         "~google/gemini-flash-latest": {
           "cache_read": 0.075,
@@ -36868,20 +37288,38 @@
           "output": 12.0
         },
         "~moonshotai/kimi-latest": {
-          "cache_read": 0.261,
-          "input": 2.34,
-          "output": 11.7
+          "cache_read": 0.23,
+          "input": 2.1,
+          "output": 10.95
         },
-        "~openai/gpt-latest": {
-          "cache_read": 0.2,
-          "cache_write": 2.5,
-          "input": 2.0,
-          "output": 10.0
+        "~openai/gpt-astra-latest": {
+          "cache_read": 1.0,
+          "cache_write": 12.5,
+          "input": 10.0,
+          "output": 50.0
+        },
+        "~openai/gpt-luna-latest": {
+          "cache_read": 0.02,
+          "cache_write": 0.25,
+          "input": 0.2,
+          "output": 1.2
         },
         "~openai/gpt-mini-latest": {
           "cache_read": 0.075,
           "input": 0.75,
           "output": 4.5
+        },
+        "~openai/gpt-sol-latest": {
+          "cache_read": 0.2,
+          "cache_write": 2.5,
+          "input": 2.0,
+          "output": 10.0
+        },
+        "~openai/gpt-terra-latest": {
+          "cache_read": 0.2,
+          "cache_write": 2.5,
+          "input": 2.0,
+          "output": 12.0
         },
         "~x-ai/grok-latest": {
           "cache_read": 0.5,
@@ -36894,9 +37332,9 @@
           "output": 0.25
         },
         "~z-ai/glm-latest": {
-          "cache_read": 0.194,
-          "input": 0.97,
-          "output": 3.3077
+          "cache_read": 0.184,
+          "input": 0.92,
+          "output": 3.1372
         }
       },
       "modelEffortValues": {
@@ -37239,6 +37677,10 @@
           "high"
         ],
         "inclusionai/ling-3.0-flash-sante:free": [
+          "none",
+          "high"
+        ],
+        "inclusionai/ling-3.0-flash-vl": [
           "none",
           "high"
         ],
@@ -37910,14 +38352,6 @@
           "high",
           "max"
         ],
-        "thinkingmachines/inkling:free": [
-          "none",
-          "minimal",
-          "low",
-          "medium",
-          "high",
-          "max"
-        ],
         "upstage/solar-pro-3": [
           "none",
           "high"
@@ -38072,7 +38506,14 @@
           "high",
           "max"
         ],
-        "~openai/gpt-latest": [
+        "~openai/gpt-astra-latest": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "~openai/gpt-luna-latest": [
           "none",
           "low",
           "medium",
@@ -38086,6 +38527,22 @@
           "medium",
           "high",
           "xhigh"
+        ],
+        "~openai/gpt-sol-latest": [
+          "none",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "~openai/gpt-terra-latest": [
+          "none",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
         ],
         "~x-ai/grok-latest": [
           "low",
@@ -38199,7 +38656,10 @@
         "inclusionai/ling-3.0-flash-fin": "inclusionAI: Ling 3.0 Flash Fin",
         "inclusionai/ling-3.0-flash-fin:free": "inclusionAI: Ling 3.0 Flash Fin (free)",
         "inclusionai/ling-3.0-flash-sante:free": "inclusionAI: Ling 3.0 Flash Sante (free)",
+        "inclusionai/ling-3.0-flash-vl": "inclusionAI: Ling 3.0 Flash VL",
         "inclusionai/ling-3.0-flash-vl:free": "inclusionAI: Ling 3.0 Flash VL (free)",
+        "inference-net/schematron-v2-small": "Inference.net: Schematron V2 Small",
+        "inference-net/schematron-v2-turbo": "Inference.net: Schematron V2 Turbo",
         "kilo-auto/balanced": "Auto Balanced",
         "kilo-auto/efficient": "Auto Efficient",
         "kilo-auto/free": "Auto Free",
@@ -38252,7 +38712,7 @@
         "mistralai/mistral-small-3.1-24b-instruct": "Mistral: Mistral Small 3.1 24B",
         "mistralai/mistral-small-3.2-24b-instruct": "Mistral: Mistral Small 3.2 24B",
         "mistralai/mixtral-8x22b-instruct": "Mistral: Mixtral 8x22B Instruct",
-        "mistralai/voxtral-small-24b-2507": "Mistral: Voxtral Small 24B 2507",
+        "mistralai/voxtral-small-24b-2507": "Voxtral Small 24B 2507",
         "moonshotai/kimi-k2": "MoonshotAI: Kimi K2 0711",
         "moonshotai/kimi-k2-0905": "MoonshotAI: Kimi K2 0905",
         "moonshotai/kimi-k2-thinking": "Kimi K2 Thinking",
@@ -38435,7 +38895,6 @@
         "thinkingmachines/inkling": "Inkling",
         "thinkingmachines/inkling-small": "Inkling Small",
         "thinkingmachines/inkling-small:free": "Thinking Machines: Inkling Small (free)",
-        "thinkingmachines/inkling:free": "Thinking Machines: Inkling (free)",
         "undi95/remm-slerp-l2-13b": "ReMM SLERP 13B",
         "upstage/solar-pro-3": "Upstage: Solar Pro 3",
         "upstage/solar-pro4": "Upstage: Solar Pro 4",
@@ -38463,15 +38922,18 @@
         "z-ai/glm-5.3-flash": "GLM-5.3-Flash",
         "z-ai/glm-5v-turbo": "GLM-5V-Turbo",
         "~anthropic/claude-fable-latest": "Anthropic: Claude Fable Latest ($$$$)",
-        "~anthropic/claude-haiku-latest": "Anthropic Claude Haiku Latest",
+        "~anthropic/claude-haiku-latest": "Anthropic: Claude Haiku Latest",
         "~anthropic/claude-opus-latest": "Anthropic: Claude Opus Latest",
-        "~anthropic/claude-sonnet-latest": "Anthropic Claude Sonnet Latest",
-        "~deepseek/deepseek-v4-flash-latest": "DeepSeek V4 Flash Latest",
-        "~google/gemini-flash-latest": "Google Gemini Flash Latest",
-        "~google/gemini-pro-latest": "Google Gemini Pro Latest",
-        "~moonshotai/kimi-latest": "MoonshotAI Kimi Latest",
-        "~openai/gpt-latest": "OpenAI GPT Latest",
-        "~openai/gpt-mini-latest": "OpenAI GPT Mini Latest",
+        "~anthropic/claude-sonnet-latest": "Anthropic: Claude Sonnet Latest",
+        "~deepseek/deepseek-v4-flash-latest": "DeepSeek: DeepSeek V4 Flash Latest",
+        "~google/gemini-flash-latest": "Google: Gemini Flash Latest",
+        "~google/gemini-pro-latest": "Google: Gemini Pro Latest",
+        "~moonshotai/kimi-latest": "MoonshotAI: Kimi Latest",
+        "~openai/gpt-astra-latest": "OpenAI: GPT Astra Latest ($$$$)",
+        "~openai/gpt-luna-latest": "OpenAI: GPT Luna Latest",
+        "~openai/gpt-mini-latest": "OpenAI: GPT Mini Latest",
+        "~openai/gpt-sol-latest": "OpenAI: GPT Sol Latest",
+        "~openai/gpt-terra-latest": "OpenAI: GPT Terra Latest",
         "~x-ai/grok-latest": "xAI: Grok Latest",
         "~z-ai/glm-flash-latest": "Z.ai: GLM Flash Latest",
         "~z-ai/glm-latest": "Z.ai: GLM Latest"
@@ -38529,8 +38991,8 @@
         "deepseek/deepseek-v4-flash": 384000,
         "deepseek/deepseek-v4-flash-0731": 943718,
         "deepseek/deepseek-v4-flash-vision-exp": 943718,
-        "deepseek/deepseek-v4-pro": 384000,
-        "deepseek/deepseek-v4-pro-0813": 943718,
+        "deepseek/deepseek-v4-pro": 393216,
+        "deepseek/deepseek-v4-pro-0813": 384000,
         "deepseek/deepseek-v4.1-flash": 384000,
         "dots-studio/dots-3-note-preview:free": 460800,
         "google/gemini-2.5-flash": 65535,
@@ -38558,7 +39020,7 @@
         "google/gemma-3-12b-it": 16384,
         "google/gemma-3-27b-it": 117964,
         "google/gemma-3-4b-it": 16384,
-        "google/gemma-4-26b-a4b-it": 32768,
+        "google/gemma-4-26b-a4b-it": 235929,
         "google/gemma-4-31b-it": 16384,
         "google/lyria-3-clip-preview": 65536,
         "google/lyria-3-pro-preview": 65536,
@@ -38571,7 +39033,10 @@
         "inclusionai/ling-3.0-flash-fin": 235929,
         "inclusionai/ling-3.0-flash-fin:free": 32768,
         "inclusionai/ling-3.0-flash-sante:free": 32768,
+        "inclusionai/ling-3.0-flash-vl": 32768,
         "inclusionai/ling-3.0-flash-vl:free": 32768,
+        "inference-net/schematron-v2-small": 4096,
+        "inference-net/schematron-v2-turbo": 8192,
         "kilo-auto/balanced": 65536,
         "kilo-auto/efficient": 65536,
         "kilo-auto/free": 10000,
@@ -38603,7 +39068,7 @@
         "minimax/minimax-m2": 131072,
         "minimax/minimax-m2-her": 2048,
         "minimax/minimax-m2.1": 131072,
-        "minimax/minimax-m2.5": 131072,
+        "minimax/minimax-m2.5": 128000,
         "minimax/minimax-m2.7": 131072,
         "minimax/minimax-m3": 512000,
         "mistralai/codestral-2508": 204800,
@@ -38625,9 +39090,9 @@
         "mistralai/mistral-small-3.2-24b-instruct": 16384,
         "mistralai/mixtral-8x22b-instruct": 52428,
         "mistralai/voxtral-small-24b-2507": 26214,
-        "moonshotai/kimi-k2": 100352,
-        "moonshotai/kimi-k2-0905": 100352,
-        "moonshotai/kimi-k2-thinking": 100352,
+        "moonshotai/kimi-k2": 98304,
+        "moonshotai/kimi-k2-0905": 98304,
+        "moonshotai/kimi-k2-thinking": 98304,
         "moonshotai/kimi-k2.5": 235929,
         "moonshotai/kimi-k2.6": 235929,
         "moonshotai/kimi-k2.7-code": 235929,
@@ -38643,7 +39108,7 @@
         "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free": 65536,
         "nvidia/nemotron-3-super-120b-a12b": 16384,
         "nvidia/nemotron-3-super-120b-a12b:free": 235929,
-        "nvidia/nemotron-3-ultra-550b-a55b": 32768,
+        "nvidia/nemotron-3-ultra-550b-a55b": 182520,
         "nvidia/nemotron-3-ultra-550b-a55b:free": 65536,
         "nvidia/nemotron-3.5-content-safety": 117964,
         "nvidia/nemotron-3.5-content-safety:free": 8192,
@@ -38730,12 +39195,12 @@
         "qwen/qwen-plus": 32768,
         "qwen/qwen-plus-2025-07-28": 32768,
         "qwen/qwen2.5-vl-72b-instruct": 115200,
-        "qwen/qwen3-14b": 8192,
+        "qwen/qwen3-14b": 16384,
         "qwen/qwen3-235b-a22b": 8192,
-        "qwen/qwen3-235b-a22b-2507": 16384,
+        "qwen/qwen3-235b-a22b-2507": 235929,
         "qwen/qwen3-235b-a22b-thinking-2507": 117964,
         "qwen/qwen3-30b-a3b": 16384,
-        "qwen/qwen3-30b-a3b-instruct-2507": 235929,
+        "qwen/qwen3-30b-a3b-instruct-2507": 32000,
         "qwen/qwen3-30b-a3b-thinking-2507": 32768,
         "qwen/qwen3-32b": 16384,
         "qwen/qwen3-8b": 8192,
@@ -38804,10 +39269,9 @@
         "thedrummer/cydonia-24b-v4.1": 117964,
         "thedrummer/skyfall-36b-v2": 29491,
         "thedrummer/unslopnemo-12b": 819200,
-        "thinkingmachines/inkling": 32768,
+        "thinkingmachines/inkling": 471859,
         "thinkingmachines/inkling-small": 262144,
         "thinkingmachines/inkling-small:free": 262144,
-        "thinkingmachines/inkling:free": 262144,
         "undi95/remm-slerp-l2-13b": 5529,
         "upstage/solar-pro-3": 117964,
         "upstage/solar-pro4": 131072,
@@ -38831,19 +39295,22 @@
         "z-ai/glm-5-turbo": 131072,
         "z-ai/glm-5.1": 128000,
         "z-ai/glm-5.2": 131072,
-        "z-ai/glm-5.3": 943718,
+        "z-ai/glm-5.3": 943717,
         "z-ai/glm-5.3-flash": 131072,
         "z-ai/glm-5v-turbo": 131072,
         "~anthropic/claude-fable-latest": 128000,
         "~anthropic/claude-haiku-latest": 64000,
         "~anthropic/claude-opus-latest": 128000,
         "~anthropic/claude-sonnet-latest": 128000,
-        "~deepseek/deepseek-v4-flash-latest": 393216,
+        "~deepseek/deepseek-v4-flash-latest": 131072,
         "~google/gemini-flash-latest": 65536,
         "~google/gemini-pro-latest": 65536,
         "~moonshotai/kimi-latest": 943718,
-        "~openai/gpt-latest": 128000,
+        "~openai/gpt-astra-latest": 128000,
+        "~openai/gpt-luna-latest": 128000,
         "~openai/gpt-mini-latest": 128000,
+        "~openai/gpt-sol-latest": 128000,
+        "~openai/gpt-terra-latest": 128000,
         "~x-ai/grok-latest": 450000,
         "~z-ai/glm-flash-latest": 131072,
         "~z-ai/glm-latest": 943718
@@ -38944,7 +39411,10 @@
         "inclusionai/ling-3.0-flash-fin": true,
         "inclusionai/ling-3.0-flash-fin:free": true,
         "inclusionai/ling-3.0-flash-sante:free": true,
+        "inclusionai/ling-3.0-flash-vl": true,
         "inclusionai/ling-3.0-flash-vl:free": true,
+        "inference-net/schematron-v2-small": false,
+        "inference-net/schematron-v2-turbo": false,
         "kilo-auto/balanced": true,
         "kilo-auto/efficient": true,
         "kilo-auto/free": true,
@@ -39180,7 +39650,6 @@
         "thinkingmachines/inkling": true,
         "thinkingmachines/inkling-small": true,
         "thinkingmachines/inkling-small:free": true,
-        "thinkingmachines/inkling:free": true,
         "undi95/remm-slerp-l2-13b": false,
         "upstage/solar-pro-3": true,
         "upstage/solar-pro4": true,
@@ -39215,8 +39684,11 @@
         "~google/gemini-flash-latest": true,
         "~google/gemini-pro-latest": true,
         "~moonshotai/kimi-latest": true,
-        "~openai/gpt-latest": true,
+        "~openai/gpt-astra-latest": true,
+        "~openai/gpt-luna-latest": true,
         "~openai/gpt-mini-latest": true,
+        "~openai/gpt-sol-latest": true,
+        "~openai/gpt-terra-latest": true,
         "~x-ai/grok-latest": true,
         "~z-ai/glm-flash-latest": true,
         "~z-ai/glm-latest": true
@@ -39316,7 +39788,10 @@
         "inclusionai/ling-3.0-flash-fin": true,
         "inclusionai/ling-3.0-flash-fin:free": true,
         "inclusionai/ling-3.0-flash-sante:free": true,
+        "inclusionai/ling-3.0-flash-vl": true,
         "inclusionai/ling-3.0-flash-vl:free": true,
+        "inference-net/schematron-v2-small": false,
+        "inference-net/schematron-v2-turbo": false,
         "kilo-auto/balanced": true,
         "kilo-auto/efficient": true,
         "kilo-auto/free": true,
@@ -39552,7 +40027,6 @@
         "thinkingmachines/inkling": true,
         "thinkingmachines/inkling-small": true,
         "thinkingmachines/inkling-small:free": true,
-        "thinkingmachines/inkling:free": true,
         "undi95/remm-slerp-l2-13b": false,
         "upstage/solar-pro-3": true,
         "upstage/solar-pro4": true,
@@ -39587,8 +40061,11 @@
         "~google/gemini-flash-latest": true,
         "~google/gemini-pro-latest": true,
         "~moonshotai/kimi-latest": true,
-        "~openai/gpt-latest": true,
+        "~openai/gpt-astra-latest": true,
+        "~openai/gpt-luna-latest": true,
         "~openai/gpt-mini-latest": true,
+        "~openai/gpt-sol-latest": true,
+        "~openai/gpt-terra-latest": true,
         "~x-ai/grok-latest": true,
         "~z-ai/glm-flash-latest": true,
         "~z-ai/glm-latest": true
@@ -39689,7 +40166,10 @@
         "inclusionai/ling-3.0-flash-fin": false,
         "inclusionai/ling-3.0-flash-fin:free": false,
         "inclusionai/ling-3.0-flash-sante:free": false,
+        "inclusionai/ling-3.0-flash-vl": true,
         "inclusionai/ling-3.0-flash-vl:free": true,
+        "inference-net/schematron-v2-small": false,
+        "inference-net/schematron-v2-turbo": false,
         "kilo-auto/balanced": true,
         "kilo-auto/efficient": true,
         "kilo-auto/free": false,
@@ -39925,7 +40405,6 @@
         "thinkingmachines/inkling": true,
         "thinkingmachines/inkling-small": true,
         "thinkingmachines/inkling-small:free": true,
-        "thinkingmachines/inkling:free": true,
         "undi95/remm-slerp-l2-13b": false,
         "upstage/solar-pro-3": false,
         "upstage/solar-pro4": false,
@@ -39960,8 +40439,11 @@
         "~google/gemini-flash-latest": true,
         "~google/gemini-pro-latest": true,
         "~moonshotai/kimi-latest": true,
-        "~openai/gpt-latest": true,
+        "~openai/gpt-astra-latest": true,
+        "~openai/gpt-luna-latest": true,
         "~openai/gpt-mini-latest": true,
+        "~openai/gpt-sol-latest": true,
+        "~openai/gpt-terra-latest": true,
         "~x-ai/grok-latest": true,
         "~z-ai/glm-flash-latest": true,
         "~z-ai/glm-latest": false
@@ -40061,7 +40543,10 @@
         "inclusionai/ling-3.0-flash-fin",
         "inclusionai/ling-3.0-flash-fin:free",
         "inclusionai/ling-3.0-flash-sante:free",
+        "inclusionai/ling-3.0-flash-vl",
         "inclusionai/ling-3.0-flash-vl:free",
+        "inference-net/schematron-v2-small",
+        "inference-net/schematron-v2-turbo",
         "kilo-auto/balanced",
         "kilo-auto/efficient",
         "kilo-auto/free",
@@ -40297,7 +40782,6 @@
         "thinkingmachines/inkling",
         "thinkingmachines/inkling-small",
         "thinkingmachines/inkling-small:free",
-        "thinkingmachines/inkling:free",
         "undi95/remm-slerp-l2-13b",
         "upstage/solar-pro-3",
         "upstage/solar-pro4",
@@ -40332,8 +40816,11 @@
         "~google/gemini-flash-latest",
         "~google/gemini-pro-latest",
         "~moonshotai/kimi-latest",
-        "~openai/gpt-latest",
+        "~openai/gpt-astra-latest",
+        "~openai/gpt-luna-latest",
         "~openai/gpt-mini-latest",
+        "~openai/gpt-sol-latest",
+        "~openai/gpt-terra-latest",
         "~x-ai/grok-latest",
         "~z-ai/glm-flash-latest",
         "~z-ai/glm-latest"
@@ -40890,11 +41377,13 @@
         "glm-4.7-flash": 200000,
         "glm-4.7-flashx": 200000,
         "glm-5": 203000,
+        "glm-5-turbo": 200000,
         "glm-5.1": 204800,
         "glm-5.2": 1048576,
         "glm-5.2-fast": 1000000,
         "glm-5.3": 1048576,
         "glm-5.3-flash": 1048576,
+        "glm-5v-turbo": 200000,
         "gpt-3.5-turbo": 16385,
         "gpt-4": 8192,
         "gpt-4-turbo": 128000,
@@ -40939,7 +41428,9 @@
         "grok-4-5": 500000,
         "grok-4-6": 500000,
         "grok-build-0-1": 256000,
+        "hy-mt2-plus": 8192,
         "hy3": 262144,
+        "hy4-preview": 1000000,
         "kimi-k2": 256000,
         "kimi-k2-thinking": 262144,
         "kimi-k2.5": 262144,
@@ -41316,6 +41807,11 @@
           "input": 0.72,
           "output": 2.3
         },
+        "glm-5-turbo": {
+          "cache_read": 0.24,
+          "input": 1.2,
+          "output": 4.0
+        },
         "glm-5.1": {
           "cache_read": 0.173,
           "cache_write": 0.0,
@@ -41342,6 +41838,11 @@
           "cache_read": 0.025,
           "input": 0.088,
           "output": 0.25
+        },
+        "glm-5v-turbo": {
+          "cache_read": 0.24,
+          "input": 1.2,
+          "output": 4.0
         },
         "gpt-3.5-turbo": {
           "cache_read": 0.0,
@@ -41559,10 +42060,19 @@
           "input": 1.0,
           "output": 2.0
         },
+        "hy-mt2-plus": {
+          "input": 0.074,
+          "output": 0.295
+        },
         "hy3": {
-          "cache_read": 0.035,
-          "input": 0.14,
-          "output": 0.58
+          "cache_read": 0.033,
+          "input": 0.132,
+          "output": 0.528
+        },
+        "hy4-preview": {
+          "cache_read": 0.042,
+          "input": 0.834,
+          "output": 2.501
         },
         "kimi-k2": {
           "cache_read": 0.5,
@@ -42093,8 +42603,11 @@
         ],
         "deepseek-v4.1-flash": [
           "none",
+          "minimal",
           "low",
+          "medium",
           "high",
+          "xhigh",
           "max"
         ],
         "fugu-max": [
@@ -42192,6 +42705,13 @@
           "xhigh",
           "max"
         ],
+        "glm-5-turbo": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
         "glm-5.1": [
           "none",
           "minimal",
@@ -42218,6 +42738,13 @@
         "glm-5.3-flash": [
           "none",
           "minimal",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "glm-5v-turbo": [
           "low",
           "medium",
           "high",
@@ -42406,8 +42933,20 @@
         ],
         "hy3": [
           "none",
+          "minimal",
           "low",
-          "high"
+          "medium",
+          "high",
+          "xhigh"
+        ],
+        "hy4-preview": [
+          "none",
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
         ],
         "kimi-k2.5": [
           "none",
@@ -42437,6 +42976,7 @@
           "max"
         ],
         "kimi-k2.7-code-highspeed": [
+          "minimal",
           "low",
           "medium",
           "high",
@@ -42754,11 +43294,13 @@
         "glm-4.7-flash": "GLM-4.7-Flash",
         "glm-4.7-flashx": "GLM-4.7-FlashX",
         "glm-5": "GLM-5",
+        "glm-5-turbo": "GLM-5-Turbo",
         "glm-5.1": "GLM-5.1",
         "glm-5.2": "GLM-5.2",
         "glm-5.2-fast": "GLM-5.2",
         "glm-5.3": "GLM-5.3",
         "glm-5.3-flash": "GLM-5.3-Flash",
+        "glm-5v-turbo": "GLM-5V-Turbo",
         "gpt-3.5-turbo": "GPT-3.5-turbo",
         "gpt-4": "GPT-4",
         "gpt-4-turbo": "GPT-4 Turbo",
@@ -42803,7 +43345,9 @@
         "grok-4-5": "Grok 4.5",
         "grok-4-6": "Grok 4.6",
         "grok-build-0-1": "Grok Build 0.1",
+        "hy-mt2-plus": "Hy-MT2 Plus",
         "hy3": "Hy3",
+        "hy4-preview": "Hy4 preview",
         "kimi-k2": "Kimi K2",
         "kimi-k2-thinking": "Kimi K2 Thinking",
         "kimi-k2.5": "Kimi K2.5",
@@ -42944,11 +43488,13 @@
         "glm-4.7-flash": 131072,
         "glm-4.7-flashx": 131072,
         "glm-5": 131072,
+        "glm-5-turbo": 131072,
         "glm-5.1": 131072,
         "glm-5.2": 131072,
         "glm-5.2-fast": 131072,
         "glm-5.3": 131072,
         "glm-5.3-flash": 131072,
+        "glm-5v-turbo": 131072,
         "gpt-3.5-turbo": 4096,
         "gpt-4": 8192,
         "gpt-4-turbo": 4096,
@@ -42993,7 +43539,9 @@
         "grok-4-5": 500000,
         "grok-4-6": 500000,
         "grok-build-0-1": 256000,
+        "hy-mt2-plus": 8192,
         "hy3": 128000,
+        "hy4-preview": 64000,
         "kimi-k2": 16384,
         "kimi-k2-thinking": 262144,
         "kimi-k2.5": 262144,
@@ -43135,11 +43683,13 @@
         "glm-4.7-flash": true,
         "glm-4.7-flashx": true,
         "glm-5": true,
+        "glm-5-turbo": true,
         "glm-5.1": true,
         "glm-5.2": true,
         "glm-5.2-fast": true,
         "glm-5.3": true,
         "glm-5.3-flash": true,
+        "glm-5v-turbo": true,
         "gpt-3.5-turbo": false,
         "gpt-4": false,
         "gpt-4-turbo": false,
@@ -43184,7 +43734,9 @@
         "grok-4-5": true,
         "grok-4-6": true,
         "grok-build-0-1": true,
+        "hy-mt2-plus": false,
         "hy3": true,
+        "hy4-preview": true,
         "kimi-k2": false,
         "kimi-k2-thinking": true,
         "kimi-k2.5": true,
@@ -43325,11 +43877,13 @@
         "glm-4.7-flash": true,
         "glm-4.7-flashx": true,
         "glm-5": true,
+        "glm-5-turbo": true,
         "glm-5.1": true,
         "glm-5.2": true,
         "glm-5.2-fast": true,
         "glm-5.3": true,
         "glm-5.3-flash": true,
+        "glm-5v-turbo": true,
         "gpt-3.5-turbo": false,
         "gpt-4": true,
         "gpt-4-turbo": true,
@@ -43374,7 +43928,9 @@
         "grok-4-5": true,
         "grok-4-6": true,
         "grok-build-0-1": true,
+        "hy-mt2-plus": true,
         "hy3": true,
+        "hy4-preview": true,
         "kimi-k2": true,
         "kimi-k2-thinking": true,
         "kimi-k2.5": true,
@@ -43516,11 +44072,13 @@
         "glm-4.7-flash": false,
         "glm-4.7-flashx": false,
         "glm-5": false,
+        "glm-5-turbo": false,
         "glm-5.1": false,
         "glm-5.2": false,
         "glm-5.2-fast": false,
         "glm-5.3": false,
         "glm-5.3-flash": true,
+        "glm-5v-turbo": true,
         "gpt-3.5-turbo": false,
         "gpt-4": false,
         "gpt-4-turbo": true,
@@ -43565,7 +44123,9 @@
         "grok-4-5": true,
         "grok-4-6": true,
         "grok-build-0-1": true,
+        "hy-mt2-plus": false,
         "hy3": false,
+        "hy4-preview": false,
         "kimi-k2": false,
         "kimi-k2-thinking": false,
         "kimi-k2.5": true,
@@ -43706,11 +44266,13 @@
         "glm-4.7-flash",
         "glm-4.7-flashx",
         "glm-5",
+        "glm-5-turbo",
         "glm-5.1",
         "glm-5.2",
         "glm-5.2-fast",
         "glm-5.3",
         "glm-5.3-flash",
+        "glm-5v-turbo",
         "gpt-3.5-turbo",
         "gpt-4",
         "gpt-4-turbo",
@@ -43755,7 +44317,9 @@
         "grok-4-5",
         "grok-4-6",
         "grok-build-0-1",
+        "hy-mt2-plus",
         "hy3",
+        "hy4-preview",
         "kimi-k2",
         "kimi-k2-thinking",
         "kimi-k2.5",
@@ -43862,9 +44426,11 @@
       "modelContextSizes": {
         "alibaba/deepseek-v4-flash": 1000000,
         "alibaba/deepseek-v4-pro": 1000000,
+        "alibaba/deepseek-v4.1-flash": 1000000,
         "alibaba/glm-5": 202752,
         "alibaba/glm-5.2": 1000000,
         "alibaba/kimi-k2.5": 262144,
+        "alibaba/kimi-k3": 1048576,
         "alibaba/qwen-coder-plus": 131072,
         "alibaba/qwen-flash": 1000000,
         "alibaba/qwen-max": 32768,
@@ -43921,6 +44487,7 @@
         "aws-mantle/gpt-5.6-luna": 278528,
         "aws-mantle/gpt-5.6-sol": 278528,
         "aws-mantle/gpt-5.6-terra": 278528,
+        "aws-mantle/gpt-6-astra": 1050000,
         "azure-ai-foundry/grok-4-1-fast-non-reasoning": 2000000,
         "azure-ai-foundry/grok-4-1-fast-reasoning": 2000000,
         "azure-ai-foundry/grok-4-3": 20000,
@@ -43989,13 +44556,15 @@
         "cerebras/llama-3.3-70b-instruct": 128000,
         "cerebras/qwen3-235b-a22b-instruct-2507": 262000,
         "consensusprotocol/Qwen3.8-27B": 32768,
-        "consensusprotocol/deepseek-v4-flash": 1000000,
+        "consensusprotocol/deepseek-v4-flash": 1050000,
+        "consensusprotocol/deepseek-v4.1-flash": 1048576,
         "consensusprotocol/gemma-4-31b-it": 262144,
         "consensusprotocol/glm-5.3-flash": 1048576,
         "consensusprotocol/gpt-oss-20b": 65536,
         "deepinfra/deepseek-v3.2": 160000,
         "deepinfra/deepseek-v4-flash": 1000000,
         "deepinfra/deepseek-v4-pro": 1048576,
+        "deepinfra/deepseek-v4.1-flash": 1048576,
         "deepinfra/gemma-4-26b-a4b-it": 262144,
         "deepinfra/gemma-4-31b-it": 262144,
         "deepinfra/glm-5.1": 198000,
@@ -44020,6 +44589,7 @@
         "embercloud/qwen3-coder-next": 262144,
         "fireworks/deepseek-v4-flash": 1048576,
         "fireworks/deepseek-v4-pro": 1048576,
+        "fireworks/deepseek-v4.1-flash": 1048576,
         "fireworks/kimi-k3": 1040384,
         "fireworks/kimi-k3-fast": 1040384,
         "gonka24/deepseek-v4-flash": 390000,
@@ -44079,6 +44649,7 @@
         "moonshot/kimi-k3": 1048576,
         "novita/deepseek-v3.2": 163840,
         "novita/deepseek-v4-flash": 1050000,
+        "novita/deepseek-v4.1-flash": 1048576,
         "novita/ernie-4.5-vl-424b-a47b": 123000,
         "novita/gemma-4-26b-a4b-it": 262144,
         "novita/gemma-4-31b-it": 262144,
@@ -44160,6 +44731,7 @@
         "perplexity/sonar-reasoning-pro": 128000,
         "quartz/gemini-3.1-pro-preview": 1048576,
         "ranoai/deepseek-v4-flash": 1000000,
+        "runpod/kimi-k3": 1048576,
         "runware/deepseek-v4-flash": 1048576,
         "runware/deepseek-v4-pro": 1048576,
         "runware/gemma-4-31b-it": 262144,
@@ -44169,7 +44741,9 @@
         "runware/gpt-oss-120b": 131072,
         "runware/kimi-k2.6": 262144,
         "runware/kimi-k3": 1048576,
+        "sakana/fugu-max": 1000000,
         "sakana/fugu-ultra": 1000000,
+        "sakana/fugu-ultra-v2.0": 1000000,
         "scx-ai-gp/glm-5.2": 1000000,
         "scx-ai-gp/glm-5.2-fast": 1000000,
         "scx-ai-gp/glm-5.3": 1000000,
@@ -44182,8 +44756,26 @@
         "scx-ai/llama-4-maverick-17b-instruct": 131072,
         "scx-ai/minimax-m2.7": 196608,
         "scx-ai/qwen3-32b": 32768,
+        "tencent/deepseek-v4-flash": 1000000,
+        "tencent/deepseek-v4-pro": 1000000,
+        "tencent/glm-5": 200000,
+        "tencent/glm-5-turbo": 200000,
+        "tencent/glm-5.1": 200000,
+        "tencent/glm-5.2": 1000000,
+        "tencent/glm-5v-turbo": 200000,
+        "tencent/hy-mt2-plus": 8192,
+        "tencent/hy3": 262144,
+        "tencent/hy4-preview": 1000000,
+        "tencent/kimi-k2.6": 262144,
+        "tencent/kimi-k2.7-code": 262144,
+        "tencent/kimi-k2.7-code-highspeed": 262144,
+        "tencent/kimi-k3": 1048576,
+        "tencent/mimo-v2.5-pro": 1000000,
+        "tencent/minimax-m2.7": 200000,
+        "tencent/minimax-m3": 1000000,
         "together-ai/deepseek-v4-flash": 163840,
         "together-ai/deepseek-v4-pro": 1048576,
+        "together-ai/deepseek-v4.1-flash": 1048576,
         "together-ai/gemma-4-31b-it": 262144,
         "together-ai/glm-4.7": 202752,
         "together-ai/gpt-oss-120b": 131072,
@@ -44247,6 +44839,11 @@
           "input": 2.4,
           "output": 4.8
         },
+        "alibaba/deepseek-v4.1-flash": {
+          "cache_read": 0.03,
+          "input": 0.3,
+          "output": 1.2
+        },
         "alibaba/glm-5": {
           "input": 0.573,
           "output": 2.58
@@ -44259,6 +44856,11 @@
         "alibaba/kimi-k2.5": {
           "input": 0.574,
           "output": 3.011
+        },
+        "alibaba/kimi-k3": {
+          "cache_read": 0.3,
+          "input": 3.0,
+          "output": 15.0
         },
         "alibaba/qwen-coder-plus": {
           "input": 0.502,
@@ -44575,6 +45177,12 @@
           "cache_write": 2.75,
           "input": 2.2,
           "output": 13.2
+        },
+        "aws-mantle/gpt-6-astra": {
+          "cache_read": 1.0,
+          "cache_write": 12.5,
+          "input": 10.0,
+          "output": 50.0
         },
         "azure-ai-foundry/grok-4-1-fast-non-reasoning": {
           "input": 0.2,
@@ -44917,6 +45525,11 @@
           "input": 0.05,
           "output": 0.1
         },
+        "consensusprotocol/deepseek-v4.1-flash": {
+          "cache_read": 0.005,
+          "input": 0.2,
+          "output": 1.0
+        },
         "consensusprotocol/gemma-4-31b-it": {
           "cache_read": 0.01,
           "input": 0.1,
@@ -44946,6 +45559,11 @@
           "cache_read": 0.1,
           "input": 1.3,
           "output": 2.6
+        },
+        "deepinfra/deepseek-v4.1-flash": {
+          "cache_read": 0.006,
+          "input": 0.2,
+          "output": 0.6
         },
         "deepinfra/gemma-4-26b-a4b-it": {
           "input": 0.07,
@@ -45062,6 +45680,11 @@
           "cache_read": 0.044,
           "input": 1.32,
           "output": 3.96
+        },
+        "fireworks/deepseek-v4.1-flash": {
+          "cache_read": 0.007,
+          "input": 0.22,
+          "output": 0.66
         },
         "fireworks/kimi-k3": {
           "cache_read": 0.3,
@@ -45355,6 +45978,11 @@
           "cache_read": 0.028,
           "input": 0.14,
           "output": 0.28
+        },
+        "novita/deepseek-v4.1-flash": {
+          "cache_read": 0.006,
+          "input": 0.3,
+          "output": 1.2
         },
         "novita/ernie-4.5-vl-424b-a47b": {
           "input": 0.42,
@@ -45732,6 +46360,11 @@
           "input": 0.14,
           "output": 0.28
         },
+        "runpod/kimi-k3": {
+          "cache_read": 0.3,
+          "input": 3.0,
+          "output": 15.0
+        },
         "runware/deepseek-v4-flash": {
           "cache_read": 0.014,
           "input": 0.076,
@@ -45777,7 +46410,17 @@
           "input": 3.0,
           "output": 15.0
         },
+        "sakana/fugu-max": {
+          "cache_read": 0.25,
+          "input": 2.0,
+          "output": 6.0
+        },
         "sakana/fugu-ultra": {
+          "cache_read": 0.5,
+          "input": 5.0,
+          "output": 30.0
+        },
+        "sakana/fugu-ultra-v2.0": {
           "cache_read": 0.5,
           "input": 5.0,
           "output": 30.0
@@ -45839,6 +46482,90 @@
           "input": 0.36,
           "output": 0.87
         },
+        "tencent/deepseek-v4-flash": {
+          "cache_read": 0.0028,
+          "input": 0.14,
+          "output": 0.28
+        },
+        "tencent/deepseek-v4-pro": {
+          "cache_read": 0.00363,
+          "input": 0.435,
+          "output": 0.87
+        },
+        "tencent/glm-5": {
+          "cache_read": 0.2,
+          "input": 1.0,
+          "output": 3.2
+        },
+        "tencent/glm-5-turbo": {
+          "cache_read": 0.24,
+          "input": 1.2,
+          "output": 4.0
+        },
+        "tencent/glm-5.1": {
+          "cache_read": 0.26,
+          "input": 1.4,
+          "output": 4.4
+        },
+        "tencent/glm-5.2": {
+          "cache_read": 0.26,
+          "input": 1.4,
+          "output": 4.4
+        },
+        "tencent/glm-5v-turbo": {
+          "cache_read": 0.24,
+          "input": 1.2,
+          "output": 4.0
+        },
+        "tencent/hy-mt2-plus": {
+          "input": 0.074,
+          "output": 0.295
+        },
+        "tencent/hy3": {
+          "cache_read": 0.033,
+          "input": 0.132,
+          "output": 0.528
+        },
+        "tencent/hy4-preview": {
+          "cache_read": 0.042,
+          "input": 0.834,
+          "output": 2.501
+        },
+        "tencent/kimi-k2.6": {
+          "cache_read": 0.145,
+          "input": 0.858,
+          "output": 3.566
+        },
+        "tencent/kimi-k2.7-code": {
+          "cache_read": 0.19,
+          "input": 0.95,
+          "output": 4.0
+        },
+        "tencent/kimi-k2.7-code-highspeed": {
+          "cache_read": 0.38,
+          "input": 1.9,
+          "output": 8.0
+        },
+        "tencent/kimi-k3": {
+          "cache_read": 0.3,
+          "input": 3.0,
+          "output": 15.0
+        },
+        "tencent/mimo-v2.5-pro": {
+          "cache_read": 0.0036,
+          "input": 0.435,
+          "output": 0.87
+        },
+        "tencent/minimax-m2.7": {
+          "cache_read": 0.06,
+          "input": 0.3,
+          "output": 1.2
+        },
+        "tencent/minimax-m3": {
+          "cache_read": 0.06,
+          "input": 0.3,
+          "output": 1.2
+        },
         "together-ai/deepseek-v4-flash": {
           "cache_read": 0.03,
           "input": 0.14,
@@ -45848,6 +46575,11 @@
           "cache_read": 0.13,
           "input": 1.32,
           "output": 3.96
+        },
+        "together-ai/deepseek-v4.1-flash": {
+          "cache_read": 0.006,
+          "input": 0.3,
+          "output": 1.2
         },
         "together-ai/gemma-4-31b-it": {
           "input": 0.39,
@@ -46116,6 +46848,15 @@
           "xhigh",
           "max"
         ],
+        "alibaba/deepseek-v4.1-flash": [
+          "none",
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
         "alibaba/glm-5": [
           "none",
           "minimal",
@@ -46134,6 +46875,15 @@
           "max"
         ],
         "alibaba/kimi-k2.5": [
+          "none",
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "alibaba/kimi-k3": [
           "none",
           "minimal",
           "low",
@@ -46438,6 +47188,13 @@
         ],
         "aws-mantle/gpt-5.6-terra": [
           "none",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "aws-mantle/gpt-6-astra": [
           "low",
           "medium",
           "high",
@@ -46847,6 +47604,15 @@
           "high",
           "max"
         ],
+        "deepinfra/deepseek-v4.1-flash": [
+          "none",
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
         "deepinfra/gemma-4-31b-it": [
           "none",
           "minimal",
@@ -46926,6 +47692,14 @@
           "max"
         ],
         "fireworks/deepseek-v4-pro": [
+          "none",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "fireworks/deepseek-v4.1-flash": [
           "none",
           "low",
           "medium",
@@ -47230,6 +48004,15 @@
           "xhigh",
           "max"
         ],
+        "novita/deepseek-v4.1-flash": [
+          "none",
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
         "novita/glm-5": [
           "none",
           "minimal",
@@ -47515,6 +48298,15 @@
           "xhigh",
           "max"
         ],
+        "runpod/kimi-k3": [
+          "none",
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
         "runware/deepseek-v4-flash": [
           "none",
           "high",
@@ -47576,7 +48368,17 @@
           "high",
           "max"
         ],
+        "sakana/fugu-max": [
+          "high",
+          "xhigh",
+          "max"
+        ],
         "sakana/fugu-ultra": [
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "sakana/fugu-ultra-v2.0": [
           "high",
           "xhigh",
           "max"
@@ -47634,6 +48436,134 @@
           "xhigh",
           "max"
         ],
+        "tencent/deepseek-v4-flash": [
+          "none",
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "tencent/deepseek-v4-pro": [
+          "none",
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "tencent/glm-5": [
+          "none",
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "tencent/glm-5-turbo": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "tencent/glm-5.1": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "tencent/glm-5.2": [
+          "none",
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "tencent/glm-5v-turbo": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "tencent/hy3": [
+          "none",
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "xhigh"
+        ],
+        "tencent/hy4-preview": [
+          "none",
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "tencent/kimi-k2.6": [
+          "none",
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "tencent/kimi-k2.7-code": [
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "tencent/kimi-k2.7-code-highspeed": [
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "tencent/kimi-k3": [
+          "none",
+          "minimal",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "tencent/mimo-v2.5-pro": [
+          "none",
+          "low",
+          "medium",
+          "high"
+        ],
+        "tencent/minimax-m2.7": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "tencent/minimax-m3": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
         "together-ai/deepseek-v4-flash": [
           "none",
           "xhigh",
@@ -47642,6 +48572,13 @@
         "together-ai/deepseek-v4-pro": [
           "none",
           "high",
+          "max"
+        ],
+        "together-ai/deepseek-v4.1-flash": [
+          "none",
+          "low",
+          "high",
+          "xhigh",
           "max"
         ],
         "together-ai/gemma-4-31b-it": [
@@ -47823,9 +48760,11 @@
       "modelNames": {
         "alibaba/deepseek-v4-flash": "DeepSeek V4 Flash (Alibaba Cloud)",
         "alibaba/deepseek-v4-pro": "DeepSeek V4 Pro (Alibaba Cloud)",
+        "alibaba/deepseek-v4.1-flash": "DeepSeek V4.1 Flash (Alibaba Cloud)",
         "alibaba/glm-5": "GLM-5 (Alibaba Cloud)",
         "alibaba/glm-5.2": "GLM-5.2 (Alibaba Cloud)",
         "alibaba/kimi-k2.5": "Kimi K2.5 (Alibaba Cloud)",
+        "alibaba/kimi-k3": "Kimi K3 (Alibaba Cloud)",
         "alibaba/qwen-coder-plus": "Qwen Coder Plus (Alibaba Cloud)",
         "alibaba/qwen-flash": "Qwen Flash (Alibaba Cloud)",
         "alibaba/qwen-max": "Qwen Max (Alibaba Cloud)",
@@ -47882,6 +48821,7 @@
         "aws-mantle/gpt-5.6-luna": "GPT-5.6 Luna (AWS Mantle)",
         "aws-mantle/gpt-5.6-sol": "GPT-5.6 Sol (AWS Mantle)",
         "aws-mantle/gpt-5.6-terra": "GPT-5.6 Terra (AWS Mantle)",
+        "aws-mantle/gpt-6-astra": "GPT-6 Astra (AWS Mantle)",
         "azure-ai-foundry/grok-4-1-fast-non-reasoning": "Grok 4.1 Fast Non-Reasoning (Azure AI Foundry)",
         "azure-ai-foundry/grok-4-1-fast-reasoning": "Grok 4.1 Fast Reasoning (Azure AI Foundry)",
         "azure-ai-foundry/grok-4-3": "Grok 4.3 (Azure AI Foundry)",
@@ -47951,12 +48891,14 @@
         "cerebras/qwen3-235b-a22b-instruct-2507": "Qwen3 235B A22B Instruct 2507 (Cerebras)",
         "consensusprotocol/Qwen3.8-27B": "Qwen3.8 27B (Consensus Protocol)",
         "consensusprotocol/deepseek-v4-flash": "DeepSeek V4 Flash (Consensus Protocol)",
+        "consensusprotocol/deepseek-v4.1-flash": "DeepSeek V4.1 Flash (Consensus Protocol)",
         "consensusprotocol/gemma-4-31b-it": "Gemma 4 31B IT (Consensus Protocol)",
         "consensusprotocol/glm-5.3-flash": "GLM-5.3 Flash (Consensus Protocol)",
         "consensusprotocol/gpt-oss-20b": "GPT OSS 20B (Consensus Protocol)",
         "deepinfra/deepseek-v3.2": "DeepSeek V3.2 (DeepInfra)",
         "deepinfra/deepseek-v4-flash": "DeepSeek V4 Flash (DeepInfra)",
         "deepinfra/deepseek-v4-pro": "DeepSeek V4 Pro (DeepInfra)",
+        "deepinfra/deepseek-v4.1-flash": "DeepSeek V4.1 Flash (DeepInfra)",
         "deepinfra/gemma-4-26b-a4b-it": "Gemma 4 26B A4B IT (DeepInfra)",
         "deepinfra/gemma-4-31b-it": "Gemma 4 31B IT (DeepInfra)",
         "deepinfra/glm-5.1": "GLM-5.1 (DeepInfra)",
@@ -47981,6 +48923,7 @@
         "embercloud/qwen3-coder-next": "Qwen3 Coder Next (EmberCloud)",
         "fireworks/deepseek-v4-flash": "DeepSeek V4 Flash (Fireworks AI)",
         "fireworks/deepseek-v4-pro": "DeepSeek V4 Pro (Fireworks AI)",
+        "fireworks/deepseek-v4.1-flash": "DeepSeek V4.1 Flash (Fireworks AI)",
         "fireworks/kimi-k3": "Kimi K3 (Fireworks AI)",
         "fireworks/kimi-k3-fast": "Kimi K3 Fast (Fireworks AI)",
         "gonka24/deepseek-v4-flash": "DeepSeek V4 Flash (Gonka24)",
@@ -48040,6 +48983,7 @@
         "moonshot/kimi-k3": "Kimi K3 (Moonshot AI)",
         "novita/deepseek-v3.2": "DeepSeek V3.2 (NovitaAI)",
         "novita/deepseek-v4-flash": "DeepSeek V4 Flash (NovitaAI)",
+        "novita/deepseek-v4.1-flash": "DeepSeek V4.1 Flash (NovitaAI)",
         "novita/ernie-4.5-vl-424b-a47b": "ERNIE 4.5 VL 424B A47B (NovitaAI)",
         "novita/gemma-4-26b-a4b-it": "Gemma 4 26B A4B IT (NovitaAI)",
         "novita/gemma-4-31b-it": "Gemma 4 31B IT (NovitaAI)",
@@ -48121,6 +49065,7 @@
         "perplexity/sonar-reasoning-pro": "Sonar Reasoning Pro (Perplexity)",
         "quartz/gemini-3.1-pro-preview": "Gemini 3.1 Pro (Preview) (Quartz)",
         "ranoai/deepseek-v4-flash": "DeepSeek V4 Flash (RanoAI)",
+        "runpod/kimi-k3": "Kimi K3 (Runpod)",
         "runware/deepseek-v4-flash": "DeepSeek V4 Flash (Runware)",
         "runware/deepseek-v4-pro": "DeepSeek V4 Pro (Runware)",
         "runware/gemma-4-31b-it": "Gemma 4 31B IT (Runware)",
@@ -48130,7 +49075,9 @@
         "runware/gpt-oss-120b": "GPT OSS 120B (Runware)",
         "runware/kimi-k2.6": "Kimi K2.6 (Runware)",
         "runware/kimi-k3": "Kimi K3 (Runware)",
+        "sakana/fugu-max": "Fugu Max (Sakana AI)",
         "sakana/fugu-ultra": "Fugu Ultra (Sakana AI)",
+        "sakana/fugu-ultra-v2.0": "Fugu Ultra v2.0 (Sakana AI)",
         "scx-ai-gp/glm-5.2": "GLM-5.2 (SCX.ai)",
         "scx-ai-gp/glm-5.2-fast": "GLM-5.2 Turbo (SCX.ai)",
         "scx-ai-gp/glm-5.3": "GLM-5.3 (SCX.ai)",
@@ -48143,8 +49090,26 @@
         "scx-ai/llama-4-maverick-17b-instruct": "Llama 4 Maverick 17B Instruct (SCX.ai (Turbo))",
         "scx-ai/minimax-m2.7": "MiniMax M2.7 (SCX.ai (Turbo))",
         "scx-ai/qwen3-32b": "Qwen3 32B (SCX.ai (Turbo))",
+        "tencent/deepseek-v4-flash": "DeepSeek V4 Flash (Tencent Cloud)",
+        "tencent/deepseek-v4-pro": "DeepSeek V4 Pro (Tencent Cloud)",
+        "tencent/glm-5": "GLM-5 (Tencent Cloud)",
+        "tencent/glm-5-turbo": "GLM-5 Turbo (Tencent Cloud)",
+        "tencent/glm-5.1": "GLM-5.1 (Tencent Cloud)",
+        "tencent/glm-5.2": "GLM-5.2 (Tencent Cloud)",
+        "tencent/glm-5v-turbo": "GLM-5V Turbo (Tencent Cloud)",
+        "tencent/hy-mt2-plus": "Hy-MT2 Plus (Tencent Cloud)",
+        "tencent/hy3": "Hy3 (Tencent Cloud)",
+        "tencent/hy4-preview": "Hy4 Preview (Tencent Cloud)",
+        "tencent/kimi-k2.6": "Kimi K2.6 (Tencent Cloud)",
+        "tencent/kimi-k2.7-code": "Kimi K2.7 Code (Tencent Cloud)",
+        "tencent/kimi-k2.7-code-highspeed": "Kimi K2.7 Code Highspeed (Tencent Cloud)",
+        "tencent/kimi-k3": "Kimi K3 (Tencent Cloud)",
+        "tencent/mimo-v2.5-pro": "MiMo V2.5 Pro (Tencent Cloud)",
+        "tencent/minimax-m2.7": "MiniMax M2.7 (Tencent Cloud)",
+        "tencent/minimax-m3": "MiniMax M3 (Tencent Cloud)",
         "together-ai/deepseek-v4-flash": "DeepSeek V4 Flash (Together AI)",
         "together-ai/deepseek-v4-pro": "DeepSeek V4 Pro (Together AI)",
+        "together-ai/deepseek-v4.1-flash": "DeepSeek V4.1 Flash (Together AI)",
         "together-ai/gemma-4-31b-it": "Gemma 4 31B IT (Together AI)",
         "together-ai/glm-4.7": "GLM-4.7 (Together AI)",
         "together-ai/gpt-oss-120b": "GPT OSS 120B (Together AI)",
@@ -48200,9 +49165,11 @@
       "modelOutputTokens": {
         "alibaba/deepseek-v4-flash": 393216,
         "alibaba/deepseek-v4-pro": 393216,
+        "alibaba/deepseek-v4.1-flash": 393216,
         "alibaba/glm-5": 16384,
         "alibaba/glm-5.2": 131072,
         "alibaba/kimi-k2.5": 98304,
+        "alibaba/kimi-k3": 1048576,
         "alibaba/qwen-coder-plus": 8192,
         "alibaba/qwen-flash": 32000,
         "alibaba/qwen-max": 8192,
@@ -48259,6 +49226,7 @@
         "aws-mantle/gpt-5.6-luna": 128000,
         "aws-mantle/gpt-5.6-sol": 128000,
         "aws-mantle/gpt-5.6-terra": 128000,
+        "aws-mantle/gpt-6-astra": 128000,
         "azure-ai-foundry/grok-4-1-fast-non-reasoning": 30000,
         "azure-ai-foundry/grok-4-1-fast-reasoning": 30000,
         "azure-ai-foundry/grok-4-3": 8192,
@@ -48328,12 +49296,14 @@
         "cerebras/qwen3-235b-a22b-instruct-2507": 8192,
         "consensusprotocol/Qwen3.8-27B": 32768,
         "consensusprotocol/deepseek-v4-flash": 393216,
+        "consensusprotocol/deepseek-v4.1-flash": 384000,
         "consensusprotocol/gemma-4-31b-it": 32768,
         "consensusprotocol/glm-5.3-flash": 131072,
         "consensusprotocol/gpt-oss-20b": 32768,
         "deepinfra/deepseek-v3.2": 65536,
         "deepinfra/deepseek-v4-flash": 393216,
         "deepinfra/deepseek-v4-pro": 64000,
+        "deepinfra/deepseek-v4.1-flash": 393216,
         "deepinfra/gemma-4-26b-a4b-it": 32768,
         "deepinfra/gemma-4-31b-it": 32768,
         "deepinfra/glm-5.1": 65536,
@@ -48358,6 +49328,7 @@
         "embercloud/qwen3-coder-next": 262144,
         "fireworks/deepseek-v4-flash": 393216,
         "fireworks/deepseek-v4-pro": 393216,
+        "fireworks/deepseek-v4.1-flash": 393216,
         "fireworks/kimi-k3": 1040384,
         "fireworks/kimi-k3-fast": 1040384,
         "gonka24/deepseek-v4-flash": 16384,
@@ -48417,6 +49388,7 @@
         "moonshot/kimi-k3": 1048576,
         "novita/deepseek-v3.2": 65536,
         "novita/deepseek-v4-flash": 393216,
+        "novita/deepseek-v4.1-flash": 393216,
         "novita/ernie-4.5-vl-424b-a47b": 16000,
         "novita/gemma-4-26b-a4b-it": 32768,
         "novita/gemma-4-31b-it": 32768,
@@ -48498,6 +49470,7 @@
         "perplexity/sonar-reasoning-pro": 4096,
         "quartz/gemini-3.1-pro-preview": 65536,
         "ranoai/deepseek-v4-flash": 393216,
+        "runpod/kimi-k3": 1048576,
         "runware/deepseek-v4-flash": 384000,
         "runware/deepseek-v4-pro": 384000,
         "runware/gemma-4-31b-it": 65536,
@@ -48507,7 +49480,9 @@
         "runware/gpt-oss-120b": 32768,
         "runware/kimi-k2.6": 131072,
         "runware/kimi-k3": 1048576,
+        "sakana/fugu-max": 1000000,
         "sakana/fugu-ultra": 1000000,
+        "sakana/fugu-ultra-v2.0": 1000000,
         "scx-ai-gp/glm-5.2": 131072,
         "scx-ai-gp/glm-5.2-fast": 131072,
         "scx-ai-gp/glm-5.3": 128000,
@@ -48520,8 +49495,26 @@
         "scx-ai/llama-4-maverick-17b-instruct": 8192,
         "scx-ai/minimax-m2.7": 196608,
         "scx-ai/qwen3-32b": 8192,
+        "tencent/deepseek-v4-flash": 393216,
+        "tencent/deepseek-v4-pro": 393216,
+        "tencent/glm-5": 128000,
+        "tencent/glm-5-turbo": 128000,
+        "tencent/glm-5.1": 128000,
+        "tencent/glm-5.2": 128000,
+        "tencent/glm-5v-turbo": 128000,
+        "tencent/hy-mt2-plus": 4096,
+        "tencent/hy3": 131072,
+        "tencent/hy4-preview": 65536,
+        "tencent/kimi-k2.6": 262144,
+        "tencent/kimi-k2.7-code": 262144,
+        "tencent/kimi-k2.7-code-highspeed": 262144,
+        "tencent/kimi-k3": 1048576,
+        "tencent/mimo-v2.5-pro": 131072,
+        "tencent/minimax-m2.7": 128000,
+        "tencent/minimax-m3": 131072,
         "together-ai/deepseek-v4-flash": 163840,
         "together-ai/deepseek-v4-pro": 163840,
+        "together-ai/deepseek-v4.1-flash": 393216,
         "together-ai/gemma-4-31b-it": 32768,
         "together-ai/glm-4.7": 128000,
         "together-ai/gpt-oss-120b": 32768,
@@ -48578,9 +49571,11 @@
       "modelReasoningSupport": {
         "alibaba/deepseek-v4-flash": true,
         "alibaba/deepseek-v4-pro": true,
+        "alibaba/deepseek-v4.1-flash": true,
         "alibaba/glm-5": true,
         "alibaba/glm-5.2": true,
         "alibaba/kimi-k2.5": true,
+        "alibaba/kimi-k3": true,
         "alibaba/qwen-coder-plus": false,
         "alibaba/qwen-flash": false,
         "alibaba/qwen-max": false,
@@ -48637,6 +49632,7 @@
         "aws-mantle/gpt-5.6-luna": true,
         "aws-mantle/gpt-5.6-sol": true,
         "aws-mantle/gpt-5.6-terra": true,
+        "aws-mantle/gpt-6-astra": true,
         "azure-ai-foundry/grok-4-1-fast-non-reasoning": false,
         "azure-ai-foundry/grok-4-1-fast-reasoning": true,
         "azure-ai-foundry/grok-4-3": true,
@@ -48706,12 +49702,14 @@
         "cerebras/qwen3-235b-a22b-instruct-2507": false,
         "consensusprotocol/Qwen3.8-27B": true,
         "consensusprotocol/deepseek-v4-flash": true,
+        "consensusprotocol/deepseek-v4.1-flash": false,
         "consensusprotocol/gemma-4-31b-it": true,
         "consensusprotocol/glm-5.3-flash": true,
         "consensusprotocol/gpt-oss-20b": true,
         "deepinfra/deepseek-v3.2": false,
         "deepinfra/deepseek-v4-flash": true,
         "deepinfra/deepseek-v4-pro": true,
+        "deepinfra/deepseek-v4.1-flash": true,
         "deepinfra/gemma-4-26b-a4b-it": true,
         "deepinfra/gemma-4-31b-it": true,
         "deepinfra/glm-5.1": true,
@@ -48736,6 +49734,7 @@
         "embercloud/qwen3-coder-next": false,
         "fireworks/deepseek-v4-flash": true,
         "fireworks/deepseek-v4-pro": true,
+        "fireworks/deepseek-v4.1-flash": true,
         "fireworks/kimi-k3": true,
         "fireworks/kimi-k3-fast": true,
         "gonka24/deepseek-v4-flash": true,
@@ -48795,6 +49794,7 @@
         "moonshot/kimi-k3": true,
         "novita/deepseek-v3.2": true,
         "novita/deepseek-v4-flash": true,
+        "novita/deepseek-v4.1-flash": true,
         "novita/ernie-4.5-vl-424b-a47b": true,
         "novita/gemma-4-26b-a4b-it": false,
         "novita/gemma-4-31b-it": false,
@@ -48876,6 +49876,7 @@
         "perplexity/sonar-reasoning-pro": false,
         "quartz/gemini-3.1-pro-preview": true,
         "ranoai/deepseek-v4-flash": true,
+        "runpod/kimi-k3": true,
         "runware/deepseek-v4-flash": true,
         "runware/deepseek-v4-pro": true,
         "runware/gemma-4-31b-it": true,
@@ -48885,7 +49886,9 @@
         "runware/gpt-oss-120b": true,
         "runware/kimi-k2.6": true,
         "runware/kimi-k3": true,
+        "sakana/fugu-max": true,
         "sakana/fugu-ultra": true,
+        "sakana/fugu-ultra-v2.0": true,
         "scx-ai-gp/glm-5.2": true,
         "scx-ai-gp/glm-5.2-fast": true,
         "scx-ai-gp/glm-5.3": true,
@@ -48898,8 +49901,26 @@
         "scx-ai/llama-4-maverick-17b-instruct": false,
         "scx-ai/minimax-m2.7": true,
         "scx-ai/qwen3-32b": true,
+        "tencent/deepseek-v4-flash": true,
+        "tencent/deepseek-v4-pro": true,
+        "tencent/glm-5": true,
+        "tencent/glm-5-turbo": true,
+        "tencent/glm-5.1": true,
+        "tencent/glm-5.2": true,
+        "tencent/glm-5v-turbo": true,
+        "tencent/hy-mt2-plus": false,
+        "tencent/hy3": true,
+        "tencent/hy4-preview": true,
+        "tencent/kimi-k2.6": true,
+        "tencent/kimi-k2.7-code": true,
+        "tencent/kimi-k2.7-code-highspeed": true,
+        "tencent/kimi-k3": true,
+        "tencent/mimo-v2.5-pro": true,
+        "tencent/minimax-m2.7": true,
+        "tencent/minimax-m3": true,
         "together-ai/deepseek-v4-flash": true,
         "together-ai/deepseek-v4-pro": true,
+        "together-ai/deepseek-v4.1-flash": true,
         "together-ai/gemma-4-31b-it": true,
         "together-ai/glm-4.7": true,
         "together-ai/gpt-oss-120b": true,
@@ -48955,9 +49976,11 @@
       "modelToolCall": {
         "alibaba/deepseek-v4-flash": true,
         "alibaba/deepseek-v4-pro": true,
+        "alibaba/deepseek-v4.1-flash": true,
         "alibaba/glm-5": true,
         "alibaba/glm-5.2": true,
         "alibaba/kimi-k2.5": true,
+        "alibaba/kimi-k3": true,
         "alibaba/qwen-coder-plus": true,
         "alibaba/qwen-flash": true,
         "alibaba/qwen-max": true,
@@ -49014,6 +50037,7 @@
         "aws-mantle/gpt-5.6-luna": true,
         "aws-mantle/gpt-5.6-sol": true,
         "aws-mantle/gpt-5.6-terra": true,
+        "aws-mantle/gpt-6-astra": true,
         "azure-ai-foundry/grok-4-1-fast-non-reasoning": true,
         "azure-ai-foundry/grok-4-1-fast-reasoning": true,
         "azure-ai-foundry/grok-4-3": true,
@@ -49083,12 +50107,14 @@
         "cerebras/qwen3-235b-a22b-instruct-2507": true,
         "consensusprotocol/Qwen3.8-27B": true,
         "consensusprotocol/deepseek-v4-flash": true,
+        "consensusprotocol/deepseek-v4.1-flash": false,
         "consensusprotocol/gemma-4-31b-it": true,
         "consensusprotocol/glm-5.3-flash": true,
         "consensusprotocol/gpt-oss-20b": true,
         "deepinfra/deepseek-v3.2": true,
         "deepinfra/deepseek-v4-flash": true,
         "deepinfra/deepseek-v4-pro": true,
+        "deepinfra/deepseek-v4.1-flash": true,
         "deepinfra/gemma-4-26b-a4b-it": true,
         "deepinfra/gemma-4-31b-it": true,
         "deepinfra/glm-5.1": true,
@@ -49113,6 +50139,7 @@
         "embercloud/qwen3-coder-next": true,
         "fireworks/deepseek-v4-flash": true,
         "fireworks/deepseek-v4-pro": true,
+        "fireworks/deepseek-v4.1-flash": true,
         "fireworks/kimi-k3": true,
         "fireworks/kimi-k3-fast": true,
         "gonka24/deepseek-v4-flash": true,
@@ -49172,6 +50199,7 @@
         "moonshot/kimi-k3": true,
         "novita/deepseek-v3.2": true,
         "novita/deepseek-v4-flash": true,
+        "novita/deepseek-v4.1-flash": true,
         "novita/ernie-4.5-vl-424b-a47b": false,
         "novita/gemma-4-26b-a4b-it": true,
         "novita/gemma-4-31b-it": true,
@@ -49253,6 +50281,7 @@
         "perplexity/sonar-reasoning-pro": false,
         "quartz/gemini-3.1-pro-preview": true,
         "ranoai/deepseek-v4-flash": true,
+        "runpod/kimi-k3": true,
         "runware/deepseek-v4-flash": true,
         "runware/deepseek-v4-pro": true,
         "runware/gemma-4-31b-it": true,
@@ -49262,7 +50291,9 @@
         "runware/gpt-oss-120b": true,
         "runware/kimi-k2.6": true,
         "runware/kimi-k3": true,
+        "sakana/fugu-max": true,
         "sakana/fugu-ultra": true,
+        "sakana/fugu-ultra-v2.0": true,
         "scx-ai-gp/glm-5.2": true,
         "scx-ai-gp/glm-5.2-fast": true,
         "scx-ai-gp/glm-5.3": true,
@@ -49275,8 +50306,26 @@
         "scx-ai/llama-4-maverick-17b-instruct": true,
         "scx-ai/minimax-m2.7": true,
         "scx-ai/qwen3-32b": true,
+        "tencent/deepseek-v4-flash": true,
+        "tencent/deepseek-v4-pro": true,
+        "tencent/glm-5": true,
+        "tencent/glm-5-turbo": true,
+        "tencent/glm-5.1": true,
+        "tencent/glm-5.2": true,
+        "tencent/glm-5v-turbo": true,
+        "tencent/hy-mt2-plus": false,
+        "tencent/hy3": true,
+        "tencent/hy4-preview": true,
+        "tencent/kimi-k2.6": true,
+        "tencent/kimi-k2.7-code": true,
+        "tencent/kimi-k2.7-code-highspeed": true,
+        "tencent/kimi-k3": true,
+        "tencent/mimo-v2.5-pro": true,
+        "tencent/minimax-m2.7": true,
+        "tencent/minimax-m3": true,
         "together-ai/deepseek-v4-flash": true,
         "together-ai/deepseek-v4-pro": true,
+        "together-ai/deepseek-v4.1-flash": true,
         "together-ai/gemma-4-31b-it": true,
         "together-ai/glm-4.7": false,
         "together-ai/gpt-oss-120b": true,
@@ -49333,9 +50382,11 @@
       "modelVisionSupport": {
         "alibaba/deepseek-v4-flash": false,
         "alibaba/deepseek-v4-pro": false,
+        "alibaba/deepseek-v4.1-flash": true,
         "alibaba/glm-5": false,
         "alibaba/glm-5.2": false,
         "alibaba/kimi-k2.5": true,
+        "alibaba/kimi-k3": true,
         "alibaba/qwen-coder-plus": false,
         "alibaba/qwen-flash": false,
         "alibaba/qwen-max": false,
@@ -49392,6 +50443,7 @@
         "aws-mantle/gpt-5.6-luna": true,
         "aws-mantle/gpt-5.6-sol": true,
         "aws-mantle/gpt-5.6-terra": true,
+        "aws-mantle/gpt-6-astra": true,
         "azure-ai-foundry/grok-4-1-fast-non-reasoning": true,
         "azure-ai-foundry/grok-4-1-fast-reasoning": true,
         "azure-ai-foundry/grok-4-3": false,
@@ -49461,12 +50513,14 @@
         "cerebras/qwen3-235b-a22b-instruct-2507": false,
         "consensusprotocol/Qwen3.8-27B": true,
         "consensusprotocol/deepseek-v4-flash": false,
+        "consensusprotocol/deepseek-v4.1-flash": false,
         "consensusprotocol/gemma-4-31b-it": false,
         "consensusprotocol/glm-5.3-flash": true,
         "consensusprotocol/gpt-oss-20b": false,
         "deepinfra/deepseek-v3.2": false,
         "deepinfra/deepseek-v4-flash": false,
         "deepinfra/deepseek-v4-pro": false,
+        "deepinfra/deepseek-v4.1-flash": true,
         "deepinfra/gemma-4-26b-a4b-it": false,
         "deepinfra/gemma-4-31b-it": false,
         "deepinfra/glm-5.1": false,
@@ -49491,6 +50545,7 @@
         "embercloud/qwen3-coder-next": false,
         "fireworks/deepseek-v4-flash": false,
         "fireworks/deepseek-v4-pro": false,
+        "fireworks/deepseek-v4.1-flash": true,
         "fireworks/kimi-k3": true,
         "fireworks/kimi-k3-fast": true,
         "gonka24/deepseek-v4-flash": false,
@@ -49550,6 +50605,7 @@
         "moonshot/kimi-k3": true,
         "novita/deepseek-v3.2": false,
         "novita/deepseek-v4-flash": false,
+        "novita/deepseek-v4.1-flash": true,
         "novita/ernie-4.5-vl-424b-a47b": true,
         "novita/gemma-4-26b-a4b-it": false,
         "novita/gemma-4-31b-it": false,
@@ -49631,6 +50687,7 @@
         "perplexity/sonar-reasoning-pro": false,
         "quartz/gemini-3.1-pro-preview": true,
         "ranoai/deepseek-v4-flash": false,
+        "runpod/kimi-k3": true,
         "runware/deepseek-v4-flash": false,
         "runware/deepseek-v4-pro": false,
         "runware/gemma-4-31b-it": true,
@@ -49640,7 +50697,9 @@
         "runware/gpt-oss-120b": false,
         "runware/kimi-k2.6": true,
         "runware/kimi-k3": true,
+        "sakana/fugu-max": true,
         "sakana/fugu-ultra": true,
+        "sakana/fugu-ultra-v2.0": true,
         "scx-ai-gp/glm-5.2": false,
         "scx-ai-gp/glm-5.2-fast": false,
         "scx-ai-gp/glm-5.3": false,
@@ -49653,8 +50712,26 @@
         "scx-ai/llama-4-maverick-17b-instruct": false,
         "scx-ai/minimax-m2.7": false,
         "scx-ai/qwen3-32b": false,
+        "tencent/deepseek-v4-flash": false,
+        "tencent/deepseek-v4-pro": false,
+        "tencent/glm-5": false,
+        "tencent/glm-5-turbo": false,
+        "tencent/glm-5.1": false,
+        "tencent/glm-5.2": false,
+        "tencent/glm-5v-turbo": true,
+        "tencent/hy-mt2-plus": false,
+        "tencent/hy3": false,
+        "tencent/hy4-preview": false,
+        "tencent/kimi-k2.6": true,
+        "tencent/kimi-k2.7-code": true,
+        "tencent/kimi-k2.7-code-highspeed": true,
+        "tencent/kimi-k3": true,
+        "tencent/mimo-v2.5-pro": false,
+        "tencent/minimax-m2.7": false,
+        "tencent/minimax-m3": true,
         "together-ai/deepseek-v4-flash": false,
         "together-ai/deepseek-v4-pro": false,
+        "together-ai/deepseek-v4.1-flash": true,
         "together-ai/gemma-4-31b-it": false,
         "together-ai/glm-4.7": false,
         "together-ai/gpt-oss-120b": false,
@@ -49710,9 +50787,11 @@
       "models": [
         "alibaba/deepseek-v4-flash",
         "alibaba/deepseek-v4-pro",
+        "alibaba/deepseek-v4.1-flash",
         "alibaba/glm-5",
         "alibaba/glm-5.2",
         "alibaba/kimi-k2.5",
+        "alibaba/kimi-k3",
         "alibaba/qwen-coder-plus",
         "alibaba/qwen-flash",
         "alibaba/qwen-max",
@@ -49769,6 +50848,7 @@
         "aws-mantle/gpt-5.6-luna",
         "aws-mantle/gpt-5.6-sol",
         "aws-mantle/gpt-5.6-terra",
+        "aws-mantle/gpt-6-astra",
         "azure-ai-foundry/grok-4-1-fast-non-reasoning",
         "azure-ai-foundry/grok-4-1-fast-reasoning",
         "azure-ai-foundry/grok-4-3",
@@ -49838,12 +50918,14 @@
         "cerebras/qwen3-235b-a22b-instruct-2507",
         "consensusprotocol/Qwen3.8-27B",
         "consensusprotocol/deepseek-v4-flash",
+        "consensusprotocol/deepseek-v4.1-flash",
         "consensusprotocol/gemma-4-31b-it",
         "consensusprotocol/glm-5.3-flash",
         "consensusprotocol/gpt-oss-20b",
         "deepinfra/deepseek-v3.2",
         "deepinfra/deepseek-v4-flash",
         "deepinfra/deepseek-v4-pro",
+        "deepinfra/deepseek-v4.1-flash",
         "deepinfra/gemma-4-26b-a4b-it",
         "deepinfra/gemma-4-31b-it",
         "deepinfra/glm-5.1",
@@ -49868,6 +50950,7 @@
         "embercloud/qwen3-coder-next",
         "fireworks/deepseek-v4-flash",
         "fireworks/deepseek-v4-pro",
+        "fireworks/deepseek-v4.1-flash",
         "fireworks/kimi-k3",
         "fireworks/kimi-k3-fast",
         "gonka24/deepseek-v4-flash",
@@ -49927,6 +51010,7 @@
         "moonshot/kimi-k3",
         "novita/deepseek-v3.2",
         "novita/deepseek-v4-flash",
+        "novita/deepseek-v4.1-flash",
         "novita/ernie-4.5-vl-424b-a47b",
         "novita/gemma-4-26b-a4b-it",
         "novita/gemma-4-31b-it",
@@ -50008,6 +51092,7 @@
         "perplexity/sonar-reasoning-pro",
         "quartz/gemini-3.1-pro-preview",
         "ranoai/deepseek-v4-flash",
+        "runpod/kimi-k3",
         "runware/deepseek-v4-flash",
         "runware/deepseek-v4-pro",
         "runware/gemma-4-31b-it",
@@ -50017,7 +51102,9 @@
         "runware/gpt-oss-120b",
         "runware/kimi-k2.6",
         "runware/kimi-k3",
+        "sakana/fugu-max",
         "sakana/fugu-ultra",
+        "sakana/fugu-ultra-v2.0",
         "scx-ai-gp/glm-5.2",
         "scx-ai-gp/glm-5.2-fast",
         "scx-ai-gp/glm-5.3",
@@ -50030,8 +51117,26 @@
         "scx-ai/llama-4-maverick-17b-instruct",
         "scx-ai/minimax-m2.7",
         "scx-ai/qwen3-32b",
+        "tencent/deepseek-v4-flash",
+        "tencent/deepseek-v4-pro",
+        "tencent/glm-5",
+        "tencent/glm-5-turbo",
+        "tencent/glm-5.1",
+        "tencent/glm-5.2",
+        "tencent/glm-5v-turbo",
+        "tencent/hy-mt2-plus",
+        "tencent/hy3",
+        "tencent/hy4-preview",
+        "tencent/kimi-k2.6",
+        "tencent/kimi-k2.7-code",
+        "tencent/kimi-k2.7-code-highspeed",
+        "tencent/kimi-k3",
+        "tencent/mimo-v2.5-pro",
+        "tencent/minimax-m2.7",
+        "tencent/minimax-m3",
         "together-ai/deepseek-v4-flash",
         "together-ai/deepseek-v4-pro",
+        "together-ai/deepseek-v4.1-flash",
         "together-ai/gemma-4-31b-it",
         "together-ai/glm-4.7",
         "together-ai/gpt-oss-120b",
@@ -51126,7 +52231,7 @@
         "deepseek/deepseek-v3.2": 163840,
         "deepseek/deepseek-v4-flash": 1048576,
         "deepseek/deepseek-v4-flash-0423": 131072,
-        "deepseek/deepseek-v4-flash-0731": 1000000,
+        "deepseek/deepseek-v4-flash-0731": 1048576,
         "deepseek/deepseek-v4-flash-0731-fast": 1000000,
         "deepseek/deepseek-v4-pro": 1000000,
         "deepseek/deepseek-v4-pro-0423": 1000000,
@@ -51243,10 +52348,10 @@
         "qwen/qwen3-vl-235b-a22b-instruct": 131072,
         "qwen/qwen3-vl-235b-a22b-thinking": 131072,
         "qwen/qwen3-vl-plus": 262144,
-        "qwen/qwen3.5-122b-a10b": 131072,
-        "qwen/qwen3.5-27b": 131072,
-        "qwen/qwen3.5-35b-a3b": 256000,
-        "qwen/qwen3.5-397b-a17b": 131072,
+        "qwen/qwen3.5-122b-a10b": 256000,
+        "qwen/qwen3.5-27b": 256000,
+        "qwen/qwen3.5-35b-a3b": 131072,
+        "qwen/qwen3.5-397b-a17b": 256000,
         "qwen/qwen3.5-9b": 262144,
         "qwen/qwen3.5-flash": 1000000,
         "qwen/qwen3.5-plus": 1000000,
@@ -51439,8 +52544,8 @@
         },
         "deepseek/deepseek-v4-flash-0731": {
           "cache_read": 0.007,
-          "input": 0.22,
-          "output": 0.66
+          "input": 0.035,
+          "output": 0.07
         },
         "deepseek/deepseek-v4-flash-0731-fast": {
           "cache_read": 0.07,
@@ -52464,6 +53569,11 @@
           "high",
           "xhigh"
         ],
+        "sakana/fugu-ultra": [
+          "high",
+          "xhigh",
+          "max"
+        ],
         "xai/grok-4.5": [
           "low",
           "medium",
@@ -52823,10 +53933,10 @@
         "qwen/qwen3-vl-235b-a22b-instruct": 32768,
         "qwen/qwen3-vl-235b-a22b-thinking": 32768,
         "qwen/qwen3-vl-plus": 65536,
-        "qwen/qwen3.5-122b-a10b": 32768,
-        "qwen/qwen3.5-27b": 32768,
-        "qwen/qwen3.5-35b-a3b": 64000,
-        "qwen/qwen3.5-397b-a17b": 32768,
+        "qwen/qwen3.5-122b-a10b": 64000,
+        "qwen/qwen3.5-27b": 64000,
+        "qwen/qwen3.5-35b-a3b": 32768,
+        "qwen/qwen3.5-397b-a17b": 64000,
         "qwen/qwen3.5-9b": 32768,
         "qwen/qwen3.5-flash": 250000,
         "qwen/qwen3.5-plus": 250000,
@@ -52839,7 +53949,7 @@
         "qwen/qwen3.7-plus": 65536,
         "qwen/qwen3.8-2.4t-a95b": 1010000,
         "qwen/qwen3.8-max": 131072,
-        "sakana/fugu-ultra": 250000,
+        "sakana/fugu-ultra": 128000,
         "sakana/sakana-namazu": 65536,
         "thinkingmachines/inkling": 32000,
         "writer/palmyra-x4": 32000,
@@ -53392,10 +54502,10 @@
         "qwen/qwen3-vl-235b-a22b-instruct": true,
         "qwen/qwen3-vl-235b-a22b-thinking": true,
         "qwen/qwen3-vl-plus": true,
-        "qwen/qwen3.5-122b-a10b": false,
-        "qwen/qwen3.5-27b": false,
-        "qwen/qwen3.5-35b-a3b": true,
-        "qwen/qwen3.5-397b-a17b": false,
+        "qwen/qwen3.5-122b-a10b": true,
+        "qwen/qwen3.5-27b": true,
+        "qwen/qwen3.5-35b-a3b": false,
+        "qwen/qwen3.5-397b-a17b": true,
         "qwen/qwen3.5-9b": true,
         "qwen/qwen3.5-flash": false,
         "qwen/qwen3.5-plus": false,
@@ -55722,7 +56832,7 @@
       "modelContextSizes": {
         "deepseek-v4-flash": 1000000,
         "gemma4": 262144,
-        "glm5.2": 500000,
+        "glm5.3": 1000000,
         "glm5.3-flash": 1000000,
         "mimo-v2.5": 1048576,
         "qwen3.6": 262144,
@@ -55737,7 +56847,7 @@
           "input": 0.0,
           "output": 0.0
         },
-        "glm5.2": {
+        "glm5.3": {
           "input": 0.0,
           "output": 0.0
         },
@@ -55760,9 +56870,9 @@
       },
       "modelEffortValues": {},
       "modelNames": {
-        "deepseek-v4-flash": "DeepSeek V4 Flash",
+        "deepseek-v4-flash": "DeepSeek V4.1 Flash",
         "gemma4": "Gemma 4 26B A4B IT",
-        "glm5.2": "GLM-5.2",
+        "glm5.3": "GLM-5.3",
         "glm5.3-flash": "GLM-5.3-Flash",
         "mimo-v2.5": "MiMo-V2.5",
         "qwen3.6": "Qwen3.6 35B-A3B",
@@ -55771,7 +56881,7 @@
       "modelOutputTokens": {
         "deepseek-v4-flash": 384000,
         "gemma4": 32768,
-        "glm5.2": 131072,
+        "glm5.3": 131072,
         "glm5.3-flash": 131072,
         "mimo-v2.5": 131072,
         "qwen3.6": 65536,
@@ -55781,7 +56891,7 @@
       "modelReasoningSupport": {
         "deepseek-v4-flash": true,
         "gemma4": true,
-        "glm5.2": true,
+        "glm5.3": true,
         "glm5.3-flash": true,
         "mimo-v2.5": true,
         "qwen3.6": true,
@@ -55790,7 +56900,7 @@
       "modelToolCall": {
         "deepseek-v4-flash": true,
         "gemma4": true,
-        "glm5.2": true,
+        "glm5.3": true,
         "glm5.3-flash": true,
         "mimo-v2.5": true,
         "qwen3.6": true,
@@ -55798,9 +56908,9 @@
       },
       "modelToolModes": {},
       "modelVisionSupport": {
-        "deepseek-v4-flash": false,
+        "deepseek-v4-flash": true,
         "gemma4": true,
-        "glm5.2": false,
+        "glm5.3": false,
         "glm5.3-flash": true,
         "mimo-v2.5": true,
         "qwen3.6": true,
@@ -55809,7 +56919,7 @@
       "models": [
         "deepseek-v4-flash",
         "gemma4",
-        "glm5.2",
+        "glm5.3",
         "glm5.3-flash",
         "mimo-v2.5",
         "qwen3.6",
@@ -55895,6 +57005,7 @@
         "TEE/kimi-k3": 1048576,
         "TEE/llama3-3-70b": 128000,
         "TEE/muse-glimmer-30b": 131072,
+        "TEE/nemotron-3.5-lightning": 262144,
         "TEE/qwen2.5-vl-72b-instruct": 65536,
         "TEE/qwen3-8b": 40960,
         "TEE/qwen3.5-27b": 262144,
@@ -56251,11 +57362,15 @@
         "openai/gpt-5.6-terra-pro": 1050000,
         "openai/gpt-6-astra": 1050000,
         "openai/gpt-6-astra-pro": 1050000,
+        "openai/gpt-astra-latest": 1050000,
         "openai/gpt-chat-latest": 1050000,
         "openai/gpt-latest": 1050000,
+        "openai/gpt-luna-latest": 1050000,
         "openai/gpt-oss-120b": 128000,
         "openai/gpt-oss-20b": 128000,
         "openai/gpt-oss-safeguard-20b": 128000,
+        "openai/gpt-sol-latest": 1050000,
+        "openai/gpt-terra-latest": 1050000,
         "openai/o1": 200000,
         "openai/o1-pro": 200000,
         "openai/o3": 200000,
@@ -56729,6 +57844,11 @@
           "cache_read": 0.04,
           "input": 0.35,
           "output": 1.5
+        },
+        "TEE/nemotron-3.5-lightning": {
+          "cache_read": 0.04,
+          "input": 0.08,
+          "output": 0.2
         },
         "TEE/qwen2.5-vl-72b-instruct": {
           "cache_read": 0.35,
@@ -58535,6 +59655,12 @@
           "input": 10.0,
           "output": 50.0
         },
+        "openai/gpt-astra-latest": {
+          "cache_read": 1.0,
+          "cache_write": 12.5,
+          "input": 10.0,
+          "output": 50.0
+        },
         "openai/gpt-chat-latest": {
           "cache_read": 0.2,
           "cache_write": 2.5,
@@ -58547,6 +59673,12 @@
           "input": 10.0,
           "output": 50.0
         },
+        "openai/gpt-luna-latest": {
+          "cache_read": 0.02,
+          "cache_write": 0.25,
+          "input": 0.2,
+          "output": 1.2
+        },
         "openai/gpt-oss-120b": {
           "input": 0.35,
           "output": 0.75
@@ -58558,6 +59690,18 @@
         "openai/gpt-oss-safeguard-20b": {
           "input": 0.075,
           "output": 0.3
+        },
+        "openai/gpt-sol-latest": {
+          "cache_read": 0.2,
+          "cache_write": 2.5,
+          "input": 2.0,
+          "output": 10.0
+        },
+        "openai/gpt-terra-latest": {
+          "cache_read": 0.2,
+          "cache_write": 2.5,
+          "input": 2.0,
+          "output": 12.0
         },
         "openai/o1": {
           "cache_read": 7.5,
@@ -59476,6 +60620,12 @@
           "high",
           "xhigh"
         ],
+        "TEE/nemotron-3.5-lightning": [
+          "none",
+          "low",
+          "medium",
+          "high"
+        ],
         "TEE/qwen3-8b": [
           "none",
           "low",
@@ -60183,6 +61333,13 @@
           "xhigh",
           "max"
         ],
+        "openai/gpt-astra-latest": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
         "openai/gpt-chat-latest": [
           "none",
           "low",
@@ -60192,6 +61349,14 @@
           "max"
         ],
         "openai/gpt-latest": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "openai/gpt-luna-latest": [
+          "none",
           "low",
           "medium",
           "high",
@@ -60212,6 +61377,22 @@
           "low",
           "medium",
           "high"
+        ],
+        "openai/gpt-sol-latest": [
+          "none",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "openai/gpt-terra-latest": [
+          "none",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
         ],
         "openai/o1": [
           "low",
@@ -60523,6 +61704,7 @@
         "TEE/kimi-k3": "Kimi K3 TEE",
         "TEE/llama3-3-70b": "Llama 3.3 70B",
         "TEE/muse-glimmer-30b": "Muse Glimmer 30B TEE",
+        "TEE/nemotron-3.5-lightning": "Nvidia Nemotron 3.5 Lightning TEE",
         "TEE/qwen2.5-vl-72b-instruct": "Qwen2.5 VL 72B TEE",
         "TEE/qwen3-8b": "Qwen3 8B TEE",
         "TEE/qwen3.5-27b": "Qwen3.5 27B TEE",
@@ -60879,11 +62061,15 @@
         "openai/gpt-5.6-terra-pro": "GPT 5.6 Terra Pro",
         "openai/gpt-6-astra": "GPT 6 Astra",
         "openai/gpt-6-astra-pro": "GPT 6 Astra Pro",
+        "openai/gpt-astra-latest": "GPT Astra Latest",
         "openai/gpt-chat-latest": "GPT Chat Latest",
         "openai/gpt-latest": "GPT Latest",
+        "openai/gpt-luna-latest": "GPT Luna Latest",
         "openai/gpt-oss-120b": "GPT OSS 120B",
         "openai/gpt-oss-20b": "GPT OSS 20B",
         "openai/gpt-oss-safeguard-20b": "GPT OSS Safeguard 20B",
+        "openai/gpt-sol-latest": "GPT Sol Latest",
+        "openai/gpt-terra-latest": "GPT Terra Latest",
         "openai/o1": "OpenAI o1",
         "openai/o1-pro": "OpenAI o1 Pro",
         "openai/o3": "OpenAI o3",
@@ -61114,6 +62300,7 @@
         "TEE/kimi-k3": 65535,
         "TEE/llama3-3-70b": 16384,
         "TEE/muse-glimmer-30b": 131072,
+        "TEE/nemotron-3.5-lightning": 65536,
         "TEE/qwen2.5-vl-72b-instruct": 8192,
         "TEE/qwen3-8b": 8192,
         "TEE/qwen3.5-27b": 65536,
@@ -61470,11 +62657,15 @@
         "openai/gpt-5.6-terra-pro": 128000,
         "openai/gpt-6-astra": 128000,
         "openai/gpt-6-astra-pro": 128000,
+        "openai/gpt-astra-latest": 128000,
         "openai/gpt-chat-latest": 128000,
         "openai/gpt-latest": 128000,
+        "openai/gpt-luna-latest": 128000,
         "openai/gpt-oss-120b": 16384,
         "openai/gpt-oss-20b": 16384,
         "openai/gpt-oss-safeguard-20b": 16384,
+        "openai/gpt-sol-latest": 128000,
+        "openai/gpt-terra-latest": 128000,
         "openai/o1": 100000,
         "openai/o1-pro": 100000,
         "openai/o3": 100000,
@@ -61706,6 +62897,7 @@
         "TEE/kimi-k3": true,
         "TEE/llama3-3-70b": false,
         "TEE/muse-glimmer-30b": true,
+        "TEE/nemotron-3.5-lightning": true,
         "TEE/qwen2.5-vl-72b-instruct": false,
         "TEE/qwen3-8b": true,
         "TEE/qwen3.5-27b": false,
@@ -62062,11 +63254,15 @@
         "openai/gpt-5.6-terra-pro": true,
         "openai/gpt-6-astra": true,
         "openai/gpt-6-astra-pro": true,
+        "openai/gpt-astra-latest": true,
         "openai/gpt-chat-latest": true,
         "openai/gpt-latest": true,
+        "openai/gpt-luna-latest": true,
         "openai/gpt-oss-120b": true,
         "openai/gpt-oss-20b": true,
         "openai/gpt-oss-safeguard-20b": true,
+        "openai/gpt-sol-latest": true,
+        "openai/gpt-terra-latest": true,
         "openai/o1": true,
         "openai/o1-pro": false,
         "openai/o3": true,
@@ -62297,6 +63493,7 @@
         "TEE/kimi-k3": true,
         "TEE/llama3-3-70b": false,
         "TEE/muse-glimmer-30b": true,
+        "TEE/nemotron-3.5-lightning": true,
         "TEE/qwen2.5-vl-72b-instruct": false,
         "TEE/qwen3-8b": true,
         "TEE/qwen3.5-27b": false,
@@ -62653,11 +63850,15 @@
         "openai/gpt-5.6-terra-pro": true,
         "openai/gpt-6-astra": true,
         "openai/gpt-6-astra-pro": true,
+        "openai/gpt-astra-latest": true,
         "openai/gpt-chat-latest": true,
         "openai/gpt-latest": true,
+        "openai/gpt-luna-latest": true,
         "openai/gpt-oss-120b": true,
         "openai/gpt-oss-20b": true,
         "openai/gpt-oss-safeguard-20b": false,
+        "openai/gpt-sol-latest": true,
+        "openai/gpt-terra-latest": true,
         "openai/o1": false,
         "openai/o1-pro": false,
         "openai/o3": false,
@@ -62889,6 +64090,7 @@
         "TEE/kimi-k3": true,
         "TEE/llama3-3-70b": false,
         "TEE/muse-glimmer-30b": true,
+        "TEE/nemotron-3.5-lightning": false,
         "TEE/qwen2.5-vl-72b-instruct": true,
         "TEE/qwen3-8b": false,
         "TEE/qwen3.5-27b": true,
@@ -63245,11 +64447,15 @@
         "openai/gpt-5.6-terra-pro": true,
         "openai/gpt-6-astra": true,
         "openai/gpt-6-astra-pro": true,
+        "openai/gpt-astra-latest": true,
         "openai/gpt-chat-latest": true,
         "openai/gpt-latest": true,
+        "openai/gpt-luna-latest": true,
         "openai/gpt-oss-120b": false,
         "openai/gpt-oss-20b": false,
         "openai/gpt-oss-safeguard-20b": false,
+        "openai/gpt-sol-latest": true,
+        "openai/gpt-terra-latest": true,
         "openai/o1": false,
         "openai/o1-pro": true,
         "openai/o3": false,
@@ -63480,6 +64686,7 @@
         "TEE/kimi-k3",
         "TEE/llama3-3-70b",
         "TEE/muse-glimmer-30b",
+        "TEE/nemotron-3.5-lightning",
         "TEE/qwen2.5-vl-72b-instruct",
         "TEE/qwen3-8b",
         "TEE/qwen3.5-27b",
@@ -63836,11 +65043,15 @@
         "openai/gpt-5.6-terra-pro",
         "openai/gpt-6-astra",
         "openai/gpt-6-astra-pro",
+        "openai/gpt-astra-latest",
         "openai/gpt-chat-latest",
         "openai/gpt-latest",
+        "openai/gpt-luna-latest",
         "openai/gpt-oss-120b",
         "openai/gpt-oss-20b",
         "openai/gpt-oss-safeguard-20b",
+        "openai/gpt-sol-latest",
+        "openai/gpt-terra-latest",
         "openai/o1",
         "openai/o1-pro",
         "openai/o3",
@@ -67557,7 +68768,8 @@
         "stepfun-ai/step-3.7-flash": 256000,
         "thinkingmachines/inkling": 1048576,
         "upstage/solar-10.7b-instruct": 128000,
-        "z-ai/glm-5.2": 1000000
+        "z-ai/glm-5.2": 1000000,
+        "z-ai/glm-5.3-flash": 1000000
       },
       "modelCosts": {
         "abacusai/dracarys-llama-3.1-70b-instruct": {
@@ -67974,6 +69186,10 @@
         "z-ai/glm-5.2": {
           "input": 0.0,
           "output": 0.0
+        },
+        "z-ai/glm-5.3-flash": {
+          "input": 0.0,
+          "output": 0.0
         }
       },
       "modelEffortValues": {
@@ -68048,6 +69264,11 @@
           "medium",
           "high",
           "xhigh",
+          "max"
+        ],
+        "z-ai/glm-5.3-flash": [
+          "low",
+          "high",
           "max"
         ]
       },
@@ -68154,7 +69375,8 @@
         "stepfun-ai/step-3.7-flash": "Step 3.7 Flash",
         "thinkingmachines/inkling": "Inkling",
         "upstage/solar-10.7b-instruct": "solar-10.7b-instruct",
-        "z-ai/glm-5.2": "GLM-5.2"
+        "z-ai/glm-5.2": "GLM-5.2",
+        "z-ai/glm-5.3-flash": "GLM-5.3-Flash"
       },
       "modelOutputTokens": {
         "abacusai/dracarys-llama-3.1-70b-instruct": 8192,
@@ -68259,7 +69481,8 @@
         "stepfun-ai/step-3.7-flash": 16384,
         "thinkingmachines/inkling": 16384,
         "upstage/solar-10.7b-instruct": 8192,
-        "z-ai/glm-5.2": 131072
+        "z-ai/glm-5.2": 131072,
+        "z-ai/glm-5.3-flash": 131072
       },
       "modelReasoningEfforts": {},
       "modelReasoningSupport": {
@@ -68365,7 +69588,8 @@
         "stepfun-ai/step-3.7-flash": true,
         "thinkingmachines/inkling": true,
         "upstage/solar-10.7b-instruct": false,
-        "z-ai/glm-5.2": true
+        "z-ai/glm-5.2": true,
+        "z-ai/glm-5.3-flash": true
       },
       "modelToolCall": {
         "abacusai/dracarys-llama-3.1-70b-instruct": true,
@@ -68470,7 +69694,8 @@
         "stepfun-ai/step-3.7-flash": true,
         "thinkingmachines/inkling": true,
         "upstage/solar-10.7b-instruct": true,
-        "z-ai/glm-5.2": true
+        "z-ai/glm-5.2": true,
+        "z-ai/glm-5.3-flash": true
       },
       "modelToolModes": {},
       "modelVisionSupport": {
@@ -68576,7 +69801,8 @@
         "stepfun-ai/step-3.7-flash": true,
         "thinkingmachines/inkling": true,
         "upstage/solar-10.7b-instruct": false,
-        "z-ai/glm-5.2": false
+        "z-ai/glm-5.2": false,
+        "z-ai/glm-5.3-flash": true
       },
       "models": [
         "abacusai/dracarys-llama-3.1-70b-instruct",
@@ -68681,7 +69907,8 @@
         "stepfun-ai/step-3.7-flash",
         "thinkingmachines/inkling",
         "upstage/solar-10.7b-instruct",
-        "z-ai/glm-5.2"
+        "z-ai/glm-5.2",
+        "z-ai/glm-5.3-flash"
       ],
       "provider": "openai_compat",
       "removedModels": [],
@@ -70861,6 +72088,8 @@
         "deepseek-v4-flash": 1048576,
         "deepseek-v4-flash:0731": 1048576,
         "deepseek-v4-pro": 1048576,
+        "deepseek-v4-pro:0813": 1048576,
+        "deepseek-v4.1-flash": 1048576,
         "gemma4:31b": 262144,
         "glm-5.1": 202752,
         "glm-5.2": 976000,
@@ -70892,6 +72121,15 @@
           "max"
         ],
         "deepseek-v4-pro": [
+          "high",
+          "max"
+        ],
+        "deepseek-v4-pro:0813": [
+          "high",
+          "max"
+        ],
+        "deepseek-v4.1-flash": [
+          "low",
           "high",
           "max"
         ],
@@ -70935,6 +72173,8 @@
         "deepseek-v4-flash": "deepseek-v4-flash",
         "deepseek-v4-flash:0731": "DeepSeek V4 Flash 0731",
         "deepseek-v4-pro": "deepseek-v4-pro",
+        "deepseek-v4-pro:0813": "DeepSeek V4 Pro 0813",
+        "deepseek-v4.1-flash": "DeepSeek V4.1 Flash",
         "gemma4:31b": "gemma4:31b",
         "glm-5.1": "glm-5.1",
         "glm-5.2": "GLM-5.2",
@@ -70959,6 +72199,8 @@
         "deepseek-v4-flash": 1048576,
         "deepseek-v4-flash:0731": 1048576,
         "deepseek-v4-pro": 1048576,
+        "deepseek-v4-pro:0813": 1048576,
+        "deepseek-v4.1-flash": 384000,
         "gemma4:31b": 262144,
         "glm-5.1": 131072,
         "glm-5.2": 131072,
@@ -70984,6 +72226,8 @@
         "deepseek-v4-flash": true,
         "deepseek-v4-flash:0731": true,
         "deepseek-v4-pro": true,
+        "deepseek-v4-pro:0813": true,
+        "deepseek-v4.1-flash": true,
         "gemma4:31b": true,
         "glm-5.1": true,
         "glm-5.2": true,
@@ -71008,6 +72252,8 @@
         "deepseek-v4-flash": true,
         "deepseek-v4-flash:0731": true,
         "deepseek-v4-pro": true,
+        "deepseek-v4-pro:0813": true,
+        "deepseek-v4.1-flash": true,
         "gemma4:31b": true,
         "glm-5.1": true,
         "glm-5.2": true,
@@ -71033,6 +72279,8 @@
         "deepseek-v4-flash": false,
         "deepseek-v4-flash:0731": false,
         "deepseek-v4-pro": false,
+        "deepseek-v4-pro:0813": false,
+        "deepseek-v4.1-flash": true,
         "gemma4:31b": true,
         "glm-5.1": false,
         "glm-5.2": false,
@@ -71057,6 +72305,8 @@
         "deepseek-v4-flash",
         "deepseek-v4-flash:0731",
         "deepseek-v4-pro",
+        "deepseek-v4-pro:0813",
+        "deepseek-v4.1-flash",
         "gemma4:31b",
         "glm-5.1",
         "glm-5.2",
@@ -74281,7 +75531,10 @@
         "inclusionai/ling-3.0-flash-fin": 262144,
         "inclusionai/ling-3.0-flash-fin:free": 262144,
         "inclusionai/ling-3.0-flash-sante:free": 262144,
+        "inclusionai/ling-3.0-flash-vl": 131072,
         "inclusionai/ling-3.0-flash-vl:free": 262144,
+        "inference-net/schematron-v2-small": 128000,
+        "inference-net/schematron-v2-turbo": 128000,
         "kwaipilot/kat-coder-pro-v2": 262144,
         "kwaipilot/kat-coder-pro-v2.5": 262144,
         "liquid/lfm-2.5-2.6b:free": 65536,
@@ -74327,7 +75580,7 @@
         "mistralai/mistral-small-24b-instruct-2501": 32768,
         "mistralai/mistral-small-2603": 262144,
         "mistralai/mistral-small-3.1-24b-instruct": 128000,
-        "mistralai/mistral-small-3.2-24b-instruct": 131072,
+        "mistralai/mistral-small-3.2-24b-instruct": 256000,
         "mistralai/mixtral-8x22b-instruct": 65536,
         "mistralai/voxtral-small-24b-2507": 32768,
         "moonshotai/kimi-k2": 131072,
@@ -74541,8 +75794,11 @@
         "~google/gemini-flash-latest": 1048576,
         "~google/gemini-pro-latest": 1048576,
         "~moonshotai/kimi-latest": 1048576,
-        "~openai/gpt-latest": 1050000,
+        "~openai/gpt-astra-latest": 1050000,
+        "~openai/gpt-luna-latest": 1050000,
         "~openai/gpt-mini-latest": 400000,
+        "~openai/gpt-sol-latest": 1050000,
+        "~openai/gpt-terra-latest": 1050000,
         "~x-ai/grok-latest": 500000,
         "~z-ai/glm-flash-latest": 1310720,
         "~z-ai/glm-latest": 1310720
@@ -74790,9 +76046,9 @@
           "output": 0.177212
         },
         "deepseek/deepseek-v4-flash-0731": {
-          "cache_read": 0.016,
-          "input": 0.065,
-          "output": 0.18
+          "cache_read": 0.012,
+          "input": 0.06,
+          "output": 0.12
         },
         "deepseek/deepseek-v4-flash-vision-exp": {
           "cache_read": 0.007,
@@ -74800,19 +76056,19 @@
           "output": 0.66
         },
         "deepseek/deepseek-v4-pro": {
-          "cache_read": 0.079605,
-          "input": 0.95526,
-          "output": 1.91052
+          "cache_read": 0.135,
+          "input": 1.6,
+          "output": 3.2
         },
         "deepseek/deepseek-v4-pro-0813": {
-          "cache_read": 0.066,
-          "input": 0.66,
-          "output": 1.98
+          "cache_read": 0.03278,
+          "input": 0.9834,
+          "output": 2.9502
         },
         "deepseek/deepseek-v4.1-flash": {
-          "cache_read": 0.003,
-          "input": 0.15,
-          "output": 0.6
+          "cache_read": 0.006,
+          "input": 0.3,
+          "output": 1.2
         },
         "dots-studio/dots-3-note-preview:free": {
           "input": 0.0,
@@ -74956,8 +76212,9 @@
           "output": 0.1
         },
         "google/gemma-4-26b-a4b-it": {
-          "input": 0.042,
-          "output": 0.22
+          "cache_read": 0.05,
+          "input": 0.09,
+          "output": 0.3
         },
         "google/gemma-4-26b-a4b-it:free": {
           "input": 0.0,
@@ -75021,9 +76278,24 @@
           "input": 0.0,
           "output": 0.0
         },
+        "inclusionai/ling-3.0-flash-vl": {
+          "cache_read": 0.012,
+          "input": 0.06,
+          "output": 0.18
+        },
         "inclusionai/ling-3.0-flash-vl:free": {
           "input": 0.0,
           "output": 0.0
+        },
+        "inference-net/schematron-v2-small": {
+          "cache_read": 0.05,
+          "input": 0.05,
+          "output": 0.23
+        },
+        "inference-net/schematron-v2-turbo": {
+          "cache_read": 0.03,
+          "input": 0.03,
+          "output": 0.15
         },
         "kwaipilot/kat-coder-pro-v2": {
           "cache_read": 0.06,
@@ -75083,8 +76355,8 @@
         },
         "meta/muse-glimmer-30b": {
           "cache_read": 0.04,
-          "input": 0.3,
-          "output": 1.1
+          "input": 0.35,
+          "output": 1.5
         },
         "meta/muse-spark-1.1": {
           "cache_read": 0.15,
@@ -75142,9 +76414,9 @@
           "output": 1.2
         },
         "minimax/minimax-m2.5": {
-          "cache_read": 0.03,
-          "input": 0.3,
-          "output": 1.2
+          "cache_read": 0.027,
+          "input": 0.27,
+          "output": 1.08
         },
         "minimax/minimax-m2.7": {
           "cache_read": 0.06,
@@ -75275,9 +76547,9 @@
           "output": 3.5
         },
         "moonshotai/kimi-k3": {
-          "cache_read": 0.261,
-          "input": 2.34,
-          "output": 11.7
+          "cache_read": 0.302644,
+          "input": 2.648138,
+          "output": 13.282724
         },
         "morph/morph-v3-fast": {
           "input": 0.8,
@@ -75325,9 +76597,9 @@
           "output": 0.0
         },
         "nvidia/nemotron-3-ultra-550b-a55b": {
-          "cache_read": 0.1875,
-          "input": 0.625,
-          "output": 3.125
+          "cache_read": 0.12,
+          "input": 0.6,
+          "output": 2.4
         },
         "nvidia/nemotron-3-ultra-550b-a55b:free": {
           "input": 0.0,
@@ -75715,16 +76987,17 @@
           "output": 1.0
         },
         "qwen/qwen3-14b": {
-          "input": 0.2275,
-          "output": 0.91
+          "input": 0.12,
+          "output": 0.24
         },
         "qwen/qwen3-235b-a22b": {
           "input": 0.455,
           "output": 1.82
         },
         "qwen/qwen3-235b-a22b-2507": {
-          "input": 0.22,
-          "output": 0.88
+          "cache_read": 0.0175,
+          "input": 0.0875,
+          "output": 0.35
         },
         "qwen/qwen3-235b-a22b-thinking-2507": {
           "input": 0.23,
@@ -75735,8 +77008,8 @@
           "output": 0.5
         },
         "qwen/qwen3-30b-a3b-instruct-2507": {
-          "input": 0.09,
-          "output": 0.3
+          "input": 0.04815,
+          "output": 0.19305
         },
         "qwen/qwen3-30b-a3b-thinking-2507": {
           "input": 0.2,
@@ -75907,9 +77180,9 @@
           "output": 6.0
         },
         "qwen/qwen3.8-27b": {
-          "cache_read": 0.085,
-          "input": 0.42,
-          "output": 3.0
+          "cache_read": 0.15,
+          "input": 0.214,
+          "output": 2.55
         },
         "qwen/qwen3.8-flash": {
           "cache_read": 0.016,
@@ -76151,9 +77424,9 @@
           "output": 3.036
         },
         "z-ai/glm-5.2": {
-          "cache_read": 0.1932,
-          "input": 0.966,
-          "output": 3.036
+          "cache_read": 0.12688,
+          "input": 0.6832,
+          "output": 2.1472
         },
         "z-ai/glm-5.3": {
           "cache_read": 0.26,
@@ -76195,9 +77468,9 @@
           "output": 10.0
         },
         "~deepseek/deepseek-v4-flash-latest": {
-          "cache_read": 0.013,
-          "input": 0.05,
-          "output": 0.16
+          "cache_read": 0.00112,
+          "input": 0.0352,
+          "output": 0.1056
         },
         "~google/gemini-flash-latest": {
           "cache_read": 0.075,
@@ -76212,20 +77485,38 @@
           "output": 12.0
         },
         "~moonshotai/kimi-latest": {
-          "cache_read": 0.261,
-          "input": 2.34,
-          "output": 11.7
+          "cache_read": 0.23,
+          "input": 2.1,
+          "output": 10.95
         },
-        "~openai/gpt-latest": {
-          "cache_read": 0.2,
-          "cache_write": 2.5,
-          "input": 2.0,
-          "output": 10.0
+        "~openai/gpt-astra-latest": {
+          "cache_read": 1.0,
+          "cache_write": 12.5,
+          "input": 10.0,
+          "output": 50.0
+        },
+        "~openai/gpt-luna-latest": {
+          "cache_read": 0.02,
+          "cache_write": 0.25,
+          "input": 0.2,
+          "output": 1.2
         },
         "~openai/gpt-mini-latest": {
           "cache_read": 0.075,
           "input": 0.75,
           "output": 4.5
+        },
+        "~openai/gpt-sol-latest": {
+          "cache_read": 0.2,
+          "cache_write": 2.5,
+          "input": 2.0,
+          "output": 10.0
+        },
+        "~openai/gpt-terra-latest": {
+          "cache_read": 0.2,
+          "cache_write": 2.5,
+          "input": 2.0,
+          "output": 12.0
         },
         "~x-ai/grok-latest": {
           "cache_read": 0.5,
@@ -76238,9 +77529,9 @@
           "output": 0.25
         },
         "~z-ai/glm-latest": {
-          "cache_read": 0.194,
-          "input": 0.97,
-          "output": 3.3077
+          "cache_read": 0.184,
+          "input": 0.92,
+          "output": 3.1372
         }
       },
       "modelEffortValues": {
@@ -76872,7 +78163,14 @@
           "high",
           "max"
         ],
-        "~openai/gpt-latest": [
+        "~openai/gpt-astra-latest": [
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "~openai/gpt-luna-latest": [
           "none",
           "low",
           "medium",
@@ -76886,6 +78184,22 @@
           "medium",
           "high",
           "xhigh"
+        ],
+        "~openai/gpt-sol-latest": [
+          "none",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
+        ],
+        "~openai/gpt-terra-latest": [
+          "none",
+          "low",
+          "medium",
+          "high",
+          "xhigh",
+          "max"
         ],
         "~x-ai/grok-latest": [
           "low",
@@ -77001,7 +78315,10 @@
         "inclusionai/ling-3.0-flash-fin": "Ling 3.0 Flash Fin",
         "inclusionai/ling-3.0-flash-fin:free": "Ling 3.0 Flash Fin (free)",
         "inclusionai/ling-3.0-flash-sante:free": "Ling 3.0 Flash Sante (free)",
+        "inclusionai/ling-3.0-flash-vl": "Ling 3.0 Flash VL",
         "inclusionai/ling-3.0-flash-vl:free": "Ling 3.0 Flash VL (free)",
+        "inference-net/schematron-v2-small": "Schematron V2 Small",
+        "inference-net/schematron-v2-turbo": "Schematron V2 Turbo",
         "kwaipilot/kat-coder-pro-v2": "KAT-Coder-Pro V2",
         "kwaipilot/kat-coder-pro-v2.5": "KAT-Coder-Pro V2.5",
         "liquid/lfm-2.5-2.6b:free": "LFM2.5-2.6B (free)",
@@ -77254,15 +78571,18 @@
         "z-ai/glm-5.3-flash": "GLM-5.3-Flash",
         "z-ai/glm-5v-turbo": "GLM-5V-Turbo",
         "~anthropic/claude-fable-latest": "Claude Fable Latest",
-        "~anthropic/claude-haiku-latest": "Anthropic Claude Haiku Latest",
+        "~anthropic/claude-haiku-latest": "Claude Haiku Latest",
         "~anthropic/claude-opus-latest": "Claude Opus Latest",
-        "~anthropic/claude-sonnet-latest": "Anthropic Claude Sonnet Latest",
+        "~anthropic/claude-sonnet-latest": "Claude Sonnet Latest",
         "~deepseek/deepseek-v4-flash-latest": "DeepSeek V4 Flash Latest",
-        "~google/gemini-flash-latest": "Google Gemini Flash Latest",
-        "~google/gemini-pro-latest": "Google Gemini Pro Latest",
-        "~moonshotai/kimi-latest": "MoonshotAI Kimi Latest",
-        "~openai/gpt-latest": "OpenAI GPT Latest",
-        "~openai/gpt-mini-latest": "OpenAI GPT Mini Latest",
+        "~google/gemini-flash-latest": "Gemini Flash Latest",
+        "~google/gemini-pro-latest": "Gemini Pro Latest",
+        "~moonshotai/kimi-latest": "Kimi Latest",
+        "~openai/gpt-astra-latest": "GPT Astra Latest",
+        "~openai/gpt-luna-latest": "GPT Luna Latest",
+        "~openai/gpt-mini-latest": "GPT Mini Latest",
+        "~openai/gpt-sol-latest": "GPT Sol Latest",
+        "~openai/gpt-terra-latest": "GPT Terra Latest",
         "~x-ai/grok-latest": "Grok Latest",
         "~z-ai/glm-flash-latest": "GLM Flash Latest",
         "~z-ai/glm-latest": "GLM Latest"
@@ -77320,8 +78640,8 @@
         "deepseek/deepseek-v4-flash": 384000,
         "deepseek/deepseek-v4-flash-0731": 943718,
         "deepseek/deepseek-v4-flash-vision-exp": 943718,
-        "deepseek/deepseek-v4-pro": 384000,
-        "deepseek/deepseek-v4-pro-0813": 943718,
+        "deepseek/deepseek-v4-pro": 393216,
+        "deepseek/deepseek-v4-pro-0813": 384000,
         "deepseek/deepseek-v4.1-flash": 384000,
         "dots-studio/dots-3-note-preview:free": 460800,
         "google/gemini-2.5-flash": 65535,
@@ -77349,7 +78669,7 @@
         "google/gemma-3-12b-it": 16384,
         "google/gemma-3-27b-it": 117964,
         "google/gemma-3-4b-it": 16384,
-        "google/gemma-4-26b-a4b-it": 32768,
+        "google/gemma-4-26b-a4b-it": 235929,
         "google/gemma-4-26b-a4b-it:free": 32768,
         "google/gemma-4-31b-it": 16384,
         "google/gemma-4-31b-it:free": 32768,
@@ -77364,7 +78684,10 @@
         "inclusionai/ling-3.0-flash-fin": 235929,
         "inclusionai/ling-3.0-flash-fin:free": 32768,
         "inclusionai/ling-3.0-flash-sante:free": 32768,
+        "inclusionai/ling-3.0-flash-vl": 32768,
         "inclusionai/ling-3.0-flash-vl:free": 32768,
+        "inference-net/schematron-v2-small": 4096,
+        "inference-net/schematron-v2-turbo": 8192,
         "kwaipilot/kat-coder-pro-v2": 144000,
         "kwaipilot/kat-coder-pro-v2.5": 235929,
         "liquid/lfm-2.5-2.6b:free": 8192,
@@ -77391,7 +78714,7 @@
         "minimax/minimax-m2": 131072,
         "minimax/minimax-m2-her": 2048,
         "minimax/minimax-m2.1": 131072,
-        "minimax/minimax-m2.5": 131072,
+        "minimax/minimax-m2.5": 128000,
         "minimax/minimax-m2.7": 131072,
         "minimax/minimax-m3": 512000,
         "mistralai/codestral-2508": 204800,
@@ -77413,9 +78736,9 @@
         "mistralai/mistral-small-3.2-24b-instruct": 16384,
         "mistralai/mixtral-8x22b-instruct": 52428,
         "mistralai/voxtral-small-24b-2507": 26214,
-        "moonshotai/kimi-k2": 100352,
-        "moonshotai/kimi-k2-0905": 100352,
-        "moonshotai/kimi-k2-thinking": 100352,
+        "moonshotai/kimi-k2": 98304,
+        "moonshotai/kimi-k2-0905": 98304,
+        "moonshotai/kimi-k2-thinking": 98304,
         "moonshotai/kimi-k2.5": 235929,
         "moonshotai/kimi-k2.6": 235929,
         "moonshotai/kimi-k2.7-code": 235929,
@@ -77431,7 +78754,7 @@
         "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning:free": 65536,
         "nvidia/nemotron-3-super-120b-a12b": 16384,
         "nvidia/nemotron-3-super-120b-a12b:free": 235929,
-        "nvidia/nemotron-3-ultra-550b-a55b": 32768,
+        "nvidia/nemotron-3-ultra-550b-a55b": 182520,
         "nvidia/nemotron-3-ultra-550b-a55b:free": 65536,
         "nvidia/nemotron-3.5-content-safety": 117964,
         "nvidia/nemotron-3.5-content-safety:free": 8192,
@@ -77518,12 +78841,12 @@
         "qwen/qwen-plus": 32768,
         "qwen/qwen-plus-2025-07-28": 32768,
         "qwen/qwen2.5-vl-72b-instruct": 115200,
-        "qwen/qwen3-14b": 8192,
+        "qwen/qwen3-14b": 16384,
         "qwen/qwen3-235b-a22b": 8192,
-        "qwen/qwen3-235b-a22b-2507": 16384,
+        "qwen/qwen3-235b-a22b-2507": 235929,
         "qwen/qwen3-235b-a22b-thinking-2507": 117964,
         "qwen/qwen3-30b-a3b": 16384,
-        "qwen/qwen3-30b-a3b-instruct-2507": 235929,
+        "qwen/qwen3-30b-a3b-instruct-2507": 32000,
         "qwen/qwen3-30b-a3b-thinking-2507": 32768,
         "qwen/qwen3-32b": 16384,
         "qwen/qwen3-8b": 8192,
@@ -77586,7 +78909,7 @@
         "thedrummer/cydonia-24b-v4.1": 117964,
         "thedrummer/skyfall-36b-v2": 29491,
         "thedrummer/unslopnemo-12b": 819200,
-        "thinkingmachines/inkling": 32768,
+        "thinkingmachines/inkling": 471859,
         "thinkingmachines/inkling-small": 262144,
         "thinkingmachines/inkling-small:free": 262144,
         "thinkingmachines/inkling:free": 262144,
@@ -77613,19 +78936,22 @@
         "z-ai/glm-5-turbo": 131072,
         "z-ai/glm-5.1": 128000,
         "z-ai/glm-5.2": 131072,
-        "z-ai/glm-5.3": 943718,
+        "z-ai/glm-5.3": 943717,
         "z-ai/glm-5.3-flash": 131072,
         "z-ai/glm-5v-turbo": 131072,
         "~anthropic/claude-fable-latest": 128000,
         "~anthropic/claude-haiku-latest": 64000,
         "~anthropic/claude-opus-latest": 128000,
         "~anthropic/claude-sonnet-latest": 128000,
-        "~deepseek/deepseek-v4-flash-latest": 393216,
+        "~deepseek/deepseek-v4-flash-latest": 131072,
         "~google/gemini-flash-latest": 65536,
         "~google/gemini-pro-latest": 65536,
         "~moonshotai/kimi-latest": 943718,
-        "~openai/gpt-latest": 128000,
+        "~openai/gpt-astra-latest": 128000,
+        "~openai/gpt-luna-latest": 128000,
         "~openai/gpt-mini-latest": 128000,
+        "~openai/gpt-sol-latest": 128000,
+        "~openai/gpt-terra-latest": 128000,
         "~x-ai/grok-latest": 450000,
         "~z-ai/glm-flash-latest": 131072,
         "~z-ai/glm-latest": 943718
@@ -77728,7 +79054,10 @@
         "inclusionai/ling-3.0-flash-fin": true,
         "inclusionai/ling-3.0-flash-fin:free": true,
         "inclusionai/ling-3.0-flash-sante:free": true,
+        "inclusionai/ling-3.0-flash-vl": true,
         "inclusionai/ling-3.0-flash-vl:free": true,
+        "inference-net/schematron-v2-small": false,
+        "inference-net/schematron-v2-turbo": false,
         "kwaipilot/kat-coder-pro-v2": false,
         "kwaipilot/kat-coder-pro-v2.5": false,
         "liquid/lfm-2.5-2.6b:free": true,
@@ -77988,8 +79317,11 @@
         "~google/gemini-flash-latest": true,
         "~google/gemini-pro-latest": true,
         "~moonshotai/kimi-latest": true,
-        "~openai/gpt-latest": true,
+        "~openai/gpt-astra-latest": true,
+        "~openai/gpt-luna-latest": true,
         "~openai/gpt-mini-latest": true,
+        "~openai/gpt-sol-latest": true,
+        "~openai/gpt-terra-latest": true,
         "~x-ai/grok-latest": true,
         "~z-ai/glm-flash-latest": true,
         "~z-ai/glm-latest": true
@@ -78091,7 +79423,10 @@
         "inclusionai/ling-3.0-flash-fin": true,
         "inclusionai/ling-3.0-flash-fin:free": true,
         "inclusionai/ling-3.0-flash-sante:free": true,
+        "inclusionai/ling-3.0-flash-vl": true,
         "inclusionai/ling-3.0-flash-vl:free": true,
+        "inference-net/schematron-v2-small": false,
+        "inference-net/schematron-v2-turbo": false,
         "kwaipilot/kat-coder-pro-v2": true,
         "kwaipilot/kat-coder-pro-v2.5": true,
         "liquid/lfm-2.5-2.6b:free": true,
@@ -78351,8 +79686,11 @@
         "~google/gemini-flash-latest": true,
         "~google/gemini-pro-latest": true,
         "~moonshotai/kimi-latest": true,
-        "~openai/gpt-latest": true,
+        "~openai/gpt-astra-latest": true,
+        "~openai/gpt-luna-latest": true,
         "~openai/gpt-mini-latest": true,
+        "~openai/gpt-sol-latest": true,
+        "~openai/gpt-terra-latest": true,
         "~x-ai/grok-latest": true,
         "~z-ai/glm-flash-latest": true,
         "~z-ai/glm-latest": true
@@ -78455,7 +79793,10 @@
         "inclusionai/ling-3.0-flash-fin": false,
         "inclusionai/ling-3.0-flash-fin:free": false,
         "inclusionai/ling-3.0-flash-sante:free": false,
+        "inclusionai/ling-3.0-flash-vl": true,
         "inclusionai/ling-3.0-flash-vl:free": true,
+        "inference-net/schematron-v2-small": false,
+        "inference-net/schematron-v2-turbo": false,
         "kwaipilot/kat-coder-pro-v2": false,
         "kwaipilot/kat-coder-pro-v2.5": false,
         "liquid/lfm-2.5-2.6b:free": false,
@@ -78715,8 +80056,11 @@
         "~google/gemini-flash-latest": true,
         "~google/gemini-pro-latest": true,
         "~moonshotai/kimi-latest": true,
-        "~openai/gpt-latest": true,
+        "~openai/gpt-astra-latest": true,
+        "~openai/gpt-luna-latest": true,
         "~openai/gpt-mini-latest": true,
+        "~openai/gpt-sol-latest": true,
+        "~openai/gpt-terra-latest": true,
         "~x-ai/grok-latest": true,
         "~z-ai/glm-flash-latest": true,
         "~z-ai/glm-latest": false
@@ -78818,7 +80162,10 @@
         "inclusionai/ling-3.0-flash-fin",
         "inclusionai/ling-3.0-flash-fin:free",
         "inclusionai/ling-3.0-flash-sante:free",
+        "inclusionai/ling-3.0-flash-vl",
         "inclusionai/ling-3.0-flash-vl:free",
+        "inference-net/schematron-v2-small",
+        "inference-net/schematron-v2-turbo",
         "kwaipilot/kat-coder-pro-v2",
         "kwaipilot/kat-coder-pro-v2.5",
         "liquid/lfm-2.5-2.6b:free",
@@ -79078,8 +80425,11 @@
         "~google/gemini-flash-latest",
         "~google/gemini-pro-latest",
         "~moonshotai/kimi-latest",
-        "~openai/gpt-latest",
+        "~openai/gpt-astra-latest",
+        "~openai/gpt-luna-latest",
         "~openai/gpt-mini-latest",
+        "~openai/gpt-sol-latest",
+        "~openai/gpt-terra-latest",
         "~x-ai/grok-latest",
         "~z-ai/glm-flash-latest",
         "~z-ai/glm-latest"
@@ -82525,6 +83875,7 @@
         "claude-opus-4-7": 1000000,
         "claude-opus-4-8": 1000000,
         "claude-opus-5": 1000000,
+        "claude-opus-5-fast": 1000000,
         "claude-sonnet-4-5": 1000000,
         "claude-sonnet-4-6": 1000000,
         "claude-sonnet-5": 1000000,
@@ -82533,6 +83884,7 @@
         "deepseek-ai/DeepSeek-V4-Flash": 1000000,
         "deepseek-ai/DeepSeek-V4-Pro": 1000000,
         "devstral-2": 256000,
+        "devstral-small-2": 256000,
         "fastino/gliguard-LLMGuardrails-300M": 8192,
         "fastino/gliner2-base-v1": 8192,
         "fastino/gliner2-large-v1": 8192,
@@ -82568,6 +83920,7 @@
         "gpt-5.6-sol": 1050000,
         "gpt-5.6-terra": 1050000,
         "grok-4.5": 500000,
+        "magistral-medium": 128000,
         "meta-llama/Llama-3.1-8B-Instruct": 128000,
         "meta-llama/Llama-3.2-1B": 131072,
         "meta-llama/Llama-3.2-1B-Instruct": 131072,
@@ -82575,6 +83928,8 @@
         "meta-llama/Llama-3.2-3B-Instruct": 131072,
         "meta-llama/Llama-3.3-70B-Instruct": 16384,
         "meta/muse-spark-1.1": 1048576,
+        "ministral-14b": 256000,
+        "ministral-3b": 128000,
         "mistral-large-3": 256000,
         "mistral-medium": 128000,
         "mistral-medium-3.5": 256000,
@@ -82588,6 +83943,7 @@
         "moonshotai/Kimi-K2.6": 262000,
         "moonshotai/Kimi-K2.7-Code": 256000,
         "moonshotai/Kimi-K3": 1000000,
+        "moonshotai/Kimi-K3-Fast": 1000000,
         "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16": 262144,
         "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-FP8": 256000,
         "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16": 1000000,
@@ -82602,6 +83958,7 @@
         "qwen3.7-max": 991000,
         "qwen3.7-plus": 1000000,
         "sakana/fugu-ultra": 1000000,
+        "thinkingmachines/inkling-small": 1000000,
         "zai-org/GLM-5.1": 202000,
         "zai-org/GLM-5.2": 1040000,
         "zai-org/GLM-5.2-Fast": 1000000
@@ -82757,6 +84114,12 @@
           "input": 5.0,
           "output": 25.0
         },
+        "claude-opus-5-fast": {
+          "cache_read": 1.0,
+          "cache_write": 12.5,
+          "input": 10.0,
+          "output": 50.0
+        },
         "claude-sonnet-4-5": {
           "cache_read": 0.3,
           "cache_write": 3.75,
@@ -82804,6 +84167,12 @@
           "cache_write": 0.4,
           "input": 0.4,
           "output": 2.0
+        },
+        "devstral-small-2": {
+          "cache_read": 0.1,
+          "cache_write": 0.1,
+          "input": 0.1,
+          "output": 0.3
         },
         "fastino/gliguard-LLMGuardrails-300M": {
           "cache_read": 0.15,
@@ -83015,6 +84384,12 @@
           "input": 2.0,
           "output": 6.0
         },
+        "magistral-medium": {
+          "cache_read": 2.0,
+          "cache_write": 2.0,
+          "input": 2.0,
+          "output": 5.0
+        },
         "meta-llama/Llama-3.1-8B-Instruct": {
           "cache_read": 0.2,
           "cache_write": 0.2,
@@ -83056,6 +84431,18 @@
           "cache_write": 1.25,
           "input": 1.25,
           "output": 4.25
+        },
+        "ministral-14b": {
+          "cache_read": 0.2,
+          "cache_write": 0.2,
+          "input": 0.2,
+          "output": 0.2
+        },
+        "ministral-3b": {
+          "cache_read": 0.1,
+          "cache_write": 0.1,
+          "input": 0.1,
+          "output": 0.1
         },
         "mistral-large-3": {
           "cache_read": 0.5,
@@ -83135,6 +84522,12 @@
           "input": 3.0,
           "output": 15.0
         },
+        "moonshotai/Kimi-K3-Fast": {
+          "cache_read": 0.45,
+          "cache_write": 4.5,
+          "input": 4.5,
+          "output": 22.5
+        },
         "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16": {
           "cache_read": 0.05,
           "cache_write": 0.05,
@@ -83212,6 +84605,12 @@
           "cache_write": 5.0,
           "input": 5.0,
           "output": 30.0
+        },
+        "thinkingmachines/inkling-small": {
+          "cache_read": 0.1,
+          "cache_write": 0.5,
+          "input": 0.5,
+          "output": 1.2
         },
         "zai-org/GLM-5.1": {
           "cache_read": 0.182,
@@ -83349,6 +84748,11 @@
           "xhigh"
         ],
         "claude-opus-5": [
+          "low",
+          "medium",
+          "high"
+        ],
+        "claude-opus-5-fast": [
           "low",
           "medium",
           "high"
@@ -83516,6 +84920,11 @@
           "medium",
           "high"
         ],
+        "magistral-medium": [
+          "low",
+          "medium",
+          "high"
+        ],
         "meta-llama/Llama-3.1-8B-Instruct": [
           "low",
           "medium",
@@ -83567,6 +84976,11 @@
           "high"
         ],
         "moonshotai/Kimi-K3": [
+          "low",
+          "medium",
+          "high"
+        ],
+        "moonshotai/Kimi-K3-Fast": [
           "low",
           "medium",
           "high"
@@ -83637,6 +85051,11 @@
           "medium",
           "high"
         ],
+        "thinkingmachines/inkling-small": [
+          "low",
+          "medium",
+          "high"
+        ],
         "zai-org/GLM-5.1": [
           "low",
           "medium",
@@ -83679,6 +85098,7 @@
         "claude-opus-4-7": "Claude Opus 4.7",
         "claude-opus-4-8": "Claude Opus 4.8",
         "claude-opus-5": "Claude Opus 5",
+        "claude-opus-5-fast": "Claude Opus 5",
         "claude-sonnet-4-5": "Claude Sonnet 4.5 (latest)",
         "claude-sonnet-4-6": "Claude Sonnet 4.6",
         "claude-sonnet-5": "Claude Sonnet 5",
@@ -83687,6 +85107,7 @@
         "deepseek-ai/DeepSeek-V4-Flash": "DeepSeek V4 Flash",
         "deepseek-ai/DeepSeek-V4-Pro": "DeepSeek V4 Pro",
         "devstral-2": "Devstral 2",
+        "devstral-small-2": "Devstral Small 2",
         "fastino/gliguard-LLMGuardrails-300M": "GLiGuard LLM Guardrails 300M",
         "fastino/gliner2-base-v1": "GLiNER2 Base",
         "fastino/gliner2-large-v1": "GLiNER2 Large",
@@ -83722,6 +85143,7 @@
         "gpt-5.6-sol": "GPT-5.6 Sol",
         "gpt-5.6-terra": "GPT-5.6 Terra",
         "grok-4.5": "Grok 4.5",
+        "magistral-medium": "Magistral Medium (latest)",
         "meta-llama/Llama-3.1-8B-Instruct": "Llama 3.1 8B Instruct",
         "meta-llama/Llama-3.2-1B": "Llama-3.2-1B",
         "meta-llama/Llama-3.2-1B-Instruct": "Llama 3.2 1B Instruct",
@@ -83729,6 +85151,8 @@
         "meta-llama/Llama-3.2-3B-Instruct": "Llama 3.2 3B Instruct",
         "meta-llama/Llama-3.3-70B-Instruct": "Llama-3.3-70B-Instruct",
         "meta/muse-spark-1.1": "Muse Spark 1.1",
+        "ministral-14b": "Ministral 14B",
+        "ministral-3b": "Ministral 3B",
         "mistral-large-3": "Mistral Large 3",
         "mistral-medium": "Mistral Medium 3",
         "mistral-medium-3.5": "Mistral Medium 3.5",
@@ -83742,6 +85166,7 @@
         "moonshotai/Kimi-K2.6": "Kimi K2.6",
         "moonshotai/Kimi-K2.7-Code": "Kimi K2.7 Code",
         "moonshotai/Kimi-K3": "Kimi K3",
+        "moonshotai/Kimi-K3-Fast": "Kimi K3",
         "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16": "Nemotron 3 Nano 30B A3B",
         "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-FP8": "Nemotron 3 Super 120B A12B",
         "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16": "Nemotron 3 Ultra 550B A55B",
@@ -83756,6 +85181,7 @@
         "qwen3.7-max": "Qwen3.7 Max",
         "qwen3.7-plus": "Qwen3.7 Plus",
         "sakana/fugu-ultra": "Fugu Ultra",
+        "thinkingmachines/inkling-small": "Inkling Small",
         "zai-org/GLM-5.1": "GLM-5.1",
         "zai-org/GLM-5.2": "GLM-5.2",
         "zai-org/GLM-5.2-Fast": "GLM-5.2"
@@ -83786,6 +85212,7 @@
         "claude-opus-4-7": 128000,
         "claude-opus-4-8": 128000,
         "claude-opus-5": 128000,
+        "claude-opus-5-fast": 128000,
         "claude-sonnet-4-5": 64000,
         "claude-sonnet-4-6": 128000,
         "claude-sonnet-5": 128000,
@@ -83794,6 +85221,7 @@
         "deepseek-ai/DeepSeek-V4-Flash": 131072,
         "deepseek-ai/DeepSeek-V4-Pro": 131072,
         "devstral-2": 131072,
+        "devstral-small-2": 131072,
         "fastino/gliguard-LLMGuardrails-300M": 4096,
         "fastino/gliner2-base-v1": 4096,
         "fastino/gliner2-large-v1": 4096,
@@ -83829,6 +85257,7 @@
         "gpt-5.6-sol": 128000,
         "gpt-5.6-terra": 128000,
         "grok-4.5": 131072,
+        "magistral-medium": 64000,
         "meta-llama/Llama-3.1-8B-Instruct": 8192,
         "meta-llama/Llama-3.2-1B": 131072,
         "meta-llama/Llama-3.2-1B-Instruct": 60000,
@@ -83836,6 +85265,8 @@
         "meta-llama/Llama-3.2-3B-Instruct": 80000,
         "meta-llama/Llama-3.3-70B-Instruct": 16384,
         "meta/muse-spark-1.1": 131072,
+        "ministral-14b": 131072,
+        "ministral-3b": 4000,
         "mistral-large-3": 131072,
         "mistral-medium": 64000,
         "mistral-medium-3.5": 131072,
@@ -83849,6 +85280,7 @@
         "moonshotai/Kimi-K2.6": 131072,
         "moonshotai/Kimi-K2.7-Code": 32768,
         "moonshotai/Kimi-K3": 131072,
+        "moonshotai/Kimi-K3-Fast": 131072,
         "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16": 131072,
         "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-FP8": 32000,
         "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16": 65000,
@@ -83863,6 +85295,7 @@
         "qwen3.7-max": 64000,
         "qwen3.7-plus": 64000,
         "sakana/fugu-ultra": 131072,
+        "thinkingmachines/inkling-small": 131072,
         "zai-org/GLM-5.1": 131072,
         "zai-org/GLM-5.2": 128000,
         "zai-org/GLM-5.2-Fast": 128000
@@ -83894,6 +85327,7 @@
         "claude-opus-4-7": true,
         "claude-opus-4-8": true,
         "claude-opus-5": true,
+        "claude-opus-5-fast": true,
         "claude-sonnet-4-5": true,
         "claude-sonnet-4-6": true,
         "claude-sonnet-5": true,
@@ -83902,6 +85336,7 @@
         "deepseek-ai/DeepSeek-V4-Flash": true,
         "deepseek-ai/DeepSeek-V4-Pro": true,
         "devstral-2": false,
+        "devstral-small-2": false,
         "fastino/gliguard-LLMGuardrails-300M": false,
         "fastino/gliner2-base-v1": false,
         "fastino/gliner2-large-v1": false,
@@ -83937,6 +85372,7 @@
         "gpt-5.6-sol": true,
         "gpt-5.6-terra": true,
         "grok-4.5": true,
+        "magistral-medium": true,
         "meta-llama/Llama-3.1-8B-Instruct": true,
         "meta-llama/Llama-3.2-1B": false,
         "meta-llama/Llama-3.2-1B-Instruct": true,
@@ -83944,6 +85380,8 @@
         "meta-llama/Llama-3.2-3B-Instruct": true,
         "meta-llama/Llama-3.3-70B-Instruct": false,
         "meta/muse-spark-1.1": true,
+        "ministral-14b": false,
+        "ministral-3b": false,
         "mistral-large-3": false,
         "mistral-medium": false,
         "mistral-medium-3.5": true,
@@ -83957,6 +85395,7 @@
         "moonshotai/Kimi-K2.6": true,
         "moonshotai/Kimi-K2.7-Code": true,
         "moonshotai/Kimi-K3": true,
+        "moonshotai/Kimi-K3-Fast": true,
         "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16": true,
         "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-FP8": true,
         "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16": true,
@@ -83971,6 +85410,7 @@
         "qwen3.7-max": true,
         "qwen3.7-plus": true,
         "sakana/fugu-ultra": true,
+        "thinkingmachines/inkling-small": true,
         "zai-org/GLM-5.1": true,
         "zai-org/GLM-5.2": true,
         "zai-org/GLM-5.2-Fast": true
@@ -84001,6 +85441,7 @@
         "claude-opus-4-7": true,
         "claude-opus-4-8": true,
         "claude-opus-5": true,
+        "claude-opus-5-fast": true,
         "claude-sonnet-4-5": true,
         "claude-sonnet-4-6": true,
         "claude-sonnet-5": true,
@@ -84009,6 +85450,7 @@
         "deepseek-ai/DeepSeek-V4-Flash": true,
         "deepseek-ai/DeepSeek-V4-Pro": true,
         "devstral-2": true,
+        "devstral-small-2": true,
         "fastino/gliguard-LLMGuardrails-300M": true,
         "fastino/gliner2-base-v1": true,
         "fastino/gliner2-large-v1": true,
@@ -84044,6 +85486,7 @@
         "gpt-5.6-sol": true,
         "gpt-5.6-terra": true,
         "grok-4.5": true,
+        "magistral-medium": true,
         "meta-llama/Llama-3.1-8B-Instruct": true,
         "meta-llama/Llama-3.2-1B": false,
         "meta-llama/Llama-3.2-1B-Instruct": false,
@@ -84051,6 +85494,8 @@
         "meta-llama/Llama-3.2-3B-Instruct": false,
         "meta-llama/Llama-3.3-70B-Instruct": true,
         "meta/muse-spark-1.1": true,
+        "ministral-14b": true,
+        "ministral-3b": true,
         "mistral-large-3": true,
         "mistral-medium": true,
         "mistral-medium-3.5": true,
@@ -84064,6 +85509,7 @@
         "moonshotai/Kimi-K2.6": true,
         "moonshotai/Kimi-K2.7-Code": true,
         "moonshotai/Kimi-K3": true,
+        "moonshotai/Kimi-K3-Fast": true,
         "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16": true,
         "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-FP8": true,
         "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16": true,
@@ -84078,6 +85524,7 @@
         "qwen3.7-max": true,
         "qwen3.7-plus": true,
         "sakana/fugu-ultra": true,
+        "thinkingmachines/inkling-small": true,
         "zai-org/GLM-5.1": true,
         "zai-org/GLM-5.2": true,
         "zai-org/GLM-5.2-Fast": true
@@ -84109,6 +85556,7 @@
         "claude-opus-4-7": true,
         "claude-opus-4-8": true,
         "claude-opus-5": true,
+        "claude-opus-5-fast": true,
         "claude-sonnet-4-5": true,
         "claude-sonnet-4-6": true,
         "claude-sonnet-5": true,
@@ -84117,6 +85565,7 @@
         "deepseek-ai/DeepSeek-V4-Flash": false,
         "deepseek-ai/DeepSeek-V4-Pro": false,
         "devstral-2": false,
+        "devstral-small-2": true,
         "fastino/gliguard-LLMGuardrails-300M": false,
         "fastino/gliner2-base-v1": false,
         "fastino/gliner2-large-v1": false,
@@ -84152,6 +85601,7 @@
         "gpt-5.6-sol": true,
         "gpt-5.6-terra": true,
         "grok-4.5": true,
+        "magistral-medium": false,
         "meta-llama/Llama-3.1-8B-Instruct": false,
         "meta-llama/Llama-3.2-1B": false,
         "meta-llama/Llama-3.2-1B-Instruct": false,
@@ -84159,6 +85609,8 @@
         "meta-llama/Llama-3.2-3B-Instruct": false,
         "meta-llama/Llama-3.3-70B-Instruct": false,
         "meta/muse-spark-1.1": true,
+        "ministral-14b": true,
+        "ministral-3b": false,
         "mistral-large-3": true,
         "mistral-medium": true,
         "mistral-medium-3.5": true,
@@ -84172,6 +85624,7 @@
         "moonshotai/Kimi-K2.6": true,
         "moonshotai/Kimi-K2.7-Code": true,
         "moonshotai/Kimi-K3": true,
+        "moonshotai/Kimi-K3-Fast": true,
         "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16": false,
         "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-FP8": false,
         "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16": false,
@@ -84186,6 +85639,7 @@
         "qwen3.7-max": false,
         "qwen3.7-plus": true,
         "sakana/fugu-ultra": true,
+        "thinkingmachines/inkling-small": true,
         "zai-org/GLM-5.1": false,
         "zai-org/GLM-5.2": false,
         "zai-org/GLM-5.2-Fast": false
@@ -84216,6 +85670,7 @@
         "claude-opus-4-7",
         "claude-opus-4-8",
         "claude-opus-5",
+        "claude-opus-5-fast",
         "claude-sonnet-4-5",
         "claude-sonnet-4-6",
         "claude-sonnet-5",
@@ -84224,6 +85679,7 @@
         "deepseek-ai/DeepSeek-V4-Flash",
         "deepseek-ai/DeepSeek-V4-Pro",
         "devstral-2",
+        "devstral-small-2",
         "fastino/gliguard-LLMGuardrails-300M",
         "fastino/gliner2-base-v1",
         "fastino/gliner2-large-v1",
@@ -84259,6 +85715,7 @@
         "gpt-5.6-sol",
         "gpt-5.6-terra",
         "grok-4.5",
+        "magistral-medium",
         "meta-llama/Llama-3.1-8B-Instruct",
         "meta-llama/Llama-3.2-1B",
         "meta-llama/Llama-3.2-1B-Instruct",
@@ -84266,6 +85723,8 @@
         "meta-llama/Llama-3.2-3B-Instruct",
         "meta-llama/Llama-3.3-70B-Instruct",
         "meta/muse-spark-1.1",
+        "ministral-14b",
+        "ministral-3b",
         "mistral-large-3",
         "mistral-medium",
         "mistral-medium-3.5",
@@ -84279,6 +85738,7 @@
         "moonshotai/Kimi-K2.6",
         "moonshotai/Kimi-K2.7-Code",
         "moonshotai/Kimi-K3",
+        "moonshotai/Kimi-K3-Fast",
         "nvidia/NVIDIA-Nemotron-3-Nano-30B-A3B-BF16",
         "nvidia/NVIDIA-Nemotron-3-Super-120B-A12B-FP8",
         "nvidia/NVIDIA-Nemotron-3-Ultra-550B-A55B-BF16",
@@ -84293,6 +85753,7 @@
         "qwen3.7-max",
         "qwen3.7-plus",
         "sakana/fugu-ultra",
+        "thinkingmachines/inkling-small",
         "zai-org/GLM-5.1",
         "zai-org/GLM-5.2",
         "zai-org/GLM-5.2-Fast"
@@ -87297,6 +88758,7 @@
         "deepseek-v4-pro-0813@eu": 1048576,
         "deepseek-v4-pro@eu": 1048576,
         "deepseek-v4.1-flash": 1048576,
+        "deepseek-v4.1-flash@eu": 1048576,
         "devstral-latest": 256000,
         "devstral-latest@eu": 256000,
         "fugu-ultra": 1048576,
@@ -87416,9 +88878,7 @@
         "seed-2.0-code": 256000,
         "seed-2.0-mini": 256000,
         "seed-2.0-pro": 256000,
-        "step-3.7-flash": 262144,
-        "thinkingcap-qwen3.6-27b": 262144,
-        "thinkingcap-qwen3.6-27b@eu": 262144
+        "step-3.7-flash": 262144
       },
       "modelCosts": {
         "claude-fable-5": {
@@ -87601,9 +89061,14 @@
           "output": 3.5
         },
         "deepseek-v4.1-flash": {
-          "cache_read": 0.007,
-          "input": 0.22,
-          "output": 0.66
+          "cache_read": 0.05,
+          "input": 0.5,
+          "output": 1.5
+        },
+        "deepseek-v4.1-flash@eu": {
+          "cache_read": 0.05,
+          "input": 0.5,
+          "output": 1.5
         },
         "devstral-latest": {
           "cache_read": 0.44,
@@ -87863,9 +89328,9 @@
           "output": 20.0
         },
         "gpt-5.6-sol@eu": {
-          "cache_read": 0.55,
-          "input": 5.5,
-          "output": 33.0
+          "cache_read": 0.44,
+          "input": 4.4,
+          "output": 22.0
         },
         "gpt-5.6-terra": {
           "cache_read": 0.2,
@@ -88203,16 +89668,6 @@
           "cache_read": 0.04,
           "input": 0.2,
           "output": 1.15
-        },
-        "thinkingcap-qwen3.6-27b": {
-          "cache_read": 0.05,
-          "input": 0.4,
-          "output": 2.6
-        },
-        "thinkingcap-qwen3.6-27b@eu": {
-          "cache_read": 0.05,
-          "input": 0.4,
-          "output": 2.6
         }
       },
       "modelEffortValues": {
@@ -88434,6 +89889,13 @@
           "max"
         ],
         "deepseek-v4.1-flash": [
+          "none",
+          "low",
+          "medium",
+          "high",
+          "max"
+        ],
+        "deepseek-v4.1-flash@eu": [
           "none",
           "low",
           "medium",
@@ -89181,20 +90643,6 @@
           "medium",
           "high",
           "max"
-        ],
-        "thinkingcap-qwen3.6-27b": [
-          "none",
-          "low",
-          "medium",
-          "high",
-          "max"
-        ],
-        "thinkingcap-qwen3.6-27b@eu": [
-          "none",
-          "low",
-          "medium",
-          "high",
-          "max"
         ]
       },
       "modelNames": {
@@ -89230,6 +90678,7 @@
         "deepseek-v4-pro-0813@eu": "DeepSeek V4 Pro 0813 (EU)",
         "deepseek-v4-pro@eu": "DeepSeek V4 Pro (EU)",
         "deepseek-v4.1-flash": "DeepSeek V4.1 Flash",
+        "deepseek-v4.1-flash@eu": "DeepSeek V4.1 Flash (EU)",
         "devstral-latest": "devstral-latest",
         "devstral-latest@eu": "devstral-latest@eu",
         "fugu-ultra": "Fugu Ultra",
@@ -89349,9 +90798,7 @@
         "seed-2.0-code": "Seed 2.0 Code",
         "seed-2.0-mini": "Seed 2.0 Mini",
         "seed-2.0-pro": "Seed 2.0 Pro",
-        "step-3.7-flash": "Step 3.7 Flash",
-        "thinkingcap-qwen3.6-27b": "thinkingcap-qwen3.6-27b",
-        "thinkingcap-qwen3.6-27b@eu": "thinkingcap-qwen3.6-27b@eu"
+        "step-3.7-flash": "Step 3.7 Flash"
       },
       "modelOutputTokens": {
         "claude-fable-5": 128000,
@@ -89386,6 +90833,7 @@
         "deepseek-v4-pro-0813@eu": 1048576,
         "deepseek-v4-pro@eu": 1048576,
         "deepseek-v4.1-flash": 393216,
+        "deepseek-v4.1-flash@eu": 393216,
         "devstral-latest": 256000,
         "devstral-latest@eu": 256000,
         "fugu-ultra": 131072,
@@ -89505,9 +90953,7 @@
         "seed-2.0-code": 256000,
         "seed-2.0-mini": 256000,
         "seed-2.0-pro": 256000,
-        "step-3.7-flash": 256000,
-        "thinkingcap-qwen3.6-27b": 32768,
-        "thinkingcap-qwen3.6-27b@eu": 32768
+        "step-3.7-flash": 256000
       },
       "modelReasoningEfforts": {},
       "modelReasoningSupport": {
@@ -89543,6 +90989,7 @@
         "deepseek-v4-pro-0813@eu": true,
         "deepseek-v4-pro@eu": true,
         "deepseek-v4.1-flash": true,
+        "deepseek-v4.1-flash@eu": true,
         "devstral-latest": false,
         "devstral-latest@eu": false,
         "fugu-ultra": true,
@@ -89662,9 +91109,7 @@
         "seed-2.0-code": true,
         "seed-2.0-mini": true,
         "seed-2.0-pro": true,
-        "step-3.7-flash": true,
-        "thinkingcap-qwen3.6-27b": true,
-        "thinkingcap-qwen3.6-27b@eu": true
+        "step-3.7-flash": true
       },
       "modelToolCall": {
         "claude-fable-5": true,
@@ -89699,6 +91144,7 @@
         "deepseek-v4-pro-0813@eu": true,
         "deepseek-v4-pro@eu": true,
         "deepseek-v4.1-flash": true,
+        "deepseek-v4.1-flash@eu": true,
         "devstral-latest": true,
         "devstral-latest@eu": true,
         "fugu-ultra": true,
@@ -89818,9 +91264,7 @@
         "seed-2.0-code": true,
         "seed-2.0-mini": true,
         "seed-2.0-pro": true,
-        "step-3.7-flash": true,
-        "thinkingcap-qwen3.6-27b": true,
-        "thinkingcap-qwen3.6-27b@eu": true
+        "step-3.7-flash": true
       },
       "modelToolModes": {},
       "modelVisionSupport": {
@@ -89856,6 +91300,7 @@
         "deepseek-v4-pro-0813@eu": false,
         "deepseek-v4-pro@eu": false,
         "deepseek-v4.1-flash": true,
+        "deepseek-v4.1-flash@eu": true,
         "devstral-latest": false,
         "devstral-latest@eu": false,
         "fugu-ultra": true,
@@ -89975,9 +91420,7 @@
         "seed-2.0-code": true,
         "seed-2.0-mini": true,
         "seed-2.0-pro": true,
-        "step-3.7-flash": true,
-        "thinkingcap-qwen3.6-27b": false,
-        "thinkingcap-qwen3.6-27b@eu": false
+        "step-3.7-flash": true
       },
       "models": [
         "claude-fable-5",
@@ -90012,6 +91455,7 @@
         "deepseek-v4-pro-0813@eu",
         "deepseek-v4-pro@eu",
         "deepseek-v4.1-flash",
+        "deepseek-v4.1-flash@eu",
         "devstral-latest",
         "devstral-latest@eu",
         "fugu-ultra",
@@ -90131,9 +91575,7 @@
         "seed-2.0-code",
         "seed-2.0-mini",
         "seed-2.0-pro",
-        "step-3.7-flash",
-        "thinkingcap-qwen3.6-27b",
-        "thinkingcap-qwen3.6-27b@eu"
+        "step-3.7-flash"
       ],
       "provider": "openai_compat",
       "removedModels": [],
@@ -95003,6 +96445,7 @@
         "deepseek-ai/DeepSeek-V4-Flash-0731": 1000000,
         "deepseek-ai/DeepSeek-V4-Pro": 512000,
         "deepseek-ai/DeepSeek-V4-Pro-0813": 1048576,
+        "deepseek-ai/DeepSeek-V4.1-Flash": 1048576,
         "essentialai/Rnj-1-Instruct": 32768,
         "google/gemma-3n-E4B-it": 32768,
         "google/gemma-4-31B-it": 262144,
@@ -95108,6 +96551,11 @@
           "input": 1.32,
           "output": 3.96
         },
+        "deepseek-ai/DeepSeek-V4.1-Flash": {
+          "cache_read": 0.006,
+          "input": 0.3,
+          "output": 1.2
+        },
         "essentialai/Rnj-1-Instruct": {
           "input": 0.15,
           "output": 0.15
@@ -95208,6 +96656,11 @@
           "high",
           "max"
         ],
+        "deepseek-ai/DeepSeek-V4.1-Flash": [
+          "low",
+          "high",
+          "max"
+        ],
         "moonshotai/Kimi-K3": [
           "low",
           "high",
@@ -95266,6 +96719,7 @@
         "deepseek-ai/DeepSeek-V4-Flash-0731": "DeepSeek V4 Flash 0731",
         "deepseek-ai/DeepSeek-V4-Pro": "DeepSeek V4 Pro",
         "deepseek-ai/DeepSeek-V4-Pro-0813": "DeepSeek V4 Pro 0813",
+        "deepseek-ai/DeepSeek-V4.1-Flash": "DeepSeek V4.1 Flash",
         "essentialai/Rnj-1-Instruct": "Rnj-1 Instruct",
         "google/gemma-3n-E4B-it": "Gemma 3N E4B Instruct",
         "google/gemma-4-31B-it": "Gemma 4 31B Instruct",
@@ -95306,6 +96760,7 @@
         "deepseek-ai/DeepSeek-V4-Flash-0731": 384000,
         "deepseek-ai/DeepSeek-V4-Pro": 384000,
         "deepseek-ai/DeepSeek-V4-Pro-0813": 384000,
+        "deepseek-ai/DeepSeek-V4.1-Flash": 384000,
         "essentialai/Rnj-1-Instruct": 32768,
         "google/gemma-3n-E4B-it": 32768,
         "google/gemma-4-31B-it": 131072,
@@ -95347,6 +96802,7 @@
         "deepseek-ai/DeepSeek-V4-Flash-0731": true,
         "deepseek-ai/DeepSeek-V4-Pro": true,
         "deepseek-ai/DeepSeek-V4-Pro-0813": true,
+        "deepseek-ai/DeepSeek-V4.1-Flash": true,
         "essentialai/Rnj-1-Instruct": false,
         "google/gemma-3n-E4B-it": false,
         "google/gemma-4-31B-it": true,
@@ -95387,6 +96843,7 @@
         "deepseek-ai/DeepSeek-V4-Flash-0731": true,
         "deepseek-ai/DeepSeek-V4-Pro": true,
         "deepseek-ai/DeepSeek-V4-Pro-0813": true,
+        "deepseek-ai/DeepSeek-V4.1-Flash": true,
         "essentialai/Rnj-1-Instruct": true,
         "google/gemma-3n-E4B-it": false,
         "google/gemma-4-31B-it": true,
@@ -95428,6 +96885,7 @@
         "deepseek-ai/DeepSeek-V4-Flash-0731": false,
         "deepseek-ai/DeepSeek-V4-Pro": false,
         "deepseek-ai/DeepSeek-V4-Pro-0813": false,
+        "deepseek-ai/DeepSeek-V4.1-Flash": true,
         "essentialai/Rnj-1-Instruct": false,
         "google/gemma-3n-E4B-it": false,
         "google/gemma-4-31B-it": true,
@@ -95468,6 +96926,7 @@
         "deepseek-ai/DeepSeek-V4-Flash-0731",
         "deepseek-ai/DeepSeek-V4-Pro",
         "deepseek-ai/DeepSeek-V4-Pro-0813",
+        "deepseek-ai/DeepSeek-V4.1-Flash",
         "essentialai/Rnj-1-Instruct",
         "google/gemma-3n-E4B-it",
         "google/gemma-4-31B-it",
@@ -97651,7 +99110,9 @@
         "doubao-seed-2.1-turbo": 256000,
         "doubao-seed-evolving": 256000,
         "glm-5.3": 1000000,
+        "glm-5.3-flash": 1000000,
         "kimi-k2.7-code": 262144,
+        "kimi-k3": 1048576,
         "minimax-m3": 1048576
       },
       "modelCosts": {
@@ -97685,7 +99146,17 @@
           "input": 0.0,
           "output": 0.0
         },
+        "glm-5.3-flash": {
+          "cache_read": 0.0,
+          "input": 0.0,
+          "output": 0.0
+        },
         "kimi-k2.7-code": {
+          "cache_read": 0.0,
+          "input": 0.0,
+          "output": 0.0
+        },
+        "kimi-k3": {
           "cache_read": 0.0,
           "input": 0.0,
           "output": 0.0
@@ -97716,6 +99187,16 @@
           "low",
           "high",
           "max"
+        ],
+        "glm-5.3-flash": [
+          "low",
+          "high",
+          "max"
+        ],
+        "kimi-k3": [
+          "low",
+          "high",
+          "max"
         ]
       },
       "modelNames": {
@@ -97725,7 +99206,9 @@
         "doubao-seed-2.1-turbo": "Seed 2.1 Turbo",
         "doubao-seed-evolving": "Seed Evolving",
         "glm-5.3": "GLM-5.3",
+        "glm-5.3-flash": "GLM-5.3-Flash",
         "kimi-k2.7-code": "Kimi K2.7 Code",
+        "kimi-k3": "Kimi K3",
         "minimax-m3": "MiniMax-M3"
       },
       "modelOutputTokens": {
@@ -97735,7 +99218,9 @@
         "doubao-seed-2.1-turbo": 256000,
         "doubao-seed-evolving": 256000,
         "glm-5.3": 131072,
+        "glm-5.3-flash": 131072,
         "kimi-k2.7-code": 262144,
+        "kimi-k3": 131072,
         "minimax-m3": 512000
       },
       "modelReasoningEfforts": {},
@@ -97746,7 +99231,9 @@
         "doubao-seed-2.1-turbo": true,
         "doubao-seed-evolving": true,
         "glm-5.3": true,
+        "glm-5.3-flash": true,
         "kimi-k2.7-code": true,
+        "kimi-k3": true,
         "minimax-m3": true
       },
       "modelToolCall": {
@@ -97756,7 +99243,9 @@
         "doubao-seed-2.1-turbo": true,
         "doubao-seed-evolving": true,
         "glm-5.3": true,
+        "glm-5.3-flash": true,
         "kimi-k2.7-code": true,
+        "kimi-k3": true,
         "minimax-m3": true
       },
       "modelToolModes": {},
@@ -97767,7 +99256,9 @@
         "doubao-seed-2.1-turbo": true,
         "doubao-seed-evolving": true,
         "glm-5.3": false,
+        "glm-5.3-flash": true,
         "kimi-k2.7-code": true,
+        "kimi-k3": true,
         "minimax-m3": true
       },
       "models": [
@@ -97777,7 +99268,9 @@
         "doubao-seed-2.1-turbo",
         "doubao-seed-evolving",
         "glm-5.3",
+        "glm-5.3-flash",
         "kimi-k2.7-code",
+        "kimi-k3",
         "minimax-m3"
       ],
       "provider": "openai_compat",
