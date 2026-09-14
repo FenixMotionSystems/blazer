@@ -956,6 +956,14 @@ impl App {
             s.pending_approvals.clear();
             s.suppress_next_empty_stream_warning = true;
             s.is_agent_running = false;
+            // A cancelled turn is a FINISHED one for everything that reads the
+            // clock. Without these, a sub-agent's card showed ✓ (not running)
+            // beside a stale "calling" and a timer still counting — `elapsed_label`
+            // only freezes on `completed_at`, and nothing else sets it when a turn
+            // is torn down instead of completing. Reported live 2026-09-14: "sale
+            // con el tick de completado pero NO se va y sube de tiempo".
+            s.current_tool_activity = None;
+            s.completed_at = Some(std::time::Instant::now());
             // The tool cards in flight when the turn died. Nothing else will
             // ever close them: their Success/Error event comes from the turn we
             // just cancelled, and it emits none. So they kept their spinner
@@ -2723,5 +2731,31 @@ mod cancelled_turn_tool_card_tests {
             app.sessions[&active].messages[0].tools[0].status,
             ToolStatus::Success { duration_ms: 42 }
         ));
+    }
+
+    /// Reported live 2026-09-14: a sub-agent's card read ✓ beside "calling",
+    /// with its timer still climbing (3m 4s, then 4m 18s, then 15m 5s). The
+    /// icon comes from `is_agent_running`, which the cancel cleared; the label
+    /// from `current_tool_activity` and the timer from `completed_at`, which
+    /// it did not. Three fields describing one turn, disagreeing on screen.
+    #[test]
+    fn a_cancelled_turn_stops_the_clock_and_clears_the_activity() {
+        let mut app = App::default();
+        let active = app.active_session_id.clone().expect("default session");
+        {
+            let s = app.sessions.get_mut(&active).unwrap();
+            s.spawned_at = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(90));
+            s.is_agent_running = true;
+            s.current_tool_activity = Some("calling".into());
+        }
+
+        app.abandon_active_turn();
+
+        let s = &app.sessions[&active];
+        assert!(s.current_tool_activity.is_none(), "the card still says what it was doing");
+        assert!(s.completed_at.is_some(), "the timer has nothing to freeze on");
+        let frozen = s.elapsed_label();
+        assert_eq!(frozen, s.elapsed_label());
+        assert!(frozen.starts_with("1m"), "expected the 90s the turn lasted, got {frozen}");
     }
 }

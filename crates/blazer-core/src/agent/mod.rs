@@ -155,6 +155,10 @@ pub struct Agent {
     /// replaces it, so cancelling one turn never poisons the next. Provider
     /// calls use a child of this token (Task 8).
     turn_token: CancellationToken,
+    /// Cancelled when the host steers, cancels or pauses WHILE a tool runs.
+    /// Tools that wait (a coordinator question) select on it, so a wait can be
+    /// cut; `None` between tools.
+    current_tool_cancel: Option<CancellationToken>,
     /// Set when the current turn was paused (`HostMessage::Pause`). The turn
     /// then ends WITHOUT a completion event.
     turn_pause_reason: Option<crate::swarm_event::AgentStopReason>,
@@ -383,6 +387,78 @@ fn allows_tool_without_host_approval_pure(
             }
         }
         PermissionMode::Swarm => true,
+    }
+}
+
+/// Reads the host channel while a tool runs.
+///
+/// The channel used to be read only during a generation and during an approval
+/// wait, so everything sent while a TOOL ran sat unread until the tool finished.
+/// For a tool that never finishes on its own — a member waiting on its
+/// coordinator — that was forever: Esc did nothing, and `sub_agent_inject`
+/// answered "Steer delivered… being interrupted" for a steer nobody would ever
+/// read (reported live 2026-09-14).
+///
+/// The watcher owns the receiver for the duration of one tool. Cancel trips the
+/// lifetime token exactly as it does mid-generation; steer and pause trip the
+/// tool's own token so a waiting tool stops. Everything is handed back, in
+/// order, when the tool returns, and applied then — a command already running
+/// finishes first.
+pub(crate) struct ToolHostWatch {
+    stop: tokio::sync::oneshot::Sender<()>,
+    handle: tokio::task::JoinHandle<(
+        Option<tokio::sync::mpsc::UnboundedReceiver<HostMessage>>,
+        Vec<HostMessage>,
+    )>,
+}
+
+pub(crate) fn spawn_tool_host_watch(
+    mut host_rx: tokio::sync::mpsc::UnboundedReceiver<HostMessage>,
+    lifetime: CancellationToken,
+    turn: CancellationToken,
+    tool: CancellationToken,
+) -> ToolHostWatch {
+    let (stop, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let handle = tokio::spawn(async move {
+        let mut deferred = Vec::new();
+        loop {
+            tokio::select! {
+                biased;
+                _ = &mut stop_rx => return (Some(host_rx), deferred),
+                msg = host_rx.recv() => match msg {
+                    Some(HostMessage::Cancel) => {
+                        tool.cancel();
+                        lifetime.cancel();
+                    }
+                    Some(msg @ HostMessage::Steer { .. }) => {
+                        tool.cancel();
+                        deferred.push(msg);
+                    }
+                    Some(msg @ HostMessage::Pause { .. }) => {
+                        tool.cancel();
+                        turn.cancel();
+                        deferred.push(msg);
+                    }
+                    Some(other) => deferred.push(other),
+                    // The sender is gone: nobody is listening, which is not a
+                    // request to stop. Drop the dead channel, as the stream does.
+                    None => return (None, deferred),
+                },
+            }
+        }
+    });
+    ToolHostWatch { stop, handle }
+}
+
+impl ToolHostWatch {
+    pub(crate) async fn finish(
+        self,
+    ) -> (
+        Option<tokio::sync::mpsc::UnboundedReceiver<HostMessage>>,
+        Vec<HostMessage>,
+    ) {
+        let _ = self.stop.send(());
+        self.handle.await.unwrap_or((None, Vec::new()))
     }
 }
 
@@ -1730,6 +1806,36 @@ impl Agent {
         }
     }
 
+    /// Apply what the host sent while a tool ran (see `ToolHostWatch`). Same
+    /// meaning as `drain_host_reminders`; Cancel is absent because the watcher
+    /// already tripped the lifetime token the moment it arrived.
+    pub(crate) fn apply_host_messages_from_tool(&mut self, messages: Vec<HostMessage>) {
+        for msg in messages {
+            match msg {
+                HostMessage::Reminder { text } => {
+                    self.pending_system_reminders.push(format!(
+                        "[User annotation while agent was running]: {}",
+                        text
+                    ));
+                }
+                HostMessage::RuntimeContext { text } => {
+                    self.pending_system_reminders.push(format!(
+                        "[Runtime context while agent was running]: {}",
+                        text
+                    ));
+                }
+                HostMessage::Steer { text } => {
+                    self.steer_pending = Some(text);
+                }
+                HostMessage::Pause { reason } => {
+                    self.turn_pause_reason = Some(reason);
+                    self.turn_token.cancel();
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Take every durable swarm event this session has not seen yet, and put
     /// it in front of the model as a sender-labelled block.
     ///
@@ -3032,7 +3138,7 @@ impl Agent {
                                 crate::swarm_registry::MemberStatus::Running,
                             );
                             format!(
-                                "Steer delivered to {session_id} — its in-flight generation is being interrupted and it will change direction now"
+                                "Steer delivered to {session_id} — its current generation or wait is interrupted now; a command already running finishes first, then it changes direction"
                             )
                         }
                         _ => format!(
@@ -4141,7 +4247,7 @@ impl Agent {
                     return "Steer queued for member — the durable wake will restart it".into();
                 } else if let Some(host_tx) = registry.get_host_tx(&target_id) {
                     let _ = host_tx.send(crate::protocol::HostMessage::Steer { text: message });
-                    return "Steer delivered to member — its in-flight generation is being interrupted and it will change direction now".into();
+                    return "Steer delivered to member — its current generation or wait is interrupted now; a command already running finishes first, then it changes direction".into();
                 }
                 "Steer queued for member — no live turn needed interrupting".into()
             }
@@ -5194,6 +5300,8 @@ impl Agent {
         // coordinator answers here; the durable reply event covers every other
         // path (another process, a restarted coordinator).
         let mut rx = crate::swarm_runtime::AskWaiters::register(&request_id);
+        // Cut by a steer, cancel or pause from the host while we wait.
+        let interrupt = self.current_tool_cancel.clone().unwrap_or_default();
         // The coordinator may have answered between the question being
         // published and this line. Read the answer before waiting for one.
         let already = rx.borrow().clone();
@@ -5212,8 +5320,22 @@ impl Agent {
                 _ = self.cancel.cancelled() => crate::swarm_runtime::AskResolution::Closed {
                     reason: "the member was stopped while waiting".into(),
                 },
+                _ = interrupt.cancelled() => crate::swarm_runtime::AskResolution::Closed {
+                    reason: "the member was interrupted while waiting (steer, cancel or pause)"
+                        .into(),
+                },
             },
         };
+
+        // A question nobody waits for any more is over. Closing it in the store
+        // makes a late `swarm_reply` get refused, instead of "answering" a
+        // question whose asker has already moved on.
+        if self.cancel.is_cancelled() || interrupt.is_cancelled() {
+            let _ = store.close_open_asks_for_child(
+                &member_id,
+                "the member was interrupted while waiting",
+            );
+        }
 
         // Back to Running: the turn resumes (or the member is closing).
         let _ = store.transition_member(

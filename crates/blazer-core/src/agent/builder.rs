@@ -922,6 +922,7 @@ impl AgentBuilder {
             pending_approval_payload: None,
             cancel: cancel_token.unwrap_or_else(CancellationToken::new),
             turn_token: CancellationToken::new(),
+            current_tool_cancel: None,
             turn_pause_reason: None,
             turn_aborted_by_lifetime: false,
             injection_rx,

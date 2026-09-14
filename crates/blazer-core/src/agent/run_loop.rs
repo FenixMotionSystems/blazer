@@ -951,6 +951,24 @@ impl Agent {
                         .get(call_index)
                         .map(|call| call.id.clone());
 
+                    // A steer, cancel or pause that reached an earlier call of
+                    // this batch stops the rest of it. The direction changed, so
+                    // running the calls planned for the old one would be work the
+                    // user just asked not to do — and each still gets an honest
+                    // result, so the model knows they did not run.
+                    if self.steer_pending.is_some()
+                        || self.cancel.is_cancelled()
+                        || self.turn_pause_reason.is_some()
+                    {
+                        self.record_tool_outcome(
+                            &mut tool_results_block,
+                            &call.name,
+                            "Not run: the turn was interrupted (steer, cancel or pause) before this call started.",
+                            native_call_id.as_deref(),
+                        );
+                        continue;
+                    }
+
                     let tool_type = match tool_type_from_name(&call.name) {
                         Some(t) => t,
                         None => {
@@ -1333,6 +1351,27 @@ impl Agent {
                         }
                     }
 
+                    // Keep reading the host channel while the tool runs, so Esc and
+                    // steer reach a tool that waits (see `ToolHostWatch`). AskUser
+                    // and the plan gate read that channel themselves for the
+                    // user's answer, so they are left alone.
+                    let tool_cancel = self.turn_token.child_token();
+                    self.current_tool_cancel = Some(tool_cancel.clone());
+                    let host_watch = if precomputed_result.is_none()
+                        && !matches!(tool_type, ToolType::AskUser | ToolType::ProposePlan)
+                    {
+                        self.host_rx.take().map(|host_rx| {
+                            super::spawn_tool_host_watch(
+                                host_rx,
+                                self.cancel.clone(),
+                                self.turn_token.clone(),
+                                tool_cancel.clone(),
+                            )
+                        })
+                    } else {
+                        None
+                    };
+
                     // Execute — or use client-provided result if the client already ran the tool.
                     let result_str = if let Some(precomputed) = precomputed_result {
                         precomputed
@@ -1708,6 +1747,13 @@ impl Agent {
                             Err(e) => format!("Error: {}", e),
                         }
                     };
+
+                    self.current_tool_cancel = None;
+                    if let Some(watch) = host_watch {
+                        let (host_rx, received) = watch.finish().await;
+                        self.host_rx = host_rx;
+                        self.apply_host_messages_from_tool(received);
+                    }
 
                     // Persist the full tool output to disk so the user can tail
                     // it from another terminal and the web UI can serve it. Best
@@ -5682,6 +5728,149 @@ mod swarm_ask_tests {
         assert_eq!(completion_kind, AgentEventKind::Completion);
         assert_eq!(completion_body, "used the chosen API");
         assert_eq!(provider.inputs.lock().unwrap().len(), 2);
+    }
+
+    /// Reported live 2026-09-14: a child blocked in `swarm_ask_coordinator`
+    /// ignored every steer and every Esc — the host channel was only read while
+    /// the model generated, never while a tool ran — yet each steer came back
+    /// "delivered… being interrupted". A steer must end the wait, close the
+    /// question, and redirect the SAME turn.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_steer_ends_a_pending_question_and_redirects_the_member() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::Token {
+                    content: format!(
+                        "<tool_call>{}</tool_call>",
+                        serde_json::json!({
+                            "name": "swarm_ask_coordinator",
+                            "arguments": { "question": "what is your session id?" }
+                        })
+                    ),
+                },
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "redirected as told".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (mut agent, hub, coordinator_sid) =
+            coordinator(sessions.path(), runtime.path(), provider.clone());
+        let sid = spawn_one(&mut agent, "report progress to the parent").await;
+
+        wait_for_pending(&hub, &coordinator_sid, 1).await;
+        let question = hub.claim_next(&coordinator_sid).unwrap().unwrap();
+        assert_eq!(question.event().kind, AgentEventKind::CoordinatorQuestion);
+        let request_id = question
+            .event()
+            .correlation_id
+            .clone()
+            .expect("the question carries its request id");
+        hub.ack(&coordinator_sid, &question).unwrap();
+
+        let host_tx = agent
+            .running_subagents
+            .get_host_tx(&sid)
+            .expect("the member has a host channel");
+        host_tx
+            .send(HostMessage::Steer {
+                text: "stop asking, just finish".into(),
+            })
+            .expect("steer send");
+
+        wait_for_pending(&hub, &coordinator_sid, 1).await;
+        let completion = hub.claim_next(&coordinator_sid).unwrap().unwrap();
+        let completion_kind = completion.event().kind.clone();
+        let completion_body = completion.event().body.clone();
+        hub.ack(&coordinator_sid, &completion).unwrap();
+        agent.running_subagents.close(&sid);
+        assert_eq!(completion_kind, AgentEventKind::Completion);
+        assert_eq!(completion_body, "redirected as told");
+
+        let store = SwarmStore::new(runtime.path()).unwrap();
+        let ask = store
+            .get_ask(&request_id.parse::<CoordinatorRequestId>().unwrap())
+            .unwrap()
+            .expect("persisted ask");
+        assert_eq!(
+            ask.status,
+            AskStatus::Closed,
+            "a question nobody waits for any more must not stay open"
+        );
+
+        let inputs = provider.inputs.lock().unwrap();
+        assert_eq!(inputs.len(), 2, "the steer must start a second call");
+        assert!(
+            inputs[1]
+                .messages
+                .iter()
+                .any(|m| m.content.contains("stop asking, just finish")),
+            "the steer text must reach the model"
+        );
+    }
+
+    /// Same wait, Esc instead of steer: the question closes and the member stops.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_cancel_ends_a_pending_question() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let runtime = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: format!(
+                    "<tool_call>{}</tool_call>",
+                    serde_json::json!({
+                        "name": "swarm_ask_coordinator",
+                        "arguments": { "question": "keep going?" }
+                    })
+                ),
+            },
+            done(),
+        ]]));
+        let (mut agent, hub, coordinator_sid) =
+            coordinator(sessions.path(), runtime.path(), provider.clone());
+        let sid = spawn_one(&mut agent, "wait for the parent").await;
+
+        wait_for_pending(&hub, &coordinator_sid, 1).await;
+        let question = hub.claim_next(&coordinator_sid).unwrap().unwrap();
+        let request_id = question
+            .event()
+            .correlation_id
+            .clone()
+            .expect("the question carries its request id");
+        hub.ack(&coordinator_sid, &question).unwrap();
+
+        agent
+            .running_subagents
+            .get_host_tx(&sid)
+            .expect("the member has a host channel")
+            .send(HostMessage::Cancel)
+            .expect("cancel send");
+
+        let store = SwarmStore::new(runtime.path()).unwrap();
+        let request: CoordinatorRequestId = request_id.parse().unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            let ask = store.get_ask(&request).unwrap().expect("persisted ask");
+            if ask.status == AskStatus::Closed {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "Esc left the question open: {:?}",
+                ask.status
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        agent.running_subagents.close(&sid);
     }
 
     /// Two members asking simultaneously produce two individual questions and
