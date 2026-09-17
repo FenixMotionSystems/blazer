@@ -78,6 +78,12 @@ pub async fn execute(args: &serde_json::Value, timeout_seconds: u64) -> anyhow::
     execute_with_timeout(command, cwd.as_deref(), timeout_seconds).await
 }
 
+fn normalize_git_args(subcommand: &str, args: &mut Vec<String>) {
+    if args.len() > 1 && args.first().is_some_and(|arg| arg == subcommand) {
+        args.remove(0);
+    }
+}
+
 /// Execute a git command
 pub async fn execute_git(args: &serde_json::Value, timeout_seconds: u64) -> anyhow::Result<String> {
     let subcommand = args
@@ -85,7 +91,7 @@ pub async fn execute_git(args: &serde_json::Value, timeout_seconds: u64) -> anyh
         .and_then(|v| v.as_str())
         .ok_or_else(|| anyhow::anyhow!("Missing 'subcommand' argument"))?;
 
-    let args_vec: Vec<String> = args
+    let mut args_vec: Vec<String> = args
         .get("args")
         .and_then(|v| v.as_array())
         .map(|arr| {
@@ -94,6 +100,13 @@ pub async fn execute_git(args: &serde_json::Value, timeout_seconds: u64) -> anyh
                 .collect()
         })
         .unwrap_or_default();
+
+    // Models occasionally repeat the structured subcommand as args[0],
+    // producing `git clone clone URL DIR`. With additional arguments that is
+    // unambiguously the schema field duplicated, not a pathspec named after
+    // the command; normalize it once instead of spending another model turn
+    // on Git's "too many arguments" usage text.
+    normalize_git_args(subcommand, &mut args_vec);
 
     let mut cmd = Command::new("git");
     cmd.arg(subcommand);
@@ -119,6 +132,28 @@ pub async fn execute_git(args: &serde_json::Value, timeout_seconds: u64) -> anyh
     };
 
     truncate_if_long(raw).await
+}
+
+#[cfg(test)]
+mod git_args_tests {
+    use super::normalize_git_args;
+
+    #[test]
+    fn duplicated_clone_subcommand_is_removed_but_single_pathspec_is_not() {
+        let mut clone = vec![
+            "clone".into(),
+            "https://example/repo".into(),
+            "dst".into(),
+        ];
+        normalize_git_args("clone", &mut clone);
+        assert_eq!(
+            clone,
+            ["https://example/repo", "dst"]
+        );
+        let mut branch = vec!["branch".into()];
+        normalize_git_args("branch", &mut branch);
+        assert_eq!(branch, ["branch"]);
+    }
 }
 
 /// Entry point for the BashWithLog tool (public 2-arg form used in tests and simple callers).
