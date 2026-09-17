@@ -60,6 +60,7 @@ pub mod chrome;
 mod clipboard;
 mod config_paths;
 mod image_utils;
+mod platform;
 pub mod messages;
 mod session_sync;
 mod text_utils;
@@ -102,6 +103,7 @@ use config_paths::{find_client_config_path, find_server_config_path};
 use crossterm::event::{Event, KeyCode, KeyEventKind, KeyModifiers, MouseEventKind};
 use futures::StreamExt;
 use image_utils::is_image_path;
+use platform::open_external;
 use ratatui::{backend::Backend, layout::Rect, Terminal};
 use regex::RegexBuilder;
 use std::collections::BTreeMap;
@@ -1957,23 +1959,7 @@ mod strip_type_prefix_tests {
 }
 
 fn open_image_externally(path: &str) {
-    #[cfg(target_os = "linux")]
-    let program = "xdg-open";
-    #[cfg(target_os = "macos")]
-    let program = "open";
-    #[cfg(target_os = "windows")]
-    let program = "start";
-
-    let mut cmd = std::process::Command::new(program);
-    #[cfg(target_os = "windows")]
-    {
-        cmd.args(["", path]);
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        cmd.arg(path);
-    }
-    let _ = cmd.spawn();
+    let _ = open_external(path);
 }
 
 #[cfg(test)]

@@ -1,6 +1,12 @@
 use super::*;
 use crate::tr;
 
+/// Bound redraws caused by terminals that encode a paste as hundreds of
+/// ordinary key presses. At 60 Hz typing still feels immediate, while the
+/// event loop can drain a pasted block between frames instead of making the
+/// terminal wait for one full render per character.
+const INPUT_REDRAW_MIN: Duration = Duration::from_millis(16);
+
 pub async fn run_app<B: Backend>(
     terminal: &mut Terminal<B>,
     resume_session_id: Option<String>,
@@ -78,7 +84,8 @@ where
         blazer_core::tools::global_shell_registry().subscribe(),
     );
 
-    let _last_windows_raw_check = Instant::now();
+    #[cfg(windows)]
+    let mut last_windows_raw_check = Instant::now();
     let mut last_backend_retry = Instant::now();
 
     loop {
@@ -300,9 +307,9 @@ where
         } else if is_streaming {
             last_draw_time.elapsed() >= Duration::from_millis(100)
         } else {
-            // Hover gets a floor; everything else still draws on demand, so
-            // typing stays instant and only the highlight is coalesced.
-            needs_redraw
+            // Input is capped at 60 redraws/s so a terminal that sends paste
+            // as individual key events cannot force one full frame per char.
+            (needs_redraw && last_draw_time.elapsed() >= INPUT_REDRAW_MIN)
                 || (hover_dirty
                     && last_draw_time.elapsed()
                         >= Duration::from_millis(animation::ANIM_FRAME_MS))
@@ -436,7 +443,7 @@ where
             .and_then(|s| s.streaming_response.as_ref())
             .is_some();
 
-        let timeout_duration = if !app.startup_complete {
+        let mut timeout_duration = if !app.startup_complete {
             Duration::from_millis(100)
         } else if wants_anim {
             Duration::from_millis(animation::ANIM_FRAME_MS)
@@ -445,6 +452,11 @@ where
         } else {
             Duration::from_millis(250)
         };
+        if needs_redraw && !wants_anim && !is_streaming {
+            timeout_duration = timeout_duration.min(
+                INPUT_REDRAW_MIN.saturating_sub(last_draw_time.elapsed()),
+            );
+        }
 
         tokio::select! {
                     res = backend_refresh_rx.recv() => {
@@ -472,9 +484,25 @@ where
                                 }
                                 Err(error) => {
                                     if app.server_backend_state.is_none() {
-                                        app.status = AppStatus::Error(
-                                            i18n::t(&app.lang, "server-connect-failed", &[("error", &error)]).to_string(),
+                                        let display = i18n::t(
+                                            &app.lang,
+                                            "server-connect-failed",
+                                            &[("error", &error)],
+                                        )
+                                        .to_string();
+                                        let is_new = !matches!(
+                                            &app.status,
+                                            AppStatus::Error(current) if current == &display
                                         );
+                                        if is_new {
+                                            app.toasts.push(
+                                                crate::tui::toast::ToastKind::Error,
+                                                i18n::t_simple(&app.lang, "server-toast-title")
+                                                    .to_string(),
+                                                error.clone(),
+                                            );
+                                        }
+                                        app.status = AppStatus::Error(display);
                                         needs_redraw = true;
                                     }
                                 }

@@ -4376,6 +4376,16 @@ pub fn render_chatgpt_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
                 "Esperando a que lo apruebes… (r para refrescar)",
                 Style::default().fg(theme.fg_dim),
             )));
+            let assistance = match (modal.browser_opened, modal.code_copied) {
+                (true, true) => "Navegador abierto · código copiado al portapapeles.",
+                (true, false) => "Navegador abierto · pulsa c para copiar el código.",
+                (false, true) => "Código copiado · pulsa o para abrir el navegador.",
+                (false, false) => "Pulsa c para copiar y o para abrir el navegador.",
+            };
+            lines.push(Line::from(Span::styled(
+                assistance,
+                Style::default().fg(theme.fg_dim),
+            )));
             lines.push(Line::from(Span::styled(
                 "Puedes cerrar: el servidor sigue esperando.",
                 Style::default().fg(theme.fg_dim),
@@ -4406,6 +4416,9 @@ pub fn render_chatgpt_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     lines.push(Line::from(""));
     let hint = match modal.link {
         ChatGptLink::Linked => "d desvincular · r refrescar · esc cerrar",
+        ChatGptLink::Pending { .. } => {
+            "c copiar código · o abrir navegador · r refrescar · esc cerrar"
+        }
         _ => "⏎ vincular · r refrescar · esc cerrar",
     };
     lines.push(Line::from(Span::styled(

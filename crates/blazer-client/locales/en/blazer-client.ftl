@@ -102,7 +102,10 @@ pending = Pending
 # ==============================================================================
 llm-not-configured = LLM not configured. Options:\n{ $hint }
 llm-not-configured-short = LLM not configured: { $error }
-server-connect-failed = Could not connect to server: { $error }
+server-connect-failed = Server problem: { $error }
+server-auth-missing = HTTP 401: the server is reachable, but this TUI has no credentials. Run /login <user> <password>.
+server-auth-rejected = HTTP 401: the server rejected the stored credential or it expired. Run /login <user> <password> to renew it.
+server-toast-title = Server
 create-config-hint = Create blazer-client.toml, ~/.blazer/client.toml or blazer-server.toml
 compact-failed = Auto-compaction failed: { $error }
 generation-cancelled = Generation cancelled by user.

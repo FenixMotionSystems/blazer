@@ -713,6 +713,8 @@ fn build_workspace_command(command: &str) -> Command {
         }
     };
     #[cfg(target_os = "windows")]
+    let mut cmd = cmd;
+    #[cfg(target_os = "windows")]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
 }
