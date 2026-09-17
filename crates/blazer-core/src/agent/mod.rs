@@ -536,6 +536,22 @@ enum BackgroundAgentEvent {
     },
 }
 
+/// Who writes the `Attachment` line for the images of a turn.
+///
+/// There are two callers and they need opposite things, which is why this is a
+/// parameter and not a default. The server's upload handler appends the entry
+/// before the turn starts, so writing a second one there produced a duplicate
+/// chip on every reload. The TUI uploads nothing — it copies the clipboard to
+/// a file and hands over the path — so on that path nobody wrote anything and
+/// a pasted image disappeared from the transcript on reload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttachmentRecord {
+    /// An upload handler already appended the entry (server).
+    AlreadyWritten,
+    /// Nothing else will; this turn writes it (TUI, direct mode).
+    WriteHere,
+}
+
 /// What a member's last event means for its life, in the three states the
 /// coordinator actually needs apart.
 ///
@@ -1688,8 +1704,15 @@ impl Agent {
         user_input: String,
         images: Vec<blazer_common::llm::ImageAttachment>,
     ) -> anyhow::Result<()> {
-        self.run_with_images_with_display(user_input.clone(), user_input, images)
-            .await
+        // The direct path (TUI) has no upload handler, so nothing else will
+        // record these. See `AttachmentRecord`.
+        self.run_with_images_with_display(
+            user_input.clone(),
+            user_input,
+            images,
+            AttachmentRecord::WriteHere,
+        )
+        .await
     }
 
     /// Native-vision counterpart of [`run_autonomous_loop_with_display`]: the visible
@@ -1699,6 +1722,7 @@ impl Agent {
         model_input: String,
         display: String,
         images: Vec<blazer_common::llm::ImageAttachment>,
+        record: AttachmentRecord,
     ) -> anyhow::Result<()> {
         // A person just said something, so a call that repeats an earlier one
         // no longer means the model is stuck — it may be exactly what was
@@ -1723,11 +1747,33 @@ impl Agent {
             } else {
                 img.path.clone()
             };
-            // Copy the file so it travels with the session, but do NOT persist a
-            // second Attachment entry: the upload handler already recorded the
-            // user-facing attachment. Appending another one here surfaced a
-            // duplicate chip (the internal copy, named "<uuid>-<original>") whenever
-            // the session was reloaded from the server.
+            // Record the attachment only when nobody else did. The server's
+            // upload handler writes its own entry before the turn starts, and
+            // a second one there surfaced a duplicate chip (the internal copy,
+            // named "<uuid>-<original>") on every reload from the server. The
+            // TUI has no upload handler, so on that path this is the only
+            // writer there is — without it a pasted image showed its card for
+            // one turn and was gone from the transcript after a reload, even
+            // though the file itself sat safely in `assets/` the whole time.
+            //
+            // It goes in BEFORE the User entry below: a reader attaches
+            // pending attachments to the next user message, which is how the
+            // image stays tied to the message it came with.
+            if record == AttachmentRecord::WriteHere {
+                let size_bytes = std::fs::metadata(&stored_path)
+                    .map(|meta| meta.len())
+                    .unwrap_or(0);
+                let _ = self.append_session_entry(&SessionEntry::Attachment {
+                    file_id: uuid::Uuid::new_v4().to_string(),
+                    original_name: file_name.clone(),
+                    stored_path: stored_path.clone(),
+                    mime_type: img.mime_type.clone(),
+                    kind: "image".to_string(),
+                    size_bytes,
+                    preview: None,
+                    ts: ts.clone(),
+                });
+            }
             resolved_images.push(blazer_common::llm::ImageAttachment {
                 path: stored_path,
                 mime_type: img.mime_type.clone(),

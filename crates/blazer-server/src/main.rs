@@ -3374,6 +3374,8 @@ async fn handle_client_message(
                                 full_content,
                                 display_content,
                                 native_vision_images,
+                                // The upload handler already wrote the entry.
+                                blazer_core::agent::AttachmentRecord::AlreadyWritten,
                             )
                             .await
                     };

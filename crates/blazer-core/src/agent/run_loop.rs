@@ -4413,6 +4413,92 @@ mod native_loop_tests {
                 .collect::<Vec<_>>()
         );
     }
+
+    /// Reported live 2026-09-17: a screenshot pasted into the TUI shows its
+    /// card while the turn runs and is gone the moment the session is
+    /// reloaded. The file itself was never lost — it is copied into the
+    /// session's `assets/` — but nothing wrote the `Attachment` line that a
+    /// reload reads, because the only writer is the server's upload handler
+    /// and the TUI has no upload handler. So the session on disk did not
+    /// record that the person had sent an image at all.
+    #[tokio::test]
+    async fn a_pasted_image_is_recorded_in_the_session_and_survives_a_reload() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let source = dir.path().join("pasted.png");
+        std::fs::write(&source, b"not really a png, but bytes are bytes").unwrap();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: "I can see it".into(),
+            },
+            done(),
+        ]]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("pasted-image".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+
+        agent
+            .run_with_images(
+                "what is in this?".into(),
+                vec![blazer_common::llm::ImageAttachment {
+                    path: source.to_string_lossy().into_owned(),
+                    mime_type: "image/png".into(),
+                }],
+            )
+            .await
+            .expect("the turn completes");
+
+        let entries = agent.session.load().expect("session reads back");
+        let attachment = entries
+            .iter()
+            .find_map(|entry| match entry {
+                SessionEntry::Attachment {
+                    stored_path,
+                    mime_type,
+                    kind,
+                    size_bytes,
+                    ..
+                } => Some((stored_path.clone(), mime_type.clone(), *kind == *"image", *size_bytes)),
+                _ => None,
+            })
+            .expect("the pasted image is recorded in the session");
+
+        let (stored_path, mime_type, is_image, size_bytes) = attachment;
+        assert_eq!(mime_type, "image/png");
+        assert!(is_image);
+        assert!(size_bytes > 0, "an empty attachment is not worth recording");
+        // The recorded path must be the copy that travels with the session,
+        // never the throwaway the clipboard landed in: on this machine /tmp is
+        // RAM and is gone at the next boot.
+        assert!(
+            stored_path.contains("assets"),
+            "the session must point at its own copy, got {stored_path}"
+        );
+        assert!(
+            std::path::Path::new(&stored_path).exists(),
+            "the recorded path must actually hold the image"
+        );
+
+        // And the line must land BEFORE the user's message, which is how a
+        // reload knows which message the image belonged to.
+        let attachment_at = entries
+            .iter()
+            .position(|entry| matches!(entry, SessionEntry::Attachment { .. }))
+            .expect("attachment entry");
+        let user_at = entries
+            .iter()
+            .position(|entry| matches!(entry, SessionEntry::User { .. }))
+            .expect("user entry");
+        assert!(
+            attachment_at < user_at,
+            "the attachment must precede the message it belongs to"
+        );
+    }
 }
 
 // =============================================================================
