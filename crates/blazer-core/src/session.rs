@@ -1626,6 +1626,23 @@ pub fn latest_assistant_token_usage(entries: &[SessionEntry]) -> SessionLatestTo
     SessionLatestTokenUsage::default()
 }
 
+/// Load the latest provider-reported usage for a persisted session.
+/// Surfaces use this on resume so a known real count does not regress to a
+/// fresh local estimate merely because the process restarted.
+pub fn load_session_latest_token_usage(
+    base_dir: &Path,
+    session_id: &str,
+) -> Result<SessionLatestTokenUsage> {
+    if !is_safe_session_id(session_id) {
+        return Ok(SessionLatestTokenUsage::default());
+    }
+    let path = session_file_path(base_dir, session_id);
+    if !path.exists() {
+        return Ok(SessionLatestTokenUsage::default());
+    }
+    Ok(latest_assistant_token_usage(&load_entries_from_path(&path)?))
+}
+
 #[cfg(test)]
 mod token_usage_tests {
     use super::*;
@@ -1663,6 +1680,29 @@ mod token_usage_tests {
         let usage = latest_assistant_token_usage(&entries);
         assert_eq!(usage.input, Some(999));
         assert_eq!(usage.output, Some(111));
+    }
+
+    #[test]
+    fn persisted_latest_usage_can_be_restored_on_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_id = "resume-usage";
+        let mut store = SessionStore::new_in_dir(dir.path(), session_id).unwrap();
+        store
+            .append(&SessionEntry::Assistant {
+                content: "tool call".into(),
+                thinking: None,
+                ts: "2026-09-17T00:00:00Z".into(),
+                input_tokens: Some(38_336),
+                output_tokens: Some(114),
+                model: Some("muse-spark".into()),
+                provider: Some("opencode".into()),
+                kind: None,
+            })
+            .unwrap();
+
+        let usage = load_session_latest_token_usage(dir.path(), session_id).unwrap();
+        assert_eq!(usage.input, Some(38_336));
+        assert_eq!(usage.output, Some(114));
     }
 }
 

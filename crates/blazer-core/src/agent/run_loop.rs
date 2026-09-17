@@ -512,8 +512,10 @@ impl Agent {
                             content: stopped_content,
                             thinking: thinking_opt,
                             ts,
-                            input_tokens: Some(total_input_tokens as u64),
-                            output_tokens: Some(total_output_tokens as u64),
+                            input_tokens: (last_call_input_tokens > 0)
+                                .then_some(last_call_input_tokens),
+                            output_tokens: (last_call_output_tokens > 0)
+                                .then_some(last_call_output_tokens),
                             model: self.model_name.clone(),
                             provider: self.provider_id.clone(),
                             kind: None,
@@ -555,8 +557,10 @@ impl Agent {
                             content: cancelled_content,
                             thinking: thinking_opt,
                             ts,
-                            input_tokens: Some(total_input_tokens as u64),
-                            output_tokens: Some(total_output_tokens as u64),
+                            input_tokens: (last_call_input_tokens > 0)
+                                .then_some(last_call_input_tokens),
+                            output_tokens: (last_call_output_tokens > 0)
+                                .then_some(last_call_output_tokens),
                             model: self.model_name.clone(),
                             provider: self.provider_id.clone(),
                             kind: None,
@@ -602,8 +606,10 @@ impl Agent {
                             content: steered_content.clone(),
                             thinking: thinking_opt,
                             ts,
-                            input_tokens: Some(total_input_tokens as u64),
-                            output_tokens: Some(total_output_tokens as u64),
+                            input_tokens: (last_call_input_tokens > 0)
+                                .then_some(last_call_input_tokens),
+                            output_tokens: (last_call_output_tokens > 0)
+                                .then_some(last_call_output_tokens),
                             model: self.model_name.clone(),
                             provider: self.provider_id.clone(),
                             kind: None,
@@ -731,8 +737,8 @@ impl Agent {
                     content: canonical_response.clone(),
                     thinking: thinking_opt.clone(),
                     ts,
-                    input_tokens: Some(total_input_tokens as u64),
-                    output_tokens: Some(total_output_tokens as u64),
+                    input_tokens: (last_call_input_tokens > 0).then_some(last_call_input_tokens),
+                    output_tokens: (last_call_output_tokens > 0).then_some(last_call_output_tokens),
                     model: self.model_name.clone(),
                     provider: self.provider_id.clone(),
                     // A research run writes one of these per batch of tool

@@ -397,6 +397,12 @@ impl App {
             });
             state.messages = messages;
             state.scroll_offset = usize::MAX;
+            if let Ok(usage) =
+                blazer_core::load_session_latest_token_usage(sessions_dir, &entry.id)
+            {
+                state.last_input_tokens = usage.input.unwrap_or(0);
+                state.last_output_tokens = usage.output.unwrap_or(0);
+            }
             self.sessions.insert(entry.id.clone(), state);
             self.active_session_id = Some(entry.id.clone());
             // Option A: resuming a session from disk after being away past the
