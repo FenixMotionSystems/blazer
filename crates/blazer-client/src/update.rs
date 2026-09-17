@@ -243,6 +243,7 @@ pub async fn run_cli(check_only: bool) -> Result<()> {
     let paint = crate::cli::Paint::new();
     let current = crate::cli::version_number();
 
+    print!("{}", crate::cli::banner(&paint));
     println!("{}", paint.dim(&format!("Mirando {}…", repo())));
     match check(current).await {
         UpdateStatus::UpToDate { current } => {

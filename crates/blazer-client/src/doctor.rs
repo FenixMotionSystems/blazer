@@ -180,7 +180,7 @@ pub async fn run() -> Result<()> {
 
     checks.push(Check::plain("terminal", terminal_description()));
 
-    println!();
+    println!("{}", crate::cli::banner(&paint));
     for check in &checks {
         println!("  {}", check.render(&paint));
     }

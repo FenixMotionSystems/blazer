@@ -254,11 +254,13 @@ async fn main() -> Result<()> {
 
     match res {
         Ok(Some(session_id)) => {
-            println!("\nResume this session with:");
-            println!("  blazer --resume {}", session_id);
+            print!("{}", cli::exit_text(Some(&session_id)));
         }
-        Ok(None) => {}
-        Err(err) => eprintln!("Error: {:?}", err),
+        Ok(None) => print!("{}", cli::exit_text(None)),
+        Err(err) => {
+            print!("{}", cli::exit_text(None));
+            eprintln!("Error: {:?}", err);
+        }
     }
 
     // Backstop: the terminal is restored and sessions flush per-append, so exit

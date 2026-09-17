@@ -172,7 +172,7 @@ impl Paint {
 /// Shared with the splash screen rather than copied, so the thing people see
 /// when they type `blazer help` is the thing they see when it starts. A second
 /// copy would drift the first time either changed.
-fn banner(paint: &Paint) -> String {
+pub(crate) fn banner(paint: &Paint) -> String {
     let mut out = String::new();
     out.push('\n');
     for line in BLAZER_LOGO {
@@ -200,6 +200,7 @@ pub fn version_text() -> String {
         std::env::consts::OS,
         std::env::consts::ARCH
     );
+    out.push_str(&banner(&paint));
     out
 }
 
@@ -264,13 +265,27 @@ pub fn help_text() -> String {
 
 /// What to print when the command line did not make sense.
 pub fn error_text(error: &ParseError) -> String {
-    let paint = Paint::new();
+    let paint = Paint {
+        colour: std::env::var_os("NO_COLOR").is_none()
+            && std::io::IsTerminal::is_terminal(&std::io::stderr()),
+    };
     format!(
-        "{} {}\n  {}\n",
+        "{}{} {}\n  {}\n",
+        banner(&paint),
         paint.wrap("1;31", "error:"),
         error.message,
         paint.dim("Prueba «blazer help» para ver lo que acepta.")
     )
+}
+
+pub(crate) fn exit_text(session_id: Option<&str>) -> String {
+    let paint = Paint::new();
+    let mut out = banner(&paint);
+    if let Some(session_id) = session_id {
+        let _ = writeln!(out, "\n{}", paint.bold("Resume this session with:"));
+        let _ = writeln!(out, "  blazer --resume {session_id}");
+    }
+    out
 }
 
 #[cfg(test)]
@@ -359,6 +374,42 @@ mod tests {
     fn the_version_line_is_machine_readable() {
         let first = version_text().lines().next().unwrap_or_default().to_string();
         assert_eq!(first, format!("blazer {}", version_number()));
+    }
+
+    #[test]
+    fn cli_outputs_share_the_startup_logo() {
+        let error = ParseError {
+            message: "unknown option".into(),
+        };
+        for text in [
+            help_text(),
+            version_text(),
+            error_text(&error),
+            exit_text(Some("session-123")),
+            exit_text(None),
+        ] {
+            for line in BLAZER_LOGO {
+                assert_eq!(text.matches(line).count(), 1, "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn exit_keeps_the_resume_command_after_the_logo() {
+        let text = exit_text(Some("session-123"));
+        assert!(text.ends_with("\nResume this session with:\n  blazer --resume session-123\n"));
+        assert!(!text.contains('\x1b'));
+        assert!(!exit_text(None).contains("--resume"));
+    }
+
+    #[test]
+    fn banner_respects_the_colour_setting() {
+        let plain = banner(&Paint { colour: false });
+        assert_eq!(plain, format!("\n{}\n", BLAZER_LOGO.join("\n")));
+        let coloured = banner(&Paint { colour: true });
+        for line in BLAZER_LOGO {
+            assert!(coloured.contains(&format!("\x1b[1;38;5;33m{line}\x1b[0m")));
+        }
     }
 
     #[test]
