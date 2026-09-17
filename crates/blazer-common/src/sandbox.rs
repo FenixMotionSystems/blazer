@@ -583,6 +583,7 @@ mod tests {
         assert!(!path_is_within(Path::new("/workspaces/abc/../def"), root));
     }
 
+    #[cfg(unix)]
     #[test]
     fn within_check_resolves_symlinks() {
         let tmp = tempfile::tempdir().unwrap();
@@ -597,6 +598,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn within_check_allows_symlinks_staying_inside() {
         let tmp = tempfile::tempdir().unwrap();

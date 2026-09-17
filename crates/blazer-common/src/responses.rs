@@ -214,10 +214,13 @@ impl OpenAiResponsesClient {
     /// one for the role.
     ///
     /// `preserve_reasoning` gates the round-trip: when on, a prior assistant
-    /// turn's encrypted reasoning items are appended AFTER the output_text item
-    /// they belong to, VERBATIM. They are opaque — parsing them to re-serialize
-    /// is how they stop decrypting on the other side. When off, the items do
-    /// not travel: each one is prompt tokens, and the toggle governs cost.
+    /// turn's encrypted reasoning items are appended BEFORE the output item
+    /// they produced, in the order received, VERBATIM. Responses providers
+    /// validate that order: moving a `function_call` ahead of its reasoning
+    /// made Muse Spark accept the first tool call and reject its continuation.
+    /// They are opaque — parsing them to re-serialize is how they stop
+    /// decrypting on the other side. When off, the items do not travel: each
+    /// one is prompt tokens, and the toggle governs cost.
     fn build_input(input: &ChatInput, preserve_reasoning: bool) -> Vec<Value> {
         let mut items = Vec::new();
         for message in &input.messages {
@@ -241,6 +244,18 @@ impl OpenAiResponsesClient {
                     "output": message.content,
                 }));
                 continue;
+            }
+
+            // A Responses output is ordered. Reasoning precedes the message or
+            // function call it produced, and the continuation must replay that
+            // order. `ChatMessage` stores the trace beside the visible output,
+            // so reconstruct it here before emitting either output shape.
+            if preserve_reasoning && message.role == "assistant" {
+                if let Some(crate::llm::ReasoningTrace::Encrypted { items: encrypted }) =
+                    message.reasoning_trace.as_ref()
+                {
+                    items.extend(encrypted.iter().cloned());
+                }
             }
 
             let content_type = if message.role == "assistant" {
@@ -271,13 +286,6 @@ impl OpenAiResponsesClient {
                             other => other.to_string(),
                         },
                     }));
-                }
-            }
-            if preserve_reasoning {
-                if let Some(crate::llm::ReasoningTrace::Encrypted { items: encrypted }) =
-                    message.reasoning_trace.as_ref()
-                {
-                    items.extend(encrypted.iter().cloned());
                 }
             }
         }

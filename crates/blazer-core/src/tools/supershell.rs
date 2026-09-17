@@ -241,6 +241,15 @@ pub async fn spawn_supershell_in_dir(
     let exec_index: Arc<Mutex<Vec<ExecEntry>>> = Arc::new(Mutex::new(Vec::new()));
     let waiting_for_input = Arc::new(AtomicBool::new(false));
 
+    // portable-pty creates Windows ConPTY with INHERIT_CURSOR. ConPTY then
+    // emits CSI 6 n and waits for the host terminal to answer with a cursor
+    // position before PowerShell becomes usable. SuperShell is the terminal
+    // host here; without this handshake the log contained only `\x1b[6n`,
+    // every command appeared to succeed (the bytes were queued), and no
+    // command ever ran.
+    #[cfg(target_os = "windows")]
+    let (cursor_query_tx, cursor_query_rx) = tokio::sync::oneshot::channel::<()>();
+
     let handle = SuperShellHandle {
         id: id.clone(),
         name,
@@ -270,10 +279,18 @@ pub async fn spawn_supershell_in_dir(
             Err(_) => return,
         };
         let mut buf = [0u8; 4096];
+        #[cfg(target_os = "windows")]
+        let mut cursor_query_tx = Some(cursor_query_tx);
         loop {
             match reader.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
+                    #[cfg(target_os = "windows")]
+                    if buf[..n].windows(4).any(|window| window == b"\x1b[6n") {
+                        if let Some(tx) = cursor_query_tx.take() {
+                            let _ = tx.send(());
+                        }
+                    }
                     let _ = log_file.write_all(&buf[..n]);
                     let _ = log_file.flush();
                 }
@@ -304,6 +321,18 @@ pub async fn spawn_supershell_in_dir(
 
     // Store the tee JoinHandle into the handle before registering
     *handle._tee_handle.lock().unwrap_or_else(|e| e.into_inner()) = Some(tee_handle);
+
+    #[cfg(target_os = "windows")]
+    if tokio::time::timeout(std::time::Duration::from_secs(2), cursor_query_rx)
+        .await
+        .is_ok()
+    {
+        let mut writer = handle.stdin_writer.lock().unwrap_or_else(|e| e.into_inner());
+        // Row 1, column 1. SuperShell has no visible cursor of its own; ConPTY
+        // only needs a syntactically valid CPR to finish initialization.
+        let _ = writer.write_all(b"\x1b[1;1R");
+        let _ = writer.flush();
+    }
 
     global_shell_registry().insert(handle.clone());
     Ok(handle)
@@ -390,10 +419,16 @@ pub async fn supershell_write(
             n
         }; // lock drops here
 
-        // Write command to PTY stdin
+        // Write command to PTY stdin. A terminal Enter key is CR on Windows;
+        // feeding LF to PowerShell under ConPTY leaves it at the continuation
+        // prompt (`>>`) instead of executing the line. Unix shells consume LF.
+        #[cfg(target_os = "windows")]
+        let wire_text = format!("{}\r", text.strip_suffix('\n').unwrap_or(text));
+        #[cfg(not(target_os = "windows"))]
+        let wire_text = text.to_string();
         {
             let mut writer = handle.stdin_writer.lock().unwrap();
-            writer.write_all(text.as_bytes())?;
+            writer.write_all(wire_text.as_bytes())?;
             writer.flush()?;
         }
 
@@ -580,6 +615,29 @@ pub(crate) fn start_blocking_watcher(
                 Some(h) => h,
                 None => break,
             };
+
+            // Do not rely exclusively on PTY EOF for natural-exit cleanup.
+            // ConPTY can keep its output reader open until the master is
+            // dropped, while the master stays alive because this registry
+            // still owns the handle: a lifecycle cycle. Polling the child
+            // breaks it and also preserves the real exit code.
+            let exited = handle
+                ._child
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .try_wait()
+                .ok()
+                .flatten();
+            if let Some(status) = exited {
+                global_shell_registry().remove(&shell_id);
+                global_shell_registry().broadcast(SuperShellEvent::Exited {
+                    shell_id: shell_id.clone(),
+                    exit_code: status.exit_code() as i32,
+                });
+                #[cfg(target_os = "windows")]
+                std::thread::spawn(move || drop(handle));
+                break;
+            }
 
             // Already waiting — don't re-fire until cleared by SuperShellWrite
             if waiting.load(Ordering::Acquire) {
@@ -882,9 +940,15 @@ pub async fn supershell_kill(shell_id: &str) -> anyhow::Result<String> {
         }
     }
 
-    // Dropping `handle` here closes the last Arc clone of _master, which closes
-    // the PTY master fd and causes the tee thread's blocking read() to return
-    // EOF/Err so it exits naturally.  The abort() above is belt-and-suspenders.
+    // Dropping the last ConPTY master calls ClosePseudoConsole. On Windows that
+    // call can block while its output pipe is still being drained (observed
+    // live: Exited was broadcast, but this tool never emitted ToolCompleted).
+    // Keep that OS cleanup off the async worker and, crucially, off the result
+    // path. The detached thread is allowed to finish when ConPTY unblocks; the
+    // shell has already been killed and removed from the registry.
+    #[cfg(target_os = "windows")]
+    std::thread::spawn(move || drop(handle));
+    #[cfg(not(target_os = "windows"))]
     drop(handle);
 
     Ok(format!("Shell {} terminated.", shell_id))
@@ -1022,6 +1086,37 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn windows_shell_answers_cursor_query_runs_commands_and_kills() {
+        let handle = spawn_supershell(None, None).await.unwrap();
+        let id = handle.id.clone();
+        supershell_write(&id, "Write-Output ('BLAZER_' + 'CONPTY_READY')\n", None)
+            .await
+            .unwrap();
+
+        let output = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let text = tokio::fs::read_to_string(&handle.log_path)
+                    .await
+                    .unwrap_or_default();
+                if text.contains("BLAZER_CONPTY_READY") {
+                    break text;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("PowerShell never completed the ConPTY cursor handshake");
+        assert!(output.contains("BLAZER_CONPTY_READY"));
+
+        tokio::time::timeout(std::time::Duration::from_secs(3), supershell_kill(&id))
+            .await
+            .expect("super_shell_kill blocked after broadcasting Exited")
+            .expect("super_shell_kill returned an error");
+        assert!(global_shell_registry().get(&id).is_none());
+    }
+
     // Fix #5: a stale/invalid byte offset must not panic the watcher.
     #[test]
     fn content_since_is_panic_safe_on_stale_offset() {
@@ -1043,8 +1138,16 @@ mod tests {
         let mut events = global_shell_registry().subscribe();
         // Shell exits on its own — deliberately NOT calling supershell_kill.
         supershell_write(&id, "exit\n", None).await.unwrap();
-        // Allow bash to exit + the tee task to observe PTY EOF and run cleanup.
-        tokio::time::sleep(tokio::time::Duration::from_millis(1500)).await;
+        // The watcher polls the child every two seconds; wait for that state
+        // transition rather than assuming PTY EOF arrives first (it doesn't on
+        // Windows ConPTY while the master is still registered).
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while global_shell_registry().get(&id).is_some() {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .expect("natural shell exit was not observed by the watcher");
 
         assert!(
             global_shell_registry().get(&id).is_none(),

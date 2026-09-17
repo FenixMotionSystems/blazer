@@ -182,11 +182,63 @@ fn encrypted_reasoning_items_are_echoed_back_verbatim() {
     });
 
     let items = OpenAiResponsesClient::build_input(&input, true);
-    // The reasoning item travels after the assistant turn it belongs to.
+    // The reasoning item keeps the provider's output order: it precedes the
+    // assistant item it produced.
     assert_eq!(items.len(), 3);
-    assert_eq!(items[1]["role"], "assistant");
-    assert_eq!(items[1]["content"][0]["type"], "output_text");
-    assert_eq!(items[2], item, "the encrypted item is handed back byte-identical");
+    assert_eq!(items[1], item, "the encrypted item is handed back byte-identical");
+    assert_eq!(items[2]["role"], "assistant");
+    assert_eq!(items[2]["content"][0]["type"], "output_text");
+}
+
+#[test]
+fn reasoning_keeps_its_order_before_a_function_call_and_output() {
+    let reasoning_a = serde_json::json!({
+        "type": "reasoning", "id": "rs_a", "encrypted_content": "opaque-a", "summary": []
+    });
+    let reasoning_b = serde_json::json!({
+        "type": "reasoning", "id": "rs_b", "encrypted_content": "opaque-b", "summary": []
+    });
+    let mut input = chat_input();
+    input.messages = vec![
+        ChatMessage::text("user", "do the work"),
+        ChatMessage {
+            role: "assistant".into(),
+            content: String::new(),
+            tool_calls: Some(vec![crate::llm::NativeToolCall {
+                id: "call_1".into(),
+                name: "todo_create".into(),
+                arguments: serde_json::json!({"items": []}),
+            }]),
+            reasoning_trace: Some(ReasoningTrace::Encrypted {
+                items: vec![reasoning_a.clone(), reasoning_b.clone()],
+            }),
+            ..ChatMessage::text("assistant", "")
+        },
+        ChatMessage {
+            role: "tool".into(),
+            content: "created".into(),
+            tool_call_id: Some("call_1".into()),
+            ..ChatMessage::text("tool", "")
+        },
+    ];
+
+    let items = OpenAiResponsesClient::build_input(&input, true);
+    let order: Vec<&str> = items
+        .iter()
+        .map(|item| {
+            item.get("type")
+                .and_then(Value::as_str)
+                .or_else(|| item.get("role").and_then(Value::as_str))
+                .unwrap_or("?")
+        })
+        .collect();
+    assert_eq!(
+        order,
+        ["user", "reasoning", "reasoning", "function_call", "function_call_output"]
+    );
+    assert_eq!(items[1], reasoning_a);
+    assert_eq!(items[2], reasoning_b);
+    assert_eq!(items[3]["call_id"], items[4]["call_id"]);
 }
 
 #[test]

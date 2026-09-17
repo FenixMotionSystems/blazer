@@ -305,33 +305,63 @@ impl App {
                                 ) {
                                     Ok(_) => {
                                         let mask = mask_secret(&cred.value);
-                                        self.push_system_message(
-                                            crate::tui::i18n::t(
+                                        let success = crate::tui::i18n::t(
+                                            &lang,
+                                            "login-success",
+                                            &[
+                                                ("user", &user),
+                                                ("kind", &kind),
+                                                ("mask", &mask),
+                                            ],
+                                        )
+                                        .to_string();
+                                        self.push_system_message(success.clone());
+                                        self.toasts.push(
+                                            crate::tui::toast::ToastKind::Success,
+                                            crate::tui::i18n::t_simple(
                                                 &lang,
-                                                "login-success",
-                                                &[
-                                                    ("user", &user),
-                                                    ("kind", &kind),
-                                                    ("mask", &mask),
-                                                ],
+                                                "server-toast-title",
                                             )
                                             .to_string(),
+                                            success,
                                         );
+                                        let _ = self.refresh_server_backend_state();
                                     }
-                                    Err(e) => self.push_system_message(
-                                        crate::tui::i18n::t(
+                                    Err(e) => {
+                                        let message = crate::tui::i18n::t(
                                             &lang,
                                             "login-store-failed",
                                             &[("error", &e)],
                                         )
-                                        .to_string(),
-                                    ),
+                                        .to_string();
+                                        self.push_system_message(message.clone());
+                                        self.toasts.push(
+                                            crate::tui::toast::ToastKind::Error,
+                                            crate::tui::i18n::t_simple(
+                                                &lang,
+                                                "server-toast-title",
+                                            )
+                                            .to_string(),
+                                            message,
+                                        );
+                                    }
                                 }
                             }
-                            Err(e) => self.push_system_message(
-                                crate::tui::i18n::t(&lang, "login-failed", &[("error", &e)])
-                                    .to_string(),
-                            ),
+                            Err(e) => {
+                                let message = crate::tui::i18n::t(
+                                    &lang,
+                                    "login-failed",
+                                    &[("error", &e)],
+                                )
+                                .to_string();
+                                self.push_system_message(message.clone());
+                                self.toasts.push(
+                                    crate::tui::toast::ToastKind::Error,
+                                    crate::tui::i18n::t_simple(&lang, "server-toast-title")
+                                        .to_string(),
+                                    message,
+                                );
+                            }
                         }
                     }
                 }

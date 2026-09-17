@@ -1,5 +1,21 @@
 use super::*;
 
+fn server_http_status_error(
+    lang: &unic_langid::LanguageIdentifier,
+    status: u16,
+    had_token: bool,
+) -> String {
+    if status == reqwest::StatusCode::UNAUTHORIZED.as_u16() {
+        let key = if had_token {
+            "server-auth-rejected"
+        } else {
+            "server-auth-missing"
+        };
+        return i18n::t_simple(lang, key).to_string();
+    }
+    i18n::t(lang, "server-http-status", &[("status", &status)]).to_string()
+}
+
 impl App {
     pub(super) fn server_api_token() -> Option<String> {
         std::env::var("BLAZER_API_TOKEN")
@@ -379,10 +395,11 @@ impl App {
                     .map_err(|e| e.to_string())?;
                 if !res.status().is_success() {
                     let status_code = res.status().as_u16();
-                    return Err(
-                        i18n::t(&lang, "server-http-status", &[("status", &status_code)])
-                            .to_string(),
-                    );
+                    return Err(server_http_status_error(
+                        &lang,
+                        status_code,
+                        Self::server_api_token().is_some(),
+                    ));
                 }
                 let value = res
                     .json::<serde_json::Value>()
@@ -422,10 +439,11 @@ impl App {
                     .map_err(|e| e.to_string())?;
                 if !res.status().is_success() {
                     let status_code = res.status().as_u16();
-                    return Err(
-                        i18n::t(&lang, "server-http-status", &[("status", &status_code)])
-                            .to_string(),
-                    );
+                    return Err(server_http_status_error(
+                        &lang,
+                        status_code,
+                        Self::server_api_token().is_some(),
+                    ));
                 }
                 let value = res
                     .json::<serde_json::Value>()
@@ -459,10 +477,11 @@ impl App {
                     .map_err(|e| e.to_string())?;
                 if !res.status().is_success() {
                     let status_code = res.status().as_u16();
-                    return Err(
-                        i18n::t(&lang, "server-http-status", &[("status", &status_code)])
-                            .to_string(),
-                    );
+                    return Err(server_http_status_error(
+                        &lang,
+                        status_code,
+                        Self::server_api_token().is_some(),
+                    ));
                 }
                 let value = res
                     .json::<serde_json::Value>()
@@ -505,10 +524,11 @@ impl App {
                     .map_err(|e| e.to_string())?;
                 if !res.status().is_success() {
                     let status_code = res.status().as_u16();
-                    return Err(
-                        i18n::t(&lang, "server-http-status", &[("status", &status_code)])
-                            .to_string(),
-                    );
+                    return Err(server_http_status_error(
+                        &lang,
+                        status_code,
+                        Self::server_api_token().is_some(),
+                    ));
                 }
                 let value = res
                     .json::<serde_json::Value>()
@@ -558,10 +578,11 @@ impl App {
                     .map_err(|e| e.to_string())?;
                 if !res.status().is_success() {
                     let status_code = res.status().as_u16();
-                    return Err(
-                        i18n::t(&lang, "server-http-status", &[("status", &status_code)])
-                            .to_string(),
-                    );
+                    return Err(server_http_status_error(
+                        &lang,
+                        status_code,
+                        Self::server_api_token().is_some(),
+                    ));
                 }
                 let value = res
                     .json::<serde_json::Value>()
@@ -719,6 +740,35 @@ impl App {
         self.clear_server_backend_cache();
         let _ = self.refresh_server_backend_state();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod server_http_status_tests {
+    use super::*;
+
+    #[test]
+    fn unauthorized_without_a_token_tells_the_user_how_to_login() {
+        let lang = "es".parse().expect("valid locale");
+        let message = server_http_status_error(&lang, 401, false);
+        assert!(message.contains("/login"));
+        assert!(message.contains("no tiene credenciales"));
+    }
+
+    #[test]
+    fn unauthorized_with_a_token_explains_that_it_was_rejected() {
+        let lang = "en".parse().expect("valid locale");
+        let message = server_http_status_error(&lang, 401, true);
+        assert!(message.contains("/login"));
+        assert!(message.contains("rejected"));
+    }
+
+    #[test]
+    fn another_status_keeps_the_generic_http_message() {
+        let lang = "es".parse().expect("valid locale");
+        let message = server_http_status_error(&lang, 503, false);
+        assert!(message.starts_with("HTTP "));
+        assert!(message.contains("503"));
     }
 }
 

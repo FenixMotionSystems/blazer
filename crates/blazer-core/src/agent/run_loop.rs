@@ -424,6 +424,15 @@ impl Agent {
                                 );
                                 total_input_tokens = total_input_tokens.max(estimated);
                             }
+                            if tokens_evaluated > 0 || tokens_predicted > 0 {
+                                let _ = self
+                                    .event_tx
+                                    .send(AgentMessage::LlmCallUsage {
+                                        input_tokens: tokens_evaluated as u64,
+                                        output_tokens: tokens_predicted as u64,
+                                    })
+                                    .await;
+                            }
                             total_duration_ms += duration_ms;
                             last_finish_reason = finish_reason;
                             // NOTE: do NOT send ResponseComplete here — the loop may continue
@@ -503,8 +512,10 @@ impl Agent {
                             content: stopped_content,
                             thinking: thinking_opt,
                             ts,
-                            input_tokens: Some(total_input_tokens as u64),
-                            output_tokens: Some(total_output_tokens as u64),
+                            input_tokens: (last_call_input_tokens > 0)
+                                .then_some(last_call_input_tokens),
+                            output_tokens: (last_call_output_tokens > 0)
+                                .then_some(last_call_output_tokens),
                             model: self.model_name.clone(),
                             provider: self.provider_id.clone(),
                             kind: None,
@@ -546,8 +557,10 @@ impl Agent {
                             content: cancelled_content,
                             thinking: thinking_opt,
                             ts,
-                            input_tokens: Some(total_input_tokens as u64),
-                            output_tokens: Some(total_output_tokens as u64),
+                            input_tokens: (last_call_input_tokens > 0)
+                                .then_some(last_call_input_tokens),
+                            output_tokens: (last_call_output_tokens > 0)
+                                .then_some(last_call_output_tokens),
                             model: self.model_name.clone(),
                             provider: self.provider_id.clone(),
                             kind: None,
@@ -593,8 +606,10 @@ impl Agent {
                             content: steered_content.clone(),
                             thinking: thinking_opt,
                             ts,
-                            input_tokens: Some(total_input_tokens as u64),
-                            output_tokens: Some(total_output_tokens as u64),
+                            input_tokens: (last_call_input_tokens > 0)
+                                .then_some(last_call_input_tokens),
+                            output_tokens: (last_call_output_tokens > 0)
+                                .then_some(last_call_output_tokens),
                             model: self.model_name.clone(),
                             provider: self.provider_id.clone(),
                             kind: None,
@@ -722,8 +737,8 @@ impl Agent {
                     content: canonical_response.clone(),
                     thinking: thinking_opt.clone(),
                     ts,
-                    input_tokens: Some(total_input_tokens as u64),
-                    output_tokens: Some(total_output_tokens as u64),
+                    input_tokens: (last_call_input_tokens > 0).then_some(last_call_input_tokens),
+                    output_tokens: (last_call_output_tokens > 0).then_some(last_call_output_tokens),
                     model: self.model_name.clone(),
                     provider: self.provider_id.clone(),
                     // A research run writes one of these per batch of tool

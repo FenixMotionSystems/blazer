@@ -86,22 +86,6 @@ fn query_from_request_line(request: &str) -> Option<&str> {
         .filter(|query| !query.is_empty())
 }
 
-fn open_in_browser(url: &str) -> bool {
-    #[cfg(target_os = "linux")]
-    let program = "xdg-open";
-    #[cfg(target_os = "macos")]
-    let program = "open";
-    #[cfg(target_os = "windows")]
-    let program = "start";
-
-    std::process::Command::new(program)
-        .arg(url)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .is_ok()
-}
-
 impl App {
     /// Whether this machine holds a linked ChatGPT account.
     ///
@@ -124,6 +108,10 @@ impl App {
         // account and we would store it as this user's.
         let expected_state = oauth::generate_pkce().code_challenge;
         let url = oauth::build_authorize_url(oauth::DEFAULT_ISSUER, &pkce, &expected_state);
+        // Keep a manual escape hatch even when the desktop opener is missing.
+        // The callback URL is single-use, so copying this before attempting to
+        // open it is more useful than reporting it after the listener is gone.
+        let url_copied = try_copy_to_clipboard(&url);
 
         tokio::task::block_in_place(|| {
             tokio::runtime::Handle::current().block_on(async move {
@@ -146,8 +134,18 @@ impl App {
                     }
                 };
 
-                if !open_in_browser(&url) {
-                    return format!("Abre esto en tu navegador para continuar:\n{url}");
+                if !open_external(&url) {
+                    return if url_copied {
+                        "No se pudo abrir el navegador. La URL se copió al portapapeles, pero este \
+                         intento ya se cerró para no dejar el puerto 1455 ocupado. Ejecuta \
+                         /chatgpt otra vez; si no se abre, pega enseguida la URL copiada."
+                            .to_string()
+                    } else {
+                        format!(
+                            "No se pudo abrir ni copiar la URL. Ejecuta /chatgpt otra vez y abre \
+                             esta dirección mientras el intento siga activo:\n{url}"
+                        )
+                    };
                 }
 
                 let query = match wait_for_callback(listener).await {

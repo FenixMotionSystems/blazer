@@ -1763,6 +1763,48 @@ fn native_tool_call_to_openai(call: &NativeToolCall) -> ChatCompletionMessageToo
 // Supports: LM Studio, Ollama, vLLM, SGLang, Lemonade, llama.cpp /v1, …
 // =============================================================================
 
+/// Read token counts from OpenAI-compatible streaming chunks.
+///
+/// Modern Ollama and llama.cpp return standard `usage`; older/local builds
+/// often expose only their native counters. Prefer the standard shape, then
+/// fall back without turning a missing field into a fabricated zero.
+fn openai_compat_usage_counts(value: &serde_json::Value) -> (Option<u64>, Option<u64>) {
+    let usage = value.get("usage");
+    let standard_prompt = usage
+        .and_then(|usage| usage.get("prompt_tokens"))
+        .and_then(|value| value.as_u64());
+    let standard_completion = usage
+        .and_then(|usage| usage.get("completion_tokens"))
+        .and_then(|value| value.as_u64());
+
+    let timings = value.get("timings");
+    let timing_prompt = timings.and_then(|timings| {
+        let prompt = timings.get("prompt_n").and_then(|value| value.as_u64());
+        let cached = timings
+            .get("cache_n")
+            .and_then(|value| value.as_u64())
+            .unwrap_or(0);
+        prompt.map(|prompt| prompt.saturating_add(cached))
+    });
+    let timing_completion = timings
+        .and_then(|timings| timings.get("predicted_n"))
+        .and_then(|value| value.as_u64());
+
+    let native_prompt = value
+        .get("prompt_eval_count")
+        .or_else(|| value.get("tokens_evaluated"))
+        .and_then(|value| value.as_u64());
+    let native_completion = value
+        .get("eval_count")
+        .or_else(|| value.get("tokens_predicted"))
+        .and_then(|value| value.as_u64());
+
+    (
+        standard_prompt.or(timing_prompt).or(native_prompt),
+        standard_completion.or(timing_completion).or(native_completion),
+    )
+}
+
 pub struct OpenAiCompatClient {
     config: ProviderConfig,
     http: Client,
@@ -2462,14 +2504,14 @@ impl LlmProvider for OpenAiCompatClient {
                                         }
                                         Err(_) => continue,
                                     };
-                                    if let Some(usage) = value.get("usage") {
-                                        if let Some(prompt) = usage.get("prompt_tokens").and_then(|v| v.as_u64()) {
-                                            tok_eval = prompt as usize;
-                                        }
-                                        if let Some(completion) = usage.get("completion_tokens").and_then(|v| v.as_u64()) {
-                                            tok_pred = completion as usize;
-                                            got_server_usage = true;
-                                        }
+                                    let (prompt_tokens, completion_tokens) =
+                                        openai_compat_usage_counts(&value);
+                                    if let Some(prompt) = prompt_tokens {
+                                        tok_eval = prompt as usize;
+                                    }
+                                    if let Some(completion) = completion_tokens {
+                                        tok_pred = completion as usize;
+                                        got_server_usage = true;
                                     }
                                     if let Some(choices) = value.get("choices").and_then(|v| v.as_array()) {
                                         for choice in choices {
@@ -4382,6 +4424,33 @@ mod native_tool_tests {
     }
 
     // ── OpenAI-compatible client ─────────────────────────────────────────────
+
+    #[test]
+    fn openai_compat_usage_prefers_the_standard_shape() {
+        let value = serde_json::json!({
+            "usage": {"prompt_tokens": 120, "completion_tokens": 7},
+            "timings": {"prompt_n": 2, "cache_n": 3, "predicted_n": 4},
+            "prompt_eval_count": 5,
+            "eval_count": 6
+        });
+        assert_eq!(openai_compat_usage_counts(&value), (Some(120), Some(7)));
+    }
+
+    #[test]
+    fn openai_compat_usage_reads_llamacpp_timings_including_cached_context() {
+        let value = serde_json::json!({
+            "timings": {"prompt_n": 31, "cache_n": 236, "predicted_n": 35}
+        });
+        assert_eq!(openai_compat_usage_counts(&value), (Some(267), Some(35)));
+    }
+
+    #[test]
+    fn openai_compat_usage_reads_native_local_counters() {
+        let ollama = serde_json::json!({"prompt_eval_count": 42, "eval_count": 11});
+        assert_eq!(openai_compat_usage_counts(&ollama), (Some(42), Some(11)));
+        let legacy = serde_json::json!({"tokens_evaluated": 9, "tokens_predicted": 3});
+        assert_eq!(openai_compat_usage_counts(&legacy), (Some(9), Some(3)));
+    }
 
     const OPENAI_TOOL_SSE: &str = concat!(
         r#"data: {"choices":[{"index":0,"delta":{"role":"assistant","content":null,"tool_calls":[{"index":0,"id":"call_read","type":"function","function":{"name":"read_file","arguments":"{\"pa"}}]}}]}"#,

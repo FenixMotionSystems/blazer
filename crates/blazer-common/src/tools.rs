@@ -1320,7 +1320,7 @@ impl ToolType {
                     "args": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Additional arguments for the git command"
+                        "description": "Arguments after the subcommand only. Do not repeat subcommand here (for clone use [URL, DIR], not [clone, URL, DIR])."
                     },
                     "cwd": {
                         "type": "string",

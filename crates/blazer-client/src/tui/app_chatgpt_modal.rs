@@ -29,6 +29,11 @@ pub struct ChatGptModal {
     /// Set while a request is in flight, so a second Enter cannot start a
     /// second device flow against the same account.
     pub busy: bool,
+    /// Pending code for which desktop helpers already ran. Refreshing must not
+    /// reopen the browser on every poll.
+    pub assisted_user_code: Option<String>,
+    pub code_copied: bool,
+    pub browser_opened: bool,
 }
 
 impl ChatGptModal {
@@ -36,6 +41,9 @@ impl ChatGptModal {
         Self {
             link: ChatGptLink::None,
             busy: false,
+            assisted_user_code: None,
+            code_copied: false,
+            browser_opened: false,
         }
     }
 }
@@ -152,12 +160,52 @@ impl App {
     }
 
     fn apply_chatgpt_result(&mut self, result: std::result::Result<serde_json::Value, String>) {
-        if let Some(AppModal::ChatGpt(modal)) = self.modal.as_mut() {
+        let pending_to_assist = if let Some(AppModal::ChatGpt(modal)) = self.modal.as_mut() {
             modal.busy = false;
             modal.link = match result {
                 Ok(value) => parse_link_state(&value),
                 Err(message) => ChatGptLink::Error { message },
             };
+            match &modal.link {
+                ChatGptLink::Pending {
+                    user_code,
+                    verification_uri,
+                } if modal.assisted_user_code.as_deref() != Some(user_code.as_str()) => {
+                    modal.assisted_user_code = Some(user_code.clone());
+                    Some((user_code.clone(), verification_uri.clone()))
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        if let Some((user_code, verification_uri)) = pending_to_assist {
+            let code_copied = try_copy_to_clipboard(&user_code);
+            let browser_opened = open_external(&verification_uri);
+            if let Some(AppModal::ChatGpt(modal)) = self.modal.as_mut() {
+                modal.code_copied = code_copied;
+                modal.browser_opened = browser_opened;
+            }
+            let (kind, body) = match (browser_opened, code_copied) {
+                (true, true) => (
+                    crate::tui::toast::ToastKind::Success,
+                    "Navegador abierto y código copiado.",
+                ),
+                (true, false) => (
+                    crate::tui::toast::ToastKind::Warning,
+                    "Navegador abierto, pero no se pudo copiar el código. Pulsa c para reintentar.",
+                ),
+                (false, true) => (
+                    crate::tui::toast::ToastKind::Warning,
+                    "Código copiado, pero no se pudo abrir el navegador. Pulsa o para reintentar.",
+                ),
+                (false, false) => (
+                    crate::tui::toast::ToastKind::Error,
+                    "No se pudo abrir el navegador ni copiar el código. Usa c y o para reintentar.",
+                ),
+            };
+            self.toasts.push(kind, "ChatGPT", body);
         }
     }
 
@@ -168,6 +216,13 @@ impl App {
             return false;
         };
         let linked = modal.link == ChatGptLink::Linked;
+        let pending = match &modal.link {
+            ChatGptLink::Pending {
+                user_code,
+                verification_uri,
+            } => Some((user_code.clone(), verification_uri.clone())),
+            _ => None,
+        };
         match key.code {
             KeyCode::Esc => {
                 self.modal = None;
@@ -178,6 +233,36 @@ impl App {
             KeyCode::Enter if !linked => self.start_chatgpt_link(),
             KeyCode::Char('r') | KeyCode::Char('R') => self.refresh_chatgpt_link(),
             KeyCode::Char('d') | KeyCode::Char('D') if linked => self.unlink_chatgpt(),
+            KeyCode::Char('c') | KeyCode::Char('C') if pending.is_some() => {
+                let copied = try_copy_to_clipboard(&pending.as_ref().unwrap().0);
+                if let Some(AppModal::ChatGpt(modal)) = self.modal.as_mut() {
+                    modal.code_copied = copied;
+                }
+                self.toasts.push(
+                    if copied {
+                        crate::tui::toast::ToastKind::Success
+                    } else {
+                        crate::tui::toast::ToastKind::Error
+                    },
+                    "ChatGPT",
+                    if copied { "Código copiado." } else { "No se pudo copiar el código." },
+                );
+            }
+            KeyCode::Char('o') | KeyCode::Char('O') if pending.is_some() => {
+                let opened = open_external(&pending.as_ref().unwrap().1);
+                if let Some(AppModal::ChatGpt(modal)) = self.modal.as_mut() {
+                    modal.browser_opened = opened;
+                }
+                self.toasts.push(
+                    if opened {
+                        crate::tui::toast::ToastKind::Success
+                    } else {
+                        crate::tui::toast::ToastKind::Error
+                    },
+                    "ChatGPT",
+                    if opened { "Navegador abierto." } else { "No se pudo abrir el navegador." },
+                );
+            }
             _ => return false,
         }
         true
@@ -234,5 +319,13 @@ mod tests {
             parse_link_state(&serde_json::json!({"state": "expired"})),
             ChatGptLink::Expired
         );
+    }
+
+    #[test]
+    fn a_new_modal_has_not_reopened_or_recopied_an_old_code() {
+        let modal = ChatGptModal::new();
+        assert!(modal.assisted_user_code.is_none());
+        assert!(!modal.code_copied);
+        assert!(!modal.browser_opened);
     }
 }
