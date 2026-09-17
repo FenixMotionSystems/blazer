@@ -12,6 +12,8 @@ use doom_loop::{
 };
 mod thinking_parser;
 use thinking_parser::ThinkingParser;
+#[cfg(test)]
+mod prompt_inventory;
 mod helpers;
 pub use helpers::{extract_tool_result_images, strip_thinking_blocks};
 use helpers::{
