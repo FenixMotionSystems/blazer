@@ -415,6 +415,13 @@ pub(super) fn fold_subagent_result(acc: &mut String, msg: &AgentMessage) -> Opti
             acc.clear();
             None
         }
+        // A turn that stopped because the context is nearly full is a pause,
+        // not a fault: it ends the turn like an error does, but the report the
+        // coordinator reads must not call it one, or the coordinator gives up
+        // on a member that is only waiting to be told to carry on.
+        AgentMessage::Error { message } if super::is_turn_paused_notice(message) => {
+            Some(format!("sub_agent paused: {message}"))
+        }
         AgentMessage::Error { message } => Some(format!("sub_agent error: {message}")),
         _ => None,
     }

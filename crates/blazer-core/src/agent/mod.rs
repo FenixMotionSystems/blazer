@@ -6,8 +6,8 @@ mod repeat_guard;
 #[cfg(test)]
 mod goal_judge_test_support;
 use doom_loop::{
-    assistant_message_kind, batch_signature, is_doom_loop, push_signature, runner_backed,
-    should_auto_continue_after_cap, should_continue_after_truncation,
+    assistant_message_kind, batch_signature, is_doom_loop, is_turn_paused_notice, push_signature,
+    runner_backed, should_auto_continue_after_cap, should_continue_after_truncation,
     truncation_note_for_tool_results, turn_paused_notice, TRUNCATED_OUTPUT_CONTINUE_NOTE,
 };
 mod thinking_parser;
@@ -536,6 +536,60 @@ enum BackgroundAgentEvent {
     },
 }
 
+/// What a member's last event means for its life, in the three states the
+/// coordinator actually needs apart.
+///
+/// Reported live 2026-09-16: an audit swarm came back with every member shown
+/// as crashed. None had crashed. Each had stopped on the context pause notice
+/// — the one that ends "Send a message to continue" — and because that notice
+/// rides an `AgentMessage::Error`, the monitor read it as death: `Failed`
+/// state, `Failure` event, and `registry.close`, which drops the very handle
+/// the promised message would have needed. A pause keeps the member idle and
+/// resumable; only a real error closes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MemberOutcome {
+    /// The turn ended normally with a final answer.
+    Completed,
+    /// The turn stopped for room, not for a fault. Continuable.
+    Paused,
+    /// The turn died. Terminal for this generation.
+    Failed,
+}
+
+impl MemberOutcome {
+    /// Classify the text of an `AgentMessage::Error`.
+    fn from_error_text(message: &str) -> Self {
+        if is_turn_paused_notice(message) {
+            Self::Paused
+        } else {
+            Self::Failed
+        }
+    }
+
+    /// Only a real error is terminal. Drives the `Failure` event kind, the
+    /// persisted `last_error`, and whether the live handle is closed.
+    fn is_failure(self) -> bool {
+        matches!(self, Self::Failed)
+    }
+
+    fn lifecycle(self) -> crate::swarm_event::AgentLifecycleStatus {
+        match self {
+            Self::Completed => crate::swarm_event::AgentLifecycleStatus::Idle,
+            Self::Paused => crate::swarm_event::AgentLifecycleStatus::Paused,
+            Self::Failed => crate::swarm_event::AgentLifecycleStatus::Failed,
+        }
+    }
+
+    /// The word the parent sees on a `SubAgentResult`.
+    fn status_word(self) -> &'static str {
+        match self {
+            Self::Completed => "success",
+            Self::Paused => "paused",
+            Self::Failed => "error",
+        }
+    }
+}
+
 /// Turn a member's finished turn into its typed terminal event and persist the
 /// member's terminal state. Ordering is the whole contract:
 ///
@@ -550,8 +604,9 @@ fn emit_member_terminal_event(
     parent_sid: &str,
     sequence: &mut u64,
     report: &str,
-    is_error: bool,
+    outcome: MemberOutcome,
 ) -> Option<crate::swarm_event::AgentEventEnvelope> {
+    let is_error = outcome.is_failure();
     let Ok(sender) = sid.parse::<crate::swarm_event::AgentSessionId>() else {
         tracing::warn!(target: "blazer::swarm", member = %sid, "member session id is not a UUID; terminal event not emitted");
         return None;
@@ -604,11 +659,7 @@ fn emit_member_terminal_event(
         tracing::warn!(target: "blazer::swarm", member = %sid, "no member record to update after terminal event");
         return None;
     };
-    record.state = if is_error {
-        crate::swarm_event::AgentLifecycleStatus::Failed
-    } else {
-        crate::swarm_event::AgentLifecycleStatus::Idle
-    };
+    record.state = outcome.lifecycle();
     if is_error {
         record.last_error = Some(event.body.clone());
     } else {
@@ -733,20 +784,21 @@ fn spawn_member_monitor(
             if let Some(tx) = &bridge_tx {
                 let _ = tx.send((sid.clone(), msg.clone()));
             }
-            let completion: Option<(String, bool)> = match &msg {
+            let completion: Option<(String, MemberOutcome)> = match &msg {
                 // A turn finished: deliver the accumulated final answer.
                 AgentMessage::ResponseComplete { .. } => {
-                    Some((std::mem::take(&mut last_msg), false))
+                    Some((std::mem::take(&mut last_msg), MemberOutcome::Completed))
                 }
-                AgentMessage::Error { .. } => {
-                    fold_subagent_result(&mut last_msg, &msg).map(|err| (err, true))
+                AgentMessage::Error { message } => {
+                    let outcome = MemberOutcome::from_error_text(message);
+                    fold_subagent_result(&mut last_msg, &msg).map(|report| (report, outcome))
                 }
                 _ => {
                     let _ = fold_subagent_result(&mut last_msg, &msg);
                     None
                 }
             };
-            if let Some((result, is_error)) = completion {
+            if let Some((result, outcome)) = completion {
                 let typed_terminal = terminal.as_ref().and_then(|ctx| {
                     emit_member_terminal_event(
                         ctx,
@@ -754,7 +806,7 @@ fn spawn_member_monitor(
                         &parent_sid,
                         &mut sequence,
                         &result,
-                        is_error,
+                        outcome,
                     )
                 });
                 let has_typed_terminal = typed_terminal.is_some();
@@ -763,21 +815,21 @@ fn spawn_member_monitor(
                         sid.clone(),
                         AgentMessage::SwarmEvent {
                             event,
-                            status: if is_error {
-                                crate::swarm_event::AgentLifecycleStatus::Failed
-                            } else {
-                                crate::swarm_event::AgentLifecycleStatus::Idle
-                            },
+                            status: outcome.lifecycle(),
                         },
                     ));
                 }
-                if is_error {
+                if outcome.is_failure() {
                     // `Failed` is terminal for this live generation. Keep the
                     // durable record resumable, but do not leave an in-memory
                     // handle that can accept work while its store says it is
                     // terminal.
                     registry.close(&sid);
                 } else {
+                    // Completed AND paused both stay idle: a member that ran
+                    // out of room is waiting for the very message its notice
+                    // asked for, and closing its handle here is what used to
+                    // make that message impossible to deliver.
                     registry.mark_idle(&sid);
                 }
                 if !is_swarm || !has_typed_terminal {
@@ -787,7 +839,7 @@ fn spawn_member_monitor(
                         &bridge_tx,
                         &parent_background_tx,
                         result,
-                        is_error,
+                        outcome,
                     );
                 }
             }
@@ -834,8 +886,9 @@ fn notify_subagent_completion(
     bridge_tx: &Option<tokio::sync::mpsc::UnboundedSender<(String, AgentMessage)>>,
     parent_background_tx: &tokio::sync::mpsc::UnboundedSender<BackgroundAgentEvent>,
     result: String,
-    is_error: bool,
+    outcome: MemberOutcome,
 ) {
+    let is_error = outcome.is_failure();
     let output = if result.is_empty() {
         "(no output)".to_string()
     } else {
@@ -857,7 +910,7 @@ fn notify_subagent_completion(
             AgentMessage::SubAgentResult {
                 session_id: sid.to_string(),
                 output,
-                status: if is_error { "error" } else { "success" }.to_string(),
+                status: outcome.status_word().to_string(),
                 tool_name: Some("sub_agent_result".to_string()),
             },
         ));
@@ -7093,6 +7146,48 @@ mod subagent_result_tests {
         assert_eq!(r, Some("sub_agent error: boom".to_string()));
     }
 
+    /// Reported live 2026-09-16: three members of an audit swarm were shown as
+    /// crashed. None had crashed — each stopped on the context pause notice,
+    /// which literally says "Send a message to continue". The monitor read any
+    /// `Error` as death, so it closed the handle that message needed. A pause
+    /// must not read as an error anywhere the coordinator can see it.
+    #[test]
+    fn a_context_pause_reads_as_a_pause_and_not_as_an_error() {
+        let mut acc = String::new();
+        let report = fold_subagent_result(
+            &mut acc,
+            &AgentMessage::Error {
+                message: turn_paused_notice(),
+            },
+        )
+        .expect("a pause still ends the turn");
+        assert!(report.starts_with("sub_agent paused:"), "{report}");
+        assert!(!report.contains("error"), "{report}");
+    }
+
+    #[test]
+    fn a_context_pause_keeps_the_member_resumable() {
+        let paused = MemberOutcome::from_error_text(&turn_paused_notice());
+        assert_eq!(paused, MemberOutcome::Paused);
+        assert!(!paused.is_failure());
+        assert_eq!(
+            paused.lifecycle(),
+            crate::swarm_event::AgentLifecycleStatus::Paused
+        );
+        assert_eq!(paused.status_word(), "paused");
+    }
+
+    #[test]
+    fn a_real_error_still_fails_the_member() {
+        let failed = MemberOutcome::from_error_text("chat × responses http 400");
+        assert_eq!(failed, MemberOutcome::Failed);
+        assert!(failed.is_failure());
+        assert_eq!(
+            failed.lifecycle(),
+            crate::swarm_event::AgentLifecycleStatus::Failed
+        );
+        assert_eq!(failed.status_word(), "error");
+    }
 }
 
 #[cfg(test)]

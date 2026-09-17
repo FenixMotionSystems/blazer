@@ -46,6 +46,16 @@ pub(super) fn turn_paused_notice() -> String {
     "Reached this turn's limit (context nearly full). Send a message to continue.".to_string()
 }
 
+/// Is this error text the pause above rather than a real failure?
+///
+/// The notice travels as `AgentMessage::Error` because that is the only
+/// variant every surface already renders, so the member monitor cannot tell
+/// the two apart by variant alone. Comparing against the single function that
+/// produces the text is what stops the two from drifting. Pure — unit-tested.
+pub(super) fn is_turn_paused_notice(message: &str) -> bool {
+    message.trim() == turn_paused_notice()
+}
+
 // =============================================================================
 // Output-limit truncation (finish_reason=length)
 // =============================================================================
@@ -146,6 +156,21 @@ mod tests {
             name: name.into(),
             arguments: args,
         }
+    }
+
+    /// Reported live 2026-09-16: a whole audit swarm "crashed". It had not.
+    /// Every member had stopped with the notice below — a PAUSE that invites
+    /// the coordinator to send another message — and the monitor turned it
+    /// into `Failed` plus a closed handle, so the message it asked for could
+    /// never arrive. The notice and its recogniser live together here so they
+    /// cannot drift apart.
+    #[test]
+    fn the_pause_notice_is_recognised_and_a_real_error_is_not() {
+        assert!(is_turn_paused_notice(&turn_paused_notice()));
+        assert!(!is_turn_paused_notice(
+            "chat × responses http 400: invalid_request_error"
+        ));
+        assert!(!is_turn_paused_notice(""));
     }
 
     #[test]
