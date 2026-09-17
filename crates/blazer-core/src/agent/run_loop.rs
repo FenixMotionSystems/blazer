@@ -424,6 +424,15 @@ impl Agent {
                                 );
                                 total_input_tokens = total_input_tokens.max(estimated);
                             }
+                            if tokens_evaluated > 0 || tokens_predicted > 0 {
+                                let _ = self
+                                    .event_tx
+                                    .send(AgentMessage::LlmCallUsage {
+                                        input_tokens: tokens_evaluated as u64,
+                                        output_tokens: tokens_predicted as u64,
+                                    })
+                                    .await;
+                            }
                             total_duration_ms += duration_ms;
                             last_finish_reason = finish_reason;
                             // NOTE: do NOT send ResponseComplete here — the loop may continue

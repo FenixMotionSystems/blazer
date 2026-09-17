@@ -23,6 +23,7 @@ impl App {
                 | AgentMessage::ToolRequest { .. }
                 | AgentMessage::ToolProgress { .. }
                 | AgentMessage::ToolCompleted { .. }
+                | AgentMessage::LlmCallUsage { .. }
                 | AgentMessage::AskUserQuestion { .. }
                 | AgentMessage::ToolCallPending { .. }
         ) {
@@ -41,6 +42,25 @@ impl App {
             // newest answer is the true one.
             AgentMessage::UsageWindows(windows) => {
                 self.usage_windows = windows;
+            }
+            AgentMessage::LlmCallUsage {
+                input_tokens,
+                output_tokens,
+            } => {
+                if let Some(s) = self.sessions.get_mut(session_id) {
+                    if input_tokens > 0 {
+                        s.last_input_tokens = input_tokens;
+                        s.last_output_tokens = output_tokens;
+                    }
+                    if let Some(stream) = s.streaming_response.as_mut() {
+                        stream.last_input_tokens = input_tokens;
+                        stream.last_output_tokens = output_tokens;
+                    }
+                }
+                if is_active && input_tokens > 0 {
+                    self.last_input_tokens = input_tokens;
+                    self.last_output_tokens = output_tokens;
+                }
             }
             AgentMessage::ThinkingChunk(content) => {
                 let should_roll = self
@@ -1014,6 +1034,35 @@ impl App {
                 self.swarm_coordinator_id = None;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod llm_call_usage_tests {
+    use super::*;
+
+    #[test]
+    fn real_usage_updates_context_before_the_tool_turn_finishes() {
+        let mut app = App::default();
+        let sid = app.active_session_id.clone().expect("default session");
+        app.sessions.get_mut(&sid).unwrap().streaming_response =
+            Some(StreamingResponse::new());
+
+        app.handle_session_agent_message(
+            &sid,
+            AgentMessage::LlmCallUsage {
+                input_tokens: 485_782,
+                output_tokens: 2_116,
+            },
+        );
+
+        let session = &app.sessions[&sid];
+        assert_eq!(session.last_input_tokens, 485_782);
+        assert_eq!(session.last_output_tokens, 2_116);
+        let stream = session.streaming_response.as_ref().unwrap();
+        assert_eq!(stream.last_input_tokens, 485_782);
+        assert_eq!(app.displayed_token_counts().0, 485_782);
+        assert!(!app.context_usage_text().contains("ctx est"));
     }
 }
 

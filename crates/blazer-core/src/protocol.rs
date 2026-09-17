@@ -122,6 +122,16 @@ pub enum AgentMessage {
     #[serde(rename = "usage_windows")]
     UsageWindows(Vec<blazer_common::usage::UsageWindow>),
 
+    /// Real token usage from the provider for one completed LLM call inside a
+    /// possibly longer agent/tool loop. Surfaces use this to update context
+    /// while tools are still running; billing totals remain on
+    /// `ResponseComplete` so they are counted exactly once.
+    #[serde(rename = "llm_call_usage")]
+    LlmCallUsage {
+        input_tokens: u64,
+        output_tokens: u64,
+    },
+
     /// Tool execution progress update
     ToolProgress {
         tool_id: String,
