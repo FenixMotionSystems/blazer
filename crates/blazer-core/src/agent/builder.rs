@@ -559,15 +559,28 @@ impl AgentBuilder {
         let entries = session.load()?;
         let mut history = Vec::new();
         // Contracts this session has already read. Not part of the
-        // conversation — a fact about the session that outlives the `Agent`.
+        // conversation — a fact about the session that outlives the `Agent`,
+        // and outlives a compaction too, so it is gathered from the WHOLE file
+        // while the conversation below is not.
         let mut loaded_skills: std::collections::HashMap<String, u32> =
             std::collections::HashMap::new();
         for entry in &entries {
+            if let SessionEntry::SkillLoaded { name, version, .. } = entry {
+                let recorded = loaded_skills.entry(name.clone()).or_insert(*version);
+                *recorded = (*recorded).max(*version);
+            }
+        }
+        // Rebuild the conversation from the last compaction marker, not from
+        // the first line. A marker means "everything above was replaced by this
+        // summary"; replaying those turns anyway brought back every message the
+        // summary had just paid a model call to condense, and left the summary
+        // on top of them. Measured 2026-09-14: a session compacted at 236k came
+        // back at 240k — bigger. The token counters had always started here
+        // (`last_compaction_index`); this loader was the one place that did not.
+        let conversation_start = crate::session::last_compaction_index(&entries).unwrap_or(0);
+        for entry in &entries[conversation_start..] {
             match entry {
-                SessionEntry::SkillLoaded { name, version, .. } => {
-                    let recorded = loaded_skills.entry(name.clone()).or_insert(*version);
-                    *recorded = (*recorded).max(*version);
-                }
+                SessionEntry::SkillLoaded { .. } => {}
                 SessionEntry::User { content, .. } => {
                     if !crate::session::is_hidden_injected_user_content(content) {
                         history.push(ChatMessage::text(

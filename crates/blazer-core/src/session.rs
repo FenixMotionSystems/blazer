@@ -1576,12 +1576,24 @@ pub struct SessionLatestTokenUsage {
     pub output: Option<u64>,
 }
 
+/// Where the live part of a session begins: the index of its last compaction
+/// marker, or `None` when it has never been compacted.
+///
+/// A compaction marker means "everything above this was replaced by this
+/// summary". Anything that rebuilds what the model sees, or counts what the
+/// session has spent, has to start here — the token counters always did, and
+/// the history loader did not, which is why compaction freed nothing that
+/// outlived the turn.
+pub fn last_compaction_index(entries: &[SessionEntry]) -> Option<usize> {
+    entries
+        .iter()
+        .rposition(|e| matches!(e, SessionEntry::Compaction { .. }))
+}
+
 /// Sum all token counts from `SessionEntry::Assistant` entries.
 /// Only sums the CURRENT session's entries (after the last Compaction).
 pub fn session_token_totals(entries: &[SessionEntry]) -> SessionTokenTotals {
-    let start = entries
-        .iter()
-        .rposition(|e| matches!(e, SessionEntry::Compaction { .. }))
+    let start = last_compaction_index(entries)
         .map(|i| i + 1)
         .unwrap_or(0);
 
@@ -1603,9 +1615,7 @@ pub fn session_token_totals(entries: &[SessionEntry]) -> SessionTokenTotals {
 /// Return token usage for the latest assistant turn in the current session
 /// segment (after the last compaction marker).
 pub fn latest_assistant_token_usage(entries: &[SessionEntry]) -> SessionLatestTokenUsage {
-    let start = entries
-        .iter()
-        .rposition(|e| matches!(e, SessionEntry::Compaction { .. }))
+    let start = last_compaction_index(entries)
         .map(|i| i + 1)
         .unwrap_or(0);
 

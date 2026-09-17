@@ -1970,8 +1970,13 @@ impl Agent {
                 continue;
             }
 
-            // Context nearly full (or unknown) — pause with a friendly notice.
-            let notice = turn_paused_notice();
+            // Context nearly full (or unknown) — pause, saying by how much.
+            // The bare notice sent three members of a swarm home without ever
+            // stating the numbers behind the decision.
+            let notice = turn_paused_notice(
+                current_context_tokens,
+                self.compaction_config.max_context_tokens,
+            );
             let _ = self
                 .event_tx
                 .send(AgentMessage::Error {
@@ -4426,6 +4431,85 @@ mod native_loop_tests {
                 .iter()
                 .map(|m| m.content.chars().take(50).collect::<String>())
                 .collect::<Vec<_>>()
+        );
+    }
+
+    /// Measured 2026-09-14 (236k → 240k) and explained 2026-09-18: compaction
+    /// frees nothing that survives. It rewrites the agent's history in memory,
+    /// but the moment an `Agent` is built for that session again the loader
+    /// replays the JSONL from its first line — every message the summary
+    /// replaced, *plus* the summary. The session comes back bigger than before
+    /// it was compacted.
+    ///
+    /// The TUI builds a new agent on every message sent (`handle_submit_kind`),
+    /// so in practice the saving lasted exactly one turn.
+    #[tokio::test]
+    async fn a_reloaded_session_starts_at_its_last_compaction_not_at_the_beginning() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut store =
+            crate::session::SessionStore::new_in_dir(dir.path(), "reload-after-compaction").unwrap();
+        let ts = "2026-01-01T00:00:00Z";
+        for (user, assistant) in [("pregunta vieja", "respuesta vieja")] {
+            store
+                .append(&SessionEntry::User {
+                    content: user.into(),
+                    ts: ts.into(),
+                    kind: None,
+                })
+                .unwrap();
+            store
+                .append(&SessionEntry::Assistant {
+                    content: assistant.into(),
+                    ts: ts.into(),
+                    thinking: None,
+                    input_tokens: None,
+                    output_tokens: None,
+                    model: None,
+                    provider: None,
+                    kind: None,
+                })
+                .unwrap();
+        }
+        store
+            .append(&SessionEntry::Compaction {
+                summary: "resumen de lo anterior".into(),
+                part: 1,
+                ts: ts.into(),
+            })
+            .unwrap();
+        store
+            .append(&SessionEntry::User {
+                content: "pregunta nueva".into(),
+                ts: ts.into(),
+                kind: None,
+            })
+            .unwrap();
+
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let agent = AgentBuilder::new()
+            .main_provider(Arc::new(crate::test_support::RecordingProvider::new("r")))
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("reload-after-compaction".into())
+            .build(event_tx)
+            .expect("agent builds");
+
+        let history = agent
+            .history
+            .iter()
+            .map(|message| message.content.clone())
+            .collect::<Vec<_>>();
+        let joined = history.join(" | ");
+        assert!(
+            joined.contains("resumen de lo anterior"),
+            "the summary is what replaces the old turns: {joined}"
+        );
+        assert!(
+            joined.contains("pregunta nueva"),
+            "everything after the marker still belongs to the session: {joined}"
+        );
+        assert!(
+            !joined.contains("pregunta vieja") && !joined.contains("respuesta vieja"),
+            "the turns the summary replaced must not come back: {joined}"
         );
     }
 
