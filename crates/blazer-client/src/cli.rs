@@ -190,8 +190,12 @@ pub fn version_text() -> String {
     let paint = Paint::new();
     let mut out = String::new();
     let _ = writeln!(out, "{} {}", paint.bold("blazer"), version_number());
-    if let Some(sha) = option_env!("BLAZER_GIT_SHA") {
-        let _ = writeln!(out, "{}    {}", paint.dim("commit"), sha);
+    if let Some(details) = build_details(
+        option_env!("BLAZER_GIT_SHA"),
+        option_env!("BLAZER_GIT_DIRTY") == Some("1"),
+        option_env!("BLAZER_BUILD_DATE"),
+    ) {
+        let _ = writeln!(out, "{}    {}", paint.dim("commit"), details);
     }
     let _ = writeln!(
         out,
@@ -207,6 +211,50 @@ pub fn version_text() -> String {
 /// The version this binary was built as.
 pub fn version_number() -> &'static str {
     env!("CARGO_PKG_VERSION")
+}
+
+/// Spell out which build this is, not just which release it belongs to.
+///
+/// Asked for 2026-09-17: every Blazer ever compiled answers `blazer 0.1.0`, so
+/// when a build misbehaves there is no way to say whether the fix is in it.
+/// Pure so the shape is tested; `build.rs` supplies the facts.
+fn format_build_id(version: &str, hash: Option<&str>, dirty: bool, date: Option<&str>) -> String {
+    match build_details(hash, dirty, date) {
+        Some(details) => format!("{version} ({details})"),
+        None => version.to_string(),
+    }
+}
+
+/// Everything about this build except its release number, or `None` when the
+/// build had no git to ask.
+fn build_details(hash: Option<&str>, dirty: bool, date: Option<&str>) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(hash) = hash.map(str::trim).filter(|value| !value.is_empty()) {
+        parts.push(hash.to_string());
+    }
+    if let Some(date) = date.map(str::trim).filter(|value| !value.is_empty()) {
+        parts.push(date.to_string());
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    if dirty {
+        // Said in full rather than a `-dirty` suffix: whoever reads this is
+        // deciding whether the binary matches the commit, and this is exactly
+        // the case where it does not.
+        parts.push("con cambios sin commitear".to_string());
+    }
+    Some(parts.join(" "))
+}
+
+/// This build, as `build.rs` recorded it: `0.1.0 (a3793464 2026-09-17)`.
+pub fn build_id() -> String {
+    format_build_id(
+        version_number(),
+        option_env!("BLAZER_GIT_SHA"),
+        option_env!("BLAZER_GIT_DIRTY") == Some("1"),
+        option_env!("BLAZER_BUILD_DATE"),
+    )
 }
 
 /// `blazer help`.
@@ -374,6 +422,37 @@ mod tests {
     fn the_version_line_is_machine_readable() {
         let first = version_text().lines().next().unwrap_or_default().to_string();
         assert_eq!(first, format!("blazer {}", version_number()));
+    }
+
+    /// Asked for 2026-09-17: "no sé qué build es la que tengo en el path".
+    /// It was a fair question — every build ever made says `blazer 0.1.0`, so
+    /// a binary that reproduces a bug cannot be told from one that fixes it.
+    #[test]
+    fn the_version_names_the_exact_commit_it_was_built_from() {
+        assert_eq!(
+            format_build_id("0.1.0", Some("a3793464"), false, Some("2026-09-17")),
+            "0.1.0 (a3793464 2026-09-17)"
+        );
+    }
+
+    /// A build made from an edited tree is not the commit it claims, and that
+    /// is exactly the build most likely to be in someone's PATH mid-session.
+    #[test]
+    fn a_build_from_an_edited_tree_says_so() {
+        let id = format_build_id("0.1.0", Some("a3793464"), true, Some("2026-09-17"));
+        assert!(id.contains("a3793464"), "{id}");
+        assert!(id.contains("con cambios sin commitear"), "{id}");
+    }
+
+    /// Built from a tarball, or inside an image with no `.git`: say the plain
+    /// version rather than invent a commit.
+    #[test]
+    fn without_git_it_falls_back_to_the_plain_version() {
+        assert_eq!(format_build_id("0.1.0", None, false, None), "0.1.0");
+        assert_eq!(
+            format_build_id("0.1.0", None, false, Some("2026-09-17")),
+            "0.1.0 (2026-09-17)"
+        );
     }
 
     #[test]
