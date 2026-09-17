@@ -946,6 +946,7 @@ impl App {
     /// Anything that stops a turn early belongs here rather than in a third
     /// copy of these seven lines.
     pub(super) fn abandon_active_turn(&mut self) {
+        let mut finalize_live_segment = false;
         if let Some(s) = self.active_session_mut() {
             if let Some(tx) = &s.agent_host_tx {
                 let _ = tx.send(HostMessage::Cancel);
@@ -954,7 +955,27 @@ impl App {
             if let Some(f) = s.agent_run_active.take() {
                 f.store(false, std::sync::atomic::Ordering::Relaxed);
             }
-            s.streaming_response = None;
+            if let Some(stream) = s.streaming_response.as_mut() {
+                // Preserve everything the turn already did. Only unresolved
+                // calls are cancelled; Success/Error cards and their results
+                // (including real diffs) remain part of the transcript.
+                for tool in &mut stream.tool_results {
+                    if matches!(
+                        tool.status,
+                        ToolStatus::Running { .. }
+                            | ToolStatus::Pending
+                            | ToolStatus::AwaitingApproval
+                    ) {
+                        tool.status = ToolStatus::Rejected;
+                    }
+                }
+                finalize_live_segment = !stream.content.trim().is_empty()
+                    || stream.thinking.chars().any(|ch| !ch.is_whitespace())
+                    || !stream.tool_results.is_empty();
+            }
+            if !finalize_live_segment {
+                s.streaming_response = None;
+            }
             s.pending_approvals.clear();
             s.suppress_next_empty_stream_warning = true;
             s.is_agent_running = false;
@@ -983,6 +1004,9 @@ impl App {
                     }
                 }
             }
+        }
+        if finalize_live_segment {
+            self.finalize_streaming_message();
         }
         self.status = AppStatus::Ready;
         // A cancellation IS a turn boundary. Without this, a mailbox wake that
@@ -2717,6 +2741,50 @@ mod cancelled_turn_tool_card_tests {
             app.sessions[&active].messages[0].tools[0].status,
             ToolStatus::Success { duration_ms: 42 }
         ));
+    }
+
+    /// The live segment is where a multi-tool native turn lives until its final
+    /// answer. Esc used to drop that whole bucket, erasing completed tool
+    /// results and their diffs because one later tool was still running.
+    #[test]
+    fn cancelling_preserves_completed_live_tools_and_rejects_only_unresolved_ones() {
+        let mut app = App::default();
+        let active = app.active_session_id.clone().expect("default session");
+        let mut stream = StreamingResponse::new();
+        stream.tool_results = vec![
+            ToolExecution {
+                id: "done".into(),
+                tool_name: "edit_file".into(),
+                args: serde_json::json!({"path": "a.rs"}),
+                status: ToolStatus::Success { duration_ms: 7 },
+                result: Some(ToolExecutionResult {
+                    success: true,
+                    output: "--- a.rs\n+++ a.rs\n-old\n+new".into(),
+                    error: None,
+                    metadata: ToolMetadata::default(),
+                }),
+            },
+            ToolExecution {
+                id: "live".into(),
+                tool_name: "super_shell_kill".into(),
+                args: serde_json::json!({}),
+                status: ToolStatus::Running {
+                    percent: 0,
+                    elapsed_ms: 100,
+                },
+                result: None,
+            },
+        ];
+        app.sessions.get_mut(&active).unwrap().streaming_response = Some(stream);
+
+        app.abandon_active_turn();
+
+        let session = &app.sessions[&active];
+        assert!(session.streaming_response.is_none());
+        let tools = &session.messages.last().expect("finalized live segment").tools;
+        assert!(matches!(tools[0].status, ToolStatus::Success { duration_ms: 7 }));
+        assert!(tools[0].result.as_ref().unwrap().output.contains("+new"));
+        assert!(matches!(tools[1].status, ToolStatus::Rejected));
     }
 
     /// Reported live 2026-09-14: a sub-agent's card read ✓ beside "calling",
