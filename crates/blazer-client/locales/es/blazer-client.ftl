@@ -411,6 +411,7 @@ attach-clipboard-no-image-linux = No hay imagen en el portapapeles. Copia una im
 attach-clipboard-no-image-macos = No hay imagen en el portapapeles (instala pngpaste con brew).
 attach-clipboard-no-image-windows = No hay imagen en el portapapeles o PowerShell no disponible.
 attach-not-supported = /attach no está soportado en este sistema operativo.
+attach-not-an-image = { $path } no es una imagen. /attach solo acepta png, jpg, jpeg, webp y gif. Para otros ficheros, escribe su ruta con @ y el agente la leerá.
 
 # ==============================================================================
 # Welcome message

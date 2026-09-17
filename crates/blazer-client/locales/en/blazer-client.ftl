@@ -411,6 +411,7 @@ attach-clipboard-no-image-linux = No image in clipboard. Copy an image and try a
 attach-clipboard-no-image-macos = No image in clipboard (install pngpaste with brew).
 attach-clipboard-no-image-windows = No image in clipboard or PowerShell not available.
 attach-not-supported = /attach is not supported on this operating system.
+attach-not-an-image = { $path } is not an image. /attach only takes png, jpg, jpeg, webp and gif. For other files, write the path with @ and the agent will read it.
 
 # ==============================================================================
 # Welcome message

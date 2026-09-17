@@ -569,6 +569,25 @@ where
                             needs_redraw = true;
                             match evt {
                         Event::Key(key) if key.kind == KeyEventKind::Press => {
+                            // What the terminal actually sent, before any arm
+                            // of the match below decides to swallow it.
+                            //
+                            // Reported live: AltGr+"+" gives "]" everywhere on
+                            // this layout and something else inside the TUI.
+                            // The text-input arm only accepts NONE|SHIFT, and
+                            // AltGr commonly arrives as CONTROL+ALT — but that
+                            // explains a LOST character, not a different one,
+                            // so the raw event is the missing evidence. Its own
+                            // target: one line per keystroke is noise unless
+                            // you are hunting exactly this.
+                            //   RUST_LOG=blazer::keys=debug blazer
+                            tracing::debug!(
+                                target: "blazer::keys",
+                                code = ?key.code,
+                                modifiers = ?key.modifiers,
+                                state = ?key.state,
+                                "key pressed"
+                            );
                             let is_copy_shortcut = key.code == KeyCode::Char('c')
                                 && key.modifiers.contains(KeyModifiers::CONTROL);
                             if !is_copy_shortcut && app.selection_anchor.is_some() {

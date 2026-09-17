@@ -1868,6 +1868,15 @@ fn attach_image(path_arg: Option<&str>) -> Result<String, String> {
         if !p.exists() {
             return Err(i18n::t(&lang, "attach-file-not-found", &[("path", &path)]).to_string());
         }
+        // Only the file existed. Anything else — a PDF, a zip, a video — went
+        // through as an `ImageAttachment`, whose mime falls back to
+        // `image/png` for unknown extensions, so the provider was handed a PDF
+        // labelled a PNG. Say no here instead: the `@` menu already puts a
+        // non-image path in the text, which the agent can then read with its
+        // own tools. Real non-image attachments are their own feature.
+        if !image_utils::is_image_path(path) {
+            return Err(i18n::t(&lang, "attach-not-an-image", &[("path", &path)]).to_string());
+        }
         return Ok(path.to_string());
     }
 
@@ -2665,6 +2674,44 @@ mod memory_manifest_tests {
             v["memory"]["global"].as_str().unwrap(),
             "/tmp/global_memory"
         );
+    }
+}
+
+#[cfg(test)]
+mod attach_type_tests {
+    use super::*;
+
+    /// Asked 2026-09-18: "¿podríamos meter algo que NO sea una imagen?". We
+    /// could, and that was the bug — `/attach` only checked that the file
+    /// existed, and `ImageAttachment::from_path` calls every unknown extension
+    /// `image/png`. A PDF went to the provider labelled as a PNG.
+    #[test]
+    fn attach_refuses_a_file_that_is_not_an_image() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let pdf = dir.path().join("informe.pdf");
+        std::fs::write(&pdf, b"%PDF-1.4").unwrap();
+
+        let error = attach_image(Some(pdf.to_str().unwrap()))
+            .expect_err("a pdf is not an image and must not be sent as one");
+        assert!(error.contains("informe.pdf"), "{error}");
+    }
+
+    #[test]
+    fn attach_still_takes_the_image_formats_it_supports() {
+        let dir = tempfile::TempDir::new().unwrap();
+        for name in ["captura.png", "foto.JPG", "animacion.gif", "moderna.webp"] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"bytes").unwrap();
+            let accepted = attach_image(Some(path.to_str().unwrap()));
+            assert!(accepted.is_ok(), "{name}: {accepted:?}");
+        }
+    }
+
+    #[test]
+    fn attach_still_reports_a_missing_file_as_missing() {
+        let error = attach_image(Some("/no/existe/esto.png"))
+            .expect_err("a path that is not there cannot be attached");
+        assert!(error.contains("esto.png"), "{error}");
     }
 }
 

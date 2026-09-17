@@ -15,6 +15,15 @@
 /// often theirs.
 const NOISY_DEPENDENCIES: &[&str] = &["ignore", "globset", "h2", "hyper_util", "reqwest"];
 
+/// Traces of ours that fire per keystroke or per frame. Off unless named, so
+/// that turning the log up stays a safe thing to do, and each one can be asked
+/// for on its own:
+///
+/// ```text
+/// RUST_LOG=debug,ignore=warn,blazer::keys=debug blazer
+/// ```
+const DIAGNOSTIC_TARGETS: &[&str] = &["blazer::keys"];
+
 /// The filter used when `RUST_LOG` says nothing. `RUST_LOG` still wins whole:
 /// setting it replaces this, so `RUST_LOG=ignore=debug` gets the noise back.
 pub(crate) fn default_directives() -> String {
@@ -23,6 +32,11 @@ pub(crate) fn default_directives() -> String {
         directives.push(',');
         directives.push_str(dependency);
         directives.push_str("=warn");
+    }
+    for diagnostic in DIAGNOSTIC_TARGETS {
+        directives.push(',');
+        directives.push_str(diagnostic);
+        directives.push_str("=off");
     }
     directives
 }
@@ -78,6 +92,42 @@ mod tests {
         });
         assert!(captured.contains("connection reset by peer"), "{captured}");
         assert!(!captured.contains("send frame=Reset"), "{captured}");
+    }
+
+    /// Some of our own traces are per-keystroke or per-frame: useful when you
+    /// are hunting that exact thing, pure noise the rest of the time. They are
+    /// off unless asked for by name, which is what keeps "turn the log up" a
+    /// safe thing to do.
+    #[test]
+    fn a_diagnostic_trace_of_ours_is_off_until_it_is_asked_for() {
+        let captured = capture(|| {
+            tracing::debug!(target: "blazer::keys", "code=Char('+')");
+            tracing::debug!(target: "blazer::swarm", "member turn ended");
+        });
+        assert!(!captured.contains("Char('+')"), "{captured}");
+        assert!(captured.contains("member turn ended"), "{captured}");
+    }
+
+    #[test]
+    fn asking_for_a_diagnostic_by_name_turns_it_on() {
+        let directives = format!("{},blazer::keys=debug", default_directives());
+        let path = std::env::temp_dir().join(format!(
+            "blazer-log-keys-{}-{}.log",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        {
+            let file = std::fs::File::create(&path).expect("create capture file");
+            let subscriber = tracing_subscriber::registry()
+                .with(fmt::layer().with_writer(Mutex::new(file)).with_ansi(false))
+                .with(EnvFilter::new(directives));
+            tracing::subscriber::with_default(subscriber, || {
+                tracing::debug!(target: "blazer::keys", "code=Char('+')");
+            });
+        }
+        let captured = std::fs::read_to_string(&path).expect("read capture file");
+        let _ = std::fs::remove_file(&path);
+        assert!(captured.contains("Char('+')"), "{captured}");
     }
 
     /// Every crate named here was counted in that 79 MB file, never guessed.
