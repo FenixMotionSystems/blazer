@@ -411,9 +411,6 @@ attach-clipboard-no-image-linux = No hay imagen en el portapapeles. Copia una im
 attach-clipboard-no-image-macos = No hay imagen en el portapapeles (instala pngpaste con brew).
 attach-clipboard-no-image-windows = No hay imagen en el portapapeles o PowerShell no disponible.
 attach-not-supported = /attach no está soportado en este sistema operativo.
-# Marca que queda en el texto donde pegaste la imagen, para que el modelo sepa
-# a cuál te refieres cuando mandas varias.
-attach-marker = [Imagen { $n }]
 
 # ==============================================================================
 # Welcome message

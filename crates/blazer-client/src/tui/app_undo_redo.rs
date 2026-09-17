@@ -77,7 +77,7 @@ impl App {
             .active_session()
             .map(|s| s.pending_images.len() + 1)
             .unwrap_or(1);
-        let marker = attachment_marker(&self.lang, index);
+        let marker = attachment_marker(index);
         self.insert_text_at_cursor(&marker);
         if let Some(s) = self.active_session_mut() {
             s.pending_images
@@ -99,7 +99,7 @@ impl App {
         }
         let removed = index + 1;
         let markers: Vec<String> = (1..=total)
-            .map(|n| attachment_marker(&self.lang, n))
+            .map(|n| attachment_marker(n))
             .collect();
         if let Some(s) = self.active_session_mut() {
             s.pending_images.remove(index);
@@ -115,11 +115,15 @@ impl App {
 }
 
 /// What an attached image is called inside the message text.
-pub(super) fn attachment_marker(
-    lang: &unic_langid::LanguageIdentifier,
-    index: usize,
-) -> String {
-    crate::tui::i18n::t(lang, "attach-marker", &[("n", &index)]).to_string()
+///
+/// Deliberately NOT translated, though everything else the user sees is. This
+/// token ends up in the prompt, where it is documented once
+/// (`prompts/profiles/surfaces/tui.md`) so the model knows that `[Image 2]`
+/// names the second attachment. A marker that changed with the interface
+/// language would need that explanation in every language, and could not be
+/// matched later to draw the chip inline. It reads as a filename does.
+pub(super) fn attachment_marker(index: usize) -> String {
+    format!("[Image {index}]")
 }
 
 #[cfg(test)]
@@ -135,7 +139,7 @@ mod attachment_marker_tests {
         }
         app.attach_image_at_cursor("/tmp/uno.png".to_string());
 
-        let marker = attachment_marker(&app.lang, 1);
+        let marker = attachment_marker(1);
         let session = app.active_session().expect("session");
         assert_eq!(
             session.input,
@@ -156,8 +160,8 @@ mod attachment_marker_tests {
         app.attach_image_at_cursor("/tmp/dos.png".to_string());
 
         let session = app.active_session().expect("session");
-        let first = session.input.find(&attachment_marker(&app.lang, 1));
-        let second = session.input.find(&attachment_marker(&app.lang, 2));
+        let first = session.input.find(&attachment_marker(1));
+        let second = session.input.find(&attachment_marker(2));
         assert!(first.is_some() && second.is_some(), "{}", session.input);
         assert!(first < second, "numbering follows paste order: {}", session.input);
         assert_eq!(session.pending_images.len(), 2);
@@ -181,8 +185,8 @@ mod attachment_marker_tests {
 
         app.remove_pending_image(0);
 
-        let one = attachment_marker(&app.lang, 1);
-        let two = attachment_marker(&app.lang, 2);
+        let one = attachment_marker(1);
+        let two = attachment_marker(2);
         let session = app.active_session().expect("session");
         assert_eq!(session.pending_images.len(), 1);
         assert!(
@@ -202,7 +206,7 @@ mod attachment_marker_tests {
     /// the first image in the list.
     #[test]
     fn the_marker_carries_its_number() {
-        let marker = attachment_marker(&crate::tui::i18n::resolve_lang(), 3);
+        let marker = attachment_marker(3);
         assert!(marker.contains('3'), "{marker}");
         assert!(marker.starts_with('[') && marker.ends_with(']'), "{marker}");
     }
