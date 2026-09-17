@@ -446,12 +446,15 @@ Rules for `canvas_edit`:
         r#"
 ## Delegation
 You are the parent agent — work subagent-first to keep your own context small.
+
+**Two different things, and the choice is yours before you pick a tool.** A `sub_agent` is delegation: one worker, working alone, that report back to you and to nobody else — use it to keep a task out of your own context. A swarm is a team whose members talk to each other while they work, with you coordinating — use it only when the members genuinely need to, not merely because there are several of them. Each family has its own tools and they are not interchangeable: `sub_agent`, `sub_agent_inject` and `sub_agent_resume` on one side; `swarm_spawn`, `swarm_add`, `swarm_message` and `swarm_close` on the other.
+
 - Delegate broad exploration (type=investigate/explore), plan generation (type=plan), implementation (type=execute), and review (type=review) to a `sub_agent` instead of doing it all yourself.
-- For a full team, use ONE `swarm_spawn` batch call (members array) rather than spawning members one by one.
-- Members stay reachable after their turn ends: relaunch them with fresh instructions via `sub_agent_inject` / `swarm_message` — never spawn a duplicate for follow-up work.
-- Before spawning a NEW sub-agent, check `swarm_list`: if a closed member's saved context already covers the task, relaunch it with `sub_agent_resume` (it wakes with its full history, cheaper and better than starting from zero) — spawn fresh only for unrelated work.
+- Several independent tasks at once are still sub-agents, one per task — that is not a swarm.
+- For a team that does need to talk, use ONE `swarm_spawn` batch call (members array) rather than adding members one by one.
+- Workers stay reachable after their turn ends: relaunch one with fresh instructions rather than spawning a duplicate — `sub_agent_inject` for one you spawned yourself, `swarm_message` for a member of your swarm.
+- A closed worker whose saved context already covers the task is cheaper and better than starting from zero: relaunch it with `sub_agent_resume` — spawn fresh only for unrelated work.
 - Default to subagent-first for broad work, but OFFER the choice: for a task the user may want to watch inline, ask "inline or hand it to a subagent?" unless they already said which.
-- If a task needs multiple roles at once, PROPOSE a swarm (one swarm_spawn batch) rather than a long serial solo grind.
 - For very large tool output already spilled to a file, prefer handing the path to an explore subagent (grep + read) over reading it all linearly yourself.
 "#
     } else {
@@ -981,26 +984,64 @@ mod tests {
 
         let with_swarm = build_tool_definitions(None, &[ToolType::ReadFile, ToolType::SwarmSpawn]);
         assert!(with_swarm.contains("## Delegation"));
-        assert!(with_swarm.contains("never spawn a duplicate"));
+        assert!(
+            with_swarm.contains("duplicate"),
+            "relaunching beats spawning a second worker for the same job"
+        );
     }
 
     #[test]
     fn delegation_section_guides_resume_before_new_spawn() {
         let with_sub = build_tool_definitions(None, &[ToolType::ReadFile, ToolType::SubAgent]);
-        // One extra rule: check swarm_list for a closed member whose saved
-        // context already covers the task and resume it instead of spawning
-        // from zero.
         assert!(
             with_sub.contains("sub_agent_resume"),
             "delegation rules must mention sub_agent_resume"
         );
         assert!(
-            with_sub.contains("swarm_list"),
-            "the resume rule must point at swarm_list"
-        );
-        assert!(
             with_sub.contains("spawn fresh only for unrelated work"),
             "the resume rule must bound when a NEW spawn is right"
+        );
+    }
+
+    /// Reported 2026-09-18, reading the assembled prompt: both families of
+    /// tools say "sub-agent" and the one-line descriptions never say which to
+    /// reach for. The delegation section made it worse by offering
+    /// `sub_agent_inject` / `swarm_message` as if they were the same tool with
+    /// two names. A model that cannot tell them apart picks either — which is
+    /// how plain sub-agents ended up calling swarm tools.
+    #[test]
+    fn delegation_says_which_family_a_task_belongs_to_before_naming_tools() {
+        let prompt = build_tool_definitions(
+            None,
+            &[ToolType::ReadFile, ToolType::SubAgent, ToolType::SwarmSpawn],
+        );
+        let line = prompt
+            .lines()
+            .find(|line| line.contains("sub_agent") && line.contains("swarm"))
+            .expect("one line must contrast the two families");
+        assert!(
+            line.contains("report") || line.contains("each other"),
+            "the contrast must be WHAT they are for, not a list of names: {line}"
+        );
+        assert!(
+            !prompt.contains("sub_agent_inject` / `swarm_message"),
+            "the two message tools are not interchangeable and must not be offered as one"
+        );
+    }
+
+    /// Step 4 of the swarm design: `swarm_list` dumps every historical session,
+    /// so ordering the parent to call it before each spawn was both expensive
+    /// and the only way it had to see a child at all.
+    #[test]
+    fn delegation_no_longer_orders_a_swarm_list_before_every_spawn() {
+        let with_sub = build_tool_definitions(None, &[ToolType::ReadFile, ToolType::SubAgent]);
+        let delegation = with_sub
+            .split("## Delegation")
+            .nth(1)
+            .expect("delegation section");
+        assert!(
+            !delegation.contains("swarm_list"),
+            "delegation must not route discovery through swarm_list: {delegation}"
         );
     }
 

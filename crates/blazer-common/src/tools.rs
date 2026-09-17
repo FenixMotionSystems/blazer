@@ -619,21 +619,21 @@ impl ToolType {
             Self::ImageAnalysis => {
                 "Analyze an image using a vision model with a descriptive prompt"
             }
-            Self::SubAgent => "Spawn a specialized sub-agent for a focused task",
-            Self::SubAgentInject => "Send a message to a running async sub-agent",
+            Self::SubAgent => "DELEGATION — spawn ONE worker for a focused task, to keep it out of your own context. It works alone and reports only to you; it has no teammates. Several independent tasks means several sub_agent calls, one each. Use swarm_spawn instead only when the workers must talk to each other while they work",
+            Self::SubAgentInject => "DELEGATION — send a message to a sub-agent YOU spawned (use swarm_message for a member of your swarm)",
             Self::SubAgentResume => {
-                "Resume a stored sub-agent session with its prior context; explicitly choose standalone, current/new swarm, or an existing swarm, and use takeover only for a stale owner"
+                "DELEGATION — relaunch a closed worker with its prior context, which beats spawning one from zero when its saved work already covers the task. Choose explicitly whether it comes back standalone or joins a swarm, and use takeover only for a stale owner"
             }
-            Self::SwarmSpawn => "Propose the full swarm team in ONE batch call (members array); the user approves the batch once. After it returns, END YOUR TURN — members run in the background and you are woken automatically with each result; holding the turn open to wait only delays them",
-            Self::SwarmAdd => "Add one member to an existing swarm. Siblings receive queued membership news without being woken solely for it; the coordinator is woken when the new member reports",
-            Self::SwarmMessage => "Send a typed, sender-labelled message to a teammate or coordinator. Ordinary messages queue without cancelling busy work; reminder never wakes; steer deliberately interrupts and restarts",
-            Self::SwarmClose => "Gracefully close a member: interrupt current work, resolve pending asks, persist Closed, retain its history/catalog record, and return success",
+            Self::SwarmSpawn => "SWARM — propose a TEAM whose members message each other while they work, with you coordinating. Only for work that genuinely needs that; for several tasks that merely run at the same time, spawn one sub_agent each. The whole team goes in ONE batch call (members array) and the user approves the batch once. After it returns, END YOUR TURN — members run in the background and you are woken automatically with each result; holding the turn open to wait only delays them",
+            Self::SwarmAdd => "SWARM — add one member to a team that already exists. Siblings receive queued membership news without being woken solely for it; the coordinator is woken when the new member reports",
+            Self::SwarmMessage => "SWARM — send a typed, sender-labelled message to a teammate or to the coordinator (use sub_agent_inject for a sub-agent you spawned outside a swarm). Ordinary messages queue without cancelling busy work; reminder never wakes; steer deliberately interrupts and restarts",
+            Self::SwarmClose => "SWARM — gracefully close a member: interrupt current work, resolve pending asks, persist Closed, retain its history/catalog record, and return success",
             Self::SwarmAskCoordinator => "Ask your coordinator a question and block until it answers. Use it when you need a decision, information, or permission only the coordinator has — you WAIT (without spending tokens) until it replies. Never use it to report completion; your final response is the delivery.",
             Self::SwarmReply => "Answer one of your members' coordinator questions. The request must be an open question addressed to you; unknown, foreign, or already-closed requests are rejected. A duplicate answer to the same question is idempotent.",
             Self::SwarmPause => "Pause one swarm member's current turn: its in-flight generation is interrupted cleanly, the member stays a member (idle and re-taskable), and a later message wakes it with a fresh turn. Use it to stop a worker that is off track without dissolving the team.",
             Self::SwarmMove => "Move one member to another swarm. Explicit and audited: the member keeps its identity and history, its record is rewritten once (no member is ever in two teams), and both the old and new teams get a membership event.",
             Self::SwarmMerge => "Merge an entire source swarm into a target swarm: every member of the source becomes a member of the target and the source swarm is closed. Explicit only — teams are never merged implicitly.",
-            Self::SwarmList => "List durable teams/members by this_session, attached, or all scope with lifecycle, swarm, provider/model/profile/workspace and include_closed filters",
+            Self::SwarmList => "SWARM — list the teams and members of THIS session by default; `attached` and `all` deliberately look beyond it and return far more, so reach for them only when you actually need another session's work. Filters: lifecycle, swarm, provider/model/profile/workspace, include_closed",
             Self::SwitchMode => "Request a mode transition (swarm / plan / accept_edits)",
             Self::Lsp => "Query LSP for code intelligence (hover, definitions, references)",
             Self::Search => "Search file contents (legacy alias for grep)",
