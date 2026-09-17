@@ -26,16 +26,9 @@ fn main() {
     if let Some(hash) = git(&["rev-parse", "--short=8", "HEAD"]) {
         println!("cargo:rustc-env=BLAZER_GIT_SHA={hash}");
     }
-    // `--porcelain` prints one line per changed path, so any output at all
-    // means this build does not match its commit.
-    let dirty = git(&["status", "--porcelain"]).is_some();
-    println!("cargo:rustc-env=BLAZER_GIT_DIRTY={}", u8::from(dirty));
-
-    // The commit's own date, not the build machine's clock: two people
-    // building the same commit should get the same answer.
-    if let Some(date) = git(&["log", "-1", "--format=%cd", "--date=format:%Y-%m-%d"]) {
-        println!("cargo:rustc-env=BLAZER_BUILD_DATE={date}");
-    }
+    // Nothing else goes in. The release number is what rises publicly, tag by
+    // tag, and the hash is enough to land on the exact code; a date or a
+    // dirty marker beside it would only be noise.
 
     // Rebuild when the checkout moves. Missing paths are fine: cargo treats an
     // absent rerun-if-changed target as "no constraint", which is what a build

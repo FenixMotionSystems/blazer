@@ -190,12 +190,8 @@ pub fn version_text() -> String {
     let paint = Paint::new();
     let mut out = String::new();
     let _ = writeln!(out, "{} {}", paint.bold("blazer"), version_number());
-    if let Some(details) = build_details(
-        option_env!("BLAZER_GIT_SHA"),
-        option_env!("BLAZER_GIT_DIRTY") == Some("1"),
-        option_env!("BLAZER_BUILD_DATE"),
-    ) {
-        let _ = writeln!(out, "{}    {}", paint.dim("commit"), details);
+    if let Some(hash) = commit_hash(option_env!("BLAZER_GIT_SHA")) {
+        let _ = writeln!(out, "{}    {}", paint.dim("commit"), hash);
     }
     let _ = writeln!(
         out,
@@ -204,7 +200,9 @@ pub fn version_text() -> String {
         std::env::consts::OS,
         std::env::consts::ARCH
     );
-    out.push_str(&banner(&paint));
+    // No logo here, unlike every other command: the version is read by
+    // scripts and by people pasting it into a bug report, and a banner after
+    // it (where it used to land) only buried the one line they came for.
     out
 }
 
@@ -213,48 +211,26 @@ pub fn version_number() -> &'static str {
     env!("CARGO_PKG_VERSION")
 }
 
-/// Spell out which build this is, not just which release it belongs to.
+/// `0.1.0 (a3793464)` — the release number, and the commit behind it.
 ///
-/// Asked for 2026-09-17: every Blazer ever compiled answers `blazer 0.1.0`, so
-/// when a build misbehaves there is no way to say whether the fix is in it.
-/// Pure so the shape is tested; `build.rs` supplies the facts.
-fn format_build_id(version: &str, hash: Option<&str>, dirty: bool, date: Option<&str>) -> String {
-    match build_details(hash, dirty, date) {
-        Some(details) => format!("{version} ({details})"),
+/// The version leads because that is what rises publicly, tag by tag; the
+/// commit is the debug detail that takes you straight to the code, and nothing
+/// more goes in. Pure so the shape is tested; `build.rs` supplies the hash.
+fn format_build_id(version: &str, hash: Option<&str>) -> String {
+    match commit_hash(hash) {
+        Some(hash) => format!("{version} ({hash})"),
         None => version.to_string(),
     }
 }
 
-/// Everything about this build except its release number, or `None` when the
-/// build had no git to ask.
-fn build_details(hash: Option<&str>, dirty: bool, date: Option<&str>) -> Option<String> {
-    let mut parts: Vec<String> = Vec::new();
-    if let Some(hash) = hash.map(str::trim).filter(|value| !value.is_empty()) {
-        parts.push(hash.to_string());
-    }
-    if let Some(date) = date.map(str::trim).filter(|value| !value.is_empty()) {
-        parts.push(date.to_string());
-    }
-    if parts.is_empty() {
-        return None;
-    }
-    if dirty {
-        // Said in full rather than a `-dirty` suffix: whoever reads this is
-        // deciding whether the binary matches the commit, and this is exactly
-        // the case where it does not.
-        parts.push("con cambios sin commitear".to_string());
-    }
-    Some(parts.join(" "))
+/// The commit this build came from, or `None` when there was no git to ask.
+fn commit_hash(hash: Option<&str>) -> Option<&str> {
+    hash.map(str::trim).filter(|value| !value.is_empty())
 }
 
-/// This build, as `build.rs` recorded it: `0.1.0 (a3793464 2026-09-17)`.
+/// This build, as `build.rs` recorded it.
 pub fn build_id() -> String {
-    format_build_id(
-        version_number(),
-        option_env!("BLAZER_GIT_SHA"),
-        option_env!("BLAZER_GIT_DIRTY") == Some("1"),
-        option_env!("BLAZER_BUILD_DATE"),
-    )
+    format_build_id(version_number(), option_env!("BLAZER_GIT_SHA"))
 }
 
 /// `blazer help`.
@@ -430,29 +406,28 @@ mod tests {
     #[test]
     fn the_version_names_the_exact_commit_it_was_built_from() {
         assert_eq!(
-            format_build_id("0.1.0", Some("a3793464"), false, Some("2026-09-17")),
-            "0.1.0 (a3793464 2026-09-17)"
+            format_build_id("0.1.0", Some("a3793464")),
+            "0.1.0 (a3793464)"
         );
     }
 
-    /// A build made from an edited tree is not the commit it claims, and that
-    /// is exactly the build most likely to be in someone's PATH mid-session.
+    /// The release number leads and the commit is the debug detail behind it —
+    /// nothing else. A date or a dirty marker would just be noise next to a
+    /// hash you can paste straight into the repo.
     #[test]
-    fn a_build_from_an_edited_tree_says_so() {
-        let id = format_build_id("0.1.0", Some("a3793464"), true, Some("2026-09-17"));
-        assert!(id.contains("a3793464"), "{id}");
-        assert!(id.contains("con cambios sin commitear"), "{id}");
+    fn the_commit_is_the_only_detail_added() {
+        let id = format_build_id("0.1.0", Some("a3793464"));
+        assert_eq!(id.matches(' ').count(), 1, "{id}");
+        assert!(id.starts_with("0.1.0 ("), "{id}");
+        assert!(id.ends_with(')'), "{id}");
     }
 
     /// Built from a tarball, or inside an image with no `.git`: say the plain
     /// version rather than invent a commit.
     #[test]
     fn without_git_it_falls_back_to_the_plain_version() {
-        assert_eq!(format_build_id("0.1.0", None, false, None), "0.1.0");
-        assert_eq!(
-            format_build_id("0.1.0", None, false, Some("2026-09-17")),
-            "0.1.0 (2026-09-17)"
-        );
+        assert_eq!(format_build_id("0.1.0", None), "0.1.0");
+        assert_eq!(format_build_id("0.1.0", Some("   ")), "0.1.0");
     }
 
     #[test]
@@ -462,7 +437,6 @@ mod tests {
         };
         for text in [
             help_text(),
-            version_text(),
             error_text(&error),
             exit_text(Some("session-123")),
             exit_text(None),
@@ -470,6 +444,19 @@ mod tests {
             for line in BLAZER_LOGO {
                 assert_eq!(text.matches(line).count(), 1, "{text}");
             }
+        }
+    }
+
+    /// Checked by running it, 2026-09-17: `blazer --version` printed its logo
+    /// UNDER the version, upside down from every other command — the old test
+    /// only counted that the logo appeared, never where. opencode's own CLI
+    /// (`reference/opencode/packages/opencode/src/index.ts`) settles it: its
+    /// version prints the number and nothing else. So does this one.
+    #[test]
+    fn the_version_is_the_number_and_carries_no_logo() {
+        let text = version_text();
+        for line in BLAZER_LOGO {
+            assert!(!text.contains(line), "{text}");
         }
     }
 
