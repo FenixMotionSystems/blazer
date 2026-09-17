@@ -969,8 +969,9 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                 // where the reader is actually watching, so a skill load that
                 // only became legible AFTER the turn landed would announce
                 // itself at the one moment nobody was asking.
-                let tl = if let Some(skill) = skill_load_name(tool) {
-                    Line::from(vec![
+                let skill_loaded = skill_load_name(tool);
+                let mut tool_spans = if let Some(skill) = skill_loaded {
+                    vec![
                         Span::styled("▌ ", Style::default().fg(theme.bg_alt)),
                         Span::styled(
                             format!("{} ", tool_icon_str),
@@ -984,9 +985,9 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                                 .fg(theme.accent)
                                 .add_modifier(Modifier::BOLD),
                         ),
-                    ])
+                    ]
                 } else {
-                    Line::from(vec![
+                    vec![
                         Span::styled("▌ ", Style::default().fg(theme.bg_alt)),
                         Span::styled(
                             format!("{} ", tool_icon_str),
@@ -1003,8 +1004,20 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                         ),
                         Span::raw("  "),
                         Span::styled(status_icon, Style::default().fg(status_color)),
-                    ])
+                    ]
                 };
+                if skill_loaded.is_none() && tool.result.is_some() {
+                    tool_spans.push(Span::styled(
+                        format!("  {}", tr!(app, "diff-label")),
+                        Style::default().fg(theme.accent),
+                    ));
+                    pending_clickables.push(PendingClickable {
+                        y_offset: tail_start_y + current_y,
+                        height: 1,
+                        action: ClickAction::OpenToolModal(tool.clone()),
+                    });
+                }
+                let tl = Line::from(tool_spans);
                 current_y += visual_height_of(&tl, inner.width as usize);
                 lines.push(tl);
 
@@ -2356,6 +2369,52 @@ mod scroll_bottom_tests {
             screen.contains("emergency compaction"),
             "the compaction note text must still be visible"
         );
+    }
+}
+
+#[cfg(test)]
+mod live_tool_result_tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    #[test]
+    fn completed_streaming_tool_exposes_its_result_before_turn_end() {
+        let mut app = App::default();
+        let mut stream = StreamingResponse::new();
+        stream.tool_results.push(blazer_common::ToolExecution {
+            id: "edit-live".into(),
+            tool_name: "edit_file".into(),
+            args: serde_json::json!({"path": "src/main.rs"}),
+            status: ToolStatus::Success { duration_ms: 12 },
+            result: Some(blazer_common::ToolExecutionResult {
+                success: true,
+                output: "--- src/main.rs\n+++ src/main.rs\n-old\n+new".into(),
+                error: None,
+                metadata: blazer_common::ToolMetadata::default(),
+            }),
+        });
+        app.active_session_mut().unwrap().streaming_response = Some(stream);
+        app.active_session_mut().unwrap().scroll_offset = usize::MAX;
+
+        let theme = Theme::default();
+        let backend = TestBackend::new(100, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render_chat_area(frame, frame.area(), &mut app, &theme))
+            .unwrap();
+
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(screen.contains("[diff]"), "live result has no affordance: {screen}");
+        assert!(app.clickable_regions.iter().any(|region| matches!(
+            region.action,
+            ClickAction::OpenToolModal(ref tool) if tool.id == "edit-live"
+        )));
     }
 }
 
