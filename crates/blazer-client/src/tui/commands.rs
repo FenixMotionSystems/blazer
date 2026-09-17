@@ -988,12 +988,7 @@ impl App {
             "/attach" | "/att" => {
                 let path_arg = parts.get(1).copied();
                 match attach_image(path_arg) {
-                    Ok(path) => {
-                        if let Some(s) = self.active_session_mut() {
-                            s.pending_images
-                                .push(blazer_common::llm::ImageAttachment::from_path(path));
-                        }
-                    }
+                    Ok(path) => self.attach_image_at_cursor(path),
                     Err(e) => self.push_system_message(e),
                 }
             }

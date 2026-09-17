@@ -95,7 +95,9 @@ impl App {
         if let Some(&file_idx) = mentions.get(selected) {
             let file_path = self.file_index[file_idx].clone();
             if is_image_path(&file_path) {
-                // Remove the @... fragment from the input and attach as image chip
+                // Remove the @... fragment from the input; the cursor is then
+                // sitting exactly where the person named the file, which is
+                // where its marker belongs.
                 if let Some(s) = self.active_session_mut() {
                     let before = &s.input[..s.input_cursor];
                     if let Some(at_pos) = before.rfind('@') {
@@ -103,17 +105,16 @@ impl App {
                         s.input = format!("{}{}", &s.input[..at_pos], after.trim_start());
                         s.input_cursor = at_pos;
                     }
-                    let abs_path = if std::path::Path::new(&file_path).is_absolute() {
-                        file_path.clone()
-                    } else {
-                        std::env::current_dir()
-                            .ok()
-                            .map(|d| d.join(&file_path).to_string_lossy().into_owned())
-                            .unwrap_or(file_path.clone())
-                    };
-                    s.pending_images
-                        .push(blazer_common::llm::ImageAttachment::from_path(abs_path));
                 }
+                let abs_path = if std::path::Path::new(&file_path).is_absolute() {
+                    file_path.clone()
+                } else {
+                    std::env::current_dir()
+                        .ok()
+                        .map(|d| d.join(&file_path).to_string_lossy().into_owned())
+                        .unwrap_or(file_path.clone())
+                };
+                self.attach_image_at_cursor(abs_path);
             } else {
                 if let Some(s) = self.active_session_mut() {
                     let before = &s.input[..s.input_cursor];

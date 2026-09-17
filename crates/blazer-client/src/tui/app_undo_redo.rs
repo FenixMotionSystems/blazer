@@ -57,4 +57,153 @@ impl App {
         }
         self.refresh_command_menu();
     }
+
+    /// Attach an image and leave a marker in the text exactly where it was
+    /// pasted.
+    ///
+    /// Asked for 2026-09-18 after checking what actually reaches a model: an
+    /// image travels as an attachment OF THE TURN, never as something anchored
+    /// to a point in the sentence. With one image a model can guess; with
+    /// three it cannot, and "this screenshot shows…" becomes unanswerable.
+    /// Neither Blazer nor the harness Javiju was talking to preserved it —
+    /// both hoisted the image to the front of the message.
+    ///
+    /// The marker goes in the TEXT on purpose. Text is the one thing every
+    /// layer already carries intact: the provider, the JSONL, a reload and a
+    /// compaction. So the position survives all of them for free, and even
+    /// after the image itself is gone the transcript still says one was here.
+    pub(super) fn attach_image_at_cursor(&mut self, path: String) {
+        let index = self
+            .active_session()
+            .map(|s| s.pending_images.len() + 1)
+            .unwrap_or(1);
+        let marker = attachment_marker(&self.lang, index);
+        self.insert_text_at_cursor(&marker);
+        if let Some(s) = self.active_session_mut() {
+            s.pending_images
+                .push(blazer_common::llm::ImageAttachment::from_path(path));
+        }
+    }
+}
+
+impl App {
+    /// Drop a pending image and keep the text honest about it: its marker goes
+    /// with it, and everything after it moves down a number.
+    pub(super) fn remove_pending_image(&mut self, index: usize) {
+        let total = self
+            .active_session()
+            .map(|s| s.pending_images.len())
+            .unwrap_or(0);
+        if index >= total {
+            return;
+        }
+        let removed = index + 1;
+        let markers: Vec<String> = (1..=total)
+            .map(|n| attachment_marker(&self.lang, n))
+            .collect();
+        if let Some(s) = self.active_session_mut() {
+            s.pending_images.remove(index);
+            s.input = s.input.replace(&markers[index], "");
+            // Ascending order is safe: the name being written has just been
+            // freed by the step before it.
+            for n in removed + 1..=total {
+                s.input = s.input.replace(&markers[n - 1], &markers[n - 2]);
+            }
+            s.input_cursor = s.input_cursor.min(s.input.len());
+        }
+    }
+}
+
+/// What an attached image is called inside the message text.
+pub(super) fn attachment_marker(
+    lang: &unic_langid::LanguageIdentifier,
+    index: usize,
+) -> String {
+    crate::tui::i18n::t(lang, "attach-marker", &[("n", &index)]).to_string()
+}
+
+#[cfg(test)]
+mod attachment_marker_tests {
+    use super::*;
+
+    #[test]
+    fn an_image_leaves_its_marker_where_the_cursor_was() {
+        let mut app = App::default();
+        if let Some(s) = app.active_session_mut() {
+            s.input = "mira esto  y dime qué falla".to_string();
+            s.input_cursor = "mira esto ".len();
+        }
+        app.attach_image_at_cursor("/tmp/uno.png".to_string());
+
+        let marker = attachment_marker(&app.lang, 1);
+        let session = app.active_session().expect("session");
+        assert_eq!(
+            session.input,
+            format!("mira esto {marker} y dime qué falla"),
+            "the marker belongs where it was pasted, not at either end"
+        );
+        assert_eq!(session.pending_images.len(), 1);
+    }
+
+    #[test]
+    fn several_images_are_numbered_in_the_order_they_were_pasted() {
+        let mut app = App::default();
+        if let Some(s) = app.active_session_mut() {
+            s.input = "antes  después".to_string();
+            s.input_cursor = "antes ".len();
+        }
+        app.attach_image_at_cursor("/tmp/uno.png".to_string());
+        app.attach_image_at_cursor("/tmp/dos.png".to_string());
+
+        let session = app.active_session().expect("session");
+        let first = session.input.find(&attachment_marker(&app.lang, 1));
+        let second = session.input.find(&attachment_marker(&app.lang, 2));
+        assert!(first.is_some() && second.is_some(), "{}", session.input);
+        assert!(first < second, "numbering follows paste order: {}", session.input);
+        assert_eq!(session.pending_images.len(), 2);
+    }
+
+    /// Removing a chip has to take its marker with it, or the sentence points
+    /// at an image that is no longer being sent — and the ones after it would
+    /// each be off by one, which is worse than no marker at all.
+    #[test]
+    fn removing_an_image_removes_its_marker_and_renumbers_the_rest() {
+        let mut app = App::default();
+        if let Some(s) = app.active_session_mut() {
+            s.input = "a  b  c ".to_string();
+            s.input_cursor = 2;
+        }
+        app.attach_image_at_cursor("/tmp/uno.png".to_string());
+        if let Some(s) = app.active_session_mut() {
+            s.input_cursor = s.input.len();
+        }
+        app.attach_image_at_cursor("/tmp/dos.png".to_string());
+
+        app.remove_pending_image(0);
+
+        let one = attachment_marker(&app.lang, 1);
+        let two = attachment_marker(&app.lang, 2);
+        let session = app.active_session().expect("session");
+        assert_eq!(session.pending_images.len(), 1);
+        assert!(
+            !session.input.contains(&two),
+            "nothing may still be called 2 when only one image is left: {}",
+            session.input
+        );
+        assert_eq!(
+            session.input.matches(&one).count(),
+            1,
+            "the image that survived is now number 1: {}",
+            session.input
+        );
+    }
+
+    /// The number is the whole point: it is what ties "[…1]" in the sentence to
+    /// the first image in the list.
+    #[test]
+    fn the_marker_carries_its_number() {
+        let marker = attachment_marker(&crate::tui::i18n::resolve_lang(), 3);
+        assert!(marker.contains('3'), "{marker}");
+        assert!(marker.starts_with('[') && marker.ends_with(']'), "{marker}");
+    }
 }

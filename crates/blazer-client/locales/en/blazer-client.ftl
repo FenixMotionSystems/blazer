@@ -411,6 +411,9 @@ attach-clipboard-no-image-linux = No image in clipboard. Copy an image and try a
 attach-clipboard-no-image-macos = No image in clipboard (install pngpaste with brew).
 attach-clipboard-no-image-windows = No image in clipboard or PowerShell not available.
 attach-not-supported = /attach is not supported on this operating system.
+# Left in the text where the image was pasted, so the model knows which one
+# "this screenshot" refers to when several are sent.
+attach-marker = [Image { $n }]
 
 # ==============================================================================
 # Welcome message

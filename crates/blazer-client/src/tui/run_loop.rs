@@ -665,11 +665,8 @@ where
                                         // Smart paste: attach image if clipboard has image data, else paste text
                                         if clipboard_has_image() {
                                             if let Ok(path) = attach_image(None) {
-                                                if let Some(s) = app.active_session_mut() {
-                                                    s.pending_images.push(
-                                                        blazer_common::llm::ImageAttachment::from_path(path),
-                                                    );
-                                                }
+                                                app.push_undo();
+                                                app.attach_image_at_cursor(path);
                                             }
                                         } else if let Some(text) = try_paste_from_clipboard() {
                                             app.push_undo();
@@ -832,9 +829,12 @@ where
                                             .active_session()
                                             .map_or(false, |s| !s.pending_images.is_empty())
                                         {
-                                            if let Some(s) = app.active_session_mut() {
-                                                s.pending_images.pop(); // LIFO
-                                            }
+                                            // LIFO, and its marker leaves with it.
+                                            let last = app
+                                                .active_session()
+                                                .map(|s| s.pending_images.len())
+                                                .unwrap_or(0);
+                                            app.remove_pending_image(last.saturating_sub(1));
                                         } else if app
                                             .active_session()
                                             .map_or(false, |s| s.input.is_empty())
@@ -2167,10 +2167,8 @@ where
                                     // Check clipboard for image first — if found, attach it and
                                     // discard the text (which would be binary garbage from the terminal)
                                     if let Ok(path) = attach_image(None) {
-                                        if let Some(s) = app.active_session_mut() {
-                                            s.pending_images
-                                                .push(blazer_common::llm::ImageAttachment::from_path(path));
-                                        }
+                                        app.push_undo();
+                                        app.attach_image_at_cursor(path);
                                     } else {
                                         app.push_undo();
                                         app.insert_text_at_cursor(&text);

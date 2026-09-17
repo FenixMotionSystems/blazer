@@ -216,11 +216,7 @@ impl App {
             {
                 match &region.action {
                     ClickAction::RemoveImage(idx) => {
-                        if let Some(s) = self.active_session_mut() {
-                            if *idx < s.pending_images.len() {
-                                s.pending_images.remove(*idx);
-                            }
-                        }
+                        self.remove_pending_image(*idx);
                         return;
                     }
                     ClickAction::PreviewImage(idx) => {
@@ -344,11 +340,7 @@ impl App {
                         }
                     }
                     ClickAction::RemoveImage(idx) => {
-                        if let Some(s) = self.active_session_mut() {
-                            if *idx < s.pending_images.len() {
-                                s.pending_images.remove(*idx);
-                            }
-                        }
+                        self.remove_pending_image(*idx);
                     }
                     ClickAction::OpenImagePreview(path) => {
                         self.modal = Some(AppModal::ImagePreview(path.clone()));
