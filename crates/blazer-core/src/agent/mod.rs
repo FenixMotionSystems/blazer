@@ -799,6 +799,19 @@ fn spawn_member_monitor(
                 }
             };
             if let Some((result, outcome)) = completion {
+                // Until 2026-09-17 a member could finish, pause or die and the
+                // log said nothing at all — `blazer::swarm` had zero lines in a
+                // 79 MB file. When a swarm comes back wrong, this is the line
+                // that says which of the three actually happened. Sizes only,
+                // never the report itself: reports carry the user's work.
+                tracing::info!(
+                    target: "blazer::swarm",
+                    member = %sid,
+                    coordinator = %parent_sid,
+                    outcome = ?outcome,
+                    report_bytes = result.len(),
+                    "member turn ended"
+                );
                 let typed_terminal = terminal.as_ref().and_then(|ctx| {
                     emit_member_terminal_event(
                         ctx,
@@ -2180,20 +2193,55 @@ impl Agent {
                 self.compaction_config.max_output_tokens as u32,
             )) as usize,
         );
+        // One id ties every rung of a single climb together so two climbs in a
+        // busy swarm can be told apart. Reported 2026-09-16: an emergency
+        // compaction cut ~427 messages and nothing on disk said whether the
+        // ordinary summary had been tried, had not fit, or had failed — which
+        // is precisely the question you need answered before touching any
+        // threshold.
+        let climb = uuid::Uuid::new_v4();
+        tracing::debug!(
+            target: "blazer::compaction",
+            %climb,
+            window,
+            tokens_now = self.model_facing_context_tokens(),
+            messages = self.history.len(),
+            keep_recent = self.compaction_config.keep_recent_messages,
+            max_output_tokens = self.compaction_config.max_output_tokens,
+            "checking whether to compact"
+        );
         while let Some(level) = ladder.next_step(self.model_facing_context_tokens(), window) {
-            match level {
+            let tokens_before = self.model_facing_context_tokens();
+            let messages_before = self.history.len();
+            let produced_summary = match level {
                 crate::context_metrics::CompactionLevel::Auto => {
-                    let _ = self.force_compaction(CompactionReason::Auto).await?;
+                    self.force_compaction(CompactionReason::Auto).await?
                 }
+                // The prune rungs drop material; neither writes a summary, and
+                // saying otherwise here would hide exactly what was lost.
                 crate::context_metrics::CompactionLevel::Micro => {
                     self.history =
                         crate::compaction::micro_compact_history(&self.history, &thresholds);
+                    false
                 }
                 crate::context_metrics::CompactionLevel::Emergency => {
                     self.history =
                         crate::compaction::emergency_compact_history(&self.history, &thresholds);
+                    false
                 }
-            }
+            };
+            tracing::info!(
+                target: "blazer::compaction",
+                %climb,
+                rung = ?level,
+                window,
+                tokens_before,
+                tokens_after = self.model_facing_context_tokens(),
+                messages_before,
+                messages_after = self.history.len(),
+                produced_summary,
+                "compaction rung finished"
+            );
         }
         Ok(())
     }

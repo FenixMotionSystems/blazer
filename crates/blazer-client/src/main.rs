@@ -23,6 +23,7 @@ use tracing_subscriber::{fmt, prelude::*, EnvFilter};
 
 mod cli;
 mod doctor;
+mod log_filter;
 mod logrotate;
 mod tui;
 mod update;
@@ -123,9 +124,11 @@ async fn main() -> Result<()> {
         .append(true)
         .open(&log_path)
     {
-        // Default to "debug" so logs appear without needing RUST_LOG set.
-        // Override with RUST_LOG=info or RUST_LOG=warn to reduce noise.
-        let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("debug"));
+        // Default to "debug" so logs appear without needing RUST_LOG set, but
+        // with the loud dependencies pulled down to warn — see log_filter for
+        // the measurements. Override the lot with RUST_LOG.
+        let filter = EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| EnvFilter::new(log_filter::default_directives()));
         tracing_subscriber::registry()
             .with(
                 fmt::layer()
