@@ -191,7 +191,7 @@ async fn prompt_inventory() {
         &mut out,
         "Aviso de pausa por contexto",
         "agent/doom_loop.rs · turn_paused_notice",
-        &super::doom_loop::turn_paused_notice(),
+        &super::doom_loop::turn_paused_notice(244_800, 272_000),
     );
 
     let written = std::fs::write(&path, &out);

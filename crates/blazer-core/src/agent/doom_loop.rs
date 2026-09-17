@@ -42,9 +42,24 @@ pub(super) fn should_auto_continue_after_cap(used_tokens: usize, max_context: us
 
 /// Final notice when the turn truly stops (context near full), phrased as a
 /// continuable pause rather than a failure. Pure — unit-tested.
-pub(super) fn turn_paused_notice() -> String {
-    "Reached this turn's limit (context nearly full). Send a message to continue.".to_string()
+pub(super) fn turn_paused_notice(used_tokens: usize, max_context: usize) -> String {
+    let window = if max_context > 0 {
+        max_context.to_string()
+    } else {
+        // Zero means nobody declared a window. Printing "of 0" would read as a
+        // measurement; it is the absence of one, and it is the case most
+        // likely to stop a member early for no good reason.
+        "unknown".to_string()
+    };
+    format!(
+        "{TURN_PAUSED_PREFIX}: {used_tokens} tokens of a {window} window. \
+         Send a message to continue."
+    )
 }
+
+/// The stable half of the notice. Everything after it is the measurement,
+/// which changes every time — so the recogniser matches on this and only this.
+const TURN_PAUSED_PREFIX: &str = "Reached this turn's limit (context nearly full)";
 
 /// Is this error text the pause above rather than a real failure?
 ///
@@ -53,7 +68,7 @@ pub(super) fn turn_paused_notice() -> String {
 /// the two apart by variant alone. Comparing against the single function that
 /// produces the text is what stops the two from drifting. Pure — unit-tested.
 pub(super) fn is_turn_paused_notice(message: &str) -> bool {
-    message.trim() == turn_paused_notice()
+    message.trim_start().starts_with(TURN_PAUSED_PREFIX)
 }
 
 // =============================================================================
@@ -166,11 +181,34 @@ mod tests {
     /// cannot drift apart.
     #[test]
     fn the_pause_notice_is_recognised_and_a_real_error_is_not() {
-        assert!(is_turn_paused_notice(&turn_paused_notice()));
+        assert!(is_turn_paused_notice(&turn_paused_notice(7_372, 8_192)));
         assert!(!is_turn_paused_notice(
             "chat × responses http 400: invalid_request_error"
         ));
         assert!(!is_turn_paused_notice(""));
+    }
+
+    /// Asked for 2026-09-18, to be able to test a swarm and have the
+    /// coordinator report what actually happened: the notice said the context
+    /// was nearly full and never said how full, or of what. Three members
+    /// stopped on it with a 272k window and the numbers existed nowhere a
+    /// person could read them.
+    #[test]
+    fn the_pause_notice_carries_the_numbers_that_caused_it() {
+        let notice = turn_paused_notice(244_800, 272_000);
+        assert!(notice.contains("244800"), "{notice}");
+        assert!(notice.contains("272000"), "{notice}");
+        assert!(notice.contains("Send a message to continue"), "{notice}");
+    }
+
+    /// An unknown window is the case that produces the worst surprises, so it
+    /// has to say so rather than print a zero.
+    #[test]
+    fn an_unknown_window_is_named_not_printed_as_zero() {
+        let notice = turn_paused_notice(1_000, 0);
+        assert!(is_turn_paused_notice(&notice), "{notice}");
+        assert!(notice.contains("unknown"), "{notice}");
+        assert!(!notice.contains(" 0 "), "{notice}");
     }
 
     #[test]

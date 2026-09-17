@@ -7253,17 +7253,20 @@ mod subagent_result_tests {
         let report = fold_subagent_result(
             &mut acc,
             &AgentMessage::Error {
-                message: turn_paused_notice(),
+                message: turn_paused_notice(244_800, 272_000),
             },
         )
         .expect("a pause still ends the turn");
         assert!(report.starts_with("sub_agent paused:"), "{report}");
         assert!(!report.contains("error"), "{report}");
+        // The coordinator reads this text. The numbers have to reach it, or
+        // nobody can tell a pause worth resuming from one worth abandoning.
+        assert!(report.contains("244800") && report.contains("272000"), "{report}");
     }
 
     #[test]
     fn a_context_pause_keeps_the_member_resumable() {
-        let paused = MemberOutcome::from_error_text(&turn_paused_notice());
+        let paused = MemberOutcome::from_error_text(&turn_paused_notice(244_800, 272_000));
         assert_eq!(paused, MemberOutcome::Paused);
         assert!(!paused.is_failure());
         assert_eq!(
