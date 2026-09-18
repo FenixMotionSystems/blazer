@@ -1,11 +1,58 @@
 use super::*;
 use crate::tr;
+use crossterm::event::KeyEvent;
 
 /// Bound redraws caused by terminals that encode a paste as hundreds of
 /// ordinary key presses. At 60 Hz typing still feels immediate, while the
 /// event loop can drain a pasted block between frames instead of making the
 /// terminal wait for one full render per character.
 const INPUT_REDRAW_MIN: Duration = Duration::from_millis(16);
+#[cfg(windows)]
+const WINDOWS_RAW_MODE_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Terminals do not agree on the exact Ctrl+C event shape. Kitty commonly
+/// reports lowercase `c` + CONTROL, while Windows/WezTerm may preserve Shift,
+/// uppercase the character, or surface the ASCII ETX control character.
+fn is_ctrl_c_key(key: &KeyEvent) -> bool {
+    match key.code {
+        KeyCode::Char('\u{3}') => true,
+        KeyCode::Char('c' | 'C') => key.modifiers.contains(KeyModifiers::CONTROL),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod ctrl_c_event_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_terminal_variants_of_ctrl_c() {
+        assert!(is_ctrl_c_key(&KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+        )));
+        assert!(is_ctrl_c_key(&KeyEvent::new(
+            KeyCode::Char('C'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        )));
+        assert!(is_ctrl_c_key(&KeyEvent::new(
+            KeyCode::Char('\u{3}'),
+            KeyModifiers::NONE,
+        )));
+    }
+
+    #[test]
+    fn plain_or_alt_c_is_not_ctrl_c() {
+        assert!(!is_ctrl_c_key(&KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::NONE,
+        )));
+        assert!(!is_ctrl_c_key(&KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::ALT,
+        )));
+    }
+}
 
 pub async fn run_app<B: Backend>(
     terminal: &mut Terminal<B>,
@@ -97,7 +144,7 @@ where
         // GetConsoleMode per tick) and a no-op on other platforms.
         #[cfg(windows)]
         {
-            if last_windows_raw_check.elapsed() >= Duration::from_secs(1) {
+            if last_windows_raw_check.elapsed() >= WINDOWS_RAW_MODE_CHECK_INTERVAL {
                 last_windows_raw_check = Instant::now();
                 if !crossterm::terminal::is_raw_mode_enabled().unwrap_or(true) {
                     let _ = crossterm::terminal::enable_raw_mode();
@@ -463,6 +510,13 @@ where
                 INPUT_REDRAW_MIN.saturating_sub(last_draw_time.elapsed()),
             );
         }
+        #[cfg(windows)]
+        {
+            timeout_duration = timeout_duration.min(
+                WINDOWS_RAW_MODE_CHECK_INTERVAL
+                    .saturating_sub(last_windows_raw_check.elapsed()),
+            );
+        }
 
         tokio::select! {
                     res = backend_refresh_rx.recv() => {
@@ -575,10 +629,43 @@ where
                             needs_redraw = true;
                             match evt {
                         Event::Key(key) if key.kind == KeyEventKind::Press => {
-                            let is_copy_shortcut = key.code == KeyCode::Char('c')
-                                && key.modifiers.contains(KeyModifiers::CONTROL);
+                            let is_copy_shortcut = is_ctrl_c_key(&key);
                             if !is_copy_shortcut && app.selection_anchor.is_some() {
                                 app.clear_selection();
+                            }
+                            if is_copy_shortcut {
+                                if let Some(selected_input) = app.input_selection_text() {
+                                    if !selected_input.trim().is_empty() {
+                                        let _ = try_copy_to_clipboard(&selected_input);
+                                        continue;
+                                    }
+                                }
+                                // P12d — same full-range extraction as the
+                                // mouse-release copy path above.
+                                let full_range =
+                                    crate::tui::render::chat::selected_transcript_text(&app)
+                                        .filter(|t| !t.trim().is_empty());
+                                let chat_sel =
+                                    full_range.unwrap_or_else(|| app.selection_text.clone());
+                                if !chat_sel.trim().is_empty() {
+                                    let _ = try_copy_to_clipboard(&chat_sel);
+                                    app.pending_selection_copy = false;
+                                    app.clear_selection();
+                                    continue;
+                                }
+                                if app
+                                    .exit_prompt_until
+                                    .map_or(false, |t| Instant::now() < t)
+                                {
+                                    let last_session_id = app
+                                        .active_session()
+                                        .and_then(|s| s.session.as_ref())
+                                        .map(|s| s.id.clone());
+                                    return Ok(last_session_id);
+                                }
+                                app.exit_prompt_until =
+                                    Some(Instant::now() + Duration::from_secs(2));
+                                continue;
                             }
                             match (key.code, key.modifiers) {
                                 // Ctrl+D twice on the same row deletes a saved
@@ -599,35 +686,6 @@ where
                                         app.raise_session_delete_toast(kind, message);
                                     }
                                     continue;
-                                }
-                                (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
-                                    if let Some(selected_input) = app.input_selection_text() {
-                                        if !selected_input.trim().is_empty() {
-                                            let _ = try_copy_to_clipboard(&selected_input);
-                                            continue;
-                                        }
-                                    }
-                                    // P12d — same full-range extraction as the
-                                    // mouse-release copy path above.
-                                    let full_range =
-                                        crate::tui::render::chat::selected_transcript_text(&app)
-                                            .filter(|t| !t.trim().is_empty());
-                                    let chat_sel = full_range.unwrap_or_else(|| app.selection_text.clone());
-                                    if !chat_sel.trim().is_empty() {
-                                        let _ = try_copy_to_clipboard(&chat_sel);
-                                        app.pending_selection_copy = false;
-                                        app.clear_selection();
-                                        continue;
-                                    }
-                                    if app.exit_prompt_until.map_or(false, |t| Instant::now() < t) {
-                                        let last_session_id = app
-                                            .active_session()
-                                            .and_then(|s| s.session.as_ref())
-                                            .map(|s| s.id.clone());
-                                        return Ok(last_session_id); // second Ctrl+C within window → exit
-                                    }
-                                    // First Ctrl+C → open 2-second confirmation window
-                                    app.exit_prompt_until = Some(Instant::now() + Duration::from_secs(2));
                                 }
                                 (KeyCode::Char('x'), modifiers)
                                     if modifiers.contains(KeyModifiers::CONTROL) && app.modal.is_none() =>
