@@ -27,12 +27,15 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("clear", "c", "cmddesc-clear"),
     ("new", "n", "cmddesc-new"),
     ("sessions", "ls", "cmddesc-sessions"),
+    ("rename", "rn", "cmddesc-rename"),
     ("compact", "cmp", "cmddesc-compact"),
     ("mcp", "mcp", "cmddesc-mcp"),
     ("mode", "m", "cmddesc-mode"),
     ("model", "lm", "cmddesc-model"),
+    ("models", "mods", "cmddesc-models"),
     ("effort", "e", "cmddesc-effort"),
     ("provider", "p", "cmddesc-provider"),
+    ("search", "s", "cmddesc-search"),
     ("apiformat", "af", "cmddesc-apiformat"),
     ("server", "srv", "cmddesc-server"),
     ("login", "login", "cmddesc-login"),
@@ -41,7 +44,6 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("workspace", "ws", "cmddesc-workspace"),
     ("thinking", "t", "cmddesc-thinking"),
     ("attach", "att", "cmddesc-attach"),
-    ("paste", "clip", "cmddesc-paste"),
     ("revert", "rv", "cmddesc-revert"),
     ("ask", "a", "cmddesc-ask"),
     ("goal", "g", "cmddesc-goal"),
@@ -54,6 +56,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("maxoutput", "mo", "cmddesc-maxoutput"),
     ("skills", "sk", "cmddesc-skills"),
     ("theme", "th", "cmddesc-theme"),
+    ("lang", "language", "cmddesc-lang"),
     ("matrix", "mx", "cmddesc-matrix"),
     ("help", "h", "cmddesc-help"),
 ];
@@ -162,6 +165,12 @@ pub fn resolve_command_token(token: &str) -> Option<&'static str> {
     let command = &token[1..];
     if command.is_empty() {
         return None;
+    }
+
+    // `/?` is a third name for help. It gets no row of its own because a row
+    // carries exactly one alias, and help already spends it on `/h`.
+    if command == "?" {
+        return Some("help");
     }
 
     COMMANDS.iter().find_map(|(name, short, _)| {
@@ -815,6 +824,97 @@ pub fn redact_url_token(url: &str) -> String {
         mask_secret(&url[value_start..value_end]),
         &url[value_end..]
     )
+}
+
+/// `COMMANDS` is the only door into the dispatchers: on submit, the first token
+/// is looked up here, and anything that misses is sent to the model as plain
+/// text. So a command can be written, tested and wired into the queue and still
+/// be unreachable, because nobody added its row to the table — which is exactly
+/// what happened to `/models`, `/search`, `/rename` and `/lang`. The reverse
+/// also happened: `/paste` had a row, a menu entry and a queue rule, and no arm
+/// anywhere, so choosing it did nothing.
+///
+/// These two tests close both directions. They read the dispatcher sources at
+/// compile time, which is crude, but the alternative is asking Rust to
+/// enumerate its own match arms, and it can't.
+#[cfg(test)]
+mod command_wiring_tests {
+    use super::{resolve_command_token, COMMANDS};
+    use crate::tui::app_session_state::command_needs_async;
+
+    const SYNC_DISPATCHER: &str = include_str!("commands.rs");
+    const ASYNC_DISPATCHER: &str = include_str!("app_session_state.rs");
+
+    /// Every `"/word"` string literal in a source file. A match arm names the
+    /// command it handles exactly this way, and so do the queue-routing lists.
+    /// Paths like `"/v1/messages"` are excluded by the second `/`.
+    fn command_literals(source: &str) -> Vec<String> {
+        let mut found: Vec<String> = Vec::new();
+        for (start, _) in source.match_indices("\"/") {
+            let rest = &source[start + 1..];
+            let Some(end) = rest.find('"') else { continue };
+            let literal = &rest[..end];
+            let name = &literal[1..];
+            if !name.is_empty()
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c == '-' || c == '?')
+            {
+                found.push(literal.to_string());
+            }
+        }
+        found.sort();
+        found.dedup();
+        found
+    }
+
+    /// If the code names a command, a person must be able to type it.
+    #[test]
+    fn every_command_the_code_names_can_be_typed() {
+        let mut unreachable: Vec<String> = Vec::new();
+        for source in [SYNC_DISPATCHER, ASYNC_DISPATCHER] {
+            for literal in command_literals(source) {
+                if resolve_command_token(&literal).is_none() {
+                    unreachable.push(literal);
+                }
+            }
+        }
+        unreachable.sort();
+        unreachable.dedup();
+        assert!(
+            unreachable.is_empty(),
+            "these commands have code but no row in COMMANDS, so typing them \
+             sends the text to the model instead: {unreachable:?}"
+        );
+    }
+
+    /// And if the menu offers a command, something must happen when it is run.
+    #[test]
+    fn every_listed_command_reaches_a_dispatcher_arm() {
+        let mut orphaned: Vec<String> = Vec::new();
+        for (name, short, _) in COMMANDS {
+            for token in [format!("/{name}"), format!("/{short}")] {
+                let quoted = format!("\"{token}\"");
+                // An async-only command is absent from the sync dispatcher on
+                // purpose; `command_needs_async` is what routes it away.
+                let dispatcher = if command_needs_async(&token) {
+                    ASYNC_DISPATCHER
+                } else {
+                    SYNC_DISPATCHER
+                };
+                if !dispatcher.contains(&quoted) {
+                    orphaned.push(token);
+                }
+            }
+        }
+        orphaned.sort();
+        orphaned.dedup();
+        assert!(
+            orphaned.is_empty(),
+            "these commands are offered in the menu but no arm handles them, \
+             so running them does nothing: {orphaned:?}"
+        );
+    }
 }
 
 #[cfg(test)]

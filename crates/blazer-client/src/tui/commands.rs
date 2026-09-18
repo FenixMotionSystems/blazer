@@ -1257,7 +1257,21 @@ impl App {
                     self.push_system_message(m);
                 }
             },
-            _ => {}
+            // Reaching this means the router resolved the command — so it has a
+            // row in COMMANDS and the menu offered it — and then no arm ran it.
+            // `every_listed_command_reaches_a_dispatcher_arm` is what keeps that
+            // from shipping; this is what makes it visible if it ever does,
+            // instead of the command quietly doing nothing.
+            unhandled => {
+                tracing::warn!(
+                    target: "blazer::commands",
+                    command = unhandled,
+                    "resolved slash command with no handler"
+                );
+                self.push_system_message(format!(
+                    "{unhandled} is listed but has no handler — please report it."
+                ));
+            }
         }
         self.save_history();
     }

@@ -53,8 +53,6 @@ pub(super) fn slash_command_is_ui_only(command: &str) -> bool {
             | "/s"
             | "/attach"
             | "/att"
-            | "/paste"
-            | "/clip"
             | "/sessions"
             | "/ls"
             | "/help"
