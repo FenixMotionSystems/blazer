@@ -1,5 +1,7 @@
 use super::*;
-use crate::tui::modals::{HelpCategory, HelpEntry, HelpModal};
+use crate::tui::modals::HelpModal;
+#[cfg(test)]
+use crate::tui::modals::{HelpCategory, HelpEntry};
 use regex::RegexBuilder;
 
 impl App {

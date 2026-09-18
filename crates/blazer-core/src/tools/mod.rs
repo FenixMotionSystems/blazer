@@ -1289,13 +1289,25 @@ impl ToolExecutor {
                 let task = crate::tools::task_registry::global_registry()
                     .get(task_id)
                     .ok_or_else(|| anyhow::anyhow!("Task not found: {}", task_id))?;
-                if let Some(pid) = task.pid {
-                    #[cfg(unix)]
-                    unsafe {
-                        libc::kill(pid as i32, libc::SIGTERM);
+                #[cfg(unix)]
+                {
+                    if let Some(pid) = task.pid {
+                        unsafe {
+                            libc::kill(pid as i32, libc::SIGTERM);
+                        }
+                        crate::tools::task_registry::global_registry().update_status(
+                            task_id,
+                            crate::tools::task_registry::TaskStatus::Cancelled,
+                            Some(chrono::Utc::now()),
+                        );
+                        Ok(format!("Sent SIGTERM to PID {}.", pid))
+                    } else {
+                        Ok("Task has no PID (already completed or not started).".to_string())
                     }
-                    #[cfg(not(unix))]
-                    {
+                }
+                #[cfg(not(unix))]
+                {
+                    if let Some(pid) = task.pid {
                         return Ok(ToolExecutionResult {
                             success: false,
                             output: format!("Kill not supported on this platform (PID {}).", pid),
@@ -1303,13 +1315,6 @@ impl ToolExecutor {
                             metadata: ToolMetadata::default(),
                         });
                     }
-                    crate::tools::task_registry::global_registry().update_status(
-                        task_id,
-                        crate::tools::task_registry::TaskStatus::Cancelled,
-                        Some(chrono::Utc::now()),
-                    );
-                    Ok(format!("Sent SIGTERM to PID {}.", pid))
-                } else {
                     Ok("Task has no PID (already completed or not started).".to_string())
                 }
             }

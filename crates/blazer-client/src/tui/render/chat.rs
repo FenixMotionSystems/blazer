@@ -385,17 +385,6 @@ fn build_message_lines(
                 ));
             }
 
-            // Calculate exact char offset where "[diff]" starts (all spans except the last "  [diff]")
-            let diff_x_offset: u16 = if !is_read_only && skill_loaded.is_none() {
-                header_spans[..header_spans.len() - 1]
-                    .iter()
-                    .map(|s| display_width(s.content.as_ref()) as u16)
-                    .sum::<u16>()
-                    + 2 // the "  " before "[diff]"
-            } else {
-                0
-            };
-
             let tool_line = Line::from(header_spans);
 
             // All tool RESULTS are clickable to open the full modal. A note has

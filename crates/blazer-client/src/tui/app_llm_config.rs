@@ -649,7 +649,6 @@ mod tests {
 
     /// The api_format toggle is the only thing that picks the request shape;
     /// an Anthropic endpoint receiving the OpenAI shape cannot parse it.
-    #[test]
     /// The TUI's direct mode used to filter `api_format` down to
     /// openai|anthropic, so a config aimed at a /responses endpoint silently
     /// got Chat Completions and the request failed. The core has spoken the
