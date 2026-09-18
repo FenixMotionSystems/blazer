@@ -420,6 +420,10 @@ pub struct App {
     // the edge; this state fires continuously while it STAYS
     // there, which is what makes long selections feel natural).
     selection_autoscroll: Option<SelectionAutoscroll>,
+    /// Last wall-clock step of selection edge-scroll. Mouse Drag events can
+    /// arrive at wildly different rates across terminals, so they only select
+    /// a direction; this clock owns the actual, terminal-independent pace.
+    selection_autoscroll_last: Option<Instant>,
     input_selection_anchor: Option<usize>,
     mode_menu_selected: Option<usize>,
     // Last known available width of the input text area (set each render frame)
@@ -608,6 +612,7 @@ impl Default for App {
             pending_selection_copy: false,
             mouse_dragged: false,
             selection_autoscroll: None,
+            selection_autoscroll_last: None,
             input_selection_anchor: None,
             last_input_available_width: 0,
             tool_executor: Arc::new(blazer_core::ToolExecutor::new(30)),

@@ -1,6 +1,97 @@
 use super::*;
 
+const SELECTION_AUTOSCROLL_INTERVAL: Duration = Duration::from_millis(60);
+
 impl App {
+    /// Begin (or change) edge-scroll while extending a mouse selection. One
+    /// line is applied immediately for feedback; further movement is driven by
+    /// `tick_selection_autoscroll`, not by the terminal's Drag event rate.
+    pub(crate) fn begin_selection_autoscroll(&mut self, direction: SelectionAutoscroll) {
+        self.begin_selection_autoscroll_at(direction, Instant::now());
+    }
+
+    fn begin_selection_autoscroll_at(&mut self, direction: SelectionAutoscroll, now: Instant) {
+        if self.selection_autoscroll == Some(direction) {
+            return;
+        }
+        self.selection_autoscroll = Some(direction);
+        self.selection_autoscroll_last = Some(now);
+        self.selection_autoscroll_step(direction, 1);
+    }
+
+    pub(crate) fn stop_selection_autoscroll(&mut self) {
+        self.selection_autoscroll = None;
+        self.selection_autoscroll_last = None;
+    }
+
+    /// Advance edge-scroll on a wall-clock cadence. Returns whether the view
+    /// changed and therefore needs a frame. Catch-up is capped so a suspended
+    /// terminal resumes smoothly instead of jumping through the transcript.
+    pub(crate) fn tick_selection_autoscroll(&mut self) -> bool {
+        self.tick_selection_autoscroll_at(Instant::now())
+    }
+
+    fn tick_selection_autoscroll_at(&mut self, now: Instant) -> bool {
+        let Some(direction) = self.selection_autoscroll else {
+            return false;
+        };
+        let Some(last) = self.selection_autoscroll_last else {
+            self.selection_autoscroll_last = Some(now);
+            return false;
+        };
+        let elapsed = now.saturating_duration_since(last);
+        let steps =
+            (elapsed.as_millis() / SELECTION_AUTOSCROLL_INTERVAL.as_millis()).min(3) as usize;
+        if steps == 0 {
+            return false;
+        }
+        self.selection_autoscroll_last =
+            Some(last + SELECTION_AUTOSCROLL_INTERVAL * u32::try_from(steps).unwrap_or(3));
+        self.selection_autoscroll_step(direction, steps)
+    }
+
+    fn selection_autoscroll_step(&mut self, direction: SelectionAutoscroll, lines: usize) -> bool {
+        let Some(area) = self.selectable_chat_area else {
+            self.stop_selection_autoscroll();
+            return false;
+        };
+        let max_scroll = self
+            .active_session()
+            .map_or(0, |session| session.last_max_scroll)
+            .max(self.scroll_area.map_or(0, |scroll| scroll.max_scroll));
+        let current = self.resolved_scroll_offset().min(max_scroll);
+        let next = match direction {
+            SelectionAutoscroll::Up => current.saturating_sub(lines.max(1)),
+            SelectionAutoscroll::Down => current.saturating_add(lines.max(1)).min(max_scroll),
+        };
+        if next == current {
+            return false;
+        }
+
+        self.cancel_smooth_scroll();
+        if let Some(session) = self.active_session_mut() {
+            session.scroll_offset = next;
+        }
+
+        // Keep extending the content-space endpoint even though no new mouse
+        // event arrives while the pointer is held still at the edge.
+        let (mouse_col, _) = self.hover_pos.unwrap_or((area.x, area.y));
+        let col = mouse_col
+            .clamp(area.x, area.x + area.width.saturating_sub(1))
+            .saturating_sub(area.x);
+        let viewport_row = match direction {
+            SelectionAutoscroll::Up => 0,
+            SelectionAutoscroll::Down => area.height.saturating_sub(1) as usize,
+        };
+        self.selection_focus = Some(SelectionPoint {
+            session_id: self.active_session_id.clone().unwrap_or_default(),
+            content_line: next.saturating_add(viewport_row),
+            col,
+        });
+        self.mouse_dragged = true;
+        true
+    }
+
     /// Resolved scroll offset of the active session: the `usize::MAX`
     /// pinned-at-bottom sentinel maps to the last frame's `max_scroll`.
     /// The render resolves the pin LOCALLY (`final_scroll`, chat.rs) and
@@ -424,6 +515,70 @@ mod wheel_under_cursor_tests {
             original_active,
             "active session's scroll must not change when wheel hits a swarm panel"
         );
+    }
+}
+
+#[cfg(test)]
+mod selection_edge_scroll_tests {
+    use super::*;
+    use ratatui::layout::Rect;
+
+    fn selecting_app() -> App {
+        let mut app = App::default();
+        app.scroll_area = Some(ScrollArea {
+            area: Rect::new(0, 0, 80, 12),
+            total_lines: 200,
+            visible_height: 10,
+            max_scroll: 190,
+        });
+        app.selectable_chat_area = Some(Rect::new(0, 1, 79, 10));
+        app.hover_pos = Some((7, 10));
+        let session_id = app.active_session_id.clone().unwrap();
+        app.selection_anchor = Some(SelectionPoint {
+            session_id: session_id.clone(),
+            content_line: 50,
+            col: 2,
+        });
+        app.selection_focus = app.selection_anchor.clone();
+        let session = app.active_session_mut().unwrap();
+        session.scroll_offset = 50;
+        session.last_max_scroll = 190;
+        app
+    }
+
+    #[test]
+    fn holding_selection_at_edge_scrolls_on_time_not_drag_events() {
+        let mut app = selecting_app();
+        let now = Instant::now();
+
+        app.begin_selection_autoscroll_at(SelectionAutoscroll::Down, now);
+        assert_eq!(app.active_session().unwrap().scroll_offset, 51);
+        assert_eq!(app.selection_focus.as_ref().unwrap().content_line, 60);
+
+        // Repeated Drag notifications must not accelerate the scroll.
+        for _ in 0..20 {
+            app.begin_selection_autoscroll_at(SelectionAutoscroll::Down, now);
+        }
+        assert_eq!(app.active_session().unwrap().scroll_offset, 51);
+
+        assert!(!app.tick_selection_autoscroll_at(
+            now + SELECTION_AUTOSCROLL_INTERVAL - Duration::from_millis(1)
+        ));
+        assert!(app.tick_selection_autoscroll_at(now + SELECTION_AUTOSCROLL_INTERVAL));
+        assert_eq!(app.active_session().unwrap().scroll_offset, 52);
+        assert_eq!(app.selection_focus.as_ref().unwrap().content_line, 61);
+    }
+
+    #[test]
+    fn releasing_selection_stops_the_animation_source() {
+        let mut app = selecting_app();
+        app.begin_selection_autoscroll_at(SelectionAutoscroll::Up, Instant::now());
+        assert!(app.wants_animation_frame());
+
+        app.stop_selection_autoscroll();
+
+        assert!(app.selection_autoscroll.is_none());
+        assert!(app.selection_autoscroll_last.is_none());
     }
 }
 

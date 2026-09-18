@@ -282,6 +282,9 @@ where
         // time-based: while any source is active we redraw at ~25 fps; with
         // nothing animated we keep the power-saving idle pacing below.
         app.tick_smooth_scroll();
+        if app.tick_selection_autoscroll() {
+            needs_redraw = true;
+        }
         let wants_anim = app.wants_animation_frame();
 
         // Streaming: throttle to 100ms to avoid flicker on fast token streams.
@@ -2249,6 +2252,7 @@ where
                                 }
                             }
                             MouseEventKind::Drag(crossterm::event::MouseButton::Left) => {
+                                app.hover_pos = Some((mouse.column, mouse.row));
                                 // P7c — scrollbar thumb drag wins over
                                 // text selection: when the user grabs
                                 // the thumb we route every Drag event
@@ -2297,19 +2301,17 @@ where
                                         // Edge-scroll: if dragging near top/bottom of chat area, scroll
                                         const EDGE_ROWS: u16 = 3;
                                         if mouse.row <= area.y + EDGE_ROWS {
-                                            app.scroll_up_by(1);
-                                            app.selection_autoscroll = Some(
+                                            app.begin_selection_autoscroll(
                                                 crate::tui::models::SelectionAutoscroll::Up,
                                             );
                                         } else if mouse.row
                                             >= area.y + area.height.saturating_sub(EDGE_ROWS + 1)
                                         {
-                                            app.scroll_down_by(1);
-                                            app.selection_autoscroll = Some(
+                                            app.begin_selection_autoscroll(
                                                 crate::tui::models::SelectionAutoscroll::Down,
                                             );
                                         } else {
-                                            app.selection_autoscroll = None;
+                                            app.stop_selection_autoscroll();
                                         }
                                     }
                                 }
@@ -2359,7 +2361,7 @@ where
                                     } else {
                                         app.clear_selection();
                                     }
-                                    app.selection_autoscroll = None;
+                                    app.stop_selection_autoscroll();
                                 } else {
                                     app.clear_selection();
                                     app.handle_click(mouse.column, mouse.row);
