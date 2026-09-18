@@ -365,6 +365,9 @@ pub struct App {
     // @ mentions popup
     mention_popup_selected: Option<usize>,
     file_index: Vec<String>,
+    /// The folder `file_index` was walked from. Its paths are relative to this,
+    /// and it is what tells a cached index apart from a stale one.
+    file_index_root: Option<String>,
 
     // WebSocket command sender for server mode (used to forward approvals/rejections)
     server_ws_tx: Option<tokio::sync::mpsc::UnboundedSender<WsMessage>>,
@@ -588,6 +591,7 @@ impl Default for App {
             command_menu_selected: None,
             mention_popup_selected: None,
             file_index: vec![],
+            file_index_root: None,
             server_ws_tx: None,
             exit_prompt_until: None,
             command_queue: CommandQueue::new(),

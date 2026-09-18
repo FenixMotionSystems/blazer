@@ -18,12 +18,14 @@ impl App {
             .collect()
     }
 
-    /// Build file index by walking the session's project dir (cached after first call).
+    /// Build the file index by walking the session's project dir.
     /// Falls back to "." when no project dir is known.
+    ///
+    /// Cached **per root**, not once and forever: the index is App-global while
+    /// the root comes from the active session, so a cache keyed on "is it
+    /// empty?" served the first project's files to every session opened after
+    /// it.
     pub(super) fn build_file_index(&mut self) {
-        if !self.file_index.is_empty() {
-            return;
-        }
         use walkdir::WalkDir;
         // Walk the active session's project dir, NOT the process CWD: launching
         // the TUI from a parent folder (e.g. ~/proyectos) would otherwise index
@@ -34,11 +36,21 @@ impl App {
             .and_then(|entry| entry.project_dir.clone())
             .filter(|p| !p.trim().is_empty() && p != ".")
             .unwrap_or_else(|| ".".to_string());
+        if self.file_index_root.as_deref() == Some(root.as_str()) {
+            return;
+        }
         let mut files: Vec<String> = Vec::new();
         for entry in WalkDir::new(&root)
             .follow_links(false)
             .into_iter()
             .filter_entry(|e| {
+                // Depth 0 is the root itself. Judging it by the same rules
+                // prunes the entire walk when the project lives in a hidden
+                // folder — a dotfiles repo, anything under `~/.local/share` —
+                // and `@` then offers nothing at all, with no hint why.
+                if e.depth() == 0 {
+                    return true;
+                }
                 let name = e.file_name().to_string_lossy();
                 !name.starts_with('.')
                     && name != "target"
@@ -60,6 +72,7 @@ impl App {
         }
         files.sort();
         self.file_index = files;
+        self.file_index_root = Some(root);
     }
 
     /// Text after the last '@' up to cursor (the mention filter)
@@ -106,15 +119,8 @@ impl App {
                         s.input_cursor = at_pos;
                     }
                 }
-                let abs_path = if std::path::Path::new(&file_path).is_absolute() {
-                    file_path.clone()
-                } else {
-                    std::env::current_dir()
-                        .ok()
-                        .map(|d| d.join(&file_path).to_string_lossy().into_owned())
-                        .unwrap_or(file_path.clone())
-                };
-                self.attach_image_at_cursor(abs_path);
+                let root = self.file_index_root.clone().unwrap_or_else(|| ".".to_string());
+                self.attach_image_at_cursor(mention_absolute_path(&root, &file_path));
             } else {
                 if let Some(s) = self.active_session_mut() {
                     let before = &s.input[..s.input_cursor];
@@ -131,5 +137,126 @@ impl App {
                 }
             }
         }
+    }
+}
+
+/// Where a `@` hit actually lives on disk.
+///
+/// The index stores paths relative to the folder it was walked from, which is
+/// the session's project dir — **not** the process's working directory, which
+/// is wherever the TUI happened to be launched from. Resolving against the
+/// latter is how `@photo.png` ended up attaching a path that doesn't exist.
+pub(super) fn mention_absolute_path(root: &str, hit: &str) -> String {
+    let hit_path = std::path::Path::new(hit);
+    if hit_path.is_absolute() {
+        return hit.to_string();
+    }
+    let root_path = std::path::Path::new(root);
+    let base = if root_path.is_absolute() {
+        root_path.to_path_buf()
+    } else if root == "." {
+        std::env::current_dir().unwrap_or_default()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(root_path)
+    };
+    base.join(hit_path).to_string_lossy().into_owned()
+}
+
+#[cfg(test)]
+mod mention_index_tests {
+    use super::*;
+    use blazer_core::SessionIndexEntry;
+
+    fn session_entry(project_dir: &str) -> SessionIndexEntry {
+        SessionIndexEntry {
+            id: "s".to_string(),
+            title: None,
+            preview: None,
+            project_dir: Some(project_dir.to_string()),
+            agent_slug: None,
+            parent_session_id: None,
+            created_at: String::new(),
+            last_updated: String::new(),
+        }
+    }
+
+    /// The index is App-global but is walked from the *active* session's
+    /// project dir and was cached forever, so opening a second session on
+    /// another project offered the first project's files — and nothing new
+    /// ever appeared until the TUI was restarted.
+    #[test]
+    fn the_index_follows_the_session_you_are_in() {
+        let first = tempfile::tempdir().expect("tempdir");
+        let second = tempfile::tempdir().expect("tempdir");
+        std::fs::write(first.path().join("only-in-first.txt"), "x").expect("write");
+        std::fs::write(second.path().join("only-in-second.txt"), "x").expect("write");
+
+        let mut app = App::default();
+        let first_dir = first.path().display().to_string();
+        if let Some(s) = app.active_session_mut() {
+            s.session = Some(session_entry(&first_dir));
+        }
+        app.build_file_index();
+        assert!(
+            app.file_index.iter().any(|f| f == "only-in-first.txt"),
+            "{:?}",
+            app.file_index
+        );
+
+        let second_dir = second.path().display().to_string();
+        if let Some(s) = app.active_session_mut() {
+            s.session = Some(session_entry(&second_dir));
+        }
+        app.build_file_index();
+        assert!(
+            app.file_index.iter().any(|f| f == "only-in-second.txt"),
+            "the index kept the previous project's files: {:?}",
+            app.file_index
+        );
+        assert!(
+            !app.file_index.iter().any(|f| f == "only-in-first.txt"),
+            "{:?}",
+            app.file_index
+        );
+    }
+
+    /// Walking the same folder twice in a row must not re-walk it: that is the
+    /// whole point of the cache, and the walk blocks the keystroke.
+    #[test]
+    fn staying_in_the_same_project_does_not_re_walk_it() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("first.txt"), "x").expect("write");
+
+        let mut app = App::default();
+        let root = dir.path().display().to_string();
+        if let Some(s) = app.active_session_mut() {
+            s.session = Some(session_entry(&root));
+        }
+        app.build_file_index();
+        std::fs::write(dir.path().join("second.txt"), "x").expect("write");
+        app.build_file_index();
+
+        assert_eq!(
+            app.file_index.len(),
+            1,
+            "the cache was skipped and the folder was walked again: {:?}",
+            app.file_index
+        );
+    }
+
+    #[test]
+    fn a_hit_resolves_against_the_folder_it_was_indexed_from() {
+        assert_eq!(
+            mention_absolute_path("/home/j/proyectos/blazer", "assets/logo.png"),
+            "/home/j/proyectos/blazer/assets/logo.png"
+        );
+    }
+
+    #[test]
+    fn an_absolute_hit_is_left_alone() {
+        assert_eq!(
+            mention_absolute_path("/home/j/proyectos/blazer", "/tmp/shot.png"),
+            "/tmp/shot.png"
+        );
     }
 }
