@@ -719,6 +719,19 @@ impl App {
             .and_then(|id| self.sessions.get_mut(id))
     }
 
+    /// Window/tab title. `/rename` already owns the durable manual session
+    /// title, so the terminal follows that same source of truth rather than
+    /// introducing a second setting that could drift from the top bar.
+    pub(crate) fn terminal_title(&self) -> String {
+        self.active_session()
+            .and_then(|state| state.session.as_ref())
+            .and_then(|session| session.title.as_deref())
+            .map(str::trim)
+            .filter(|title| !title.is_empty() && *title != "Blazer Session")
+            .map(str::to_string)
+            .unwrap_or_else(|| "Blazer".to_string())
+    }
+
     pub(crate) fn new_session(&mut self) {
         let id = uuid::Uuid::new_v4().to_string();
         let mut state = session_state::TuiSessionState::new(id.clone());

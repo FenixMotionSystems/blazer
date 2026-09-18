@@ -100,6 +100,7 @@ where
     let start_time = Instant::now();
     let mut last_draw_time = Instant::now();
     let mut last_modal_was_image_preview = false;
+    let mut last_terminal_title: Option<String> = None;
     // Persists across iterations: set by events/state changes, cleared after draw.
     let mut needs_redraw = true; // draw on first frame
     // Hover moved the highlight and nothing else did.
@@ -383,6 +384,11 @@ where
                 terminal.clear()?;
             }
             terminal.draw(|f| render::ui(f, &mut app))?;
+            let terminal_title = app.terminal_title();
+            if last_terminal_title.as_deref() != Some(terminal_title.as_str()) {
+                let _ = crate::tui::platform::set_terminal_title(&terminal_title);
+                last_terminal_title = Some(terminal_title);
+            }
             last_draw_time = Instant::now();
             needs_redraw = false;
             hover_dirty = false;

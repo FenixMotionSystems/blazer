@@ -1,5 +1,26 @@
 use std::process::{Command, Stdio};
 
+fn clean_terminal_title(title: &str) -> String {
+    let clean: String = title
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(120)
+        .collect();
+    if clean.trim().is_empty() {
+        "Blazer".to_string()
+    } else {
+        clean
+    }
+}
+
+/// Set the host terminal/tab title through the portable OSC command emitted by
+/// crossterm. Session names are user-controlled, so control characters are
+/// stripped before they reach the terminal.
+pub fn set_terminal_title(title: &str) -> bool {
+    let title = clean_terminal_title(title);
+    crossterm::execute!(std::io::stdout(), crossterm::terminal::SetTitle(title)).is_ok()
+}
+
 /// Open a URL or file with the operating system's default application.
 ///
 /// Windows has no `start.exe`: `start` is a `cmd.exe` builtin, so trying to
@@ -40,4 +61,15 @@ pub fn open_external(target: &str) -> bool {
         .stderr(Stdio::null())
         .spawn()
         .is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clean_terminal_title;
+
+    #[test]
+    fn terminal_titles_cannot_inject_escape_sequences() {
+        assert_eq!(clean_terminal_title("Build\u{1b}]0;owned\u{7}"), "Build]0;owned");
+        assert_eq!(clean_terminal_title("\r\n\t"), "Blazer");
+    }
 }
