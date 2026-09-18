@@ -612,6 +612,7 @@ impl AgentBuilder {
                 | SessionEntry::SessionStart { .. }
                 | SessionEntry::SessionMeta { .. }
                 | SessionEntry::Migration { .. }
+                | SessionEntry::LlmCallUsage { .. }
                 | SessionEntry::CompactionLink { .. } => {}
             }
         }

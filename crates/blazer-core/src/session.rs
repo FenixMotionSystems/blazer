@@ -86,6 +86,15 @@ pub enum SessionEntry {
         #[serde(default)]
         kind: Option<String>,
     },
+    /// Provider-reported usage for one completed LLM call. Kept separate from
+    /// Assistant because older builds stored turn-cumulative values there;
+    /// this explicit entry is safe to restore as the latest real context after
+    /// a process restart.
+    LlmCallUsage {
+        input_tokens: u64,
+        output_tokens: u64,
+        ts: String,
+    },
     ToolCall {
         name: String,
         args: Value,
@@ -1640,7 +1649,21 @@ pub fn load_session_latest_token_usage(
     if !path.exists() {
         return Ok(SessionLatestTokenUsage::default());
     }
-    Ok(latest_assistant_token_usage(&load_entries_from_path(&path)?))
+    let entries = load_entries_from_path(&path)?;
+    for entry in entries.iter().rev() {
+        if let SessionEntry::LlmCallUsage {
+            input_tokens,
+            output_tokens,
+            ..
+        } = entry
+        {
+            return Ok(SessionLatestTokenUsage {
+                input: Some(*input_tokens),
+                output: Some(*output_tokens),
+            });
+        }
+    }
+    Ok(SessionLatestTokenUsage::default())
 }
 
 #[cfg(test)]
@@ -1688,15 +1711,10 @@ mod token_usage_tests {
         let session_id = "resume-usage";
         let mut store = SessionStore::new_in_dir(dir.path(), session_id).unwrap();
         store
-            .append(&SessionEntry::Assistant {
-                content: "tool call".into(),
-                thinking: None,
+            .append(&SessionEntry::LlmCallUsage {
                 ts: "2026-09-17T00:00:00Z".into(),
-                input_tokens: Some(38_336),
-                output_tokens: Some(114),
-                model: Some("muse-spark".into()),
-                provider: Some("opencode".into()),
-                kind: None,
+                input_tokens: 38_336,
+                output_tokens: 114,
             })
             .unwrap();
 
@@ -2291,7 +2309,9 @@ fn protocol_session_from_entries(
                     timestamp: updated_at,
                 });
             }
-            SessionEntry::Compaction { .. } | SessionEntry::CompactionLink { .. } => {}
+            SessionEntry::Compaction { .. }
+            | SessionEntry::CompactionLink { .. }
+            | SessionEntry::LlmCallUsage { .. } => {}
         }
     }
 
