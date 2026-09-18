@@ -182,16 +182,12 @@ impl App {
 
                 // Top button (▲)
                 if relative_y == 0 {
-                    if let Some(s) = self.active_session_mut() {
-                        s.scroll_offset = s.scroll_offset.saturating_sub(3);
-                    }
+                    self.scrollbar_arrow_step(SelectionAutoscroll::Up, 3);
                     return;
                 }
                 // Bottom button (▼)
                 if relative_y == area.height - 1 {
-                    if let Some(s) = self.active_session_mut() {
-                        s.scroll_offset = (s.scroll_offset + 3).min(scroll_area.max_scroll);
-                    }
+                    self.scrollbar_arrow_step(SelectionAutoscroll::Down, 3);
                     return;
                 }
                 // Click on track - jump to position

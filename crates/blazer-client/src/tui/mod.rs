@@ -338,6 +338,10 @@ pub struct App {
     // handler maps the cursor's row to a `scroll_offset` directly
     // (bypassing the in-flight smooth-scroll animation).
     scrollbar_drag: Option<isize>,
+    /// Direction held on a scrollbar arrow. Mouse-down performs one step;
+    /// these fields schedule repeat independently of terminal event rate.
+    scrollbar_arrow_repeat: Option<SelectionAutoscroll>,
+    scrollbar_arrow_repeat_next: Option<Instant>,
     // P7d — rects of every live swarm panel as last rendered. The wheel
     // arm uses this list to decide whether a scroll event landed over
     // a sub-agent panel and should scroll THAT session (not the active
@@ -582,6 +586,8 @@ impl Default for App {
             selectable_chat_area: None,
             hover_pos: None,
             scrollbar_drag: None,
+            scrollbar_arrow_repeat: None,
+            scrollbar_arrow_repeat_next: None,
             swarm_panel_rects: vec![],
             full_repaint_requested: false,
             scroll_area: None,

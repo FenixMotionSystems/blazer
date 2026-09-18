@@ -285,6 +285,9 @@ where
         if app.tick_selection_autoscroll() {
             needs_redraw = true;
         }
+        if app.tick_scrollbar_arrow_repeat() {
+            needs_redraw = true;
+        }
         let wants_anim = app.wants_animation_frame();
 
         // Streaming: throttle to 100ms to avoid flicker on fast token streams.
@@ -2201,6 +2204,9 @@ where
                             MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
                                 if app.modal.is_none() {
                                     app.mouse_dragged = false;
+                                    if app.begin_scrollbar_arrow_repeat(mouse.column, mouse.row) {
+                                        continue;
+                                    }
                                     if app.begin_scrollbar_drag(mouse.column, mouse.row) {
                                         app.drag_scrollbar_to(mouse.row);
                                         continue;
@@ -2350,6 +2356,10 @@ where
                                 }
                             }
                             MouseEventKind::Up(crossterm::event::MouseButton::Left) => {
+                                if app.stop_scrollbar_arrow_repeat() {
+                                    app.mouse_dragged = false;
+                                    continue;
+                                }
                                 // P7c — releasing the scrollbar thumb
                                 // ends the drag; don't fall through to
                                 // the click handler (which would
