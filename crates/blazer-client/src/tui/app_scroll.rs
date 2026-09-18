@@ -367,6 +367,46 @@ impl App {
         self.smooth_scroll_lines(delta);
     }
 
+    /// Start a scrollbar drag on mouse-down, while the pointer is actually on
+    /// the thumb. Historically this was reached through `handle_click`, which
+    /// only runs on mouse-up; the drag therefore began after the button had
+    /// already been released and could never update live.
+    pub(crate) fn begin_scrollbar_drag(&mut self, col: u16, row: u16) -> bool {
+        let Some((scrollbar_x, thumb_top, thumb_height)) = self.scrollbar_thumb_geometry() else {
+            return false;
+        };
+        if col != scrollbar_x
+            || row < thumb_top
+            || row >= thumb_top.saturating_add(thumb_height)
+        {
+            return false;
+        }
+        self.cancel_smooth_scroll();
+        self.stop_selection_autoscroll();
+        self.scrollbar_drag = Some((row - thumb_top) as isize);
+        true
+    }
+
+    fn scrollbar_thumb_geometry(&self) -> Option<(u16, u16, u16)> {
+        let area = self.scroll_area?;
+        let track_height = area.area.height.saturating_sub(2) as usize;
+        if track_height == 0 || area.max_scroll == 0 {
+            return None;
+        }
+        let thumb_height = ((track_height * area.visible_height.max(1))
+            / area.total_lines.max(1))
+        .max(1)
+        .min(track_height);
+        let usable = track_height.saturating_sub(thumb_height);
+        let scroll = self.resolved_scroll_offset().min(area.max_scroll);
+        let thumb_pos = usable * scroll / area.max_scroll;
+        Some((
+            area.area.x + area.area.width.saturating_sub(1),
+            area.area.y + 1 + thumb_pos as u16,
+            thumb_height as u16,
+        ))
+    }
+
     /// P7c — map a cursor row to `scroll_offset` while a scrollbar
     /// thumb drag is in flight. The `ScrollArea` already knows the
     /// track height, the visible height and the total content height
@@ -395,7 +435,9 @@ impl App {
         }
         // row is the absolute screen row; the track starts at
         // area.area.y + 1 (below the ▲ button).
-        let rel = (row as isize - area.area.y as isize - 1).clamp(0, usable as isize) as usize;
+        let grab_offset = self.scrollbar_drag.unwrap_or(0);
+        let rel = (row as isize - area.area.y as isize - 1 - grab_offset)
+            .clamp(0, usable as isize) as usize;
         let new_scroll = (rel * max_scroll) / usable;
         if let Some(s) = self.active_session_mut() {
             s.scroll_offset = new_scroll.min(max_scroll);
@@ -579,6 +621,51 @@ mod selection_edge_scroll_tests {
 
         assert!(app.selection_autoscroll.is_none());
         assert!(app.selection_autoscroll_last.is_none());
+    }
+}
+
+#[cfg(test)]
+mod live_scrollbar_drag_tests {
+    use super::*;
+    use ratatui::layout::Rect;
+
+    fn draggable_app() -> App {
+        let mut app = App::default();
+        app.scroll_area = Some(ScrollArea {
+            area: Rect::new(0, 0, 80, 12),
+            total_lines: 100,
+            visible_height: 40,
+            max_scroll: 60,
+        });
+        let session = app.active_session_mut().unwrap();
+        session.scroll_offset = 30;
+        session.last_max_scroll = 60;
+        app
+    }
+
+    #[test]
+    fn mouse_down_on_thumb_starts_drag_and_keeps_grab_offset() {
+        let mut app = draggable_app();
+        // track=10, thumb=4, usable=6, scroll=30/60 => thumb top row 4.
+        // Grab its third cell so a live drag must preserve offset 2.
+        assert!(app.begin_scrollbar_drag(79, 6));
+        assert_eq!(app.scrollbar_drag, Some(2));
+
+        app.drag_scrollbar_to(7);
+
+        assert_eq!(
+            app.active_session().unwrap().scroll_offset,
+            40,
+            "moving the grabbed point down one row moves thumb top from 3 to 4"
+        );
+    }
+
+    #[test]
+    fn mouse_down_outside_thumb_does_not_start_drag() {
+        let mut app = draggable_app();
+        assert!(!app.begin_scrollbar_drag(78, 6));
+        assert!(!app.begin_scrollbar_drag(79, 2));
+        assert!(app.scrollbar_drag.is_none());
     }
 }
 

@@ -2201,6 +2201,10 @@ where
                             MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
                                 if app.modal.is_none() {
                                     app.mouse_dragged = false;
+                                    if app.begin_scrollbar_drag(mouse.column, mouse.row) {
+                                        app.drag_scrollbar_to(mouse.row);
+                                        continue;
+                                    }
                                     if app.selectable_chat_area.map_or(false, |area| {
                                         mouse.column >= area.x
                                             && mouse.column < area.x + area.width

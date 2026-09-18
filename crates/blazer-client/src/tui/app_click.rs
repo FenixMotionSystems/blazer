@@ -254,13 +254,9 @@ impl App {
                         }
                     }
                     ClickAction::StartScrollbarDrag(_offset) => {
-                        // P7c — start dragging the scrollbar thumb. The
-                        // drag arm in run_loop.rs maps cursor Y to
-                        // scroll_offset while this flag is set; the Up
-                        // arm clears it. Cancels any in-flight smooth
-                        // scroll so the drag wins.
-                        self.scrollbar_drag = Some(0);
-                        self.scroll_anim = None;
+                        // Dragging starts on MouseDown in the run loop. A
+                        // click is dispatched on MouseUp, which is too late to
+                        // begin a drag; keep this action inert as a safety net.
                         return;
                     }
                     ClickAction::BrandBadge => {
