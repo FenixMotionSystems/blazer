@@ -138,16 +138,9 @@ mod git_args_tests {
 
     #[test]
     fn duplicated_clone_subcommand_is_removed_but_single_pathspec_is_not() {
-        let mut clone = vec![
-            "clone".into(),
-            "https://example/repo".into(),
-            "dst".into(),
-        ];
+        let mut clone = vec!["clone".into(), "https://example/repo".into(), "dst".into()];
         normalize_git_args("clone", &mut clone);
-        assert_eq!(
-            clone,
-            ["https://example/repo", "dst"]
-        );
+        assert_eq!(clone, ["https://example/repo", "dst"]);
         let mut branch = vec!["branch".into()];
         normalize_git_args("branch", &mut branch);
         assert_eq!(branch, ["branch"]);
@@ -196,27 +189,11 @@ pub async fn execute_bash_with_log_and_notify(
         .await;
     }
 
-    let log_path_str = log_path.to_string_lossy();
-    let shell_cmd = match ShellKind::detect() {
-        ShellKind::Bash => {
-            format!(
-                "( {} ) > {} 2>&1; echo \"[exit $?]\" >> {}",
-                args.command,
-                shell_escape(&log_path_str),
-                shell_escape(&log_path_str)
-            )
-        }
-        ShellKind::Pwsh | ShellKind::PowerShell => {
-            format!(
-                "pwsh -NoProfile -NonInteractive -Command \"{}\" 2>&1 | Out-File -FilePath '{}' -Encoding utf8",
-                args.command.replace('"', "\\\""),
-                log_path_str
-            )
-        }
-        ShellKind::Cmd => {
-            format!("cmd /C {} > {} 2>&1", args.command, log_path_str)
-        }
-    };
+    // spawn_shell_child already chooses the platform shell and owns both log
+    // file descriptors. Wrapping another shell/redirection here opened the
+    // same file a second time; on Windows Out-File then failed with "file is
+    // being used by another process" before the user's command could run.
+    let shell_cmd = args.command.clone();
 
     // Spawn the child and wait with a timeout. On timeout, kill the child
     // explicitly so it doesn't become an orphan process, and remember that it
@@ -326,19 +303,15 @@ pub async fn execute_bash_with_log_and_notify(
     }
 }
 
-fn shell_escape(s: &str) -> String {
-    format!("'{}'", s.replace('\'', "'\\''"))
-}
-
 /// Spawns a shell child process for the given command string without waiting.
 /// Returns the `Child` handle so the caller can wait on it (and kill it if needed).
 ///
-/// `log_path` receives the SHELL'S OWN stdio, which is not the same thing as
-/// the command's output. Callers wrap the model's command as
-/// `( cmd ) > log 2>&1`, but that redirection only exists once bash has parsed
-/// the line. A syntax error or a heredoc warning is emitted *during* parsing,
-/// on the shell's own stderr — which tokio inherits by default. Two things
-/// followed from that (both seen live 2026-09-12):
+/// `log_path` receives the shell's own stdio, including the command's output.
+/// This is deliberately configured on the child process rather than by
+/// wrapping the model's command in shell-level redirection. A syntax error or
+/// heredoc warning is emitted while the shell parses the line, before an
+/// in-command redirection could take effect. Two things followed from the old
+/// arrangement (both seen live 2026-09-12):
 ///
 /// * the text was painted straight onto the terminal, over the TUI, tearing
 ///   the swarm grid apart without killing a single agent, and
@@ -415,28 +388,10 @@ async fn spawn_background_task(
     cwd: Option<&std::path::Path>,
 ) -> anyhow::Result<String> {
     let task_id = uuid::Uuid::new_v4().to_string();
-    let log_path_str = log_path.to_string_lossy().to_string();
-
-    // Build the shell command that redirects output to log and appends exit code.
-    // Each shell has its own redirection syntax; use spawn_shell_child to dispatch.
-    let shell_cmd = match ShellKind::detect() {
-        ShellKind::Bash => format!(
-            "( {} ) > {} 2>&1; echo \"[exit $?]\" >> {}",
-            command,
-            shell_escape(&log_path_str),
-            shell_escape(&log_path_str)
-        ),
-        ShellKind::Pwsh | ShellKind::PowerShell => format!(
-            "& {{ {} }} 2>&1 | Out-File -FilePath '{}' -Encoding utf8 -Append; Add-Content '{}' \"[exit $LastExitCode]\"",
-            command.replace('\'', "''"),
-            log_path_str,
-            log_path_str
-        ),
-        ShellKind::Cmd => format!(
-            "{} >> {} 2>&1",
-            command, log_path_str
-        ),
-    };
+    // The child owns stdout/stderr redirection in spawn_shell_child. Its exit
+    // status is recorded in the task registry, so no shell-level redirection
+    // or Add-Content trailer is needed here either.
+    let shell_cmd = command.to_string();
     let mut child = spawn_shell_child(&shell_cmd, cwd, &log_path)?;
 
     let pid = child.id();
@@ -849,13 +804,31 @@ mod tests {
             result.contains("test_output_42") || result.contains("log"),
             "result: {result}"
         );
+        assert!(
+            !result.contains("being used by another process"),
+            "the child and a nested Out-File must not race for the log: {result}"
+        );
     }
 
     #[tokio::test]
     async fn execute_with_log_read_after_filters() {
+        let (command, read_after) = match ShellKind::detect() {
+            ShellKind::Bash => (
+                "printf 'line1\\nERROR line2\\nline3\\n'".to_string(),
+                "grep ERROR".to_string(),
+            ),
+            ShellKind::Pwsh | ShellKind::PowerShell => (
+                "'line1', 'ERROR line2', 'line3'".to_string(),
+                "Select-String -SimpleMatch ERROR -Path".to_string(),
+            ),
+            ShellKind::Cmd => (
+                "(echo line1& echo ERROR line2& echo line3)".to_string(),
+                "findstr ERROR".to_string(),
+            ),
+        };
         let args = BashArgs {
-            command: "printf 'line1\\nERROR line2\\nline3\\n'".to_string(),
-            read_after: Some("grep ERROR".to_string()),
+            command,
+            read_after: Some(read_after),
             background: false,
             cwd: None,
             description: None,
