@@ -774,8 +774,8 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
 
     // ── Pass 1: heights only ────────────────────────────────────────────
     // Cache hits contribute only their cached row count — no lines built,
-    // no clone, no clickable-region work. Misses (and the always-uncacheable
-    // last message / any message with a Running tool, since those animate)
+    // no clone, no clickable-region work. Misses (and any message with a
+    // Running tool, since those animate)
     // build into a scratch Vec, get measured with ratatui's own
     // Paragraph::line_count (single source of truth for wrapping, matching
     // commit 1f83d7e's fix), and the built lines + clickables are kept
@@ -787,12 +787,17 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
     let mut rendered_any = false;
 
     for (msg_idx, msg) in messages.iter().enumerate() {
-        let is_last = msg_idx + 1 == total_messages;
         let has_running_tool = msg
             .tools
             .iter()
             .any(|t| matches!(t.status, ToolStatus::Running { .. }));
-        let cacheable = !is_last && !has_running_tool;
+        // Live response data lives in `streaming_response`, below, rather than
+        // mutating the last settled ChatMessage. Excluding that last message
+        // therefore made every hover/frame rebuild and clone the largest turn
+        // forever — especially painful after a native multi-tool batch. A
+        // genuinely changing tool remains uncached via `has_running_tool`, and
+        // every other layout-changing transition is part of the cache key.
+        let cacheable = !has_running_tool;
 
         let has_separator = rendered_any;
         if has_separator {
@@ -2192,8 +2197,8 @@ mod scroll_bottom_tests {
         assert_ne!(screen1, screen2, "toggling collapse should change the rendered output");
     }
 
-    // Streaming: append content to the LAST message between two draws,
-    // assert the new text is visible (last message is never cached).
+    // Defensive mutation check: even the last settled message is cached now,
+    // but a changed content length must invalidate it and show the new text.
     #[test]
     fn streaming_append_to_last_message_is_visible() {
         let mut app = App::default();
@@ -2238,6 +2243,44 @@ mod scroll_bottom_tests {
         assert!(
             screen.contains("STREAMING-NEW-CONTENT"),
             "streaming content appended to last message must be visible"
+        );
+    }
+
+    #[test]
+    fn settled_last_message_gets_a_height_cache_entry() {
+        let mut app = App::default();
+        app.active_session_mut().unwrap().messages.push(ChatMessage {
+            id: "large-final-turn".into(),
+            role: MessageRole::Assistant,
+            content: "final answer ".repeat(500),
+            thinking: None,
+            tools: vec![],
+            attachments: vec![],
+            timestamp: chrono::Utc::now(),
+            kind: None,
+        });
+        app.active_session_mut().unwrap().scroll_offset = usize::MAX;
+        let theme = Theme::default();
+        let backend = TestBackend::new(100, 24);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        terminal
+            .draw(|f| render_chat_area(f, f.area(), &mut app, &theme))
+            .unwrap();
+
+        let session = app.active_session().unwrap();
+        let msg = &session.messages[0];
+        let key = message_render_key(
+            msg,
+            98,
+            &session.collapsed_thinking,
+            &session.collapsed_tools,
+            &session.collapsed_compaction,
+            session.show_thinking,
+        );
+        assert!(
+            app.transcript_height_cache.get(&key).is_some(),
+            "the final settled turn must not be remeasured on every hover frame"
         );
     }
 
