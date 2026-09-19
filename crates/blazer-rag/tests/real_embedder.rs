@@ -15,42 +15,19 @@
 //! embedding compresses away. A unit test cannot catch that: it needs a real
 //! embedder and a corpus with real vocabulary.
 
-use std::path::{Path, PathBuf};
+mod common;
+
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use blazer_rag::{HttpEmbedder, IndexKey, RagEngine, VectorStore};
+use common::markdown_files;
 
 fn config() -> Option<(String, PathBuf)> {
     let url = std::env::var("BLAZER_RAG_E2E_URL").ok()?;
     let docs = std::env::var("BLAZER_RAG_E2E_DOCS").ok()?;
     let docs = PathBuf::from(docs);
     docs.is_dir().then_some((url, docs))
-}
-
-fn markdown_files(root: &Path) -> Vec<(String, String)> {
-    fn walk(dir: &Path, root: &Path, out: &mut Vec<(String, String)>) {
-        let Ok(entries) = std::fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                walk(&path, root, out);
-            } else if path.extension().and_then(|e| e.to_str()) == Some("md") {
-                if let Ok(text) = std::fs::read_to_string(&path) {
-                    let name = path
-                        .strip_prefix(root)
-                        .unwrap_or(&path)
-                        .to_string_lossy()
-                        .to_string();
-                    out.push((name, text));
-                }
-            }
-        }
-    }
-    let mut out = Vec::new();
-    walk(root, root, &mut out);
-    out
 }
 
 /// Ingest the corpus once, then answer several queries against it.
