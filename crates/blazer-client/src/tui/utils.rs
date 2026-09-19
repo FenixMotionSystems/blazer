@@ -921,12 +921,17 @@ mod command_wiring_tests {
 mod redact_url_token_tests {
     use super::redact_url_token;
 
+    // The token below is fake on purpose. This test once carried a live server
+    // token, copied from a real log line, in the very commit that stopped the
+    // TUI printing live tokens. Never paste a real one here: tests ship with the
+    // repository.
     #[test]
     fn the_token_is_masked_and_the_rest_survives() {
-        let masked = redact_url_token("ws://server:8181/ws/chat?token=REDACTED");
-        assert!(masked.starts_with("ws://server:8181/ws/chat?token="));
-        assert!(!masked.contains("iPK1hQiKn0aWQNbXQZnKNUYnBRkfFCM_"));
-        assert!(masked.ends_with("FCM_"), "the tail stays, to tell tokens apart: {masked}");
+        let masked =
+            redact_url_token("ws://example.invalid:8181/ws/chat?token=blazer_notARealTokenOnlyForTests_TAIL");
+        assert!(masked.starts_with("ws://example.invalid:8181/ws/chat?token="));
+        assert!(!masked.contains("notARealTokenOnlyForTests"));
+        assert!(masked.ends_with("TAIL"), "the tail stays, to tell tokens apart: {masked}");
     }
 
     #[test]
