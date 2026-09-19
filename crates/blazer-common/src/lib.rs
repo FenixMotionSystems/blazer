@@ -1,6 +1,7 @@
 pub mod accounts;
 pub mod agentsmd;
 pub mod auth;
+pub mod client_identity;
 pub mod cost;
 pub mod env;
 pub mod llm;

@@ -281,7 +281,11 @@ impl App {
                         // revocable API key (falls back to the JWT if minting
                         // fails). Shared bootstrap in blazer-common so FenixPad/
                         // Nexus reuse the same flow.
-                        match blazer_common::login_and_mint_key(&url, &user, &pass, "tui").await {
+                        // `tui-<machine>-<install>`, not a bare `tui`: with
+                        // every key called the same, the server's list could not
+                        // say which machine to revoke.
+                        let label = blazer_common::client_identity::client_key_label("tui");
+                        match blazer_common::login_and_mint_key(&url, &user, &pass, &label).await {
                             Ok(cred) => {
                                 let kind = match cred.kind {
                                     blazer_common::SessionCredentialKind::ApiKey => {
