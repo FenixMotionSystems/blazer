@@ -9,6 +9,7 @@
   import ChatPane            from './ChatPane.svelte';
   import { createSessionController } from '$lib/chat/sessionController.svelte';
   import ModelSelector       from '$lib/components/ModelSelector.svelte';
+  import MarqueeText         from '$lib/components/ui/MarqueeText.svelte';
   import CanvasPanel         from '$lib/components/canvas/CanvasPanel.svelte';
   import type { Attachment, CanvasSnapshot, CanvasType } from '$lib/types';
 
@@ -309,7 +310,7 @@
         </div>
       {:else}
         <div class="topbar-kicker">{copy.conversationSurface}</div>
-        <div class="topbar-title">{activeSessionTitle}</div>
+        <div class="topbar-title"><MarqueeText text={activeSessionTitle} /></div>
       {/if}
     </div>
     <ModelSelector tone="chat" />

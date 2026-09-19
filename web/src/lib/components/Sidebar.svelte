@@ -6,6 +6,7 @@ import { isProjectGenerating } from '$lib/projectGenerating';
 import { shouldPromptForAgent } from '$lib/agentPicker';
 import { conn, isServerMode as isServerConnectionMode, effectiveServerUrl, serverFetch } from '$lib/stores/connection.svelte';
 import { requestLoadSession, requestDeleteSession } from '$lib/stores/ws.svelte';
+import MarqueeText from './ui/MarqueeText.svelte';
 
   let searchInput = $state<HTMLInputElement | null>(null);
 
@@ -338,12 +339,12 @@ import { requestLoadSession, requestDeleteSession } from '$lib/stores/ws.svelte'
           <!-- svelte-ignore a11y_click_events_have_key_events -->
           <!-- svelte-ignore a11y_no_static_element_interactions -->
           <div
-            class="sess-item"
+            class="sess-item marquee-host"
             class:active={app.activeChatId === sess.id}
             onclick={() => openSession(sess.id)}
           >
             <span class="sess-dot dot-dim"></span>
-            <span class="sess-title">{sess.title}</span>
+            <span class="sess-title"><MarqueeText text={sess.title} /></span>
             {#if app.generatingSessions.has(sess.id)}
               <span class="generating-dot" title={copy.generating}>●</span>
             {/if}
@@ -406,12 +407,12 @@ import { requestLoadSession, requestDeleteSession } from '$lib/stores/ws.svelte'
               <!-- svelte-ignore a11y_click_events_have_key_events -->
               <!-- svelte-ignore a11y_no_static_element_interactions -->
               <div
-                class="sess-item"
+                class="sess-item marquee-host"
                 class:active={app.activeChatId === sess.id}
                 onclick={() => openSession(sess.id)}
               >
                 <span class="sess-dot dot-dim"></span>
-                <span class="sess-title">{sess.title}</span>
+                <span class="sess-title"><MarqueeText text={sess.title} /></span>
                 {#if app.generatingSessions.has(sess.id)}
                   <span class="generating-dot" title={copy.generating}>●</span>
                 {/if}
@@ -472,11 +473,11 @@ import { requestLoadSession, requestDeleteSession } from '$lib/stores/ws.svelte'
               <!-- svelte-ignore a11y_click_events_have_key_events -->
               <!-- svelte-ignore a11y_no_static_element_interactions -->
               <div
-                class="sess-item project-item"
+                class="sess-item project-item marquee-host"
                 onclick={() => openProject(project.slug)}
               >
                 <span class="sess-dot" class:dot-accent={isProjectGenerating(project, app.generatingSessions)} class:dot-dim={!isProjectGenerating(project, app.generatingSessions)}></span>
-                <span class="sess-title">{project.name}</span>
+                <span class="sess-title"><MarqueeText text={project.name} /></span>
                 {#if project.hasAgent}
                   <span class="agent-badge" title={project.agentName ?? 'Agente'}>●</span>
                 {/if}
