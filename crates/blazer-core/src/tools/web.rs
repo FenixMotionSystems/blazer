@@ -38,7 +38,8 @@ fn is_blocked_host_ip(ip: IpAddr) -> bool {
                 || v4.is_unspecified() // 0.0.0.0
         }
         IpAddr::V6(v6) => {
-            v6.is_loopback()           // ::1
+            v6.to_ipv4_mapped().is_some_and(|v4| is_blocked_host_ip(IpAddr::V4(v4)))
+                || v6.is_loopback()           // ::1
                 || v6.is_unicast_link_local()  // fe80::/10
                 || v6.is_unspecified() // ::
                 || v6.is_unique_local() // fc00::/7 (ULA)
@@ -46,13 +47,16 @@ fn is_blocked_host_ip(ip: IpAddr) -> bool {
     }
 }
 
+fn ssrf_protection_enabled() -> bool {
+    std::env::var("BLAZER_BLOCK_PRIVATE_FETCH")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+}
+
 /// Check whether a URL targets a blocked host (SSRF guard).
 /// Only active when `BLAZER_BLOCK_PRIVATE_FETCH=1`.
 fn check_ssrf(url: &reqwest::Url) -> anyhow::Result<()> {
-    if std::env::var("BLAZER_BLOCK_PRIVATE_FETCH")
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
-    {
+    if ssrf_protection_enabled() {
         let host = url
             .host_str()
             .ok_or_else(|| anyhow::anyhow!("URL has no host"))?;
@@ -1484,9 +1488,21 @@ pub async fn fetch_page(
         .unwrap_or(DEFAULT_TIMEOUT_MS)
         .clamp(1_000, MAX_TIMEOUT_MS);
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_millis(timeout_ms))
-        .build()?;
+    let mut builder = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_millis(timeout_ms));
+    if ssrf_protection_enabled() {
+        // reqwest follows redirects by default. Check every destination before
+        // following it; otherwise a public URL can redirect into the Docker
+        // network despite the initial URL passing check_ssrf.
+        builder = builder.redirect(reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 || check_ssrf(attempt.url()).is_err() {
+                attempt.stop()
+            } else {
+                attempt.follow()
+            }
+        }));
+    }
+    let client = builder.build()?;
 
     let initial = send_fetch_request(&client, url, format, BROWSER_UA).await?;
     let response = if initial.status() == reqwest::StatusCode::FORBIDDEN
@@ -1960,6 +1976,14 @@ mod tests {
     #[test]
     fn blocked_ip_ula_v6() {
         assert!(is_blocked_host_ip("fd00::1".parse().unwrap()));
+    }
+
+    #[test]
+    fn blocked_ipv4_mapped_ipv6_cannot_hide_a_private_address() {
+        assert!(is_blocked_host_ip("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(is_blocked_host_ip("::ffff:169.254.169.254".parse().unwrap()));
+        assert!(is_blocked_host_ip("::ffff:10.0.0.1".parse().unwrap()));
+        assert!(!is_blocked_host_ip("::ffff:8.8.8.8".parse().unwrap()));
     }
 
     #[test]

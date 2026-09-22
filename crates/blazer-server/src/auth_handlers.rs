@@ -5,7 +5,6 @@ use axum::{
     http::StatusCode,
     response::IntoResponse,
 };
-use tracing::warn;
 
 use crate::AppState;
 
@@ -20,10 +19,11 @@ pub(crate) struct CreateApiKeyBody {
     label: Option<String>,
 }
 
-fn persist_accounts(state: &AppState, store: &blazer_common::accounts::AccountStore) {
-    if let Err(e) = store.save_to_path(&state.accounts_path) {
-        warn!("failed to persist accounts store: {e}");
-    }
+fn persist_accounts(
+    state: &AppState,
+    store: &blazer_common::accounts::AccountStore,
+) -> anyhow::Result<()> {
+    store.save_to_path(&state.accounts_path)
 }
 
 async fn authed_username(state: &AppState, headers: &axum::http::HeaderMap) -> Option<String> {
@@ -56,9 +56,17 @@ pub(crate) async fn auth_setup_handler(
             axum::Json(serde_json::json!({ "error": "setup already completed" })),
         );
     }
-    match store.create_admin(&body.username, &body.password) {
+    let mut candidate = store.clone();
+    match candidate.create_admin(&body.username, &body.password) {
         Ok(()) => {
-            persist_accounts(&state, &store);
+            if let Err(error) = persist_accounts(&state, &candidate) {
+                tracing::error!(%error, "failed to persist new admin account");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(serde_json::json!({ "error": "could not persist admin account" })),
+                );
+            }
+            *store = candidate;
             (
                 StatusCode::OK,
                 axum::Json(serde_json::json!({ "ok": true })),
@@ -145,9 +153,17 @@ pub(crate) async fn create_api_key_handler(
     };
     let label = body.label.unwrap_or_else(|| "api key".to_string());
     let mut store = state.accounts.write().await;
-    match store.add_api_key(&username, &label) {
+    let mut candidate = store.clone();
+    match candidate.add_api_key(&username, &label) {
         Ok(raw) => {
-            persist_accounts(&state, &store);
+            if let Err(error) = persist_accounts(&state, &candidate) {
+                tracing::error!(%error, "failed to persist new API key");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(serde_json::json!({ "error": "could not persist API key" })),
+                );
+            }
+            *store = candidate;
             (
                 StatusCode::OK,
                 axum::Json(serde_json::json!({ "key": raw, "label": label })),
@@ -198,9 +214,17 @@ pub(crate) async fn delete_api_key_handler(
         );
     };
     let mut store = state.accounts.write().await;
-    match store.remove_api_key(&username, &id) {
+    let mut candidate = store.clone();
+    match candidate.remove_api_key(&username, &id) {
         Ok(true) => {
-            persist_accounts(&state, &store);
+            if let Err(error) = persist_accounts(&state, &candidate) {
+                tracing::error!(%error, "failed to persist API key removal");
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    axum::Json(serde_json::json!({ "error": "could not persist key removal" })),
+                );
+            }
+            *store = candidate;
             (
                 StatusCode::OK,
                 axum::Json(serde_json::json!({ "deleted": id })),

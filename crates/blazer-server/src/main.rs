@@ -826,7 +826,7 @@ async fn main() -> Result<()> {
     // Internal server-to-server token: generated once at startup and exported
     // into our own process env so the agents we spawn inherit it. Tools that call
     // back into /api/tools/execute (artifact runner, workspace_manage, …) send it
-    // as the bearer to pass the auth middleware without a user account. Generated
+    // as the bearer to pass auth on that endpoint only. Generated
     // here (not read from deploy env) so it rotates per process and is never on disk.
     if std::env::var("BLAZER_INTERNAL_TOKEN")
         .ok()
@@ -1008,19 +1008,12 @@ async fn main() -> Result<()> {
         });
     }
 
-    // Local accounts: load (or default to empty → setup mode). Replaces the old
-    // global BLAZER_API_TOKEN bearer.
+    // Local accounts: only a missing store may enter setup mode. A corrupt or
+    // unreadable store must fail closed; treating it as empty would reopen the
+    // unauthenticated admin bootstrap on an already configured server.
     let accounts_path = blazer_common::accounts::default_accounts_path()
         .unwrap_or_else(|| std::path::PathBuf::from(".blazer/accounts.json"));
-    let account_store = match blazer_common::accounts::AccountStore::load_from_path(&accounts_path)
-    {
-        Ok(s) => s,
-        Err(e) => {
-            // Do NOT overwrite a possibly-corrupt store; start empty (setup) and warn.
-            warn!("failed to load accounts store ({e}); starting in setup mode");
-            blazer_common::accounts::AccountStore::default()
-        }
-    };
+    let account_store = blazer_common::accounts::AccountStore::load_from_path(&accounts_path)?;
     if account_store.setup_required() {
         warn!("no admin account yet — server is in SETUP MODE; create the admin via the web/API");
     }

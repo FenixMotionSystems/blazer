@@ -433,6 +433,15 @@ mod tests {
     }
 
     #[test]
+    fn a_corrupt_accounts_file_is_not_treated_as_first_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("accounts.json");
+        assert!(AccountStore::load_from_path(&path).unwrap().setup_required());
+        std::fs::write(&path, b"{broken json").unwrap();
+        assert!(AccountStore::load_from_path(&path).is_err());
+    }
+
+    #[test]
     fn refresh_session_issues_a_new_valid_token() {
         let mut store = AccountStore::default();
         store.create_admin("admin", "password1").unwrap();

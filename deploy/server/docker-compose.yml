@@ -4,7 +4,7 @@ services:
     container_name: blazer
     restart: unless-stopped
     ports:
-      - "8181:8080"
+      - "127.0.0.1:8181:8080"
     volumes:
       - blazer-sessions:/opt/blazer/data/sessions
       - blazer-shadow-git:/opt/blazer/data/shadow-git
@@ -32,8 +32,8 @@ services:
       # calls completely invisible (the 2026-07-08 "workspace_exec does
       # nothing" regression produced zero log lines with the old filter).
       RUST_LOG: blazer_server=info,blazer_core=info,tower_http=warn
-      # Protect every API route and /ws/chat. Generate with: openssl rand -hex 32
-      BLAZER_API_TOKEN: ${BLAZER_API_TOKEN:-}
+      # HTTP/WS use local accounts; the former BLAZER_API_TOKEN no longer
+      # protects the server and must not be presented as a security control.
       # Web-chat workspaces: route workspace_exec into the blazer-runner sidecar's
       # bubblewrap jail. Unset BLAZER_RUNNER_URL to fall back to local execution.
       # The token (if any) is read here and forwarded by blazer-core, never placed
@@ -42,7 +42,10 @@ services:
       # the agent runner above.
       BLAZER_SNIPPET_RUNNER_URL: http://blazer-snippet-runner:5100
       BLAZER_RUNNER_URL: http://blazer-runner:5100
-      BLAZER_RUNNER_TOKEN: ${BLAZER_RUNNER_TOKEN:-}
+      BLAZER_RUNNER_TOKEN: ${BLAZER_RUNNER_TOKEN:?Set BLAZER_RUNNER_TOKEN in .env.local or the shell}
+      # web_fetch runs in this process via /api/tools/execute, not only in the
+      # runner. Apply the private-address guard on both sides.
+      BLAZER_BLOCK_PRIVATE_FETCH: "1"
       BLAZER_OCR_FULL_URL: http://glmocr:5002
       BLAZER_OCR_TMP_DIR: /ocr-tmp
       BLAZER_OCR_GLMOCR_URL_PREFIX: file:///models/blazer-ocr-tmp
@@ -78,13 +81,10 @@ services:
     pids_limit: 512
     mem_limit: 2g
     cpus: 2.0
-    env_file:
-      - path: .env.local
-        required: false
     environment:
-      # If set, every runner request must carry `Authorization: Bearer <token>`.
-      # Unset = open (back-compat until blazer-server is wired to send it).
-      BLAZER_RUNNER_TOKEN: ${BLAZER_RUNNER_TOKEN:-}
+      # Fail closed: this service executes model-authored commands.
+      BLAZER_RUNNER_TOKEN: ${BLAZER_RUNNER_TOKEN:?Set BLAZER_RUNNER_TOKEN in .env.local or the shell}
+      BLAZER_RUNNER_REQUIRE_TOKEN: "1"
       # The runner's tools (artifact_publish, workspace_manage, …) call back into
       # the server API. In compose the server is reachable as "blazer" on the
       # internal network; the container port is 8080 (mapped to 8181 on the host).
@@ -140,7 +140,8 @@ services:
     mem_limit: 1g
     cpus: 1.0
     environment:
-      BLAZER_RUNNER_TOKEN: ${BLAZER_RUNNER_TOKEN:-}
+      BLAZER_RUNNER_TOKEN: ${BLAZER_RUNNER_TOKEN:?Set BLAZER_RUNNER_TOKEN in .env.local or the shell}
+      BLAZER_RUNNER_REQUIRE_TOKEN: "1"
       # ON here, and now also on the agent's runner below. The filter denies mount/ptrace/
       # unshare/bpf and friends; it silently never applied until the memfd
       # offset fix, and this is the surface it was written for.

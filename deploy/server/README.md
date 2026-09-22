@@ -12,11 +12,11 @@ docker volume create blazer_blazer-sessions
 docker volume create blazer_blazer-shadow-git
 docker volume create blazer_blazer-worktrees
 
-# 3. Start
-docker compose up -d
+# 3. Create .env.local from .env.example, set BLAZER_RUNNER_TOKEN, then start
+docker compose --env-file .env.local up -d
 ```
 
-The server will be available at `http://<your-host>:8181`.
+The server listens on `http://127.0.0.1:8181` for a local reverse proxy.
 
 ## Persistent data
 
@@ -34,8 +34,8 @@ All data lives in named Docker volumes — updating the image or restarting the 
 
 ```bash
 # Pull latest image and restart (data is unaffected)
-docker compose pull
-docker compose up -d
+docker compose --env-file .env.local pull
+docker compose --env-file .env.local up -d
 ```
 
 Or if you are building the image locally and pushing it to the server:
@@ -48,7 +48,7 @@ docker build -f deploy/Dockerfile.blazer-server -t blazer/blazer-server:latest .
 docker save blazer/blazer-server:latest | gzip | ssh user@yourserver 'docker load'
 
 # Restart on the server
-ssh user@yourserver 'cd /path/to/deploy/server && docker compose up -d'
+ssh user@yourserver 'cd /path/to/deploy/server && docker compose --env-file .env.local up -d'
 ```
 
 ## Configuration
@@ -56,7 +56,7 @@ ssh user@yourserver 'cd /path/to/deploy/server && docker compose up -d'
 `blazer-server.toml` is bind-mounted read-only. Edit it on the host and restart:
 
 ```bash
-docker compose restart blazer
+docker compose --env-file .env.local restart blazer
 ```
 
 ### Secrets / environment variables
@@ -67,19 +67,27 @@ Create `.env.local` next to the compose file (not committed to git):
 ANTHROPIC_API_KEY=sk-ant-...
 OPENAI_API_KEY=sk-...
 EXA_API_KEY=...
-BLAZER_API_TOKEN=<output of openssl rand -hex 32>
+BLAZER_RUNNER_TOKEN=<output of openssl rand -hex 32>
 ```
 
-The compose file loads it automatically via `env_file`.
+Use `--env-file .env.local` for Compose variable substitution. The server also
+loads provider secrets from that file via `env_file`; runners receive only the
+explicit environment entries in Compose, not the provider secrets.
 
-`BLAZER_API_TOKEN` protects every HTTP API route and `/ws/chat`; `/health` and the
-static web app remain public. Configure the same token in the web/desktop
-connection settings before enabling it on the server. The TUI reads it from the
-environment or from `AuthStore` under provider id `blazer-server`.
+The current server uses local accounts, not the old `BLAZER_API_TOKEN` variable.
+Create the first admin account from the web UI only while the service is behind
+a private network or a reverse-proxy rule that denies public access to
+`/api/auth/setup`. The account store is written to `~/.blazer/accounts.json`;
+back it up securely. An unreadable or corrupt store now stops startup instead
+of reopening setup mode. Configure a user/API key in clients that need access.
 
 ## Ports
 
-The container listens on port `8080` internally, exposed as `8181` on the host. Point your reverse proxy (nginx, Caddy) at `localhost:8181`.
+The container listens on port `8080` internally, bound to `127.0.0.1:8181` on
+the host. Point your reverse proxy (nginx, Caddy) at `localhost:8181`. Do not
+publish the runner's port. Set a nonempty `BLAZER_RUNNER_TOKEN` on both server
+and runner. Compose now refuses to start without it and runs both runners with
+`BLAZER_RUNNER_REQUIRE_TOKEN=1`.
 
 ## Logs and diagnostics
 

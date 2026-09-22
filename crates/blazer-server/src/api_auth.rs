@@ -52,12 +52,9 @@ fn asset_query_token(req: &Request) -> Option<String> {
     })
 }
 
-/// Internal server-to-server token. The server generates this at startup and
-/// exports it into its own process env (`BLAZER_INTERNAL_TOKEN`); the agents it
-/// spawns inherit it, and the tools that call back into `/api/tools/execute`
-/// (artifact runner, workspace_manage, workspace_put_attachment) send it as the
-/// bearer. It bypasses the account check (the caller is the server itself) and
-/// works even during setup mode (those tools can run before an admin exists).
+/// Internal server-to-server token for `/api/tools/execute` only. It is not an
+/// admin credential: possession must never grant account, session, or backend
+/// API access, even if a child process accidentally inherits the environment.
 fn internal_token() -> Option<String> {
     std::env::var("BLAZER_INTERNAL_TOKEN")
         .ok()
@@ -81,7 +78,12 @@ fn is_internal(token: &str) -> bool {
     }
 }
 
-/// Middleware over the `protected` router. The internal s2s token always passes.
+fn internal_token_allowed(req: &Request) -> bool {
+    req.method() == axum::http::Method::POST && req.uri().path() == "/api/tools/execute"
+}
+
+/// Middleware over the `protected` router. The internal s2s token only passes
+/// on the one callback endpoint; every other route requires an account token.
 /// In setup mode -> 403 for everyone else. Otherwise the bearer (or asset query
 /// token) must authenticate against the accounts store.
 pub async fn require_token(
@@ -93,7 +95,7 @@ pub async fn require_token(
 
     // Server-to-server internal token bypasses the account check (and setup mode).
     if let Some(t) = token.as_deref() {
-        if is_internal(t) {
+        if internal_token_allowed(&req) && is_internal(t) {
             return Ok(next.run(req).await);
         }
     }
@@ -152,6 +154,24 @@ mod tests {
         assert!(!is_internal("s3cret-interna")); // length differs
         assert!(!is_internal("wrong-internal!")); // same len, diff bytes
         std::env::remove_var("BLAZER_INTERNAL_TOKEN");
+    }
+
+    #[test]
+    fn internal_token_is_scoped_to_the_tool_callback() {
+        for (method, path, allowed) in [
+            ("POST", "/api/tools/execute", true),
+            ("GET", "/api/tools/execute", false),
+            ("POST", "/api/auth/api-keys", false),
+            ("POST", "/api/backend/select", false),
+            ("POST", "/api/tools/execute/other", false),
+        ] {
+            let req = Request::builder()
+                .method(method)
+                .uri(path)
+                .body(axum::body::Body::empty())
+                .unwrap();
+            assert_eq!(internal_token_allowed(&req), allowed, "{method} {path}");
+        }
     }
 
     #[tokio::test]
