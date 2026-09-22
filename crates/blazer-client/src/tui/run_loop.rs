@@ -516,6 +516,12 @@ where
                 INPUT_REDRAW_MIN.saturating_sub(last_draw_time.elapsed()),
             );
         }
+        if hover_dirty && !wants_anim && !is_streaming {
+            timeout_duration = timeout_duration.min(
+                Duration::from_millis(animation::ANIM_FRAME_MS)
+                    .saturating_sub(last_draw_time.elapsed()),
+            );
+        }
         #[cfg(windows)]
         {
             timeout_duration = timeout_duration.min(
@@ -632,7 +638,13 @@ where
                     }
                     maybe_evt = reader.next() => {
                         if let Some(Ok(evt)) = maybe_evt {
-                            needs_redraw = true;
+                            // Hover has its own 25 fps budget. Marking every
+                            // MouseMoved as an urgent redraw bypassed that
+                            // budget, making long transcripts progressively
+                            // slower under a moving pointer.
+                            if !matches!(&evt, Event::Mouse(mouse) if mouse.kind == MouseEventKind::Moved) {
+                                needs_redraw = true;
+                            }
                             match evt {
                         Event::Key(key) if key.kind == KeyEventKind::Press => {
                             let is_copy_shortcut = is_ctrl_c_key(&key);
