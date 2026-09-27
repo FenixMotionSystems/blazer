@@ -70,6 +70,15 @@ pub fn session_entries_to_context_pairs(entries: &[SessionEntry]) -> Vec<(String
         .collect()
 }
 
+/// The part of a session the model still sees: the last compaction marker
+/// (its summary stands in for everything above it) and what follows. The
+/// history loader starts here too (`AgentBuilder`), so a measurement that
+/// counted from the first line read a 21k-token session as 590k.
+fn since_last_compaction(entries: &[SessionEntry]) -> &[SessionEntry] {
+    let start = crate::session::last_compaction_index(entries).unwrap_or(0);
+    &entries[start..]
+}
+
 /// Estimate context usage for a set of session entries, optionally including
 /// the next user input that is about to be sent.
 pub fn estimate_context_window_tokens(
@@ -77,6 +86,7 @@ pub fn estimate_context_window_tokens(
     next_user_input: Option<&str>,
     system_prompt: Option<&str>,
 ) -> usize {
+    let entries = since_last_compaction(entries);
     let system_prompt_tokens = system_prompt
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -103,6 +113,7 @@ pub fn compute_context_window_metrics(
     auto_compact_threshold_pct: f32,
     last_response_tokens_used: Option<usize>,
 ) -> ContextWindowMetrics {
+    let entries = since_last_compaction(entries);
     let estimated_system_prompt_tokens = system_prompt
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -745,6 +756,73 @@ mod tests {
                 ts: "2026-01-01T00:00:04Z".into(),
             },
         ]
+    }
+
+    /// A long conversation, a compaction that replaced it, and a short tail.
+    /// Shape of the live session `e39f0431` (2026-09-23): ~590k estimated over
+    /// the whole file, ~2–16k since the last summary.
+    fn compacted_session() -> Vec<SessionEntry> {
+        let big = "palabra ".repeat(40_000);
+        vec![
+            SessionEntry::User {
+                content: big.clone(),
+                ts: "2026-01-01T00:00:01Z".into(),
+                kind: None,
+            },
+            SessionEntry::ToolCall {
+                name: "read_file".into(),
+                args: serde_json::json!({"path":"big.rs"}),
+                result: big,
+                ts: "2026-01-01T00:00:02Z".into(),
+            },
+            SessionEntry::Compaction {
+                summary: "Resumen denso".into(),
+                part: 1,
+                ts: "2026-01-01T00:00:03Z".into(),
+            },
+            SessionEntry::User {
+                content: "sigue".into(),
+                ts: "2026-01-01T00:00:04Z".into(),
+                kind: None,
+            },
+        ]
+    }
+
+    // Live bug (2026-09-23): the TUI measured the whole JSONL, including every
+    // turn a compaction had already replaced, so a session at ~21k real tokens
+    // read as >200% of a 272k window and hit the emergency rung on every Enter.
+    // A manual compaction made it WORSE: it appended a summary on top of all of
+    // it. The measurement has to start where the model's history starts.
+    #[test]
+    fn estimate_counts_only_what_follows_the_last_compaction() {
+        let entries = compacted_session();
+        let since_summary = estimate_context_window_tokens(&entries[2..], None, None);
+        assert_eq!(
+            estimate_context_window_tokens(&entries, None, None),
+            since_summary,
+            "turns a compaction replaced must not be counted again"
+        );
+        assert!(since_summary < 100, "got {since_summary}");
+    }
+
+    #[test]
+    fn header_metrics_count_only_what_follows_the_last_compaction() {
+        let entries = compacted_session();
+        let metrics = compute_context_window_metrics(
+            &entries,
+            272_000,
+            None,
+            None,
+            DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
+            None,
+        );
+        assert!(
+            metrics.estimated_context_tokens < 100,
+            "got {}",
+            metrics.estimated_context_tokens
+        );
+        assert_eq!(metrics.estimated_tool_tokens, 0, "the tool call was compacted away");
+        assert_eq!(metrics.percent_of_max, 0);
     }
 
     // Live UX bug (2026-07-06): the header "%" meant two different things —
