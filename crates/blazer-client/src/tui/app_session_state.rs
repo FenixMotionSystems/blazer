@@ -1212,7 +1212,7 @@ impl App {
             if self.command_queue.peek().is_some() {
                 let is_user_msg = matches!(
                     self.command_queue.peek(),
-                    Some(QueuedCommand::UserMessage(_))
+                    Some(QueuedCommand::UserMessage(_) | QueuedCommand::UserTurn { .. })
                 );
                 tracing::info!(
                     target: "swarm_wake",
@@ -1237,6 +1237,22 @@ impl App {
                     s.input_cursor = s.input.len();
                 }
                 self.handle_submit().await;
+            }
+            QueuedCommand::UserTurn { text, images } => {
+                // Submit the queued turn with ITS images, and give back
+                // whatever the person was composing meanwhile untouched.
+                let composing = self.active_session_mut().map(|s| {
+                    let input = std::mem::replace(&mut s.input, text);
+                    let pasted = std::mem::replace(&mut s.pending_images, images);
+                    s.input_cursor = s.input.len();
+                    (input, pasted)
+                });
+                self.handle_submit().await;
+                if let (Some((input, pasted)), Some(s)) = (composing, self.active_session_mut()) {
+                    s.input_cursor = input.len();
+                    s.input = input;
+                    s.pending_images = pasted;
+                }
             }
             QueuedCommand::Reminder(text) => {
                 // Nobody left to take it as a reminder: deliver it as a turn.
@@ -1320,6 +1336,72 @@ mod tool_rejection_queue_drain_tests {
             "the queued message never reached handle_submit (pushed as a chat turn) \
              — the agent would stay parked exactly as the user reported"
         );
+    }
+}
+
+#[cfg(test)]
+mod queued_image_tests {
+    use crate::tui::App;
+    use blazer_common::llm::ImageAttachment;
+
+    fn busy_app_with_a_pasted_image() -> App {
+        let mut app = App::default();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let session = app.active_session_mut().unwrap();
+        // The focused agent is mid-turn, so a new message has to queue.
+        session.agent_host_tx = Some(tx);
+        session.input = "mira esto [Image 1]".into();
+        session.input_cursor = session.input.len();
+        session.pending_images.push(ImageAttachment {
+            path: "/tmp/queued.png".into(),
+            mime_type: "image/png".into(),
+        });
+        std::mem::forget(_rx);
+        app
+    }
+
+    // Reported 2026-09-23/27: a message queued while the agent worked was
+    // sent with its `[Image 1]` marker but without the image. The queue only
+    // stored the text; the images had already been taken off the session.
+    #[tokio::test]
+    async fn a_queued_message_is_sent_with_its_image() {
+        let mut app = busy_app_with_a_pasted_image();
+        app.handle_submit().await;
+        assert!(
+            app.active_session().unwrap().pending_images.is_empty(),
+            "the image must travel with the queued message, not wait on the session"
+        );
+
+        // The agent finishes; the queue drains into a real turn.
+        app.active_session_mut().unwrap().agent_host_tx = None;
+        app.status = crate::tui::AppStatus::Ready;
+        app.process_next_queued_command().await;
+
+        let sent = app
+            .active_session()
+            .unwrap()
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.content.contains("mira esto"))
+            .expect("the queued message was sent");
+        assert_eq!(sent.attachments.len(), 1, "sent without its image");
+    }
+
+    // Same report: recalling the queue (Ctrl+Shift+T) brought back the text
+    // alone.
+    #[tokio::test]
+    async fn recalling_a_queued_message_brings_its_image_back() {
+        let mut app = busy_app_with_a_pasted_image();
+        app.handle_submit().await;
+        app.active_session_mut().unwrap().input.clear();
+
+        assert!(app.queue_next_command_into_input());
+
+        let session = app.active_session().unwrap();
+        assert!(session.input.contains("mira esto [Image 1]"));
+        assert_eq!(session.pending_images.len(), 1, "the image did not come back");
+        assert_eq!(session.pending_images[0].path, "/tmp/queued.png");
     }
 }
 

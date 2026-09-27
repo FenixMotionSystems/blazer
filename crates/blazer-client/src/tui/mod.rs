@@ -1202,7 +1202,10 @@ impl App {
         // the user's next keystroke could break.
         if self.active_input_should_wait() {
             self.command_queue.push(
-                QueuedCommand::UserMessage(user_input),
+                QueuedCommand::UserTurn {
+                    text: user_input,
+                    images: pending_images,
+                },
                 CommandPriority::Normal,
             );
             return;

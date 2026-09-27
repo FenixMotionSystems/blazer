@@ -359,7 +359,8 @@ mod reminder_dispatch_tests {
             .iter()
             .any(|m| m.content.contains("revisa el log"))
             || app.command_queue.drain().iter().any(|queued| match queued {
-                blazer_core::command_queue::QueuedCommand::UserMessage(text) => {
+                blazer_core::command_queue::QueuedCommand::UserMessage(text)
+                | blazer_core::command_queue::QueuedCommand::UserTurn { text, .. } => {
                     text.contains("revisa el log")
                 }
                 _ => false,

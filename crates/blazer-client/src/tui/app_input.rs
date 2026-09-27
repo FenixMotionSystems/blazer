@@ -265,6 +265,8 @@ impl App {
         let summary = match queued {
             QueuedCommand::SlashCommand(cmd) => format!("slash {}", cmd),
             QueuedCommand::UserMessage(message) => message,
+            QueuedCommand::UserTurn { text, images } if images.is_empty() => text,
+            QueuedCommand::UserTurn { text, images } => format!("{text} (+{} img)", images.len()),
             QueuedCommand::Reminder(text) => format!("reminder: {}", text),
             QueuedCommand::Steer(text) => format!("steer: {}", text),
         };
@@ -279,6 +281,12 @@ impl App {
         match next {
             QueuedCommand::SlashCommand(cmd) | QueuedCommand::UserMessage(cmd) => {
                 self.prefill_input(cmd);
+            }
+            QueuedCommand::UserTurn { text, images } => {
+                self.prefill_input(text);
+                if let Some(s) = self.active_session_mut() {
+                    s.pending_images.extend(images);
+                }
             }
             QueuedCommand::Reminder(_) => {} // reminders go straight to agent, not into input
             QueuedCommand::Steer(text) => {
