@@ -228,6 +228,8 @@ async fn register_subscription_provider(state: &Arc<AppState>) {
         api_key: None,
         api_key_env: None,
         vision_supported: None,
+        // The catalogue knows the subscription's models; nothing to declare.
+        input_modalities: None,
     };
 
     match state.backend.add_provider(request).await {
