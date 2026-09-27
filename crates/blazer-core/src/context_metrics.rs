@@ -63,6 +63,7 @@ pub fn session_entries_to_context_pairs(entries: &[SessionEntry]) -> Vec<(String
             | SessionEntry::Artifact { .. }
             | SessionEntry::SessionStart { .. }
             | SessionEntry::Migration { .. }
+            | SessionEntry::LlmCallUsage { .. }
             | SessionEntry::SessionMeta { .. }
             | SessionEntry::CompactionLink { .. } => vec![],
         })

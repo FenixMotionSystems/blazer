@@ -75,6 +75,7 @@ pub fn try_copy_to_clipboard(text: &str) -> bool {
         }
     }
 
+    #[cfg(not(target_os = "windows"))]
     false
 }
 
@@ -129,5 +130,6 @@ pub fn try_paste_from_clipboard() -> Option<String> {
         }
     }
 
+    #[cfg(not(target_os = "windows"))]
     None
 }

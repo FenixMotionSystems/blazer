@@ -508,13 +508,20 @@ impl Agent {
                                 total_input_tokens = total_input_tokens.max(estimated);
                             }
                             if tokens_evaluated > 0 || tokens_predicted > 0 {
+                                let input_tokens = tokens_evaluated as u64;
+                                let output_tokens = tokens_predicted as u64;
                                 let _ = self
                                     .event_tx
                                     .send(AgentMessage::LlmCallUsage {
-                                        input_tokens: tokens_evaluated as u64,
-                                        output_tokens: tokens_predicted as u64,
+                                        input_tokens,
+                                        output_tokens,
                                     })
                                     .await;
+                                let _ = self.append_session_entry(&SessionEntry::LlmCallUsage {
+                                    input_tokens,
+                                    output_tokens,
+                                    ts: now_ts(),
+                                });
                             }
                             total_duration_ms += duration_ms;
                             last_finish_reason = finish_reason;

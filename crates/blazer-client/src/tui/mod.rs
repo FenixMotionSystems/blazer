@@ -339,6 +339,10 @@ pub struct App {
     // handler maps the cursor's row to a `scroll_offset` directly
     // (bypassing the in-flight smooth-scroll animation).
     scrollbar_drag: Option<isize>,
+    /// Direction held on a scrollbar arrow. Mouse-down performs one step;
+    /// these fields schedule repeat independently of terminal event rate.
+    scrollbar_arrow_repeat: Option<SelectionAutoscroll>,
+    scrollbar_arrow_repeat_next: Option<Instant>,
     // P7d — rects of every live swarm panel as last rendered. The wheel
     // arm uses this list to decide whether a scroll event landed over
     // a sub-agent panel and should scroll THAT session (not the active
@@ -424,6 +428,10 @@ pub struct App {
     // the edge; this state fires continuously while it STAYS
     // there, which is what makes long selections feel natural).
     selection_autoscroll: Option<SelectionAutoscroll>,
+    /// Last wall-clock step of selection edge-scroll. Mouse Drag events can
+    /// arrive at wildly different rates across terminals, so they only select
+    /// a direction; this clock owns the actual, terminal-independent pace.
+    selection_autoscroll_last: Option<Instant>,
     input_selection_anchor: Option<usize>,
     mode_menu_selected: Option<usize>,
     // Last known available width of the input text area (set each render frame)
@@ -579,6 +587,8 @@ impl Default for App {
             selectable_chat_area: None,
             hover_pos: None,
             scrollbar_drag: None,
+            scrollbar_arrow_repeat: None,
+            scrollbar_arrow_repeat_next: None,
             swarm_panel_rects: vec![],
             full_repaint_requested: false,
             scroll_area: None,
@@ -610,6 +620,7 @@ impl Default for App {
             pending_selection_copy: false,
             mouse_dragged: false,
             selection_autoscroll: None,
+            selection_autoscroll_last: None,
             input_selection_anchor: None,
             last_input_available_width: 0,
             tool_executor: Arc::new(blazer_core::ToolExecutor::new(30)),
@@ -709,6 +720,19 @@ impl App {
         self.active_session_id
             .as_deref()
             .and_then(|id| self.sessions.get_mut(id))
+    }
+
+    /// Window/tab title. `/rename` already owns the durable manual session
+    /// title, so the terminal follows that same source of truth rather than
+    /// introducing a second setting that could drift from the top bar.
+    pub(crate) fn terminal_title(&self) -> String {
+        self.active_session()
+            .and_then(|state| state.session.as_ref())
+            .and_then(|session| session.title.as_deref())
+            .map(str::trim)
+            .filter(|title| !title.is_empty() && *title != "Blazer Session")
+            .map(str::to_string)
+            .unwrap_or_else(|| "Blazer".to_string())
     }
 
     pub(crate) fn new_session(&mut self) {

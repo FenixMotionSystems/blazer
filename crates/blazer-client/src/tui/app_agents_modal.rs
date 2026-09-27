@@ -201,8 +201,9 @@ impl App {
                 // Reload the list to reflect the deletion.
                 let profiles = load_profiles_from_path(&path).unwrap_or_default();
                 let mut list = AgentsListModal::new(profiles);
-                list.status =
-                    Some(i18n::t(&self.lang, "agent-deleted", &[("name", &name)]).to_string());
+                let message =
+                    i18n::t(&self.lang, "agent-deleted", &[("name", &name)]).to_string();
+                list.status = Some(message.clone());
                 // Preserve selection if possible.
                 if list.profiles.is_empty() {
                     list.selected = 0;
@@ -210,18 +211,27 @@ impl App {
                     list.selected = return_to.selected.min(list.profiles.len() - 1);
                 }
                 self.modal = Some(AppModal::AgentsList(list));
+                self.toasts.push(
+                    crate::tui::toast::ToastKind::Success,
+                    "Blazer",
+                    message,
+                );
             }
             Err(e) => {
                 let mut list = return_to;
-                list.status = Some(
-                    i18n::t(
-                        &self.lang,
-                        "agent-delete-failed",
-                        &[("error", &e.to_string())],
-                    )
-                    .to_string(),
-                );
+                let message = i18n::t(
+                    &self.lang,
+                    "agent-delete-failed",
+                    &[("error", &e.to_string())],
+                )
+                .to_string();
+                list.status = Some(message.clone());
                 self.modal = Some(AppModal::AgentsList(list));
+                self.toasts.push(
+                    crate::tui::toast::ToastKind::Error,
+                    "Blazer",
+                    message,
+                );
             }
         }
         true
@@ -358,15 +368,19 @@ impl App {
                 } else {
                     "agent-created"
                 };
-                list.status = Some(
-                    i18n::t(
-                        &self.lang,
-                        status_key,
-                        &[("name", &name), ("path", &path.display().to_string())],
-                    )
-                    .to_string(),
-                );
+                let message = i18n::t(
+                    &self.lang,
+                    status_key,
+                    &[("name", &name), ("path", &path.display().to_string())],
+                )
+                .to_string();
+                list.status = Some(message.clone());
                 self.modal = Some(AppModal::AgentsList(list));
+                self.toasts.push(
+                    crate::tui::toast::ToastKind::Success,
+                    "Blazer",
+                    message,
+                );
                 true
             }
             Err(AgentsConfigError::Validation(msg)) => {
@@ -376,16 +390,20 @@ impl App {
                 true
             }
             Err(e) => {
+                let message = i18n::t(
+                    &self.lang,
+                    "agent-write-failed",
+                    &[("error", &e.to_string())],
+                )
+                .to_string();
                 if let Some(AppModal::AgentNew(modal)) = self.modal.as_mut() {
-                    modal.error = Some(
-                        i18n::t(
-                            &self.lang,
-                            "agent-write-failed",
-                            &[("error", &e.to_string())],
-                        )
-                        .to_string(),
-                    );
+                    modal.error = Some(message.clone());
                 }
+                self.toasts.push(
+                    crate::tui::toast::ToastKind::Error,
+                    "Blazer",
+                    message,
+                );
                 true
             }
         }

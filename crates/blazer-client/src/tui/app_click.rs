@@ -182,16 +182,12 @@ impl App {
 
                 // Top button (▲)
                 if relative_y == 0 {
-                    if let Some(s) = self.active_session_mut() {
-                        s.scroll_offset = s.scroll_offset.saturating_sub(3);
-                    }
+                    self.scrollbar_arrow_step(SelectionAutoscroll::Up, 3);
                     return;
                 }
                 // Bottom button (▼)
                 if relative_y == area.height - 1 {
-                    if let Some(s) = self.active_session_mut() {
-                        s.scroll_offset = (s.scroll_offset + 3).min(scroll_area.max_scroll);
-                    }
+                    self.scrollbar_arrow_step(SelectionAutoscroll::Down, 3);
                     return;
                 }
                 // Click on track - jump to position
@@ -250,13 +246,9 @@ impl App {
                         }
                     }
                     ClickAction::StartScrollbarDrag(_offset) => {
-                        // P7c — start dragging the scrollbar thumb. The
-                        // drag arm in run_loop.rs maps cursor Y to
-                        // scroll_offset while this flag is set; the Up
-                        // arm clears it. Cancels any in-flight smooth
-                        // scroll so the drag wins.
-                        self.scrollbar_drag = Some(0);
-                        self.scroll_anim = None;
+                        // Dragging starts on MouseDown in the run loop. A
+                        // click is dispatched on MouseUp, which is too late to
+                        // begin a drag; keep this action inert as a safety net.
                         return;
                     }
                     ClickAction::BrandBadge => {

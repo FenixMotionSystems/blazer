@@ -221,6 +221,12 @@ impl App {
         if self.scroll_anim.is_some() {
             return true;
         }
+        if self.selection_autoscroll.is_some() {
+            return true;
+        }
+        if self.scrollbar_arrow_repeat.is_some() {
+            return true;
+        }
         // A draining progress bar is an animation. Without this the bar would
         // only move on the idle 1s redraw, which on a 3s toast is three visible
         // jumps — and the toast could outlive its TTL until something else

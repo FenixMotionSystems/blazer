@@ -1,5 +1,12 @@
 use super::*;
 
+fn http_status_from_provider_error(message: &str) -> Option<u16> {
+    let upper = message.to_ascii_uppercase();
+    let tail = upper.split_once("HTTP ")?.1;
+    let digits: String = tail.chars().take_while(|ch| ch.is_ascii_digit()).collect();
+    (digits.len() == 3).then(|| digits.parse().ok()).flatten()
+}
+
 impl App {
     pub(crate) fn handle_session_agent_message(&mut self, session_id: &str, msg: AgentMessage) {
         let Some(session_key) = self.session_key_for_runtime_id(session_id) else {
@@ -843,6 +850,15 @@ impl App {
                 }
             }
             AgentMessage::Error { message } => {
+                let missing_credentials_provider = if Self::resolved_connection_mode() != "server"
+                {
+                    let status = http_status_from_provider_error(&message).unwrap_or(200);
+                    blazer_common::looks_like_missing_credentials(status, &message)
+                        .then(Self::current_client_direct_provider_id)
+                        .flatten()
+                } else {
+                    None
+                };
                 if let Some(s) = self.sessions.get_mut(session_id) {
                     if let Some(stream) = s.streaming_response.as_mut() {
                         stream.last_error = Some(message.clone());
@@ -879,6 +895,20 @@ impl App {
                 }
                 if is_active {
                     self.finalize_streaming_message();
+                    if let Some(provider) = missing_credentials_provider {
+                        let hint = i18n::t(
+                            &self.lang,
+                            "provider-needs-api-key",
+                            &[("provider", &provider)],
+                        )
+                        .to_string();
+                        self.push_system_message(hint.clone());
+                        self.toasts.push(
+                            crate::tui::toast::ToastKind::Warning,
+                            provider,
+                            hint,
+                        );
+                    }
                     self.status = AppStatus::Error(message);
                 } else {
                     if let Some(s) = self.sessions.get_mut(session_id) {
@@ -1067,6 +1097,24 @@ mod llm_call_usage_tests {
         assert_eq!(stream.last_input_tokens, 485_782);
         assert_eq!(app.displayed_token_counts().0, 485_782);
         assert!(!app.context_usage_text().contains("ctx est"));
+    }
+}
+
+#[cfg(test)]
+mod provider_auth_error_tests {
+    use super::http_status_from_provider_error;
+
+    #[test]
+    fn status_is_read_from_normalized_provider_errors() {
+        assert_eq!(
+            http_status_from_provider_error("HTTP 401 (authentication): missing API key"),
+            Some(401)
+        );
+        assert_eq!(
+            http_status_from_provider_error("responses http 403: unauthorized"),
+            Some(403)
+        );
+        assert_eq!(http_status_from_provider_error("connection refused"), None);
     }
 }
 

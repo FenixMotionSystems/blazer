@@ -1,11 +1,58 @@
 use super::*;
 use crate::tr;
+use crossterm::event::KeyEvent;
 
 /// Bound redraws caused by terminals that encode a paste as hundreds of
 /// ordinary key presses. At 60 Hz typing still feels immediate, while the
 /// event loop can drain a pasted block between frames instead of making the
 /// terminal wait for one full render per character.
 const INPUT_REDRAW_MIN: Duration = Duration::from_millis(16);
+#[cfg(windows)]
+const WINDOWS_RAW_MODE_CHECK_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Terminals do not agree on the exact Ctrl+C event shape. Kitty commonly
+/// reports lowercase `c` + CONTROL, while Windows/WezTerm may preserve Shift,
+/// uppercase the character, or surface the ASCII ETX control character.
+fn is_ctrl_c_key(key: &KeyEvent) -> bool {
+    match key.code {
+        KeyCode::Char('\u{3}') => true,
+        KeyCode::Char('c' | 'C') => key.modifiers.contains(KeyModifiers::CONTROL),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod ctrl_c_event_tests {
+    use super::*;
+
+    #[test]
+    fn accepts_terminal_variants_of_ctrl_c() {
+        assert!(is_ctrl_c_key(&KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL,
+        )));
+        assert!(is_ctrl_c_key(&KeyEvent::new(
+            KeyCode::Char('C'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+        )));
+        assert!(is_ctrl_c_key(&KeyEvent::new(
+            KeyCode::Char('\u{3}'),
+            KeyModifiers::NONE,
+        )));
+    }
+
+    #[test]
+    fn plain_or_alt_c_is_not_ctrl_c() {
+        assert!(!is_ctrl_c_key(&KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::NONE,
+        )));
+        assert!(!is_ctrl_c_key(&KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::ALT,
+        )));
+    }
+}
 
 fn is_clear_queue_shortcut(code: KeyCode, modifiers: KeyModifiers) -> bool {
     matches!(code, KeyCode::Char('t' | 'T'))
@@ -87,6 +134,16 @@ where
     let start_time = Instant::now();
     let mut last_draw_time = Instant::now();
     let mut last_modal_was_image_preview = false;
+    let mut last_terminal_title: Option<String> = None;
+    // Opt-in frame timings for reproducing transcript-length regressions.
+    // Only aggregate timings are logged: no chat text, tool output or input.
+    let trace_render = matches!(
+        std::env::var("BLAZER_RENDER_TRACE").as_deref(),
+        Ok("1" | "true")
+    );
+    let mut trace_window_started = Instant::now();
+    let mut trace_frame_ms: Vec<u64> = Vec::new();
+    let mut trace_hover_frames = 0usize;
     // Persists across iterations: set by events/state changes, cleared after draw.
     let mut needs_redraw = true; // draw on first frame
     // Hover moved the highlight and nothing else did.
@@ -131,7 +188,7 @@ where
         // GetConsoleMode per tick) and a no-op on other platforms.
         #[cfg(windows)]
         {
-            if last_windows_raw_check.elapsed() >= Duration::from_secs(1) {
+            if last_windows_raw_check.elapsed() >= WINDOWS_RAW_MODE_CHECK_INTERVAL {
                 last_windows_raw_check = Instant::now();
                 if !crossterm::terminal::is_raw_mode_enabled().unwrap_or(true) {
                     let _ = crossterm::terminal::enable_raw_mode();
@@ -315,6 +372,12 @@ where
         // time-based: while any source is active we redraw at ~25 fps; with
         // nothing animated we keep the power-saving idle pacing below.
         app.tick_smooth_scroll();
+        if app.tick_selection_autoscroll() {
+            needs_redraw = true;
+        }
+        if app.tick_scrollbar_arrow_repeat() {
+            needs_redraw = true;
+        }
         let wants_anim = app.wants_animation_frame();
 
         // Streaming: throttle to 100ms to avoid flicker on fast token streams.
@@ -348,6 +411,8 @@ where
                 || last_draw_time.elapsed() >= Duration::from_millis(1000)
         };
         if should_draw {
+            let trace_started = trace_render.then(Instant::now);
+            let was_hover_frame = hover_dirty && !needs_redraw;
             app.update_context_caches();
             // Ctrl+L — throw away what we believe is on screen and write every
             // cell again. ratatui only sends the cells that CHANGED since the
@@ -362,6 +427,36 @@ where
                 terminal.clear()?;
             }
             terminal.draw(|f| render::ui(f, &mut app))?;
+            let terminal_title = app.terminal_title();
+            if last_terminal_title.as_deref() != Some(terminal_title.as_str()) {
+                let _ = crate::tui::platform::set_terminal_title(&terminal_title);
+                last_terminal_title = Some(terminal_title);
+            }
+            if let Some(started) = trace_started {
+                trace_frame_ms.push(started.elapsed().as_millis() as u64);
+                trace_hover_frames += usize::from(was_hover_frame);
+                if trace_window_started.elapsed() >= Duration::from_secs(5) {
+                    trace_frame_ms.sort_unstable();
+                    let count = trace_frame_ms.len();
+                    let p50 = trace_frame_ms[(count - 1) / 2];
+                    let p95 = trace_frame_ms[(count - 1) * 95 / 100];
+                    let max = trace_frame_ms[count - 1];
+                    let messages = app.active_session().map_or(0, |s| s.messages.len());
+                    tracing::info!(
+                        target: "blazer::render",
+                        frames = count,
+                        hover_frames = trace_hover_frames,
+                        messages,
+                        p50_ms = p50,
+                        p95_ms = p95,
+                        max_ms = max,
+                        "frame timings over five seconds"
+                    );
+                    trace_frame_ms.clear();
+                    trace_hover_frames = 0;
+                    trace_window_started = Instant::now();
+                }
+            }
             last_draw_time = Instant::now();
             needs_redraw = false;
             hover_dirty = false;
@@ -488,6 +583,19 @@ where
             timeout_duration =
                 timeout_duration.min(INPUT_REDRAW_MIN.saturating_sub(last_draw_time.elapsed()));
         }
+        if hover_dirty && !wants_anim && !is_streaming {
+            timeout_duration = timeout_duration.min(
+                Duration::from_millis(animation::ANIM_FRAME_MS)
+                    .saturating_sub(last_draw_time.elapsed()),
+            );
+        }
+        #[cfg(windows)]
+        {
+            timeout_duration = timeout_duration.min(
+                WINDOWS_RAW_MODE_CHECK_INTERVAL
+                    .saturating_sub(last_windows_raw_check.elapsed()),
+            );
+        }
 
         tokio::select! {
                     res = backend_refresh_rx.recv() => {
@@ -597,7 +705,13 @@ where
                     }
                     maybe_evt = reader.next() => {
                         if let Some(Ok(evt)) = maybe_evt {
-                            needs_redraw = true;
+                            // Hover has its own 25 fps budget. Marking every
+                            // MouseMoved as an urgent redraw bypassed that
+                            // budget, making long transcripts progressively
+                            // slower under a moving pointer.
+                            if !matches!(&evt, Event::Mouse(mouse) if mouse.kind == MouseEventKind::Moved) {
+                                needs_redraw = true;
+                            }
                             match evt {
                         Event::Key(key) if key.kind == KeyEventKind::Release => {
                             match key.code {
@@ -630,10 +744,43 @@ where
                                 state = ?key.state,
                                 "key pressed"
                             );
-                            let is_copy_shortcut = key.code == KeyCode::Char('c')
-                                && key.modifiers.contains(KeyModifiers::CONTROL);
+                            let is_copy_shortcut = is_ctrl_c_key(&key);
                             if !is_copy_shortcut && app.selection_anchor.is_some() {
                                 app.clear_selection();
+                            }
+                            if is_copy_shortcut {
+                                if let Some(selected_input) = app.input_selection_text() {
+                                    if !selected_input.trim().is_empty() {
+                                        let _ = try_copy_to_clipboard(&selected_input);
+                                        continue;
+                                    }
+                                }
+                                // P12d — same full-range extraction as the
+                                // mouse-release copy path above.
+                                let full_range =
+                                    crate::tui::render::chat::selected_transcript_text(&app)
+                                        .filter(|t| !t.trim().is_empty());
+                                let chat_sel =
+                                    full_range.unwrap_or_else(|| app.selection_text.clone());
+                                if !chat_sel.trim().is_empty() {
+                                    let _ = try_copy_to_clipboard(&chat_sel);
+                                    app.pending_selection_copy = false;
+                                    app.clear_selection();
+                                    continue;
+                                }
+                                if app
+                                    .exit_prompt_until
+                                    .map_or(false, |t| Instant::now() < t)
+                                {
+                                    let last_session_id = app
+                                        .active_session()
+                                        .and_then(|s| s.session.as_ref())
+                                        .map(|s| s.id.clone());
+                                    return Ok(last_session_id);
+                                }
+                                app.exit_prompt_until =
+                                    Some(Instant::now() + Duration::from_secs(2));
+                                continue;
                             }
                             match (key.code, key.modifiers) {
                                 // Ctrl+D twice on the same row deletes a saved
@@ -654,35 +801,6 @@ where
                                         app.raise_session_delete_toast(kind, message);
                                     }
                                     continue;
-                                }
-                                (KeyCode::Char('c'), KeyModifiers::CONTROL) => {
-                                    if let Some(selected_input) = app.input_selection_text() {
-                                        if !selected_input.trim().is_empty() {
-                                            let _ = try_copy_to_clipboard(&selected_input);
-                                            continue;
-                                        }
-                                    }
-                                    // P12d — same full-range extraction as the
-                                    // mouse-release copy path above.
-                                    let full_range =
-                                        crate::tui::render::chat::selected_transcript_text(&app)
-                                            .filter(|t| !t.trim().is_empty());
-                                    let chat_sel = full_range.unwrap_or_else(|| app.selection_text.clone());
-                                    if !chat_sel.trim().is_empty() {
-                                        let _ = try_copy_to_clipboard(&chat_sel);
-                                        app.pending_selection_copy = false;
-                                        app.clear_selection();
-                                        continue;
-                                    }
-                                    if app.exit_prompt_until.map_or(false, |t| Instant::now() < t) {
-                                        let last_session_id = app
-                                            .active_session()
-                                            .and_then(|s| s.session.as_ref())
-                                            .map(|s| s.id.clone());
-                                        return Ok(last_session_id); // second Ctrl+C within window → exit
-                                    }
-                                    // First Ctrl+C → open 2-second confirmation window
-                                    app.exit_prompt_until = Some(Instant::now() + Duration::from_secs(2));
                                 }
                                 (KeyCode::Char('x'), modifiers)
                                     if modifiers.contains(KeyModifiers::CONTROL) && app.modal.is_none() =>
@@ -2233,6 +2351,13 @@ where
                             MouseEventKind::Down(crossterm::event::MouseButton::Left) => {
                                 if app.modal.is_none() {
                                     app.mouse_dragged = false;
+                                    if app.begin_scrollbar_arrow_repeat(mouse.column, mouse.row) {
+                                        continue;
+                                    }
+                                    if app.begin_scrollbar_drag(mouse.column, mouse.row) {
+                                        app.drag_scrollbar_to(mouse.row);
+                                        continue;
+                                    }
                                     if app.selectable_chat_area.map_or(false, |area| {
                                         mouse.column >= area.x
                                             && mouse.column < area.x + area.width
@@ -2284,6 +2409,7 @@ where
                                 }
                             }
                             MouseEventKind::Drag(crossterm::event::MouseButton::Left) => {
+                                app.hover_pos = Some((mouse.column, mouse.row));
                                 // P7c — scrollbar thumb drag wins over
                                 // text selection: when the user grabs
                                 // the thumb we route every Drag event
@@ -2332,19 +2458,17 @@ where
                                         // Edge-scroll: if dragging near top/bottom of chat area, scroll
                                         const EDGE_ROWS: u16 = 3;
                                         if mouse.row <= area.y + EDGE_ROWS {
-                                            app.scroll_up_by(1);
-                                            app.selection_autoscroll = Some(
+                                            app.begin_selection_autoscroll(
                                                 crate::tui::models::SelectionAutoscroll::Up,
                                             );
                                         } else if mouse.row
                                             >= area.y + area.height.saturating_sub(EDGE_ROWS + 1)
                                         {
-                                            app.scroll_down_by(1);
-                                            app.selection_autoscroll = Some(
+                                            app.begin_selection_autoscroll(
                                                 crate::tui::models::SelectionAutoscroll::Down,
                                             );
                                         } else {
-                                            app.selection_autoscroll = None;
+                                            app.stop_selection_autoscroll();
                                         }
                                     }
                                 }
@@ -2379,6 +2503,10 @@ where
                                 }
                             }
                             MouseEventKind::Up(crossterm::event::MouseButton::Left) => {
+                                if app.stop_scrollbar_arrow_repeat() {
+                                    app.mouse_dragged = false;
+                                    continue;
+                                }
                                 // P7c — releasing the scrollbar thumb
                                 // ends the drag; don't fall through to
                                 // the click handler (which would
@@ -2394,7 +2522,7 @@ where
                                     } else {
                                         app.clear_selection();
                                     }
-                                    app.selection_autoscroll = None;
+                                    app.stop_selection_autoscroll();
                                 } else {
                                     app.clear_selection();
                                     app.handle_click(mouse.column, mouse.row);

@@ -1900,7 +1900,6 @@ pub fn render_effort_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
             Constraint::Length(1),
             Constraint::Length(3),
             Constraint::Min(0),
-            Constraint::Length(1),
         ])
         .split(inner);
 
@@ -1951,11 +1950,6 @@ pub fn render_effort_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
 
     let mut state = ListState::default().with_selected(Some(modal.selected));
     f.render_stateful_widget(List::new(items), chunks[2], &mut state);
-
-    f.render_widget(
-        Paragraph::new("[Enter] aplicar  [Esc] cancelar").style(Style::default().fg(theme.fg_dim)),
-        chunks[3],
-    );
 }
 
 pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
@@ -2668,11 +2662,17 @@ pub fn render_mcp_registry_picker_modal(f: &mut Frame, app: &mut App, theme: &Th
 
     f.render_widget(Clear, area);
 
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .title(format!(" {} ", modal.title))
-        .border_style(Style::default().fg(theme.primary));
+    let block = hints::picker_block(
+        modal.title.clone(),
+        &[
+            ("escribe", "filtrar"),
+            ("↑↓", "mover"),
+            ("Enter", "elegir"),
+            ("Esc", "cerrar"),
+        ],
+        area.width,
+        theme,
+    );
 
     f.render_widget(block, area);
 
@@ -3363,7 +3363,13 @@ pub fn render_task_models_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
 
     let block = hints::picker_block(
         "Modelos por tarea",
-        &hints::LIST_HINTS,
+        &[
+            ("↑↓", "tarea"),
+            ("←→", "cambiar"),
+            ("Enter", "modelo"),
+            ("⌫", "limpiar"),
+            ("Esc", "salir"),
+        ],
         area.width,
         theme,
     );
@@ -3384,7 +3390,6 @@ pub fn render_task_models_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
             Constraint::Length(3), // Visión
             Constraint::Length(1), // Gap
             Constraint::Length(1), // Footnote (mode-dependent)
-            Constraint::Length(1), // Key hints
             Constraint::Length(2), // Error
         ])
         .split(inner);
@@ -3441,16 +3446,10 @@ pub fn render_task_models_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         chunks[6],
     );
 
-    f.render_widget(
-        Paragraph::new("↑↓ tarea   ←→ cambiar   ⏎ modelo   ⌫ limpiar   esc salir")
-            .style(Style::default().fg(theme.fg_dim)),
-        chunks[7],
-    );
-
     if let Some(err) = modal.error.clone() {
         f.render_widget(
             Paragraph::new(err).style(Style::default().fg(theme.error)),
-            chunks[8],
+            chunks[7],
         );
     }
 }

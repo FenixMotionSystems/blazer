@@ -289,7 +289,7 @@ impl App {
                         ts, title, preview, mode
                     ));
                 }
-                SessionEntry::CompactionLink { .. } => {}
+                SessionEntry::CompactionLink { .. } | SessionEntry::LlmCallUsage { .. } => {}
             }
         }
 
@@ -316,6 +316,7 @@ impl App {
                     | SessionEntry::Artifact { .. }
                     | SessionEntry::SessionStart { .. }
                     | SessionEntry::SessionMeta { .. }
+                    | SessionEntry::LlmCallUsage { .. }
                     | SessionEntry::CompactionLink { .. } => None,
                 })
                 .collect::<Vec<_>>(),

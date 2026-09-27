@@ -1,6 +1,195 @@
 use super::*;
 
+const SELECTION_AUTOSCROLL_INTERVAL: Duration = Duration::from_millis(60);
+const SCROLLBAR_REPEAT_DELAY: Duration = Duration::from_millis(320);
+const SCROLLBAR_REPEAT_INTERVAL: Duration = Duration::from_millis(75);
+const SCROLLBAR_ARROW_LINES: usize = 3;
+
 impl App {
+    /// Begin (or change) edge-scroll while extending a mouse selection. One
+    /// line is applied immediately for feedback; further movement is driven by
+    /// `tick_selection_autoscroll`, not by the terminal's Drag event rate.
+    pub(crate) fn begin_selection_autoscroll(&mut self, direction: SelectionAutoscroll) {
+        self.begin_selection_autoscroll_at(direction, Instant::now());
+    }
+
+    fn begin_selection_autoscroll_at(&mut self, direction: SelectionAutoscroll, now: Instant) {
+        if self.selection_autoscroll == Some(direction) {
+            return;
+        }
+        self.selection_autoscroll = Some(direction);
+        self.selection_autoscroll_last = Some(now);
+        self.selection_autoscroll_step(direction, 1);
+    }
+
+    pub(crate) fn stop_selection_autoscroll(&mut self) {
+        self.selection_autoscroll = None;
+        self.selection_autoscroll_last = None;
+    }
+
+    /// Advance edge-scroll on a wall-clock cadence. Returns whether the view
+    /// changed and therefore needs a frame. Catch-up is capped so a suspended
+    /// terminal resumes smoothly instead of jumping through the transcript.
+    pub(crate) fn tick_selection_autoscroll(&mut self) -> bool {
+        self.tick_selection_autoscroll_at(Instant::now())
+    }
+
+    fn tick_selection_autoscroll_at(&mut self, now: Instant) -> bool {
+        let Some(direction) = self.selection_autoscroll else {
+            return false;
+        };
+        let Some(last) = self.selection_autoscroll_last else {
+            self.selection_autoscroll_last = Some(now);
+            return false;
+        };
+        let elapsed = now.saturating_duration_since(last);
+        let steps =
+            (elapsed.as_millis() / SELECTION_AUTOSCROLL_INTERVAL.as_millis()).min(3) as usize;
+        if steps == 0 {
+            return false;
+        }
+        self.selection_autoscroll_last =
+            Some(last + SELECTION_AUTOSCROLL_INTERVAL * u32::try_from(steps).unwrap_or(3));
+        self.selection_autoscroll_step(direction, steps)
+    }
+
+    fn selection_autoscroll_step(&mut self, direction: SelectionAutoscroll, lines: usize) -> bool {
+        let Some(area) = self.selectable_chat_area else {
+            self.stop_selection_autoscroll();
+            return false;
+        };
+        let max_scroll = self
+            .active_session()
+            .map_or(0, |session| session.last_max_scroll)
+            .max(self.scroll_area.map_or(0, |scroll| scroll.max_scroll));
+        let current = self.resolved_scroll_offset().min(max_scroll);
+        let next = match direction {
+            SelectionAutoscroll::Up => current.saturating_sub(lines.max(1)),
+            SelectionAutoscroll::Down => current.saturating_add(lines.max(1)).min(max_scroll),
+        };
+        if next == current {
+            return false;
+        }
+
+        self.cancel_smooth_scroll();
+        if let Some(session) = self.active_session_mut() {
+            session.scroll_offset = next;
+        }
+
+        // Keep extending the content-space endpoint even though no new mouse
+        // event arrives while the pointer is held still at the edge.
+        let (mouse_col, _) = self.hover_pos.unwrap_or((area.x, area.y));
+        let col = mouse_col
+            .clamp(area.x, area.x + area.width.saturating_sub(1))
+            .saturating_sub(area.x);
+        let viewport_row = match direction {
+            SelectionAutoscroll::Up => 0,
+            SelectionAutoscroll::Down => area.height.saturating_sub(1) as usize,
+        };
+        self.selection_focus = Some(SelectionPoint {
+            session_id: self.active_session_id.clone().unwrap_or_default(),
+            content_line: next.saturating_add(viewport_row),
+            col,
+        });
+        self.mouse_dragged = true;
+        true
+    }
+
+    /// Handle mouse-down on ▲/▼. The first movement is immediate; holding the
+    /// button is continued by `tick_scrollbar_arrow_repeat` after a familiar
+    /// GUI-style initial delay.
+    pub(crate) fn begin_scrollbar_arrow_repeat(&mut self, col: u16, row: u16) -> bool {
+        self.begin_scrollbar_arrow_repeat_at(col, row, Instant::now())
+    }
+
+    fn begin_scrollbar_arrow_repeat_at(&mut self, col: u16, row: u16, now: Instant) -> bool {
+        let Some(area) = self.scroll_area else {
+            return false;
+        };
+        let scrollbar_x = area.area.x + area.area.width.saturating_sub(1);
+        if col != scrollbar_x {
+            return false;
+        }
+        let direction = if row == area.area.y {
+            SelectionAutoscroll::Up
+        } else if row == area.area.y + area.area.height.saturating_sub(1) {
+            SelectionAutoscroll::Down
+        } else {
+            return false;
+        };
+
+        if self.scrollbar_arrow_repeat == Some(direction) {
+            return true;
+        }
+        self.cancel_smooth_scroll();
+        self.stop_selection_autoscroll();
+        self.scrollbar_arrow_repeat = Some(direction);
+        self.scrollbar_arrow_repeat_next = Some(now + SCROLLBAR_REPEAT_DELAY);
+        self.scrollbar_arrow_step(direction, SCROLLBAR_ARROW_LINES);
+        true
+    }
+
+    pub(crate) fn stop_scrollbar_arrow_repeat(&mut self) -> bool {
+        let was_active = self.scrollbar_arrow_repeat.take().is_some();
+        self.scrollbar_arrow_repeat_next = None;
+        was_active
+    }
+
+    pub(crate) fn tick_scrollbar_arrow_repeat(&mut self) -> bool {
+        self.tick_scrollbar_arrow_repeat_at(Instant::now())
+    }
+
+    fn tick_scrollbar_arrow_repeat_at(&mut self, now: Instant) -> bool {
+        let Some(direction) = self.scrollbar_arrow_repeat else {
+            return false;
+        };
+        let Some(next) = self.scrollbar_arrow_repeat_next else {
+            self.scrollbar_arrow_repeat_next = Some(now + SCROLLBAR_REPEAT_DELAY);
+            return false;
+        };
+        if now < next {
+            return false;
+        }
+        let repeats = (1
+            + now
+                .saturating_duration_since(next)
+                .as_millis()
+                .checked_div(SCROLLBAR_REPEAT_INTERVAL.as_millis())
+                .unwrap_or(0))
+        .min(3) as usize;
+        self.scrollbar_arrow_repeat_next = Some(
+            next + SCROLLBAR_REPEAT_INTERVAL * u32::try_from(repeats).unwrap_or(3),
+        );
+        self.scrollbar_arrow_step(
+            direction,
+            SCROLLBAR_ARROW_LINES.saturating_mul(repeats),
+        )
+    }
+
+    pub(crate) fn scrollbar_arrow_step(
+        &mut self,
+        direction: SelectionAutoscroll,
+        lines: usize,
+    ) -> bool {
+        let max_scroll = self
+            .active_session()
+            .map_or(0, |session| session.last_max_scroll)
+            .max(self.scroll_area.map_or(0, |scroll| scroll.max_scroll));
+        let current = self.resolved_scroll_offset().min(max_scroll);
+        let next = match direction {
+            SelectionAutoscroll::Up => current.saturating_sub(lines.max(1)),
+            SelectionAutoscroll::Down => current.saturating_add(lines.max(1)).min(max_scroll),
+        };
+        if next == current {
+            return false;
+        }
+        self.cancel_smooth_scroll();
+        if let Some(session) = self.active_session_mut() {
+            session.scroll_offset = next;
+        }
+        true
+    }
+
     /// Resolved scroll offset of the active session: the `usize::MAX`
     /// pinned-at-bottom sentinel maps to the last frame's `max_scroll`.
     /// The render resolves the pin LOCALLY (`final_scroll`, chat.rs) and
@@ -276,6 +465,46 @@ impl App {
         self.smooth_scroll_lines(delta);
     }
 
+    /// Start a scrollbar drag on mouse-down, while the pointer is actually on
+    /// the thumb. Historically this was reached through `handle_click`, which
+    /// only runs on mouse-up; the drag therefore began after the button had
+    /// already been released and could never update live.
+    pub(crate) fn begin_scrollbar_drag(&mut self, col: u16, row: u16) -> bool {
+        let Some((scrollbar_x, thumb_top, thumb_height)) = self.scrollbar_thumb_geometry() else {
+            return false;
+        };
+        if col != scrollbar_x
+            || row < thumb_top
+            || row >= thumb_top.saturating_add(thumb_height)
+        {
+            return false;
+        }
+        self.cancel_smooth_scroll();
+        self.stop_selection_autoscroll();
+        self.scrollbar_drag = Some((row - thumb_top) as isize);
+        true
+    }
+
+    fn scrollbar_thumb_geometry(&self) -> Option<(u16, u16, u16)> {
+        let area = self.scroll_area?;
+        let track_height = area.area.height.saturating_sub(2) as usize;
+        if track_height == 0 || area.max_scroll == 0 {
+            return None;
+        }
+        let thumb_height = ((track_height * area.visible_height.max(1))
+            / area.total_lines.max(1))
+        .max(1)
+        .min(track_height);
+        let usable = track_height.saturating_sub(thumb_height);
+        let scroll = self.resolved_scroll_offset().min(area.max_scroll);
+        let thumb_pos = usable * scroll / area.max_scroll;
+        Some((
+            area.area.x + area.area.width.saturating_sub(1),
+            area.area.y + 1 + thumb_pos as u16,
+            thumb_height as u16,
+        ))
+    }
+
     /// P7c — map a cursor row to `scroll_offset` while a scrollbar
     /// thumb drag is in flight. The `ScrollArea` already knows the
     /// track height, the visible height and the total content height
@@ -304,7 +533,9 @@ impl App {
         }
         // row is the absolute screen row; the track starts at
         // area.area.y + 1 (below the ▲ button).
-        let rel = (row as isize - area.area.y as isize - 1).clamp(0, usable as isize) as usize;
+        let grab_offset = self.scrollbar_drag.unwrap_or(0);
+        let rel = (row as isize - area.area.y as isize - 1 - grab_offset)
+            .clamp(0, usable as isize) as usize;
         let new_scroll = (rel * max_scroll) / usable;
         if let Some(s) = self.active_session_mut() {
             s.scroll_offset = new_scroll.min(max_scroll);
@@ -424,6 +655,166 @@ mod wheel_under_cursor_tests {
             original_active,
             "active session's scroll must not change when wheel hits a swarm panel"
         );
+    }
+}
+
+#[cfg(test)]
+mod selection_edge_scroll_tests {
+    use super::*;
+    use ratatui::layout::Rect;
+
+    fn selecting_app() -> App {
+        let mut app = App::default();
+        app.scroll_area = Some(ScrollArea {
+            area: Rect::new(0, 0, 80, 12),
+            total_lines: 200,
+            visible_height: 10,
+            max_scroll: 190,
+        });
+        app.selectable_chat_area = Some(Rect::new(0, 1, 79, 10));
+        app.hover_pos = Some((7, 10));
+        let session_id = app.active_session_id.clone().unwrap();
+        app.selection_anchor = Some(SelectionPoint {
+            session_id: session_id.clone(),
+            content_line: 50,
+            col: 2,
+        });
+        app.selection_focus = app.selection_anchor.clone();
+        let session = app.active_session_mut().unwrap();
+        session.scroll_offset = 50;
+        session.last_max_scroll = 190;
+        app
+    }
+
+    #[test]
+    fn holding_selection_at_edge_scrolls_on_time_not_drag_events() {
+        let mut app = selecting_app();
+        let now = Instant::now();
+
+        app.begin_selection_autoscroll_at(SelectionAutoscroll::Down, now);
+        assert_eq!(app.active_session().unwrap().scroll_offset, 51);
+        assert_eq!(app.selection_focus.as_ref().unwrap().content_line, 60);
+
+        // Repeated Drag notifications must not accelerate the scroll.
+        for _ in 0..20 {
+            app.begin_selection_autoscroll_at(SelectionAutoscroll::Down, now);
+        }
+        assert_eq!(app.active_session().unwrap().scroll_offset, 51);
+
+        assert!(!app.tick_selection_autoscroll_at(
+            now + SELECTION_AUTOSCROLL_INTERVAL - Duration::from_millis(1)
+        ));
+        assert!(app.tick_selection_autoscroll_at(now + SELECTION_AUTOSCROLL_INTERVAL));
+        assert_eq!(app.active_session().unwrap().scroll_offset, 52);
+        assert_eq!(app.selection_focus.as_ref().unwrap().content_line, 61);
+    }
+
+    #[test]
+    fn releasing_selection_stops_the_animation_source() {
+        let mut app = selecting_app();
+        app.begin_selection_autoscroll_at(SelectionAutoscroll::Up, Instant::now());
+        assert!(app.wants_animation_frame());
+
+        app.stop_selection_autoscroll();
+
+        assert!(app.selection_autoscroll.is_none());
+        assert!(app.selection_autoscroll_last.is_none());
+    }
+}
+
+#[cfg(test)]
+mod live_scrollbar_drag_tests {
+    use super::*;
+    use ratatui::layout::Rect;
+
+    fn draggable_app() -> App {
+        let mut app = App::default();
+        app.scroll_area = Some(ScrollArea {
+            area: Rect::new(0, 0, 80, 12),
+            total_lines: 100,
+            visible_height: 40,
+            max_scroll: 60,
+        });
+        let session = app.active_session_mut().unwrap();
+        session.scroll_offset = 30;
+        session.last_max_scroll = 60;
+        app
+    }
+
+    #[test]
+    fn mouse_down_on_thumb_starts_drag_and_keeps_grab_offset() {
+        let mut app = draggable_app();
+        // track=10, thumb=4, usable=6, scroll=30/60 => thumb top row 4.
+        // Grab its third cell so a live drag must preserve offset 2.
+        assert!(app.begin_scrollbar_drag(79, 6));
+        assert_eq!(app.scrollbar_drag, Some(2));
+
+        app.drag_scrollbar_to(7);
+
+        assert_eq!(
+            app.active_session().unwrap().scroll_offset,
+            40,
+            "moving the grabbed point down one row moves thumb top from 3 to 4"
+        );
+    }
+
+    #[test]
+    fn mouse_down_outside_thumb_does_not_start_drag() {
+        let mut app = draggable_app();
+        assert!(!app.begin_scrollbar_drag(78, 6));
+        assert!(!app.begin_scrollbar_drag(79, 2));
+        assert!(app.scrollbar_drag.is_none());
+    }
+}
+
+#[cfg(test)]
+mod scrollbar_arrow_repeat_tests {
+    use super::*;
+    use ratatui::layout::Rect;
+
+    fn repeat_app() -> App {
+        let mut app = App::default();
+        app.scroll_area = Some(ScrollArea {
+            area: Rect::new(0, 0, 80, 12),
+            total_lines: 100,
+            visible_height: 40,
+            max_scroll: 60,
+        });
+        let session = app.active_session_mut().unwrap();
+        session.scroll_offset = 30;
+        session.last_max_scroll = 60;
+        app
+    }
+
+    #[test]
+    fn held_arrow_repeats_after_delay_at_a_fixed_clock_rate() {
+        let mut app = repeat_app();
+        let now = Instant::now();
+
+        assert!(app.begin_scrollbar_arrow_repeat_at(79, 11, now));
+        assert_eq!(app.active_session().unwrap().scroll_offset, 33);
+
+        // Extra Down events neither add steps nor postpone the repeat.
+        assert!(app.begin_scrollbar_arrow_repeat_at(79, 11, now + Duration::from_millis(20)));
+        assert_eq!(app.active_session().unwrap().scroll_offset, 33);
+        assert!(!app.tick_scrollbar_arrow_repeat_at(
+            now + SCROLLBAR_REPEAT_DELAY - Duration::from_millis(1)
+        ));
+
+        assert!(app.tick_scrollbar_arrow_repeat_at(now + SCROLLBAR_REPEAT_DELAY));
+        assert_eq!(app.active_session().unwrap().scroll_offset, 36);
+        assert!(app.stop_scrollbar_arrow_repeat());
+        assert!(!app.stop_scrollbar_arrow_repeat());
+    }
+
+    #[test]
+    fn top_arrow_moves_up_from_pinned_bottom() {
+        let mut app = repeat_app();
+        app.active_session_mut().unwrap().scroll_offset = usize::MAX;
+
+        assert!(app.begin_scrollbar_arrow_repeat_at(79, 0, Instant::now()));
+
+        assert_eq!(app.active_session().unwrap().scroll_offset, 57);
     }
 }
 
