@@ -4,20 +4,29 @@ use super::text_utils::prev_char_boundary;
 use blazer_common::llm::load_direct_provider_catalog;
 use blazer_common::{auth_lookup_namespaces, resolve_provider_api_key, store_provider_api_key};
 use regex::RegexBuilder;
+use unicode_normalization::UnicodeNormalization;
 
+/// Lowercase a provider-search string and take the accents off, so a query
+/// typed without them still finds the provider that has them.
+///
+/// Unicode normalisation, not a table of accented letters: decomposing and
+/// dropping the combining marks folds everything the table would have had to
+/// enumerate, including the ones nobody thought of — `ç` was the last one
+/// standing, and a table is a list of the mistakes somebody has already made.
+/// It also makes NFC and NFD spellings of the same word fold to the same
+/// thing, which a table never could.
+///
+/// `ñ` is folded to `n` here, as it always was: this is a search box, so
+/// someone typing "manana" has to find "mañana".
+///
+/// Everything that is not a letter or a digit goes: the haystack is a URL and a
+/// model name glued together, and a query that keeps its punctuation would not
+/// match across the glue.
 fn fold_provider_search_text(value: &str) -> String {
     value
-        .chars()
-        .flat_map(|ch| ch.to_lowercase())
-        .map(|ch| match ch {
-            'á' | 'à' | 'ä' | 'â' | 'ã' | 'å' => 'a',
-            'é' | 'è' | 'ë' | 'ê' => 'e',
-            'í' | 'ì' | 'ï' | 'î' => 'i',
-            'ó' | 'ò' | 'ö' | 'ô' | 'õ' => 'o',
-            'ú' | 'ù' | 'ü' | 'û' => 'u',
-            'ñ' => 'n',
-            other => other,
-        })
+        .nfd()
+        .filter(|ch| !unicode_normalization::char::is_combining_mark(*ch))
+        .flat_map(char::to_lowercase)
         .filter(|ch| ch.is_alphanumeric())
         .collect()
 }
@@ -1162,22 +1171,28 @@ mod tests {
     }
 
     fn refilter_for(query: &str) -> ProviderPickerModal {
-        let entries = vec![
-            chatgpt_entry(),
-            ProviderPickerEntry {
-                label: "OpenAI API".into(),
-                detail: "openai.com · gpt-4.1".into(),
-                provider_id: "openai".into(),
-                current: false,
-                source: ProviderPickerSource::Direct,
-                api_key_configured: true,
-                api_key_env: None,
-                provider_kind: Some("openai".into()),
-                base_url: Some("https://api.openai.com/v1".into()),
-                model_name: Some("gpt-4.1".into()),
-                configured: true,
-            },
-        ];
+        refilter_entries(
+            vec![
+                chatgpt_entry(),
+                ProviderPickerEntry {
+                    label: "OpenAI API".into(),
+                    detail: "openai.com · gpt-4.1".into(),
+                    provider_id: "openai".into(),
+                    current: false,
+                    source: ProviderPickerSource::Direct,
+                    api_key_configured: true,
+                    api_key_env: None,
+                    provider_kind: Some("openai".into()),
+                    base_url: Some("https://api.openai.com/v1".into()),
+                    model_name: Some("gpt-4.1".into()),
+                    configured: true,
+                },
+            ],
+            query,
+        )
+    }
+
+    fn refilter_entries(entries: Vec<ProviderPickerEntry>, query: &str) -> ProviderPickerModal {
         let mut modal = ProviderPickerModal {
             title: String::new(),
             subtitle: String::new(),
@@ -1191,6 +1206,63 @@ mod tests {
         };
         App::refilter_provider_picker(&mut modal);
         modal
+    }
+
+    /// The accent fold used to be a hand-written table of accented vowels, so
+    /// anything the author had not typed yet stayed accented: `ç` never became
+    /// `c` and "Français" could not be found by "francais". A table is a list of
+    /// the mistakes somebody has already made.
+    #[test]
+    fn the_search_fold_covers_more_than_the_vowels() {
+        assert_eq!(fold_provider_search_text("Suscripción"), "suscripcion");
+        assert_eq!(fold_provider_search_text("Français"), "francais");
+        assert_eq!(fold_provider_search_text("über"), "uber");
+        assert_eq!(fold_provider_search_text("MÜNCHEN"), "munchen");
+        // ñ keeps folding to n. The picker has always done that, and someone
+        // typing "manana" expects to find "mañana"; it is a search box, not a
+        // spell checker.
+        assert_eq!(fold_provider_search_text("mañana"), "manana");
+    }
+
+    /// NFC and NFD are the same word in two byte sequences, and which one a
+    /// config file or a model happens to emit is not something a search should
+    /// depend on.
+    #[test]
+    fn the_search_fold_does_not_care_how_the_accents_were_encoded() {
+        let nfc = "Français";
+        let nfd = "Franc\u{301}ais";
+        assert_ne!(nfc, nfd, "the two spellings really are different bytes");
+        assert_eq!(
+            fold_provider_search_text(nfc),
+            fold_provider_search_text(nfd)
+        );
+        assert_eq!(fold_provider_search_text("Suscripción"), "suscripcion");
+    }
+
+    /// End to end, on a provider whose OWN name carries the accent. The ChatGPT
+    /// row was already findable by "suscripcion" only because its search text
+    /// carries a hard-coded alias next to the label.
+    #[test]
+    fn an_accent_in_the_providers_own_name_is_searchable() {
+        let entries = || {
+            vec![ProviderPickerEntry {
+                label: "Français IA".into(),
+                detail: "exemple.fr · grand-v2".into(),
+                provider_id: "frax".into(),
+                current: false,
+                source: ProviderPickerSource::Direct,
+                api_key_configured: true,
+                api_key_env: None,
+                provider_kind: Some("openai_compat".into()),
+                base_url: Some("https://api.exemple.fr/v1".into()),
+                model_name: Some("grand-v2".into()),
+                configured: true,
+            }]
+        };
+        for query in ["francais", "Français", "franc"] {
+            let modal = refilter_entries(entries(), query);
+            assert_eq!(modal.filtered_indices, vec![0], "query: {query}");
+        }
     }
 
     #[test]

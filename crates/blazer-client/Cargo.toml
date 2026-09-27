@@ -60,6 +60,8 @@ regex.workspace = true
 urlencoding = "2"
 unicode-segmentation = "1.13"
 unicode-width = "0.2"
+# Accent folding for the provider search (NFD + drop the combining marks).
+unicode-normalization = "0.1"
 
 # Logging
 tracing = "0.1"
