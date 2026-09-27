@@ -42,6 +42,8 @@
   let newProviderApiKey = $state('');
   let newProviderSecretMode = $state<'none' | 'inline' | 'chatgpt'>('none');
   let newProviderVision = $state(false);
+  let newProviderAudio = $state(false);
+  let newProviderVideo = $state(false);
 
   let removeBusy = $state(false);
   let removeMsg = $state('');
@@ -169,11 +171,15 @@
         modelName: model,
         apiKey: newProviderSecretMode === 'inline' ? newProviderApiKey : undefined,
         visionSupported: newProviderVision,
+        audioSupported: newProviderAudio,
+        videoSupported: newProviderVideo,
       });
       newProviderMsg = 'Provider añadido y activado';
       newProviderMsgKind = 'ok';
       newProviderApiKey = '';
       newProviderVision = false;
+      newProviderAudio = false;
+      newProviderVideo = false;
     } catch (error) {
       newProviderMsg = (error as Error).message;
       newProviderMsgKind = 'error';
@@ -304,6 +310,14 @@
       <label class="check-row">
         <input type="checkbox" bind:checked={newProviderVision} />
         {copy.providerHasVision}
+      </label>
+      <label class="check-row">
+        <input type="checkbox" bind:checked={newProviderAudio} />
+        {copy.providerHasAudio}
+      </label>
+      <label class="check-row">
+        <input type="checkbox" bind:checked={newProviderVideo} />
+        {copy.providerHasVideo}
       </label>
     </div>
 

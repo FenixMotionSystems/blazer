@@ -542,11 +542,13 @@ export async function addBackendProvider(input: {
   apiKey?: string;
   apiKeyEnv?: string;
   visionSupported?: boolean;
+  audioSupported?: boolean;
+  videoSupported?: boolean;
 }): Promise<void> {
   const baseUrl = serverBaseUrl();
   if (!baseUrl) return;
 
-  const payload: Record<string, string | boolean> = {
+  const payload: Record<string, string | boolean | string[]> = {
     id: input.id.trim(),
   };
   if (input.label?.trim()) payload.label = input.label.trim();
@@ -557,6 +559,16 @@ export async function addBackendProvider(input: {
   if (input.apiKey !== undefined) payload.apiKey = input.apiKey;
   if (input.apiKeyEnv !== undefined) payload.apiKeyEnv = input.apiKeyEnv;
   if (input.visionSupported) payload.visionSupported = true;
+  // The full input list only when audio or video is declared: providers the
+  // catalogue does not know (PrimaLabs) cannot get them any other way.
+  if (input.audioSupported || input.videoSupported) {
+    payload.inputModalities = [
+      'text',
+      ...(input.visionSupported ? ['image'] : []),
+      ...(input.audioSupported ? ['audio'] : []),
+      ...(input.videoSupported ? ['video'] : []),
+    ];
+  }
 
   const res = await serverFetch(`${baseUrl}/api/backend/add-provider`, {
     method: 'POST',

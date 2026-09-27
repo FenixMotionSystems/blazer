@@ -259,6 +259,10 @@ pub struct AddProviderRequest {
     pub api_key_env: Option<String>,
     #[serde(default)]
     pub vision_supported: Option<bool>,
+    /// What the provider's models accept as input ("text", "image", "audio",
+    /// "video"). Needed for providers the catalogue does not list.
+    #[serde(default)]
+    pub input_modalities: Option<Vec<String>>,
 }
 
 fn deserialize_provider_source_hint<'de, D>(
@@ -1485,6 +1489,7 @@ impl BackendManager {
             .filter(|value| !value.is_empty())
             .map(ToOwned::to_owned);
         let vision_supported = request.vision_supported.unwrap_or(false);
+        let input_modalities = request.input_modalities.clone();
 
         let manual_provider = label.is_some()
             || provider_kind.is_some()
@@ -1517,7 +1522,7 @@ impl BackendManager {
                 model_context_sizes: BTreeMap::new(),
                 model_output_tokens: BTreeMap::new(),
                 model_vision_support: BTreeMap::new(),
-                input_modalities: None,
+                input_modalities: input_modalities.clone(),
                 model_input_modalities: BTreeMap::new(),
                 api_key: api_key.clone(),
                 api_key_env,
@@ -1558,7 +1563,7 @@ impl BackendManager {
                 model_context_sizes: BTreeMap::new(),
                 model_output_tokens: BTreeMap::new(),
                 model_vision_support: BTreeMap::new(),
-                input_modalities: None,
+                input_modalities: input_modalities.clone(),
                 model_input_modalities: BTreeMap::new(),
                 api_key: api_key.clone(),
                 api_key_env: api_key_env.or_else(|| preset.api_key_env.map(|s| s.to_string())),
@@ -2249,6 +2254,19 @@ pub(crate) mod tests {
         let json = r#"{"id":"mylocal","baseUrl":"http://x/v1","modelName":"m","visionSupported":true}"#;
         let req: AddProviderRequest = serde_json::from_str(json).unwrap();
         assert_eq!(req.vision_supported, Some(true));
+    }
+
+    // A provider models.dev does not list (PrimaLabs) can only get audio or
+    // video if whoever adds it says so: measured 2026-09-27, PrimaLabs serves
+    // MiMo with image and video but rejects audio.
+    #[test]
+    fn add_provider_request_accepts_input_modalities() {
+        let json = r#"{"id":"primalabs","baseUrl":"https://api.primalabs.ai/v1","modelName":"primalabs-ai/MiMo-V2.6-Pro-RL","inputModalities":["text","image","video"]}"#;
+        let req: AddProviderRequest = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            req.input_modalities,
+            Some(vec!["text".to_string(), "image".to_string(), "video".to_string()])
+        );
     }
 
     fn catalog_entry(
