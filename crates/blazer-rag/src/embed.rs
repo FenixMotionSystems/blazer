@@ -162,9 +162,9 @@ impl HttpEmbedder {
         data.sort_by_key(|d| d.index);
         let embeddings: Vec<Vec<f32>> = data.into_iter().map(|d| d.embedding).collect();
 
-        // The LanceDB schema is a fixed-size list of `self.dim`. A vector of any
-        // other length fails the Arrow batch build with a cryptic error (or, if it
-        // happens to divide evenly, silently misaligns). Fail loudly at the source.
+        // The store fixes one dimension per index and refuses any other. Catch a
+        // wrong-length vector here, where the cause is still obvious, rather than
+        // as a dimension error from the store. Fail loudly at the source.
         for (i, e) in embeddings.iter().enumerate() {
             if e.len() != self.dim {
                 anyhow::bail!(

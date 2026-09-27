@@ -9,5 +9,5 @@ pub use chunk::{chunk_markdown, truncate_on_boundary, Chunk};
 pub use embed::{Embedder, HttpEmbedder};
 pub use engine::RagEngine;
 pub use segment_store::SegmentStore;
-pub use store::{IndexKey, LanceStore, StoredChunk};
+pub use store::{IndexKey, StoredChunk};
 pub use vector_store::VectorStore;
