@@ -59,6 +59,19 @@ impl Agent {
         // abort the turn with an explicit message instead of `_[detenido]_`.
         const MAX_EMPTY_TOOL_CALLS_STREAK: usize = 3;
         let mut empty_tool_call_streak: usize = 0;
+        // A reply that degenerated into one line over and over gets this many
+        // second chances, and no more: the alternative is waiting for the
+        // output limit, which is what let one of these run for two minutes and
+        // 8,192 tokens before anything noticed.
+        const MAX_DEGENERATE_RETRIES: usize = 2;
+        let mut degenerate_retries: usize = 0;
+        // What the model is told when its own reply came back as one line
+        // repeated to death. Wording follows the other system notes in this
+        // file: say what happened, say what is not acceptable, say what to do.
+        const DEGENERATE_REPEAT_NOTE: &str = "[System note: your previous reply was the same line \
+            written over and over, which is not an answer, so it was discarded in full — nothing \
+            of it was kept. Do not repeat a line. Emit ONE valid tool call, complete, with no \
+            surrounding text; or, if no tool is needed, give the whole answer in natural language.]";
         let native = matches!(self.tool_mode, blazer_common::llm::ToolMode::Native);
 
         // Native mode: the canonical history keeps its text rendering, but the
@@ -322,6 +335,10 @@ impl Agent {
                 let mut full_response = String::new();
                 let mut full_thinking = String::new();
                 let mut native_calls: Vec<blazer_common::llm::NativeToolCall> = Vec::new();
+                // Set when the reply degenerated into one line over and over and
+                // the call was cut. Read after the stream loop: that reply is
+                // never stored, and the model is asked for another one.
+                let mut degenerate_repeat = false;
                 // This iteration's reasoning, in the shape the provider will
                 // accept back: signed Anthropic blocks, encrypted Responses
                 // items, or Chat Completions reasoning_content. Attached to the
@@ -462,6 +479,21 @@ impl Agent {
                                     self.host_rx = host_rx;
                                     return Ok(());
                                 }
+                            }
+                            // A model that has degenerated into one line over
+                            // and over will not stop on its own: the real one
+                            // ran ~4,000 of them to the output limit, two
+                            // minutes, and the result was then stored and
+                            // re-sent. Cut the call HERE, the same way a steer
+                            // cuts it, and stop reading: every further token is
+                            // one more line of the same junk.
+                            if !degenerate_repeat
+                                && is_degenerate_repetition(&full_response)
+                            {
+                                degenerate_repeat = true;
+                                call_cancel.cancel();
+                                while rx.recv().await.is_some() {}
+                                break;
                             }
                         }
                         StreamEvent::Done {
@@ -709,6 +741,64 @@ impl Agent {
                             self.native_turn_tail
                                 .push(ChatMessage::text("assistant", &steered_content));
                         }
+                    }
+                    continue 'turn;
+                }
+
+                // The reply degenerated into one line written over and over, and
+                // the call was cut. NONE of it is kept: not in the session, not
+                // in the model history, and the user gets a line of its own
+                // saying so instead of thousands of lines of junk in the
+                // transcript. The model is asked for one real answer, and after
+                // MAX_DEGENERATE_RETRIES the turn ends with a visible error —
+                // retrying forever is what the output limit was doing already,
+                // only slower and at the user's expense.
+                if degenerate_repeat {
+                    degenerate_retries += 1;
+                    if degenerate_retries > MAX_DEGENERATE_RETRIES {
+                        let msg = format!(
+                            "_[Turno detenido: el modelo repitió la misma línea {} veces seguidas \
+                            y no salió de ahí en {} intentos.]_",
+                            DEGENERATE_REPEAT_LINES, MAX_DEGENERATE_RETRIES
+                        );
+                        let ts = now_ts();
+                        let _ = self.append_session_entry(&SessionEntry::Assistant {
+                            content: msg.clone(),
+                            thinking: None,
+                            ts,
+                            input_tokens: (last_call_input_tokens > 0)
+                                .then_some(last_call_input_tokens),
+                            output_tokens: (last_call_output_tokens > 0)
+                                .then_some(last_call_output_tokens),
+                            model: self.model_name.clone(),
+                            provider: self.provider_id.clone(),
+                            kind: None,
+                        });
+                        let _ = self
+                            .event_tx
+                            .send(AgentMessage::Error {
+                                message: "agent stopped: the reply repeated one line over and over"
+                                    .into(),
+                            })
+                            .await;
+                        let _ = self.set_state(AgentState::Idle).await;
+                        return Ok(());
+                    }
+                    let _ = self
+                        .event_tx
+                        .send(AgentMessage::SkillNotice {
+                            text: format!(
+                                "La respuesta del modelo repitió la misma línea {} veces seguidas y \
+                                 se ha descartado. Intentando de nuevo.",
+                                DEGENERATE_REPEAT_LINES
+                            ),
+                        })
+                        .await;
+                    self.history
+                        .push(ChatMessage::text("user", DEGENERATE_REPEAT_NOTE));
+                    if native {
+                        self.native_turn_tail
+                            .push(ChatMessage::text("user", DEGENERATE_REPEAT_NOTE));
                     }
                     continue 'turn;
                 }
@@ -3351,6 +3441,154 @@ mod native_loop_tests {
             })
             .expect("the call is in the stored session");
         assert_eq!(persisted, expected);
+    }
+
+    /// THE other half of the reported bug, from the same session: once the tag
+    /// started doubling, the model degenerated into `<tool_call>` and nothing
+    /// else — ~4,000 lines until the 8,192-token output limit, more than two
+    /// minutes — and that junk was then stored as the answer and re-sent (one
+    /// day it reached 492k tokens of context). The turn must be cut at the
+    /// streak, keep none of it, and say why.
+    #[tokio::test]
+    async fn a_reply_that_repeats_one_line_is_cut_and_never_stored() {
+        let dir = tempfile::TempDir::new().unwrap();
+        // 400 lines, one token each, the way a stuck model streams them: the cut
+        // has to happen on the way, not at `Done`.
+        let stuck: Vec<StreamEvent> = (0..400)
+            .map(|_| StreamEvent::Token {
+                content: "<tool_call>\n".into(),
+            })
+            .chain(std::iter::once(done()))
+            .collect();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            stuck,
+            vec![
+                StreamEvent::Token {
+                    content: "Perdona: la respuesta anterior no valia nada.".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("degenerate-reply".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+
+        agent
+            .run_loop_from_history("explica el indice")
+            .await
+            .expect("the turn completes");
+
+        // The turn recovered: one retry, then a real answer.
+        assert_eq!(
+            provider.inputs.lock().unwrap().len(),
+            2,
+            "the cut must buy exactly one more round-trip"
+        );
+        // Nothing degenerate reached the model history…
+        for message in &agent.history {
+            assert!(
+                !message.content.contains("<tool_call>"),
+                "junk in history: {:?}",
+                message.content
+            );
+        }
+        // …nor the stored session.
+        for entry in agent.session.load().expect("session entries load") {
+            let content = match entry {
+                crate::session::SessionEntry::Assistant { content, .. } => content,
+                _ => continue,
+            };
+            assert!(
+                !content.contains("<tool_call>"),
+                "junk in the session: {content:?}"
+            );
+        }
+        // The model is told what happened, in the notes this file already uses.
+        assert!(
+            agent
+                .history
+                .iter()
+                .any(|message| message.role == "user" && message.content.contains("discarded")),
+            "the model must be told its reply was discarded: {:?}",
+            agent.history.iter().map(|m| &m.content).collect::<Vec<_>>()
+        );
+        // And the user sees why, in a message of its own rather than as the
+        // answer.
+        let mut saw_notice = false;
+        while let Ok(event) = event_rx.try_recv() {
+            if let AgentMessage::SkillNotice { text } = event {
+                assert!(text.contains("descartado"), "{text}");
+                saw_notice = true;
+            }
+        }
+        assert!(saw_notice, "the user must be told the reply was discarded");
+    }
+
+    /// The cap. A model that degenerates again after being told is not going to
+    /// stop on the third try either, and the turn must end saying so rather
+    /// than queue up more calls — that is what the output limit was doing
+    /// already, only slower and at the user's expense.
+    #[tokio::test]
+    async fn a_model_that_keeps_degenerating_ends_the_turn_with_a_visible_error() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let degenerate = || -> Vec<StreamEvent> {
+            (0..400)
+                .map(|_| StreamEvent::Token {
+                    content: "<tool_call>\n".into(),
+                })
+                .chain(std::iter::once(done()))
+                .collect()
+        };
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            degenerate(),
+            degenerate(),
+            degenerate(),
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("degenerate-reply-cap".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+
+        agent
+            .run_loop_from_history("explica el indice")
+            .await
+            .expect("the turn ends, not panics");
+
+        assert_eq!(
+            provider.inputs.lock().unwrap().len(),
+            3,
+            "two retries, then the turn stops"
+        );
+        let mut saw_error = false;
+        while let Ok(event) = event_rx.try_recv() {
+            if let AgentMessage::Error { message } = event {
+                assert!(message.contains("repeated one line"), "{message}");
+                saw_error = true;
+            }
+        }
+        assert!(saw_error, "the turn must end with a visible error");
+        let stopped = agent
+            .session
+            .load()
+            .expect("session entries load")
+            .into_iter()
+            .any(|entry| {
+                matches!(
+                    entry,
+                    crate::session::SessionEntry::Assistant { content, .. }
+                        if content.contains("Turno detenido")
+                )
+            });
+        assert!(stopped, "and the transcript must say why the turn stopped");
     }
 
     /// THE reported bug: "todos escribieron un plan en vez de reportar". The

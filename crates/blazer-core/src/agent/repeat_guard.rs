@@ -29,6 +29,78 @@ const THRESHOLDS: [u32; 3] = [3, 5, 8];
 /// How much of the arguments the loud reminder quotes back.
 const ARGUMENTS_PREVIEW_CHARS: usize = 500;
 
+/// Identical non-empty lines in a row before a reply counts as degenerate.
+///
+/// A table or a list has DIFFERENT lines, so nothing legitimate trips it; 40 is
+/// well past any list a model writes when it is still making progress, and well
+/// under the ~4,000 of the real thing (session 7dd89161, where the model wrote
+/// `<tool_call>` and nothing else until the output limit, two minutes later).
+pub(super) const DEGENERATE_REPEAT_LINES: usize = 40;
+
+/// How much of the tail this may read to reach [`DEGENERATE_REPEAT_LINES`]
+/// lines. The check runs on every streamed token, so it cannot afford to read a
+/// whole long answer each time; 64 KB still covers 40 repetitions of any line a
+/// model writes in practice.
+const DEGENERATE_TAIL_BYTES: usize = 64 * 1024;
+
+/// Whether the reply has degenerated into one line written over and over.
+///
+/// A model that stops emitting anything but the same line is not slow, it is
+/// stuck, and nothing in the stream says so: the tokens keep arriving, the
+/// output limit ends it, and the junk is then stored and sent back as if it
+/// were the answer (session 7dd89161, where it also reached 492k tokens of
+/// context). A legitimate answer repeats a WORD, never a whole line this many
+/// times, so the streak is a safe signal.
+///
+/// Walks backwards from the end of `text` and stops at the first line that
+/// differs, so the cost is the tail and not the whole reply. Blank lines are
+/// not content: they neither count towards the streak nor break it.
+pub(super) fn is_degenerate_repetition(text: &str) -> bool {
+    // The line still arriving, which is a fragment: it counts as the line it
+    // belongs to only if that line starts with it. Every line before it ended at
+    // a newline, so from the second one on they must match exactly.
+    let mut fragment: Option<&str> = None;
+    let mut whole: Option<&str> = None;
+    let mut streak: usize = 0;
+    let mut budget = DEGENERATE_TAIL_BYTES;
+    let mut rest = text;
+    loop {
+        let (head, line) = match rest.rsplit_once('\n') {
+            Some(split) => split,
+            None => ("", rest),
+        };
+        // A line's content is its trimmed text: a line of whitespace is not a
+        // line, and trailing spaces do not make two lines different.
+        let content = line.trim();
+        if !content.is_empty() {
+            if let Some(seen) = whole {
+                if seen != content {
+                    return false;
+                }
+            } else if let Some(tail) = fragment {
+                if !content.starts_with(tail) {
+                    return false;
+                }
+                whole = Some(content);
+            } else {
+                fragment = Some(content);
+            }
+            streak += 1;
+            if streak >= DEGENERATE_REPEAT_LINES {
+                return true;
+            }
+        }
+        if head.is_empty() {
+            return false;
+        }
+        budget = budget.saturating_sub(line.len() + 1);
+        if budget == 0 {
+            return false;
+        }
+        rest = head;
+    }
+}
+
 #[derive(Default)]
 pub(super) struct RepeatGuard {
     /// The call being repeated, as `name` plus key-sorted arguments.
@@ -171,5 +243,89 @@ mod tests {
         guard.observe("web_search", &args);
         guard.observe("web_fetch", &args);
         assert!(guard.observe("web_search", &args).is_none());
+    }
+
+    // =====================================================================
+    // is_degenerate_repetition — the same loop, one layer up
+    //
+    // Session 7dd89161: the model wrote `<tool_call>` and nothing else,
+    // ~4,000 lines, until the 8,192-token output limit stopped it two
+    // minutes later. The junk was then stored as the answer and sent back.
+    // =====================================================================
+
+    fn repeated_line(lines: usize) -> String {
+        (0..lines)
+            .map(|_| "<tool_call>")
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn the_same_line_forty_times_is_degenerate() {
+        assert!(is_degenerate_repetition(&repeated_line(
+            DEGENERATE_REPEAT_LINES
+        )));
+        // The line in flight counts too: the cut cannot wait for a newline
+        // that a stuck model may never write.
+        let partial = format!("{}\n<too", repeated_line(DEGENERATE_REPEAT_LINES - 1));
+        assert!(is_degenerate_repetition(&partial), "{partial}");
+    }
+
+    #[test]
+    fn one_line_short_of_the_streak_is_not_degenerate() {
+        assert!(!is_degenerate_repetition(&repeated_line(
+            DEGENERATE_REPEAT_LINES - 1
+        )));
+    }
+
+    /// The false positive that matters: a table or a list is many lines, and
+    /// they are all different. Cutting one of those would end a real answer
+    /// halfway.
+    #[test]
+    fn a_list_or_a_table_is_not_degenerate() {
+        let table = (0..200)
+            .map(|row| format!("| fila {row} | valor |"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!is_degenerate_repetition(&table));
+        let list = (0..200)
+            .map(|item| format!("- {item}. paso del plan"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(!is_degenerate_repetition(&list));
+    }
+
+    #[test]
+    fn a_prose_answer_is_not_degenerate() {
+        assert!(!is_degenerate_repetition(
+            "Buenos dias, como puedo ayudarte?"
+        ));
+        assert!(!is_degenerate_repetition(""));
+    }
+
+    /// Blank lines are not content: they must not count towards the streak, and
+    /// a model that pads its loop with them must still be caught.
+    #[test]
+    fn blank_lines_neither_count_nor_break_the_streak() {
+        let padded = (0..DEGENERATE_REPEAT_LINES)
+            .map(|_| "<tool_call>\n\n")
+            .collect::<String>();
+        assert!(is_degenerate_repetition(&padded), "{padded}");
+        // One line short, however much whitespace sits between them.
+        let almost = (0..DEGENERATE_REPEAT_LINES - 1)
+            .map(|_| "<tool_call>\n\n")
+            .collect::<String>();
+        assert!(!is_degenerate_repetition(&almost));
+    }
+
+    /// Trailing spaces come out of how a stream is chunked, not out of meaning:
+    /// they must not disguise the streak.
+    #[test]
+    fn trailing_spaces_do_not_disguise_the_streak() {
+        let padded = (0..DEGENERATE_REPEAT_LINES)
+            .map(|_| "<tool_call>  ")
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(is_degenerate_repetition(&padded), "{padded}");
     }
 }
