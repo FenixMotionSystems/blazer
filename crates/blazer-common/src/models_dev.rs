@@ -340,13 +340,33 @@ pub fn baked_snapshot() -> Vec<DirectProviderCatalogEntry> {
 /// keeps any mode the user already set for that model.
 fn apply_baked_tool_mode_overrides(entries: &mut [DirectProviderCatalogEntry]) {
     for entry in entries.iter_mut() {
-        if entry.id == "kimi-for-coding" {
+        if is_kimi_for_coding_id(&entry.id) {
             entry
                 .model_tool_modes
                 .entry("k3".to_string())
                 .or_insert(crate::llm::ToolMode::Native);
         }
     }
+}
+
+/// The 2026-09-21 catalog refresh renamed `kimi-for-coding` to
+/// `kimi-code-plan-global` (kimi.ai) and `kimi-code-plan-cn` (kimi.com); both
+/// serve the same models (k3, k3-256k, kimi-for-coding, …) with the same
+/// windows. A user who saved the old id — `provider = "kimi-for-coding"` in
+/// client.toml, an entry in providers.json — must keep resolving to the same
+/// endpoint, so lookups go through this alias.
+pub fn normalize_provider_id(id: &str) -> &str {
+    match id.trim() {
+        "kimi-for-coding" => "kimi-code-plan-global",
+        other => other,
+    }
+}
+
+fn is_kimi_for_coding_id(id: &str) -> bool {
+    matches!(
+        id,
+        "kimi-for-coding" | "kimi-code-plan-global" | "kimi-code-plan-cn"
+    )
 }
 
 use std::path::PathBuf;
@@ -735,10 +755,12 @@ mod tests {
 
     #[test]
     fn kimi_for_coding_declares_a_window_for_names_the_catalog_lacks() {
+        // models.dev renamed the provider to kimi-code-plan-global on
+        // 2026-09-21; the behaviour under test is the same.
         let entry = baked_snapshot()
             .into_iter()
-            .find(|e| e.id == "kimi-for-coding")
-            .expect("baked snapshot should contain the kimi-for-coding entry");
+                       .find(|e| e.id == "kimi-code-plan-global")
+            .expect("baked snapshot should contain the kimi-code-plan-global entry");
 
         assert!(
             entry.context_size.is_some_and(|size| size >= 262_144),
@@ -764,10 +786,13 @@ mod tests {
         let entries = baked_snapshot();
         let kfc = entries
             .iter()
-            .find(|e| e.id == "kimi-for-coding")
-            .expect("baked snapshot should contain the kimi-for-coding entry");
+            .find(|e| e.id == "kimi-code-plan-global")
+            .expect("baked snapshot should contain the kimi-code-plan-global entry");
         assert_eq!(kfc.model_context_sizes.get("k3"), Some(&1_048_576));
-        assert_eq!(kfc.model_context_sizes.get("kimi-for-coding"), Some(&262_144));
+        // The renamed provider's own coding model now declares the 1M window
+        // (it used to be 256k under the old snapshot); the high-speed and
+        // 256k variants keep their smaller windows.
+        assert_eq!(kfc.model_context_sizes.get("kimi-for-coding"), Some(&1_048_576));
         assert_eq!(
             kfc.model_context_sizes.get("kimi-for-coding-highspeed"),
             Some(&262_144)
@@ -813,21 +838,37 @@ mod tests {
     #[test]
     fn baked_snapshot_carries_the_k3_native_override() {
         // Smoke-tested override: only k3 gets native tool calling baked in;
-        // the rest of the catalog stays on the text protocol.
+        // the rest of the catalog stays on the text protocol. The 2026-09-21
+        // refresh split the provider into kimi-code-plan-global / -cn; both
+        // must carry the override.
         let entries = baked_snapshot();
-        let kfc = entries
-            .iter()
-            .find(|e| e.id == "kimi-for-coding")
-            .expect("baked snapshot should contain the kimi-for-coding entry");
-        assert_eq!(
-            kfc.model_tool_modes.get("k3"),
-            Some(&crate::llm::ToolMode::Native)
-        );
-        assert!(!kfc.model_tool_modes.contains_key("k2p5"));
+        for id in ["kimi-code-plan-global", "kimi-code-plan-cn"] {
+            let kfc = entries
+                .iter()
+                .find(|e| e.id == id)
+                .unwrap_or_else(|| panic!("baked snapshot should contain the {id} entry"));
+            assert_eq!(
+                kfc.model_tool_modes.get("k3"),
+                Some(&crate::llm::ToolMode::Native)
+            );
+            assert!(!kfc.model_tool_modes.contains_key("k2p5"));
+        }
         assert!(entries
             .iter()
-            .filter(|e| e.id != "kimi-for-coding")
+            .filter(|e| !is_kimi_for_coding_id(&e.id))
             .all(|e| e.model_tool_modes.is_empty()));
+    }
+
+    /// Users who saved the pre-rename id (`provider = "kimi-for-coding"` in
+    /// client.toml, an entry in providers.json) must keep resolving to the
+    /// renamed endpoint — context windows, effort ladder and tool mode all
+    /// hang off the catalog entry.
+    #[test]
+    fn the_old_kimi_id_resolves_to_the_renamed_provider() {
+        assert_eq!(normalize_provider_id("kimi-for-coding"), "kimi-code-plan-global");
+        // Unknown ids pass through untouched.
+        assert_eq!(normalize_provider_id("anthropic"), "anthropic");
+        assert_eq!(normalize_provider_id("  kimi-for-coding  "), "kimi-code-plan-global");
     }
 
     #[test]

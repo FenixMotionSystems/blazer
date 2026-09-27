@@ -249,7 +249,9 @@ impl App {
         let cwd = std::env::current_dir().ok();
         let entry = load_direct_provider_catalog(cwd.as_deref())
             .into_iter()
-            .find(|entry| entry.id == provider_id)?;
+            .find(|entry| {
+                entry.id == blazer_common::models_dev::normalize_provider_id(provider_id)
+            })?;
         if let Some(size) = entry
             .model_context_sizes
             .get(model)
@@ -331,9 +333,9 @@ impl App {
             return ToolMode::Text;
         };
         let cwd = std::env::current_dir().ok();
-        let entry = load_direct_provider_catalog(cwd.as_deref())
-            .into_iter()
-            .find(|entry| entry.id == pid);
+        let entry = load_direct_provider_catalog(cwd.as_deref()).into_iter().find(|entry| {
+            entry.id == blazer_common::models_dev::normalize_provider_id(&pid)
+        });
         let Some(entry) = entry else {
             // Not in the catalogue at all. That is every subscription endpoint
             // Blazer adds itself — ChatGPT among them — and returning `Text`
@@ -386,7 +388,9 @@ impl App {
                 let cwd = std::env::current_dir().ok()?;
                 load_direct_provider_catalog(Some(cwd.as_path()))
                     .into_iter()
-                    .find(|entry| entry.id == pid)
+                    .find(|entry| {
+                        entry.id == blazer_common::models_dev::normalize_provider_id(&pid)
+                    })
             })
             .map(|entry| {
                 (
@@ -431,7 +435,9 @@ impl App {
                 let cwd = std::env::current_dir().ok()?;
                 load_direct_provider_catalog(Some(cwd.as_path()))
                     .into_iter()
-                    .find(|entry| entry.id == pid)
+                    .find(|entry| {
+                        entry.id == blazer_common::models_dev::normalize_provider_id(&pid)
+                    })
             })
             .and_then(|entry| resolve_context_from_map(&entry.model_output_tokens, model));
         let declared = user_override.is_some() || catalog_output.is_some();
@@ -692,13 +698,29 @@ mod context_resolution_tests {
     }
 
     // Regression anchor for the fix's data dependency: the bundled models.dev
-    // catalog must carry kimi-for-coding's real k2p5 window so server mode can
-    // fall back to it instead of the 8k floor.
+    // catalog must carry the renamed provider's real windows so server mode can
+    // fall back to them instead of the 8k floor. The old test pinned k2p5 at
+    // 256k, but the 2026-09-21 refresh dropped k2p5 from the served models —
+    // and it only ever passed through the local ~/.blazer/models.json cache,
+    // which shadowed the snapshot. Anchored to the snapshot, on a model the
+    // renamed provider actually serves.
     #[test]
-    fn baked_catalog_knows_kimi_for_coding_k2p5_window() {
+    fn baked_catalog_knows_kimi_for_coding_served_windows() {
         assert_eq!(
-            super::App::catalog_model_context_tokens("kimi-for-coding", Some("k2p5")),
+            super::App::catalog_model_context_tokens("kimi-code-plan-global", Some("k3")),
+            Some(1_048_576)
+        );
+        assert_eq!(
+            super::App::catalog_model_context_tokens(
+                "kimi-code-plan-global",
+                Some("kimi-for-coding-highspeed")
+            ),
             Some(262_144)
+        );
+        // The pre-rename id resolves to the same entry through the alias.
+        assert_eq!(
+            super::App::catalog_model_context_tokens("kimi-for-coding", Some("k3")),
+            Some(1_048_576)
         );
     }
 }

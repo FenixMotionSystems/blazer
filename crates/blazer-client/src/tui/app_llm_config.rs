@@ -549,7 +549,10 @@ impl App {
         let cwd = std::env::current_dir().ok();
         blazer_common::llm::load_direct_provider_catalog(cwd.as_deref())
             .into_iter()
-            .find(|entry| entry.id == provider_id)?
+            .find(|entry| {
+                entry.id
+                    == blazer_common::models_dev::normalize_provider_id(&provider_id)
+            })?
             .model_api_formats
             .get(&model)
             .cloned()
