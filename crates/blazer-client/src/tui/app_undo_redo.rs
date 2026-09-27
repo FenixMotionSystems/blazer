@@ -77,11 +77,11 @@ impl App {
             .active_session()
             .map(|s| s.pending_images.len() + 1)
             .unwrap_or(1);
-        let marker = attachment_marker(index);
+        let attachment = blazer_common::llm::ImageAttachment::from_path(path);
+        let marker = attachment_marker_for(index, &attachment.mime_type);
         self.insert_text_at_cursor(&marker);
         if let Some(s) = self.active_session_mut() {
-            s.pending_images
-                .push(blazer_common::llm::ImageAttachment::from_path(path));
+            s.pending_images.push(attachment);
         }
     }
 }
@@ -98,16 +98,19 @@ impl App {
             return;
         }
         let removed = index + 1;
-        let markers: Vec<String> = (1..=total)
-            .map(|n| attachment_marker(n))
-            .collect();
         if let Some(s) = self.active_session_mut() {
+            // Each attachment keeps its own kind ("[Video 3]" becomes
+            // "[Video 2]"); only the number moves.
+            let mimes: Vec<String> = s.pending_images.iter().map(|a| a.mime_type.clone()).collect();
             s.pending_images.remove(index);
-            s.input = s.input.replace(&markers[index], "");
-            // Ascending order is safe: the name being written has just been
+            s.input = s.input.replace(&attachment_marker_for(removed, &mimes[index]), "");
+            // Ascending order is safe: the number being written has just been
             // freed by the step before it.
             for n in removed + 1..=total {
-                s.input = s.input.replace(&markers[n - 1], &markers[n - 2]);
+                let mime = &mimes[n - 1];
+                s.input = s
+                    .input
+                    .replace(&attachment_marker_for(n, mime), &attachment_marker_for(n - 1, mime));
             }
             s.input_cursor = s.input_cursor.min(s.input.len());
         }
@@ -124,6 +127,19 @@ impl App {
 /// matched later to draw the chip inline. It reads as a filename does.
 pub(super) fn attachment_marker(index: usize) -> String {
     format!("[Image {index}]")
+}
+
+/// The marker for the `index`-th attachment of a message, named by what it
+/// is: `[Image 1]`, `[Audio 2]`, `[Video 3]`. The number is the position among
+/// all of them, whatever their kind.
+pub(super) fn attachment_marker_for(index: usize, mime: &str) -> String {
+    if mime.starts_with("audio/") {
+        format!("[Audio {index}]")
+    } else if mime.starts_with("video/") {
+        format!("[Video {index}]")
+    } else {
+        attachment_marker(index)
+    }
 }
 
 #[cfg(test)]
@@ -200,6 +216,34 @@ mod attachment_marker_tests {
             "the image that survived is now number 1: {}",
             session.input
         );
+    }
+
+    // Audio and video (2026-09-27): a clip marked "[Image 2]" would tell the
+    // model to look at a picture that is not there. The number is still the
+    // attachment's position, shared by every kind; only the word changes.
+    #[test]
+    fn audio_and_video_are_marked_by_what_they_are() {
+        let mut app = App::default();
+        app.attach_image_at_cursor("/tmp/foto.png".to_string());
+        app.attach_image_at_cursor("/tmp/nota.mp3".to_string());
+        app.attach_image_at_cursor("/tmp/clip.mp4".to_string());
+        let input = &app.active_session().expect("session").input;
+        assert!(input.contains("[Image 1]"), "{input}");
+        assert!(input.contains("[Audio 2]"), "{input}");
+        assert!(input.contains("[Video 3]"), "{input}");
+    }
+
+    #[test]
+    fn removing_an_attachment_renumbers_the_others_keeping_their_kind() {
+        let mut app = App::default();
+        app.attach_image_at_cursor("/tmp/foto.png".to_string());
+        app.attach_image_at_cursor("/tmp/clip.mp4".to_string());
+
+        app.remove_pending_image(0);
+
+        let input = &app.active_session().expect("session").input;
+        assert!(input.contains("[Video 1]"), "{input}");
+        assert!(!input.contains("[Video 2]") && !input.contains("[Image"), "{input}");
     }
 
     /// The number is the whole point: it is what ties "[…1]" in the sentence to

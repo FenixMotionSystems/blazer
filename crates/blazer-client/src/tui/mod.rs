@@ -1891,6 +1891,18 @@ fn migrate_legacy_global_skills() {
 
 /// `/attach [path]` — attach from clipboard (no arg) or from a file path.
 /// Returns Ok(tmp_path) or Err(user-facing message).
+/// Largest file `/attach` takes. It travels whole, base64-encoded (+33%),
+/// inside the request, and MiMo's API caps an encoded attachment at 50 MB:
+/// 36 MiB of file is ~48 MB encoded.
+const MAX_ATTACHMENT_BYTES: u64 = 36 * 1024 * 1024;
+
+/// Audio or video by extension, per the same table that sets the MIME type
+/// the request is built from.
+fn is_audio_or_video_path(path: &str) -> bool {
+    let mime = blazer_common::llm::ImageAttachment::from_path(path).mime_type;
+    mime.starts_with("audio/") || mime.starts_with("video/")
+}
+
 fn attach_image(path_arg: Option<&str>) -> Result<String, String> {
     let lang = i18n::resolve_lang();
     if let Some(path) = path_arg {
@@ -1905,8 +1917,21 @@ fn attach_image(path_arg: Option<&str>) -> Result<String, String> {
         // labelled a PNG. Say no here instead: the `@` menu already puts a
         // non-image path in the text, which the agent can then read with its
         // own tools. Real non-image attachments are their own feature.
-        if !image_utils::is_image_path(path) {
+        if !image_utils::is_image_path(path) && !is_audio_or_video_path(path) {
             return Err(i18n::t(&lang, "attach-not-an-image", &[("path", &path)]).to_string());
+        }
+        let size = p.metadata().map(|m| m.len()).unwrap_or(0);
+        if size > MAX_ATTACHMENT_BYTES {
+            return Err(i18n::t(
+                &lang,
+                "attach-too-big",
+                &[
+                    ("path", &path),
+                    ("size", &format!("{:.0}", size as f64 / 1_048_576.0)),
+                    ("max", &format!("{}", MAX_ATTACHMENT_BYTES / 1_048_576)),
+                ],
+            )
+            .to_string());
         }
         return Ok(path.to_string());
     }
@@ -2769,6 +2794,34 @@ mod attach_type_tests {
             let accepted = attach_image(Some(path.to_str().unwrap()));
             assert!(accepted.is_ok(), "{name}: {accepted:?}");
         }
+    }
+
+    // Audio and video (2026-09-27): models like MiMo V2.6 hear and watch, so
+    // /attach takes them too. What each model accepts is decided when the
+    // request is built; a model that cannot takes a note instead.
+    #[test]
+    fn attach_takes_audio_and_video() {
+        let dir = tempfile::TempDir::new().unwrap();
+        for name in ["nota.mp3", "voz.WAV", "grabacion.m4a", "clip.mp4", "pantalla.webm", "mov.mov"] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"bytes").unwrap();
+            let accepted = attach_image(Some(path.to_str().unwrap()));
+            assert!(accepted.is_ok(), "{name}: {accepted:?}");
+        }
+    }
+
+    // A video travels whole, base64-encoded, inside the request: MiMo takes at
+    // most 50 MB encoded. Refuse early and say why, instead of a provider 400.
+    #[test]
+    fn attach_refuses_a_file_too_big_to_send() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("pelicula.mp4");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(MAX_ATTACHMENT_BYTES + 1).unwrap();
+
+        let error = attach_image(Some(path.to_str().unwrap()))
+            .expect_err("too big to send");
+        assert!(error.contains("pelicula.mp4"), "{error}");
     }
 
     #[test]
