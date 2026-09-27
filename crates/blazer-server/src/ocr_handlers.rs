@@ -1216,7 +1216,7 @@ pub(crate) async fn remote_tool_execute_handler(
         );
     }
 
-    let executor = blazer_core::ToolExecutor::new(state.config.agent.tool_timeout_seconds);
+    let executor = blazer_core::ToolExecutor::new();
     executor.set_search_keys(state.backend.resolve_search_keys(&state.config.tools, &*state.search_tiers.read().await));
 
     // Deep Research run context: the manifest's run id resolved against the

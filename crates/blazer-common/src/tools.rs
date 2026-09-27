@@ -1202,7 +1202,7 @@ impl ToolType {
                     },
                     "timeout_ms": {
                         "type": "integer",
-                        "description": "Timeout in milliseconds (max 600000). Default 120000.",
+                        "description": "Timeout in milliseconds. Default 120000, max 600000; asking for more is clamped to the cap, not an error.",
                         "default": 120000
                     },
                     "description": {
@@ -1303,7 +1303,7 @@ impl ToolType {
                     },
                     "timeout_ms": {
                         "type": "integer",
-                        "description": "Execution timeout in milliseconds",
+                        "description": "Timeout in milliseconds. Default 120000, max 600000; asking for more is clamped to the cap, not an error.",
                         "default": 120000
                     }
                 },
@@ -1328,7 +1328,7 @@ impl ToolType {
                     },
                     "timeout_ms": {
                         "type": "integer",
-                        "description": "Timeout in milliseconds (max 600000). Default 120000.",
+                        "description": "Timeout in milliseconds. Default 120000, max 600000; asking for more is clamped to the cap, not an error.",
                         "default": 120000
                     }
                 },
@@ -2254,7 +2254,7 @@ impl ToolType {
                 },
                 "required": ["source_path"]
             }),
-            Self::ReadTaskOutput | Self::WaitTask | Self::KillTask => serde_json::json!({
+            Self::ReadTaskOutput | Self::KillTask => serde_json::json!({
                 "type": "object",
                 "properties": {
                     "task_id": {
@@ -2268,6 +2268,20 @@ impl ToolType {
                     "offset": {
                         "type": "integer",
                         "description": "Line offset"
+                    }
+                }
+            }),
+            Self::WaitTask => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "task_id": {
+                        "type": "string",
+                        "description": "Task ID"
+                    },
+                    "timeout_ms": {
+                        "type": "integer",
+                        "description": "Timeout in milliseconds. Default 120000, max 600000; asking for more is clamped to the cap, not an error.",
+                        "default": 120000
                     }
                 }
             }),
@@ -3090,8 +3104,8 @@ impl ToolType {
             Self::Grep | Self::Search => "pattern: str, path?: str, glob?: str",
             Self::Glob => "pattern: str, path?: str",
             Self::Bash => "command: str, read_after?: str, background?: bool, description?: str, timeout_ms?: int",
-            Self::Git => "subcommand: str, args?: [str]",
-            Self::WorkspaceExec => "command: str, profile?: str, cwd?: str",
+            Self::Git => "subcommand: str, args?: [str], timeout_ms?: int",
+            Self::WorkspaceExec => "command: str, profile?: str, cwd?: str, timeout_ms?: int",
             Self::WorkspacePersist => "name?: str",
             Self::WorkspacePutAttachment => "attachment_id: str",
             Self::Ocr => "attachment_id: str",
@@ -3134,7 +3148,7 @@ impl ToolType {
             Self::SkillWrite => "name: str, description: str, body: str, category?: str, scope?: str",
             Self::SkillRefine => "name: str, notes: str, scope?: str",
             Self::ReadTaskOutput => "task_id: str, offset?: int",
-            Self::WaitTask => "task_id: str",
+            Self::WaitTask => "task_id: str, timeout_ms?: int",
             Self::KillTask => "task_id: str",
             Self::SuperShellSpawn => "name?: str",
             Self::SuperShellWrite => "shell_id: str, text: str, watch_patterns?: str[]",
@@ -3193,7 +3207,7 @@ impl ToolType {
             }
             Self::Glob => "pattern: str, path?: str",
             Self::Bash => "command: str, read_after?: str, background?: bool, description?: str, timeout_ms?: int",
-            Self::Git => "subcommand: str, args?: [str]",
+            Self::Git => "subcommand: str, args?: [str], timeout_ms?: int",
             Self::WorkspaceExec => "command: str, profile?: str, cwd?: str, timeout_ms?: int",
             Self::WorkspacePersist => "name?: str",
             Self::WorkspacePutAttachment => "attachment_id: str",
@@ -3239,7 +3253,7 @@ impl ToolType {
             Self::SkillWrite => "name: str, description: str, body: str, category?: str, scope?: str",
             Self::SkillRefine => "name: str, notes: str, scope?: str",
             Self::ReadTaskOutput => "task_id: str, offset?: int",
-            Self::WaitTask => "task_id: str",
+            Self::WaitTask => "task_id: str, timeout_ms?: int",
             Self::KillTask => "task_id: str",
             Self::SuperShellSpawn => "name?: str",
             Self::SuperShellWrite => "shell_id: str, text: str, watch_patterns?: str[]",
@@ -3286,6 +3300,32 @@ impl ToolType {
         };
         format!("{}({}) — {}", self.name(), params, self.description())
     }
+}
+
+/// Default wall-clock budget for the blocking tools (bash, git, workspace_exec,
+/// wait_task) when the model does not pick one: 120 s.
+pub const DEFAULT_TOOL_TIMEOUT_MS: u64 = 120_000;
+
+/// Hard cap for the blocking tools: the model may ask for more, the excess is
+/// clamped to the cap — never an error.
+pub const MAX_TOOL_TIMEOUT_MS: u64 = 600_000;
+
+/// Resolve a blocking tool's timeout the same way everywhere: the model's
+/// `timeout_ms` wins, clamped to the cap; with no `timeout_ms` the default
+/// budget applies.
+pub fn resolve_timeout_ms(timeout_ms: Option<u64>) -> u64 {
+    timeout_ms.unwrap_or(DEFAULT_TOOL_TIMEOUT_MS).min(MAX_TOOL_TIMEOUT_MS)
+}
+
+/// Error message for a command cut by its timeout: states the limit that was
+/// applied and reminds the model it can ask for more with `timeout_ms` or run
+/// the command in background.
+pub fn timeout_error_message(tool: &str, timeout_ms: u64) -> String {
+    format!(
+        "{tool} timed out after {timeout_ms}ms (applied limit: {timeout_ms}ms). \
+         You can ask for more time with timeout_ms (max {MAX_TOOL_TIMEOUT_MS}ms) \
+         or run it in background."
+    )
 }
 
 /// Default cap on how many PDF pages a single `render_pdf_pages` call may render,
@@ -3448,6 +3488,28 @@ pub fn parse_swarm_spawn_members(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The blocking tools share one timeout rule: the model's timeout_ms wins,
+    // clamped to the 600 s cap (asking for more is not an error); with no
+    // timeout_ms the 120 s default budget applies.
+    #[test]
+    fn timeout_resolution_is_shared_and_capped_not_an_error() {
+        assert_eq!(resolve_timeout_ms(None), 120_000);
+        assert_eq!(resolve_timeout_ms(Some(1_000)), 1_000);
+        assert_eq!(resolve_timeout_ms(Some(120_000)), 120_000);
+        assert_eq!(resolve_timeout_ms(Some(600_000)), 600_000);
+        // Asking for more clamps to the cap instead of erroring.
+        assert_eq!(resolve_timeout_ms(Some(600_001)), 600_000);
+        assert_eq!(resolve_timeout_ms(Some(10_000_000)), 600_000);
+    }
+
+    #[test]
+    fn timeout_error_states_the_limit_and_the_way_out() {
+        let msg = timeout_error_message("bash", 1000);
+        assert!(msg.contains("1000"), "the applied limit is stated: {msg}");
+        assert!(msg.contains("timeout_ms"), "reminds about timeout_ms: {msg}");
+        assert!(msg.contains("background"), "reminds about background: {msg}");
+    }
 
     #[test]
     fn computer_use_tool_names() {

@@ -623,7 +623,7 @@ impl Default for App {
             selection_autoscroll_last: None,
             input_selection_anchor: None,
             last_input_available_width: 0,
-            tool_executor: Arc::new(blazer_core::ToolExecutor::new(30)),
+            tool_executor: Arc::new(blazer_core::ToolExecutor::new()),
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             sessions,

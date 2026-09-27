@@ -219,6 +219,10 @@ pub struct ExecReq {
     #[serde(default = "general")]
     pub profile: String,
     pub cwd: Option<String>,
+    /// Wall-clock budget in milliseconds. The model's `timeout_ms`, resolved
+    /// by the client (default 120000, cap 600000); when absent the runner
+    /// falls back to its own default.
+    pub timeout_ms: Option<u64>,
 }
 fn general() -> String {
     "general".into()
@@ -251,11 +255,25 @@ pub async fn exec(
     // Flag the workspace as executing for the duration of the command so other
     // sessions see a live "executing" status; cleared even if the task fails.
     store.mark_busy(&id);
-    let res = match tokio::task::spawn_blocking(move || {
-        exec::run(&manifest, &req.profile, &req.command, &cwd)
-    })
-    .await
-    {
+    // The requested timeout wins when present (the client resolves the model's
+    // timeout_ms with a 120 s default and a 600 s cap); otherwise the runner
+    // keeps its own default.
+    let res = match req.timeout_ms {
+        Some(ms) => {
+            let timeout_secs = (ms / 1000).max(1);
+            tokio::task::spawn_blocking(move || {
+                exec::run_with_timeout(&manifest, &req.profile, &req.command, &cwd, timeout_secs)
+            })
+            .await
+        }
+        None => {
+            tokio::task::spawn_blocking(move || {
+                exec::run(&manifest, &req.profile, &req.command, &cwd)
+            })
+            .await
+        }
+    };
+    let res = match res {
         Ok(r) => r,
         Err(e) => {
             store.mark_idle(&id);
@@ -272,6 +290,7 @@ pub async fn exec(
             StatusCode::OK,
             Json(json!({
                 "stdout": o.stdout, "stderr": o.stderr, "exit_code": o.exit_code,
+                "timed_out": o.timed_out,
             })),
         ),
         Err(e) => (

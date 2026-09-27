@@ -19,8 +19,6 @@ use blazer_common::sandbox::{
     sanitized_path_value, ShellKind, WorkspaceManifest,
 };
 
-const MAX_TIMEOUT_MS: u64 = 900_000;
-
 /// Parse a trailing `EXIT=<n>` line from stdout (as printed by a wrapped
 /// `echo EXIT=$?`). Returns `Some(n)` only when the LAST non-empty line matches
 /// exactly, so random content containing "EXIT=" mid-stream is ignored.
@@ -177,6 +175,10 @@ pub(crate) fn parse_runner(manifest: Option<&str>) -> Option<RunnerRef> {
 
 /// Execute `command` in the runner's jail over HTTP and shape the result like the
 /// local `workspace_exec` record so the agent sees a consistent payload.
+///
+/// `timeout_ms` goes in the request body: the runner enforces it instead of its
+/// own 300 s default, and the HTTP client below waits that long plus 30 s of
+/// grace.
 pub(crate) async fn execute_via_runner(
     runner: &RunnerRef,
     profile: &str,
@@ -191,6 +193,7 @@ pub(crate) async fn execute_via_runner(
         "workspace_id": runner.workspace_id,
         "command": command,
         "profile": profile,
+        "timeout_ms": timeout_ms,
     });
     if let Some(cwd) = requested_cwd.map(str::trim).filter(|c| !c.is_empty()) {
         body["cwd"] = Value::String(cwd.to_string());
@@ -225,6 +228,18 @@ pub(crate) async fn execute_via_runner(
 
     let stdout = payload.get("stdout").and_then(|v| v.as_str()).unwrap_or("");
     let stderr = payload.get("stderr").and_then(|v| v.as_str()).unwrap_or("");
+    // The runner cut the command at the requested budget: say so with the
+    // applied limit, not with a bare exit code.
+    let runner_timed_out = payload
+        .get("timed_out")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if runner_timed_out {
+        bail!(
+            "{}",
+            blazer_common::tools::timeout_error_message("workspace_exec", timeout_ms)
+        );
+    }
     let mut exit_code = payload.get("exit_code").and_then(|v| v.as_i64());
     // Honest exit: if the command wrapped itself with `echo EXIT=$?` (or similar)
     // and the shell exit is 0 because of the trailing echo, prefer the real code
@@ -744,7 +759,27 @@ async fn write_log_file(path: &Path, content: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn execute(args: &Value, timeout_seconds: u64, manifest: Option<&str>) -> Result<String> {
+/// Execute `command` in the session workspace.
+///
+/// The timeout comes from `args.timeout_ms`, resolved with the shared rules:
+/// no `timeout_ms` means the 120 s default budget; a larger ask is clamped to
+/// the 600 s cap. When the budget expires the command is cut with an error —
+/// unless the model configured no timeout, in which case the command falls to
+/// background (it keeps running and the model gets a task_id to poll).
+pub async fn execute(args: &Value, manifest: Option<&str>) -> Result<String> {
+    let timeout_ms = blazer_common::tools::resolve_timeout_ms(
+        args.get("timeout_ms").and_then(|value| value.as_u64()),
+    );
+    run_workspace_exec(args, timeout_ms, manifest).await
+}
+
+/// Local core with an explicit budget, split out so tests can drive the
+/// timeout without waiting out the 120 s default.
+async fn run_workspace_exec(
+    args: &Value,
+    timeout_ms: u64,
+    manifest: Option<&str>,
+) -> Result<String> {
     let command = args
         .get("command")
         .and_then(|value| value.as_str())
@@ -767,14 +802,7 @@ pub async fn execute(args: &Value, timeout_seconds: u64, manifest: Option<&str>)
         .unwrap_or("general")
         .to_string();
     let requested_cwd = args.get("cwd").and_then(|value| value.as_str());
-    let timeout_ms = args
-        .get("timeout_ms")
-        .and_then(|value| value.as_u64())
-        .unwrap_or(timeout_seconds.saturating_mul(1000))
-        .clamp(
-            1_000,
-            MAX_TIMEOUT_MS.max(timeout_seconds.saturating_mul(1000)),
-        );
+    let configured = args.get("timeout_ms").and_then(|value| value.as_u64()).is_some();
 
     // Runner-backed path: when a runner workspace is wired in (web surface), run
     // the command in the sidecar's jail over HTTP instead of local bwrap.
@@ -844,24 +872,46 @@ pub async fn execute(args: &Value, timeout_seconds: u64, manifest: Option<&str>)
     };
     cmd.kill_on_drop(true);
 
-    let started = Instant::now();
-    let output = timeout(Duration::from_millis(timeout_ms), cmd.output()).await;
-    let duration_ms = started.elapsed().as_millis() as u64;
+    // The command writes straight to its log files; the record reads them back
+    // below, and a command that falls to background keeps writing where the
+    // model (and the background registry) can follow.
+    let stdout_file = std::fs::File::create(&stdout_path)?;
+    let stderr_file = std::fs::File::create(&stderr_path)?;
+    cmd.stdout(std::process::Stdio::from(stdout_file));
+    cmd.stderr(std::process::Stdio::from(stderr_file));
 
-    let (status, exit_code, stdout, stderr, notes) = match output {
-        Ok(Ok(output)) => {
-            let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-            let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-            let mut exit_code = output.status.code();
-            // Honest exit: prefer EXIT=<n> printed at end of stdout when the
-            // shell exit is 0 only because of a trailing `echo EXIT=$?`.
-            if exit_code == Some(0) || exit_code.is_none() {
-                if let Some(real) = parse_exit_from_stdout(&stdout) {
-                    exit_code = Some(real);
-                }
-            }
-            let status = if exit_code == Some(0) { "ok" } else { "failed" };
-            let notes = vec![
+    let started = Instant::now();
+
+    let (status, exit_code, stdout, stderr, notes) = match cmd.spawn() {
+        Err(error) => (
+            "spawn_error".to_string(),
+            None,
+            String::new(),
+            format!("workspace_exec failed to spawn the process: {error}"),
+            vec![
+                "The process failed before completing; inspect stderrPreview for details."
+                    .to_string(),
+            ],
+        ),
+        Ok(mut child) => {
+            match timeout(Duration::from_millis(timeout_ms), child.wait()).await {
+                Ok(Ok(exit_status)) => {
+                    let stdout = fs::read_to_string(&stdout_path)
+                        .await
+                        .unwrap_or_default();
+                    let stderr = fs::read_to_string(&stderr_path)
+                        .await
+                        .unwrap_or_default();
+                    let mut exit_code = exit_status.code();
+                    // Honest exit: prefer EXIT=<n> printed at end of stdout when the
+                    // shell exit is 0 only because of a trailing `echo EXIT=$?`.
+                    if exit_code == Some(0) || exit_code.is_none() {
+                        if let Some(real) = parse_exit_from_stdout(&stdout) {
+                            exit_code = Some(real);
+                        }
+                    }
+                    let status = if exit_code == Some(0) { "ok" } else { "failed" };
+                    let notes = vec![
                 "Attachments are inputs; prefer writing final user-facing outputs into artifacts.".to_string(),
                 "Use scratch for intermediate files, extraction work, conversions, or temporary scripts.".to_string(),
                 if using_bwrap {
@@ -872,38 +922,83 @@ pub async fn execute(args: &Value, timeout_seconds: u64, manifest: Option<&str>)
                     "This run used the normal workspace process model for a non-web surface.".to_string()
                 },
             ];
-            (status.to_string(), exit_code, stdout, stderr, notes)
-        }
-        Ok(Err(error)) => {
-            let stderr = format!(
-                "workspace_exec failed to spawn or collect process output: {}",
-                error
-            );
-            (
-                "spawn_error".to_string(),
-                None,
-                String::new(),
-                stderr,
-                vec![
-                    "The process failed before completing; inspect stderrPreview for details."
-                        .to_string(),
-                ],
-            )
-        }
-        Err(_) => {
-            let stderr = format!(
-                "workspace_exec timed out after {} ms. The process was dropped with kill_on_drop enabled.",
-                timeout_ms
-            );
-            (
-                "timed_out".to_string(),
-                None,
-                String::new(),
-                stderr,
-                vec!["Consider a narrower command or a larger timeout_ms for long-running conversions.".to_string()],
-            )
+                    (status.to_string(), exit_code, stdout, stderr, notes)
+                }
+                Ok(Err(error)) => {
+                    let stderr =
+                        format!("workspace_exec failed to collect the process status: {error}");
+                    (
+                        "spawn_error".to_string(),
+                        None,
+                        String::new(),
+                        stderr,
+                        vec![
+                            "The process failed before completing; inspect stderrPreview for details."
+                                .to_string(),
+                        ],
+                    )
+                }
+                Err(_) => {
+                    if configured {
+                        // The model chose this budget: kill the child so it
+                        // doesn't become an orphan, and report the applied limit.
+                        let _ = child.kill().await;
+                        bail!(
+                            "{}",
+                            blazer_common::tools::timeout_error_message(
+                                "workspace_exec",
+                                timeout_ms
+                            )
+                        );
+                    }
+                    // No configured timeout: the default budget expired — hand
+                    // the command to the background registry instead of
+                    // killing it, so a long build keeps running and the model
+                    // can poll it.
+                    let task_id = Uuid::new_v4().to_string();
+                    let pid = child.id();
+                    crate::tools::task_registry::global_registry().insert(
+                        crate::tools::task_registry::BackgroundTask {
+                            id: task_id.clone(),
+                            command: command.to_string(),
+                            status: crate::tools::task_registry::TaskStatus::Running,
+                            log_path: stdout_path.clone(),
+                            pid,
+                            started_at: Utc::now(),
+                            completed_at: None,
+                        },
+                    );
+                    let tid = task_id.clone();
+                    tokio::spawn(async move {
+                        let status = child.wait().await;
+                        let exit_code = status.ok().and_then(|s| s.code()).unwrap_or(-1);
+                        let task_status = if exit_code == 0 {
+                            crate::tools::task_registry::TaskStatus::Completed(exit_code)
+                        } else {
+                            crate::tools::task_registry::TaskStatus::Failed(format!(
+                                "exit code {exit_code}"
+                            ))
+                        };
+                        crate::tools::task_registry::global_registry()
+                            .update_status_with_notification(
+                                &tid,
+                                task_status,
+                                Some(Utc::now()),
+                                None,
+                            );
+                    });
+                    return Ok(format!(
+                        "Command outlived its default {timeout_ms}ms timeout and moved to background.\n\
+                         task_id: {task_id}\n\
+                         stdout log: {}\n\
+                         Use wait_task(\"{task_id}\") or read_task_output(\"{task_id}\") to check on it.",
+                        stdout_path.display()
+                    ));
+                }
+            }
         }
     };
+    let duration_ms = started.elapsed().as_millis() as u64;
 
     write_log_file(&stdout_path, &stdout).await?;
     write_log_file(&stderr_path, &stderr).await?;
@@ -985,5 +1080,89 @@ mod tests {
         ))
         .is_none());
         assert!(parse_runner(None).is_none());
+    }
+
+    fn local_manifest(temp: &tempfile::TempDir) -> String {
+        serde_json::json!({
+            "workspace": {
+                "root": temp.path(),
+                "repoDir": temp.path().join("repo"),
+                "attachmentsDir": temp.path().join("attachments"),
+                "artifactsDir": temp.path().join("artifacts"),
+                "scratchDir": temp.path().join("scratch"),
+                "logsDir": temp.path().join("logs"),
+            }
+        })
+        .to_string()
+    }
+
+    // The model's timeout_ms is the budget that applies: sleep 2 cut at
+    // 1000 ms, spared at 5000 ms.
+    #[tokio::test]
+    async fn workspace_exec_honors_the_models_timeout_ms() {
+        let dir = tempfile::tempdir().unwrap();
+        for sub in ["repo", "scratch", "artifacts", "logs", "attachments"] {
+            std::fs::create_dir_all(dir.path().join(sub)).unwrap();
+        }
+        let manifest = local_manifest(&dir);
+
+        let err = execute(
+            &serde_json::json!({"command": "sleep 2", "timeout_ms": 1000}),
+            Some(&manifest),
+        )
+        .await
+        .expect_err("1000ms must cut a 2s sleep");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("1000"),
+            "the error states the applied limit, got: {msg}"
+        );
+        assert!(
+            msg.contains("timeout_ms"),
+            "the error reminds about timeout_ms, got: {msg}"
+        );
+        assert!(
+            msg.contains("background"),
+            "the error reminds about background, got: {msg}"
+        );
+
+        let out = execute(
+            &serde_json::json!({"command": "sleep 2", "timeout_ms": 5000}),
+            Some(&manifest),
+        )
+        .await
+        .expect("sleep 2 must finish inside 5000ms");
+        assert!(
+            out.contains("\"status\": \"ok\""),
+            "a run inside its budget succeeds: {out}"
+        );
+    }
+
+    // With no timeout_ms configured, the default budget (120 s) is not a kill
+    // order: the command falls to background. Driven with a short injected
+    // budget so the test does not wait out the default.
+    #[tokio::test]
+    async fn workspace_exec_without_a_configured_timeout_falls_to_background() {
+        let dir = tempfile::tempdir().unwrap();
+        for sub in ["repo", "scratch", "artifacts", "logs", "attachments"] {
+            std::fs::create_dir_all(dir.path().join(sub)).unwrap();
+        }
+        let manifest = local_manifest(&dir);
+
+        let out = run_workspace_exec(
+            &serde_json::json!({"command": "sleep 2"}),
+            1000,
+            Some(&manifest),
+        )
+        .await
+        .expect("no configured timeout must fall to background, not error");
+        assert!(
+            out.contains("moved to background"),
+            "the command reports the move to background, got: {out}"
+        );
+        assert!(
+            out.contains("task_id"),
+            "the model gets a task_id to poll, got: {out}"
+        );
     }
 }

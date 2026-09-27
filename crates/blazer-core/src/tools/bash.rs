@@ -36,6 +36,12 @@ pub struct BashArgs {
     /// Human-readable description shown in the UI above this tool card.
     #[serde(default)]
     pub description: Option<String>,
+    /// Optional timeout in milliseconds. Default 120000, max 600000; asking
+    /// for more is clamped to the cap, not an error. When it expires the
+    /// command is cut with an error — unless no timeout was configured, in
+    /// which case the command falls to background instead of being killed.
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
 }
 
 // =============================================================================
@@ -82,8 +88,30 @@ fn normalize_git_args(subcommand: &str, args: &mut Vec<String>) {
     }
 }
 
-/// Execute a git command
-pub async fn execute_git(args: &serde_json::Value, timeout_seconds: u64) -> anyhow::Result<String> {
+/// Execute a git command.
+///
+/// The timeout comes from `args.timeout_ms`, resolved with the shared rules:
+/// no `timeout_ms` means the 120 s default budget; a larger ask is clamped to
+/// the 600 s cap. When the budget expires the command is cut with an error —
+/// unless the model configured no timeout, in which case the command falls to
+/// background (it keeps running and the model gets a task_id to poll).
+pub async fn execute_git(
+    args: &serde_json::Value,
+    injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+) -> anyhow::Result<String> {
+    let timeout_ms = blazer_common::tools::resolve_timeout_ms(
+        args.get("timeout_ms").and_then(|v| v.as_u64()),
+    );
+    run_git_with_timeout(args, timeout_ms, injection_tx).await
+}
+
+/// Git core with an explicit budget, split out so tests can drive the timeout
+/// without waiting out the 120 s default.
+async fn run_git_with_timeout(
+    args: &serde_json::Value,
+    timeout_ms: u64,
+    injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+) -> anyhow::Result<String> {
     let subcommand = args
         .get("subcommand")
         .and_then(|v| v.as_str())
@@ -106,6 +134,8 @@ pub async fn execute_git(args: &serde_json::Value, timeout_seconds: u64) -> anyh
     // on Git's "too many arguments" usage text.
     normalize_git_args(subcommand, &mut args_vec);
 
+    let configured = args.get("timeout_ms").and_then(|v| v.as_u64()).is_some();
+
     let mut cmd = Command::new("git");
     cmd.arg(subcommand);
     cmd.args(&args_vec);
@@ -114,22 +144,49 @@ pub async fn execute_git(args: &serde_json::Value, timeout_seconds: u64) -> anyh
         cmd.current_dir(cwd);
     }
 
-    let timeout_seconds = args
-        .get("timeout_ms")
-        .and_then(|v| v.as_u64())
-        .map(|ms| ((ms.clamp(1_000, 600_000) + 999) / 1000).max(1))
-        .unwrap_or(timeout_seconds);
+    // git's output goes to a log file: the result reads it back below, and a
+    // command that falls to background keeps writing where the model (and the
+    // background registry) can follow it.
+    let log_path = blazer_tmp_log_path()?;
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)?;
+    let log_err = log.try_clone()?;
+    cmd.stdout(std::process::Stdio::from(log));
+    cmd.stderr(std::process::Stdio::from(log_err));
+    cmd.kill_on_drop(true);
 
-    let output = timeout(Duration::from_secs(timeout_seconds), cmd.output()).await??;
-
-    let raw = if output.status.success() {
-        String::from_utf8_lossy(&output.stdout).to_string()
-    } else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(anyhow::anyhow!("Git command failed: {}", stderr));
-    };
-
-    truncate_if_long(raw).await
+    let mut child = cmd.spawn()?;
+    match tokio::time::timeout(tokio::time::Duration::from_millis(timeout_ms), child.wait()).await {
+        Ok(status) => {
+            let raw = tokio::fs::read_to_string(&log_path)
+                .await
+                .unwrap_or_default();
+            if status.map(|s| s.success()).unwrap_or(false) {
+                return truncate_if_long(raw).await;
+            }
+            Err(anyhow::anyhow!("Git command failed: {}", raw))
+        }
+        Err(_) => {
+            if configured {
+                // The model chose this budget: kill the child so it doesn't
+                // become an orphan, and report the applied limit.
+                let _ = child.kill().await;
+                return Err(anyhow::anyhow!(
+                    blazer_common::tools::timeout_error_message("git", timeout_ms)
+                ));
+            }
+            // No configured timeout: the default budget expired — hand the
+            // command to the background registry instead of killing it.
+            let command = format!("git {}", subcommand);
+            let message =
+                register_background_child(child, &command, log_path, injection_tx).await;
+            Ok(format!(
+                "Command outlived its default {timeout_ms}ms timeout and moved to background.\n{message}"
+            ))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -147,21 +204,178 @@ mod git_args_tests {
     }
 }
 
-/// Entry point for the BashWithLog tool (public 2-arg form used in tests and simple callers).
+#[cfg(test)]
+mod git_timeout_tests {
+    use super::*;
+
+    async fn git_in(repo: &std::path::Path, args: &[&str]) {
+        tokio::process::Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .await
+            .unwrap();
+    }
+
+    // The model's timeout_ms is the budget that applies: a commit whose
+    // pre-commit hook sleeps 2 s is cut at 1000 ms and completes at 5000 ms.
+    #[tokio::test]
+    async fn git_honors_the_models_timeout_ms() {
+        if !matches!(ShellKind::detect(), ShellKind::Bash) {
+            return; // the hook below is a /bin/sh script
+        }
+        if std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return; // no git in this environment
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init"]).await;
+        git_in(&repo, &["config", "user.name", "t"]).await;
+        git_in(&repo, &["config", "user.email", "t@t"]).await;
+        std::fs::write(repo.join("file.txt"), "x").unwrap();
+        git_in(&repo, &["add", "file.txt"]).await;
+
+        // A pre-commit hook that sleeps 2 s: the commit cannot finish inside 1 s.
+        let hooks = dir.path().join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join("pre-commit");
+        std::fs::write(&hook, "#!/bin/sh\nsleep 2\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        git_in(&repo, &["config", "core.hooksPath", &hooks.display().to_string()]).await;
+
+        let commit_args = vec!["-m".to_string(), "x".to_string()];
+
+        // 1000 ms: the hook is still sleeping — the commit is cut.
+        let err = execute_git(
+            &serde_json::json!({
+                "subcommand": "commit",
+                "args": commit_args,
+                "cwd": repo,
+                "timeout_ms": 1000,
+            }),
+            None,
+        )
+        .await
+        .expect_err("1000ms must cut a commit whose hook sleeps 2s");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("1000"),
+            "the error states the applied limit, got: {msg}"
+        );
+        assert!(
+            msg.contains("timeout_ms"),
+            "the error reminds about timeout_ms, got: {msg}"
+        );
+        assert!(
+            msg.contains("background"),
+            "the error reminds about background, got: {msg}"
+        );
+
+        // 5000 ms: the hook finishes and the commit lands.
+        let out = execute_git(
+            &serde_json::json!({
+                "subcommand": "commit",
+                "args": commit_args,
+                "cwd": repo,
+                "timeout_ms": 5000,
+            }),
+            None,
+        )
+        .await
+        .expect("5000ms lets the 2s hook finish");
+        assert!(
+            !out.to_lowercase().contains("timed out"),
+            "a commit inside its budget is not flagged: {out}"
+        );
+    }
+
+    // With no timeout_ms configured, the default budget (120 s) is not a kill
+    // order: the command falls to background. Driven with a short injected
+    // budget so the test does not wait out the default.
+    #[tokio::test]
+    async fn git_without_a_configured_timeout_falls_to_background() {
+        if !matches!(ShellKind::detect(), ShellKind::Bash) {
+            return;
+        }
+        if std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_in(&repo, &["init"]).await;
+        git_in(&repo, &["config", "user.name", "t"]).await;
+        git_in(&repo, &["config", "user.email", "t@t"]).await;
+        std::fs::write(repo.join("file.txt"), "x").unwrap();
+        git_in(&repo, &["add", "file.txt"]).await;
+
+        let hooks = dir.path().join("hooks");
+        std::fs::create_dir_all(&hooks).unwrap();
+        let hook = hooks.join("pre-commit");
+        std::fs::write(&hook, "#!/bin/sh\nsleep 2\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        git_in(&repo, &["config", "core.hooksPath", &hooks.display().to_string()]).await;
+
+        // No timeout_ms in the args: the default budget applies, and the
+        // command moves to background instead of being killed. Driven through
+        // the git core with a short injected budget so the test does not wait
+        // out the 120 s default.
+        let out = run_git_with_timeout(
+            &serde_json::json!({
+                "subcommand": "commit",
+                "args": ["-m", "x"],
+                "cwd": repo,
+            }),
+            1000,
+            None,
+        )
+        .await
+        .expect("no configured timeout must fall to background");
+        assert!(
+            out.contains("moved to background"),
+            "the command reports the move to background, got: {out}"
+        );
+        assert!(
+            out.contains("task_id"),
+            "the model gets a task_id to poll, got: {out}"
+        );
+    }
+}
+
+/// Entry point for the BashWithLog tool (public form used in tests and simple callers).
 /// Full stdout+stderr of `command` goes to a log file; the model never sees raw output.
 /// If `read_after` is set, that command is run against the log and its output is returned.
 /// If `read_after` is absent, the last 20 lines of the log + the log path are returned.
-pub async fn execute_bash_with_log(
-    args: &BashArgs,
-    timeout_seconds: u64,
-) -> anyhow::Result<String> {
-    execute_bash_with_log_and_notify(args, timeout_seconds, None).await
+pub async fn execute_bash_with_log(args: &BashArgs) -> anyhow::Result<String> {
+    execute_bash_with_log_and_notify(args, None).await
 }
 
 /// Extended form with an optional injection channel for background task notifications.
+///
+/// The timeout comes from `args.timeout_ms`, resolved with the shared rules:
+/// no `timeout_ms` means the 120 s default budget; a larger ask is clamped to
+/// the 600 s cap. When the budget expires the command is cut with an error —
+/// unless the model configured no timeout, in which case the command falls to
+/// background (it keeps running and the model gets a task_id to poll).
 pub async fn execute_bash_with_log_and_notify(
     args: &BashArgs,
-    timeout_seconds: u64,
     injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) -> anyhow::Result<String> {
     // Reject empty/whitespace-only commands up front. Wrapping an empty command
@@ -179,58 +393,58 @@ pub async fn execute_bash_with_log_and_notify(
     }
 
     if args.background {
-        return spawn_background_task(
-            &args.command,
-            log_path,
-            timeout_seconds,
-            injection_tx,
-            args.cwd.as_deref(),
-        )
-        .await;
+        return spawn_background_task(&args.command, log_path, injection_tx, args.cwd.as_deref())
+            .await;
     }
 
+    let timeout_ms = blazer_common::tools::resolve_timeout_ms(args.timeout_ms);
+    run_foreground_with_log(args, timeout_ms, log_path, injection_tx).await
+}
+
+/// Foreground core with an explicit budget, split out so tests can drive the
+/// timeout without waiting out the 120 s default.
+async fn run_foreground_with_log(
+    args: &BashArgs,
+    timeout_ms: u64,
+    log_path: PathBuf,
+    injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+) -> anyhow::Result<String> {
     // spawn_shell_child already chooses the platform shell and owns both log
     // file descriptors. Wrapping another shell/redirection here opened the
     // same file a second time; on Windows Out-File then failed with "file is
     // being used by another process" before the user's command could run.
     let shell_cmd = args.command.clone();
 
-    // Spawn the child and wait with a timeout. On timeout, kill the child
-    // explicitly so it doesn't become an orphan process, and remember that it
-    // timed out — otherwise a killed command is indistinguishable from one that
-    // finished, and the model reads the partial log as if the command completed.
-    let timed_out = match spawn_shell_child(&shell_cmd, args.cwd.as_deref(), &log_path) {
-        Ok(mut child) => {
-            match tokio::time::timeout(
-                tokio::time::Duration::from_secs(timeout_seconds),
-                child.wait(),
-            )
-            .await
-            {
-                Ok(_) => false,
-                Err(_) => {
-                    // Timeout: kill the child to avoid orphaning it.
-                    let _ = child.kill().await;
-                    true
-                }
-            }
-        }
+    // Spawn the child and wait with a timeout. On timeout the outcome depends
+    // on who set the budget: the model's own timeout means "cut it", the
+    // default means "it is taking long, move it to background".
+    let mut child = match spawn_shell_child(&shell_cmd, args.cwd.as_deref(), &log_path) {
+        Ok(child) => child,
         Err(e) => {
             return Err(e);
         }
     };
-
-    // Prepended to the result when the command was killed for exceeding its
-    // timeout, so the model doesn't mistake partial output for a clean finish
-    // (the `[exit $?]` marker is never written in that case — bash is killed
-    // before it runs).
-    let timeout_note = if timed_out {
-        format!(
-            "[\u{23f1} TIMED OUT after {timeout_seconds}s — the process was killed; the command did NOT finish and the output below is partial.]\n"
-        )
-    } else {
-        String::new()
-    };
+    if tokio::time::timeout(tokio::time::Duration::from_millis(timeout_ms), child.wait())
+        .await
+        .is_err()
+    {
+        if args.timeout_ms.is_some() {
+            // The model chose this budget: kill the child so it doesn't
+            // become an orphan, and report the applied limit.
+            let _ = child.kill().await;
+            return Err(anyhow::anyhow!(
+                blazer_common::tools::timeout_error_message("bash", timeout_ms)
+            ));
+        }
+        // No configured timeout: the default budget expired — hand the
+        // command to the background registry instead of killing it, so a
+        // long build keeps running and the model can poll it.
+        let message =
+            register_background_child(child, &args.command, log_path, injection_tx).await;
+        return Ok(format!(
+            "Command outlived its default {timeout_ms}ms timeout and moved to background.\n{message}"
+        ));
+    }
 
     if let Some(ref read_cmd) = args.read_after {
         let result = {
@@ -280,12 +494,7 @@ pub async fn execute_bash_with_log_and_notify(
                 Err(e) => format!("[read_after error: {}]", e),
             }
         };
-        Ok(format!(
-            "{}{}\n[Full log: {}]",
-            timeout_note,
-            result,
-            log_path.display()
-        ))
+        Ok(format!("{}\n[Full log: {}]", result, log_path.display()))
     } else {
         let content = tokio::fs::read_to_string(&log_path)
             .await
@@ -294,8 +503,7 @@ pub async fn execute_bash_with_log_and_notify(
         let tail_start = lines.len().saturating_sub(20);
         let tail = lines[tail_start..].join("\n");
         Ok(format!(
-            "{}{}\n[Log: {} ({} total lines). Use Bash with read_after to filter.]",
-            timeout_note,
+            "{}\n[Log: {} ({} total lines). Use Bash with read_after to filter.]",
             tail,
             log_path.display(),
             lines.len()
@@ -383,17 +591,28 @@ pub(crate) fn blazer_tmp_log_path() -> anyhow::Result<PathBuf> {
 async fn spawn_background_task(
     command: &str,
     log_path: PathBuf,
-    _timeout_seconds: u64,
     injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
     cwd: Option<&std::path::Path>,
 ) -> anyhow::Result<String> {
-    let task_id = uuid::Uuid::new_v4().to_string();
     // The child owns stdout/stderr redirection in spawn_shell_child. Its exit
     // status is recorded in the task registry, so no shell-level redirection
     // or Add-Content trailer is needed here either.
     let shell_cmd = command.to_string();
-    let mut child = spawn_shell_child(&shell_cmd, cwd, &log_path)?;
+    let child = spawn_shell_child(&shell_cmd, cwd, &log_path)?;
+    Ok(register_background_child(child, command, log_path, injection_tx).await)
+}
 
+/// Register an already-spawned child as a background task and return the
+/// task_id message the model polls with read_task_output/wait_task. Shared by
+/// the explicit background path and by a foreground command that outlived its
+/// default timeout.
+async fn register_background_child(
+    mut child: tokio::process::Child,
+    command: &str,
+    log_path: PathBuf,
+    injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+) -> String {
+    let task_id = uuid::Uuid::new_v4().to_string();
     let pid = child.id();
     let task = crate::tools::task_registry::BackgroundTask {
         id: task_id.clone(),
@@ -423,10 +642,10 @@ async fn spawn_background_task(
         );
     });
 
-    Ok(format!(
+    format!(
         "Background task started.\ntask_id: {}\nlog: {}\nUse ReadTaskOutput(\"{}\") to check output.",
         task_id, log_path.display(), task_id
-    ))
+    )
 }
 
 /// Execute a shell command with timeout
@@ -780,13 +999,15 @@ mod tests {
             "command": "echo hello",
             "read_after": "tail -5",
             "background": false,
-            "description": "Saying hello"
+            "description": "Saying hello",
+            "timeout_ms": 45000
         });
         let args: BashArgs = serde_json::from_value(json).unwrap();
         assert_eq!(args.command, "echo hello");
         assert_eq!(args.read_after.as_deref(), Some("tail -5"));
         assert!(!args.background);
         assert_eq!(args.description.as_deref(), Some("Saying hello"));
+        assert_eq!(args.timeout_ms, Some(45_000));
     }
 
     #[tokio::test]
@@ -797,8 +1018,9 @@ mod tests {
             background: false,
             cwd: None,
             description: None,
+            timeout_ms: None,
         };
-        let result = execute_bash_with_log(&args, 30).await.unwrap();
+        let result = execute_bash_with_log(&args).await.unwrap();
         // When read_after is None, we get last 20 lines + log path
         assert!(
             result.contains("test_output_42") || result.contains("log"),
@@ -832,8 +1054,9 @@ mod tests {
             background: false,
             cwd: None,
             description: None,
+            timeout_ms: None,
         };
-        let result = execute_bash_with_log(&args, 30).await.unwrap();
+        let result = execute_bash_with_log(&args).await.unwrap();
         assert!(result.contains("ERROR"), "result: {result}");
         assert!(
             !result.contains("line1"),
@@ -871,31 +1094,105 @@ mod tests {
             background: true,
             cwd: None,
             description: None,
+            timeout_ms: None,
         };
-        let result = execute_bash_with_log(&args, 30).await.unwrap();
+        let result = execute_bash_with_log(&args).await.unwrap();
         assert!(
             result.contains("task_id"),
             "should return task_id: {result}"
         );
     }
 
-    // Bug: a foreground command that exceeded its timeout was killed but the
-    // result was returned as Ok with only the partial log — no signal that it
-    // timed out — so the model could mistake a killed build/test for a finished
-    // one. The result must now flag the timeout explicitly.
+    // A foreground command that exceeded the model's own timeout used to be
+    // killed and returned as Ok with only the partial log — no signal that it
+    // timed out, so the model could mistake a killed build/test for a finished
+    // one. The budget the model configured now aborts with the applied limit.
     #[tokio::test]
-    async fn timed_out_command_is_flagged_not_silently_returned() {
+    async fn configured_timeout_aborts_with_the_applied_limit() {
         let args = BashArgs {
             command: "sleep 3".to_string(),
             read_after: None,
             background: false,
             cwd: None,
             description: None,
+            timeout_ms: Some(1000),
         };
-        let result = execute_bash_with_log(&args, 1).await.unwrap();
+        let err = execute_bash_with_log(&args)
+            .await
+            .expect_err("the model's own timeout must cut the command");
+        let msg = err.to_string();
         assert!(
-            result.contains("TIMED OUT"),
-            "timed-out command must be flagged, got: {result}"
+            msg.contains("1000"),
+            "the error states the applied limit, got: {msg}"
+        );
+        assert!(
+            msg.contains("timeout_ms"),
+            "the error reminds about timeout_ms, got: {msg}"
+        );
+        assert!(
+            msg.contains("background"),
+            "the error reminds about background, got: {msg}"
+        );
+    }
+
+    // sleep 2 cut at 1000 ms vs left alone at 5000 ms — the model's timeout_ms
+    // is what decides.
+    #[tokio::test]
+    async fn timeout_ms_is_the_budget_that_applies() {
+        let cut = BashArgs {
+            command: "sleep 2".to_string(),
+            read_after: None,
+            background: false,
+            cwd: None,
+            description: None,
+            timeout_ms: Some(1000),
+        };
+        assert!(
+            execute_bash_with_log(&cut).await.is_err(),
+            "sleep 2 must be cut at 1000ms"
+        );
+
+        let spared = BashArgs {
+            command: "sleep 2".to_string(),
+            read_after: None,
+            background: false,
+            cwd: None,
+            description: None,
+            timeout_ms: Some(5000),
+        };
+        let result = execute_bash_with_log(&spared)
+            .await
+            .expect("sleep 2 must finish inside 5000ms");
+        assert!(
+            !result.contains("timed out"),
+            "a command inside its budget is not flagged: {result}"
+        );
+    }
+
+    // With no timeout_ms configured, the default budget (120 s) is not a
+    // kill order: the command falls to background and the model gets a task_id
+    // to poll. Driven through the foreground core with a short injected
+    // budget so the test does not wait out the default.
+    #[tokio::test]
+    async fn foreground_without_a_configured_timeout_falls_to_background() {
+        let args = BashArgs {
+            command: "sleep 2".to_string(),
+            read_after: None,
+            background: false,
+            cwd: None,
+            description: None,
+            timeout_ms: None,
+        };
+        let result = run_foreground_with_log(&args, 1000, blazer_tmp_log_path().unwrap(), None)
+            .await
+            .expect("no configured timeout must fall to background, not error");
+        assert!(
+            result.contains("moved to background"),
+            "the command reports the move to background, got: {result}"
+        );
+        assert!(
+            result.contains("task_id"),
+            "the model gets a task_id to poll, got: {result}"
         );
     }
 
@@ -912,8 +1209,9 @@ mod tests {
             background: false,
             cwd: None,
             description: None,
+            timeout_ms: None,
         };
-        let err = execute_bash_with_log(&args, 30)
+        let err = execute_bash_with_log(&args)
             .await
             .expect_err("empty command must be rejected, not run as `( )`");
         let msg = err.to_string().to_lowercase();
@@ -932,8 +1230,9 @@ mod tests {
             background: true,
             cwd: None,
             description: None,
+            timeout_ms: None,
         };
-        let err = execute_bash_with_log(&args, 30)
+        let err = execute_bash_with_log(&args)
             .await
             .expect_err("empty background command must be rejected");
         assert!(
@@ -969,3 +1268,5 @@ mod tests {
         );
     }
 }
+
+

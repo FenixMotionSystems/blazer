@@ -134,7 +134,6 @@ type BrowserSlot = std::sync::Arc<tokio::sync::Mutex<Option<()>>>;
 
 /// Manages tool execution lifecycle
 pub struct ToolExecutor {
-    timeout_seconds: u64,
     host_capabilities_manifest: Option<String>,
     image_analysis_runtime: Option<image::ImageAnalysisRuntime>,
     /// Gates the read-only Claude Code fallback inside skill_read
@@ -555,9 +554,8 @@ fn available_tool_names_from_manifest(manifest: Option<&str>) -> Option<HashSet<
 }
 
 impl ToolExecutor {
-    pub fn new(timeout_seconds: u64) -> Self {
+    pub fn new() -> Self {
         Self {
-            timeout_seconds,
             host_capabilities_manifest: None,
             image_analysis_runtime: None,
             claude_code_skills: true,
@@ -578,12 +576,10 @@ impl ToolExecutor {
     }
 
     pub fn new_with_host_capabilities(
-        timeout_seconds: u64,
         host_capabilities_manifest: Option<String>,
         image_analysis_runtime: Option<image::ImageAnalysisRuntime>,
     ) -> Self {
         Self {
-            timeout_seconds,
             host_capabilities_manifest,
             image_analysis_runtime,
             claude_code_skills: true,
@@ -915,14 +911,13 @@ impl ToolExecutor {
                         .unwrap_or("")
                         .to_string();
                     let cwd = args.get("cwd").and_then(|v| v.as_str());
-                    workspace::execute_via_runner(
-                        &runner,
-                        "git_lab",
-                        &command,
-                        cwd,
-                        self.timeout_seconds.saturating_mul(1000),
-                    )
-                    .await
+                    // The model's timeout_ms, resolved with the shared rules
+                    // (default 120 s, cap 600 s); the runner enforces it.
+                    let timeout_ms = blazer_common::tools::resolve_timeout_ms(
+                        args.get("timeout_ms").and_then(|v| v.as_u64()),
+                    );
+                    workspace::execute_via_runner(&runner, "git_lab", &command, cwd, timeout_ms)
+                        .await
                 } else {
                     let mut bash_args: bash::BashArgs = serde_json::from_value(args.clone())
                         .unwrap_or_else(|_| bash::BashArgs {
@@ -935,6 +930,7 @@ impl ToolExecutor {
                             background: false,
                             cwd: None,
                             description: None,
+                            timeout_ms: None,
                         });
                     if bash_args.cwd.is_none() {
                         bash_args.cwd = HostPathPolicy::from_manifest(
@@ -944,7 +940,6 @@ impl ToolExecutor {
                     }
                     bash::execute_bash_with_log_and_notify(
                         &bash_args,
-                        self.timeout_seconds,
                         self.injection_tx.clone(),
                     )
                     .await
@@ -971,14 +966,13 @@ impl ToolExecutor {
                         }
                     }
                     let cwd = args.get("cwd").and_then(|v| v.as_str());
-                    workspace::execute_via_runner(
-                        &runner,
-                        "git_lab",
-                        &git_command,
-                        cwd,
-                        self.timeout_seconds.saturating_mul(1000),
-                    )
-                    .await
+                    // The model's timeout_ms, resolved with the shared rules
+                    // (default 120 s, cap 600 s); the runner enforces it.
+                    let timeout_ms = blazer_common::tools::resolve_timeout_ms(
+                        args.get("timeout_ms").and_then(|v| v.as_u64()),
+                    );
+                    workspace::execute_via_runner(&runner, "git_lab", &git_command, cwd, timeout_ms)
+                        .await
                 } else {
                     let mut git_args = args.clone();
                     if git_args.get("cwd").is_none() {
@@ -995,16 +989,11 @@ impl ToolExecutor {
                             }
                         }
                     }
-                    bash::execute_git(&git_args, self.timeout_seconds).await
+                    bash::execute_git(&git_args, self.injection_tx.clone()).await
                 }
             }
             ToolType::WorkspaceExec => {
-                workspace::execute(
-                    &args,
-                    self.timeout_seconds,
-                    self.host_capabilities_manifest.as_deref(),
-                )
-                .await
+                workspace::execute(&args, self.host_capabilities_manifest.as_deref()).await
             }
             ToolType::WorkspacePersist => {
                 workspace::persist(&args, self.host_capabilities_manifest.as_deref()).await
@@ -1258,14 +1247,17 @@ impl ToolExecutor {
                     .get("task_id")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| anyhow::anyhow!("Missing task_id"))?;
-                let deadline = tokio::time::Instant::now()
-                    + tokio::time::Duration::from_secs(self.timeout_seconds);
+                // The model's timeout_ms, resolved with the shared rules
+                // (default 120 s, cap 600 s).
+                let timeout_ms = blazer_common::tools::resolve_timeout_ms(
+                    args.get("timeout_ms").and_then(|v| v.as_u64()),
+                );
+                let deadline =
+                    tokio::time::Instant::now() + tokio::time::Duration::from_millis(timeout_ms);
                 loop {
                     if tokio::time::Instant::now() >= deadline {
                         break Err(anyhow::anyhow!(
-                            "WaitTask timed out after {}s waiting for task {}",
-                            self.timeout_seconds,
-                            task_id
+                            blazer_common::tools::timeout_error_message("wait_task", timeout_ms)
                         ));
                     }
                     let task = crate::tools::task_registry::global_registry()
@@ -1695,7 +1687,7 @@ mod browser_dispatch_tests {
 
     #[tokio::test]
     async fn browser_open_returns_error_when_disabled() {
-        let executor = ToolExecutor::new(30);
+        let executor = ToolExecutor::new();
         // browser is disabled by default
         let result = executor
             .execute(ToolType::BrowserOpen, serde_json::json!({}))
@@ -1754,7 +1746,7 @@ mod knowledge_search_tests {
     /// 7-11 on a real corpus.
     #[tokio::test]
     async fn top_k_defaults_generously_and_is_bounded() {
-        let exec = ToolExecutor::new(30);
+        let exec = ToolExecutor::new();
         let echo = Arc::new(EchoTopK(std::sync::Mutex::new(Vec::new())));
         exec.set_knowledge_search(Some(echo.clone()));
 
@@ -1785,7 +1777,7 @@ mod knowledge_search_tests {
 
     #[tokio::test]
     async fn executor_holds_and_uses_knowledge_search() {
-        let exec = ToolExecutor::new(30);
+        let exec = ToolExecutor::new();
         exec.set_knowledge_search(Some(Arc::new(MockKs)));
         exec.set_project_slug(Some("proj-a".to_string()));
         let ks = exec.knowledge_search.lock().unwrap().clone();
@@ -1800,7 +1792,7 @@ mod knowledge_search_tests {
 
     #[tokio::test]
     async fn dispatch_uses_executor_when_set() {
-        let exec = ToolExecutor::new(30);
+        let exec = ToolExecutor::new();
         exec.set_knowledge_search(Some(Arc::new(MockKs)));
         exec.set_project_slug(Some("proj-b".to_string()));
         let args = serde_json::json!({"query": "needle", "top_k": 3});
@@ -1810,7 +1802,7 @@ mod knowledge_search_tests {
 
     #[tokio::test]
     async fn knowledge_read_returns_full_doc_or_helpful_miss() {
-        let exec = ToolExecutor::new(30);
+        let exec = ToolExecutor::new();
         exec.set_knowledge_search(Some(Arc::new(MockKs)));
         exec.set_project_slug(Some("proj-c".to_string()));
 
@@ -1838,7 +1830,7 @@ mod knowledge_search_tests {
 
     #[tokio::test]
     async fn knowledge_read_graceful_when_unset() {
-        let exec = ToolExecutor::new(30);
+        let exec = ToolExecutor::new();
         let out = exec
             .execute_knowledge_read_for_test(&serde_json::json!({"name": "x"}))
             .await;
@@ -1847,7 +1839,7 @@ mod knowledge_search_tests {
 
     #[tokio::test]
     async fn dispatch_graceful_when_unset() {
-        let exec = ToolExecutor::new(30);
+        let exec = ToolExecutor::new();
         let args = serde_json::json!({"query": "needle"});
         let out = exec.execute_knowledge_search_for_test(&args).await;
         assert!(out.contains("not available"));
@@ -1864,5 +1856,63 @@ mod shell_runner_routing_tests {
             r#"{"workspace":{"root":"/x"}}"#
         )));
         assert!(!super::shell_should_use_runner(None));
+    }
+}
+
+#[cfg(test)]
+mod tool_timeout_tests {
+    use super::*;
+    use blazer_common::tools::ToolType;
+
+    // wait_task's timeout_ms is the budget that applies: a wait on a task that
+    // sleeps 2 s is cut at 1000 ms and completes at 5000 ms.
+    #[tokio::test]
+    async fn wait_task_honors_the_models_timeout_ms() {
+        let result = bash::execute_bash_with_log(&bash::BashArgs {
+            command: "sleep 2".to_string(),
+            read_after: None,
+            background: true,
+            cwd: None,
+            description: None,
+            timeout_ms: None,
+        })
+        .await
+        .unwrap();
+        let task_id = result
+            .lines()
+            .find_map(|line| line.strip_prefix("task_id: "))
+            .expect("the background result carries a task_id")
+            .to_string();
+
+        let executor = ToolExecutor::new();
+        let err = executor
+            .execute(
+                ToolType::WaitTask,
+                serde_json::json!({"task_id": task_id, "timeout_ms": 1000}),
+            )
+            .await
+            .expect_err("1000ms must cut the wait");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("1000"),
+            "the error states the applied limit, got: {msg}"
+        );
+        assert!(
+            msg.contains("timeout_ms"),
+            "the error reminds about timeout_ms, got: {msg}"
+        );
+
+        let result = executor
+            .execute(
+                ToolType::WaitTask,
+                serde_json::json!({"task_id": task_id, "timeout_ms": 5000}),
+            )
+            .await
+            .expect("the task finishes inside 5000ms");
+        assert!(
+            result.output.contains("Task completed"),
+            "the wait reports completion: {}",
+            result.output
+        );
     }
 }

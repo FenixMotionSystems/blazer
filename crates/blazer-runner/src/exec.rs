@@ -7,6 +7,9 @@ pub struct ExecOutput {
     pub stdout: String,
     pub stderr: String,
     pub exit_code: Option<i32>,
+    /// True when the wall-clock `timeout` wrapper killed the command (it exits
+    /// 124), so the client can tell a cut command apart from one that finished.
+    pub timed_out: bool,
 }
 
 const DEFAULT_EXEC_TIMEOUT_SECS: u64 = 300;
@@ -119,6 +122,8 @@ pub fn run_with_timeout(
         stdout,
         stderr,
         exit_code: status.code(),
+        // `timeout` exits 124 only when it had to kill the command itself.
+        timed_out: status.code() == Some(124),
     })
 }
 

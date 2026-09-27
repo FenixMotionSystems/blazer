@@ -554,7 +554,6 @@ impl AgentBuilder {
             }
             None => None,
         };
-        let tool_timeout = config.tool_timeout_seconds;
         session.migrate_legacy_swarm_injections()?;
         let entries = session.load()?;
         let mut history = Vec::new();
@@ -915,7 +914,6 @@ impl AgentBuilder {
             host_capabilities_manifest: host_capabilities_manifest.clone(),
             tool_executor: {
                 let mut te = ToolExecutor::new_with_host_capabilities(
-                    tool_timeout,
                     host_capabilities_manifest,
                     image_analysis_runtime,
                 );
