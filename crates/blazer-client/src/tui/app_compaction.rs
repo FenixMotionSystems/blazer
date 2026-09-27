@@ -363,7 +363,12 @@ impl App {
             return;
         }
 
-        let connection_mode = Self::resolved_connection_mode();
+        // Snapshot, not the file — same reasoning as `handle_submit_kind`:
+        // see `connection_snapshot`'s doc on `App`. Manual `/compact` is a
+        // real turn on a different prompt, so it must resolve against the
+        // SAME connection a real turn would, not whatever another TUI
+        // process last wrote to `client.toml`.
+        let connection_mode = self.resolved_connection_mode_snapshot();
         if connection_mode == "offline" {
             self.push_system_message(tr!(self, "status-offline").to_string());
             return;
@@ -372,7 +377,7 @@ impl App {
         let llm = match if connection_mode == "server" {
             self.llm_for_server_relay()
         } else {
-            Self::llm_from_env()
+            self.llm_from_env_snapshot()
         } {
             Ok(cfg) => cfg,
             Err(error) => {
@@ -404,8 +409,9 @@ impl App {
             }
         } else {
             // Same constructor as the main turn: `/compact` is a real turn on a
-            // different prompt, not a different provider.
-            Self::resolved_direct_provider_config(&llm)
+            // different prompt, not a different provider. `_snapshot` for the
+            // same reason `connection_mode` above is: see omen-alpha.
+            self.resolved_direct_provider_config_snapshot(&llm)
         };
         let provider = create_provider(config);
 

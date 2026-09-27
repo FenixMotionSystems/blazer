@@ -72,6 +72,24 @@ impl App {
         config
     }
 
+    /// `resolved_direct_provider_config`, but the provider KIND comes from
+    /// `self.connection_snapshot` instead of a fresh disk read — the
+    /// omen-alpha fix. The output-token cap (`resolved_max_output_tokens`)
+    /// deliberately still reads live: it tunes a request to whatever model IS
+    /// selected, it does not decide which provider/model that is.
+    pub(super) fn resolved_direct_provider_config_snapshot(
+        &self,
+        llm: &ResolvedLlmConfig,
+    ) -> ProviderConfig {
+        let mut config = Self::direct_provider_config(
+            self.resolved_provider_kind_snapshot(),
+            llm,
+            Self::resolved_max_output_tokens(&llm.model),
+        );
+        self.apply_chatgpt_subscription_snapshot(&mut config);
+        config
+    }
+
     /// Point the config at the ChatGPT subscription when that is the active
     /// provider.
     ///
@@ -87,9 +105,28 @@ impl App {
     /// the same thing that happens for any unconfigured provider. Announcing it
     /// here would mean this pure-ish constructor growing a channel to the UI.
     fn apply_chatgpt_subscription(config: &mut ProviderConfig) {
+        Self::apply_chatgpt_subscription_for(
+            Self::current_client_direct_provider_id().as_deref(),
+            config,
+        );
+    }
+
+    /// Same as `apply_chatgpt_subscription`, but told which provider is
+    /// active (the caller's `connection_snapshot`) rather than re-reading the
+    /// file — the omen-alpha fix. `provider_id` split out as a plain
+    /// parameter is what lets both the live and the snapshotted resolver
+    /// share this OAuth-refresh body instead of forking the credential logic.
+    fn apply_chatgpt_subscription_snapshot(&self, config: &mut ProviderConfig) {
+        Self::apply_chatgpt_subscription_for(
+            self.current_client_direct_provider_id_snapshot().as_deref(),
+            config,
+        );
+    }
+
+    fn apply_chatgpt_subscription_for(provider_id: Option<&str>, config: &mut ProviderConfig) {
         use blazer_common::chatgpt_oauth as oauth;
 
-        if Self::current_client_direct_provider_id().as_deref() != Some("chatgpt") {
+        if provider_id != Some("chatgpt") {
             return;
         }
 
@@ -278,11 +315,19 @@ impl App {
         })
     }
 
-    pub(super) fn llm_config_from_client_toml(path: &std::path::Path) -> Option<ResolvedLlmConfig> {
-        load_dotenv_for_path(path.parent());
-        let content = std::fs::read_to_string(path).ok()?;
-        let config: BlazerClientToml = toml::from_str(&content).ok()?;
-        let connection = config.connection?;
+    /// The direct-mode resolution logic, taking the `[connection]` struct
+    /// directly rather than a file path — split out of
+    /// `llm_config_from_client_toml` so `llm_from_connection_snapshot` can
+    /// run the exact same resolution against `self.connection_snapshot`
+    /// instead of a fresh read of `client.toml`. `catalog_base_dir` is only
+    /// used to locate project-level catalog files (models.dev overrides,
+    /// presets) — that data is shared infrastructure, not per-process
+    /// connection identity, so it is fine for both callers to resolve it the
+    /// same (live) way.
+    pub(super) fn llm_config_from_connection(
+        connection: &BlazerClientTomlConnection,
+        catalog_base_dir: Option<&std::path::Path>,
+    ) -> Option<ResolvedLlmConfig> {
         let mode = connection
             .mode
             .as_deref()
@@ -296,26 +341,33 @@ impl App {
 
         let provider_id = connection
             .provider
+            .clone()
             .map(|value| value.trim().to_lowercase())
             .filter(|value| !value.is_empty());
         let catalog_entry = provider_id
             .as_deref()
-            .and_then(|provider| resolve_direct_provider(path.parent(), provider));
+            .and_then(|provider| resolve_direct_provider(catalog_base_dir, provider));
         let endpoint = expand_env_placeholders(
             &connection
                 .base_url
+                .clone()
                 .or_else(|| catalog_entry.as_ref().map(|entry| entry.base_url.clone()))?,
         )
         .trim()
         .to_string();
-        let model =
-            expand_env_placeholders(&connection.model.or(connection.model_name).or_else(|| {
-                catalog_entry
-                    .as_ref()
-                    .and_then(|entry| entry.default_model.clone())
-            })?)
-            .trim()
-            .to_string();
+        let model = expand_env_placeholders(
+            &connection
+                .model
+                .clone()
+                .or_else(|| connection.model_name.clone())
+                .or_else(|| {
+                    catalog_entry
+                        .as_ref()
+                        .and_then(|entry| entry.default_model.clone())
+                })?,
+        )
+        .trim()
+        .to_string();
 
         if endpoint.is_empty() || model.is_empty() {
             return None;
@@ -338,8 +390,8 @@ impl App {
             api_key: Self::resolve_api_key(
                 provider_id.as_deref(),
                 connection.auth_namespace.as_deref().or(Some("tui")),
-                connection.api_key,
-                connection.api_key_env.or_else(|| {
+                connection.api_key.clone(),
+                connection.api_key_env.clone().or_else(|| {
                     catalog_entry
                         .as_ref()
                         .and_then(|entry| entry.api_key_env.clone())
@@ -348,6 +400,25 @@ impl App {
             reasoning_effort,
             preserve_reasoning: connection.preserve_reasoning,
         })
+    }
+
+    pub(super) fn llm_config_from_client_toml(path: &std::path::Path) -> Option<ResolvedLlmConfig> {
+        load_dotenv_for_path(path.parent());
+        let content = std::fs::read_to_string(path).ok()?;
+        let config: BlazerClientToml = toml::from_str(&content).ok()?;
+        let connection = config.connection?;
+        Self::llm_config_from_connection(&connection, path.parent())
+    }
+
+    /// `llm_config_from_client_toml`, but against `self.connection_snapshot`
+    /// instead of a fresh read of `client.toml` — the omen-alpha fix. This is
+    /// what `handle_submit_kind`/`trigger_manual_compact` call for direct
+    /// mode; nothing on the send path reads the file itself any more.
+    pub(super) fn llm_from_connection_snapshot(&self) -> Option<ResolvedLlmConfig> {
+        let catalog_base_dir = Self::client_config_path_for_write()
+            .ok()
+            .and_then(|path| path.parent().map(|dir| dir.to_path_buf()));
+        Self::llm_config_from_connection(&self.connection_snapshot, catalog_base_dir.as_deref())
     }
 
     /// Try `~/.blazer/tui.toml` (user's TUI-specific config).
@@ -368,12 +439,13 @@ impl App {
         Self::llm_config_from_toml(&path)
     }
 
-    /// LLM resolution priority:
-    ///   1. Env vars CODEX_LLM_ENDPOINT / CODEX_LLM_MODEL / CODEX_LLM_API_KEY (partial overrides allowed)
-    ///   2. blazer-client.toml / ~/.blazer/client.toml
-    ///   3. ~/.blazer/tui.toml
-    ///   4. blazer-server.toml (CWD → ancestors → ~/.blazer/config.toml)
-    pub(super) fn llm_from_env() -> std::result::Result<ResolvedLlmConfig, String> {
+    /// The env-var overlay shared by `llm_from_env` and `llm_from_env_snapshot`
+    /// — everything after "how was `file_cfg` obtained" is identical between
+    /// the live-disk resolver and the snapshot resolver, so only the two
+    /// thin wrappers below differ.
+    fn llm_from_env_with_file_cfg(
+        file_cfg: Option<ResolvedLlmConfig>,
+    ) -> std::result::Result<ResolvedLlmConfig, String> {
         let endpoint = std::env::var("CODEX_LLM_ENDPOINT")
             .ok()
             .map(|v| v.trim().to_string())
@@ -386,10 +458,6 @@ impl App {
             .ok()
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty());
-
-        let file_cfg = Self::llm_from_client_toml()
-            .or_else(Self::llm_from_tui_toml)
-            .or_else(Self::llm_from_blazer_server_toml);
 
         if endpoint.is_some() || model.is_some() || api_key.is_some() {
             let mut resolved = file_cfg.clone().unwrap_or(ResolvedLlmConfig {
@@ -422,20 +490,56 @@ impl App {
         Err(i18n::t_simple(&i18n::resolve_lang(), "llm-config-hint-detail").to_string())
     }
 
+    /// LLM resolution priority:
+    ///   1. Env vars CODEX_LLM_ENDPOINT / CODEX_LLM_MODEL / CODEX_LLM_API_KEY (partial overrides allowed)
+    ///   2. blazer-client.toml / ~/.blazer/client.toml
+    ///   3. ~/.blazer/tui.toml
+    ///   4. blazer-server.toml (CWD → ancestors → ~/.blazer/config.toml)
+    ///
+    /// Reads the file live — for UI/status/title-generation callers, not the
+    /// turn-sending path. See `llm_from_env_snapshot`.
+    pub(super) fn llm_from_env() -> std::result::Result<ResolvedLlmConfig, String> {
+        let file_cfg = Self::llm_from_client_toml()
+            .or_else(Self::llm_from_tui_toml)
+            .or_else(Self::llm_from_blazer_server_toml);
+        Self::llm_from_env_with_file_cfg(file_cfg)
+    }
+
+    /// `llm_from_env`, but step 2 resolves against `self.connection_snapshot`
+    /// instead of re-reading `client.toml` — the omen-alpha fix. Steps 3/4
+    /// (`tui.toml`, `blazer-server.toml`) stay live: they are not the
+    /// `[connection]` file this bug is about, and direct-mode users who rely
+    /// on them are rare enough that freezing them too is not worth the extra
+    /// surface for this fix.
+    pub(super) fn llm_from_env_snapshot(&self) -> std::result::Result<ResolvedLlmConfig, String> {
+        let file_cfg = self
+            .llm_from_connection_snapshot()
+            .or_else(Self::llm_from_tui_toml)
+            .or_else(Self::llm_from_blazer_server_toml);
+        Self::llm_from_env_with_file_cfg(file_cfg)
+    }
+
+    /// Server-mode relay target. Already `&self`, and now fully
+    /// snapshot-backed (`resolved_server_url_snapshot`,
+    /// `preferred_server_model_snapshot`, `server_api_token_snapshot` — all
+    /// in `app_server_backend.rs`, next to their live-disk counterparts): the
+    /// omen-alpha fix. `self.server_backend_state.active_model` is untouched
+    /// — that is server-authoritative state THIS process fetched over its own
+    /// connection, not a local file another process could have rewritten.
     pub(super) fn llm_for_server_relay(&self) -> std::result::Result<ResolvedLlmConfig, String> {
-        let endpoint =
-            server_relay_base_url(&Self::resolved_server_url()).map_err(|err| err.to_string())?;
+        let endpoint = server_relay_base_url(&self.resolved_server_url_snapshot())
+            .map_err(|err| err.to_string())?;
         let model = self
             .server_backend_state
             .as_ref()
             .and_then(|state| state.active_model.clone())
-            .or_else(Self::preferred_server_model)
+            .or_else(|| self.preferred_server_model_snapshot())
             .ok_or_else(|| i18n::t_simple(&self.lang, "no-active-server-model").to_string())?;
 
         Ok(ResolvedLlmConfig {
             endpoint,
             model,
-            api_key: Self::server_api_token(),
+            api_key: self.server_api_token_snapshot(),
             reasoning_effort: None,
             preserve_reasoning: None,
         })
@@ -470,7 +574,30 @@ impl App {
             .ok()
             .and_then(|connection| connection.auth_namespace)
             .unwrap_or_else(|| "tui".to_string());
-        let namespaces = blazer_common::auth_lookup_namespaces(Some(namespace.as_str()));
+        Self::direct_provider_catalog_for_namespace(&namespace)
+    }
+
+    /// `direct_provider_catalog`, but the auth namespace comes from
+    /// `self.connection_snapshot` instead of a fresh disk read — the
+    /// omen-alpha fix. The catalog data itself (presets, models.dev, which
+    /// providers this host has credentials for) is shared infrastructure,
+    /// not per-process connection identity, so it stays a live lookup for
+    /// both callers.
+    pub(super) fn direct_provider_catalog_snapshot(
+        &self,
+    ) -> std::collections::HashMap<String, blazer_common::llm::ProviderConfig> {
+        let namespace = self
+            .connection_snapshot
+            .auth_namespace
+            .clone()
+            .unwrap_or_else(|| "tui".to_string());
+        Self::direct_provider_catalog_for_namespace(&namespace)
+    }
+
+    fn direct_provider_catalog_for_namespace(
+        namespace: &str,
+    ) -> std::collections::HashMap<String, blazer_common::llm::ProviderConfig> {
+        let namespaces = blazer_common::auth_lookup_namespaces(Some(namespace));
 
         // The catalog (presets + models.dev + project files) describes what
         // COULD be configured; providers.json says what this user actually
@@ -521,10 +648,33 @@ impl App {
         conn.provider.filter(|p| p != "custom" && !p.is_empty())
     }
 
+    /// `current_client_direct_provider_id`, but against
+    /// `self.connection_snapshot` — the omen-alpha fix.
+    pub(super) fn current_client_direct_provider_id_snapshot(&self) -> Option<String> {
+        self.connection_snapshot
+            .provider
+            .clone()
+            .filter(|p| p != "custom" && !p.is_empty())
+    }
+
     pub(super) fn resolved_connection_mode() -> String {
         Self::current_client_connection()
             .ok()
             .and_then(|connection| connection.mode)
+            .map(|mode| mode.trim().to_lowercase())
+            .filter(|mode| !mode.is_empty())
+            .unwrap_or_else(|| "direct".into())
+    }
+
+    /// `resolved_connection_mode`, but against `self.connection_snapshot` —
+    /// the omen-alpha fix. `handle_submit_kind`/`trigger_manual_compact` use
+    /// this to decide server-vs-direct for the turn they are about to send;
+    /// every other caller (status line, pickers, `/provider models`) still
+    /// wants the live file and keeps calling `resolved_connection_mode`.
+    pub(super) fn resolved_connection_mode_snapshot(&self) -> String {
+        self.connection_snapshot
+            .mode
+            .as_deref()
             .map(|mode| mode.trim().to_lowercase())
             .filter(|mode| !mode.is_empty())
             .unwrap_or_else(|| "direct".into())
@@ -577,8 +727,50 @@ impl App {
             .unwrap_or_else(|| "openai".into())
     }
 
+    /// The catalogue lookup behind `resolved_api_format`, against
+    /// `self.connection_snapshot`.
+    fn catalog_api_format_for_active_model_snapshot(&self) -> Option<String> {
+        let provider_id = self.current_client_direct_provider_id_snapshot()?;
+        let model = self
+            .connection_snapshot
+            .model_name
+            .clone()
+            .or_else(|| self.connection_snapshot.model.clone())
+            .map(|m| m.trim().to_string())
+            .filter(|m| !m.is_empty())?;
+        let cwd = std::env::current_dir().ok();
+        blazer_common::llm::load_direct_provider_catalog(cwd.as_deref())
+            .into_iter()
+            .find(|entry| entry.id == blazer_common::models_dev::normalize_provider_id(&provider_id))?
+            .model_api_formats
+            .get(&model)
+            .cloned()
+    }
+
+    /// `resolved_api_format`, but against `self.connection_snapshot` instead
+    /// of a fresh disk read — the omen-alpha fix. Used by
+    /// `resolved_direct_provider_config_snapshot`, which the turn-sending
+    /// path (`handle_submit_kind`, `trigger_manual_compact`) goes through.
+    pub(super) fn resolved_api_format_snapshot(&self) -> String {
+        if let Some(format) = self.catalog_api_format_for_active_model_snapshot() {
+            return format;
+        }
+        self.connection_snapshot
+            .api_format
+            .as_deref()
+            .map(|f| f.trim().to_lowercase())
+            .filter(|f| matches!(f.as_str(), "openai" | "anthropic" | "responses"))
+            .unwrap_or_else(|| "openai".into())
+    }
+
     pub(super) fn resolved_provider_kind() -> ProviderKind {
         provider_kind_for_api_format(&Self::resolved_api_format())
+    }
+
+    /// `resolved_provider_kind`, snapshot-backed — see
+    /// `resolved_api_format_snapshot`.
+    pub(super) fn resolved_provider_kind_snapshot(&self) -> ProviderKind {
+        provider_kind_for_api_format(&self.resolved_api_format_snapshot())
     }
 
     /// Read `[agent.generation]` from a TOML config file path.

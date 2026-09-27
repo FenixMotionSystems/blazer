@@ -35,6 +35,29 @@ impl App {
             })
     }
 
+    /// `server_api_token`, but the auth namespace comes from
+    /// `self.connection_snapshot` instead of a fresh disk read — the
+    /// omen-alpha fix. Used by `llm_for_server_relay`, on the turn-sending
+    /// path.
+    pub(super) fn server_api_token_snapshot(&self) -> Option<String> {
+        std::env::var("BLAZER_API_TOKEN")
+            .ok()
+            .map(|token| token.trim().to_string())
+            .filter(|token| !token.is_empty())
+            .or_else(|| {
+                let namespace = self
+                    .connection_snapshot
+                    .auth_namespace
+                    .clone()
+                    .unwrap_or_else(|| "tui".into());
+                let namespaces = blazer_common::auth_lookup_namespaces(Some(&namespace));
+                blazer_common::resolve_provider_api_key(
+                    &namespaces,
+                    blazer_common::BLAZER_SERVER_PROVIDER_ID,
+                )
+            })
+    }
+
     pub(super) fn server_http_client() -> reqwest::Client {
         let mut headers = reqwest::header::HeaderMap::new();
         if let Some(token) = Self::server_api_token() {
@@ -287,6 +310,17 @@ impl App {
             .unwrap_or_else(|| "http://localhost:8080".into())
     }
 
+    /// `resolved_server_url`, snapshot-backed — the omen-alpha fix. Used by
+    /// `llm_for_server_relay`, on the turn-sending path.
+    pub(super) fn resolved_server_url_snapshot(&self) -> String {
+        self.connection_snapshot
+            .server_url
+            .as_deref()
+            .map(|url| url.trim().trim_end_matches('/').to_string())
+            .filter(|url| !url.is_empty())
+            .unwrap_or_else(|| "http://localhost:8080".into())
+    }
+
     pub(super) fn preferred_server_provider_id() -> Option<String> {
         Self::current_client_connection()
             .ok()
@@ -301,6 +335,18 @@ impl App {
             .and_then(|connection| connection.server_model)
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
+    }
+
+    /// `preferred_server_model`, snapshot-backed — the omen-alpha fix. Used
+    /// by `llm_for_server_relay` as the fallback when this process has not
+    /// yet fetched `server_backend_state.active_model`.
+    pub(super) fn preferred_server_model_snapshot(&self) -> Option<String> {
+        self.connection_snapshot
+            .server_model
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
     }
 
     pub(super) fn remember_server_backend_selection(

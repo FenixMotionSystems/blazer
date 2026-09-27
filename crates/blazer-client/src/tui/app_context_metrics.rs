@@ -308,6 +308,20 @@ impl App {
         DEFAULT_UNDECLARED_CONTEXT_FLOOR
     }
 
+    /// `[connection] tool_mode`, against `self.connection_snapshot` — see
+    /// `resolved_tool_mode_snapshot`.
+    fn client_toml_tool_mode_snapshot(&self) -> Option<blazer_common::llm::ToolMode> {
+        use blazer_common::llm::ToolMode;
+        let raw = self.connection_snapshot.tool_mode.clone()?;
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "native" => Some(ToolMode::Native),
+            "text" => Some(ToolMode::Text),
+            "auto" => Some(ToolMode::Auto),
+            // An unreadable value is not a reason to pick something for them.
+            _ => None,
+        }
+    }
+
     /// Resolve the tool-calling mode for the direct-mode (provider, model).
     ///
     /// Order: the user's `[connection] tool_mode` wins outright, then the
@@ -323,13 +337,18 @@ impl App {
     ///
     /// Server mode leaves the resolution to the server side, so this only
     /// applies to direct connections.
-    pub(super) fn resolved_tool_mode(model: &str) -> blazer_common::llm::ToolMode {
+    ///
+    /// Reads `self.connection_snapshot`, not the file — the omen-alpha fix.
+    /// Called from `handle_submit_kind`/`trigger_manual_compact` for the
+    /// tool-calling mode of the turn about to be sent; a sibling TUI process
+    /// switching provider must not change it mid-process.
+    pub(super) fn resolved_tool_mode_snapshot(&self, model: &str) -> blazer_common::llm::ToolMode {
         use blazer_common::llm::ToolMode;
 
-        if let Some(forced) = Self::client_toml_tool_mode() {
+        if let Some(forced) = self.client_toml_tool_mode_snapshot() {
             return forced;
         }
-        let Some(pid) = Self::current_client_direct_provider_id() else {
+        let Some(pid) = self.current_client_direct_provider_id_snapshot() else {
             return ToolMode::Text;
         };
         let cwd = std::env::current_dir().ok();
@@ -337,14 +356,7 @@ impl App {
             entry.id == blazer_common::models_dev::normalize_provider_id(&pid)
         });
         let Some(entry) = entry else {
-            // Not in the catalogue at all. That is every subscription endpoint
-            // Blazer adds itself — ChatGPT among them — and returning `Text`
-            // here is why the one provider with hard evidence that it wants
-            // native calling was the one guaranteed not to get it.
-            //
-            // The wire format answers it instead: an endpoint we speak the
-            // Responses API to is OpenAI's own, and native IS its shape.
-            return match Self::resolved_api_format().as_str() {
+            return match self.resolved_api_format_snapshot().as_str() {
                 "responses" => ToolMode::Native,
                 _ => ToolMode::Text,
             };
@@ -355,19 +367,6 @@ impl App {
             entry.model_tool_call.get(model).copied(),
             model,
         )
-    }
-
-    /// `[connection] tool_mode`, when the user set one.
-    fn client_toml_tool_mode() -> Option<blazer_common::llm::ToolMode> {
-        use blazer_common::llm::ToolMode;
-        let raw = Self::current_client_connection().ok()?.tool_mode?;
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "native" => Some(ToolMode::Native),
-            "text" => Some(ToolMode::Text),
-            "auto" => Some(ToolMode::Auto),
-            // An unreadable value is not a reason to pick something for them.
-            _ => None,
-        }
     }
 
     /// Resolve the max output tokens for the direct-mode (provider, model):

@@ -89,8 +89,20 @@ These extras are additive. Prefer local tools for all file and workspace operati
     pub(super) fn load_client_toml_for_write(
     ) -> std::result::Result<(std::path::PathBuf, BlazerClientToml), String> {
         let path = Self::client_config_path_for_write()?;
+        Self::load_client_toml_at(&path)
+    }
+
+    /// Same as `load_client_toml_for_write`, but against a path handed in
+    /// directly instead of one resolved via `find_client_config_path` (a cwd
+    /// walk). Split out so both `App::default()`'s startup snapshot and the
+    /// omen-alpha tests can point it at an explicit temp file — changing the
+    /// process's cwd for a test would race every other test in this binary,
+    /// which run in parallel.
+    pub(super) fn load_client_toml_at(
+        path: &std::path::Path,
+    ) -> std::result::Result<(std::path::PathBuf, BlazerClientToml), String> {
         let config = if path.exists() {
-            let content = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+            let content = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
             toml::from_str::<BlazerClientToml>(&content).map_err(|e| e.to_string())?
         } else {
             let current = Self::llm_from_env().ok();
@@ -127,7 +139,19 @@ These extras are additive. Prefer local tools for all file and workspace operati
                 workloads: None,
             }
         };
-        Ok((path, config))
+        Ok((path.to_path_buf(), config))
+    }
+
+    /// The `[connection]` this process should start with — read once, at
+    /// `App::default()`. Falls back to the same defaults
+    /// `load_client_toml_at` writes for a first-time user when the file has
+    /// none, so a fresh App and a fresh on-disk config agree.
+    pub(super) fn connection_snapshot_at(path: &std::path::Path) -> BlazerClientTomlConnection {
+        load_dotenv_for_path(path.parent());
+        Self::load_client_toml_at(path)
+            .ok()
+            .and_then(|(_, config)| config.connection)
+            .unwrap_or_default()
     }
 
     pub(super) fn save_client_toml(
@@ -217,7 +241,31 @@ These extras are additive. Prefer local tools for all file and workspace operati
     where
         F: FnOnce(&mut BlazerClientTomlConnection),
     {
-        let (path, mut config) = Self::load_client_toml_for_write()?;
+        let path = Self::client_config_path_for_write()?;
+        self.update_client_connection_at(&path, mutator)
+    }
+
+    /// `update_client_connection`, against a path handed in directly instead
+    /// of the real `find_client_config_path` lookup — the seam the
+    /// omen-alpha tests use to point two `App`s at the same temp
+    /// `blazer-client.toml` without touching the real cwd or `~/.blazer`.
+    ///
+    /// Every picker/command that changes mode, provider or model goes
+    /// through `update_client_connection`, which forwards here — so this is
+    /// the ONE place that both writes the file and refreshes
+    /// `self.connection_snapshot`. That refresh is why a change made through
+    /// THIS process's own UI is visible on its very next send even though
+    /// sends stopped re-reading the file (see `connection_snapshot`'s doc on
+    /// `App`).
+    pub(super) fn update_client_connection_at<F>(
+        &mut self,
+        path: &std::path::Path,
+        mutator: F,
+    ) -> std::result::Result<String, String>
+    where
+        F: FnOnce(&mut BlazerClientTomlConnection),
+    {
+        let (_, mut config) = Self::load_client_toml_at(path)?;
         let connection = config
             .connection
             .get_or_insert_with(|| BlazerClientTomlConnection {
@@ -228,7 +276,8 @@ These extras are additive. Prefer local tools for all file and workspace operati
             });
         mutator(connection);
         Self::apply_connection_runtime_overrides(connection);
-        Self::save_client_toml(&path, &config)?;
+        self.connection_snapshot = connection.clone();
+        Self::save_client_toml(path, &config)?;
         Ok(path.display().to_string())
     }
 
@@ -339,5 +388,143 @@ mod skills_switch_tests {
         assert_eq!(ui.skills_enabled, Some(false));
         assert_eq!(ui.lang.as_deref(), Some("es"));
         assert!(ui.extra.contains_key("mouse"), "unknown keys must survive");
+    }
+}
+
+/// "Omen alpha": two TUI processes in the same project shared one
+/// `blazer-client.toml`. Before `connection_snapshot`, every send re-read the
+/// file (`current_client_connection` -> `load_client_toml_for_write`), so
+/// process B switching mode/provider silently retargeted process A's NEXT
+/// send too — A was on a local model in server mode, B switched to
+/// direct/OpenAI, and A's next turn resolved against B's settings and failed
+/// at the provider ("`omen alpha` is not in the provider OpenAI").
+///
+/// These tests use `update_client_connection_at`/`connection_snapshot_at` —
+/// the explicit-path seams behind the real `update_client_connection` (what
+/// the mode/provider/model pickers call) and `App::new()`'s startup read —
+/// pointed at a `tempfile::TempDir`, never the real cwd or `~/.blazer`.
+/// Changing the process cwd instead would race every other test in this
+/// binary, which run in parallel.
+#[cfg(test)]
+mod omen_alpha_tests {
+    use super::*;
+
+    fn write_connection_toml(path: &std::path::Path, body: &str) {
+        std::fs::write(path, format!("[connection]\n{body}")).expect("write temp client.toml");
+    }
+
+    /// Two `App`s that both started on the same file, one in server mode on
+    /// a local model, the other about to switch to direct/OpenAI — exactly
+    /// the omen-alpha scenario. B's switch must not reach A.
+    #[test]
+    fn a_sibling_processs_mode_switch_does_not_reach_this_processs_next_send() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("blazer-client.toml");
+        write_connection_toml(
+            &path,
+            "mode = \"server\"\nserver_url = \"http://localhost:9000\"\nserver_model = \"omen alpha\"\n",
+        );
+
+        // Both processes start from the same file, as `App::new()` would.
+        let mut app_a = App::default();
+        app_a.connection_snapshot = App::connection_snapshot_at(&path);
+        let mut app_b = App::default();
+        app_b.connection_snapshot = App::connection_snapshot_at(&path);
+
+        assert_eq!(app_a.resolved_connection_mode_snapshot(), "server");
+        assert_eq!(app_b.resolved_connection_mode_snapshot(), "server");
+
+        // Process B switches to direct/OpenAI and writes the shared file —
+        // the same code path `update_client_connection` (and so every
+        // mode/provider/model picker) uses.
+        app_b
+            .update_client_connection_at(&path, |connection| {
+                connection.mode = Some("direct".into());
+                connection.provider = Some("openai".into());
+                connection.base_url = Some("https://api.openai.com/v1".into());
+                connection.model = Some("gpt-5".into());
+            })
+            .expect("B writes its own mode switch");
+
+        // The file now says direct/OpenAI...
+        let (_, on_disk) = App::load_client_toml_at(&path).unwrap();
+        assert_eq!(
+            on_disk.connection.as_ref().and_then(|c| c.mode.clone()),
+            Some("direct".into())
+        );
+
+        // ...but A's next send must still resolve against A's OWN snapshot:
+        // still server mode, still its own server_model, unaware of B.
+        assert_eq!(app_a.resolved_connection_mode_snapshot(), "server");
+        assert_eq!(
+            app_a.connection_snapshot.server_model.as_deref(),
+            Some("omen alpha")
+        );
+        assert_ne!(app_a.connection_snapshot.provider.as_deref(), Some("openai"));
+    }
+
+    /// A change made IN A, through the same picker code path, must be
+    /// visible on A's own very next send (not just eventually, after a
+    /// restart) — and still land on disk for a TUI opened later.
+    #[test]
+    fn a_change_made_in_this_process_is_immediate_and_still_persists() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("blazer-client.toml");
+        write_connection_toml(&path, "mode = \"server\"\n");
+
+        let mut app_a = App::default();
+        app_a.connection_snapshot = App::connection_snapshot_at(&path);
+        assert_eq!(app_a.resolved_connection_mode_snapshot(), "server");
+
+        app_a
+            .update_client_connection_at(&path, |connection| {
+                connection.mode = Some("direct".into());
+                connection.provider = Some("custom".into());
+                connection.base_url = Some("http://localhost:11434/v1".into());
+                connection.model = Some("llama3".into());
+            })
+            .expect("A writes its own mode switch");
+
+        // Immediate, in-process — no re-read of the file needed.
+        assert_eq!(app_a.resolved_connection_mode_snapshot(), "direct");
+
+        // And durable — a TUI opened later in this project sees it too.
+        let (_, on_disk) = App::load_client_toml_at(&path).unwrap();
+        assert_eq!(
+            on_disk.connection.as_ref().and_then(|c| c.mode.clone()),
+            Some("direct".into())
+        );
+    }
+
+    /// A freshly created instance's starting point is whatever the file
+    /// says — the snapshot is a cache of the file at startup, not a
+    /// hardcoded default.
+    #[test]
+    fn a_fresh_instance_starts_from_whatever_the_file_says() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("blazer-client.toml");
+        write_connection_toml(
+            &path,
+            "mode = \"server\"\nserver_url = \"http://server:8181\"\nserver_model = \"mimo-v2.5\"\n",
+        );
+
+        let snapshot = App::connection_snapshot_at(&path);
+        assert_eq!(snapshot.mode.as_deref(), Some("server"));
+        assert_eq!(snapshot.server_url.as_deref(), Some("http://server:8181"));
+        assert_eq!(snapshot.server_model.as_deref(), Some("mimo-v2.5"));
+    }
+
+    /// No file at all (first run in a fresh project): the snapshot still
+    /// resolves to a sane default ("direct"), matching what
+    /// `load_client_toml_at` would write for a first-time user.
+    #[test]
+    fn a_fresh_instance_with_no_file_yet_defaults_to_direct() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("blazer-client.toml");
+        assert!(!path.exists());
+
+        let mut app = App::default();
+        app.connection_snapshot = App::connection_snapshot_at(&path);
+        assert_eq!(app.resolved_connection_mode_snapshot(), "direct");
     }
 }

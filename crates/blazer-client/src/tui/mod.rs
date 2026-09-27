@@ -231,6 +231,26 @@ pub struct App {
     // Connection state
     status: AppStatus,
 
+    /// `[connection]` from `blazer-client.toml`, read ONCE at process startup
+    /// (see `Default::default` below) and updated only when THIS process
+    /// writes a change itself (`update_client_connection`/`_at`).
+    ///
+    /// "Omen alpha": two TUIs in the same project share one `client.toml`.
+    /// Before this field existed, every send re-read the file fresh
+    /// (`current_client_connection` -> `load_client_toml_for_write`), so
+    /// switching mode/provider in process B silently retargeted process A's
+    /// NEXT send — A was in server mode on a local model, B switched to
+    /// direct/OpenAI, and A's next turn resolved against B's settings and
+    /// failed at the provider. Anything that decides WHERE and WITH WHAT
+    /// MODEL a message goes (`handle_submit_kind`, `trigger_manual_compact`)
+    /// must read this field, never the file, so each process's routing stays
+    /// its own for its whole lifetime unless the user changes it right here.
+    /// Purely informational/UI reads (status line, pickers listing "current"
+    /// before offering a new one, `/provider models`, title generation) still
+    /// read the file live on this pass — that is a deliberate, narrower scope
+    /// than "every connection read", not an oversight.
+    connection_snapshot: BlazerClientTomlConnection,
+
     /// Transient notifications, drawn over everything including modals.
     ///
     /// The surface modal state belongs on. Before this existed, a modal's
@@ -559,6 +579,13 @@ impl Default for App {
         Self {
             mode_menu_selected: None,
             status: AppStatus::Starting,
+            // `Default` deliberately does NOT read `client.toml` here — dozens
+            // of unrelated tests build an `App` with `App::default()` and must
+            // not start depending on whatever `[connection]` happens to sit in
+            // the cwd (this repo's own `blazer-client.toml` among them). The
+            // real read-once-at-startup happens in `App::new()` below, the
+            // constructor the TUI binary actually calls.
+            connection_snapshot: BlazerClientTomlConnection::default(),
             toasts: Default::default(),
             session_delete_toast: None,
             history_hint_toast: None,
@@ -662,6 +689,15 @@ impl App {
         let mut app = Self::default();
         app.load_permissions();
         load_dotenv_for_path(None);
+        // Read `[connection]` ONCE, here, at process startup — see the field
+        // doc on `connection_snapshot`. `client_config_path_for_write` is the
+        // same lookup `current_client_connection`/pickers use (cwd walk, then
+        // `~/.blazer/client.toml`), so a freshly started TUI still opens on
+        // whatever the file says; only later external edits (e.g. a sibling
+        // TUI process switching mode) stop reaching this process's sends.
+        if let Ok(path) = Self::client_config_path_for_write() {
+            app.connection_snapshot = Self::connection_snapshot_at(&path);
+        }
         // Startup keys from the environment, in spend order. Reading only
         // EXA_API_KEY here meant a terminal with PARALLEL_API_KEY exported still
         // reported "no search provider configured".
@@ -1221,7 +1257,10 @@ impl App {
             }
         }
 
-        let connection_mode = Self::resolved_connection_mode();
+        // Snapshot, not the file: see `connection_snapshot`'s doc — this is
+        // the omen-alpha fix. A sibling TUI writing `client.toml` between two
+        // sends in THIS process must not steer this send.
+        let connection_mode = self.resolved_connection_mode_snapshot();
 
         if connection_mode == "offline" {
             self.status = AppStatus::Error(tr!(self, "status-offline").to_string());
@@ -1268,7 +1307,7 @@ impl App {
         let llm = match if connection_mode == "server" {
             self.llm_for_server_relay()
         } else {
-            Self::llm_from_env()
+            self.llm_from_env_snapshot()
         } {
             Ok(cfg) => cfg,
             Err(err) => {
@@ -1310,7 +1349,10 @@ impl App {
             // This site used to hand-build the literal and was the only one that
             // ignored `preserve_reasoning`, which `4deace61` wired into the other
             // two; going through the constructor is what fixed that.
-            Self::resolved_direct_provider_config(&llm)
+            //
+            // `_snapshot`: this resolves the provider KIND (api_format) for
+            // the connection this process is on, not whatever's on disk now.
+            self.resolved_direct_provider_config_snapshot(&llm)
         };
         let native_vision_supported = config.vision_supported;
         let provider = create_provider(config);
@@ -1321,7 +1363,7 @@ impl App {
         let tool_mode = if connection_mode == "server" {
             blazer_common::llm::ToolMode::Text
         } else {
-            Self::resolved_tool_mode(&llm.model)
+            self.resolved_tool_mode_snapshot(&llm.model)
         };
         let workspace_dir = Self::current_workspace_dir();
         let mode_str = self
@@ -1418,9 +1460,10 @@ impl App {
         // invisible from the terminal, which is not a difference anyone would
         // guess at from the outside.
         let search_keys = {
-            let namespace = Self::current_client_connection()
-                .ok()
-                .and_then(|connection| connection.auth_namespace)
+            let namespace = self
+                .connection_snapshot
+                .auth_namespace
+                .clone()
                 .unwrap_or_else(|| "tui".to_string());
             let namespaces = blazer_common::auth_lookup_namespaces(Some(namespace.as_str()));
             let mut keys = blazer_core::tools::web::SearchKeys::new();
@@ -1458,15 +1501,15 @@ impl App {
             .provider_id_opt(if connection_mode == "server" {
                 None
             } else {
-                Self::current_client_connection()
-                    .ok()
-                    .and_then(|connection| connection.provider)
+                self.connection_snapshot
+                    .provider
+                    .clone()
                     .filter(|id| !id.trim().is_empty())
             })
             .provider_catalog(if connection_mode == "server" {
                 Default::default()
             } else {
-                Self::direct_provider_catalog()
+                self.direct_provider_catalog_snapshot()
             })
             .native_vision_supported(native_vision_supported)
             .tool_mode(tool_mode)
