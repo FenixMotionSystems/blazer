@@ -10,8 +10,49 @@
   import ProviderLogo from '../ProviderLogo.svelte';
   import Dropdown from '$lib/components/ui/Dropdown.svelte';
   import ChatGptLinkSection from './ChatGptLinkSection.svelte';
+  import { filterProviders, type ProviderSearchEntry } from '$lib/providerSearch';
+  import type { BackendProvider } from '$lib/types';
 
   const copy = $derived(copyFor(app.locale));
+
+  // Both provider lists are the same catalogue seen from two sides, so both are
+  // filtered with the same rules the TUI picker uses (`providerSearch.ts`).
+  let configuredFilter = $state('');
+  let catalogFilter = $state('');
+
+  /** The filter needs plain fields; the row still needs the whole provider. */
+  type ConfiguredEntry = ProviderSearchEntry & { provider: BackendProvider };
+
+  const configuredProviders = $derived(
+    conn.backend?.providers.filter((p) => p.configured !== false) ?? [],
+  );
+
+  const configuredEntries = $derived<ConfiguredEntry[]>(
+    configuredProviders.map((provider) => ({
+      id: provider.id,
+      label: provider.label || provider.id,
+      baseUrl: provider.baseUrl,
+      models: [provider.activeModel ?? '', ...provider.models],
+      provider,
+    })),
+  );
+
+  const configuredResult = $derived(filterProviders(configuredEntries, configuredFilter));
+
+  const catalogEntries = $derived<ProviderSearchEntry[]>(
+    DIRECT_PROVIDER_PRESETS.map((preset) => ({
+      id: preset.id,
+      label: preset.label,
+      baseUrl: preset.baseUrl,
+      models: [preset.defaultModel],
+    })),
+  );
+
+  const catalogResult = $derived(filterProviders(catalogEntries, catalogFilter));
+
+  function labelFor(entry: ProviderSearchEntry): string {
+    return entry.label || entry.id;
+  }
 
   const providerWorkloads = $derived.by(() => {
     const map: Record<string, string[]> = {};
@@ -193,27 +234,43 @@
   <div class="card-label">{copy.myProviders}</div>
   {#if conn.backend}
     <div class="provider-list">
-      {#each conn.backend.providers.filter((p) => p.configured !== false) as provider (provider.id)}
+      <input
+        id="provider-filter-configured"
+        class="finput"
+        type="search"
+        bind:value={configuredFilter}
+        placeholder={copy.filterConfiguredProviders}
+        aria-label={copy.myProviders}
+      />
+      {#if configuredResult.error}
+        <div class="conn-status s-err">
+          {copy.providerFilterBadRegex.replace('{error}', configuredResult.error)}
+        </div>
+      {/if}
+      {#each configuredResult.matches as entry (entry.id)}
         <div class="provider-row">
           <div class="prov-id-cell">
-            <ProviderLogo id={provider.id} />
+            <ProviderLogo id={entry.id} />
             <div>
               <div class="prov-name">
-                {provider.label || provider.id}
-                {#if providerWorkloads[provider.id]}
-                  {#each providerWorkloads[provider.id] as wl}
+                {labelFor(entry)}
+                {#if providerWorkloads[entry.id]}
+                  {#each providerWorkloads[entry.id] as wl}
                     <span class="prov-badge">{wl}</span>
                   {/each}
                 {/if}
               </div>
-              <div class="prov-endpoint">{provider.baseUrl}</div>
+              <div class="prov-endpoint">{entry.provider.baseUrl}</div>
             </div>
           </div>
-          <button class="btn-danger" type="button" onclick={() => confirmRemove(provider.id)}>
+          <button class="btn-danger" type="button" onclick={() => confirmRemove(entry.id)}>
             {copy.disconnect}
           </button>
         </div>
       {/each}
+      {#if configuredResult.matches.length === 0 && !configuredResult.error}
+        <div class="conn-status">{copy.noProviderMatches}</div>
+      {/if}
     </div>
     {#if removeMsg}
       <div class="conn-status" class:s-ok={removeMsgKind === 'ok'} class:s-err={removeMsgKind === 'error'}>
@@ -240,12 +297,38 @@
         <button class="preset-btn" type="button" onclick={() => applyNewProviderTemplate('blank-lan')}>{copy.lanTailscale}</button>
         <button class="preset-btn" type="button" onclick={() => applyNewProviderTemplate('blank-cloud')}>{copy.blankCloud}</button>
         <button class="preset-btn" type="button" onclick={() => applyNewProviderTemplate('chatgpt-account')}>{copy.chatgptAuthMode}</button>
-        {#each DIRECT_PROVIDER_PRESETS as preset}
-          <button class="preset-btn preset-btn-logo" type="button" onclick={() => applyNewProviderTemplate(preset.id)}>
-            <ProviderLogo id={preset.id} size={16} />
-            {preset.label}
+      </div>
+    </div>
+
+    <div class="field">
+      <label class="flabel" for="provider-filter-catalog">{copy.providerCatalog}</label>
+      <!-- The models.dev catalogue is ~210 entries. As a wall of buttons of
+           different widths it was unreadable and unsearchable, so it is a list
+           of equal rows with its own filter, and the quick templates above
+           stay as the four things worth one click. -->
+      <input
+        id="provider-filter-catalog"
+        class="finput"
+        type="search"
+        bind:value={catalogFilter}
+        placeholder={copy.filterProviderCatalog}
+      />
+      {#if catalogResult.error}
+        <div class="conn-status s-err">
+          {copy.providerFilterBadRegex.replace('{error}', catalogResult.error)}
+        </div>
+      {/if}
+      <div class="catalog-list">
+        {#each catalogResult.matches as entry (entry.id)}
+          <button class="catalog-row" type="button" onclick={() => applyNewProviderTemplate(entry.id)}>
+            <ProviderLogo id={entry.id} size={16} />
+            <span class="catalog-name">{labelFor(entry)}</span>
+            <span class="catalog-id">{entry.id}</span>
           </button>
         {/each}
+        {#if catalogResult.matches.length === 0 && !catalogResult.error}
+          <div class="conn-status">{copy.noProviderMatches}</div>
+        {/if}
       </div>
     </div>
 
@@ -271,17 +354,18 @@
 
     <div class="field">
       <label class="flabel" for="new-provider-source">{copy.source}</label>
-      <div class="select-wrap">
-        <Dropdown
-          options={[
-            { value: 'local', label: copy.sourceLocal },
-            { value: 'lan', label: copy.sourceLan },
-            { value: 'cloud', label: copy.sourceCloud }
-          ]}
-          value={newProviderSource}
-          onchange={(v) => newProviderSource = v as 'local' | 'lan' | 'cloud'}
-        />
-      </div>
+      <!-- No `.select-wrap` here: that class exists to add a `▾` to a native
+           <select>, and Dropdown draws its own chevron. Wrapping it put a
+           second, stray arrow next to the first. -->
+      <Dropdown
+        options={[
+          { value: 'local', label: copy.sourceLocal },
+          { value: 'lan', label: copy.sourceLan },
+          { value: 'cloud', label: copy.sourceCloud }
+        ]}
+        value={newProviderSource}
+        onchange={(v) => newProviderSource = v as 'local' | 'lan' | 'cloud'}
+      />
     </div>
 
 
@@ -383,7 +467,6 @@
 
 <style>
   .prov-id-cell { display: flex; align-items: center; gap: 10px; }
-  .preset-btn-logo { display: inline-flex; align-items: center; gap: 6px; }
   .check-row {
     display: flex;
     align-items: center;
@@ -394,6 +477,46 @@
     cursor: pointer;
   }
   .check-row input[type="checkbox"] { accent-color: var(--accent); }
+
+  /* One row per provider, all the same shape, with the list itself bounded:
+     ~210 rows of buttons used to push the rest of the form off the screen. */
+  .catalog-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    max-height: 260px;
+    overflow-y: auto;
+    margin-top: 8px;
+    padding-right: 2px;
+  }
+  .catalog-row {
+    display: grid;
+    grid-template-columns: 16px 1fr auto;
+    align-items: center;
+    gap: 8px;
+    width: 100%;
+    padding: 7px 10px;
+    text-align: left;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: var(--r-sm);
+    color: var(--text);
+    cursor: pointer;
+    transition: border-color 0.15s;
+  }
+  .catalog-row:hover { border-color: rgba(155, 135, 255, 0.5); }
+  .catalog-name {
+    font-size: 12.5px;
+    font-weight: 600;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .catalog-id {
+    font-size: 10.5px;
+    color: var(--text-3);
+    font-family: var(--font-mono);
+  }
   .prov-badge {
     display: inline-block;
     font-size: 9.5px;
