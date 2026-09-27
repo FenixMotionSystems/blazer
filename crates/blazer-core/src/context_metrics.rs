@@ -821,7 +821,10 @@ mod tests {
             "got {}",
             metrics.estimated_context_tokens
         );
-        assert_eq!(metrics.estimated_tool_tokens, 0, "the tool call was compacted away");
+        assert_eq!(
+            metrics.estimated_tool_tokens, 0,
+            "the tool call was compacted away"
+        );
         assert_eq!(metrics.percent_of_max, 0);
     }
 
