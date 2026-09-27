@@ -514,13 +514,24 @@ pub struct ProviderConfig {
     /// Model name — required for all providers (used in the `model` field of the request).
     /// For llama.cpp with a single loaded model, any non-empty string works.
     pub model_name: Option<String>,
-    pub temperature: f32,
+    /// `None` means nothing declared this at any level (request, per-model,
+    /// provider, or family table) — the clients then omit `temperature` from
+    /// the request body and the upstream API applies its own default. There
+    /// is deliberately no built-in floor; see `resolve_sampling`.
+    pub temperature: Option<f32>,
     /// Declared output-token cap for this (provider, model). `None` means
     /// "nothing declared at any level" — the clients then omit `max_tokens`
     /// from the request body entirely and the upstream API applies its own
     /// default. There is deliberately no built-in floor.
     pub max_tokens: Option<u32>,
-    pub top_p: f32,
+    /// Same "omit when unset" rule as `temperature`.
+    pub top_p: Option<f32>,
+    /// Same "omit when unset" rule as `temperature`. Only ever comes from the
+    /// family table (`resolve_sampling`) — there is no per-model or
+    /// provider-level user-facing knob for it yet.
+    pub top_k: Option<u32>,
+    /// Only ever sent when a model or provider explicitly set one. No
+    /// built-in default list — see `resolve_sampling`.
     pub stop_sequences: Vec<String>,
     /// Optional OpenAI-compatible reasoning effort ("low", "medium", "high", "max", ...).
     /// When omitted, known models that require it may choose a conservative default.
@@ -647,6 +658,20 @@ pub struct DirectProviderCatalogEntry {
     pub top_p: Option<f32>,
     #[serde(default)]
     pub stop_sequences: Vec<String>,
+    /// Per-model temperature override, keyed by model id. Beats the
+    /// provider-wide `temperature` above — same per-model pattern as
+    /// `model_output_tokens`. See `resolve_sampling`.
+    #[serde(default)]
+    pub model_temperatures: BTreeMap<String, f32>,
+    /// Per-model top_p override, keyed by model id. Same pattern as
+    /// `model_temperatures`.
+    #[serde(default)]
+    pub model_top_p: BTreeMap<String, f32>,
+    /// Per-model stop sequences, keyed by model id. Beats the provider-wide
+    /// `stop_sequences` above. Unlike temperature/top_p there is no family-
+    /// table fallback for this — only per model, only when set.
+    #[serde(default)]
+    pub model_stop_sequences: BTreeMap<String, Vec<String>>,
     /// Per-model reasoning effort ("none", "low", "medium", "high", ...), keyed
     /// by model id. A single provider (e.g. OpenRouter) can host many models
     /// with wildly different reasoning behavior, so this is per-model rather
@@ -881,7 +906,16 @@ pub fn provider_config_for_entry(
         model.as_deref().and_then(|name| map.get(name).copied())
     };
 
-    let defaults = ProviderConfig::default();
+    let (temperature, top_p, top_k, stop_sequences) = resolve_sampling(
+        model.as_deref(),
+        entry.temperature,
+        entry.top_p,
+        &entry.stop_sequences,
+        &entry.model_temperatures,
+        &entry.model_top_p,
+        &entry.model_stop_sequences,
+    );
+
     ProviderConfig {
         provider: entry
             .provider
@@ -907,15 +941,12 @@ pub fn provider_config_for_entry(
                     .map(|key| key.trim().to_string())
                     .filter(|key| !key.is_empty())
             }),
-        temperature: entry.temperature.unwrap_or(defaults.temperature),
-        top_p: entry.top_p.unwrap_or(defaults.top_p),
+        temperature,
+        top_p,
+        top_k,
         // Per-model beats the provider-wide cap, same precedence the pickers use.
         max_tokens: per_model(&entry.model_output_tokens).or(entry.max_tokens),
-        stop_sequences: if entry.stop_sequences.is_empty() {
-            defaults.stop_sequences
-        } else {
-            entry.stop_sequences.clone()
-        },
+        stop_sequences,
         reasoning_effort: model
             .as_deref()
             .and_then(|name| entry.model_reasoning_efforts.get(name).cloned()),
@@ -1009,6 +1040,9 @@ fn seed_direct_provider_catalog() -> Vec<DirectProviderCatalogEntry> {
             max_tokens: None,
             top_p: None,
             stop_sequences: Vec::new(),
+            model_temperatures: BTreeMap::new(),
+            model_top_p: BTreeMap::new(),
+            model_stop_sequences: BTreeMap::new(),
             model_reasoning_efforts: BTreeMap::new(),
             vision_supported: None,
             model_vision_support: BTreeMap::new(),
@@ -1286,6 +1320,180 @@ pub fn resolve_max_output_tokens(
         .or_else(|| provider_max.filter(|v| *v > 0))
 }
 
+/// The old hardcoded sampling triple every provider got regardless of what it
+/// actually was — a llama.cpp-flavoured temperature/top_p/stop token baked
+/// into `ProviderConfig::default()` and the provider-creation paths in
+/// blazer-server. Named so the detector and any test asserting "this is the
+/// old bug" read the same numbers.
+pub const LEGACY_BAKED_TEMPERATURE: f32 = 0.2;
+pub const LEGACY_BAKED_TOP_P: f32 = 0.95;
+pub const LEGACY_BAKED_STOP: &str = "<|im_end|>";
+
+/// True only when temperature/top_p/stop are EXACTLY the old baked-in triple.
+/// Used to treat an already-saved provider entry as "never actually set" on
+/// load, so it falls through to the family table / omission instead of
+/// carrying forward a value nobody chose. A lone temperature of 0.2, or a
+/// top_p of 0.95 without the other two, is a real user choice and is left
+/// untouched — only the exact triple is the fingerprint of the old bug.
+pub fn is_legacy_baked_sampling(
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    stop_sequences: &[String],
+) -> bool {
+    temperature == Some(LEGACY_BAKED_TEMPERATURE)
+        && top_p == Some(LEGACY_BAKED_TOP_P)
+        && stop_sequences.len() == 1
+        && stop_sequences[0] == LEGACY_BAKED_STOP
+}
+
+/// Per-model-family sampling recommendations, consulted only when neither the
+/// model nor the provider declares a value. Mirrors OpenCode's per-family
+/// table (`packages/opencode/src/provider/transform.ts`, functions
+/// `temperature`/`topP`/`topK`) as far as blazer's request types can carry
+/// it (no per-request `topK` plumbing beyond `ChatInput`/`ProviderConfig`).
+/// Start narrow — everything not listed here stays `None` (omitted), which is
+/// always safe; a wrong guess (like the old 0.2 default) is not.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct FamilySamplingDefaults {
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub top_k: Option<u32>,
+}
+
+pub fn family_sampling_defaults(model_name: &str) -> FamilySamplingDefaults {
+    let id = model_name.to_ascii_lowercase();
+
+    // Qwen3.5 family and derivatives (e.g. "ornith"): Qwen's own "thinking,
+    // coding" recommendation. Evidenced live 2026-09-27 — Ornith 35B run at
+    // temperature 0.2 (near-greedy) looped endlessly, exactly what Qwen's own
+    // docs warn a low temperature causes on this family.
+    if id.contains("ornith") || id.contains("qwen3.5") || id.contains("qwen3-5") {
+        return FamilySamplingDefaults {
+            temperature: Some(0.6),
+            top_p: Some(0.95),
+            top_k: Some(20),
+        };
+    }
+    // Kimi K2 family (OpenCode transform.ts `temperature`/`topP`): the
+    // thinking/2.5-ish variants want temperature 1.0, the base K2 wants 0.6;
+    // only the 2.5-ish variants also carry a top_p.
+    if id.contains("kimi-k2") {
+        let is_25_or_thinking = ["thinking", "k2.", "k2p", "k2-5"]
+            .iter()
+            .any(|needle| id.contains(needle));
+        return FamilySamplingDefaults {
+            temperature: Some(if is_25_or_thinking { 1.0 } else { 0.6 }),
+            top_p: ["kimi-k2.5", "kimi-k2p5", "kimi-k2-5"]
+                .iter()
+                .any(|needle| id.contains(needle))
+                .then_some(0.95),
+            top_k: None,
+        };
+    }
+    if id.contains("glm-4.6") || id.contains("glm-4.7") {
+        return FamilySamplingDefaults {
+            temperature: Some(1.0),
+            top_p: None,
+            top_k: None,
+        };
+    }
+    if id.contains("minimax-m2") {
+        let wide_top_k = ["m2.", "m25", "m21"].iter().any(|needle| id.contains(needle));
+        return FamilySamplingDefaults {
+            temperature: Some(1.0),
+            top_p: Some(0.95),
+            top_k: Some(if wide_top_k { 40 } else { 20 }),
+        };
+    }
+    // Gemini's own sampling defaults, for the generations OpenCode lists as
+    // needing them (2.5, 3-flash/pro, 3.1, 3.5-flash-but-not-lite). Approximated
+    // with substring checks rather than porting the regex list verbatim (no
+    // `regex` dependency in this crate yet), which is close enough for the
+    // model ids blazer actually sees.
+    if id.contains("gemini") {
+        let needs_defaults = id.contains("gemini-2.5")
+            || id.contains("gemini-2-5")
+            || id.contains("gemini-3-flash")
+            || id.contains("gemini-3-pro")
+            || id.contains("gemini-3.1")
+            || id.contains("gemini-3-1")
+            || ((id.contains("gemini-3.5-flash") || id.contains("gemini-3-5-flash"))
+                && !id.contains("lite"));
+        if needs_defaults {
+            return FamilySamplingDefaults {
+                temperature: Some(1.0),
+                top_p: Some(0.95),
+                top_k: Some(64),
+            };
+        }
+        return FamilySamplingDefaults::default();
+    }
+    // DeepSeek V4 flash preview build: top_p only (OpenCode topP()).
+    if id.contains("deepseek-v4-flash-0731") || id.contains("deepseek-v4-flash:0731") {
+        return FamilySamplingDefaults {
+            temperature: None,
+            top_p: Some(0.95),
+            top_k: None,
+        };
+    }
+
+    FamilySamplingDefaults::default()
+}
+
+/// Resolve the sampling triple (temperature, top_p, top_k, stop_sequences)
+/// that a `ProviderConfig` carries, given everything a provider entry can
+/// declare. Shared by `provider_config_for_entry` (client-side
+/// `DirectProviderCatalogEntry`) and blazer-server's `LlmConfig`, so the
+/// precedence rule lives in exactly one place:
+///
+///   1. Per-model value (`model_temperatures`/`model_top_p`/`model_stop_sequences`).
+///   2. Provider-wide value — UNLESS it is exactly the old baked-in triple
+///      (`is_legacy_baked_sampling`), which is treated as never set.
+///   3. Family table (`family_sampling_defaults`), temperature/top_p/top_k only —
+///      stop sequences never get a family default (rule: only per model, only
+///      when set, no default list anywhere).
+///   4. Omitted (`None` / empty vec).
+///
+/// This is the ONE place `temperature`/`top_p`/`top_k`/`stop_sequences` get
+/// filled in when a `ProviderConfig` is built; per-request overrides
+/// (`ChatInput`, TOML `request_options`) are layered on top of the result by
+/// the clients/relay, not here.
+pub fn resolve_sampling(
+    model: Option<&str>,
+    provider_temperature: Option<f32>,
+    provider_top_p: Option<f32>,
+    provider_stop_sequences: &[String],
+    model_temperatures: &std::collections::BTreeMap<String, f32>,
+    model_top_p: &std::collections::BTreeMap<String, f32>,
+    model_stop_sequences: &std::collections::BTreeMap<String, Vec<String>>,
+) -> (Option<f32>, Option<f32>, Option<u32>, Vec<String>) {
+    let legacy = is_legacy_baked_sampling(
+        provider_temperature,
+        provider_top_p,
+        provider_stop_sequences,
+    );
+    let provider_temperature = if legacy { None } else { provider_temperature };
+    let provider_top_p = if legacy { None } else { provider_top_p };
+    let provider_stop_sequences: &[String] = if legacy { &[] } else { provider_stop_sequences };
+
+    let family = model.map(family_sampling_defaults).unwrap_or_default();
+
+    let temperature = model
+        .and_then(|m| model_temperatures.get(m).copied())
+        .or(provider_temperature)
+        .or(family.temperature);
+    let top_p = model
+        .and_then(|m| model_top_p.get(m).copied())
+        .or(provider_top_p)
+        .or(family.top_p);
+    let top_k = family.top_k;
+    let stop_sequences = model
+        .and_then(|m| model_stop_sequences.get(m).cloned())
+        .unwrap_or_else(|| provider_stop_sequences.to_vec());
+
+    (temperature, top_p, top_k, stop_sequences)
+}
+
 impl Default for ProviderConfig {
     fn default() -> Self {
         Self {
@@ -1293,11 +1501,17 @@ impl Default for ProviderConfig {
             base_url: "http://localhost:8081".into(),
             api_key: None,
             model_name: None,
-            temperature: 0.7,
+            // Nothing declared: the request omits temperature and the
+            // provider applies its own default (see `resolve_sampling`).
+            // This used to be a llama.cpp-flavoured 0.7/0.95/`<|im_end|>`
+            // baked in regardless of provider, which is exactly the bug
+            // `resolve_sampling` exists to fix.
+            temperature: None,
             // No declared cap by default: the request omits max_tokens.
             max_tokens: None,
-            top_p: 0.95,
-            stop_sequences: vec!["<|im_end|>".into()],
+            top_p: None,
+            top_k: None,
+            stop_sequences: Vec::new(),
             reasoning_effort: None,
             vision_supported: true,
             audio_supported: false,
@@ -2377,7 +2591,13 @@ impl LlmProvider for OpenAiCompatClient {
         let (tx, rx) = mpsc::channel(64);
 
         let model = self.model();
-        let temperature = input.temperature.unwrap_or(self.config.temperature);
+        // Per-request wins, then the resolved provider/model/family value;
+        // `None` all the way down means the key is omitted from the request
+        // and the upstream API applies its own default (see
+        // `blazer_common::llm::resolve_sampling`).
+        let temperature = input.temperature.or(self.config.temperature);
+        let top_p = input.top_p.or(self.config.top_p);
+        let top_k = input.top_k.or(self.config.top_k);
         let max_tokens = input.max_tokens.or(self.config.max_tokens);
         let stop = self.config.stop_sequences.clone();
         let vision_flag = Arc::clone(&self.vision_supported);
@@ -2454,16 +2674,23 @@ impl LlmProvider for OpenAiCompatClient {
                         },
                     );
                     let mut builder = CreateChatCompletionRequestArgs::default();
-                    builder
-                        .model(&model)
-                        .messages(messages)
-                        .stop(StopConfiguration::StringArray(stop.clone()))
-                        .stream(true);
+                    builder.model(&model).messages(messages).stream(true);
+                    // Only sent when a model or provider actually declared
+                    // stop sequences — no built-in default list. An empty
+                    // `stop` array is not the same as an absent key to every
+                    // backend, so this is a skip, not an empty-array send.
+                    if !stop.is_empty() {
+                        builder.stop(StopConfiguration::StringArray(stop.clone()));
+                    }
                     // Left out rather than pinned to 1: a model that refuses our
                     // value either takes only its own default or rejects the key
-                    // outright, and omitting it satisfies both.
+                    // outright, and omitting it satisfies both. Also left out
+                    // entirely when nothing (request, model, provider, family
+                    // table) declared a temperature.
                     if send_temperature {
-                        builder.temperature(temperature);
+                        if let Some(temperature) = temperature {
+                            builder.temperature(temperature);
+                        }
                     }
                     // Only a declared cap hits the wire: when nothing declares
                     // max_tokens the key is omitted and the upstream API
@@ -2485,10 +2712,10 @@ impl LlmProvider for OpenAiCompatClient {
                         max_tokens,
                     );
                     body["stream_options"] = serde_json::json!({"include_usage": true});
-                    if let Some(top_p) = input.top_p {
+                    if let Some(top_p) = top_p {
                         body["top_p"] = serde_json::Value::from(top_p);
                     }
-                    if let Some(top_k) = input.top_k {
+                    if let Some(top_k) = top_k {
                         body["top_k"] = serde_json::Value::from(top_k);
                     }
                     if let Some(pp) = input.presence_penalty {
@@ -3528,7 +3755,10 @@ struct AnthropicRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     system: Option<&'a str>,
     messages: Vec<AnthropicMessage<'a>>,
-    temperature: f32,
+    /// Omitted, not defaulted, when nothing (request, model, provider, family
+    /// table) declared one — see `blazer_common::llm::resolve_sampling`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    temperature: Option<f32>,
     stream: bool,
 }
 
@@ -3703,7 +3933,7 @@ impl LlmProvider for AnthropicCompatClient {
 
         let url = self.messages_url();
         let model = self.model();
-        let temperature = input.temperature.unwrap_or(self.config.temperature);
+        let temperature = input.temperature.or(self.config.temperature);
         let max_tokens = input.max_tokens.or(self.config.max_tokens);
         let api_key = self.config.api_key.clone().unwrap_or_default();
         let http = self.http.clone();
@@ -4430,6 +4660,215 @@ mod native_tool_tests {
     }
 
     #[test]
+    fn provider_config_default_declares_no_sampling_values() {
+        // The old bug: every provider got temperature 0.7/0.2, top_p 0.95 and
+        // a Qwen stop token regardless of what it actually was. Nothing
+        // should be baked in anymore.
+        let defaults = ProviderConfig::default();
+        assert_eq!(defaults.temperature, None);
+        assert_eq!(defaults.top_p, None);
+        assert_eq!(defaults.top_k, None);
+        assert!(defaults.stop_sequences.is_empty());
+    }
+
+    // ── family_sampling_defaults ────────────────────────────────────────────
+
+    #[test]
+    fn ornith_and_qwen3_5_get_the_qwen_thinking_coding_recommendation() {
+        for id in ["ornith-1.0-35b", "Qwen3.5-35B-A3B", "qwen3-5-instruct"] {
+            let got = family_sampling_defaults(id);
+            assert_eq!(got.temperature, Some(0.6), "id: {id}");
+            assert_eq!(got.top_p, Some(0.95), "id: {id}");
+            assert_eq!(got.top_k, Some(20), "id: {id}");
+        }
+    }
+
+    #[test]
+    fn an_unknown_model_gets_no_family_defaults() {
+        let unknown = family_sampling_defaults("some-totally-unheard-of-model-42");
+        assert_eq!(unknown, FamilySamplingDefaults::default());
+        assert_eq!(unknown.temperature, None);
+        assert_eq!(unknown.top_p, None);
+        assert_eq!(unknown.top_k, None);
+    }
+
+    #[test]
+    fn deepseek_v4_flash_preview_gets_top_p_only() {
+        let got = family_sampling_defaults("deepseek/deepseek-v4-flash-0731");
+        assert_eq!(got.top_p, Some(0.95));
+        assert_eq!(got.temperature, None);
+        assert_eq!(got.top_k, None);
+    }
+
+    #[test]
+    fn kimi_k2_base_wants_a_lower_temperature_than_its_thinking_sibling() {
+        let base = family_sampling_defaults("moonshot/kimi-k2");
+        assert_eq!(base.temperature, Some(0.6));
+        assert_eq!(base.top_p, None);
+
+        let thinking = family_sampling_defaults("moonshot/kimi-k2-thinking");
+        assert_eq!(thinking.temperature, Some(1.0));
+    }
+
+    // ── is_legacy_baked_sampling ────────────────────────────────────────────
+
+    #[test]
+    fn the_exact_legacy_triple_is_recognised() {
+        assert!(is_legacy_baked_sampling(
+            Some(0.2),
+            Some(0.95),
+            &["<|im_end|>".to_string()]
+        ));
+    }
+
+    #[test]
+    fn a_deliberate_user_value_is_never_mistaken_for_the_legacy_triple() {
+        // Same temperature, different top_p — a real choice.
+        assert!(!is_legacy_baked_sampling(Some(0.2), Some(0.6), &[]));
+        // Same top_p, different temperature — a real choice (e.g. the Qwen
+        // family recommendation).
+        assert!(!is_legacy_baked_sampling(
+            Some(0.6),
+            Some(0.95),
+            &["<|im_end|>".to_string()]
+        ));
+        // The triple's numbers but a different stop token.
+        assert!(!is_legacy_baked_sampling(
+            Some(0.2),
+            Some(0.95),
+            &["<|end|>".to_string()]
+        ));
+        // Nothing set at all.
+        assert!(!is_legacy_baked_sampling(None, None, &[]));
+    }
+
+    // ── resolve_sampling precedence ─────────────────────────────────────────
+
+    #[test]
+    fn resolve_sampling_precedence_model_beats_provider_beats_family_beats_omitted() {
+        let mut model_temperatures = std::collections::BTreeMap::new();
+        model_temperatures.insert("ornith-1.0-35b".to_string(), 0.4_f32);
+        let model_top_p = std::collections::BTreeMap::new();
+        let model_stop = std::collections::BTreeMap::new();
+
+        // 1) Per-model wins over everything, including the family table.
+        let (temperature, top_p, top_k, _stop) = resolve_sampling(
+            Some("ornith-1.0-35b"),
+            Some(0.9), // provider-level, would otherwise apply
+            None,
+            &[],
+            &model_temperatures,
+            &model_top_p,
+            &model_stop,
+        );
+        assert_eq!(temperature, Some(0.4));
+        // top_p: no per-model, no provider-level → falls to the family table.
+        assert_eq!(top_p, Some(0.95));
+        assert_eq!(top_k, Some(20));
+
+        // 2) No per-model, provider-level set and not the legacy triple → wins
+        // over the family table.
+        let (temperature, _top_p, _top_k, _stop) = resolve_sampling(
+            Some("ornith-1.0-35b"),
+            Some(0.9),
+            None,
+            &[],
+            &std::collections::BTreeMap::new(),
+            &model_top_p,
+            &model_stop,
+        );
+        assert_eq!(temperature, Some(0.9));
+
+        // 3) Nothing per-model or provider-level → the family table.
+        let (temperature, top_p, top_k, _stop) = resolve_sampling(
+            Some("ornith-1.0-35b"),
+            None,
+            None,
+            &[],
+            &std::collections::BTreeMap::new(),
+            &model_top_p,
+            &model_stop,
+        );
+        assert_eq!(temperature, Some(0.6));
+        assert_eq!(top_p, Some(0.95));
+        assert_eq!(top_k, Some(20));
+
+        // 4) An unknown model with nothing set anywhere → fully omitted.
+        let (temperature, top_p, top_k, stop) = resolve_sampling(
+            Some("some-unheard-of-model"),
+            None,
+            None,
+            &[],
+            &std::collections::BTreeMap::new(),
+            &model_top_p,
+            &model_stop,
+        );
+        assert_eq!(temperature, None);
+        assert_eq!(top_p, None);
+        assert_eq!(top_k, None);
+        assert!(stop.is_empty());
+    }
+
+    #[test]
+    fn resolve_sampling_treats_the_legacy_triple_as_unset_but_keeps_real_values() {
+        let no_temps: std::collections::BTreeMap<String, f32> = std::collections::BTreeMap::new();
+        let no_top_p: std::collections::BTreeMap<String, f32> = std::collections::BTreeMap::new();
+        let no_stops: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+
+        // The exact legacy triple on a model the family table has no opinion
+        // on → falls all the way through to omitted, not carried forward.
+        let (temperature, top_p, _top_k, stop) = resolve_sampling(
+            Some("some-unheard-of-model"),
+            Some(0.2),
+            Some(0.95),
+            &["<|im_end|>".to_string()],
+            &no_temps,
+            &no_top_p,
+            &no_stops,
+        );
+        assert_eq!(temperature, None);
+        assert_eq!(top_p, None);
+        assert!(stop.is_empty());
+
+        // A real user value (0.6) must be respected untouched, even though it
+        // shares a number with the legacy top_p.
+        let (temperature, top_p, _top_k, stop) = resolve_sampling(
+            Some("some-unheard-of-model"),
+            Some(0.6),
+            Some(0.95),
+            &["<|end|>".to_string()],
+            &no_temps,
+            &no_top_p,
+            &no_stops,
+        );
+        assert_eq!(temperature, Some(0.6));
+        assert_eq!(top_p, Some(0.95));
+        assert_eq!(stop, vec!["<|end|>".to_string()]);
+    }
+
+    #[test]
+    fn resolve_sampling_stop_sequences_have_no_family_fallback() {
+        // Rule: stop sequences are only ever per-model or provider-level —
+        // never a family default, even for a family whose temperature/top_p
+        // ARE defaulted (ornith/qwen3.5).
+        let no_temps: std::collections::BTreeMap<String, f32> = std::collections::BTreeMap::new();
+        let no_top_p: std::collections::BTreeMap<String, f32> = std::collections::BTreeMap::new();
+        let no_stops: std::collections::BTreeMap<String, Vec<String>> =
+            std::collections::BTreeMap::new();
+        let (_t, _p, _k, stop) = resolve_sampling(
+            Some("ornith-1.0-35b"),
+            None,
+            None,
+            &[],
+            &no_temps,
+            &no_top_p,
+            &no_stops,
+        );
+        assert!(stop.is_empty());
+    }
+
+    #[test]
     fn a_replayed_assistant_turn_starts_with_its_signed_thinking_block() {
         // Anthropic requires that an assistant message BEGIN with a thinking or
         // redacted_thinking block when extended thinking is on, and that the
@@ -5083,6 +5522,38 @@ mod native_tool_tests {
         assert_eq!(messages[2]["role"], "assistant");
         assert_eq!(messages[2]["content"], "hello");
         assert!(messages[2].get("tool_calls").is_none());
+    }
+
+    #[tokio::test]
+    async fn openai_body_omits_temperature_top_p_and_stop_when_nothing_declares_them() {
+        // An unknown model, `test_config` (no provider-level sampling values
+        // set, `ProviderConfig::default()`), and no per-request override: the
+        // wire body must carry none of temperature/top_p/stop at all — the
+        // old bug sent all three regardless (0.7/0.95/`<|im_end|>`).
+        let (base_url, server) = spawn_sse_server(OPENAI_PLAIN_SSE).await;
+        let input = ChatInput {
+            messages: vec![ChatMessage::text("user", "hi")],
+            ..Default::default()
+        };
+        let client = OpenAiCompatClient::new(test_config(base_url));
+
+        let events =
+            collect_events(client.stream_completion(input, CancellationToken::new())).await;
+        assert!(matches!(events.last(), Some(StreamEvent::Done { .. })));
+
+        let body = captured_body(server).await;
+        assert!(
+            body.get("temperature").is_none(),
+            "temperature must be omitted, not defaulted: {body}"
+        );
+        assert!(
+            body.get("top_p").is_none(),
+            "top_p must be omitted, not defaulted: {body}"
+        );
+        assert!(
+            body.get("stop").is_none(),
+            "stop must be omitted, not defaulted to <|im_end|>: {body}"
+        );
     }
 
     #[tokio::test]
@@ -6082,6 +6553,10 @@ mod native_tool_tests {
             ..Default::default()
         };
         let client = OpenAiCompatClient::new(ProviderConfig {
+            // Explicit provider-level value: no config default exists anymore
+            // (see `resolve_sampling`), so this is what stands in for "the
+            // provider actually declared one" in this test.
+            temperature: Some(0.7),
             extra_headers: vec![
                 ("X-Custom".into(), "yes".into()),
                 ("authorization".into(), "Bearer raw-override".into()),
@@ -6110,7 +6585,7 @@ mod native_tool_tests {
         let temperature = body["temperature"].as_f64().unwrap();
         assert!(
             (temperature - 0.7).abs() < 1e-6,
-            "the explicit (config default) temperature wins over the raw layer: {temperature}"
+            "the explicit provider-level temperature wins over the raw layer: {temperature}"
         );
         assert!(
             body.get("reasoning").is_none(),

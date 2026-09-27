@@ -2865,8 +2865,8 @@ impl Agent {
                     provider_id: provider_id.clone(),
                     default_model: default_model.clone(),
                     generation: GenerationConfig {
-                        temperature: Some(config.temperature),
-                        top_p: Some(config.top_p),
+                        temperature: config.temperature,
+                        top_p: config.top_p,
                         reasoning_effort: config.reasoning_effort.clone(),
                         ..Default::default()
                     },

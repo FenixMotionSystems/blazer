@@ -1598,10 +1598,18 @@ impl BackendManager {
                 api_key: api_key.clone(),
                 api_key_env,
                 context_size: 16384,
-                temperature: 0.2,
+                // Nothing baked in anymore: a new provider used to get a
+                // llama.cpp-flavoured 0.2/0.95/`<|im_end|>` regardless of
+                // what it actually served. The model-family table
+                // (`blazer_common::llm::resolve_sampling`) or the provider's
+                // own default applies instead.
+                temperature: None,
                 max_tokens: Some(8192),
-                top_p: 0.95,
-                stop_sequences: vec!["<|im_end|>".into()],
+                top_p: None,
+                stop_sequences: Vec::new(),
+                model_temperatures: BTreeMap::new(),
+                model_top_p: BTreeMap::new(),
+                model_stop_sequences: BTreeMap::new(),
                 model_reasoning_efforts: BTreeMap::new(),
                 vision_supported,
                 tool_mode: None,
@@ -1640,10 +1648,15 @@ impl BackendManager {
                 api_key: api_key.clone(),
                 api_key_env: api_key_env.or_else(|| preset.api_key_env.map(|s| s.to_string())),
                 context_size: preset.context_size.unwrap_or(4096),
-                temperature: 0.7,
+                // Same as the manual-provider branch above: nothing baked in
+                // — the family table or the provider's own default applies.
+                temperature: None,
                 max_tokens: Some(4096),
-                top_p: 0.95,
-                stop_sequences: vec![],
+                top_p: None,
+                stop_sequences: Vec::new(),
+                model_temperatures: BTreeMap::new(),
+                model_top_p: BTreeMap::new(),
+                model_stop_sequences: BTreeMap::new(),
                 model_reasoning_efforts: BTreeMap::new(),
                 vision_supported,
                 tool_mode: None,
@@ -1927,10 +1940,16 @@ fn persist_provider_config(id: &str, config: &LlmConfig) -> Result<()> {
         model_input_modalities: config.model_input_modalities.clone(),
         model_reasoning_efforts: config.model_reasoning_efforts.clone(),
         vision_supported: Some(config.vision_supported),
-        temperature: Some(config.temperature),
+        temperature: config.temperature,
         max_tokens: config.max_tokens,
-        top_p: Some(config.top_p),
+        top_p: config.top_p,
         stop_sequences: config.stop_sequences.clone(),
+        // Explicit rather than left to `..Default::default()`: that pattern
+        // is exactly what silently wiped `model_context_sizes` et al. here
+        // before (see `set_model_context_persists_sibling_fields_and_survives_restart`).
+        model_temperatures: config.model_temperatures.clone(),
+        model_top_p: config.model_top_p.clone(),
+        model_stop_sequences: config.model_stop_sequences.clone(),
         ..Default::default()
     };
     blazer_common::providers_store::upsert_at(&path, entry)?;
@@ -2584,9 +2603,9 @@ pub(crate) mod tests {
         let mut config = Config::default();
         config.backend.active_provider = Some("local".into());
         let mut provider = local_provider("Local model", "ornith-1.0-35b");
-        provider.temperature = 0.6;
+        provider.temperature = Some(0.6);
         provider.max_tokens = Some(32_768);
-        provider.top_p = 0.95;
+        provider.top_p = Some(0.95);
         provider.stop_sequences = vec!["<|end|>".into()];
         config.providers.insert("local".into(), provider);
 
@@ -2642,9 +2661,9 @@ pub(crate) mod tests {
         let mut config = Config::default();
         config.backend.active_provider = Some("local".into());
         let mut provider = local_provider("Local model", "ornith-1.0-35b");
-        provider.temperature = 0.6;
+        provider.temperature = Some(0.6);
         provider.max_tokens = Some(32_768);
-        provider.top_p = 0.95;
+        provider.top_p = Some(0.95);
         provider.stop_sequences = vec!["<|end|>".into()];
         config.providers.insert("local".into(), provider);
 

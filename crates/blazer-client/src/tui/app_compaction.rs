@@ -85,7 +85,7 @@ impl App {
             }
             _ => {
                 let mut config = Self::active_provider_config()?;
-                config.temperature = 0.2;
+                config.temperature = Some(0.2);
                 // Explicit per-call cap (title/summary) — a declared value.
                 config.max_tokens = Some(max_tokens);
                 let provider = create_provider(config);
@@ -162,7 +162,7 @@ impl App {
                     Some(config) => config,
                     None => {
                         let mut config = Self::active_provider_config()?;
-                        config.temperature = 0.2;
+                        config.temperature = Some(0.2);
                         // Deliberately not the 32 the server's title provider
                         // uses. That number assumes a small, non-reasoning
                         // model; the active provider in direct mode is usually

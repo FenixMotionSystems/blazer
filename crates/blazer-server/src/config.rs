@@ -382,14 +382,37 @@ pub struct LlmConfig {
     #[serde(default)]
     pub api_key_env: Option<String>,
     pub context_size: u32,
-    pub temperature: f32,
+    /// `None`/omitted means nothing declared a provider-wide temperature —
+    /// the request then omits it unless a per-model value or the family
+    /// table (`blazer_common::llm::resolve_sampling`) fills the gap. Also
+    /// `None` when this is exactly the old baked-in 0.2/0.95/`<|im_end|>`
+    /// triple every provider used to get regardless of what it actually
+    /// was — see `LlmConfig::sampling_for_active_model`.
+    #[serde(default)]
+    pub temperature: Option<f32>,
     /// Provider-level output-token cap (maxTokens). `None`/omitted means the
     /// provider declares none — the request then omits `max_tokens` unless a
     /// per-model value (user override or models.dev) wins above it. No floor.
     #[serde(default)]
     pub max_tokens: Option<u32>,
-    pub top_p: f32,
+    #[serde(default)]
+    pub top_p: Option<f32>,
+    #[serde(default)]
     pub stop_sequences: Vec<String>,
+    /// Per-model temperature override, keyed by model id. Beats the
+    /// provider-wide `temperature` above — same per-model pattern as
+    /// `model_output_tokens`.
+    #[serde(default)]
+    pub model_temperatures: BTreeMap<String, f32>,
+    /// Per-model top_p override, keyed by model id. Same pattern as
+    /// `model_temperatures`.
+    #[serde(default)]
+    pub model_top_p: BTreeMap<String, f32>,
+    /// Per-model stop sequences, keyed by model id. Beats the provider-wide
+    /// `stop_sequences` above. No family-table fallback for this one — only
+    /// per model, only when set.
+    #[serde(default)]
+    pub model_stop_sequences: BTreeMap<String, Vec<String>>,
     /// Per-model reasoning effort ("low", "medium", "high", "none", ...), keyed
     /// by model id. A single provider (e.g. OpenRouter) hosts many models with
     /// wildly different reasoning-effort support, so this mirrors
@@ -509,6 +532,29 @@ impl LlmConfig {
             .filter(|value| !value.is_empty())
             .and_then(|model| Self::lookup_model_value(&self.model_output_tokens, model));
         blazer_common::llm::resolve_max_output_tokens(per_model, None, self.max_tokens)
+    }
+
+    /// Resolved (temperature, top_p, top_k, stop_sequences) for the active
+    /// model: per-model override > provider-wide value (unless it is exactly
+    /// the old baked-in 0.2/0.95/`<|im_end|>` triple, treated as never set)
+    /// > family table > omitted. The single choke point both branches of
+    /// `to_provider_config_for` go through — see
+    /// `blazer_common::llm::resolve_sampling` for the precedence rule itself.
+    pub fn sampling_for_active_model(&self) -> (Option<f32>, Option<f32>, Option<u32>, Vec<String>) {
+        let model = self
+            .model_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        blazer_common::llm::resolve_sampling(
+            model,
+            self.temperature,
+            self.top_p,
+            &self.stop_sequences,
+            &self.model_temperatures,
+            &self.model_top_p,
+            &self.model_stop_sequences,
+        )
     }
 
     pub fn vision_supported_for_active_model(&self) -> bool {
@@ -678,6 +724,7 @@ impl LlmConfig {
             })
             .collect();
         let extra_body = lowered.body.map(serde_json::Value::Object);
+        let (temperature, top_p, top_k, stop_sequences) = self.sampling_for_active_model();
         // The ChatGPT subscription is an account, not a provider with a base
         // URL: the endpoint is first-party and fixed, the credential is an
         // OAuth token from the store, and it needs an account header beside the
@@ -701,10 +748,11 @@ impl LlmConfig {
                     extra_headers: tokens.extra_headers(),
                     api_key: Some(tokens.access_token),
                     model_name: self.api_model_name(provider_id),
-                    temperature: self.temperature,
+                    temperature,
                     max_tokens: self.max_output_tokens_for_active_model(),
-                    top_p: self.top_p,
-                    stop_sequences: self.stop_sequences.clone(),
+                    top_p,
+                    top_k,
+                    stop_sequences: stop_sequences.clone(),
                     reasoning_effort: self.reasoning_effort_for_active_model(),
                     vision_supported: self.vision_supported_for_active_model(),
                     audio_supported: self.audio_supported_for_active_model(),
@@ -721,10 +769,11 @@ impl LlmConfig {
             base_url,
             api_key,
             model_name: self.api_model_name(provider_id),
-            temperature: self.temperature,
+            temperature,
             max_tokens: self.max_output_tokens_for_active_model(),
-            top_p: self.top_p,
-            stop_sequences: self.stop_sequences.clone(),
+            top_p,
+            top_k,
+            stop_sequences,
             reasoning_effort: self.reasoning_effort_for_active_model(),
             vision_supported: self.vision_supported_for_active_model(),
             audio_supported: self.audio_supported_for_active_model(),
@@ -853,9 +902,12 @@ impl LlmConfig {
         config.api_key = entry.api_key;
         config.api_key_env = entry.api_key_env;
         config.context_size = entry.context_size.unwrap_or(defaults.context_size);
-        config.temperature = entry.temperature.unwrap_or(defaults.temperature);
+        config.temperature = entry.temperature.or(defaults.temperature);
         config.max_tokens = entry.max_tokens.or(defaults.max_tokens);
-        config.top_p = entry.top_p.unwrap_or(defaults.top_p);
+        config.top_p = entry.top_p.or(defaults.top_p);
+        config.model_temperatures = entry.model_temperatures;
+        config.model_top_p = entry.model_top_p;
+        config.model_stop_sequences = entry.model_stop_sequences;
         config.model_reasoning_efforts = entry.model_reasoning_efforts;
         config.model_tool_call = entry.model_tool_call;
         config.model_tool_modes = entry
@@ -952,11 +1004,19 @@ impl Default for LlmConfig {
             api_key: None,
             api_key_env: None,
             context_size: 16384,
-            temperature: 0.2,
+            // Nothing declared: the request omits temperature/top_p/stop and
+            // the model-family table (`blazer_common::llm::resolve_sampling`)
+            // or the provider's own default applies. This used to bake in a
+            // llama.cpp-flavoured 0.2/0.95/`<|im_end|>` regardless of what
+            // provider or model was actually configured.
+            temperature: None,
             // Built-in local preset keeps its declared provider-level cap.
             max_tokens: Some(8192),
-            top_p: 0.95,
-            stop_sequences: vec!["<|im_end|>".into()],
+            top_p: None,
+            stop_sequences: Vec::new(),
+            model_temperatures: BTreeMap::new(),
+            model_top_p: BTreeMap::new(),
+            model_stop_sequences: BTreeMap::new(),
             model_reasoning_efforts: BTreeMap::new(),
             vision_supported: true,
             tool_mode: None,

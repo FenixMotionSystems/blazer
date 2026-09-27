@@ -1043,7 +1043,7 @@ pub(crate) async fn backend_complete_handler(
         config.max_tokens = Some(max_tokens);
     }
     if let Some(temperature) = request.temperature {
-        config.temperature = temperature;
+        config.temperature = Some(temperature);
     }
 
     let provider = create_provider(config);

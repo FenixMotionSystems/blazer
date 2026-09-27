@@ -420,7 +420,7 @@ impl LlmProvider for OpenAiResponsesClient {
         // config (and the client built from it) is shared across sessions.
         let session_id = input.session_id.clone();
         let max_tokens = input.max_tokens.or(self.config.max_tokens);
-        let temperature = input.temperature.unwrap_or(self.config.temperature);
+        let temperature = input.temperature.or(self.config.temperature);
         // Per-turn wins over the model-wide setting (see ChatInput).
         let effort = input
             .reasoning_effort
@@ -477,9 +477,13 @@ impl LlmProvider for OpenAiResponsesClient {
                     body["include"] = json!(["reasoning.encrypted_content"]);
                 }
                 // Effort "none" or absent. Normally that means a plain request
-                // where temperature applies — but not everywhere.
+                // where temperature applies — but not everywhere, and only
+                // when something actually declared one (request, model,
+                // provider or family table) — no built-in default.
                 _ if accepts_temperature(&url) => {
-                    body["temperature"] = json!(temperature);
+                    if let Some(temperature) = temperature {
+                        body["temperature"] = json!(temperature);
+                    }
                 }
                 _ => {}
             }

@@ -568,7 +568,7 @@ pub(crate) async fn complete_with_handle(
     let mut config = handle.config.to_provider_config_for(&handle.id);
     // Explicit per-call cap (title/summary) — a declared value.
     config.max_tokens = Some(max_tokens);
-    config.temperature = temperature;
+    config.temperature = Some(temperature);
     let provider = create_provider(config);
     let mut rx = provider.stream_completion(
         ChatInput {
