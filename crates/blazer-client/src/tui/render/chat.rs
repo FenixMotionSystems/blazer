@@ -2520,7 +2520,6 @@ mod tool_pulse_tests {
     use crate::tui::animation;
     use crate::tui::theme::Theme;
     use blazer_common::ToolStatus;
-    use std::time::Instant;
 
     // P3 — the running tool spinner must visibly rotate and the color
     // pulse must reach both extremes. Earlier the glyph was a static "◐"
