@@ -367,6 +367,14 @@ pub struct LlmConfig {
     /// Per-model vision capability, when a provider exposes mixed modalities.
     #[serde(default)]
     pub model_vision_support: BTreeMap<String, bool>,
+    /// What every model of this provider accepts as input ("text", "image",
+    /// "audio", "video"), for providers the catalogue does not know: PrimaLabs
+    /// is `["text", "image", "video"]` (no audio, measured 2026-09-27).
+    #[serde(default)]
+    pub input_modalities: Option<Vec<String>>,
+    /// Per-model input modalities from the catalogue; wins over the above.
+    #[serde(default)]
+    pub model_input_modalities: BTreeMap<String, Vec<String>>,
     /// Optional inline API key. Prefer `api_key_env` for real deployments.
     #[serde(default)]
     pub api_key: Option<String>,
@@ -505,6 +513,26 @@ impl LlmConfig {
         };
 
         Self::lookup_model_value(&self.model_vision_support, model).unwrap_or(self.vision_supported)
+    }
+
+    /// Whether the active model accepts `modality` ("audio", "video") as input:
+    /// the model's catalogue entry first, then the provider-wide declaration.
+    fn accepts_input_for_active_model(&self, modality: &str) -> bool {
+        self.model_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .and_then(|model| Self::lookup_model_value(&self.model_input_modalities, model))
+            .or_else(|| self.input_modalities.clone())
+            .is_some_and(|inputs| inputs.iter().any(|input| input == modality))
+    }
+
+    pub fn audio_supported_for_active_model(&self) -> bool {
+        self.accepts_input_for_active_model("audio")
+    }
+
+    pub fn video_supported_for_active_model(&self) -> bool {
+        self.accepts_input_for_active_model("video")
     }
 
     /// True when ANY advertised model (or the active one) supports vision. Used to
@@ -670,6 +698,8 @@ impl LlmConfig {
                     stop_sequences: self.stop_sequences.clone(),
                     reasoning_effort: self.reasoning_effort_for_active_model(),
                     vision_supported: self.vision_supported_for_active_model(),
+                    audio_supported: self.audio_supported_for_active_model(),
+                    video_supported: self.video_supported_for_active_model(),
                     tool_mode: Some(self.tool_mode_for_active_model()),
                     preserve_reasoning: self.preserve_reasoning.unwrap_or(true),
                     extra_body,
@@ -688,6 +718,8 @@ impl LlmConfig {
             stop_sequences: self.stop_sequences.clone(),
             reasoning_effort: self.reasoning_effort_for_active_model(),
             vision_supported: self.vision_supported_for_active_model(),
+            audio_supported: self.audio_supported_for_active_model(),
+            video_supported: self.video_supported_for_active_model(),
             tool_mode: Some(self.tool_mode_for_active_model()),
             preserve_reasoning: self.preserve_reasoning.unwrap_or(true),
             extra_headers,
@@ -807,6 +839,8 @@ impl LlmConfig {
         config.model_context_sizes = entry.model_context_sizes;
         config.model_output_tokens = entry.model_output_tokens;
         config.model_vision_support = entry.model_vision_support;
+        config.input_modalities = entry.input_modalities;
+        config.model_input_modalities = entry.model_input_modalities;
         config.api_key = entry.api_key;
         config.api_key_env = entry.api_key_env;
         config.context_size = entry.context_size.unwrap_or(defaults.context_size);
@@ -904,6 +938,8 @@ impl Default for LlmConfig {
             model_context_sizes: BTreeMap::new(),
             model_output_tokens: BTreeMap::new(),
             model_vision_support: BTreeMap::new(),
+            input_modalities: None,
+            model_input_modalities: BTreeMap::new(),
             api_key: None,
             api_key_env: None,
             context_size: 16384,

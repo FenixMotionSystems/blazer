@@ -516,6 +516,11 @@ pub struct ProviderConfig {
     /// When false, attached images generate a warning text instead of being sent.
     /// Set true only for models like GLM-4V, Gemma3n, Qwen-VL, etc.
     pub vision_supported: bool,
+    /// Whether the model takes audio input (`input_audio` parts). When false,
+    /// an attached audio file becomes a note to the model instead.
+    pub audio_supported: bool,
+    /// Whether the model takes video input (`video_url` parts). Same fallback.
+    pub video_supported: bool,
     /// Tool-calling mode for this provider. `None` behaves as `ToolMode::Text`
     /// (the current text protocol); native mode must be opted into.
     pub tool_mode: Option<ToolMode>,
@@ -639,6 +644,15 @@ pub struct DirectProviderCatalogEntry {
     pub vision_supported: Option<bool>,
     #[serde(default)]
     pub model_vision_support: BTreeMap<String, bool>,
+    /// What every model of this provider accepts as input ("text", "image",
+    /// "audio", "video", "pdf"), declared by hand for providers the catalogue
+    /// does not know (PrimaLabs serves MiMo with image and video but, measured
+    /// 2026-09-27, no audio). A per-model entry below wins over this.
+    #[serde(default)]
+    pub input_modalities: Option<Vec<String>>,
+    /// Per-model input modalities, from models.dev `modalities.input`.
+    #[serde(default)]
+    pub model_input_modalities: BTreeMap<String, Vec<String>>,
     /// Per-model reasoning capability from models.dev (`reasoning: bool`).
     #[serde(default)]
     pub model_reasoning_support: BTreeMap<String, bool>,
@@ -822,6 +836,15 @@ pub fn writable_providers_path() -> Option<PathBuf> {
 /// key from one context leaks into another. The entry's own `api_key` /
 /// `api_key_env` are used only as a fallback, because those are part of the
 /// provider's own configuration rather than a stored credential.
+/// Whether `model` on this provider accepts `modality` as input: the model's
+/// own catalogue entry first, then the provider-wide declaration, else no.
+fn accepts_input(entry: &DirectProviderCatalogEntry, model: Option<&str>, modality: &str) -> bool {
+    model
+        .and_then(|name| entry.model_input_modalities.get(name))
+        .or(entry.input_modalities.as_ref())
+        .is_some_and(|inputs| inputs.iter().any(|input| input == modality))
+}
+
 pub fn provider_config_for_entry(
     entry: &DirectProviderCatalogEntry,
     model: Option<&str>,
@@ -888,6 +911,8 @@ pub fn provider_config_for_entry(
             .and_then(|name| entry.model_vision_support.get(name).copied())
             .or(entry.vision_supported)
             .unwrap_or(false),
+        audio_supported: accepts_input(entry, model.as_deref(), "audio"),
+        video_supported: accepts_input(entry, model.as_deref(), "video"),
         tool_mode: model
             .as_deref()
             .and_then(|name| entry.model_tool_modes.get(name).copied()),
@@ -974,6 +999,8 @@ fn seed_direct_provider_catalog() -> Vec<DirectProviderCatalogEntry> {
             model_reasoning_efforts: BTreeMap::new(),
             vision_supported: None,
             model_vision_support: BTreeMap::new(),
+            input_modalities: None,
+            model_input_modalities: BTreeMap::new(),
             model_reasoning_support: BTreeMap::new(),
             model_tool_modes: BTreeMap::new(),
             model_tool_call: BTreeMap::new(),
@@ -1235,6 +1262,8 @@ impl Default for ProviderConfig {
             stop_sequences: vec!["<|im_end|>".into()],
             reasoning_effort: None,
             vision_supported: true,
+            audio_supported: false,
+            video_supported: false,
             tool_mode: None,
             preserve_reasoning: true,
             extra_headers: Vec::new(),
@@ -5694,6 +5723,34 @@ mod direct_provider_config_tests {
     /// Per-model settings are why one provider can host models that behave
     /// nothing alike: the effort, the output cap and the tool protocol all
     /// belong to the model, not to the endpoint.
+    // What a model accepts decides what an attachment becomes: a real
+    // audio/video part, or a note that it was left out. The catalogue knows
+    // per model; a provider it does not know (PrimaLabs) declares by hand.
+    #[test]
+    fn audio_and_video_support_follow_the_model_then_the_provider() {
+        let mut source = entry("xiaomi");
+        source.model_input_modalities = BTreeMap::from([
+            (
+                "mimo".to_string(),
+                ["text", "image", "audio", "video"].map(String::from).to_vec(),
+            ),
+            ("text-only".to_string(), vec!["text".to_string()]),
+        ]);
+        let mimo = provider_config_for_entry(&source, Some("mimo"), None);
+        assert!(mimo.audio_supported && mimo.video_supported);
+        let plain = provider_config_for_entry(&source, Some("text-only"), None);
+        assert!(!plain.audio_supported && !plain.video_supported);
+
+        let mut prima = entry("primalabs");
+        prima.input_modalities = Some(["text", "image", "video"].map(String::from).to_vec());
+        let pro = provider_config_for_entry(&prima, Some("primalabs-ai/MiMo-V2.6-Pro-RL"), None);
+        assert!(pro.video_supported, "the provider-wide declaration applies");
+        assert!(!pro.audio_supported, "PrimaLabs rejects audio");
+
+        let unknown = provider_config_for_entry(&entry("nadie"), Some("x"), None);
+        assert!(!unknown.audio_supported && !unknown.video_supported);
+    }
+
     #[test]
     fn per_model_settings_follow_the_model_not_the_provider() {
         let mut source = entry("openrouter");

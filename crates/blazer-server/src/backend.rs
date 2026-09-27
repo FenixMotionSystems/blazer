@@ -56,6 +56,12 @@ fn enrich_provider_metadata(config: &mut LlmConfig, entry: Option<DirectProvider
     if config.model_vision_support.is_empty() {
         config.model_vision_support = entry.model_vision_support;
     }
+    if config.model_input_modalities.is_empty() {
+        config.model_input_modalities = entry.model_input_modalities;
+    }
+    if config.input_modalities.is_none() {
+        config.input_modalities = entry.input_modalities;
+    }
     if config.model_tool_call.is_empty() {
         config.model_tool_call = entry.model_tool_call;
     }
@@ -1511,6 +1517,8 @@ impl BackendManager {
                 model_context_sizes: BTreeMap::new(),
                 model_output_tokens: BTreeMap::new(),
                 model_vision_support: BTreeMap::new(),
+                input_modalities: None,
+                model_input_modalities: BTreeMap::new(),
                 api_key: api_key.clone(),
                 api_key_env,
                 context_size: 16384,
@@ -1550,6 +1558,8 @@ impl BackendManager {
                 model_context_sizes: BTreeMap::new(),
                 model_output_tokens: BTreeMap::new(),
                 model_vision_support: BTreeMap::new(),
+                input_modalities: None,
+                model_input_modalities: BTreeMap::new(),
                 api_key: api_key.clone(),
                 api_key_env: api_key_env.or_else(|| preset.api_key_env.map(|s| s.to_string())),
                 context_size: preset.context_size.unwrap_or(4096),
@@ -1835,6 +1845,8 @@ fn persist_provider_config(id: &str, config: &LlmConfig) -> Result<()> {
         model_context_sizes: config.model_context_sizes.clone(),
         model_output_tokens: config.model_output_tokens.clone(),
         model_vision_support: config.model_vision_support.clone(),
+        input_modalities: config.input_modalities.clone(),
+        model_input_modalities: config.model_input_modalities.clone(),
         model_reasoning_efforts: config.model_reasoning_efforts.clone(),
         vision_supported: Some(config.vision_supported),
         temperature: Some(config.temperature),

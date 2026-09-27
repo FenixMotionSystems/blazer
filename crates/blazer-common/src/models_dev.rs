@@ -228,6 +228,7 @@ pub fn map_models_dev(api_json: &str) -> Result<Vec<DirectProviderCatalogEntry>>
         let mut model_api_formats = BTreeMap::new();
         let mut model_effort_values = BTreeMap::new();
         let mut model_vision_support = BTreeMap::new();
+        let mut model_input_modalities = BTreeMap::new();
         let mut model_reasoning_support = BTreeMap::new();
         let mut model_tool_call = BTreeMap::new();
         let mut model_names = BTreeMap::new();
@@ -250,6 +251,9 @@ pub fn map_models_dev(api_json: &str) -> Result<Vec<DirectProviderCatalogEntry>>
             }
             let vision = m.modalities.input.iter().any(|i| i == "image");
             model_vision_support.insert(mid.clone(), vision);
+            if !m.modalities.input.is_empty() {
+                model_input_modalities.insert(mid.clone(), m.modalities.input.clone());
+            }
             model_reasoning_support.insert(mid.clone(), m.reasoning);
             model_tool_call.insert(mid.clone(), m.tool_call);
             if let Some(values) = m
@@ -307,6 +311,8 @@ pub fn map_models_dev(api_json: &str) -> Result<Vec<DirectProviderCatalogEntry>>
             model_reasoning_efforts: BTreeMap::new(),
             vision_supported: None,
             model_vision_support,
+            input_modalities: None,
+            model_input_modalities,
             model_reasoning_support,
             model_tool_modes: BTreeMap::new(),
             model_tool_call,
@@ -543,6 +549,28 @@ mod tests {
 
     fn sample() -> &'static str {
         include_str!("../tests/fixtures/models_dev_sample.json")
+    }
+
+    // Audio and video input (2026-09-27): vision alone was all the catalogue
+    // kept, so a model that hears and watches (MiMo V2.6, most Gemini 3.x)
+    // looked like an image-only one. The full input list is kept per model.
+    #[test]
+    fn keeps_every_input_modality_per_model() {
+        let json = r#"{"xiaomi": {"id": "xiaomi", "api": "https://api.xiaomimimo.com/v1",
+            "models": {
+              "mimo-v2.6-pro": {"modalities": {"input": ["text", "image", "audio", "video"], "output": ["text"]}},
+              "text-only": {"modalities": {"input": ["text"], "output": ["text"]}}
+            }}}"#;
+        let entries = map_models_dev(json).expect("parse");
+        let xiaomi = entries.iter().find(|e| e.id == "xiaomi").expect("xiaomi");
+        assert_eq!(
+            xiaomi.model_input_modalities.get("mimo-v2.6-pro").map(Vec::as_slice),
+            Some(["text", "image", "audio", "video"].map(String::from).as_slice())
+        );
+        assert_eq!(
+            xiaomi.model_input_modalities.get("text-only").map(Vec::as_slice),
+            Some(["text".to_string()].as_slice())
+        );
     }
 
     #[test]
