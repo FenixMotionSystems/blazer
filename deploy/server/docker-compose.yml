@@ -92,7 +92,8 @@ services:
       # the server API. In compose the server is reachable as "blazer" on the
       # internal network; the container port is 8080 (mapped to 8181 on the host).
       BLAZER_SERVER_URL: http://blazer:8080
-      BLAZER_RUNNER_EXEC_TIMEOUT_SECS: "300"
+      # Cap on the timeout_ms a model may ask for (the tools promise up to 600 s).
+      BLAZER_RUNNER_EXEC_TIMEOUT_SECS: "600"
       # Block web_fetch to private/loopback/link-local IPs (SSRF protection).
       # Only needed in server/runner deployments; local/TUI mode leaves it unset.
       BLAZER_BLOCK_PRIVATE_FETCH: "1"
