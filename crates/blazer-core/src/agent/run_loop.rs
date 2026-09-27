@@ -2621,12 +2621,12 @@ mod native_loop_tests {
         }
     }
 
-    /// Call 0 answers; call 1 is the compaction summary, and the reminder is
-    /// sent while it runs; any later call answers "visto".
+    /// Call 0 answers; call 1 is the compaction summary, and `during_summary`
+    /// fires while it runs; any later call answers "visto".
     struct ReminderDuringCompactionProvider {
         inputs: Mutex<Vec<ChatInput>>,
         calls: std::sync::atomic::AtomicUsize,
-        host_tx: Mutex<Option<mpsc::UnboundedSender<HostMessage>>>,
+        during_summary: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl LlmProvider for ReminderDuringCompactionProvider {
@@ -2648,12 +2648,8 @@ mod native_loop_tests {
             self.inputs.lock().unwrap().push(input);
             let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             if call == 1 {
-                if let Some(tx) = self.host_tx.lock().unwrap().take() {
-                    tx.send(HostMessage::Reminder {
-                        text: "llegó mientras compactaba".into(),
-                        images: Vec::new(),
-                    })
-                    .unwrap();
+                if let Some(fire) = self.during_summary.lock().unwrap().take() {
+                    fire();
                 }
             }
             let content = match call {
@@ -2680,6 +2676,63 @@ mod native_loop_tests {
     // read — compaction alone can take a long while. The turn must read it.
     #[tokio::test]
     async fn a_reminder_sent_while_the_turn_is_closing_is_not_lost() {
+        let inputs = close_a_turn_while(|_agent, host_tx| {
+            Box::new(move || {
+                host_tx
+                    .send(HostMessage::Reminder {
+                        text: "llegó mientras compactaba".into(),
+                        images: Vec::new(),
+                    })
+                    .unwrap();
+            })
+        })
+        .await;
+        assert!(
+            inputs.iter().skip(2).any(|input| input
+                .messages
+                .iter()
+                .any(|message| message.content.contains("llegó mientras compactaba"))),
+            "the reminder sent during the closing compaction was never read ({} calls)",
+            inputs.len()
+        );
+    }
+
+    // Same window, other sender: a sub-agent that finishes while its parent
+    // is closing its turn. Already handled by `wait_for_background_injection`
+    // at the turn's end (this passed before any change); kept as the guard
+    // for the live-parent half of the 2026-09-23 report. The gone-parent half
+    // is `subagent_completion_delivery_tests` in agent/mod.rs.
+    #[tokio::test]
+    async fn a_subagent_result_arriving_while_the_turn_is_closing_is_not_lost() {
+        let inputs = close_a_turn_while(|agent, _host_tx| {
+            let background = agent.background_event_tx.clone();
+            Box::new(move || {
+                background
+                    .send(BackgroundAgentEvent::SubagentCompletion {
+                        session_id: "hijo".into(),
+                        output: "informe tardío del subagente".into(),
+                        is_error: false,
+                    })
+                    .unwrap();
+            })
+        })
+        .await;
+        assert!(
+            inputs.iter().skip(2).any(|input| input
+                .messages
+                .iter()
+                .any(|message| message.content.contains("informe tardío del subagente"))),
+            "the sub-agent result that arrived during the closing compaction was never read ({} calls)",
+            inputs.len()
+        );
+    }
+
+    /// Run one turn on a session full enough that closing it compacts, with
+    /// `arm` deciding what arrives during the compaction's summary call.
+    /// Returns every provider input, in call order.
+    async fn close_a_turn_while(
+        arm: impl FnOnce(&mut Agent, mpsc::UnboundedSender<HostMessage>) -> Box<dyn FnOnce() + Send>,
+    ) -> Vec<ChatInput> {
         let dir = tempfile::TempDir::new().unwrap();
         let _blazer_home = blazer_home_guard();
         let mut store =
@@ -2710,7 +2763,7 @@ mod native_loop_tests {
         let provider = Arc::new(ReminderDuringCompactionProvider {
             inputs: Mutex::new(Vec::new()),
             calls: std::sync::atomic::AtomicUsize::new(0),
-            host_tx: Mutex::new(Some(host_tx)),
+            during_summary: Mutex::new(None),
         });
         let (event_tx, _event_rx) = mpsc::channel(256);
         let mut agent = AgentBuilder::new()
@@ -2726,28 +2779,19 @@ mod native_loop_tests {
         let measured = agent.model_facing_context_tokens();
         agent.compaction_config.max_context_tokens = ((measured as f32) / 0.81) as usize;
         agent.compaction_config.max_output_tokens = 512;
+        *provider.during_summary.lock().unwrap() = Some(arm(&mut agent, host_tx));
 
         agent
             .run_with_images("haz algo".into(), Vec::new())
             .await
             .expect("turn completes");
 
-        let inputs = provider.inputs.lock().unwrap();
+        let inputs = provider.inputs.lock().unwrap().clone();
         assert!(
             inputs.len() >= 2,
             "the closing compaction never called the summariser — the fixture is wrong"
         );
-        assert!(
-            inputs
-                .iter()
-                .skip(2)
-                .any(|input| input
-                    .messages
-                    .iter()
-                    .any(|message| message.content.contains("llegó mientras compactaba"))),
-            "the reminder sent during the closing compaction was never read ({} calls)",
-            inputs.len()
-        );
+        inputs
     }
 
     #[tokio::test]

@@ -803,6 +803,7 @@ fn spawn_member_monitor(
     spawn_token: String,
     terminal: Option<MemberTerminalContext>,
     run_ended: Option<tokio::sync::watch::Sender<bool>>,
+    parent_mailbox: Option<std::sync::Arc<MailboxHub>>,
 ) {
     let _ = tokio::task::spawn(async move {
         let mut last_msg = String::new();
@@ -878,6 +879,7 @@ fn spawn_member_monitor(
                         &parent_sid,
                         &bridge_tx,
                         &parent_background_tx,
+                        parent_mailbox.as_ref(),
                         result,
                         outcome,
                     );
@@ -920,11 +922,18 @@ fn spawn_member_monitor(
 /// Deliver a non-swarm sub-agent's result to its still-running parent through
 /// a structured in-process channel. Swarm members use the durable typed
 /// terminal event above and must never duplicate it here.
+///
+/// When the parent is gone (its turn ended and the channel closed), the result
+/// goes to the parent's durable mailbox if the host keeps one: that is what
+/// wakes an idle parent and puts the report in front of its model. Without it
+/// the result reached the screen only — shown, never read, and the wake the
+/// TUI scheduled was dropped for having nothing durable behind it.
 fn notify_subagent_completion(
     sid: &str,
     parent_sid: &str,
     bridge_tx: &Option<tokio::sync::mpsc::UnboundedSender<(String, AgentMessage)>>,
     parent_background_tx: &tokio::sync::mpsc::UnboundedSender<BackgroundAgentEvent>,
+    parent_mailbox: Option<&std::sync::Arc<MailboxHub>>,
     result: String,
     outcome: MemberOutcome,
 ) {
@@ -943,6 +952,52 @@ fn notify_subagent_completion(
         .is_ok()
     {
         return;
+    }
+    if let Some(hub) = parent_mailbox {
+        match (
+            sid.parse::<crate::swarm_event::AgentSessionId>(),
+            parent_sid.parse::<crate::swarm_event::AgentSessionId>(),
+        ) {
+            (Ok(sender), Ok(target)) => {
+                let event = crate::swarm_event::AgentEventEnvelope {
+                    version: 1,
+                    event_id: crate::swarm_event::AgentEventId::new(),
+                    swarm_id: None,
+                    from: crate::swarm_event::AgentEndpoint {
+                        kind: crate::swarm_event::EndpointKind::Agent,
+                        session_id: Some(sender),
+                        display_name: Some("sub_agent".to_string()),
+                        role: None,
+                    },
+                    to_session_id: target,
+                    kind: if is_error {
+                        crate::swarm_event::AgentEventKind::Failure
+                    } else {
+                        crate::swarm_event::AgentEventKind::Completion
+                    },
+                    body: output.clone(),
+                    description: None,
+                    correlation_id: None,
+                    reason: None,
+                    wake_policy: crate::swarm_event::WakePolicy::IfIdleStartTurn,
+                    created_at: chrono::Utc::now(),
+                    sequence: 1,
+                };
+                if let Err(error) = hub.send_event(&event) {
+                    tracing::warn!(
+                        target: "blazer::swarm",
+                        member = %sid,
+                        %error,
+                        "sub-agent result for a finished parent could not be persisted"
+                    );
+                }
+            }
+            _ => tracing::warn!(
+                target: "blazer::swarm",
+                member = %sid,
+                "session ids are not UUIDs; sub-agent result not persisted for the parent"
+            ),
+        }
     }
     if let Some(tx) = bridge_tx {
         let _ = tx.send((
@@ -3178,6 +3233,9 @@ impl Agent {
                 spawn_token,
                 None,
                 None,
+                self.durable_events
+                    .as_ref()
+                    .map(|(hub, _)| std::sync::Arc::clone(hub)),
             );
             // Agent is !Send so we run it on a blocking thread with block_on.
             // Swarm members stay LIVE-IDLE after each turn: the loop parks on the
@@ -3765,6 +3823,9 @@ impl Agent {
             spawn_token,
             terminal,
             None,
+            self.durable_events
+                .as_ref()
+                .map(|(hub, _)| std::sync::Arc::clone(hub)),
         );
         // Agent is !Send so we run it on a blocking thread with block_on
         // (same pattern as handle_subagent_call's async path). Dropping the
@@ -4775,6 +4836,8 @@ impl Agent {
             spawn_token,
             terminal,
             Some(run_ended),
+            // Swarm members report through their own durable terminal event.
+            None,
         );
 
         // Live-idle loop: after each turn the member parks on its injection
@@ -8724,5 +8787,73 @@ mod swarm_id_prefix_tests {
             err.contains("unknown") && err.contains("swarm_list"),
             "the error must tell the agent where to find a real id, got: {err}"
         );
+    }
+}
+
+#[cfg(test)]
+mod subagent_completion_delivery_tests {
+    use super::*;
+
+    // Reported 2026-09-23: an async sub_agent finished after its parent's turn
+    // had ended, the result showed up on screen, and the parent never woke.
+    // With the parent gone the in-process channel is closed, and the result
+    // went to the display only: nothing durable to wake the parent with, and
+    // nothing the parent's model would ever read. It must land in the
+    // parent's mailbox, where the wake and the delivery already live.
+    #[test]
+    fn a_result_for_a_parent_that_is_gone_lands_in_its_mailbox() {
+        let root = tempfile::tempdir().unwrap();
+        let hub = std::sync::Arc::new(crate::swarm_runtime::MailboxHub::new(root.path()).unwrap());
+        let child = uuid::Uuid::new_v4().to_string();
+        let parent = uuid::Uuid::new_v4().to_string();
+        let (parent_tx, parent_rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(parent_rx); // the parent's turn is over
+
+        notify_subagent_completion(
+            &child,
+            &parent,
+            &None,
+            &parent_tx,
+            Some(&hub),
+            "informe del subagente".to_string(),
+            MemberOutcome::Completed,
+        );
+
+        let parent_id: crate::swarm_event::AgentSessionId = parent.parse().unwrap();
+        assert!(
+            hub.has_wakeable_pending(&parent_id).unwrap(),
+            "nothing durable to wake the parent with"
+        );
+        let claim = hub.claim_next(&parent_id).unwrap().expect("an event");
+        assert_eq!(claim.event().body, "informe del subagente");
+        assert_eq!(
+            claim.event().kind,
+            crate::swarm_event::AgentEventKind::Completion
+        );
+    }
+
+    // A parent that is still running reads the result from its channel; the
+    // mailbox must not get a second copy.
+    #[test]
+    fn a_result_for_a_live_parent_is_not_duplicated_in_the_mailbox() {
+        let root = tempfile::tempdir().unwrap();
+        let hub = std::sync::Arc::new(crate::swarm_runtime::MailboxHub::new(root.path()).unwrap());
+        let child = uuid::Uuid::new_v4().to_string();
+        let parent = uuid::Uuid::new_v4().to_string();
+        let (parent_tx, mut parent_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        notify_subagent_completion(
+            &child,
+            &parent,
+            &None,
+            &parent_tx,
+            Some(&hub),
+            "informe".to_string(),
+            MemberOutcome::Completed,
+        );
+
+        assert!(parent_rx.try_recv().is_ok());
+        let parent_id: crate::swarm_event::AgentSessionId = parent.parse().unwrap();
+        assert!(!hub.has_wakeable_pending(&parent_id).unwrap());
     }
 }
