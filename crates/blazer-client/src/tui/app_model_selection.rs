@@ -374,6 +374,16 @@ impl App {
                 detail: "usa el valor del provider/modelo".into(),
             },
             EffortPickerOption {
+                label: "none".into(),
+                value: Some("none".into()),
+                detail: "desactiva reasoning cuando el provider lo permite".into(),
+            },
+            EffortPickerOption {
+                label: "minimal".into(),
+                value: Some("minimal".into()),
+                detail: "OpenAI compatible".into(),
+            },
+            EffortPickerOption {
                 label: "low".into(),
                 value: Some("low".into()),
                 detail: "rapido, ampliamente soportado".into(),
@@ -389,24 +399,14 @@ impl App {
                 detail: "mas razonamiento".into(),
             },
             EffortPickerOption {
-                label: "none".into(),
-                value: Some("none".into()),
-                detail: "desactiva reasoning cuando el provider lo permite".into(),
-            },
-            EffortPickerOption {
-                label: "minimal".into(),
-                value: Some("minimal".into()),
-                detail: "OpenAI compatible".into(),
+                label: "xhigh".into(),
+                value: Some("xhigh".into()),
+                detail: "un escalon por encima de high".into(),
             },
             EffortPickerOption {
                 label: "max".into(),
                 value: Some("max".into()),
                 detail: "el escalon mas alto".into(),
-            },
-            EffortPickerOption {
-                label: "xhigh".into(),
-                value: Some("xhigh".into()),
-                detail: "un escalon por encima de high".into(),
             },
         ]
     }
@@ -635,6 +635,66 @@ mod effort_picker_filter_tests {
     // it cannot be turned off and has no tiers to choose between. It used to be
     // listed as supporting exactly "none", which was backwards — that advertised
     // the one setting the model cannot honour. Only "Default" survives now.
+    // The picker used to hand out options in the order they were typed — `none`
+    // below `high`, `max` above `xhigh` — so the ladder read as noise in the
+    // modal. Weakest to strongest, always: Default, none, minimal, low, medium,
+    // high, xhigh, max.
+    #[test]
+    fn all_effort_picker_options_run_from_lax_to_strong() {
+        let values: Vec<Option<String>> = App::all_effort_picker_options()
+            .iter()
+            .map(|opt| opt.value.clone())
+            .collect();
+        assert_eq!(
+            values,
+            vec![
+                None,
+                Some("none".into()),
+                Some("minimal".into()),
+                Some("low".into()),
+                Some("medium".into()),
+                Some("high".into()),
+                Some("xhigh".into()),
+                Some("max".into()),
+            ]
+        );
+    }
+
+    // Filtering drops rungs the model can't honour but must never reshuffle:
+    // what survives keeps the ladder's relative order, not the capability
+    // table's.
+    #[test]
+    fn filtering_preserves_the_ladder_order() {
+        let all = App::all_effort_picker_options();
+
+        // abliteration-ai's entry lists the full ladder; every rung survives.
+        let full = App::filter_effort_options_for_provider(all.clone(), "abliteration-ai", "abliterated-model");
+        let full_values: Vec<Option<String>> = full.iter().map(|o| o.value.clone()).collect();
+        assert_eq!(
+            full_values,
+            vec![
+                None,
+                Some("none".into()),
+                Some("minimal".into()),
+                Some("low".into()),
+                Some("medium".into()),
+                Some("high".into()),
+                Some("xhigh".into()),
+                Some("max".into()),
+            ]
+        );
+
+        // deepseek-v4-flash accepts only {none, high, max}: the rungs drop out
+        // but none stays above high, high above max.
+        let deepseek = App::filter_effort_options_for_provider(all, "opencode-go", "deepseek-v4-flash");
+        let deepseek_values: Vec<Option<String>> =
+            deepseek.iter().map(|o| o.value.clone()).collect();
+        assert_eq!(
+            deepseek_values,
+            vec![None, Some("none".into()), Some("high".into()), Some("max".into())]
+        );
+    }
+
     #[test]
     fn filters_options_down_to_what_the_provider_actually_supports() {
         let all = App::all_effort_picker_options();
@@ -650,11 +710,11 @@ mod effort_picker_filter_tests {
         );
         let deepseek_values: Vec<Option<String>> =
             deepseek.iter().map(|o| o.value.clone()).collect();
-        // Filtering preserves the source list's order (low, medium, high,
-        // none, minimal, max, xhigh), not the capability table's order.
+        // Filtering preserves the source list's order, not the capability
+        // table's: none above high, high above max.
         assert_eq!(
             deepseek_values,
-            vec![None, Some("high".into()), Some("none".into()), Some("max".into())]
+            vec![None, Some("none".into()), Some("high".into()), Some("max".into())]
         );
 
         // Anthropic's table entry doesn't list "minimal" (an OpenAI-only
@@ -666,12 +726,12 @@ mod effort_picker_filter_tests {
             anthropic_values,
             vec![
                 None,
+                Some("none".into()),
                 Some("low".into()),
                 Some("medium".into()),
                 Some("high".into()),
-                Some("none".into()),
-                Some("max".into()),
                 Some("xhigh".into()),
+                Some("max".into()),
             ]
         );
     }
