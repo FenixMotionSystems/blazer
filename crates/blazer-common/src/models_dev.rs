@@ -354,10 +354,11 @@ fn apply_baked_tool_mode_overrides(entries: &mut [DirectProviderCatalogEntry]) {
 /// serve the same models (k3, k3-256k, kimi-for-coding, …) with the same
 /// windows. A user who saved the old id — `provider = "kimi-for-coding"` in
 /// client.toml, an entry in providers.json — must keep resolving to the same
-/// endpoint, so lookups go through this alias.
+/// endpoint, so lookups go through this alias. The old id pointed at
+/// api.kimi.com, which is the `-cn` entry now.
 pub fn normalize_provider_id(id: &str) -> &str {
     match id.trim() {
-        "kimi-for-coding" => "kimi-code-plan-global",
+        "kimi-for-coding" => "kimi-code-plan-cn",
         other => other,
     }
 }
@@ -759,7 +760,7 @@ mod tests {
         // 2026-09-21; the behaviour under test is the same.
         let entry = baked_snapshot()
             .into_iter()
-                       .find(|e| e.id == "kimi-code-plan-global")
+            .find(|e| e.id == "kimi-code-plan-global")
             .expect("baked snapshot should contain the kimi-code-plan-global entry");
 
         assert!(
@@ -865,10 +866,17 @@ mod tests {
     /// hang off the catalog entry.
     #[test]
     fn the_old_kimi_id_resolves_to_the_renamed_provider() {
-        assert_eq!(normalize_provider_id("kimi-for-coding"), "kimi-code-plan-global");
+        // The old provider lived at api.kimi.com/coding/v1; the alias must
+        // land on the entry that still serves that endpoint.
+        let target = normalize_provider_id("kimi-for-coding");
+        let entry = baked_snapshot()
+            .into_iter()
+            .find(|e| e.id == target)
+            .expect("the alias target should be in the baked snapshot");
+        assert_eq!(entry.base_url, "https://api.kimi.com/coding/v1");
         // Unknown ids pass through untouched.
         assert_eq!(normalize_provider_id("anthropic"), "anthropic");
-        assert_eq!(normalize_provider_id("  kimi-for-coding  "), "kimi-code-plan-global");
+        assert_eq!(normalize_provider_id("  kimi-for-coding  "), target);
     }
 
     #[test]
