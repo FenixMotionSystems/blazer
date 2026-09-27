@@ -4,7 +4,8 @@ use anyhow::Context as _;
 
 use crate::chunk::chunk_markdown;
 use crate::embed::Embedder;
-use crate::store::{IndexKey, StoredChunk, VectorStore};
+use crate::store::{IndexKey, StoredChunk};
+use crate::vector_store::VectorStore;
 
 /// Tokens a single chunk may reach.
 ///

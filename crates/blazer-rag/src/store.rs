@@ -110,7 +110,7 @@ fn table_safe(s: &str) -> String {
 }
 
 /// Per-project LanceDB vector store. One table per [`IndexKey`].
-pub struct VectorStore {
+pub struct LanceStore {
     root: std::path::PathBuf,
     /// Opened once and reused. A backfill drives every document of every
     /// project through one store, and reconnecting per call bought nothing.
@@ -170,7 +170,7 @@ fn make_batch(items: &[(Chunk, Vec<f32>)], dim: usize) -> anyhow::Result<RecordB
     )?)
 }
 
-impl VectorStore {
+impl LanceStore {
     /// Open (or create) the vector store rooted at `root`.
     pub async fn open(root: &Path) -> anyhow::Result<Self> {
         tokio::fs::create_dir_all(root).await?;
@@ -591,7 +591,7 @@ mod tests {
     #[tokio::test]
     async fn colliding_project_names_keep_separate_data() {
         let tmp = tempfile::tempdir().unwrap();
-        let store = VectorStore::open(tmp.path()).await.unwrap();
+        let store = LanceStore::open(tmp.path()).await.unwrap();
 
         let a = IndexKey::knowledge("Fenix Mixer");
         let b = IndexKey::knowledge("fenix.mixer");
@@ -636,7 +636,7 @@ mod tests {
     #[tokio::test]
     async fn a_rare_term_beats_a_closer_vector() {
         let tmp = tempfile::tempdir().unwrap();
-        let store = VectorStore::open(tmp.path()).await.unwrap();
+        let store = LanceStore::open(tmp.path()).await.unwrap();
         let key = IndexKey::knowledge("proj");
 
         let items = vec![
@@ -687,7 +687,7 @@ mod tests {
     #[tokio::test]
     async fn relevance_is_always_higher_is_better() {
         let tmp = tempfile::tempdir().unwrap();
-        let store = VectorStore::open(tmp.path()).await.unwrap();
+        let store = LanceStore::open(tmp.path()).await.unwrap();
         let key = IndexKey::knowledge("proj");
 
         store
@@ -722,7 +722,7 @@ mod tests {
     #[tokio::test]
     async fn memory_and_knowledge_do_not_mix() {
         let tmp = tempfile::tempdir().unwrap();
-        let store = VectorStore::open(tmp.path()).await.unwrap();
+        let store = LanceStore::open(tmp.path()).await.unwrap();
 
         let k = IndexKey::knowledge("blazer");
         let m = IndexKey::memory("blazer");
@@ -754,7 +754,7 @@ mod tests {
     #[tokio::test]
     async fn list_sources_returns_distinct_ingested_sources() {
         let tmp = tempfile::tempdir().unwrap();
-        let store = VectorStore::open(tmp.path()).await.unwrap();
+        let store = LanceStore::open(tmp.path()).await.unwrap();
         // Empty project / never ingested → no sources.
         assert!(store
             .list_sources(&IndexKey::knowledge("proj"))
@@ -793,7 +793,7 @@ mod tests {
     #[tokio::test]
     async fn a_first_ingest_stores_each_chunk_once() {
         let tmp = tempfile::tempdir().unwrap();
-        let store = VectorStore::open(tmp.path()).await.unwrap();
+        let store = LanceStore::open(tmp.path()).await.unwrap();
         let key = IndexKey::knowledge("proj");
 
         store
@@ -822,7 +822,7 @@ mod tests {
     async fn reingesting_a_source_replaces_it_across_store_instances() {
         let tmp = tempfile::tempdir().unwrap();
         {
-            let store = VectorStore::open(tmp.path()).await.unwrap();
+            let store = LanceStore::open(tmp.path()).await.unwrap();
             store
                 .upsert(
                     &IndexKey::knowledge("proj"),
@@ -834,7 +834,7 @@ mod tests {
         }
         // A fresh store has an empty cache and must seed it from the table —
         // this is the case a purely in-memory cache would get wrong.
-        let store = VectorStore::open(tmp.path()).await.unwrap();
+        let store = LanceStore::open(tmp.path()).await.unwrap();
         let key = IndexKey::knowledge("proj");
         store
             .upsert(
@@ -858,7 +858,7 @@ mod tests {
     #[tokio::test]
     async fn deleting_then_reingesting_a_source_works() {
         let tmp = tempfile::tempdir().unwrap();
-        let store = VectorStore::open(tmp.path()).await.unwrap();
+        let store = LanceStore::open(tmp.path()).await.unwrap();
         let key = IndexKey::knowledge("proj");
         let one = |t: &str| vec![(make_chunk(t, "a.md", 0), vec![1.0, 0.0, 0.0, 0.0])];
 
@@ -878,7 +878,7 @@ mod tests {
     #[tokio::test]
     async fn upsert_then_query_returns_nearest() {
         let tmp = tempfile::tempdir().unwrap();
-        let store = VectorStore::open(tmp.path()).await.unwrap();
+        let store = LanceStore::open(tmp.path()).await.unwrap();
 
         let items = vec![
             (make_chunk("alpha", "a.md", 0), vec![1.0, 0.0, 0.0, 0.0]),
@@ -902,7 +902,7 @@ mod tests {
     #[tokio::test]
     async fn delete_source_removes_only_that_source() {
         let tmp = tempfile::tempdir().unwrap();
-        let store = VectorStore::open(tmp.path()).await.unwrap();
+        let store = LanceStore::open(tmp.path()).await.unwrap();
 
         let items = vec![
             (make_chunk("alpha", "a.md", 0), vec![1.0, 0.0, 0.0, 0.0]),
@@ -935,7 +935,7 @@ mod tests {
     #[tokio::test]
     async fn delete_source_with_sql_special_characters_only_deletes_that_source() {
         let tmp = tempfile::tempdir().unwrap();
-        let store = VectorStore::open(tmp.path()).await.unwrap();
+        let store = LanceStore::open(tmp.path()).await.unwrap();
 
         let evil_source = "a.md' OR '1'='1";
         let items = vec![
@@ -973,7 +973,7 @@ mod tests {
     #[tokio::test]
     async fn reupsert_replaces_source() {
         let tmp = tempfile::tempdir().unwrap();
-        let store = VectorStore::open(tmp.path()).await.unwrap();
+        let store = LanceStore::open(tmp.path()).await.unwrap();
 
         // First upsert with 2 chunks
         let items = vec![
