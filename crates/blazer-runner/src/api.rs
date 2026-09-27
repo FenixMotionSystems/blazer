@@ -123,6 +123,32 @@ pub struct PersistReq {
     pub owner_scope: Option<String>,
 }
 
+#[derive(Deserialize)]
+pub struct SetProfileReq {
+    pub profile: String,
+}
+
+/// Re-profile an existing workspace in place: updates `meta.profile` and re-seeds
+/// WORKSPACE.md (preserving the agent's accumulated notes). Used by blazer-server
+/// when a session's intent turns out to be document/PDF work after the workspace
+/// was already created with the default profile.
+pub async fn set_workspace_profile(
+    State(store): State<Store>,
+    Path(id): Path<String>,
+    Json(req): Json<SetProfileReq>,
+) -> impl axum::response::IntoResponse {
+    if crate::profiles::lookup(&req.profile).is_none() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": format!("unknown profile '{}'", req.profile)})),
+        );
+    }
+    match store.set_profile(&id, &req.profile) {
+        Ok(meta) => (StatusCode::OK, Json(json!(meta))),
+        Err(e) => (StatusCode::NOT_FOUND, Json(json!({"error": e.to_string()}))),
+    }
+}
+
 /// Promote an ephemeral workspace to persistent (stops being garbage-collected).
 pub async fn persist_workspace(
     State(store): State<Store>,

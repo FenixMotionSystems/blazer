@@ -273,6 +273,52 @@ impl Store {
         }
     }
 
+    /// Change the workspace's profile in place: update `meta.profile` and re-seed
+    /// WORKSPACE.md with the new profile's guidance, **preserving** the agent's
+    /// accumulated content (What's here / Known issues / Self-improvement log) by
+    /// keeping everything after the new guidance's `---\n## What's here` marker
+    /// from the previous file when present. No-op if already on `profile`.
+    pub fn set_profile(&self, id: &str, profile: &str) -> Result<WorkspaceMeta> {
+        Self::ensure_valid_id(id)?;
+        let tpl = crate::profiles::lookup(profile)
+            .ok_or_else(|| anyhow::anyhow!("unknown profile '{profile}'"))?;
+        let mut metas = self.list()?;
+        let m = metas
+            .iter_mut()
+            .find(|m| m.id == id)
+            .ok_or_else(|| anyhow::anyhow!("workspace {id} not found"))?;
+        if m.profile.as_deref() == Some(profile) {
+            return Ok(m.clone());
+        }
+        // Preserve agent-maintained body: split previous WORKSPACE.md at the
+        // "## What's here" section and keep that tail (plus everything after).
+        let ws = self.ws_dir(id);
+        let doc_path = ws.join("WORKSPACE.md");
+        let previous = std::fs::read_to_string(&doc_path).unwrap_or_default();
+        let new_guidance = tpl.guidance_markdown();
+        let combined = if let Some(pos) = previous.find("## What's here") {
+            // Keep from "## What's here" onward, appended to the new guidance
+            // (which already ends with a self-improvement section — strip the
+            // trailing empty sections from new_guidance to avoid duplication).
+            let mut base = new_guidance;
+            // Drop the trailing "## What's here ... ## Self-improvement log ... (empty)"
+            // block from new_guidance so we don't duplicate it with the preserved tail.
+            if let Some(cut) = base.find("## What's here") {
+                base.truncate(cut);
+            }
+            format!("{}{}", base, &previous[pos..])
+        } else {
+            new_guidance
+        };
+        std::fs::write(&doc_path, combined)
+            .with_context(|| format!("writing workspace guide {}", doc_path.display()))?;
+        m.profile = Some(profile.to_string());
+        m.last_used_at = chrono::Utc::now().to_rfc3339();
+        let updated = m.clone();
+        self.upsert_index(&updated)?;
+        Ok(updated)
+    }
+
     /// Promote an ephemeral workspace to persistent: it stops being garbage-
     /// collected and (optionally) gets a friendly name. This is the mechanic
     /// behind "this throwaway workspace turned out useful — keep it".
@@ -370,6 +416,32 @@ mod tests {
             .unwrap();
         assert_eq!(ws.profile.as_deref(), Some("docs"));
         assert!(dir.path().join(&ws.id).join("WORKSPACE.md").is_file());
+    }
+
+    #[test]
+    fn set_profile_reseeds_guidance_and_preserves_agent_notes() {
+        let dir = tempdir().unwrap();
+        let store = Store::new(dir.path().to_path_buf());
+        let ws = store
+            .create(None, Kind::Ephemeral, Some("repo_analysis".into()))
+            .unwrap();
+        let guide_path = dir.path().join(&ws.id).join("WORKSPACE.md");
+        let mut previous = std::fs::read_to_string(&guide_path).unwrap();
+        let marker = previous.find("## What's here").expect("seeded body marker");
+        previous.push_str("\n\nAgent-maintained note: keep this after re-profiling.\n");
+        let preserved = previous[marker..].to_string();
+        std::fs::write(&guide_path, &previous).unwrap();
+
+        let updated = store.set_profile(&ws.id, "docs").unwrap();
+        assert_eq!(updated.profile.as_deref(), Some("docs"));
+        let current = std::fs::read_to_string(&guide_path).unwrap();
+        assert!(current.contains("md2pdf in.md ../artifacts/out.pdf"));
+        assert!(!current.contains("Clone a repository"));
+        assert!(current.ends_with(&preserved));
+
+        // Reapplying the same profile is a no-op and cannot duplicate notes.
+        store.set_profile(&ws.id, "docs").unwrap();
+        assert_eq!(std::fs::read_to_string(&guide_path).unwrap(), current);
     }
 
     #[test]

@@ -338,12 +338,19 @@ async fn workspace_exists(base_url: &str, workspace_id: &str) -> bool {
 pub async fn ensure_workspace_for_session(
     session_id: &str,
     bindings_dir: &Path,
+    profile_hint: Option<&str>,
 ) -> Option<RunnerWorkspace> {
     let base_url = runner_base_url()?;
     let path = bindings_file(bindings_dir);
 
     // 1. Fast in-memory cache (the ACTIVE workspace, same process lifetime).
-    if let Some(id) = cache().lock().unwrap().get(session_id).cloned() {
+    let cached_workspace_id = { cache().lock().unwrap().get(session_id).cloned() };
+    if let Some(id) = cached_workspace_id {
+        // If a profile hint arrived and the cached workspace is still the default
+        // (or a different profile), re-profile it in place so docs/PDF intent sticks.
+        if let Some(hint) = profile_hint {
+            reprofile_workspace(&base_url, &id, hint).await;
+        }
         return Some(RunnerWorkspace {
             base_url,
             workspace_id: id,
@@ -359,6 +366,9 @@ pub async fn ensure_workspace_for_session(
                 .lock()
                 .unwrap()
                 .insert(session_id.to_string(), binding.active.clone());
+            if let Some(hint) = profile_hint {
+                reprofile_workspace(&base_url, &binding.active, hint).await;
+            }
             tracing::info!(session_id, workspace_id = %binding.active, "reattached session to its active workspace");
             return Some(RunnerWorkspace {
                 base_url,
@@ -368,6 +378,9 @@ pub async fn ensure_workspace_for_session(
         if !binding.home.is_empty() && workspace_exists(&base_url, &binding.home).await {
             // Active was reaped → fall back to the basic home workspace.
             attach_session(bindings_dir, session_id, &binding.home);
+            if let Some(hint) = profile_hint {
+                reprofile_workspace(&base_url, &binding.home, hint).await;
+            }
             tracing::info!(session_id, workspace_id = %binding.home, "active workspace was reaped; fell back to home");
             return Some(RunnerWorkspace {
                 base_url,
@@ -381,7 +394,8 @@ pub async fn ensure_workspace_for_session(
     }
 
     // 3. No usable binding → create the session's home workspace and bind it.
-    match create_workspace(&base_url, session_id).await {
+    let profile = profile_hint.unwrap_or("repo_analysis");
+    match create_workspace(&base_url, session_id, profile).await {
         Ok(workspace_id) => {
             cache()
                 .lock()
@@ -398,6 +412,7 @@ pub async fn ensure_workspace_for_session(
             tracing::info!(
                 session_id,
                 workspace_id,
+                profile,
                 "created runner workspace for session"
             );
             Some(RunnerWorkspace {
@@ -408,6 +423,130 @@ pub async fn ensure_workspace_for_session(
         Err(e) => {
             tracing::warn!("blazer-runner workspace ensure failed ({base_url}): {e}");
             None
+        }
+    }
+}
+
+fn contains_profile_keyword(text: &str, keyword: &str) -> bool {
+    text.match_indices(keyword).any(|(start, matched)| {
+        let end = start + matched.len();
+        let before_is_word = text[..start]
+            .chars()
+            .next_back()
+            .is_some_and(char::is_alphanumeric);
+        let after_is_word = text[end..]
+            .chars()
+            .next()
+            .is_some_and(char::is_alphanumeric);
+        !before_is_word && !after_is_word
+    })
+}
+
+/// Heuristic: does this user message look like document/PDF intent? Used to
+/// force the `docs` profile on first workspace creation (or re-profile later).
+pub fn profile_hint_for_message(message: &str) -> Option<&'static str> {
+    let lower = message.to_lowercase();
+    const STRONG: &[&str] = &[
+        "pdf",
+        "documento",
+        "document",
+        "informe",
+        "report",
+        "memo",
+        "paper",
+        "markdown a pdf",
+        "generar pdf",
+        "make a pdf",
+        "create a pdf",
+        "newsletter",
+        "pamphlet",
+        "brochure",
+        "tesis",
+        "thesis",
+        "ensayo",
+        "essay",
+        "ficha",
+        "hoja de cálculo",
+        "spreadsheet",
+        "curriculum",
+        "currículum",
+        "resume",
+        "cv",
+        "docx",
+    ];
+    const SOFT: &[&str] = &[
+        "escribir",
+        "escribe",
+        "redactar",
+        "redacta",
+        "write a",
+        "write",
+        "draft",
+        "book",
+        "libro",
+        "artículo",
+        "articulo",
+    ];
+    const COMPANIONS: &[&str] = &[
+        "pdf",
+        "documento",
+        "document",
+        "informe",
+        "report",
+        "paper",
+        "markdown",
+        "html",
+        "docx",
+        "resume",
+        "cv",
+        "carta",
+        "letter",
+        "book",
+        "libro",
+        "artículo",
+        "articulo",
+    ];
+    if STRONG
+        .iter()
+        .any(|keyword| contains_profile_keyword(&lower, keyword))
+    {
+        return Some("docs");
+    }
+    // Writing verbs alone are too broad; require a document format/type too.
+    if SOFT
+        .iter()
+        .any(|keyword| contains_profile_keyword(&lower, keyword))
+        && COMPANIONS
+            .iter()
+            .any(|keyword| contains_profile_keyword(&lower, keyword))
+    {
+        return Some("docs");
+    }
+    None
+}
+
+/// Re-profile an existing workspace in place: update `meta.profile` and re-seed
+/// WORKSPACE.md **preserving** the agent's accumulated notes (What's here /
+/// Known issues / Self-improvement log) by keeping the old file's body after the
+/// new profile's guidance header. No-op if the workspace is already on `profile`.
+async fn reprofile_workspace(base_url: &str, workspace_id: &str, profile: &str) {
+    let client = reqwest::Client::new();
+    let mut req = client
+        .post(format!("{base_url}/workspace/{workspace_id}/profile"))
+        .timeout(std::time::Duration::from_secs(10))
+        .json(&json!({ "profile": profile }));
+    if let Some(token) = runner_token() {
+        req = req.bearer_auth(token);
+    }
+    match req.send().await {
+        Ok(resp) if resp.status().is_success() => {
+            tracing::info!(workspace_id, profile, "re-profiled workspace");
+        }
+        Ok(resp) => {
+            tracing::debug!(workspace_id, profile, status = %resp.status(), "re-profile skipped (runner rejected)");
+        }
+        Err(e) => {
+            tracing::debug!(workspace_id, profile, "re-profile failed: {e}");
         }
     }
 }
@@ -685,10 +824,11 @@ pub async fn fetch_consolidation_hint(base_url: &str) -> Option<String> {
     None
 }
 
-async fn create_workspace(base_url: &str, session_id: &str) -> Result<String> {
-    // Ephemeral so the idle reaper cleans it up; the `repo_analysis` profile seeds
-    // a WORKSPACE.md and signals "clone & investigate" as the default intent.
-    let body = json!({ "kind": "ephemeral", "name": session_id, "profile": "repo_analysis" });
+async fn create_workspace(base_url: &str, session_id: &str, profile: &str) -> Result<String> {
+    // Ephemeral so the idle reaper cleans it up. The profile seeds WORKSPACE.md
+    // and signals intent: default `repo_analysis`, or the caller's hint (e.g.
+    // `docs` when the first message looks like a document/PDF request).
+    let body = json!({ "kind": "ephemeral", "name": session_id, "profile": profile });
     let client = reqwest::Client::new();
     let mut req = client
         .post(format!("{base_url}/workspaces"))
@@ -790,6 +930,30 @@ pub async fn get_file(ws: &RunnerWorkspace, path: &str) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn document_and_pdf_requests_choose_the_docs_profile() {
+        for message in [
+            "Genera un PDF con estos datos",
+            "Redacta un documento en Markdown",
+            "Escribe una carta formal",
+            "Create a PDF from this report",
+            "I want to write a book",
+        ] {
+            assert_eq!(profile_hint_for_message(message), Some("docs"), "{message}");
+        }
+    }
+
+    #[test]
+    fn generic_writing_and_embedded_terms_do_not_choose_docs() {
+        for message in [
+            "Ayúdame a escribir una función de Rust",
+            "Help me with the Facebook API",
+            "Optimize notebook performance",
+        ] {
+            assert_eq!(profile_hint_for_message(message), None, "{message}");
+        }
+    }
 
     /// The audit trail's only job is to answer "who tried to reach what, and
     /// was it allowed" after the fact. A DENIED attempt is the interesting
@@ -1031,7 +1195,10 @@ mod tests {
     fn blank_scopes_are_treated_as_absent_not_as_a_distinct_value() {
         // "" arriving from JSON must not accidentally authorise anything, nor
         // be a scope of its own that only matches another "".
-        assert!(workspace_usable_by_scope(&ws("ephemeral", Some("   ")), None));
+        assert!(workspace_usable_by_scope(
+            &ws("ephemeral", Some("   ")),
+            None
+        ));
         assert!(!workspace_usable_by_scope(
             &ws("ephemeral", Some("  ")),
             Some("project-a")

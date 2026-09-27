@@ -105,26 +105,34 @@ pub static PROFILES: &[Profile] = &[
                       (Typst, no LaTeX); publication-grade LaTeX is an on-demand recipe.",
         recommended_kind: "persistent",
         exec_profile: "docs_lab",
-        toolchain: &["pandoc", "typst", "python3", "reportlab", "markdown", "poppler (vis_pdf)"],
+        toolchain: &["md2pdf", "pandoc", "typst", "python3", "reportlab", "markdown", "poppler (vis_pdf)"],
         guidance: "## How to make a document / PDF\n\n\
-            **Convert with pandoc** (Markdown/HTML/docx/rst in, many formats out):\n\
+            **Primary: `md2pdf`** (Markdown → PDF, no LaTeX, no extra engines):\n\
             ```bash\n\
-            pandoc scratch/in.md -o artifacts/out.pdf --pdf-engine=typst   # lean, no LaTeX\n\
-            pandoc scratch/in.md -o artifacts/out.docx                     # or html, epub, ...\n\
+            md2pdf in.md ../artifacts/out.pdf\n\
+            # or from stdin:\n\
+            cat in.md | md2pdf ../artifacts/out.pdf\n\
             ```\n\n\
-            **Typst markup directly** (fast, no LaTeX):\n\
+            **Convert other formats with pandoc** (HTML/docx/rst → HTML/docx/epub):\n\
             ```bash\n\
-            printf '= Title\\nHello.' > scratch/doc.typ\n\
-            typst compile scratch/doc.typ artifacts/doc.pdf\n\
+            pandoc in.md -o ../artifacts/out.docx    # or html, epub, ...\n\
+            # Note: pandoc 2.17 has no usable PDF engine baked — use md2pdf for PDFs.\n\
             ```\n\n\
-            **Programmatic PDF from Python:** `reportlab` (or `weasyprint` for HTML/CSS).\n\n\
-            **Need real LaTeX** (journals, heavy math)? It's too big to bake — use the\n\
-            ephemeral `texlive` recipe (`GET /recipes`): `pandoc ... --pdf-engine=xelatex`.\n\n\
+            **Typst markup directly** (fast, no LaTeX) — remember: text goes in quotes,\n\
+            use `justify` only if you want it, and set fonts explicitly:\n\
+            ```bash\n\
+            printf '#set text(font: \"DejaVu Sans\")\\n= Title\\nHello world.' > doc.typ\n\
+            typst compile doc.typ ../artifacts/doc.pdf\n\
+            ```\n\n\
+            **Programmatic PDF from Python:** `reportlab` (or `markdown` + reportlab for richer layout).\n\
+            Do NOT use `#markdown()` in typst unless you paste the content inside it.\n\n\
+            **Need real LaTeX** (journals, heavy math)? It's too big to bake — see\n\
+            `PENDING_FIXES.md`; without it, stick to md2pdf or typst.\n\n\
             **OCR:** if an OCR endpoint is wired into blazer-server, scanned/handwritten\n\
             inputs can be turned into clean text before you process them — ask for it\n\
             rather than reaching for brittle local OCR.\n\n\
             **See your result:** after producing a PDF, render its first page so vision can\n\
-            check it: `vis_pdf artifacts/out.pdf artifacts/preview` → `artifacts/preview-1.png`.",
+            check it: `vis_pdf ../artifacts/out.pdf ../artifacts/preview` → `../artifacts/preview-1.png`.",
     },
     Profile {
         id: "node",
@@ -255,6 +263,17 @@ mod tests {
     #[test]
     fn compile_profile_is_ephemeral_by_design() {
         assert_eq!(lookup("compile").unwrap().recommended_kind, "ephemeral");
+    }
+
+    #[test]
+    fn docs_guidance_uses_paths_relative_to_scratch() {
+        let guidance = lookup("docs").unwrap().guidance;
+        assert!(guidance.contains("md2pdf in.md ../artifacts/out.pdf"));
+        assert!(guidance.contains("cat in.md | md2pdf ../artifacts/out.pdf"));
+        assert!(guidance.contains("pandoc in.md -o ../artifacts/out.docx"));
+        assert!(guidance.contains("typst compile doc.typ ../artifacts/doc.pdf"));
+        assert!(guidance.contains("vis_pdf ../artifacts/out.pdf ../artifacts/preview"));
+        assert!(!guidance.contains("md2pdf scratch/in.md artifacts/out.pdf"));
     }
 
     #[test]

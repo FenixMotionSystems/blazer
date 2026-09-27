@@ -69,10 +69,9 @@ async fn write_atomic(path: &str, content: &str) -> anyhow::Result<()> {
 ///   `[Lines 1-100 of 847 total — use offset/limit to read other ranges]`
 /// so the model knows the file size and whether more content exists.
 pub async fn read_file(args: &Value) -> anyhow::Result<String> {
-    let path = args
-        .get("path")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow::anyhow!("Missing 'path' argument"))?;
+    let path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| {
+        anyhow::anyhow!("Missing 'path' argument. Usage: read_file(path, [offset], [limit])")
+    })?;
 
     let offset = args
         .get("offset")
@@ -141,10 +140,9 @@ pub async fn read_file(args: &Value) -> anyhow::Result<String> {
 
 /// Write content to a file
 pub async fn write_file(args: &Value) -> anyhow::Result<String> {
-    let path = args
-        .get("path")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow::anyhow!("Missing 'path' argument"))?;
+    let path = args.get("path").and_then(|v| v.as_str()).ok_or_else(|| {
+        anyhow::anyhow!("Missing 'path' argument. Usage: write_file(path, content)")
+    })?;
 
     let content = args
         .get("content")
@@ -185,7 +183,11 @@ pub async fn edit_file(args: &Value) -> anyhow::Result<String> {
     let path = args
         .get("path")
         .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow::anyhow!("Missing 'path' argument"))?;
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Missing 'path' argument. Usage: edit_file(path, old_string, new_string, [replace_all]) or edit_file(path, edits=[{{start_line, end_line, new_content}}, ...])"
+            )
+        })?;
 
     // Held for the whole read-modify-write cycle below, so a concurrent
     // edit_file on the same path (another session, another swarm member)

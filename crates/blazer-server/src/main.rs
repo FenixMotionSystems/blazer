@@ -26,16 +26,15 @@ use blazer_common::llm::{
     create_provider, ChatInput, ChatMessage as LlmChatMessage, ImageAttachment, StreamEvent,
 };
 use blazer_common::{
-    build_memory_prompt_with_options, build_system_prompt_with_options, ClientContext, ClientMessage,
-    ClientSurface, MemoryRoot, MemoryScope, PromptExecutionMode,
-    PromptProfile, PromptWorkload, ServerMessage, ToolType,
+    build_memory_prompt_with_options, build_system_prompt_with_options, ClientContext,
+    ClientMessage, ClientSurface, MemoryRoot, MemoryScope, PromptExecutionMode, PromptProfile,
+    PromptWorkload, ServerMessage, ToolType,
 };
 use blazer_core::lsp::hook::LspDiagnosticsHook;
 use blazer_core::{
-    load_protocol_session, load_protocol_sessions, run_git,
-    sanitize_session_preview, sanitize_session_title, session_has_locked_title, AgentBuilder,
-    AgentMessage, PermissionMode, SessionStore, WorkspaceChangeHook, Worktree, WorktreeManager,
-    WorktreeStatus,
+    load_protocol_session, load_protocol_sessions, run_git, sanitize_session_preview,
+    sanitize_session_title, session_has_locked_title, AgentBuilder, AgentMessage, PermissionMode,
+    SessionStore, WorkspaceChangeHook, Worktree, WorktreeManager, WorktreeStatus,
 };
 use futures::{SinkExt, StreamExt};
 use std::collections::HashSet;
@@ -82,36 +81,36 @@ use auth_handlers::{
 };
 use backend::BackendManager;
 use backend_handlers::{
-    add_provider_handler, backend_complete_handler, backend_handler, backend_title_handler, capabilities_handler, delete_exa_key_handler, delete_search_key_handler, diagnostics_handler, get_exa_key_handler, get_search_keys_handler, set_search_key_handler, set_search_tier_handler,
-    health_handler, provider_catalog_handler, provider_models_handler, refresh_models_handler,
-    remove_model_handler, remove_provider_handler, research_settings_get_handler,
-    research_settings_update_handler, select_backend_handler, set_exa_key_handler,
-    set_model_context_handler, set_model_output_tokens_handler, set_model_reasoning_effort_handler,
+    add_provider_handler, backend_complete_handler, backend_handler, backend_title_handler,
+    capabilities_handler, delete_exa_key_handler, delete_search_key_handler, diagnostics_handler,
+    get_exa_key_handler, get_search_keys_handler, health_handler, provider_catalog_handler,
+    provider_models_handler, refresh_models_handler, remove_model_handler, remove_provider_handler,
+    research_settings_get_handler, research_settings_update_handler, select_backend_handler,
+    set_exa_key_handler, set_model_context_handler, set_model_output_tokens_handler,
+    set_model_reasoning_effort_handler, set_search_key_handler, set_search_tier_handler,
     tool_schema_handler, tools_handler, update_backend_handler, update_backend_routes_handler,
     valid_efforts_handler,
 };
 use blazer_mcp::McpDetectionHook;
 use config::Config;
 use file_handlers::{
-    download_artifact_handler, download_file_handler, list_artifacts_handler,
-    asset_references_handler, delete_asset_handler, list_assets_handler, list_files_handler,
-    list_project_assets_handler,
-    publish_artifact_handler, upload_files_handler,
+    asset_references_handler, delete_asset_handler, download_artifact_handler,
+    download_file_handler, list_artifacts_handler, list_assets_handler, list_files_handler,
+    list_project_assets_handler, publish_artifact_handler, upload_files_handler,
 };
 use files::{
-    attachment_context_note, current_workspace_id, ensure_session_workspace, global_memory_dir, list_session_files, load_session_file,
-    platform_memory_dir, repo_worktree_dir, save_base64_uploads,
-    session_workspace_dir, workspace_memory_dir, workspace_sessions_dir,
+    attachment_context_note, current_workspace_id, ensure_session_workspace, global_memory_dir,
+    list_session_files, load_session_file, platform_memory_dir, repo_worktree_dir,
+    save_base64_uploads, session_workspace_dir, workspace_memory_dir, workspace_sessions_dir,
 };
 use host_capabilities::{
     build_builder_system_prompt, build_host_capabilities_manifest,
     build_host_capabilities_prompt_hint,
 };
 use mcp_handlers::{
-    mcp_config_path_handler,
-    mcp_config_remove_handler, mcp_config_upsert_handler, mcp_connect_handler,
-    mcp_disconnect_handler, mcp_overview_handler, mcp_prompts_handler, mcp_registry_handler,
-    mcp_reload_handler, mcp_resources_handler, mcp_restart_handler,
+    mcp_config_path_handler, mcp_config_remove_handler, mcp_config_upsert_handler,
+    mcp_connect_handler, mcp_disconnect_handler, mcp_overview_handler, mcp_prompts_handler,
+    mcp_registry_handler, mcp_reload_handler, mcp_resources_handler, mcp_restart_handler,
 };
 use ocr_handlers::{
     fim_handler, glmocr_parse, ocr_handler, remote_tool_execute_handler, stage_pdf_for_glmocr,
@@ -708,7 +707,11 @@ pub(crate) async fn generate_title(
     .ok()?;
     let candidate = raw.lines().next().unwrap_or("").trim().to_string();
     if looks_like_title(&candidate) {
-        sanitize_session_title(&candidate).map(|title| GeneratedTitle { title, provider_id, model })
+        sanitize_session_title(&candidate).map(|title| GeneratedTitle {
+            title,
+            provider_id,
+            model,
+        })
     } else {
         None
     }
@@ -1205,10 +1208,7 @@ async fn main() -> Result<()> {
         )
         .route("/api/backend/valid-efforts", get(valid_efforts_handler))
         .route("/api/providers/{id}/models", get(provider_models_handler))
-        .route(
-            "/api/tools/search-keys",
-            get(get_search_keys_handler),
-        )
+        .route("/api/tools/search-keys", get(get_search_keys_handler))
         .route(
             "/api/tools/search-key/{provider}",
             axum::routing::put(set_search_key_handler).delete(delete_search_key_handler),
@@ -1225,10 +1225,7 @@ async fn main() -> Result<()> {
         )
         .route("/api/backend/complete", post(backend_complete_handler))
         .route("/api/backend/title", post(backend_title_handler))
-        .route(
-            "/api/auth/chatgpt/start",
-            post(chatgpt_auth::start_handler),
-        )
+        .route("/api/auth/chatgpt/start", post(chatgpt_auth::start_handler))
         .route(
             "/api/auth/chatgpt/status",
             get(chatgpt_auth::status_handler),
@@ -1311,7 +1308,10 @@ async fn main() -> Result<()> {
         .route("/api/assets", get(list_assets_handler))
         // Fixed segments before the variable so a project literally named
         // "file" cannot shadow the per-file routes.
-        .route("/api/assets/project/{slug}", get(list_project_assets_handler))
+        .route(
+            "/api/assets/project/{slug}",
+            get(list_project_assets_handler),
+        )
         .route(
             "/api/assets/file/{file_id}/references",
             get(asset_references_handler),
@@ -1342,10 +1342,13 @@ async fn main() -> Result<()> {
             get(list_github_branches_handler),
         )
         // Coder
-                .route("/api/coder/jobs", get(list_coder_jobs_handler))
-                .route("/api/coder/jobs/{id}", get(get_coder_job_handler))
-                .route("/api/coder/jobs/{id}", delete(delete_coder_job_handler))
-                .route("/api/coder/jobs/{id}/cancel", post(cancel_coder_job_handler))
+        .route("/api/coder/jobs", get(list_coder_jobs_handler))
+        .route("/api/coder/jobs/{id}", get(get_coder_job_handler))
+        .route("/api/coder/jobs/{id}", delete(delete_coder_job_handler))
+        .route(
+            "/api/coder/jobs/{id}/cancel",
+            post(cancel_coder_job_handler),
+        )
         // Account management (protected: only an authenticated admin can manage keys).
         .route("/api/auth/me", get(auth_me_handler))
         .route("/api/auth/refresh", post(auth_refresh_handler))
@@ -1751,9 +1754,9 @@ async fn handle_client_message(
         }
 
         ClientMessage::Ping => {
-            let _ = tx.send(WsMessage::Text(serde_json::to_string(
-                &ServerMessage::Pong,
-            )?.into()));
+            let _ = tx.send(WsMessage::Text(
+                serde_json::to_string(&ServerMessage::Pong)?.into(),
+            ));
         }
 
         ClientMessage::StopGeneration => {
@@ -1763,19 +1766,20 @@ async fn handle_client_message(
         ClientMessage::ListSessions { surface } => {
             let sessions =
                 load_protocol_sessions_for_surface_with_index_workspace(&state.config, surface)?;
-            let _ = tx.send(WsMessage::Text(serde_json::to_string(
-                &ServerMessage::SessionList { sessions },
-            )?.into()));
+            let _ = tx.send(WsMessage::Text(
+                serde_json::to_string(&ServerMessage::SessionList { sessions })?.into(),
+            ));
         }
 
         ClientMessage::LoadSession { id, surface } => {
             if !blazer_core::is_safe_session_id(&id) {
-                let _ = tx.send(WsMessage::Text(serde_json::to_string(
-                    &ServerMessage::Error {
+                let _ = tx.send(WsMessage::Text(
+                    serde_json::to_string(&ServerMessage::Error {
                         message: format!("Invalid session id '{}'", id),
                         session_id: String::new(),
-                    },
-                )?.into()));
+                    })?
+                    .into(),
+                ));
                 return Ok(());
             }
             // Opening a session is how a client says "I am watching this one".
@@ -1795,17 +1799,19 @@ async fn handle_client_message(
                 &id,
             )? {
                 Some((session, messages)) => {
-                    let _ = tx.send(WsMessage::Text(serde_json::to_string(
-                        &ServerMessage::SessionLoaded { session, messages },
-                    )?.into()));
+                    let _ = tx.send(WsMessage::Text(
+                        serde_json::to_string(&ServerMessage::SessionLoaded { session, messages })?
+                            .into(),
+                    ));
                 }
                 None => {
-                    let _ = tx.send(WsMessage::Text(serde_json::to_string(
-                        &ServerMessage::Error {
+                    let _ = tx.send(WsMessage::Text(
+                        serde_json::to_string(&ServerMessage::Error {
                             message: format!("Session '{}' not found", id),
                             session_id: String::new(),
-                        },
-                    )?.into()));
+                        })?
+                        .into(),
+                    ));
                 }
             }
         }
@@ -1847,9 +1853,9 @@ async fn handle_client_message(
             if let Some((session, _messages)) =
                 load_protocol_session_with_index_workspace(&dir, &session_id)?
             {
-                let _ = tx.send(WsMessage::Text(serde_json::to_string(
-                    &ServerMessage::SessionCreated { session },
-                )?.into()));
+                let _ = tx.send(WsMessage::Text(
+                    serde_json::to_string(&ServerMessage::SessionCreated { session })?.into(),
+                ));
             }
         }
 
@@ -1861,23 +1867,25 @@ async fn handle_client_message(
             ephemeral,
         } => {
             if !blazer_core::is_safe_session_id(&id) {
-                let _ = tx.send(WsMessage::Text(serde_json::to_string(
-                    &ServerMessage::Error {
+                let _ = tx.send(WsMessage::Text(
+                    serde_json::to_string(&ServerMessage::Error {
                         message: format!("Invalid session id '{}'", id),
                         session_id: String::new(),
-                    },
-                )?.into()));
+                    })?
+                    .into(),
+                ));
                 return Ok(());
             }
             let dir = sessions_dir_for_surface(&state.config, surface);
             let path = blazer_core::session_file_path(&dir, &id);
             if !path.exists() {
-                let _ = tx.send(WsMessage::Text(serde_json::to_string(
-                    &ServerMessage::Error {
+                let _ = tx.send(WsMessage::Text(
+                    serde_json::to_string(&ServerMessage::Error {
                         message: format!("Session '{}' not found", id),
                         session_id: String::new(),
-                    },
-                )?.into()));
+                    })?
+                    .into(),
+                ));
                 return Ok(());
             }
 
@@ -1916,20 +1924,21 @@ async fn handle_client_message(
             }
 
             if let Some((session, _)) = load_protocol_session_with_index_workspace(&dir, &id)? {
-                let _ = tx.send(WsMessage::Text(serde_json::to_string(
-                    &ServerMessage::SessionUpdated { session },
-                )?.into()));
+                let _ = tx.send(WsMessage::Text(
+                    serde_json::to_string(&ServerMessage::SessionUpdated { session })?.into(),
+                ));
             }
         }
 
         ClientMessage::DeleteSession { id, surface } => {
             if !blazer_core::is_safe_session_id(&id) {
-                let _ = tx.send(WsMessage::Text(serde_json::to_string(
-                    &ServerMessage::Error {
+                let _ = tx.send(WsMessage::Text(
+                    serde_json::to_string(&ServerMessage::Error {
                         message: format!("Invalid session id '{}'", id),
                         session_id: String::new(),
-                    },
-                )?.into()));
+                    })?
+                    .into(),
+                ));
                 return Ok(());
             }
             // Stop any in-flight generation for this session FIRST — otherwise
@@ -1945,29 +1954,35 @@ async fn handle_client_message(
             }
             let _ = blazer_core::remove_from_session_index_in_dir(&dir, &id);
             let _ = blazer_core::cleanup_tool_output_session(&id);
-            let _ = tx.send(WsMessage::Text(serde_json::to_string(
-                &ServerMessage::SessionDeleted { id },
-            )?.into()));
+            let _ = tx.send(WsMessage::Text(
+                serde_json::to_string(&ServerMessage::SessionDeleted { id })?.into(),
+            ));
         }
 
-        ClientMessage::MoveSessionToProject { id, project_slug, surface } => {
+        ClientMessage::MoveSessionToProject {
+            id,
+            project_slug,
+            surface,
+        } => {
             if !blazer_core::is_safe_session_id(&id) {
-                let _ = tx.send(WsMessage::Text(serde_json::to_string(
-                    &ServerMessage::Error {
+                let _ = tx.send(WsMessage::Text(
+                    serde_json::to_string(&ServerMessage::Error {
                         message: format!("Invalid session id '{}'", id),
                         session_id: String::new(),
-                    },
-                )?.into()));
+                    })?
+                    .into(),
+                ));
                 return Ok(());
             }
             if let Some(ref slug) = project_slug {
                 if !crate::sync::is_safe_slug(slug) {
-                    let _ = tx.send(WsMessage::Text(serde_json::to_string(
-                        &ServerMessage::Error {
+                    let _ = tx.send(WsMessage::Text(
+                        serde_json::to_string(&ServerMessage::Error {
                             message: format!("Invalid project slug '{}'", slug),
                             session_id: id.clone(),
-                        },
-                    )?.into()));
+                        })?
+                        .into(),
+                    ));
                     return Ok(());
                 }
             }
@@ -1984,12 +1999,10 @@ async fn handle_client_message(
                 None,
                 None,
             );
-            let _ = tx.send(WsMessage::Text(serde_json::to_string(
-                &ServerMessage::SessionMovedToProject {
-                    id,
-                    project_slug,
-                },
-            )?.into()));
+            let _ = tx.send(WsMessage::Text(
+                serde_json::to_string(&ServerMessage::SessionMovedToProject { id, project_slug })?
+                    .into(),
+            ));
         }
 
         ClientMessage::InjectUserMessage {
@@ -2032,27 +2045,30 @@ async fn handle_client_message(
                 }
                 if let Err(e) = handle.injection_tx.send(injected_content) {
                     warn!("Failed to send injection: {}", e);
-                    let _ = tx.send(WsMessage::Text(serde_json::to_string(
-                        &ServerMessage::Error {
+                    let _ = tx.send(WsMessage::Text(
+                        serde_json::to_string(&ServerMessage::Error {
                             message: "Agent session ended or channel closed".into(),
                             session_id: String::new(),
-                        },
-                    )?.into()));
+                        })?
+                        .into(),
+                    ));
                 } else {
-                    let _ = tx.send(WsMessage::Text(serde_json::to_string(
-                        &ServerMessage::UserMessageInjected {
+                    let _ = tx.send(WsMessage::Text(
+                        serde_json::to_string(&ServerMessage::UserMessageInjected {
                             session_id,
                             content,
-                        },
-                    )?.into()));
+                        })?
+                        .into(),
+                    ));
                 }
             } else {
-                let _ = tx.send(WsMessage::Text(serde_json::to_string(
-                    &ServerMessage::Error {
+                let _ = tx.send(WsMessage::Text(
+                    serde_json::to_string(&ServerMessage::Error {
                         message: "No active agent found for this session".into(),
                         session_id: String::new(),
-                    },
-                )?.into()));
+                    })?
+                    .into(),
+                ));
             }
         }
 
@@ -2074,12 +2090,13 @@ async fn handle_client_message(
             up_to,
         } => {
             if !blazer_core::is_safe_session_id(&session_id) {
-                let _ = tx.send(WsMessage::Text(serde_json::to_string(
-                    &ServerMessage::Error {
+                let _ = tx.send(WsMessage::Text(
+                    serde_json::to_string(&ServerMessage::Error {
                         message: format!("Invalid session id '{}'", session_id),
                         session_id: String::new(),
-                    },
-                )?.into()));
+                    })?
+                    .into(),
+                ));
                 return Ok(());
             }
             // Use the canonical sessions dir for this surface. Workspace for
@@ -2093,12 +2110,13 @@ async fn handle_client_message(
             };
 
             if let Err(msg) = revert_result {
-                let _ = tx.send(WsMessage::Text(serde_json::to_string(
-                    &ServerMessage::Error {
+                let _ = tx.send(WsMessage::Text(
+                    serde_json::to_string(&ServerMessage::Error {
                         message: format!("Revert falló: {}", msg),
                         session_id: session_id.clone(),
-                    },
-                )?.into()));
+                    })?
+                    .into(),
+                ));
             } else {
                 if let Ok(mut store) = SessionStore::new_in_dir(&dir, &session_id) {
                     let _ = store.truncate_user_assistant(up_to);
@@ -2109,9 +2127,10 @@ async fn handle_client_message(
                 if let Ok(Some((session, messages))) =
                     load_protocol_session_with_index_workspace(&dir, &session_id)
                 {
-                    let _ = tx.send(WsMessage::Text(serde_json::to_string(
-                        &ServerMessage::SessionLoaded { session, messages },
-                    )?.into()));
+                    let _ = tx.send(WsMessage::Text(
+                        serde_json::to_string(&ServerMessage::SessionLoaded { session, messages })?
+                            .into(),
+                    ));
                 }
             }
         }
@@ -2218,13 +2237,14 @@ async fn handle_client_message(
 
         ClientMessage::GitHubConnect => match github::initiate_device_flow().await {
             Ok(res) => {
-                let _ = tx.send(WsMessage::Text(serde_json::to_string(
-                    &ServerMessage::GithubDeviceCode {
+                let _ = tx.send(WsMessage::Text(
+                    serde_json::to_string(&ServerMessage::GithubDeviceCode {
                         user_code: res.user_code,
                         verification_uri: res.verification_uri,
                         expires_in: res.expires_in,
-                    },
-                )?.into()));
+                    })?
+                    .into(),
+                ));
 
                 let state_c = Arc::clone(state);
                 let tx_c = tx.clone();
@@ -2245,7 +2265,8 @@ async fn handle_client_message(
                                         serde_json::to_string(&ServerMessage::GithubAuthed {
                                             login: user.login,
                                         })
-                                        .unwrap().into(),
+                                        .unwrap()
+                                        .into(),
                                     ));
                                 }
                             }
@@ -2256,27 +2277,29 @@ async fn handle_client_message(
                                 serde_json::to_string(&ServerMessage::GithubAuthFailed {
                                     reason: e.to_string(),
                                 })
-                                .unwrap_or_default().into(),
+                                .unwrap_or_default()
+                                .into(),
                             ));
                         }
                     }
                 });
             }
             Err(e) => {
-                let _ = tx.send(WsMessage::Text(serde_json::to_string(
-                    &ServerMessage::Error {
+                let _ = tx.send(WsMessage::Text(
+                    serde_json::to_string(&ServerMessage::Error {
                         message: e.to_string(),
                         session_id: String::new(),
-                    },
-                )?.into()));
+                    })?
+                    .into(),
+                ));
             }
         },
 
         ClientMessage::GitHubDisconnect { login } => {
             let _ = state.github.write().await.remove_account(&login);
-            let _ = tx.send(WsMessage::Text(serde_json::to_string(
-                &ServerMessage::GithubLogout { login },
-            )?.into()));
+            let _ = tx.send(WsMessage::Text(
+                serde_json::to_string(&ServerMessage::GithubLogout { login })?.into(),
+            ));
         }
 
         ClientMessage::GitHubListRepos { login } => {
@@ -2284,17 +2307,19 @@ async fn handle_client_message(
             if let Some(creds) = github.accounts.get(&login) {
                 match github::fetch_user_repos(&creds.access_token).await {
                     Ok(repos) => {
-                        let _ = tx.send(WsMessage::Text(serde_json::to_string(
-                            &ServerMessage::RepoList { login, repos },
-                        )?.into()));
+                        let _ = tx.send(WsMessage::Text(
+                            serde_json::to_string(&ServerMessage::RepoList { login, repos })?
+                                .into(),
+                        ));
                     }
                     Err(e) => {
-                        let _ = tx.send(WsMessage::Text(serde_json::to_string(
-                            &ServerMessage::Error {
+                        let _ = tx.send(WsMessage::Text(
+                            serde_json::to_string(&ServerMessage::Error {
                                 message: e.to_string(),
                                 session_id: String::new(),
-                            },
-                        )?.into()));
+                            })?
+                            .into(),
+                        ));
                     }
                 }
             }
@@ -2311,12 +2336,13 @@ async fn handle_client_message(
             ..
         } => {
             if !blazer_core::is_safe_session_id(&session_id) {
-                let _ = tx.send(WsMessage::Text(serde_json::to_string(
-                    &ServerMessage::Error {
+                let _ = tx.send(WsMessage::Text(
+                    serde_json::to_string(&ServerMessage::Error {
                         message: format!("Invalid session id '{}'", session_id),
                         session_id: String::new(),
-                    },
-                )?.into()));
+                    })?
+                    .into(),
+                ));
                 return Ok(());
             }
 
@@ -2334,12 +2360,13 @@ async fn handle_client_message(
             drop(github);
 
             let Some(token) = token else {
-                let _ = tx.send(WsMessage::Text(serde_json::to_string(
-                    &ServerMessage::Error {
+                let _ = tx.send(WsMessage::Text(
+                    serde_json::to_string(&ServerMessage::Error {
                         message: "No GitHub account connected. Connect GitHub first.".into(),
                         session_id: session_id.clone(),
-                    },
-                )?.into()));
+                    })?
+                    .into(),
+                ));
                 return Ok(());
             };
 
@@ -2349,9 +2376,14 @@ async fn handle_client_message(
             if !attachment_ids.is_empty() {
                 let worktrees_root = PathBuf::from(&state.config.storage.worktrees_dir);
                 for attachment_id in &attachment_ids {
-                    if let Ok(record) =
-                        files::load_session_file(&worktrees_root, &session_id,
-                            crate::runner::project_scope_for_session(&state.config, &session_id).as_deref(), attachment_id).await
+                    if let Ok(record) = files::load_session_file(
+                        &worktrees_root,
+                        &session_id,
+                        crate::runner::project_scope_for_session(&state.config, &session_id)
+                            .as_deref(),
+                        attachment_id,
+                    )
+                    .await
                     {
                         if let Ok(bytes) = std::fs::read(&record.absolute_path) {
                             let converted = doc_convert::convert(&bytes, &record.original_name);
@@ -2416,7 +2448,11 @@ async fn handle_client_message(
             // → the job failed with HTTP 401 "Missing API key" even though
             // chat through the same provider worked. (live repro 2026-07-09)
             let provider_override = if let Some(pid) = provider_id.as_deref() {
-                match state.backend.provider_handle_for(pid, model.as_deref()).await {
+                match state
+                    .backend
+                    .provider_handle_for(pid, model.as_deref())
+                    .await
+                {
                     Ok(handle) => Some(handle.config.to_provider_config_for(pid)),
                     Err(e) => {
                         warn!("coder provider '{pid}' unresolved ({e}); using server default");
@@ -2450,13 +2486,14 @@ async fn handle_client_message(
                         .map(|j| j.agent_branch.clone())
                         .unwrap_or_default();
 
-                    let _ = tx.send(WsMessage::Text(serde_json::to_string(
-                        &ServerMessage::CoderJobStarted {
+                    let _ = tx.send(WsMessage::Text(
+                        serde_json::to_string(&ServerMessage::CoderJobStarted {
                             session_id: session_id.clone(),
                             job_id: job_id.clone(),
                             branch: agent_branch.clone(),
-                        },
-                    )?.into()));
+                        })?
+                        .into(),
+                    ));
 
                     // Spawn forwarding task: relay progress messages to the WS client
                     let tx_fwd = tx.clone();
@@ -2474,7 +2511,8 @@ async fn handle_client_message(
                                             step: String::new(),
                                             message,
                                         })
-                                        .unwrap_or_default().into(),
+                                        .unwrap_or_default()
+                                        .into(),
                                     ));
                                 }
                                 Err(tokio::sync::broadcast::error::RecvError::Closed) => {
@@ -2497,7 +2535,8 @@ async fn handle_client_message(
                                                         branch: agent_branch,
                                                     },
                                                 )
-                                                .unwrap_or_default().into(),
+                                                .unwrap_or_default()
+                                                .into(),
                                             ));
                                         }
                                         Some(coder::CoderJobStatus::Error { message }) => {
@@ -2509,7 +2548,8 @@ async fn handle_client_message(
                                                         message,
                                                     },
                                                 )
-                                                .unwrap_or_default().into(),
+                                                .unwrap_or_default()
+                                                .into(),
                                             ));
                                         }
                                         Some(coder::CoderJobStatus::Cancelled) => {
@@ -2526,7 +2566,8 @@ async fn handle_client_message(
                                                         branch: agent_branch,
                                                     },
                                                 )
-                                                .unwrap_or_default().into(),
+                                                .unwrap_or_default()
+                                                .into(),
                                             ));
                                         }
                                         _ => {}
@@ -2542,12 +2583,13 @@ async fn handle_client_message(
                     });
                 }
                 Err(e) => {
-                    let _ = tx.send(WsMessage::Text(serde_json::to_string(
-                        &ServerMessage::Error {
+                    let _ = tx.send(WsMessage::Text(
+                        serde_json::to_string(&ServerMessage::Error {
                             message: e.to_string(),
                             session_id: String::new(),
-                        },
-                    )?.into()));
+                        })?
+                        .into(),
+                    ));
                 }
             }
         }
@@ -2682,14 +2724,11 @@ async fn handle_client_message(
                         Some((p, rest)) if !rest.is_empty() => (p, Some(rest)),
                         _ => (rec_model.as_str(), None),
                     };
-                    let resolved = match state
-                        .backend
-                        .provider_handle_for(pid, model_override)
-                        .await
-                    {
-                        Ok(h) => Ok(h),
-                        Err(_) => state.backend.provider_handle_for_model(rec_model).await,
-                    };
+                    let resolved =
+                        match state.backend.provider_handle_for(pid, model_override).await {
+                            Ok(h) => Ok(h),
+                            Err(_) => state.backend.provider_handle_for_model(rec_model).await,
+                        };
                     match resolved {
                         Ok(h) => h,
                         Err(e) => {
@@ -2756,9 +2795,10 @@ async fn handle_client_message(
                     load_protocol_session_with_index_workspace(&session_store_dir, &generated)?
                 {
                     if !session.ephemeral {
-                        let _ = tx.send(WsMessage::Text(serde_json::to_string(
-                            &ServerMessage::SessionCreated { session },
-                        )?.into()));
+                        let _ = tx.send(WsMessage::Text(
+                            serde_json::to_string(&ServerMessage::SessionCreated { session })?
+                                .into(),
+                        ));
                     }
                 }
                 agent_session_id = Some(generated);
@@ -2788,13 +2828,15 @@ async fn handle_client_message(
                         tracing::info!(target: "blazer::research", run_id = %run_id, "resuming the session's live research run");
                         Some(run_id)
                     }
-                    None => match research::create_run(&session_store_dir, &session_id) {
-                        Ok(run_id) => Some(run_id),
-                        Err(error) => {
-                            tracing::warn!("research run dir creation failed ({}); continuing without run dir", error);
-                            None
+                    None => {
+                        match research::create_run(&session_store_dir, &session_id) {
+                            Ok(run_id) => Some(run_id),
+                            Err(error) => {
+                                tracing::warn!("research run dir creation failed ({}); continuing without run dir", error);
+                                None
+                            }
                         }
-                    },
+                    }
                 }
             } else {
                 None
@@ -2877,9 +2919,14 @@ async fn handle_client_message(
             for attachment_id in attachment_ids {
                 let mut promoted_to_native_vision = false;
                 if agent_has_native_vision_early {
-                    if let Ok(record) =
-                        load_session_file(&worktrees_root, &session_id,
-                            crate::runner::project_scope_for_session(&state.config, &session_id).as_deref(), &attachment_id).await
+                    if let Ok(record) = load_session_file(
+                        &worktrees_root,
+                        &session_id,
+                        crate::runner::project_scope_for_session(&state.config, &session_id)
+                            .as_deref(),
+                        &attachment_id,
+                    )
+                    .await
                     {
                         if record.kind == "image" {
                             native_vision_images.push(blazer_common::llm::ImageAttachment {
@@ -2895,8 +2942,13 @@ async fn handle_client_message(
                 }
             }
             if !attachments.is_empty() {
-                let upload_res =
-                    save_base64_uploads(&worktrees_root, &session_id, crate::runner::project_scope_for_session(&state.config, &session_id).as_deref(), attachments).await?;
+                let upload_res = save_base64_uploads(
+                    &worktrees_root,
+                    &session_id,
+                    crate::runner::project_scope_for_session(&state.config, &session_id).as_deref(),
+                    attachments,
+                )
+                .await?;
                 for att in upload_res.files {
                     if agent_has_native_vision_early && att.kind == "image" {
                         // Embed directly in the LLM message; skip the attachment_context_note path.
@@ -2930,7 +2982,12 @@ async fn handle_client_message(
             let session_workspace_root =
                 crate::files::session_workspace_dir(&worktrees_root, &session_id);
             // Ensure workspace subdirectories (attachments, artifacts, scratch, logs) exist
-            let _ = crate::files::ensure_session_workspace(&worktrees_root, &session_id, crate::runner::project_scope_for_session(&state.config, &session_id).as_deref()).await;
+            let _ = crate::files::ensure_session_workspace(
+                &worktrees_root,
+                &session_id,
+                crate::runner::project_scope_for_session(&state.config, &session_id).as_deref(),
+            )
+            .await;
             let restrict_web_chat = matches!(resolved_surface, ClientSurface::Web)
                 && matches!(resolved_workload, PromptWorkload::Chat);
             let prompt_workspace_root = if restrict_web_chat {
@@ -2981,9 +3038,13 @@ async fn handle_client_message(
 
             // Web chat: ensure an isolated runner workspace for this session (if a
             // runner is configured) so workspace_exec runs in the sidecar's jail.
+            // Profile hint: if the (first) user message looks like document/PDF
+            // work, create or re-profile the workspace as `docs` so md2pdf and
+            // the docs guidance are available from the start.
             let runner_workspace = if restrict_web_chat {
                 let bindings_dir = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
-                runner::ensure_workspace_for_session(&session_id, &bindings_dir).await
+                let profile_hint = runner::profile_hint_for_message(&content);
+                runner::ensure_workspace_for_session(&session_id, &bindings_dir, profile_hint).await
             } else {
                 None
             };
@@ -3002,9 +3063,13 @@ async fn handle_client_message(
             // workspace is active (the model needs it to call workspace_put_attachment).
             let attachments_catalog = if runner_workspace.is_some() {
                 let worktrees_dir = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
-                let atts = list_session_files(&worktrees_dir, &session_id, crate::runner::project_scope_for_session(&state.config, &session_id).as_deref())
-                    .await
-                    .unwrap_or_default();
+                let atts = list_session_files(
+                    &worktrees_dir,
+                    &session_id,
+                    crate::runner::project_scope_for_session(&state.config, &session_id).as_deref(),
+                )
+                .await
+                .unwrap_or_default();
                 let catalog: Vec<serde_json::Value> = atts
                     .iter()
                     .map(|r| {
@@ -3105,7 +3170,7 @@ async fn handle_client_message(
                         .config
                         .max_output_tokens_for_active_model()
                         .unwrap_or(blazer_common::llm::DEFAULT_MAX_OUTPUT_TOKENS)
-                        as usize
+                        as usize,
                 )
                 .session_store_dir(session_store_dir.clone())
                 .workspace_root(crate::files::workspace_root_dir(&worktrees_root))
@@ -3114,7 +3179,12 @@ async fn handle_client_message(
                 .system_prompt(system_prompt)
                 .session_id(session_id.clone())
                 .with_ask_user_tool_enabled(true)
-                .search_keys(state.backend.resolve_search_keys(&state.config.tools, &*state.search_tiers.read().await))
+                .search_keys(
+                    state.backend.resolve_search_keys(
+                        &state.config.tools,
+                        &*state.search_tiers.read().await,
+                    ),
+                )
                 .injection_receiver(injection_rx)
                 .injection_sender(injection_tx.clone())
                 .host_message_receiver(host_rx)
@@ -3141,8 +3211,8 @@ async fn handle_client_message(
                     // Settings are live-editable from the Deep Research tab.
                     let research_cfg = state.research_config.read().await.clone();
                     let settings = research::ResearchSettings::from_research(&research_cfg);
-                    let definition = blazer_core::builtin_agent_definition("research")
-                        .map(|mut definition| {
+                    let definition =
+                        blazer_core::builtin_agent_definition("research").map(|mut definition| {
                             definition.system_prompt = definition
                                 .system_prompt
                                 .replace("{max_tool_calls}", &settings.max_tool_calls.to_string());
@@ -3231,8 +3301,8 @@ async fn handle_client_message(
             });
             // Independent of skills_enabled (and NOT forced off in builder
             // mode): this only gates the read-only Claude Code source.
-            builder = builder
-                .claude_code_skills_enabled(state.config.agent.claude_code_skills_enabled);
+            builder =
+                builder.claude_code_skills_enabled(state.config.agent.claude_code_skills_enabled);
 
             if let Some(workspace_dir) = workspace_dir {
                 let lsp_hook_dir = workspace_dir.clone();
@@ -3250,7 +3320,8 @@ async fn handle_client_message(
                 builder = builder.with_hook(Arc::new(McpDetectionHook::new(mgr)));
             }
 
-            let resolved_context_window = active_backend.config.context_size_for_active_model() as usize;
+            let resolved_context_window =
+                active_backend.config.context_size_for_active_model() as usize;
             let requested_key = (
                 active_backend.id.clone(),
                 active_backend.config.model_name.clone().unwrap_or_default(),
@@ -3258,7 +3329,11 @@ async fn handle_client_message(
             );
             if let Some(existing) = state.session_manager.get(&session_id).await {
                 if blazer_core::session_manager::should_rebuild_agent(
-                    (&existing.built_with.0, &existing.built_with.1, existing.built_with.2),
+                    (
+                        &existing.built_with.0,
+                        &existing.built_with.1,
+                        existing.built_with.2,
+                    ),
                     (&requested_key.0, &requested_key.1, requested_key.2),
                 ) {
                     existing.cancel.cancel();
@@ -3432,17 +3507,12 @@ async fn handle_client_message(
                                 research_events = tracker.on_tool_request(tool_id, tool_name, args)
                             }
                             AgentMessage::ToolCompleted { tool_id, result } => {
-                                research_events =
-                                    tracker.on_tool_completed(tool_id, &result.output)
+                                research_events = tracker.on_tool_completed(tool_id, &result.output)
                             }
                             AgentMessage::ResponseChunk(content) => tracker.on_chunk(content),
-                            AgentMessage::ResponseComplete { .. } => {
-                                tracker.on_response_complete()
-                            }
+                            AgentMessage::ResponseComplete { .. } => tracker.on_response_complete(),
                             AgentMessage::AskUserQuestion {
-                                question,
-                                options,
-                                ..
+                                question, options, ..
                             } => {
                                 // The ask carries no tool id, so the tracker
                                 // names the call it is blocking on: only
@@ -3793,7 +3863,8 @@ async fn handle_client_message(
                                         serde_json::to_string(&ServerMessage::SessionUpdated {
                                             session,
                                         })
-                                        .unwrap_or_default().into(),
+                                        .unwrap_or_default()
+                                        .into(),
                                     ));
                                 }
                             });

@@ -957,12 +957,12 @@ pub fn build_host_capabilities_manifest(
                     "Read a file:    workspace_exec command=\"cat repo/<name>/README.md\"",
                     "Search code:    workspace_exec command=\"rg -n <pattern> repo/<name>\"",
                     "List/tree:      workspace_exec command=\"ls repo\"  or  \"tree -L 2 repo/<name>\"",
-                    "Make a PDF:     workspace_exec command=\"typst compile scratch/d.typ artifacts/d.pdf\" profile=\"docs_lab\"",
+                    "Make a PDF:     workspace_exec command=\"md2pdf in.md ../artifacts/out.pdf\" cwd=\"scratch\" profile=\"docs_lab\"",
                     "Show a result:  render visual/binary output to a PNG in artifacts/ (vis_pdf, matplotlib savefig) so vision can see it."
                 ],
                 "profiles": [
                     {"id": "repo_analysis", "for": "clone & investigate code", "tools": "git, rg, fd, bat, tree, cloc, jq"},
-                    {"id": "docs", "for": "documents & PDF (no LaTeX)", "tools": "pandoc, typst, reportlab, vis_pdf", "exec_profile": "docs_lab"},
+                    {"id": "docs", "for": "documents & PDF (no LaTeX)", "tools": "md2pdf, pandoc, typst, reportlab, vis_pdf", "exec_profile": "docs_lab"},
                     {"id": "node", "for": "JS/TS", "tools": "bun, node, npm"},
                     {"id": "python", "for": "Python + fast installs", "tools": "python3, uv, pip", "exec_profile": "python_lab"},
                     {"id": "data", "for": "data & charts", "tools": "pandas, duckdb, matplotlib", "exec_profile": "python_lab"},

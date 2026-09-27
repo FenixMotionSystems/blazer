@@ -120,6 +120,10 @@ fn build_app(state: workspace::Store, token: Option<String>) -> Router {
             axum::routing::post(api::persist_workspace),
         )
         .route(
+            "/workspace/{id}/profile",
+            axum::routing::post(api::set_workspace_profile),
+        )
+        .route(
             "/workspace/{id}/put-file",
             axum::routing::post(api::put_file),
         )

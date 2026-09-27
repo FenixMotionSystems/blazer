@@ -23,6 +23,16 @@ use blazer_common::sandbox::{
 
 const MAX_TIMEOUT_MS: u64 = 900_000;
 
+/// Parse a trailing `EXIT=<n>` line from stdout (as printed by a wrapped
+/// `echo EXIT=$?`). Returns `Some(n)` only when the LAST non-empty line matches
+/// exactly, so random content containing "EXIT=" mid-stream is ignored.
+fn parse_exit_from_stdout(stdout: &str) -> Option<i32> {
+    let last = stdout.lines().rev().find(|l| !l.trim().is_empty())?;
+    let trimmed = last.trim();
+    let rest = trimmed.strip_prefix("EXIT=")?;
+    rest.trim().parse::<i32>().ok()
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct WorkspaceExecRecord {
@@ -217,7 +227,14 @@ pub(crate) async fn execute_via_runner(
 
     let stdout = payload.get("stdout").and_then(|v| v.as_str()).unwrap_or("");
     let stderr = payload.get("stderr").and_then(|v| v.as_str()).unwrap_or("");
-    let exit_code = payload.get("exit_code").and_then(|v| v.as_i64());
+    let mut exit_code = payload.get("exit_code").and_then(|v| v.as_i64());
+    // Honest exit: if the command wrapped itself with `echo EXIT=$?` (or similar)
+    // and the shell exit is 0 because of the trailing echo, prefer the real code
+    if exit_code == Some(0) || exit_code.is_none() {
+        if let Some(real) = parse_exit_from_stdout(stdout) {
+            exit_code = Some(i64::from(real));
+        }
+    }
     let status_label = if exit_code == Some(0) { "ok" } else { "failed" };
     let cwd_display = requested_cwd
         .map(str::trim)
@@ -837,12 +854,15 @@ pub async fn execute(args: &Value, timeout_seconds: u64, manifest: Option<&str>)
         Ok(Ok(output)) => {
             let stdout = String::from_utf8_lossy(&output.stdout).to_string();
             let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-            let exit_code = output.status.code();
-            let status = if output.status.success() {
-                "ok"
-            } else {
-                "failed"
-            };
+            let mut exit_code = output.status.code();
+            // Honest exit: prefer EXIT=<n> printed at end of stdout when the
+            // shell exit is 0 only because of a trailing `echo EXIT=$?`.
+            if exit_code == Some(0) || exit_code.is_none() {
+                if let Some(real) = parse_exit_from_stdout(&stdout) {
+                    exit_code = Some(real);
+                }
+            }
+            let status = if exit_code == Some(0) { "ok" } else { "failed" };
             let notes = vec![
                 "Attachments are inputs; prefer writing final user-facing outputs into artifacts.".to_string(),
                 "Use scratch for intermediate files, extraction work, conversions, or temporary scripts.".to_string(),
@@ -932,6 +952,20 @@ pub async fn execute(args: &Value, timeout_seconds: u64, manifest: Option<&str>)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_exit_from_stdout_reads_trailing_exit_line() {
+        assert_eq!(parse_exit_from_stdout("hello\nEXIT=0\n"), Some(0));
+        assert_eq!(parse_exit_from_stdout("hello\nEXIT=2\n"), Some(2));
+        assert_eq!(parse_exit_from_stdout("EXIT=1"), Some(1));
+        assert_eq!(parse_exit_from_stdout("no exit here"), None);
+        assert_eq!(parse_exit_from_stdout("EXIT=notanumber\n"), None);
+        assert_eq!(
+            parse_exit_from_stdout("EXIT=3\nbut more text after\n"),
+            None
+        );
+        assert_eq!(parse_exit_from_stdout(""), None);
+    }
 
     #[test]
     fn blocked_prefixes_are_detected() {

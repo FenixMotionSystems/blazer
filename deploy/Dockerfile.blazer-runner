@@ -54,6 +54,260 @@ RUN pip install --no-cache-dir --break-system-packages \
 # docs profile: vis_pdf renders a PDF's first page to PNG so vision can see it.
 RUN printf '#!/bin/sh\nexec pdftoppm -png -r 150 -f 1 -l 1 "$1" "${2:-preview}"\n' \
       > /usr/local/bin/vis_pdf && chmod +x /usr/local/bin/vis_pdf
+# docs profile: md2pdf — lean Markdown→PDF without LaTeX/typst/pandoc PDF engines.
+# Reads markdown from stdin or a file arg; writes PDF via reportlab. Primary path
+# for document work in the docs profile (host_capabilities howToUse points here).
+RUN cat > /usr/local/bin/md2pdf <<'PY'
+#!/usr/bin/env python3
+"""md2pdf — Markdown to PDF using reportlab (no LaTeX, no network).
+
+Usage:
+  md2pdf input.md [output.pdf]
+  cat input.md | md2pdf [output.pdf]
+
+Writes output.pdf (default: same basename as input, or stdout.pdf for stdin).
+Exit 0 on success, non-zero on error. Errors go to stderr with a clear message.
+"""
+import sys
+import os
+
+def fail(msg: str) -> None:
+    print(f"md2pdf: {msg}", file=sys.stderr)
+    sys.exit(1)
+
+def main() -> None:
+    argv = sys.argv[1:]
+    # Resolve input path and optional output path.
+    input_path = None
+    output_path = None
+    if argv and not argv[0].startswith("-") and argv[0] != "-":
+        input_path = argv[0]
+        argv = argv[1:]
+    if argv and not argv[0].startswith("-"):
+        output_path = argv[0]
+        argv = argv[1:]
+    if argv:
+        fail(f"unexpected arguments: {' '.join(argv)}")
+
+    # Read markdown.
+    if input_path is None or input_path == "-":
+        try:
+            text = sys.stdin.read()
+        except Exception as e:
+            fail(f"cannot read stdin: {e}")
+    else:
+        if not os.path.isfile(input_path):
+            fail(f"input file not found: {input_path}")
+        try:
+            with open(input_path, "r", encoding="utf-8") as f:
+                text = f.read()
+        except Exception as e:
+            fail(f"cannot read {input_path}: {e}")
+
+    if not text.strip():
+        fail("input is empty")
+
+    # Default output path.
+    if output_path is None:
+        if input_path and input_path != "-":
+            base = os.path.splitext(os.path.basename(input_path))[0]
+            output_path = base + ".pdf"
+        else:
+            output_path = "stdout.pdf"
+
+    # Convert with reportlab.
+    try:
+        from reportlab.lib.pagesizes import A4
+        from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+        from reportlab.lib.units import mm
+        from reportlab.platypus import (
+            SimpleDocTemplate, Paragraph, Spacer, Preformatted, ListFlowable, ListItem
+        )
+        from reportlab.lib.enums import TA_LEFT, TA_CENTER
+        import markdown as md_lib
+    except ImportError as e:
+        fail(f"missing python package (need reportlab + markdown): {e}")
+
+    # Convert markdown → HTML, then walk a simple HTML subset for flowables.
+    html = md_lib.markdown(text, extensions=["extra", "codehilite", "toc"])
+    styles = getSampleStyleSheet()
+    styles.add(ParagraphStyle(
+        name="Code", parent=styles["Code"], fontName="Courier", fontSize=8.5,
+        leading=11, leftIndent=4*mm, rightIndent=4*mm, spaceBefore=4, spaceAfter=4,
+    ))
+    styles.add(ParagraphStyle(
+        name="H1Center", parent=styles["Heading1"], alignment=TA_CENTER,
+    ))
+
+    doc = SimpleDocTemplate(
+        output_path, pagesize=A4,
+        leftMargin=20*mm, rightMargin=20*mm, topMargin=20*mm, bottomMargin=20*mm,
+        title=os.path.splitext(os.path.basename(output_path))[0],
+    )
+
+    # Minimal HTML→flowables parser (enough for common markdown output).
+    from html.parser import HTMLParser
+
+    class _F(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.stack = []          # list of (tag, attrs_or_None, buffer)
+            self.flow = []           # finished flowables
+            self.buf = ""
+            self.list_stack = []     # (tag, items)
+
+        def handle_starttag(self, tag, attrs):
+            if tag in ("br",):
+                self.buf += "<br/>"
+                return
+            if tag in ("p","h1","h2","h3","h4","h5","h6","li","pre","code","strong","em","ul","ol","blockquote","a","span"):
+                if tag in ("ul","ol"):
+                    self.flush()
+                    self.list_stack.append((tag, []))
+                    return
+                if tag == "li":
+                    # start collecting li text
+                    self.stack.append((tag, attrs, ""))
+                    self.buf = ""
+                    return
+                if tag == "pre":
+                    self.flush()
+                    self.stack.append((tag, attrs, ""))
+                    self.buf = ""
+                    return
+                if tag in ("strong","em","code","a","span"):
+                    # inline — accumulate into buf as raw html
+                    open_t = f"<{tag}>"
+                    if tag == "a":
+                        href = dict(attrs).get("href","")
+                        open_t = f'<a href="{href}">'
+                    self.buf += open_t
+                    self.stack.append((tag, attrs, ""))
+                    return
+                # block-level heading/p/blockquote
+                self.flush()
+                self.stack.append((tag, attrs, ""))
+                self.buf = ""
+                return
+            # unknown — ignore
+            self.stack.append((tag, attrs, ""))
+
+        def handle_endtag(self, tag):
+            if tag in ("ul","ol"):
+                if self.list_stack:
+                    t, items = self.list_stack.pop()
+                    if items:
+                        self.flow.append(ListFlowable(
+                            items, bulletType="bullet" if t=="ul" else "1",
+                            leftIndent=12,
+                        ))
+                return
+            if tag in ("strong","em","code","a","span"):
+                close = f"</{tag}>"
+                self.buf += close
+                return
+            if tag in ("p","h1","h2","h3","h4","h5","h6","li","pre","blockquote"):
+                # find matching open on stack (pop until)
+                text = self.buf
+                # pop stack entries until we hit `tag`
+                open_tag = None
+                while self.stack:
+                    t, _, _ = self.stack[-1]
+                    if t == tag:
+                        open_tag = t
+                        self.stack.pop()
+                        break
+                    self.stack.pop()
+                if open_tag is None and tag not in ("p","li","pre"):
+                    return
+                self._emit(tag, text)
+                self.buf = ""
+                return
+            # closing unknown — drop
+            if self.stack and self.stack[-1][0] == tag:
+                self.stack.pop()
+
+        def handle_data(self, data):
+            # If inside li, append to the li's buffer on stack.
+            if self.stack and self.stack[-1][0] == "li":
+                self.stack[-1] = ("li", self.stack[-1][1], self.stack[-1][2] + data)
+                self.buf += data
+                return
+            if self.stack and self.stack[-1][0] == "pre":
+                self.stack[-1] = ("pre", self.stack[-1][1], self.stack[-1][2] + data)
+                self.buf += data
+                return
+            # If inside strong/em/code/a — keep in buf (inline context).
+            if self.stack and self.stack[-1][0] in ("strong","em","code","a","span"):
+                self.buf += data
+                return
+            # block-level content
+            self.buf += data
+
+        def _emit(self, tag, text):
+            # Handle li specially: pull from stack li buffer if present.
+            if tag == "li":
+                # Use the li buffer we accumulated on stack (if still open we already popped).
+                # Fallback: text
+                raw = text
+                # Try to find if we had an li with content on stack — but we popped it.
+                # So just use text.
+                if self.list_stack:
+                    para = Paragraph(raw.strip() or "&nbsp;", styles["BodyText"])
+                    self.list_stack[-1][1].append(ListItem(para))
+                return
+            if tag == "pre":
+                self.flow.append(Preformatted(text, styles["Code"]))
+                return
+            if tag == "blockquote":
+                style = ParagraphStyle("BQ", parent=styles["BodyText"], leftIndent=10, rightIndent=10, textColor="#444")
+                self.flow.append(Paragraph(text, style))
+                return
+            if tag == "h1":
+                self.flow.append(Paragraph(text, styles["H1Center"]))
+                return
+            if tag == "h2":
+                self.flow.append(Paragraph(text, styles["Heading2"]))
+                return
+            if tag == "h3":
+                self.flow.append(Paragraph(text, styles["Heading3"]))
+                return
+            if tag in ("h4","h5","h6"):
+                self.flow.append(Paragraph(text, styles["Heading4"]))
+                return
+            # p and default
+            if text.strip():
+                self.flow.append(Paragraph(text, styles["BodyText"]))
+                self.flow.append(Spacer(1, 4))
+
+        def flush(self):
+            if self.buf.strip():
+                self.flow.append(Paragraph(self.buf.strip(), styles["BodyText"]))
+                self.flow.append(Spacer(1, 4))
+            self.buf = ""
+
+    parser = _F()
+    parser.feed(html)
+    parser.close()
+    parser.flush()
+    # flush any leftover lists
+    while parser.list_stack:
+        t, items = parser.list_stack.pop()
+        if items:
+            self_flow = ListFlowable(items, bulletType="bullet" if t=="ul" else "1", leftIndent=12)
+            parser.flow.append(self_flow)
+
+    if not parser.flow:
+        # Fallback: treat whole text as preformatted.
+        parser.flow = [Preformatted(text, styles["Code"])]
+
+    doc.build(parser.flow)
+    print(f"md2pdf: wrote {output_path} ({os.path.getsize(output_path)} bytes)")
+
+if __name__ == "__main__":
+    main()
+PY
+chmod +x /usr/local/bin/md2pdf
 # bun (node profile): install under /opt (bound), not /root.
 RUN BUN_INSTALL=/opt/bun bash -c 'curl -fsSL https://bun.sh/install | bash' \
     && ln -sf /opt/bun/bin/bun /usr/local/bin/bun
