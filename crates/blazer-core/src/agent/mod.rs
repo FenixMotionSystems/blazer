@@ -12,6 +12,7 @@ use doom_loop::{
 };
 mod thinking_parser;
 use thinking_parser::ThinkingParser;
+pub use thinking_parser::visible_answer_text;
 #[cfg(test)]
 mod prompt_inventory;
 mod helpers;

@@ -267,6 +267,24 @@ impl ThinkingParser {
     }
 }
 
+/// The part of a stored assistant turn a person should see: what the live
+/// stream showed, with `<tool_call>` payloads and echoed tool results dropped
+/// (their real counterparts render as tool cards) and reasoning left out (it
+/// is stored apart). Runs the same parser as the stream, so fenced examples
+/// of the tags survive exactly as they did live.
+pub fn visible_answer_text(content: &str) -> String {
+    let mut parser = ThinkingParser::new();
+    let mut messages = parser.feed(content);
+    messages.extend(parser.flush());
+    messages
+        .into_iter()
+        .filter_map(|message| match message {
+            AgentMessage::ResponseChunk(text) => Some(text),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Largest suffix-prefix overlap across multiple candidate tags.
 fn max_suffix_prefix(s: &str, tags: &[&str]) -> usize {
     tags.iter()
@@ -339,6 +357,30 @@ fn extract_partial_tool_name(buf: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::protocol::AgentMessage;
+
+    // Live bug (2026-09-23): after the TUI rebuilt its transcript from the
+    // JSONL (emergency / micro compaction), text-protocol turns showed their
+    // raw `<tool_call>{…}</tool_call>` payloads — the stored assistant text
+    // keeps them, and only the live stream used to strip them.
+    #[test]
+    fn visible_answer_text_drops_tool_call_payloads_like_the_live_stream() {
+        assert_eq!(
+            visible_answer_text(
+                "<tool_call>{\"name\": \"read_file\", \"arguments\": {\"path\": \"a\"}}</tool_call>"
+            ),
+            ""
+        );
+        assert_eq!(
+            visible_answer_text("Listo. <tool_call>{\"name\":\"bash\"}</tool_call>"),
+            "Listo. "
+        );
+    }
+
+    #[test]
+    fn visible_answer_text_keeps_a_fenced_example_of_the_tag() {
+        let example = "ejemplo:\n```\n<tool_call>{\"name\":\"bash\"}</tool_call>\n```\nfin";
+        assert_eq!(visible_answer_text(example), example);
+    }
 
     fn joined_response(all: &[AgentMessage]) -> String {
         all.iter()

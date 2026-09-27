@@ -991,7 +991,10 @@ impl App {
                     messages.push(ChatMessage {
                         id: uuid::Uuid::new_v4().to_string(),
                         role: MessageRole::Assistant,
-                        content: content.clone(),
+                        // The stored text still carries the `<tool_call>`
+                        // payloads the live stream hid; the calls themselves
+                        // come back as tool cards from their own entries.
+                        content: blazer_core::visible_answer_text(content),
                         thinking: thinking.clone(),
                         tools: vec![],
                         attachments: vec![],
@@ -1468,5 +1471,39 @@ mod routing_tests {
     fn agent_interacting_commands_do_not_bypass_the_ready_gate() {
         assert!(!command_bypasses_ready_gate("/sync"));
         assert!(!command_bypasses_ready_gate("/compact"));
+    }
+}
+
+#[cfg(test)]
+mod rebuilt_transcript_tests {
+    use crate::tui::App;
+    use blazer_core::SessionEntry;
+
+    // Live bug (2026-09-23): right after an emergency compaction the TUI
+    // showed raw `<tool_call>{…}</tool_call>` text. That rung (and micro) are
+    // the only paths that repaint the chat from the JSONL, whose assistant
+    // text keeps the payloads the live stream had hidden.
+    #[test]
+    fn a_transcript_rebuilt_from_the_session_hides_tool_call_payloads() {
+        let entries = vec![SessionEntry::Assistant {
+            content: "Leo el fichero. <tool_call>{\"name\": \"read_file\", \"arguments\": {\"path\": \"a\"}}</tool_call>".into(),
+            thinking: None,
+            ts: "2026-09-23T01:30:00Z".into(),
+            input_tokens: None,
+            output_tokens: None,
+            model: None,
+            provider: None,
+            kind: None,
+        }];
+
+        let messages = App::session_entries_to_chat_messages(&entries);
+
+        assert_eq!(messages.len(), 1);
+        assert!(
+            !messages[0].content.contains("<tool_call>"),
+            "got {:?}",
+            messages[0].content
+        );
+        assert!(messages[0].content.starts_with("Leo el fichero."));
     }
 }
