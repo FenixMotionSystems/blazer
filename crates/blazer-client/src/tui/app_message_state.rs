@@ -1,6 +1,60 @@
 use super::*;
 
 impl App {
+    pub(super) fn send_active_reminder(&mut self, text: String) -> bool {
+        let tx = self
+            .active_session()
+            .and_then(|session| session.agent_host_tx.clone());
+        let Some(tx) = tx else {
+            return false;
+        };
+        let images = self
+            .active_session_mut()
+            .map(|session| std::mem::take(&mut session.pending_images))
+            .unwrap_or_default();
+        if tx
+            .send(HostMessage::Reminder {
+                text: text.clone(),
+                images: images.clone(),
+            })
+            .is_err()
+        {
+            if let Some(session) = self.active_session_mut() {
+                session.pending_images.extend(images);
+            }
+            return false;
+        }
+        self.push_reminder_message(text, &images);
+        true
+    }
+
+    pub(super) fn push_reminder_message(&mut self, content: String, images: &[ImageAttachment]) {
+        let follow_bottom = self.is_scrolled_to_bottom();
+        let mut message = ChatMessage::new_user(content);
+        message.kind = Some(blazer_core::session::REMINDER_KIND.to_string());
+        for image in images {
+            let name = std::path::Path::new(&image.path)
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| image.path.clone());
+            message.attachments.push(blazer_common::ChatAttachment {
+                id: uuid::Uuid::new_v4().to_string(),
+                name,
+                mime_type: Some(image.mime_type.clone()),
+                kind: Some("image".to_string()),
+                relative_path: Some(image.path.clone()),
+                size_bytes: std::fs::metadata(&image.path).map(|metadata| metadata.len()).ok(),
+            });
+        }
+        if let Some(session) = self.active_session_mut() {
+            session.messages.push(message);
+        }
+        if follow_bottom {
+            self.scroll_to_bottom();
+        }
+        self.save_history();
+    }
+
     pub(super) fn finalize_streaming_message(&mut self) {
         let stream = {
             let s = match self.active_session_mut() {
@@ -216,5 +270,55 @@ impl App {
             ));
         }
         summary
+    }
+}
+
+#[cfg(test)]
+mod reminder_dispatch_tests {
+    use super::*;
+
+    #[test]
+    fn sends_text_and_images_and_adds_visible_bubble() {
+        let mut app = App::default();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let session = app.active_session_mut().unwrap();
+        session.agent_host_tx = Some(tx);
+        session.pending_images.push(ImageAttachment {
+            path: "/tmp/reminder.png".into(),
+            mime_type: "image/png".into(),
+        });
+
+        assert!(app.send_active_reminder("Mira esta captura".into()));
+        match rx.try_recv().expect("HostMessage::Reminder") {
+            HostMessage::Reminder { text, images } => {
+                assert_eq!(text, "Mira esta captura");
+                assert_eq!(images.len(), 1);
+                assert_eq!(images[0].path, "/tmp/reminder.png");
+            }
+            other => panic!("unexpected host message: {other:?}"),
+        }
+        let message = app.active_session().unwrap().messages.last().unwrap();
+        assert_eq!(message.content, "Mira esta captura");
+        assert_eq!(message.kind.as_deref(), Some("reminder"));
+        assert_eq!(message.attachments.len(), 1);
+        assert_eq!(message.attachments[0].name, "reminder.png");
+        assert!(app.active_session().unwrap().pending_images.is_empty());
+    }
+
+    #[test]
+    fn restores_images_when_agent_channel_is_closed() {
+        let mut app = App::default();
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let session = app.active_session_mut().unwrap();
+        session.agent_host_tx = Some(tx);
+        session.pending_images.push(ImageAttachment {
+            path: "/tmp/retry.png".into(),
+            mime_type: "image/png".into(),
+        });
+        drop(rx);
+
+        assert!(!app.send_active_reminder("retry".into()));
+        assert!(app.active_session().unwrap().messages.is_empty());
+        assert_eq!(app.active_session().unwrap().pending_images.len(), 1);
     }
 }

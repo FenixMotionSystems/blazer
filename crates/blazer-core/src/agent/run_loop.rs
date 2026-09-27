@@ -52,6 +52,13 @@ impl Agent {
         let mut truncation_retries: usize = 0;
         let mut truncation_note_added = false;
         let mut overflow_retries: u32 = 0;
+        // Guard: consecutive iterations that yield tool_calls with no usable
+        // name (empty/whitespace). Without a cap, a model stuck emitting empty
+        // tool_calls can spin until max_iterations with no useful output and
+        // no clear stop signal to the user. After MAX_EMPTY_TOOL_CALLS_STREAK,
+        // abort the turn with an explicit message instead of `_[detenido]_`.
+        const MAX_EMPTY_TOOL_CALLS_STREAK: usize = 3;
+        let mut empty_tool_call_streak: usize = 0;
         let native = matches!(self.tool_mode, blazer_common::llm::ToolMode::Native);
 
         // Native mode: the canonical history keeps its text rendering, but the
@@ -74,7 +81,8 @@ impl Agent {
                     let _ = self.set_state(AgentState::Idle).await;
                     return Ok(());
                 }
-                // Drain non-interrupting host messages (Reminder → pending_system_reminders, Steer → steer_pending)
+                // Drain non-interrupting host messages (Reminder → pending_user_reminders,
+                // RuntimeContext → pending_system_reminders, Steer → steer_pending).
                 self.drain_host_reminders();
 
                 // Handle steer: inject new user message and continue to next iteration
@@ -91,7 +99,8 @@ impl Agent {
                     });
                     self.history.push(ChatMessage::text("user", &wrapped));
                     if native {
-                        self.native_turn_tail.push(ChatMessage::text("user", &wrapped));
+                        self.native_turn_tail
+                            .push(ChatMessage::text("user", &wrapped));
                     }
                 }
 
@@ -140,28 +149,101 @@ impl Agent {
                 // were already durable and simply wait here for the recipient.
                 self.drain_durable_events();
 
-                // User reminders (Ctrl+Enter / !reminder / RuntimeContext) are injected as a
-                // strong USER-role message wrapped in <system_reminder>, NOT appended to the
-                // system prompt. A mid-turn system-prompt append was one-shot and too easy for
-                // local models (ornith) to ignore; a user message the model must read is
-                // reliable. It is pushed to model history ONLY — no UI event, no SessionEntry —
-                // so the user's transcript stays clean (same display-decouple as attachments).
-                let user_reminders = std::mem::take(&mut self.pending_system_reminders);
+                // Human reminders are visible transcript turns but remain
+                // non-interrupting: they are queued while the current provider
+                // call runs, then inserted at this safe boundary. Images are
+                // copied into session assets so the reminder survives reloads.
+                let user_reminders = std::mem::take(&mut self.pending_user_reminders);
                 if !user_reminders.is_empty() {
                     tracing::info!(
                         target: "blazer::reminders",
                         count = user_reminders.len(),
-                        "injecting user reminders as a <system_reminder> user message"
+                        "injecting queued user reminders as visible user turns"
+                    );
+                }
+                for reminder in user_reminders {
+                    let ts = now_ts();
+                    let assets_dir = self.session.assets_dir();
+                    let _ = std::fs::create_dir_all(&assets_dir);
+                    let mut resolved_images = Vec::new();
+                    for image in reminder.images {
+                        let source = std::path::Path::new(&image.path);
+                        let original_name = source
+                            .file_name()
+                            .map(|name| name.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| format!("{}.png", uuid::Uuid::new_v4()));
+                        let stored_name = format!("{}-{}", uuid::Uuid::new_v4(), original_name);
+                        let dest = assets_dir.join(&stored_name);
+                        let stored_path = if std::fs::copy(source, &dest).is_ok() {
+                            dest.to_string_lossy().into_owned()
+                        } else {
+                            image.path.clone()
+                        };
+                        let size_bytes = std::fs::metadata(&stored_path)
+                            .map(|metadata| metadata.len())
+                            .unwrap_or(0);
+                        let _ = self.append_session_entry(&SessionEntry::Attachment {
+                            file_id: uuid::Uuid::new_v4().to_string(),
+                            original_name,
+                            stored_path: stored_path.clone(),
+                            mime_type: image.mime_type.clone(),
+                            kind: "image".to_string(),
+                            size_bytes,
+                            preview: None,
+                            ts: ts.clone(),
+                        });
+                        resolved_images.push(ImageAttachment {
+                            path: stored_path,
+                            mime_type: image.mime_type,
+                        });
+                    }
+
+                    let display_content = reminder.text;
+                    let annotation = if display_content.trim().is_empty() && !resolved_images.is_empty() {
+                        "The user attached an image as a reminder."
+                    } else {
+                        display_content.as_str()
+                    };
+                    let _ = self.append_session_entry(&SessionEntry::User {
+                        content: display_content.clone(),
+                        ts,
+                        kind: Some(crate::session::REMINDER_KIND.to_string()),
+                    });
+                    let model_content = format!(
+                        "<system_reminder>\n[User annotation {}]: {}\n</system_reminder>",
+                        reminder.received_while, annotation
+                    );
+                    let message = if resolved_images.is_empty() {
+                        ChatMessage::text("user", model_content)
+                    } else {
+                        ChatMessage::with_images("user", model_content, resolved_images)
+                    };
+                    self.history.push(message.clone());
+                    if native {
+                        self.native_turn_tail.push(message);
+                    }
+                }
+
+                // Runtime-generated context (as opposed to human reminders) is
+                // still injected separately and is not presented as something
+                // the user typed.
+                let system_reminders = std::mem::take(&mut self.pending_system_reminders);
+                if !system_reminders.is_empty() {
+                    tracing::info!(
+                        target: "blazer::reminders",
+                        count = system_reminders.len(),
+                        "injecting runtime context into the next model turn"
                     );
                     let mut block = String::from("<system_reminder>\n");
-                    for rem in &user_reminders {
-                        block.push_str(rem);
+                    for reminder in &system_reminders {
+                        block.push_str(reminder);
                         block.push('\n');
                     }
                     block.push_str("</system_reminder>");
-                    self.history.push(ChatMessage::text("user", &block));
+                    let message = ChatMessage::text("user", &block);
+                    self.history.push(message.clone());
                     if native {
-                        self.native_turn_tail.push(ChatMessage::text("user", &block));
+                        self.native_turn_tail.push(message);
                     }
                 }
 
@@ -297,11 +379,12 @@ impl Agent {
                                         host_closed = true;
                                         continue;
                                     }
-                                    Some(HostMessage::Reminder { text }) => {
-                                        self.pending_system_reminders.push(format!(
-                                            "[User annotation while agent was running]: {}",
-                                            text
-                                        ));
+                                    Some(HostMessage::Reminder { text, images }) => {
+                                        self.queue_user_reminder(
+                                            text,
+                                            images,
+                                            "while agent was running",
+                                        );
                                         continue;
                                     }
                                     Some(HostMessage::RuntimeContext { text }) => {
@@ -501,8 +584,7 @@ impl Agent {
                         } else {
                             "_[detenido]_"
                         };
-                        let stopped_content =
-                            format!("{}\n\n{suffix}", visible.trim_end());
+                        let stopped_content = format!("{}\n\n{suffix}", visible.trim_end());
                         let thinking_opt = if full_thinking.trim().is_empty() {
                             None
                         } else {
@@ -788,7 +870,48 @@ impl Agent {
                 }
 
                 // 5. Parse tool calls
+                // Empty-name tool_calls guard: if the model keeps emitting tool_calls
+                // with no usable name, count consecutive streaks and abort after a cap
+                // so the turn ends with a clear message instead of looping forever.
+                let has_named_call = tool_calls.iter().any(|c| {
+                    let n = c.name.trim();
+                    !n.is_empty() && n != "unknown" && n != "null"
+                });
+                if !tool_calls.is_empty() && !has_named_call {
+                    empty_tool_call_streak += 1;
+                    if empty_tool_call_streak >= MAX_EMPTY_TOOL_CALLS_STREAK {
+                        let msg = format!(
+                            "_[Turno detenido: {} iteraciones consecutivas con tool_calls sin nombre. \
+                            Emit tool calls con un campo `name` válido, o responde en texto natural para cerrar.]_",
+                            empty_tool_call_streak
+                        );
+                        let ts = now_ts();
+                        let _ = self.append_session_entry(&SessionEntry::Assistant {
+                            content: msg.clone(),
+                            thinking: None,
+                            ts,
+                            input_tokens: (last_call_input_tokens > 0)
+                                .then_some(last_call_input_tokens),
+                            output_tokens: (last_call_output_tokens > 0)
+                                .then_some(last_call_output_tokens),
+                            model: self.model_name.clone(),
+                            provider: self.provider_id.clone(),
+                            kind: None,
+                        });
+                        let _ = self
+                            .event_tx
+                            .send(AgentMessage::Error {
+                                message: "agent stopped: consecutive empty tool_calls".into(),
+                            })
+                            .await;
+                        let _ = self.set_state(AgentState::Idle).await;
+                        return Ok(());
+                    }
+                } else if !tool_calls.is_empty() {
+                    empty_tool_call_streak = 0;
+                }
                 if tool_calls.is_empty() {
+                    empty_tool_call_streak = 0;
                     thinking_only_retries = 0;
                     // Which roles get a plan filed for them, and why each one
                     // is in or out, lives on `should_autowrite_plan`.
@@ -813,6 +936,14 @@ impl Agent {
                         let _ = self.persist_plan_markdown(&title, &user_input, &plan_body);
                     }
                     let force_new_turn = self.capture_post_model_turn_reminders().await;
+                    // A user can send a reminder during the final provider call.
+                    // Drain once more at the completion boundary and keep this
+                    // Agent alive for one iteration so that text and images are
+                    // actually read before the turn closes.
+                    self.drain_host_reminders();
+                    if !self.pending_user_reminders.is_empty() {
+                        continue;
+                    }
                     self.check_and_trigger_compaction().await?;
                     if force_new_turn {
                         continue;
@@ -1215,7 +1346,10 @@ impl Agent {
                     let mut precomputed_is_error = false;
 
                     if requires_approval {
-                        match self.wait_for_tool_approval(&tool_id, doom_loop_detected).await {
+                        match self
+                            .wait_for_tool_approval(&tool_id, doom_loop_detected)
+                            .await
+                        {
                             Ok(ToolApprovalDecision::Approved) => {
                                 approval_origin = "approved_by_user".to_string();
                                 self.set_state(AgentState::ExecutingTool {
@@ -1880,7 +2014,10 @@ impl Agent {
                         // plan. But the web_search says the user has not
                         // approved it." It was not hallucinating; it believed
                         // what this line told it.
-                        &format!("[Tool execution permission: {}]\n{}", approval_origin, result_str),
+                        &format!(
+                            "[Tool execution permission: {}]\n{}",
+                            approval_origin, result_str
+                        ),
                         native_call_id.as_deref(),
                     );
                 }
@@ -1912,7 +2049,9 @@ impl Agent {
                         );
                         let _ = self
                             .event_tx
-                            .send(AgentMessage::Error { message: message.clone() })
+                            .send(AgentMessage::Error {
+                                message: message.clone(),
+                            })
                             .await;
                         self.set_state(AgentState::Error { message }).await?;
                         return Ok(());
@@ -2111,9 +2250,7 @@ mod native_loop_tests {
             cancel: CancellationToken,
         ) -> mpsc::Receiver<StreamEvent> {
             self.inputs.lock().unwrap().push(input);
-            let call = self
-                .calls
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let streaming = Arc::clone(&self.streaming);
             let cancel_seen = Arc::clone(&self.cancel_seen);
             let (tx, rx) = mpsc::channel(8);
@@ -2423,6 +2560,167 @@ mod native_loop_tests {
             Some(&trace),
             "the next request must send the trace back"
         );
+    }
+
+    struct DelayedReminderProvider {
+        inputs: Mutex<Vec<ChatInput>>,
+        calls: std::sync::atomic::AtomicUsize,
+        first_call_started: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl LlmProvider for DelayedReminderProvider {
+        fn health(&self) -> Pin<Box<dyn Future<Output = anyhow::Result<LlmHealth>> + Send + '_>> {
+            Box::pin(async {
+                Ok(LlmHealth {
+                    status: "ok".into(),
+                    slots_idle: None,
+                    slots_processing: None,
+                })
+            })
+        }
+
+        fn stream_completion(
+            &self,
+            input: ChatInput,
+            _cancel: CancellationToken,
+        ) -> mpsc::Receiver<StreamEvent> {
+            self.inputs.lock().unwrap().push(input);
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let started = Arc::clone(&self.first_call_started);
+            let (tx, rx) = mpsc::channel(8);
+            tokio::spawn(async move {
+                if call == 0 {
+                    started.store(true, std::sync::atomic::Ordering::SeqCst);
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+                let _ = tx
+                    .send(StreamEvent::Token {
+                        content: "answer".into(),
+                    })
+                    .await;
+                let _ = tx.send(done()).await;
+            });
+            rx
+        }
+    }
+
+    #[tokio::test]
+    async fn mid_generation_reminder_forces_a_followup_even_after_final_answer() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let image_path = dir.path().join("mid-turn.png");
+        std::fs::write(&image_path, b"fake image bytes").unwrap();
+        let provider = Arc::new(DelayedReminderProvider {
+            inputs: Mutex::new(Vec::new()),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            first_call_started: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        });
+        let (host_tx, host_rx) = mpsc::unbounded_channel();
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("mid-turn-reminder-image".into())
+            .host_message_receiver(host_rx)
+            .build(event_tx)
+            .expect("agent builds");
+        let turn = tokio::spawn(async move {
+            agent
+                .run_with_images("initial turn".into(), Vec::new())
+                .await
+        });
+
+        wait_until(&provider.first_call_started, "first provider call").await;
+        host_tx
+            .send(HostMessage::Reminder {
+                text: "mira esta otra captura".into(),
+                images: vec![ImageAttachment::from_path(
+                    image_path.to_string_lossy().into_owned(),
+                )],
+            })
+            .unwrap();
+        turn.await.unwrap().expect("turn completes after reminder");
+
+        let inputs = provider.inputs.lock().unwrap();
+        assert_eq!(inputs.len(), 2, "the queued reminder needs a follow-up call");
+        let reminder = inputs[1]
+            .messages
+            .iter()
+            .find(|message| message.content.contains("mira esta otra captura"))
+            .expect("follow-up call includes reminder text");
+        assert_eq!(reminder.images.len(), 1);
+        assert!(std::path::Path::new(&reminder.images[0].path).exists());
+    }
+
+    #[tokio::test]
+    async fn reminder_image_reaches_provider_and_survives_session_reload() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let session_id = "reminder-image-e2e";
+        let image_path = dir.path().join("incoming.png");
+        std::fs::write(&image_path, b"fake image bytes").unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token { content: "seen".into() },
+            done(),
+        ]]));
+        let (host_tx, host_rx) = mpsc::unbounded_channel();
+        host_tx
+            .send(HostMessage::Reminder {
+                text: "mira la captura".into(),
+                images: vec![ImageAttachment::from_path(
+                    image_path.to_string_lossy().into_owned(),
+                )],
+            })
+            .unwrap();
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id(session_id.into())
+            .host_message_receiver(host_rx)
+            .build(event_tx)
+            .expect("agent builds");
+
+        agent
+            .run_with_images("initial turn".into(), Vec::new())
+            .await
+            .expect("turn completes");
+
+        let inputs = provider.inputs.lock().unwrap();
+        let reminder = inputs[0]
+            .messages
+            .iter()
+            .find(|message| message.content.contains("mira la captura"))
+            .expect("reminder reaches provider input");
+        assert!(reminder.content.contains("<system_reminder>"));
+        assert_eq!(reminder.images.len(), 1);
+        assert_ne!(reminder.images[0].path, image_path.to_string_lossy());
+        assert!(std::path::Path::new(&reminder.images[0].path).exists());
+        drop(inputs);
+
+        let entries = agent.session.load().expect("session entries load");
+        assert!(entries.iter().any(|entry| matches!(
+            entry,
+            crate::session::SessionEntry::User { content, kind: Some(kind), .. }
+                if content == "mira la captura" && kind == crate::session::REMINDER_KIND
+        )));
+        assert!(entries.iter().any(|entry| matches!(
+            entry,
+            crate::session::SessionEntry::Attachment { kind, .. } if kind == "image"
+        )));
+
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let reloaded = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id(session_id.into())
+            .build(event_tx)
+            .expect("agent reloads");
+        let restored = reloaded
+            .history
+            .iter()
+            .find(|message| message.content.contains("mira la captura"))
+            .expect("reminder restored into model history");
+        assert_eq!(restored.images.len(), 1);
+        assert!(restored.content.contains("<system_reminder>"));
     }
 
     /// A turn without reasoning leaves no trace behind — the regression guard.
@@ -4007,7 +4305,10 @@ mod native_loop_tests {
             err.contains("no closed sub-agent session"),
             "unknown id must say so: {err}"
         );
-        assert!(err.contains("swarm_list"), "error must guide to swarm_list: {err}");
+        assert!(
+            err.contains("swarm_list"),
+            "error must guide to swarm_list: {err}"
+        );
 
         let err = agent
             .handle_sub_agent_resume(&serde_json::json!({"task": "anything"}))
@@ -4089,12 +4390,18 @@ mod native_loop_tests {
             list.contains(&sid[..8]),
             "short id shown for copy-paste into sub_agent_resume: {list}"
         );
-        assert!(list.contains("[explore]"), "sidecar agent_type shown: {list}");
+        assert!(
+            list.contains("[explore]"),
+            "sidecar agent_type shown: {list}"
+        );
         assert!(
             list.contains("map-the-repo"),
             "sidecar objective shown: {list}"
         );
-        assert!(list.contains("(last active "), "activity time shown: {list}");
+        assert!(
+            list.contains("(last active "),
+            "activity time shown: {list}"
+        );
     }
 
     /// Task 13, re-aimed: mid-turn context reduction fires when tool results
@@ -4128,65 +4435,88 @@ mod native_loop_tests {
         let provider = Arc::new(ScriptedProvider::new(vec![
             // 6 small tool calls to build up history.
             vec![
-                StreamEvent::Token { content: "a".into() },
+                StreamEvent::Token {
+                    content: "a".into(),
+                },
                 StreamEvent::ToolCalls(vec![NativeToolCall {
-                    id: "c1".into(), name: "read_file".into(),
+                    id: "c1".into(),
+                    name: "read_file".into(),
                     arguments: serde_json::json!({"path": small.display().to_string()}),
                 }]),
                 done(),
             ],
             vec![
-                StreamEvent::Token { content: "b".into() },
+                StreamEvent::Token {
+                    content: "b".into(),
+                },
                 StreamEvent::ToolCalls(vec![NativeToolCall {
-                    id: "c2".into(), name: "read_file".into(),
+                    id: "c2".into(),
+                    name: "read_file".into(),
                     arguments: serde_json::json!({"path": small.display().to_string()}),
                 }]),
                 done(),
             ],
             vec![
-                StreamEvent::Token { content: "c".into() },
+                StreamEvent::Token {
+                    content: "c".into(),
+                },
                 StreamEvent::ToolCalls(vec![NativeToolCall {
-                    id: "c3".into(), name: "read_file".into(),
+                    id: "c3".into(),
+                    name: "read_file".into(),
                     arguments: serde_json::json!({"path": small.display().to_string()}),
                 }]),
                 done(),
             ],
             vec![
-                StreamEvent::Token { content: "d".into() },
+                StreamEvent::Token {
+                    content: "d".into(),
+                },
                 StreamEvent::ToolCalls(vec![NativeToolCall {
-                    id: "c4".into(), name: "read_file".into(),
+                    id: "c4".into(),
+                    name: "read_file".into(),
                     arguments: serde_json::json!({"path": small.display().to_string()}),
                 }]),
                 done(),
             ],
             vec![
-                StreamEvent::Token { content: "e".into() },
+                StreamEvent::Token {
+                    content: "e".into(),
+                },
                 StreamEvent::ToolCalls(vec![NativeToolCall {
-                    id: "c5".into(), name: "read_file".into(),
+                    id: "c5".into(),
+                    name: "read_file".into(),
                     arguments: serde_json::json!({"path": small.display().to_string()}),
                 }]),
                 done(),
             ],
             vec![
-                StreamEvent::Token { content: "f".into() },
+                StreamEvent::Token {
+                    content: "f".into(),
+                },
                 StreamEvent::ToolCalls(vec![NativeToolCall {
-                    id: "c6".into(), name: "read_file".into(),
+                    id: "c6".into(),
+                    name: "read_file".into(),
                     arguments: serde_json::json!({"path": small.display().to_string()}),
                 }]),
                 done(),
             ],
             // Big tool call — pushes context past 80%.
             vec![
-                StreamEvent::Token { content: "big read".into() },
+                StreamEvent::Token {
+                    content: "big read".into(),
+                },
                 StreamEvent::ToolCalls(vec![NativeToolCall {
-                    id: "c7".into(), name: "read_file".into(),
+                    id: "c7".into(),
+                    name: "read_file".into(),
                     arguments: serde_json::json!({"path": target.display().to_string()}),
                 }]),
                 done(),
             ],
             // After compaction, final answer.
             vec![
-                StreamEvent::Token { content: "Done.".into() },
+                StreamEvent::Token {
+                    content: "Done.".into(),
+                },
                 done(),
             ],
         ]));
@@ -4211,7 +4541,9 @@ mod native_loop_tests {
             events.push(msg);
         }
         assert!(
-            !events.iter().any(|msg| matches!(msg, AgentMessage::Compacting)),
+            !events
+                .iter()
+                .any(|msg| matches!(msg, AgentMessage::Compacting)),
             "no summariser call may be attempted when the transcript cannot fit in \
              the very window it would be summarised into"
         );
@@ -4310,11 +4642,15 @@ mod native_loop_tests {
             events.push(msg);
         }
         assert!(
-            events.iter().any(|msg| matches!(msg, AgentMessage::Compacting)),
+            events
+                .iter()
+                .any(|msg| matches!(msg, AgentMessage::Compacting)),
             "at 82% the first rung is a real LLM summary"
         );
         assert!(
-            events.iter().any(|msg| matches!(msg, AgentMessage::Compacted { .. })),
+            events
+                .iter()
+                .any(|msg| matches!(msg, AgentMessage::Compacted { .. })),
             "Compacted must follow Compacting"
         );
         assert!(
@@ -4416,7 +4752,9 @@ mod native_loop_tests {
             events.push(msg);
         }
         assert!(
-            events.iter().any(|msg| matches!(msg, AgentMessage::Compacting)),
+            events
+                .iter()
+                .any(|msg| matches!(msg, AgentMessage::Compacting)),
             "even deep in the prune band the summary is ATTEMPTED FIRST — this is \
              the assertion a revert to cheapest-first ordering fails"
         );
@@ -4447,7 +4785,8 @@ mod native_loop_tests {
     async fn a_reloaded_session_starts_at_its_last_compaction_not_at_the_beginning() {
         let dir = tempfile::TempDir::new().unwrap();
         let mut store =
-            crate::session::SessionStore::new_in_dir(dir.path(), "reload-after-compaction").unwrap();
+            crate::session::SessionStore::new_in_dir(dir.path(), "reload-after-compaction")
+                .unwrap();
         let ts = "2026-01-01T00:00:00Z";
         for (user, assistant) in [("pregunta vieja", "respuesta vieja")] {
             store
@@ -4562,7 +4901,12 @@ mod native_loop_tests {
                     kind,
                     size_bytes,
                     ..
-                } => Some((stored_path.clone(), mime_type.clone(), *kind == *"image", *size_bytes)),
+                } => Some((
+                    stored_path.clone(),
+                    mime_type.clone(),
+                    *kind == *"image",
+                    *size_bytes,
+                )),
                 _ => None,
             })
             .expect("the pasted image is recorded in the session");
@@ -5783,8 +6127,8 @@ mod swarm_ask_tests {
                 ]
             }))
             .await;
-        serde_json::from_str::<serde_json::Value>(&result).expect("spawn returns json")
-            ["spawned"][0]["session_id"]
+        serde_json::from_str::<serde_json::Value>(&result).expect("spawn returns json")["spawned"]
+            [0]["session_id"]
             .as_str()
             .expect("spawned session id")
             .to_string()
@@ -6224,12 +6568,16 @@ mod swarm_ask_tests {
         // Scripts are consumed in CALL order by a shared queue: every member's
         // ask script first, then every member's finish script. The finish
         // scripts may be popped in any order after both replies.
-        for (question, _report) in [("question one", "report one"), ("question two", "report two")]
-        {
+        for (question, _report) in [
+            ("question one", "report one"),
+            ("question two", "report two"),
+        ] {
             provider.push_script(ask_script(question));
         }
-        for (_question, report) in [("question one", "report one"), ("question two", "report two")]
-        {
+        for (_question, report) in [
+            ("question one", "report one"),
+            ("question two", "report two"),
+        ] {
             provider.push_script(finish_script(report));
         }
         let mut sids = Vec::new();
@@ -6327,11 +6675,7 @@ mod swarm_ask_tests {
         let sid = spawn_one(&mut agent, "asker").await;
         wait_for_pending(&hub, &coordinator_sid, 1).await;
         let question = hub.claim_next(&coordinator_sid).unwrap().unwrap();
-        let request_id = question
-            .event()
-            .correlation_id
-            .clone()
-            .expect("request id");
+        let request_id = question.event().correlation_id.clone().expect("request id");
         hub.ack(&coordinator_sid, &question).unwrap();
 
         // Unknown request.
@@ -6465,11 +6809,7 @@ mod swarm_ask_tests {
 
         wait_for_pending(&hub, &coordinator_sid, 1).await;
         let question = hub.claim_next(&coordinator_sid).unwrap().unwrap();
-        let request_id = question
-            .event()
-            .correlation_id
-            .clone()
-            .expect("request id");
+        let request_id = question.event().correlation_id.clone().expect("request id");
         hub.ack(&coordinator_sid, &question).unwrap();
         assert_eq!(
             agent.running_subagents.status(&sid),
@@ -6492,7 +6832,9 @@ mod swarm_ask_tests {
 
         // ...and the member's turn incorporated the typed Closed event before
         // its run task ended (drained at the next safe boundary).
-        let subagent_dir = crate::session::blazer_dir().join("sessions").join("subagent");
+        let subagent_dir = crate::session::blazer_dir()
+            .join("sessions")
+            .join("subagent");
         let member_store = crate::session::SessionStore::new_in_dir(&subagent_dir, &sid).unwrap();
         let entries = member_store.load().unwrap();
         assert!(
@@ -6544,11 +6886,7 @@ mod swarm_ask_tests {
         let member: AgentSessionId = sid.parse().unwrap();
         wait_for_pending(&hub, &coordinator_sid, 1).await;
         let question = hub.claim_next(&coordinator_sid).unwrap().unwrap();
-        let request_id = question
-            .event()
-            .correlation_id
-            .clone()
-            .expect("request id");
+        let request_id = question.event().correlation_id.clone().expect("request id");
         hub.ack(&coordinator_sid, &question).unwrap();
 
         // "Restart": a fresh coordinator agent for the SAME coordinator
@@ -6602,7 +6940,9 @@ mod swarm_ask_tests {
 #[cfg(test)]
 mod swarm_lifecycle_tests {
     use super::*;
-    use crate::agent::run_loop::native_loop_tests::{done, wait_until, ScriptedProvider, StallingProvider};
+    use crate::agent::run_loop::native_loop_tests::{
+        done, wait_until, ScriptedProvider, StallingProvider,
+    };
     use crate::swarm_event::{AgentEventKind, AgentLifecycleStatus, AgentSessionId};
     use crate::swarm_store::SwarmStore;
     use crate::test_support::blazer_home_guard;
@@ -6644,8 +6984,8 @@ mod swarm_lifecycle_tests {
                 ]
             }))
             .await;
-        serde_json::from_str::<serde_json::Value>(&result).expect("spawn returns json")
-            ["spawned"][0]["session_id"]
+        serde_json::from_str::<serde_json::Value>(&result).expect("spawn returns json")["spawned"]
+            [0]["session_id"]
             .as_str()
             .expect("spawned session id")
             .to_string()
@@ -6689,7 +7029,11 @@ mod swarm_lifecycle_tests {
         agent.swarm_events_tx = Some(bridge_tx);
         let sid = spawn_one(&mut agent, "generate forever").await;
         let member: AgentSessionId = sid.parse().unwrap();
-        wait_until(&stalling.streaming, "the member's first generation to start").await;
+        wait_until(
+            &stalling.streaming,
+            "the member's first generation to start",
+        )
+        .await;
 
         let result = agent
             .handle_swarm_close(&serde_json::json!({"session_id": sid}))
@@ -6789,7 +7133,11 @@ mod swarm_lifecycle_tests {
             coordinator(sessions.path(), runtime.path(), stalling.clone());
         let sid = spawn_one(&mut agent, "long investigation").await;
         let member: AgentSessionId = sid.parse().unwrap();
-        wait_until(&stalling.streaming, "the member's first generation to start").await;
+        wait_until(
+            &stalling.streaming,
+            "the member's first generation to start",
+        )
+        .await;
 
         let result = agent
             .handle_swarm_pause(&serde_json::json!({"session_id": sid}))
@@ -6991,13 +7339,10 @@ mod swarm_lifecycle_tests {
             "a slow tool is not somebody pulling the plug"
         );
         assert!(
-            record
-                .transition_history
-                .iter()
-                .any(|t| t
-                    .reason
-                    .as_deref()
-                    .is_some_and(|r| r.contains("inside a tool call"))),
+            record.transition_history.iter().any(|t| t
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("inside a tool call"))),
             "the reason records that it was still inside a tool"
         );
 
@@ -7033,11 +7378,7 @@ mod swarm_lifecycle_tests {
 
         wait_for_pending(&hub, &coordinator_sid, 1).await;
         let question = hub.claim_next(&coordinator_sid).unwrap().unwrap();
-        let request_id = question
-            .event()
-            .correlation_id
-            .clone()
-            .expect("request id");
+        let request_id = question.event().correlation_id.clone().expect("request id");
         hub.ack(&coordinator_sid, &question).unwrap();
 
         let result = agent
@@ -7048,7 +7389,9 @@ mod swarm_lifecycle_tests {
 
         // The ask was resolved with a typed Closed event: the member's turn
         // incorporated it (drained from its mailbox) before the run task ended.
-        let subagent_dir = crate::session::blazer_dir().join("sessions").join("subagent");
+        let subagent_dir = crate::session::blazer_dir()
+            .join("sessions")
+            .join("subagent");
         let store = crate::session::SessionStore::new_in_dir(&subagent_dir, &sid).unwrap();
         let entries = store.load().unwrap();
         assert!(
@@ -7175,7 +7518,10 @@ mod swarm_lifecycle_tests {
             (S::Closing, S::Closed),
         ] {
             assert_eq!(
-                store.transition_member(&member_id, to.clone(), None).unwrap().state,
+                store
+                    .transition_member(&member_id, to.clone(), None)
+                    .unwrap()
+                    .state,
                 to,
                 "{from} → {to} must be allowed"
             );
@@ -8052,7 +8398,10 @@ mod swarm_scope_tests {
             "a coordinator must not be told its own member belongs to someone \
              else: {resumed}"
         );
-        assert!(resumed.contains("resumed"), "the resume must go through: {resumed}");
+        assert!(
+            resumed.contains("resumed"),
+            "the resume must go through: {resumed}"
+        );
 
         wait_for_completion_notification(&mut agent).await;
         agent.running_subagents.close(&sid);

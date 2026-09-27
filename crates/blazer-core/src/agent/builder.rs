@@ -4,7 +4,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use blazer_common::llm::{ChatMessage, LlmProvider};
+use blazer_common::llm::{ChatMessage, ImageAttachment, LlmProvider};
 
 use crate::agent_profile::PermissionMode;
 use crate::compaction::CompactionConfig;
@@ -578,16 +578,43 @@ impl AgentBuilder {
         // back at 240k — bigger. The token counters had always started here
         // (`last_compaction_index`); this loader was the one place that did not.
         let conversation_start = crate::session::last_compaction_index(&entries).unwrap_or(0);
+        let mut pending_images: Vec<ImageAttachment> = Vec::new();
         for entry in &entries[conversation_start..] {
             match entry {
                 SessionEntry::SkillLoaded { .. } => {}
-                SessionEntry::User { content, .. } => {
-                    if !crate::session::is_hidden_injected_user_content(content) {
-                        history.push(ChatMessage::text(
-                            "user",
-                            crate::session::sanitize_user_content(content),
-                        ));
+                SessionEntry::Attachment {
+                    stored_path,
+                    mime_type,
+                    kind,
+                    ..
+                } => {
+                    if kind == "image" {
+                        pending_images.push(ImageAttachment {
+                            path: stored_path.clone(),
+                            mime_type: mime_type.clone(),
+                        });
                     }
+                }
+                SessionEntry::User { content, kind, .. } => {
+                    if crate::session::is_hidden_injected_user_content(content) {
+                        pending_images.clear();
+                        continue;
+                    }
+                    let content = crate::session::sanitize_user_content(content);
+                    let model_content = if kind.as_deref() == Some(crate::session::REMINDER_KIND) {
+                        format!(
+                            "<system_reminder>\n[User annotation while agent was running]: {}\n</system_reminder>",
+                            content
+                        )
+                    } else {
+                        content
+                    };
+                    let images = std::mem::take(&mut pending_images);
+                    history.push(if images.is_empty() {
+                        ChatMessage::text("user", model_content)
+                    } else {
+                        ChatMessage::with_images("user", model_content, images)
+                    });
                 }
                 SessionEntry::Assistant {
                     content, thinking, ..
@@ -620,8 +647,7 @@ impl AgentBuilder {
                         format!("[Session summary]\n{}", summary),
                     ));
                 }
-                SessionEntry::Attachment { .. }
-                | SessionEntry::Artifact { .. }
+                SessionEntry::Artifact { .. }
                 | SessionEntry::SessionStart { .. }
                 | SessionEntry::SessionMeta { .. }
                 | SessionEntry::Migration { .. }
@@ -931,6 +957,7 @@ impl AgentBuilder {
             current_tokens,
             hooks,
             pending_system_reminders: Vec::new(),
+            pending_user_reminders: Vec::new(),
             steer_pending: None,
             pending_approval_payload: None,
             cancel: cancel_token.unwrap_or_else(CancellationToken::new),

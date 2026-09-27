@@ -189,6 +189,7 @@ fn build_message_lines(
     {
         let is_user = matches!(msg.role, MessageRole::User);
         let is_assistant = matches!(msg.role, MessageRole::Assistant);
+        let is_reminder = is_user && msg.kind.as_deref() == Some("reminder");
         // Task 14: emergency compaction notes are stored as User entries but
         // must render as system markers, never as "You" messages.
         let is_compaction_note = is_user && msg.content.starts_with("[emergency compaction:");
@@ -206,6 +207,19 @@ fn build_message_lines(
                 "--- compactación de emergencia ---",
                 Style::default().fg(theme.fg_dim).add_modifier(Modifier::ITALIC),
             )]),
+            MessageRole::User if is_reminder => Line::from(vec![
+                Span::styled("📌 ", Style::default().fg(theme.fg_dim)),
+                Span::styled(
+                    tr!(app, "reminder-label"),
+                    Style::default()
+                        .fg(theme.fg_dim)
+                        .add_modifier(Modifier::BOLD | Modifier::ITALIC),
+                ),
+                Span::styled(
+                    format!("  {}", timestamp),
+                    Style::default().fg(theme.fg_dim),
+                ),
+            ]),
             MessageRole::User => Line::from(vec![
                 Span::styled("▶ ", Style::default().fg(theme.primary)),
                 Span::styled(
@@ -670,6 +684,15 @@ fn build_message_lines(
                 Style::default().fg(theme.fg),
                 theme,
             )
+        } else if is_reminder {
+            render_markdown_prefixed(
+                &msg.content,
+                inner.width as usize,
+                "  ",
+                Style::default(),
+                Style::default().fg(theme.fg_dim),
+                theme,
+            )
         } else if is_user {
             render_markdown_prefixed(
                 &msg.content,
@@ -702,10 +725,12 @@ fn build_message_lines(
             let mut spans = vec![Span::styled(lead, Style::default())];
             for att in &msg.attachments {
                 let label = format!(" 🖼 {} ", att.name);
-                spans.push(Span::styled(
-                    label.clone(),
-                    Style::default().fg(theme.bg).bg(theme.accent),
-                ));
+                let chip_style = if is_reminder {
+                    Style::default().fg(theme.fg_dim).bg(theme.bg_alt)
+                } else {
+                    Style::default().fg(theme.bg).bg(theme.accent)
+                };
+                spans.push(Span::styled(label.clone(), chip_style));
                 if let Some(path) = att.relative_path.clone() {
                     pending_clickables.push(PendingClickable {
                         y_offset: base_y + current_y,
@@ -2328,7 +2353,46 @@ mod scroll_bottom_tests {
         );
     }
 
-    /// Task 14: compaction notes render as system markers, not user turns.
+    /// Human reminder bubbles show text and image chips with a subdued style.
+    #[test]
+    fn reminder_renders_text_and_image_chip_in_dim_style() {
+        let mut app = App::default();
+        if let Some(session) = app.active_session_mut() {
+            let mut reminder = ChatMessage::new_user("Revisa esta captura".into());
+            reminder.kind = Some("reminder".into());
+            reminder.attachments.push(blazer_common::ChatAttachment {
+                id: "reminder-image".into(),
+                name: "captura.png".into(),
+                mime_type: Some("image/png".into()),
+                kind: Some("image".into()),
+                relative_path: Some("/tmp/captura.png".into()),
+                size_bytes: Some(42),
+            });
+            session.messages.push(reminder);
+        }
+        let theme = Theme::default();
+        let backend = TestBackend::new(80, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| render_chat_area(frame, frame.area(), &mut app, &theme))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let screen: String = buffer.content.iter().map(|cell| cell.symbol()).collect();
+        assert!(screen.contains("Revisa esta captura"));
+        assert!(screen.contains("captura.png"));
+        let label = crate::tui::i18n::t_simple(&app.lang, "reminder-label").into_owned();
+        assert!(screen.contains(&label));
+        let first_label_char = label.chars().next().unwrap().to_string();
+        assert!(
+            buffer
+                .content
+                .iter()
+                .any(|cell| { cell.symbol() == first_label_char && cell.fg == theme.fg_dim }),
+            "reminder header should use the subdued foreground color"
+        );
+    }
+
+    /// Task 14: emergency compaction notes render as system markers, not user turns.
     #[test]
     fn emergency_compaction_note_renders_as_system_marker() {
         let mut app = App::default();

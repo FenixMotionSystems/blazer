@@ -283,6 +283,7 @@ model-picker-no-matching-models = No models match the current filter.
 # ==============================================================================
 input-title = Message
 input-title-reminder = Reminder
+reminder-label = Reminder
 input-title-steer = Steer
 queue-empty = queue empty
 in-queue = In queue:
@@ -401,7 +402,7 @@ agent-write-failed = Write failed: { $error }
 # ==============================================================================
 connected-to-server = ✓ Connected to server — provider: { $provider }, model: { $model }
 shell-watch-matched = ⚡ Shell '{ $id }' matched watch pattern '{ $pattern }': { $line }
-reminder-saved = 📌 Reminder saved — will be applied on the agent's next step (does not interrupt what is currently running).
+reminder-saved = 📌 Reminder queued for the next safe step (current work is not interrupted).
 
 # ==============================================================================
 # Image attach
@@ -923,7 +924,7 @@ help-key-shift-enter-detail = Adds a line break without sending. Useful for mult
 
 help-key-ctrl-enter-title = Ctrl+Enter
 help-key-ctrl-enter-summary = Send as a reminder (non-interrupting).
-help-key-ctrl-enter-detail = Sends the input as a HostMessage::Reminder that doesn't interrupt the current generation. Useful for adding context while the agent is working.
+help-key-ctrl-enter-detail = Sends the text and attached images as a visible reminder message. It does not interrupt the current generation; the agent reads it at the next safe step.
 
 help-key-ctrl-shift-enter-title = Ctrl+Shift+Enter
 help-key-ctrl-shift-enter-summary = Steer: cancel and reorient the current task.
@@ -935,7 +936,7 @@ help-key-bang-steer-detail = Wraps your text in a direction-change marker. The a
 
 help-key-bang-reminder-title = !reminder <text>
 help-key-bang-reminder-summary = Prefix your message to send a non-interrupting reminder.
-help-key-bang-reminder-detail = Sends your text as a reminder that doesn't interrupt the current generation. The agent sees it but continues its current work.
+help-key-bang-reminder-detail = Sends the text and attached images as a visible, subdued reminder message. The agent reads it at the next safe step without interrupting its current work.
 
 help-key-esc-title = Esc
 help-key-esc-summary = Close modal/menu, cancel approval, or back out of detail.

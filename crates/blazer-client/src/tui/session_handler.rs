@@ -450,9 +450,14 @@ impl App {
                         AppStatus::Generating
                     };
                 }
-                self.approval_selected = 0;
-                self.deny_input = None;
-                self.deny_input_cursor = 0;
+                // This selector belongs to the focused session. Background
+                // sub-agent ToolRequest events are activity, not a new prompt
+                // for the permission dialog currently shown to the user.
+                if needs_approval && is_active {
+                    self.approval_selected = 0;
+                    self.deny_input = None;
+                    self.deny_input_cursor = 0;
+                }
             }
             // P11 — early tool-name announcement. The core parser
             // fires this as soon as the streaming block is far
@@ -1045,8 +1050,7 @@ mod llm_call_usage_tests {
     fn real_usage_updates_context_before_the_tool_turn_finishes() {
         let mut app = App::default();
         let sid = app.active_session_id.clone().expect("default session");
-        app.sessions.get_mut(&sid).unwrap().streaming_response =
-            Some(StreamingResponse::new());
+        app.sessions.get_mut(&sid).unwrap().streaming_response = Some(StreamingResponse::new());
 
         app.handle_session_agent_message(
             &sid,
@@ -1224,7 +1228,10 @@ mod swarm_member_transcript_tests {
         );
 
         let child = app.sessions.get("child-1").expect("child session created");
-        let first = child.messages.first().expect("transcript must not start empty");
+        let first = child
+            .messages
+            .first()
+            .expect("transcript must not start empty");
         assert!(matches!(first.role, MessageRole::User));
         assert_eq!(
             first.content,
@@ -1325,6 +1332,47 @@ mod swarm_panel_lifecycle_tests {
                 .is_some_and(|s| s.sub_agent_turn_active),
             "a ToolRequest must also mark the member live (tool-first turn)"
         );
+    }
+
+    #[test]
+    fn background_subagent_tool_request_does_not_reset_active_approval_choice() {
+        let mut app = App::default();
+        let parent_id = app.active_session_id.clone().unwrap();
+        spawn_member(&mut app, &parent_id, "child-1");
+        app.approval_selected = 2;
+
+        app.handle_session_agent_message(
+            "child-1",
+            AgentMessage::ToolRequest {
+                tool_id: "child-tool-1".into(),
+                tool_name: "bash".into(),
+                args: serde_json::json!({"command": "ls"}),
+                requires_approval: false,
+                risk_warning: None,
+            },
+        );
+
+        assert_eq!(app.approval_selected, 2);
+    }
+
+    #[test]
+    fn active_tool_request_resets_selection_for_its_new_approval() {
+        let mut app = App::default();
+        let parent_id = app.active_session_id.clone().unwrap();
+        app.approval_selected = 2;
+
+        app.handle_session_agent_message(
+            &parent_id,
+            AgentMessage::ToolRequest {
+                tool_id: "active-tool-1".into(),
+                tool_name: "bash".into(),
+                args: serde_json::json!({"command": "ls"}),
+                requires_approval: true,
+                risk_warning: None,
+            },
+        );
+
+        assert_eq!(app.approval_selected, 0);
     }
 
     // PARTE 1 spec: a crashed member's panel disappears too.
@@ -1512,10 +1560,7 @@ mod compaction_same_session_tests {
 
         // Seed a few messages so we can verify they survive.
         let parent_id = before_id.clone().unwrap();
-        app.handle_session_agent_message(
-            &parent_id,
-            AgentMessage::ResponseChunk("hello".into()),
-        );
+        app.handle_session_agent_message(&parent_id, AgentMessage::ResponseChunk("hello".into()));
 
         // Now dispatch Compacted with the SAME session id (no child).
         app.handle_session_agent_message(
@@ -1530,11 +1575,7 @@ mod compaction_same_session_tests {
             },
         );
 
-        assert_eq!(
-            app.active_session_id,
-            before_id,
-            "must NOT switch session"
-        );
+        assert_eq!(app.active_session_id, before_id, "must NOT switch session");
         assert_eq!(
             app.active_session().unwrap().messages.len(),
             before_len + 1,

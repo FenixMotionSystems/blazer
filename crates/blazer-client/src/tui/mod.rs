@@ -19,9 +19,9 @@ pub mod i18n;
 mod agents_config_io;
 mod animation;
 mod app_agents_modal;
-mod app_click;
 mod app_chatgpt_direct;
 mod app_chatgpt_modal;
+mod app_click;
 mod app_client_config;
 mod app_command_menu;
 mod commands;
@@ -33,6 +33,7 @@ pub use run_loop::run_app;
 mod app_compaction;
 mod app_compaction_helpers;
 mod app_context_metrics;
+mod app_help;
 mod app_history;
 mod app_input;
 mod app_llm_config;
@@ -41,7 +42,6 @@ mod app_mcp_picker;
 mod app_message_state;
 mod app_model_picker;
 mod app_model_selection;
-mod app_help;
 mod app_provider_picker;
 mod app_revert_picker;
 mod app_scroll;
@@ -50,19 +50,19 @@ mod app_session_meta;
 mod app_session_picker;
 mod app_session_state;
 mod app_sync_modal;
+mod app_task_models_modal;
 mod app_theme;
-mod app_usage;
 mod app_tool_approval;
 mod app_undo_redo;
-mod app_task_models_modal;
-mod task_models;
+mod app_usage;
 pub mod chrome;
 mod clipboard;
 mod config_paths;
 mod image_utils;
-mod platform;
 pub mod messages;
+mod platform;
 mod session_sync;
+mod task_models;
 mod text_utils;
 pub mod theme;
 pub mod tools_ui;
@@ -74,7 +74,7 @@ use crate::tui::tools_ui::{DiffLine, DiffType, ToolModal};
 use anyhow::Result;
 use blazer_common::llm::{
     create_provider, fetch_openai_compat_models, resolve_direct_provider, server_relay_base_url,
-    server_relay_provider_config, valid_efforts_for_provider, ChatInput,
+    server_relay_provider_config, valid_efforts_for_provider, ChatInput, ImageAttachment,
     ChatMessage as LlmChatMessage, ProviderConfig, ProviderKind, StreamEvent,
 };
 use blazer_common::ClientSurface;
@@ -83,19 +83,18 @@ use blazer_common::{
     store_provider_api_key,
 };
 use blazer_common::{
-    build_memory_prompt_with_options, build_system_prompt_with_workspace, ChatMessage, ClientMessage,
-    MemoryRoot, MemoryScope, MessageRole, PromptExecutionMode, PromptProfile, PromptWorkload,
-    Session, ToolExecution, ToolExecutionResult, ToolMetadata, ToolPermissions, ToolStatus,
-    ToolType,
+    build_memory_prompt_with_options, build_system_prompt_with_workspace, ChatMessage,
+    ClientMessage, MemoryRoot, MemoryScope, MessageRole, PromptExecutionMode, PromptProfile,
+    PromptWorkload, Session, ToolExecution, ToolExecutionResult, ToolMetadata, ToolPermissions,
+    ToolStatus, ToolType,
 };
 use blazer_common::{expand_env_placeholders, load_dotenv_for_path};
 use blazer_core::lsp::hook::LspDiagnosticsHook;
 use blazer_core::{
     build_away_summary, estimate_conversation_tokens, now_ts, parse_compaction_output,
-    AgentBuilder, AgentMessage, CommandPriority,
-    CommandQueue, HostMessage, McpToolEntry, PermissionMode, QueuedCommand, SessionEntry,
-    SessionIndexEntry, SessionStore, WorkspaceChangeHook, AWAY_SUMMARY_PREFIX, COMPACTION_PROMPT,
-    COMPACTION_RESPONSE_MAX_TOKENS,
+    AgentBuilder, AgentMessage, CommandPriority, CommandQueue, HostMessage, McpToolEntry,
+    PermissionMode, QueuedCommand, SessionEntry, SessionIndexEntry, SessionStore,
+    WorkspaceChangeHook, AWAY_SUMMARY_PREFIX, COMPACTION_PROMPT, COMPACTION_RESPONSE_MAX_TOKENS,
     DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
 };
 use clipboard::{clipboard_has_image, try_copy_to_clipboard, try_paste_from_clipboard};
@@ -110,11 +109,11 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use task_models::TaskSlot;
 use text_utils::{
     agent_message_kind, delete_range, next_char_boundary, next_word_boundary, prev_char_boundary,
     previous_word_boundary,
 };
-use task_models::TaskSlot;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_util::sync::CancellationToken;
 use unic_langid::LanguageIdentifier;
@@ -248,6 +247,8 @@ pub struct App {
     /// When the last Up arrived, to tell a held key from a fresh press on the
     /// terminals that report both as `Press`.
     pub(crate) last_arrow_up: Option<Instant>,
+    /// Matching repeat guard for Down/history-forward navigation.
+    pub(crate) last_arrow_down: Option<Instant>,
     /// What the active provider last said is left of the subscription.
     ///
     /// On the App and not on a session: the allowance belongs to the account,
@@ -467,12 +468,8 @@ pub struct App {
     // --- Sub-agent view state ---
     pub(crate) sub_agent_view: SubAgentView,
     pub(crate) sub_agent_focus: Option<String>, // session_id with keyboard focus in SubAgents grid
-    pub(crate) image_preview_cache: Option<(
-        String,
-        ratatui_image::protocol::StatefulProtocol,
-        u32,
-        u32,
-    )>,
+    pub(crate) image_preview_cache:
+        Option<(String, ratatui_image::protocol::StatefulProtocol, u32, u32)>,
 
     // --- Render perf caches ---
     /// Cached result of `resolved_max_context_tokens()`. Invalidated when model/provider changes.
@@ -558,6 +555,7 @@ impl Default for App {
             session_delete_toast: None,
             history_hint_toast: None,
             last_arrow_up: None,
+            last_arrow_down: None,
             usage_windows: Vec::new(),
             spent_tokens: Default::default(),
             theme,
@@ -642,7 +640,8 @@ impl Default for App {
             cached_system_prompt_session_mode: None,
             backend_refresh_tx: None,
             refreshing_backend: false,
-            transcript_height_cache: crate::tui::render::height_cache::TranscriptHeightCache::default(),
+            transcript_height_cache:
+                crate::tui::render::height_cache::TranscriptHeightCache::default(),
         }
     }
 }
@@ -1002,7 +1001,9 @@ impl App {
                 for tool in &mut message.tools {
                     if matches!(
                         tool.status,
-                        ToolStatus::Running { .. } | ToolStatus::Pending | ToolStatus::AwaitingApproval
+                        ToolStatus::Running { .. }
+                            | ToolStatus::Pending
+                            | ToolStatus::AwaitingApproval
                     ) {
                         tool.status = ToolStatus::Rejected;
                     }
@@ -1094,21 +1095,17 @@ impl App {
                 || lower == "!reminder"
             {
                 let clean = strip_type_prefix(&raw);
-                // Same 3-way check as handle_submit()'s own busy-gate (mod.rs:765) and
-                // the Ctrl+Enter keybind (run_loop.rs) — missing WaitingUserInput here
-                // let a "!reminder ..." message fall through to normal submit while an
-                // AskUserQuestion was pending, silently queuing it instead of sending it
-                // as a non-interrupting HostMessage::Reminder.
                 let is_busy = self.is_agent_busy();
                 if is_busy {
-                    if let Some(s) = self.active_session() {
-                        if let Some(tx) = &s.agent_host_tx {
-                            let _ = tx.send(HostMessage::Reminder { text: clean });
+                    if self.send_active_reminder(clean) {
+                        if let Some(session) = self.active_session_mut() {
+                            session.input.clear();
+                            session.input_cursor = 0;
                         }
-                    }
-                    if let Some(s) = self.active_session_mut() {
-                        s.input.clear();
-                        s.input_cursor = 0;
+                    } else {
+                        self.push_system_message(
+                            i18n::t(&self.lang, "reminder-failed", &[]).to_string(),
+                        );
                     }
                     return;
                 } else {
@@ -1154,12 +1151,14 @@ impl App {
                 Some(s) => s,
                 None => return,
             };
-            if s.input.trim().is_empty() {
+            if s.input.trim().is_empty() && s.pending_images.is_empty() {
                 return;
             }
             let user_input = s.input.trim().to_string();
-            s.input_history.push(user_input.clone());
-            s.input_history_index = None;
+            if !user_input.is_empty() {
+                s.input_history.push(user_input.clone());
+                s.input_history_index = None;
+            }
             s.input_draft.clear();
             s.input.clear();
             s.input_cursor = 0;
@@ -1492,11 +1491,12 @@ impl App {
             // than inheriting whatever the catalog guessed for the main model.
             config.vision_supported = true;
             let model_name = config.model_name.clone();
-            builder = builder.image_analysis_runtime(blazer_core::tools::image::ImageAnalysisRuntime {
-                provider: create_provider(config),
-                provider_label: model_name.clone().unwrap_or_else(|| "vision".to_string()),
-                model_name,
-            });
+            builder =
+                builder.image_analysis_runtime(blazer_core::tools::image::ImageAnalysisRuntime {
+                    provider: create_provider(config),
+                    provider_label: model_name.clone().unwrap_or_else(|| "vision".to_string()),
+                    model_name,
+                });
         }
         if let Some(url) = server_tool_base_url {
             builder = builder.tool_runtime_hint(format!(
@@ -1697,7 +1697,8 @@ fn build_local_host_manifest(
             })
         })
         .collect::<Vec<_>>();
-    let advertise_image_analysis = should_advertise_image_analysis(vision_configured, native_vision_supported);
+    let advertise_image_analysis =
+        should_advertise_image_analysis(vision_configured, native_vision_supported);
     let available_tools = ToolType::all()
         .iter()
         .filter(|tool| {
@@ -2166,7 +2167,8 @@ mod is_agent_busy_tests {
         let focused_session = app.active_session_id.clone();
         let queued = QueuedCommand::UserMessage("member completion wake".into());
 
-        app.command_queue.push(queued.clone(), CommandPriority::Normal);
+        app.command_queue
+            .push(queued.clone(), CommandPriority::Normal);
 
         assert_eq!(app.command_queue.pop(), Some(queued));
         assert!(
@@ -2283,7 +2285,10 @@ mod sub_agent_rotation_tests {
     #[test]
     fn rotation_anchor_climbs_to_top_level_parent_from_nested_subagent() {
         let mut app = App::default();
-        let coord = app.active_session_id.clone().expect("default active session");
+        let coord = app
+            .active_session_id
+            .clone()
+            .expect("default active session");
         app.sessions
             .insert("sub-a".into(), subagent("sub-a", Some(&coord)));
         app.sessions
@@ -2309,8 +2314,10 @@ mod sub_agent_rotation_tests {
     fn orphan_subagent_falls_back_to_swarm_coordinator() {
         let mut app = App::default();
         app.swarm_coordinator_id = Some("coordinator-1".into());
-        app.sessions
-            .insert("coordinator-1".into(), session_state::TuiSessionState::new("coordinator-1".into()));
+        app.sessions.insert(
+            "coordinator-1".into(),
+            session_state::TuiSessionState::new("coordinator-1".into()),
+        );
         app.sessions
             .insert("orphan".into(), subagent("orphan", None));
         app.sessions
@@ -2328,8 +2335,14 @@ mod sub_agent_rotation_tests {
     #[test]
     fn top_level_session_still_anchors_to_itself() {
         let mut app = App::default();
-        let coord = app.active_session_id.clone().expect("default active session");
-        assert_eq!(app.sub_agent_parent_session_id().as_deref(), Some(coord.as_str()));
+        let coord = app
+            .active_session_id
+            .clone()
+            .expect("default active session");
+        assert_eq!(
+            app.sub_agent_parent_session_id().as_deref(),
+            Some(coord.as_str())
+        );
     }
 
     // P9 — Alt+0 jumps to the Coordinator view; Alt+1..Alt+9 jump to
@@ -2338,7 +2351,10 @@ mod sub_agent_rotation_tests {
     #[test]
     fn alt_zero_jumps_to_coordinator() {
         let mut app = App::default();
-        let coord = app.active_session_id.clone().expect("default active session");
+        let coord = app
+            .active_session_id
+            .clone()
+            .expect("default active session");
         app.sessions
             .insert("sub-a".into(), subagent("sub-a", Some(&coord)));
         app.sub_agent_view = crate::tui::SubAgentView::SubAgentFull("sub-a".into());
@@ -2353,7 +2369,10 @@ mod sub_agent_rotation_tests {
     #[test]
     fn alt_digit_jumps_to_nth_subagent() {
         let mut app = App::default();
-        let coord = app.active_session_id.clone().expect("default active session");
+        let coord = app
+            .active_session_id
+            .clone()
+            .expect("default active session");
         for (i, id) in ["a", "b", "c"].iter().enumerate() {
             let sid = format!("sub-{}", id);
             let mut s = subagent(&sid, Some(&coord));
@@ -2377,7 +2396,10 @@ mod sub_agent_rotation_tests {
     #[test]
     fn alt_digit_out_of_range_is_a_no_op() {
         let mut app = App::default();
-        let coord = app.active_session_id.clone().expect("default active session");
+        let coord = app
+            .active_session_id
+            .clone()
+            .expect("default active session");
         let mut s = subagent("only", Some(&coord));
         s.is_agent_running = true;
         app.sessions.insert("only".into(), s);
@@ -2414,7 +2436,10 @@ mod sub_agent_rotation_tests {
             s.scroll_offset = 1_000;
         }
         let sel = app.selection_anchor.as_ref().unwrap();
-        assert_eq!(sel.content_line, 8, "content_line is preserved through scroll");
+        assert_eq!(
+            sel.content_line, 8,
+            "content_line is preserved through scroll"
+        );
         assert_eq!(sel.col, 10, "col is preserved through scroll");
         // The screen row is derived as `content_line - scroll_offset + chat_area.y`.
         // With saturated math that becomes 0 + 5 = chat_area.y (clamped).
@@ -2582,10 +2607,7 @@ mod swarm_panel_visibility_tests {
 
 #[cfg(test)]
 mod memory_manifest_tests {
-    fn build_local_host_manifest_for_test(
-        vision_configured: bool,
-        native_vision: bool,
-    ) -> String {
+    fn build_local_host_manifest_for_test(vision_configured: bool, native_vision: bool) -> String {
         super::build_local_host_manifest(
             std::path::Path::new("/tmp/workspace"),
             std::path::Path::new("/tmp/global_memory"),
@@ -2601,10 +2623,22 @@ mod memory_manifest_tests {
     fn image_analysis_is_advertised_only_when_it_is_both_configured_and_needed() {
         // Three of four cases withhold it. The one that advertises is the whole
         // point of the feature: a model that cannot see, plus a helper that can.
-        assert!(!super::should_advertise_image_analysis(false, false), "no helper, no native vision: nothing to offer");
-        assert!(!super::should_advertise_image_analysis(false, true), "native vision, no helper");
-        assert!(!super::should_advertise_image_analysis(true, true), "native vision makes the helper redundant");
-        assert!(super::should_advertise_image_analysis(true, false), "helper configured and the model cannot see");
+        assert!(
+            !super::should_advertise_image_analysis(false, false),
+            "no helper, no native vision: nothing to offer"
+        );
+        assert!(
+            !super::should_advertise_image_analysis(false, true),
+            "native vision, no helper"
+        );
+        assert!(
+            !super::should_advertise_image_analysis(true, true),
+            "native vision makes the helper redundant"
+        );
+        assert!(
+            super::should_advertise_image_analysis(true, false),
+            "helper configured and the model cannot see"
+        );
     }
 
     #[test]
@@ -2832,8 +2866,15 @@ mod cancelled_turn_tool_card_tests {
 
         let session = &app.sessions[&active];
         assert!(session.streaming_response.is_none());
-        let tools = &session.messages.last().expect("finalized live segment").tools;
-        assert!(matches!(tools[0].status, ToolStatus::Success { duration_ms: 7 }));
+        let tools = &session
+            .messages
+            .last()
+            .expect("finalized live segment")
+            .tools;
+        assert!(matches!(
+            tools[0].status,
+            ToolStatus::Success { duration_ms: 7 }
+        ));
         assert!(tools[0].result.as_ref().unwrap().output.contains("+new"));
         assert!(matches!(tools[1].status, ToolStatus::Rejected));
     }
@@ -2849,7 +2890,8 @@ mod cancelled_turn_tool_card_tests {
         let active = app.active_session_id.clone().expect("default session");
         {
             let s = app.sessions.get_mut(&active).unwrap();
-            s.spawned_at = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(90));
+            s.spawned_at =
+                std::time::Instant::now().checked_sub(std::time::Duration::from_secs(90));
             s.is_agent_running = true;
             s.current_tool_activity = Some("calling".into());
         }
@@ -2857,10 +2899,19 @@ mod cancelled_turn_tool_card_tests {
         app.abandon_active_turn();
 
         let s = &app.sessions[&active];
-        assert!(s.current_tool_activity.is_none(), "the card still says what it was doing");
-        assert!(s.completed_at.is_some(), "the timer has nothing to freeze on");
+        assert!(
+            s.current_tool_activity.is_none(),
+            "the card still says what it was doing"
+        );
+        assert!(
+            s.completed_at.is_some(),
+            "the timer has nothing to freeze on"
+        );
         let frozen = s.elapsed_label();
         assert_eq!(frozen, s.elapsed_label());
-        assert!(frozen.starts_with("1m"), "expected the 90s the turn lasted, got {frozen}");
+        assert!(
+            frozen.starts_with("1m"),
+            "expected the 90s the turn lasted, got {frozen}"
+        );
     }
 }

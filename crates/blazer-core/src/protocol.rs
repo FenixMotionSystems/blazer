@@ -49,8 +49,14 @@ pub enum HostMessage {
     UserInputResponse(String),
 
     /// User annotation — added to system prompt notes on the next agent turn.
-    /// Does not interrupt current generation.
-    Reminder { text: String },
+    /// Does not interrupt current generation. Images use the same path-based
+    /// representation as normal TUI turns and are copied into session assets
+    /// when the reminder is consumed.
+    Reminder {
+        text: String,
+        #[serde(default)]
+        images: Vec<blazer_common::llm::ImageAttachment>,
+    },
 
     /// Host/runtime metadata — added to system prompt notes on the next agent turn.
     /// Does not interrupt current generation and is not user-authored content.

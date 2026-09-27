@@ -19,10 +19,10 @@ use crate::tui::messages::wrap_char_ranges;
 use crate::tui::modals::AppModal;
 use crate::tui::modals::{
     render_agent_delete_confirm_modal, render_agent_new_modal, render_agents_list_modal,
-    render_effort_picker_modal, render_help_modal, render_image_preview_modal,
-    render_mcp_action_picker_modal, render_mcp_registry_picker_modal,
+    render_chatgpt_modal, render_effort_picker_modal, render_help_modal,
+    render_image_preview_modal, render_mcp_action_picker_modal, render_mcp_registry_picker_modal,
     render_model_picker_modal, render_provider_custom_modal, render_provider_picker_modal,
-    render_chatgpt_modal, render_revert_picker_modal, render_session_picker_modal, render_sync_modal,
+    render_revert_picker_modal, render_session_picker_modal, render_sync_modal,
     render_task_models_modal, render_theme_picker_modal,
 };
 use crate::tui::tools_ui::render_tool_modal;
@@ -32,11 +32,14 @@ use ratatui::{
     Frame,
 };
 
-fn input_visual_lines(input: &str, available_width: usize) -> usize {
+fn input_visual_lines(input: &str, cursor: usize, available_width: usize) -> usize {
     if available_width == 0 {
         return 1;
     }
-    let chars: Vec<char> = input.chars().collect();
+    let mut chars: Vec<char> = input.chars().collect();
+    if cursor >= input.len() {
+        chars.push('\u{00a0}');
+    }
     wrap_char_ranges(&chars, available_width).len().max(1)
 }
 
@@ -74,7 +77,8 @@ pub fn ui(f: &mut Frame, app: &mut App) {
     let session_input = app
         .active_session()
         .map_or(String::new(), |s| s.input.clone());
-    let text_lines = input_visual_lines(&session_input, available_input_width)
+    let session_cursor = app.active_session().map_or(0, |s| s.input_cursor);
+    let text_lines = input_visual_lines(&session_input, session_cursor, available_input_width)
         .min(4)
         .max(1) as u16;
     let queue_extra: u16 = if app.command_queue.is_empty() { 0 } else { 1 };
@@ -217,12 +221,12 @@ fn render_swarm_spawn_approval_modal(
     app: &mut App,
     theme: &crate::tui::theme::Theme,
 ) {
+    use crate::tui::modals::hints;
     use ratatui::{
         style::{Modifier, Style},
         text::{Line, Span},
         widgets::{Clear, Paragraph, Wrap},
     };
-    use crate::tui::modals::hints;
 
     let m = match &app.modal {
         Some(AppModal::SwarmSpawnApproval(m)) => m,
@@ -528,11 +532,8 @@ mod swarm_spawn_approval_render_tests {
         // same 70×70 box as the rest and scrolls when the content is longer.
         for (w, h) in [(120u16, 60u16), (80, 24)] {
             let (_screen, area, _buf_w) = render_with_size(w, h);
-            let expected = crate::tui::modals::centered_rect(
-                70,
-                70,
-                ratatui::layout::Rect::new(0, 0, w, h),
-            );
+            let expected =
+                crate::tui::modals::centered_rect(70, 70, ratatui::layout::Rect::new(0, 0, w, h));
             assert_eq!(area, expected, "not the standard box at {w}x{h}");
         }
     }
@@ -631,7 +632,10 @@ mod swarm_panel_rect_lifetime_tests {
     fn a_finished_swarm_leaves_no_rects_to_steal_the_parents_wheel() {
         let mut app = App::default();
         app.startup_complete = true;
-        let coord = app.active_session_id.clone().expect("default active session");
+        let coord = app
+            .active_session_id
+            .clone()
+            .expect("default active session");
 
         // The coordinator needs a transcript taller than the viewport, or
         // there is no scroll for the wheel to steal in the first place.

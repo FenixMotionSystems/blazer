@@ -2391,6 +2391,12 @@ pub fn sanitize_user_content(content: &str) -> String {
     visible
 }
 
+/// A reminder is human-authored content delivered at a safe boundary rather
+/// than as a new interrupting turn. It remains visible as the user's message
+/// in the transcript while the model-history loader reapplies the reminder
+/// wrapper.
+pub const REMINDER_KIND: &str = "reminder";
+
 /// `SessionEntry::User::kind` for a turn the runtime wrote into the user slot
 /// rather than the human typing it: the research reviewer's critique, the
 /// automated goal check, a background task reporting back.

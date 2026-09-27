@@ -34,7 +34,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use blazer_common::llm::{ChatInput, ChatMessage, LlmProvider, StreamEvent};
+use blazer_common::llm::{ChatInput, ChatMessage, ImageAttachment, LlmProvider, StreamEvent};
 
 use crate::compaction::{
     estimate_conversation_tokens, estimate_tokens, parse_compaction_output, CompactionConfig,
@@ -61,6 +61,13 @@ use crate::{builtin_agent_definition, AgentDefinition, PermissionMode};
 // =============================================================================
 // Agent
 // =============================================================================
+
+#[derive(Debug)]
+struct PendingUserReminder {
+    text: String,
+    images: Vec<ImageAttachment>,
+    received_while: &'static str,
+}
 
 /// Core agent: manages conversation state, tool execution, and session persistence.
 pub struct Agent {
@@ -142,6 +149,7 @@ pub struct Agent {
     // Hooks
     hooks: Vec<Arc<dyn AgentHook>>,
     pending_system_reminders: Vec<String>,
+    pending_user_reminders: Vec<PendingUserReminder>,
     steer_pending: Option<String>,
 
     // Payload attached to the most recent tool approval (batch approval modal:
@@ -1352,11 +1360,8 @@ impl Agent {
                         Some(HostMessage::UserInputResponse(response)) => {
                             self.handle_user_response(response).await?;
                         }
-                        Some(HostMessage::Reminder { text }) => {
-                            self.pending_system_reminders.push(format!(
-                                "[User annotation while agent was running]: {}",
-                                text
-                            ));
+                        Some(HostMessage::Reminder { text, images }) => {
+                            self.queue_user_reminder(text, images, "while agent was running");
                         }
                         Some(HostMessage::RuntimeContext { text }) => {
                             self.pending_system_reminders.push(format!(
@@ -1876,22 +1881,39 @@ impl Agent {
     // Internal helpers
     // -------------------------------------------------------------------------
 
+    fn queue_user_reminder(
+        &mut self,
+        text: String,
+        images: Vec<ImageAttachment>,
+        received_while: &'static str,
+    ) {
+        self.pending_user_reminders.push(PendingUserReminder {
+            text,
+            images,
+            received_while,
+        });
+    }
+
     /// Drain non-interrupting messages from host_rx. Call at the top of each agent loop iteration.
-    /// Handles: HostMessage::Reminder/RuntimeContext → pending_system_reminders,
+    /// Handles: HostMessage::Reminder/RuntimeContext → pending reminders,
     /// HostMessage::Steer → steer_pending.
     pub(crate) fn drain_host_reminders(&mut self) {
-        let Some(ref mut hrx) = self.host_rx else {
-            tracing::debug!(target: "blazer::reminders", "drain_host_reminders: host_rx is None, nothing to drain");
-            return;
+        let messages = {
+            let Some(receiver) = self.host_rx.as_mut() else {
+                tracing::debug!(target: "blazer::reminders", "drain_host_reminders: host_rx is None, nothing to drain");
+                return;
+            };
+            let mut messages = Vec::new();
+            while let Ok(message) = receiver.try_recv() {
+                messages.push(message);
+            }
+            messages
         };
-        while let Ok(msg) = hrx.try_recv() {
+        for msg in messages {
             match msg {
-                HostMessage::Reminder { text } => {
-                    tracing::info!(target: "blazer::reminders", text = %text, "received HostMessage::Reminder, queuing into pending_system_reminders");
-                    self.pending_system_reminders.push(format!(
-                        "[User annotation while agent was running]: {}",
-                        text
-                    ));
+                HostMessage::Reminder { text, images } => {
+                    tracing::info!(target: "blazer::reminders", has_images = !images.is_empty(), "received HostMessage::Reminder");
+                    self.queue_user_reminder(text, images, "while agent was running");
                 }
                 HostMessage::RuntimeContext { text } => {
                     self.pending_system_reminders.push(format!(
@@ -1926,11 +1948,8 @@ impl Agent {
     pub(crate) fn apply_host_messages_from_tool(&mut self, messages: Vec<HostMessage>) {
         for msg in messages {
             match msg {
-                HostMessage::Reminder { text } => {
-                    self.pending_system_reminders.push(format!(
-                        "[User annotation while agent was running]: {}",
-                        text
-                    ));
+                HostMessage::Reminder { text, images } => {
+                    self.queue_user_reminder(text, images, "while agent was running");
                 }
                 HostMessage::RuntimeContext { text } => {
                     self.pending_system_reminders.push(format!(
@@ -2178,12 +2197,9 @@ impl Agent {
                             return Some(MemberTurnInput::DurableWake);
                         }
                         Some(HostMessage::Cancel) | None => return None,
-                        Some(HostMessage::Reminder { text }) => {
+                        Some(HostMessage::Reminder { text, images }) => {
                             // Applies to the NEXT turn, whenever one starts.
-                            self.pending_system_reminders.push(format!(
-                                "[User annotation while agent was idle]: {}",
-                                text
-                            ));
+                            self.queue_user_reminder(text, images, "while agent was idle");
                         }
                         Some(HostMessage::RuntimeContext { text }) => {
                             self.pending_system_reminders.push(format!(
@@ -3277,6 +3293,7 @@ impl Agent {
                     },
                     _ => HostMessage::Reminder {
                         text: message.clone(),
+                        images: Vec::new(),
                     },
                 };
                 if host_tx.send(host_msg).is_ok() {
@@ -6571,12 +6588,9 @@ mod host_reminder_tests {
     use crate::agent::goal_judge_test_support::FakeLlmProvider;
     use crate::protocol::HostMessage;
 
-    // Ctrl+Enter reminders / runtime context / steer: tracing was added long
-    // ago to *observe* whether these reach the agent, but delivery itself was
-    // never pinned by a test. This locks the drain contract: Reminder and
-    // RuntimeContext land (wrapped) in pending_system_reminders — which the
-    // run loop injects verbatim into the next iteration's <system_reminders>
-    // block — and Steer lands in steer_pending.
+    // Locks the drain contract: human Reminder messages keep their text and
+    // images in pending_user_reminders, RuntimeContext remains runtime-only,
+    // and Steer lands in steer_pending.
     #[tokio::test]
     async fn reminders_runtime_context_and_steer_are_drained_into_turn_state() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -6595,6 +6609,10 @@ mod host_reminder_tests {
         host_tx
             .send(HostMessage::Reminder {
                 text: "no toques main".into(),
+                images: vec![ImageAttachment {
+                    path: "/tmp/reminder.png".into(),
+                    mime_type: "image/png".into(),
+                }],
             })
             .unwrap();
         host_tx
@@ -6610,19 +6628,22 @@ mod host_reminder_tests {
 
         agent.drain_host_reminders();
 
+        assert_eq!(agent.pending_user_reminders.len(), 1);
+        assert_eq!(agent.pending_user_reminders[0].text, "no toques main");
+        assert_eq!(agent.pending_user_reminders[0].images.len(), 1);
         assert!(
             agent
                 .pending_system_reminders
                 .iter()
-                .any(|r| r.contains("no toques main")),
-            "Ctrl+Enter reminder must be queued for <system_reminders> injection"
+                .any(|reminder| reminder.contains("canvas abierto")),
+            "runtime context must stay in the runtime-only queue"
         );
         assert!(
             agent
                 .pending_system_reminders
                 .iter()
-                .any(|r| r.contains("canvas abierto")),
-            "runtime context must be queued for <system_reminders> injection"
+                .all(|reminder| !reminder.contains("no toques main")),
+            "human reminders must not be reduced to text-only runtime context"
         );
         assert_eq!(agent.steer_pending.as_deref(), Some("cambia de plan"));
     }
@@ -6641,6 +6662,7 @@ mod host_reminder_tests {
             .expect("agent builds");
         agent.drain_host_reminders();
         assert!(agent.pending_system_reminders.is_empty());
+        assert!(agent.pending_user_reminders.is_empty());
         assert!(agent.steer_pending.is_none());
     }
 }

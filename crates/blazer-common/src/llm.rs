@@ -116,7 +116,7 @@ fn normalize_http_error_impl(status: u16, body: &str) -> String {
 ///
 /// The path is stored as-is; encoding happens lazily inside the provider's
 /// `build_messages()` call so the agent loop never deals with raw bytes.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ImageAttachment {
     /// Original file path on disk (shown in UI, used for loading).
     pub path: String,
