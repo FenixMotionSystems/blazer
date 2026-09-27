@@ -138,6 +138,19 @@ impl ImageAttachment {
             "jpg" | "jpeg" => "image/jpeg",
             "webp" => "image/webp",
             "gif" => "image/gif",
+            // Audio and video ride the same attachment: the MIME type is what
+            // decides which content part it becomes (see `build_messages`).
+            "wav" => "audio/wav",
+            "mp3" => "audio/mpeg",
+            "ogg" | "oga" | "opus" => "audio/ogg",
+            "flac" => "audio/flac",
+            "m4a" => "audio/mp4",
+            "mp4" | "m4v" => "video/mp4",
+            "mov" => "video/quicktime",
+            "webm" => "video/webm",
+            "avi" => "video/x-msvideo",
+            "wmv" => "video/x-ms-wmv",
+            "mkv" => "video/x-matroska",
             _ => "image/png",
         };
         Self {
@@ -1981,10 +1994,16 @@ impl OpenAiCompatClient {
     }
 
     /// Build the messages vec for async-openai from our provider-agnostic ChatInput.
+    /// The request's messages, plus the audio/video parts that `async-openai`
+    /// cannot express (it has no video at all, and only OpenAI's WAV/MP3 audio).
+    /// Those travel as placeholder text parts; `splice_media_parts` swaps them
+    /// in once the request is plain JSON.
     fn build_messages(
         input: &ChatInput,
-        vision_supported: bool,
-    ) -> Vec<ChatCompletionRequestMessage> {
+        media: MediaInputs,
+    ) -> (Vec<ChatCompletionRequestMessage>, Vec<serde_json::Value>) {
+        let vision_supported = media.vision;
+        let mut media_parts: Vec<serde_json::Value> = Vec::new();
         let mut msgs: Vec<ChatCompletionRequestMessage> = Vec::new();
 
         if !input.system.is_empty() {
@@ -2049,6 +2068,10 @@ impl OpenAiCompatClient {
                                 },
                             )];
                         for img in &msg.images {
+                            if let Some(kind) = MediaKind::of(&img.mime_type) {
+                                parts.push(media_part(img, kind, media, &mut media_parts));
+                                continue;
+                            }
                             if vision_supported {
                                 let data_url_result: Result<String, String> =
                                     if img.path.starts_with("data:") {
@@ -2124,7 +2147,127 @@ impl OpenAiCompatClient {
             }
         }
 
-        msgs
+        (msgs, media_parts)
+    }
+}
+
+/// What the model on the other end accepts besides text.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MediaInputs {
+    pub vision: bool,
+    pub audio: bool,
+    pub video: bool,
+    /// Xiaomi's API wants audio as a whole `data:` URI with no `format`;
+    /// OpenAI, OpenRouter and Gemini want bare base64 plus `format`.
+    pub audio_as_data_uri: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MediaKind {
+    Audio,
+    Video,
+}
+
+impl MediaKind {
+    fn of(mime: &str) -> Option<Self> {
+        if mime.starts_with("audio/") {
+            Some(Self::Audio)
+        } else if mime.starts_with("video/") {
+            Some(Self::Video)
+        } else {
+            None
+        }
+    }
+}
+
+/// Marks where a media part goes, inside a text part `async-openai` can carry.
+/// The NUL keeps it from ever matching text a person typed.
+const MEDIA_PLACEHOLDER: &str = "\u{0}blazer-media:";
+
+/// The content part for one audio or video attachment: a placeholder for the
+/// real part (pushed onto `media_parts`), or a plain note when the model
+/// cannot take it or the file cannot be read.
+fn media_part(
+    att: &ImageAttachment,
+    kind: MediaKind,
+    media: MediaInputs,
+    media_parts: &mut Vec<serde_json::Value>,
+) -> ChatCompletionRequestUserMessageContentPart {
+    let note = |text: String| {
+        ChatCompletionRequestUserMessageContentPart::Text(ChatCompletionRequestMessageContentPartText {
+            text,
+        })
+    };
+    let (word, supported) = match kind {
+        MediaKind::Audio => ("audio", media.audio),
+        MediaKind::Video => ("video", media.video),
+    };
+    let name = std::path::Path::new(&att.path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| att.path.clone());
+    if !supported {
+        return note(format!(
+            "[{word} attached: '{name}' — the current model does not accept {word}, file ignored]"
+        ));
+    }
+    let bytes = match std::fs::read(&att.path) {
+        Ok(bytes) => bytes,
+        Err(e) => return note(format!("[{word} '{name}' could not be read: {e}]")),
+    };
+    let data = B64.encode(&bytes);
+    let data_uri = format!("data:{};base64,{}", att.mime_type, data);
+    let part = match kind {
+        MediaKind::Audio if media.audio_as_data_uri => serde_json::json!({
+            "type": "input_audio",
+            "input_audio": { "data": data_uri },
+        }),
+        MediaKind::Audio => serde_json::json!({
+            "type": "input_audio",
+            "input_audio": { "data": data, "format": audio_format(&att.mime_type) },
+        }),
+        MediaKind::Video => serde_json::json!({
+            "type": "video_url",
+            "video_url": { "url": data_uri },
+        }),
+    };
+    media_parts.push(part);
+    note(format!("{MEDIA_PLACEHOLDER}{}", media_parts.len() - 1))
+}
+
+/// The `format` value OpenAI-style APIs expect for an audio MIME type.
+fn audio_format(mime: &str) -> String {
+    match mime {
+        "audio/mpeg" | "audio/mp3" => "mp3".to_string(),
+        "audio/wav" | "audio/x-wav" | "audio/wave" => "wav".to_string(),
+        "audio/mp4" | "audio/x-m4a" => "m4a".to_string(),
+        other => other.trim_start_matches("audio/").to_string(),
+    }
+}
+
+/// Replace each media placeholder in the serialized request with its real
+/// part (see `build_messages`).
+pub(crate) fn splice_media_parts(body: &mut serde_json::Value, parts: &[serde_json::Value]) {
+    if parts.is_empty() {
+        return;
+    }
+    let Some(messages) = body.get_mut("messages").and_then(|m| m.as_array_mut()) else {
+        return;
+    };
+    for message in messages {
+        let Some(content) = message.get_mut("content").and_then(|c| c.as_array_mut()) else {
+            continue;
+        };
+        for part in content.iter_mut() {
+            let index = part
+                .get("text")
+                .and_then(|t| t.as_str())
+                .and_then(|t| t.strip_prefix(MEDIA_PLACEHOLDER))
+                .and_then(|i| i.parse::<usize>().ok());
+            if let Some(real) = index.and_then(|i| parts.get(i)) {
+                *part = real.clone();
+            }
+        }
     }
 }
 
@@ -2168,6 +2311,9 @@ impl LlmProvider for OpenAiCompatClient {
         let max_tokens = input.max_tokens.or(self.config.max_tokens);
         let stop = self.config.stop_sequences.clone();
         let vision_flag = Arc::clone(&self.vision_supported);
+        let audio_supported = self.config.audio_supported;
+        let video_supported = self.config.video_supported;
+        let audio_as_data_uri = self.config.base_url.contains("xiaomimimo.com");
         let temperature_flag = Arc::clone(&self.temperature_supported);
         let url = self.chat_completions_url();
         let http = self.http.clone();
@@ -2228,7 +2374,15 @@ impl LlmProvider for OpenAiCompatClient {
 
                 let build_body =
                     |vision: bool, send_temperature: bool| -> Result<serde_json::Value, String> {
-                    let messages = Self::build_messages(&input, vision);
+                    let (messages, media_parts) = Self::build_messages(
+                        &input,
+                        MediaInputs {
+                            vision,
+                            audio: audio_supported,
+                            video: video_supported,
+                            audio_as_data_uri,
+                        },
+                    );
                     let mut builder = CreateChatCompletionRequestArgs::default();
                     builder
                         .model(&model)
@@ -2252,6 +2406,7 @@ impl LlmProvider for OpenAiCompatClient {
                         .map_err(|e| format!("request build error: {e}"))?;
                     let mut body = serde_json::to_value(&request)
                         .map_err(|e| format!("request serialization error: {e}"))?;
+                    splice_media_parts(&mut body, &media_parts);
                     crate::reasoning::apply_reasoning(
                         &mut body,
                         reasoning_style,
@@ -5831,5 +5986,131 @@ mod direct_provider_config_tests {
             "and a provider with no stored key is left keyless, not given another's"
         );
         assert_eq!(catalog["llamacpp"].base_url, "https://api.llamacpp.test");
+    }
+}
+
+#[cfg(test)]
+mod media_input_tests {
+    use super::*;
+
+    fn attachment(dir: &tempfile::TempDir, name: &str, bytes: &[u8]) -> ImageAttachment {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        ImageAttachment::from_path(path.to_string_lossy().into_owned())
+    }
+
+    fn input_with(att: ImageAttachment) -> ChatInput {
+        let mut message = ChatMessage::text("user", "mira esto");
+        message.images = vec![att];
+        ChatInput {
+            messages: vec![message],
+            ..Default::default()
+        }
+    }
+
+    /// The user message's content parts, as the provider will receive them.
+    fn sent_parts(input: &ChatInput, media: MediaInputs) -> Vec<serde_json::Value> {
+        let (messages, media_parts) = OpenAiCompatClient::build_messages(input, media);
+        let mut body = serde_json::json!({ "messages": messages });
+        splice_media_parts(&mut body, &media_parts);
+        body["messages"][0]["content"].as_array().cloned().unwrap_or_default()
+    }
+
+    const ALL: MediaInputs = MediaInputs {
+        vision: true,
+        audio: true,
+        video: true,
+        audio_as_data_uri: false,
+    };
+
+    #[test]
+    fn audio_and_video_extensions_are_recognised() {
+        assert_eq!(ImageAttachment::from_path("a.wav").mime_type, "audio/wav");
+        assert_eq!(ImageAttachment::from_path("a.MP3").mime_type, "audio/mpeg");
+        assert_eq!(ImageAttachment::from_path("a.ogg").mime_type, "audio/ogg");
+        assert_eq!(ImageAttachment::from_path("a.flac").mime_type, "audio/flac");
+        assert_eq!(ImageAttachment::from_path("a.m4a").mime_type, "audio/mp4");
+        assert_eq!(ImageAttachment::from_path("a.mp4").mime_type, "video/mp4");
+        assert_eq!(ImageAttachment::from_path("a.mov").mime_type, "video/quicktime");
+        assert_eq!(ImageAttachment::from_path("a.webm").mime_type, "video/webm");
+        assert_eq!(ImageAttachment::from_path("a.jpg").mime_type, "image/jpeg");
+        assert_eq!(ImageAttachment::from_path("a.png").mime_type, "image/png");
+    }
+
+    // OpenAI, OpenRouter and Gemini take audio as bare base64 plus a format.
+    #[test]
+    fn audio_goes_out_as_input_audio_with_its_format() {
+        let dir = tempfile::tempdir().unwrap();
+        let parts = sent_parts(&input_with(attachment(&dir, "nota.wav", b"RIFF")), ALL);
+        let audio = parts
+            .iter()
+            .find(|p| p["type"] == "input_audio")
+            .expect("an input_audio part");
+        assert_eq!(audio["input_audio"]["format"], "wav");
+        assert_eq!(audio["input_audio"]["data"], B64.encode(b"RIFF"));
+    }
+
+    // Xiaomi's own API wants the whole data URI and no format field.
+    #[test]
+    fn xiaomi_takes_audio_as_a_data_uri() {
+        let dir = tempfile::tempdir().unwrap();
+        let media = MediaInputs {
+            audio_as_data_uri: true,
+            ..ALL
+        };
+        let parts = sent_parts(&input_with(attachment(&dir, "nota.mp3", b"ID3")), media);
+        let audio = parts.iter().find(|p| p["type"] == "input_audio").unwrap();
+        assert_eq!(
+            audio["input_audio"]["data"],
+            format!("data:audio/mpeg;base64,{}", B64.encode(b"ID3"))
+        );
+        assert!(audio["input_audio"].get("format").is_none());
+    }
+
+    #[test]
+    fn video_goes_out_as_video_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let parts = sent_parts(&input_with(attachment(&dir, "clip.mp4", b"ftyp")), ALL);
+        let video = parts
+            .iter()
+            .find(|p| p["type"] == "video_url")
+            .expect("a video_url part");
+        assert_eq!(
+            video["video_url"]["url"],
+            format!("data:video/mp4;base64,{}", B64.encode(b"ftyp"))
+        );
+    }
+
+    // Same courtesy images already get: the model is told, so it can say so.
+    #[test]
+    fn a_model_that_cannot_hear_or_watch_gets_a_note_instead() {
+        let dir = tempfile::tempdir().unwrap();
+        let text_only = MediaInputs {
+            vision: false,
+            audio: false,
+            video: false,
+            audio_as_data_uri: false,
+        };
+        for (name, word) in [("nota.wav", "audio"), ("clip.mp4", "video")] {
+            let parts = sent_parts(&input_with(attachment(&dir, name, b"x")), text_only);
+            assert!(parts.iter().all(|p| p["type"] == "text"), "{name}: {parts:?}");
+            assert!(
+                parts
+                    .iter()
+                    .any(|p| p["text"].as_str().is_some_and(|t| t.contains(word) && t.contains(name))),
+                "{name}: no note in {parts:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn images_still_go_out_as_image_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let parts = sent_parts(&input_with(attachment(&dir, "foto.png", b"PNG")), ALL);
+        let image = parts.iter().find(|p| p["type"] == "image_url").expect("image_url");
+        assert_eq!(
+            image["image_url"]["url"],
+            format!("data:image/png;base64,{}", B64.encode(b"PNG"))
+        );
     }
 }
