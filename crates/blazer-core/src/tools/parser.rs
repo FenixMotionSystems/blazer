@@ -467,6 +467,79 @@ fn find_next_tool_close(text: &str) -> Option<(usize, usize)> {
     find_tag(text, true)
 }
 
+/// Cut every span of `text` that [`parse_tool_calls`] would read as tool
+/// markup: each opening tag, in whatever wrapper the model wore it, through the
+/// end of its close tag — plus the tags left over when a model wrote a close
+/// with no block before it.
+///
+/// It exists for the canonical rebuild of a persisted reply. Rebuilding the
+/// text from the calls the parser understood and then keeping the model's own
+/// markup alongside them would reparse into a SECOND copy of a call the turn
+/// already made, and the tool would run twice.
+///
+/// Fence bookkeeping mirrors `parse_tool_calls` exactly: a tag inside a ````
+/// block is the model explaining the format, which the parser never acts on, so
+/// it is prose and stays.
+pub(crate) fn strip_tool_markup(text: &str) -> String {
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut from = 0;
+    let mut in_fence = false;
+    loop {
+        let open = find_next_tool_open(&text[from..]);
+        let close = find_next_tool_close(&text[from..]);
+        let (at, len, opening) = match (open, close) {
+            (None, None) => break,
+            // Earliest tag wins, so the spans come out in text order and a
+            // closing tag never lands inside a block's own span.
+            (Some((o_at, _)), Some((c_at, c_len))) if c_at < o_at => (from + c_at, c_len, false),
+            (Some((o_at, o_len)), _) => (from + o_at, o_len, true),
+            (None, Some((c_at, c_len))) => (from + c_at, c_len, false),
+        };
+        if opening {
+            // Same fence test `parse_tool_calls` applies, on the same slice it
+            // applies it to: the text still to be scanned, not the whole reply.
+            // Counting from the start of the reply instead would leave the
+            // state one toggle off and swallow the real call that follows a
+            // fenced example.
+            if text[from..at].matches("```").count() % 2 == 1 {
+                in_fence = !in_fence;
+            }
+            if in_fence {
+                from = at + len;
+                continue;
+            }
+        } else if in_fence {
+            // The close of a fenced example: part of the explanation, not a tag.
+            from = at + len;
+            continue;
+        }
+        // A block the model never closed takes the rest of the text with it:
+        // past an unterminated tag there is no prose of its own, only the
+        // payload the truncated-call branch above would have read.
+        let end = if opening {
+            match find_next_tool_close(&text[at + len..]) {
+                Some((rel, close_len)) => at + len + rel + close_len,
+                None => text.len(),
+            }
+        } else {
+            at + len
+        };
+        spans.push((at, end));
+        from = end;
+    }
+    if spans.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for (at, end) in spans {
+        out.push_str(&text[cursor..at]);
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
 fn balanced_json_prefix(s: &str) -> Option<(&str, &str)> {
     let mut start = None;
     let mut stack = Vec::new();
@@ -1417,6 +1490,59 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, INVALID_TOOL_NAME, "bash must not run");
         assert_eq!(calls[0].arguments["tool"], "bash");
+    }
+
+    /// The canonical rebuild of a persisted reply keeps the model's prose and
+    /// re-renders its calls, so `strip_tool_markup` has to cut exactly what the
+    /// parser acts on: not a word more, and not a tag less.
+    #[test]
+    fn strip_tool_markup_cuts_exactly_what_the_parser_reads() {
+        let block = json_block(r#"{"name":"read_file","arguments":{"path":"a.rs"}}"#);
+        // A block, with the prose either side of it, is one span.
+        assert_eq!(
+            strip_tool_markup(&format!("antes {block} despues")).as_str(),
+            "antes  despues"
+        );
+        // Two blocks: the prose between them is prose and stays.
+        assert_eq!(strip_tool_markup(&format!("{block}y{block}")).as_str(), "y");
+        // A wrapper the parser tolerates is markup too, wrapper included.
+        let json = r#"{"name":"read_file","arguments":{"path":"a.rs"}}"#;
+        assert_eq!(
+            strip_tool_markup(&format!("<|tool_call>{json}</|tool_call>")).as_str(),
+            ""
+        );
+        // An unterminated block swallows the rest: past the tag there is only
+        // payload, which is the truncated call the parser falls back to.
+        assert_eq!(
+            strip_tool_markup(&format!("antes <tool_call>{json}")).as_str(),
+            "antes "
+        );
+        // A lone closing tag has no block, and would reparse as one.
+        assert_eq!(
+            strip_tool_markup("antes</tool_call>despues").as_str(),
+            "antesdespues"
+        );
+        // Nothing tag-shaped: the text is handed back untouched.
+        let prose = "una respuesta normal, sin nada que quitar";
+        assert_eq!(strip_tool_markup(prose), prose);
+    }
+
+    /// The fence rule is what keeps an EXPLANATION of the format readable once
+    /// the reply is rebuilt, and what keeps the real call after it from being
+    /// read as part of the example.
+    #[test]
+    fn strip_tool_markup_leaves_a_fenced_example_alone() {
+        let block = json_block(r#"{"name":"read_file","arguments":{"path":"a.rs"}}"#);
+        let example = format!("```\n{block}\n```\n");
+        let text = format!("El formato es:\n{example}{block}");
+        assert_eq!(
+            strip_tool_markup(&text).as_str(),
+            format!("El formato es:\n{example}").as_str()
+        );
+    }
+
+    fn json_block(json: &str) -> String {
+        format!("<tool_call>{json}</tool_call>")
     }
 
     /// DeepSeek-V4-Flash wraps the tag in its own special tokens and puts our

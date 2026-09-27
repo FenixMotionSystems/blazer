@@ -803,6 +803,11 @@ impl Agent {
                         rendered.push_str(&render_tool_call_block(&call.name, &call.arguments));
                     }
                     rendered
+                } else if !tool_calls.is_empty() {
+                    // Text mode is where the model's own markup can be wrong
+                    // (a doubly-opened tag parses fine), and whatever is
+                    // persisted here is what the next request sends back.
+                    canonical_text_response(&spoken, &tool_calls)
                 } else {
                     spoken.clone()
                 };
@@ -3277,6 +3282,75 @@ mod native_loop_tests {
                 .contains("wrapper this host does not accept")),
             "the model must be told exactly which form is accepted"
         );
+    }
+
+    /// THE reported bug, end to end: the model opened the tool_call tag twice
+    /// (sessions 7dd89161 and ad6e07df, ornith 35B). The parser is lenient so
+    /// the call ran — and then the broken markup was persisted and re-sent, and
+    /// the next reply copied it, and the next, until the model was writing lone
+    /// opening tags by the thousand. What history and the session store must
+    /// never see again is the model's own malformed text.
+    #[tokio::test]
+    async fn a_doubly_opened_tool_call_is_persisted_in_canonical_form() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::Token {
+                    content: "Lo abro.\n<tool_call>\n<tool_call>{\"name\": \"read_file\", \"arguments\": {\"path\": \"a.rs\"}}</tool_call>".into(),
+                },
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "Ya esta.".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("doubly-opened-tool-call".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+
+        agent
+            .run_loop_from_history("lee a.rs")
+            .await
+            .expect("the turn completes");
+
+        let expected = "Lo abro.\n<tool_call>{\"name\": \"read_file\", \"arguments\": {\"path\":\"a.rs\"}}</tool_call>";
+        let stored = agent
+            .history
+            .iter()
+            .find(|message| message.role == "assistant" && message.content.contains("read_file"))
+            .expect("the call is in the model history");
+        assert_eq!(stored.content, expected);
+        // The next request must carry the canonical text, not the model's.
+        let inputs = provider.inputs.lock().unwrap();
+        let requeued = inputs[1]
+            .messages
+            .iter()
+            .find(|message| message.content.contains("read_file"))
+            .expect("the assistant turn is re-sent to the provider");
+        assert_eq!(requeued.content, expected);
+        drop(inputs);
+
+        let entries = agent.session.load().expect("session entries load");
+        let persisted = entries
+            .iter()
+            .find_map(|entry| match entry {
+                crate::session::SessionEntry::Assistant { content, .. }
+                    if content.contains("read_file") =>
+                {
+                    Some(content.clone())
+                }
+                _ => None,
+            })
+            .expect("the call is in the stored session");
+        assert_eq!(persisted, expected);
     }
 
     /// THE reported bug: "todos escribieron un plan en vez de reportar". The

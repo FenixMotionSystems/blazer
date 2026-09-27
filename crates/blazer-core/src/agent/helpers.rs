@@ -367,6 +367,35 @@ pub(super) fn render_tool_call_block(name: &str, arguments: &serde_json::Value) 
     )
 }
 
+/// The canonical text form of a TEXT-MODE assistant reply: the prose the user
+/// saw, with every scrap of tool markup gone, plus one
+/// [`render_tool_call_block`] per parsed call — the same shape native mode
+/// persists, so neither a stored session nor the next request can tell which
+/// protocol produced a turn.
+///
+/// A reply with no parsed call is returned untouched: there is nothing to
+/// rebuild, and rewriting a plain answer would only lose what the model wrote.
+///
+/// Why the markup has to go even though the calls parse: sessions `7dd89161`
+/// and `ad6e07df` (ornith 35B) show the model writing the opening tag twice,
+/// `<tool_call>\n<tool_call>{…}</tool_call>`. The parser is lenient, so the
+/// call ran — and then that exact text was persisted, re-sent, and copied by
+/// the next reply, which opened the tag twice again. A model shown its own
+/// malformed markup learns it.
+pub(super) fn canonical_text_response(
+    spoken: &str,
+    calls: &[crate::tools::parser::ToolCallRequest],
+) -> String {
+    if calls.is_empty() {
+        return spoken.to_string();
+    }
+    let mut rendered = crate::tools::parser::strip_tool_markup(spoken);
+    for call in calls {
+        rendered.push_str(&render_tool_call_block(&call.name, &call.arguments));
+    }
+    rendered
+}
+
 pub(super) fn build_profile_listing(
     profiles: &BTreeMap<String, crate::UserAgentProfile>,
 ) -> String {
@@ -664,6 +693,144 @@ mod tests {
         assert_eq!(allowed.len(), 1);
         assert_eq!(allowed[0].id, "c1");
         assert_eq!(allowed[0].name, "read_file");
+    }
+
+    // =====================================================================
+    // canonical_text_response — the reply a text-mode turn persists
+    //
+    // Live bug (sessions 7dd89161 and ad6e07df, ornith 35B): the model wrote
+    // the opening tag twice, `<tool_call>\n<tool_call>{…}</tool_call>`.
+    // The parser is lenient, so the call ran — but that broken markup is what
+    // got persisted and re-sent, and the model copied its own mistake into the
+    // next call, then the next.
+    // =====================================================================
+
+    fn bash_calls(spoken: &str) -> Vec<crate::tools::parser::ToolCallRequest> {
+        crate::tools::parse_tool_calls(spoken, &[crate::tools::ToolType::Bash])
+    }
+
+    /// The whole point of the rebuild: canonical text must reparse into exactly
+    /// the calls it was built from. A leftover scrap of markup would reparse
+    /// into a SECOND call of the same tool, and the turn would run it twice.
+    #[track_caller]
+    fn assert_reparses_to(canonical: &str, calls: &[crate::tools::parser::ToolCallRequest]) {
+        let reparsed = bash_calls(canonical);
+        assert_eq!(reparsed.len(), calls.len(), "call count in {canonical:?}");
+        for (got, want) in reparsed.iter().zip(calls) {
+            assert_eq!(got.name, want.name);
+            assert_eq!(got.arguments, want.arguments);
+        }
+    }
+
+    #[test]
+    fn canonical_text_response_rewrites_a_doubly_opened_tool_call() {
+        let spoken = "Lo miro.\n<tool_call>\n<tool_call>{\"name\": \"bash\", \"arguments\": {\"command\": \"ls\"}}</tool_call>";
+        let calls = bash_calls(spoken);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            canonical_text_response(spoken, &calls),
+            "Lo miro.\n<tool_call>{\"name\": \"bash\", \"arguments\": {\"command\":\"ls\"}}</tool_call>"
+        );
+    }
+
+    #[test]
+    fn canonical_text_response_rewrites_a_triply_opened_tool_call() {
+        let spoken = "<tool_call>\n<tool_call>\n<tool_call>{\"name\": \"bash\", \"arguments\": {\"command\": \"ls\"}}</tool_call>";
+        let calls = bash_calls(spoken);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            canonical_text_response(spoken, &calls),
+            "<tool_call>{\"name\": \"bash\", \"arguments\": {\"command\":\"ls\"}}</tool_call>"
+        );
+    }
+
+    #[test]
+    fn canonical_text_response_keeps_the_prose_written_before_the_call() {
+        let spoken = "Primero reviso el índice.\n<tool_call>{\"name\": \"bash\", \"arguments\": {\"command\": \"ls\"}}</tool_call>";
+        let calls = bash_calls(spoken);
+        let canonical = canonical_text_response(spoken, &calls);
+        assert!(
+            canonical.starts_with("Primero reviso el índice.\n"),
+            "prose survives: {canonical:?}"
+        );
+    }
+
+    #[test]
+    fn canonical_text_response_renders_both_calls_of_a_two_call_reply() {
+        let spoken = "<tool_call>{\"name\": \"bash\", \"arguments\": {\"command\": \"ls\"}}</tool_call>ahora el otro<tool_call>{\"name\": \"bash\", \"arguments\": {\"command\": \"pwd\"}}</tool_call>";
+        let calls = bash_calls(spoken);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(
+            canonical_text_response(spoken, &calls),
+            "ahora el otro<tool_call>{\"name\": \"bash\", \"arguments\": {\"command\":\"ls\"}}</tool_call><tool_call>{\"name\": \"bash\", \"arguments\": {\"command\":\"pwd\"}}</tool_call>"
+        );
+    }
+
+    /// No parsed call means no reconstruction: a plain answer is stored exactly
+    /// as the model wrote it, markup and all.
+    #[test]
+    fn canonical_text_response_leaves_a_callless_reply_alone() {
+        let spoken = "No hace falta ninguna herramienta.";
+        assert_eq!(canonical_text_response(spoken, &[]), spoken);
+    }
+
+    /// A lone opening tag is what the model degenerated into: the parser reads
+    /// it as a truncated call, so the canonical text must not carry it.
+    #[test]
+    fn canonical_text_response_drops_loose_tags() {
+        let spoken =
+            "Listo<tool_call><tool_call>{\"name\": \"bash\", \"arguments\": {\"command\": \"ls\"}}";
+        let calls = bash_calls(spoken);
+        assert_eq!(calls.len(), 1);
+        let canonical = canonical_text_response(spoken, &calls);
+        assert_eq!(canonical.matches("<tool_call>").count(), 1, "{canonical:?}");
+        assert_reparses_to(&canonical, &calls);
+    }
+
+    /// deepseek-v4-flash wears its own envelope around the block. The parser
+    /// tolerates it, so the call is real and the markup must not survive: it
+    /// would reparse into a second call of the same tool.
+    #[test]
+    fn canonical_text_response_drops_a_wrapped_tool_call_the_parser_accepted() {
+        let spoken = "<｜DSML｜tool_call>{\"name\": \"bash\", \"arguments\": {\"command\": \"ls\"}}</｜DSML｜tool_call>";
+        let calls = bash_calls(spoken);
+        assert_eq!(calls.len(), 1, "the parser accepts the wrapper");
+        let canonical = canonical_text_response(spoken, &calls);
+        assert_eq!(
+            canonical,
+            "<tool_call>{\"name\": \"bash\", \"arguments\": {\"command\":\"ls\"}}</tool_call>"
+        );
+        assert_reparses_to(&canonical, &calls);
+    }
+
+    /// A fenced block is the model EXPLAINING the format, which the parser
+    /// leaves alone — so it is prose, and it stays in the stored answer.
+    #[test]
+    fn canonical_text_response_keeps_a_fenced_example_of_the_format() {
+        let spoken = "El formato es:\n```\n<tool_call>{\"name\": \"bash\"}</tool_call>\n```\n<tool_call>{\"name\": \"bash\", \"arguments\": {\"command\": \"ls\"}}</tool_call>";
+        let calls = bash_calls(spoken);
+        assert_eq!(calls.len(), 1);
+        let canonical = canonical_text_response(spoken, &calls);
+        assert!(
+            canonical.contains("```\n<tool_call>{\"name\": \"bash\"}</tool_call>\n```"),
+            "the example survives: {canonical:?}"
+        );
+        assert_reparses_to(&canonical, &calls);
+    }
+
+    #[test]
+    fn canonical_text_response_rebuilds_every_case_reparsing_to_the_same_calls() {
+        for spoken in [
+            "Lo miro.\n<tool_call>\n<tool_call>{\"name\": \"bash\", \"arguments\": {\"command\": \"ls\"}}</tool_call>",
+            "<tool_call>\n<tool_call>\n<tool_call>{\"name\": \"bash\", \"arguments\": {\"command\": \"ls\"}}</tool_call>",
+            "<tool_call><tool_call>{\"name\": \"bash\", \"arguments\": {\"command\": \"ls\"}}",
+            "Primero.\n<tool_call>{\"name\": \"bash\", \"arguments\": {\"command\": \"ls\"}}</tool_call>Despues.",
+            "<tool_call>{\"name\": \"bash\", \"arguments\": {\"command\": \"ls\"}}</tool_call>ahora el otro<tool_call>{\"name\": \"bash\", \"arguments\": {\"command\": \"pwd\"}}</tool_call>",
+        ] {
+            let calls = bash_calls(spoken);
+            assert!(!calls.is_empty(), "test input must parse: {spoken:?}");
+            assert_reparses_to(&canonical_text_response(spoken, &calls), &calls);
+        }
     }
 
     #[test]
