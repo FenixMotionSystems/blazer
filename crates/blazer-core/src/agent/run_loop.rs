@@ -1058,6 +1058,16 @@ impl Agent {
                         self.active_goal = None;
                     }
 
+                    // The drain above ran before compaction and the goal check,
+                    // and either can take a long while. A reminder sent during
+                    // them sits in the channel; closing now would drop it
+                    // unread. This is the last point before the turn is
+                    // announced over, so read once more and go around if so.
+                    self.drain_host_reminders();
+                    if !self.pending_user_reminders.is_empty() {
+                        continue;
+                    }
+
                     let estimated_context_tokens = self.estimated_context_tokens_now(None);
                     let reported_duration_ms = total_duration_ms.max(elapsed_ms_u64(loop_started));
                     let _ = self
@@ -2609,6 +2619,135 @@ mod native_loop_tests {
             });
             rx
         }
+    }
+
+    /// Call 0 answers; call 1 is the compaction summary, and the reminder is
+    /// sent while it runs; any later call answers "visto".
+    struct ReminderDuringCompactionProvider {
+        inputs: Mutex<Vec<ChatInput>>,
+        calls: std::sync::atomic::AtomicUsize,
+        host_tx: Mutex<Option<mpsc::UnboundedSender<HostMessage>>>,
+    }
+
+    impl LlmProvider for ReminderDuringCompactionProvider {
+        fn health(&self) -> Pin<Box<dyn Future<Output = anyhow::Result<LlmHealth>> + Send + '_>> {
+            Box::pin(async {
+                Ok(LlmHealth {
+                    status: "ok".into(),
+                    slots_idle: None,
+                    slots_processing: None,
+                })
+            })
+        }
+
+        fn stream_completion(
+            &self,
+            input: ChatInput,
+            _cancel: CancellationToken,
+        ) -> mpsc::Receiver<StreamEvent> {
+            self.inputs.lock().unwrap().push(input);
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if call == 1 {
+                if let Some(tx) = self.host_tx.lock().unwrap().take() {
+                    tx.send(HostMessage::Reminder {
+                        text: "llegó mientras compactaba".into(),
+                        images: Vec::new(),
+                    })
+                    .unwrap();
+                }
+            }
+            let content = match call {
+                0 => "listo",
+                1 => "<BRIEF>resumen</BRIEF>",
+                _ => "visto",
+            };
+            let (tx, rx) = mpsc::channel(8);
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(StreamEvent::Token {
+                        content: content.into(),
+                    })
+                    .await;
+                let _ = tx.send(done()).await;
+            });
+            rx
+        }
+    }
+
+    // Reported 2026-09-23: a reminder sent near the end of a turn was lost.
+    // The last drain ran BEFORE compaction and the rest of the turn's closing
+    // work, so one sent during that window reached the channel and was never
+    // read — compaction alone can take a long while. The turn must read it.
+    #[tokio::test]
+    async fn a_reminder_sent_while_the_turn_is_closing_is_not_lost() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+        let mut store =
+            crate::session::SessionStore::new_in_dir(dir.path(), "closing-reminder").unwrap();
+        for turn in 0..10 {
+            store
+                .append(&SessionEntry::User {
+                    content: format!("pregunta {turn} {}", "texto ".repeat(300)),
+                    ts: "2026-01-01T00:00:00Z".into(),
+                    kind: None,
+                })
+                .unwrap();
+            store
+                .append(&SessionEntry::Assistant {
+                    content: format!("respuesta {turn} {}", "texto ".repeat(300)),
+                    ts: "2026-01-01T00:00:01Z".into(),
+                    thinking: None,
+                    input_tokens: None,
+                    output_tokens: None,
+                    model: None,
+                    provider: None,
+                    kind: None,
+                })
+                .unwrap();
+        }
+
+        let (host_tx, host_rx) = mpsc::unbounded_channel();
+        let provider = Arc::new(ReminderDuringCompactionProvider {
+            inputs: Mutex::new(Vec::new()),
+            calls: std::sync::atomic::AtomicUsize::new(0),
+            host_tx: Mutex::new(Some(host_tx)),
+        });
+        let (event_tx, _event_rx) = mpsc::channel(256);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("closing-reminder".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .host_message_receiver(host_rx)
+            .context_window_tokens(1_000_000)
+            .build(event_tx)
+            .expect("agent builds");
+        // Land the finished turn in the summary band, so closing it compacts.
+        let measured = agent.model_facing_context_tokens();
+        agent.compaction_config.max_context_tokens = ((measured as f32) / 0.81) as usize;
+        agent.compaction_config.max_output_tokens = 512;
+
+        agent
+            .run_with_images("haz algo".into(), Vec::new())
+            .await
+            .expect("turn completes");
+
+        let inputs = provider.inputs.lock().unwrap();
+        assert!(
+            inputs.len() >= 2,
+            "the closing compaction never called the summariser — the fixture is wrong"
+        );
+        assert!(
+            inputs
+                .iter()
+                .skip(2)
+                .any(|input| input
+                    .messages
+                    .iter()
+                    .any(|message| message.content.contains("llegó mientras compactaba"))),
+            "the reminder sent during the closing compaction was never read ({} calls)",
+            inputs.len()
+        );
     }
 
     #[tokio::test]
