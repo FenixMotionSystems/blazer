@@ -1239,10 +1239,13 @@ impl App {
                 self.handle_submit().await;
             }
             QueuedCommand::Reminder(text) => {
-                if !self.send_active_reminder(text) {
-                    self.push_system_message(
-                        i18n::t(&self.lang, "reminder-failed", &[]).to_string(),
-                    );
+                // Nobody left to take it as a reminder: deliver it as a turn.
+                if !self.send_active_reminder(text.clone()) {
+                    if let Some(s) = self.active_session_mut() {
+                        s.input = text;
+                        s.input_cursor = s.input.len();
+                    }
+                    self.handle_submit().await;
                 }
             }
             QueuedCommand::Steer(text) => {

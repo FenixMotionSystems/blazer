@@ -24,6 +24,13 @@ impl App {
             }
             return false;
         }
+        if let Some(session) = self.active_session_mut() {
+            // Recallable with the arrows, like any other message sent.
+            if session.input_history.last() != Some(&text) {
+                session.input_history.push(text.clone());
+            }
+            session.input_history_index = None;
+        }
         self.push_reminder_message(text, &images);
         true
     }
@@ -303,6 +310,61 @@ mod reminder_dispatch_tests {
         assert_eq!(message.attachments.len(), 1);
         assert_eq!(message.attachments[0].name, "reminder.png");
         assert!(app.active_session().unwrap().pending_images.is_empty());
+    }
+
+    // Reported 2026-09-23: reminders never entered the arrow-key history, so
+    // one could not be recalled and resent like any other message.
+    #[test]
+    fn a_sent_reminder_can_be_recalled_with_the_arrows() {
+        let mut app = App::default();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        app.active_session_mut().unwrap().agent_host_tx = Some(tx);
+
+        assert!(app.send_active_reminder("no olvides los tests".into()));
+
+        let session = app.active_session().unwrap();
+        assert_eq!(
+            session.input_history.last().map(String::as_str),
+            Some("no olvides los tests")
+        );
+        assert_eq!(session.input_history_index, None);
+    }
+
+    // Reported 2026-09-23: "No se pudo enviar el recordatorio (el agente no
+    // está activo)" while tools were visibly running — a background swarm
+    // keeps the app "generating" while the focused agent has already stopped
+    // listening. A reminder that cannot be delivered as one must not be lost
+    // or bounced: it goes out as an ordinary message.
+    #[tokio::test]
+    async fn a_reminder_nobody_is_listening_for_goes_out_as_a_normal_message() {
+        let mut app = App::default();
+        app.status = crate::tui::AppStatus::Generating;
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(rx);
+        let session = app.active_session_mut().unwrap();
+        session.agent_host_tx = Some(tx);
+        session.input = "!reminder revisa el log".into();
+        session.input_cursor = session.input.len();
+
+        app.handle_submit().await;
+
+        let failed = i18n::t(&app.lang, "reminder-failed", &[]).to_string();
+        let session = app.active_session().unwrap();
+        assert!(
+            !session.messages.iter().any(|m| m.content == failed),
+            "the reminder was bounced with an error instead of being sent"
+        );
+        let delivered = session
+            .messages
+            .iter()
+            .any(|m| m.content.contains("revisa el log"))
+            || app.command_queue.drain().iter().any(|queued| match queued {
+                blazer_core::command_queue::QueuedCommand::UserMessage(text) => {
+                    text.contains("revisa el log")
+                }
+                _ => false,
+            });
+        assert!(delivered, "the text went nowhere");
     }
 
     #[test]

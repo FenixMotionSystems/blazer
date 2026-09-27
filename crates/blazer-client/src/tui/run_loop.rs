@@ -1061,20 +1061,13 @@ where
                                     // travel out-of-band and do not interrupt the active call.
                                     let is_busy = app.is_agent_busy();
                                     let clean = strip_type_prefix(&text);
-                                    if is_busy {
-                                        let sent = app.send_active_reminder(clean);
-                                        if sent {
-                                            app.push_system_message(
-                                                i18n::t_simple(&app.lang, "reminder-saved").to_string(),
-                                            );
-                                            if let Some(session) = app.active_session_mut() {
-                                                session.input.clear();
-                                                session.input_cursor = 0;
-                                            }
-                                        } else {
-                                            app.push_system_message(
-                                                i18n::t(&app.lang, "reminder-failed", &[]).to_string(),
-                                            );
+                                    // The reminder shows up as its own dimmed message, so
+                                    // no extra "queued" notice. If the focused agent does
+                                    // not take it, it goes out as an ordinary message.
+                                    if is_busy && app.send_active_reminder(clean.clone()) {
+                                        if let Some(session) = app.active_session_mut() {
+                                            session.input.clear();
+                                            session.input_cursor = 0;
                                         }
                                     } else {
                                         if let Some(session) = app.active_session_mut() {

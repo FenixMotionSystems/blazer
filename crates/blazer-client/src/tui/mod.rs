@@ -1120,20 +1120,19 @@ impl App {
             {
                 let clean = strip_type_prefix(&raw);
                 let is_busy = self.is_agent_busy();
-                if is_busy {
-                    if self.send_active_reminder(clean) {
-                        if let Some(session) = self.active_session_mut() {
-                            session.input.clear();
-                            session.input_cursor = 0;
-                        }
-                    } else {
-                        self.push_system_message(
-                            i18n::t(&self.lang, "reminder-failed", &[]).to_string(),
-                        );
+                // Sent as a reminder only if the focused agent takes it. If it
+                // has already stopped listening (turn closing, or only a
+                // background swarm keeps the app "generating"), the text goes
+                // on below as an ordinary message instead of being bounced.
+                if is_busy && self.send_active_reminder(clean.clone()) {
+                    if let Some(session) = self.active_session_mut() {
+                        session.input.clear();
+                        session.input_cursor = 0;
                     }
                     return;
                 } else {
-                    // Agent is idle: strip prefix and fall through to normal submit
+                    // Idle, or it did not take the reminder: strip the prefix
+                    // and fall through to a normal submit.
                     if let Some(s) = self.active_session_mut() {
                         s.input = clean;
                         s.input_cursor = s.input.len();
