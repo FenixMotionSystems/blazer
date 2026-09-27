@@ -51,10 +51,14 @@ impl App {
     }
 
     /// Move the input cursor up (-1) or down (+1) within wrapped lines.
-    /// Returns true if the cursor moved (caller should NOT scroll), false if
-    /// we're already on the first/last visual line (caller should scroll).
+    /// At the first/last visual line, one more press moves to the prompt's
+    /// absolute start/end; only a subsequent press may navigate history.
     pub(super) fn move_input_cursor_vertical(&mut self, delta: i32) -> bool {
-        let available = self.last_input_available_width;
+        let available = self
+            .active_session()
+            .map(|s| s.input_available_width)
+            .filter(|width| *width > 0)
+            .unwrap_or(self.last_input_available_width);
         if available == 0 {
             return false;
         }
@@ -64,36 +68,73 @@ impl App {
                 None => return false,
             };
             let chars: Vec<char> = s.input.chars().collect();
-            let ranges = wrap_char_ranges(&chars, available);
-            if ranges.len() <= 1 {
-                return false;
-            }
             let cursor_char_idx = s.input[..s.input_cursor].chars().count();
+            // The renderer draws a one-cell cursor at end-of-input. Include
+            // the same non-breaking-space placeholder here so exact-width
+            // prompts have the same visual line geometry for navigation.
+            let mut layout_chars = chars.clone();
+            if cursor_char_idx == chars.len() {
+                layout_chars.push('\u{00a0}');
+            }
+            let ranges = wrap_char_ranges(&layout_chars, available);
             let current_line = ranges
                 .iter()
-                .position(|&(s, e)| cursor_char_idx >= s && cursor_char_idx <= e)
-                .unwrap_or(0);
-            let col = cursor_char_idx.saturating_sub(ranges[current_line].0);
+                .position(|&(start, end)| cursor_char_idx >= start && cursor_char_idx < end)
+                .unwrap_or_else(|| ranges.len().saturating_sub(1));
+
             let target_line = if delta < 0 {
-                if current_line == 0 {
-                    return false;
-                }
-                current_line - 1
+                current_line.checked_sub(1)
             } else {
-                if current_line == ranges.len() - 1 {
+                (current_line + 1 < ranges.len()).then_some(current_line + 1)
+            };
+            if let Some(target_line) = target_line {
+                let (current_start, current_end) = ranges[current_line];
+                let cursor_on_line = cursor_char_idx.clamp(current_start, current_end);
+                let visual_width = |ch: char| {
+                    if ch == '\n' {
+                        1 // the renderer paints hard newlines as a blank cursor cell
+                    } else {
+                        unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0)
+                    }
+                };
+                let desired_col: usize = layout_chars[current_start..cursor_on_line]
+                    .iter()
+                    .copied()
+                    .map(visual_width)
+                    .sum();
+
+                let (target_start, target_end) = ranges[target_line];
+                let mut target_char_idx = target_start;
+                let mut target_col = 0usize;
+                for (index, ch) in layout_chars
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .take(target_end)
+                    .skip(target_start)
+                {
+                    let width = visual_width(ch);
+                    if target_col >= desired_col || target_col.saturating_add(width) > desired_col {
+                        break;
+                    }
+                    target_col = target_col.saturating_add(width);
+                    target_char_idx = index + 1;
+                }
+                target_char_idx = target_char_idx.min(chars.len());
+                let byte_offset = s
+                    .input
+                    .char_indices()
+                    .nth(target_char_idx)
+                    .map(|(byte, _)| byte)
+                    .unwrap_or(s.input.len());
+                s.input_cursor = byte_offset;
+            } else {
+                let edge_cursor = if delta < 0 { 0 } else { s.input.len() };
+                if edge_cursor == s.input_cursor {
                     return false;
                 }
-                current_line + 1
-            };
-            let (ts, te) = ranges[target_line];
-            let target_char_idx = (ts + col).min(te);
-            let byte_offset = s
-                .input
-                .char_indices()
-                .nth(target_char_idx)
-                .map(|(b, _)| b)
-                .unwrap_or(s.input.len());
-            s.input_cursor = byte_offset;
+                s.input_cursor = edge_cursor;
+            }
         }
         self.clear_input_selection();
         true
@@ -150,33 +191,37 @@ impl App {
 
     /// Whether this Up came from holding the key rather than pressing it.
     ///
-    /// Two signals, because neither is enough alone. A terminal speaking the
-    /// kitty keyboard protocol says `KeyEventKind::Repeat` outright and that is
-    /// the truth; most terminals say `Press` for every repeat and give nothing
-    /// away, so the fallback is the gap since the last one. Auto-repeat fires
-    /// every 30-40 ms after its initial delay, and nobody presses a key twice
-    /// inside 250 ms on purpose — so a shorter gap is a held key and a longer
-    /// one is a decision.
+    /// Two signals, because neither is enough alone. Kitty's keyboard protocol
+    /// may say `Repeat` outright; terminals that report every repeat as `Press`
+    /// fall back to the gap since the last arrow event. A short gap is a hold;
+    /// an isolated press is deliberate history navigation.
     pub(super) fn arrow_up_is_held(&mut self, kind: crossterm::event::KeyEventKind) -> bool {
-        const HELD_WITHIN: std::time::Duration = std::time::Duration::from_millis(250);
         let now = std::time::Instant::now();
         let held = kind == crossterm::event::KeyEventKind::Repeat
-            || self
-                .last_arrow_up
-                .is_some_and(|previous| now.duration_since(previous) < HELD_WITHIN);
+            || self.last_arrow_up.is_some_and(|previous| {
+                now.duration_since(previous) < std::time::Duration::from_millis(250)
+            });
         self.last_arrow_up = Some(now);
         held
     }
 
-    /// Say why Up stopped instead of recalling a previous prompt.
-    ///
-    /// A toast rather than a chat message: it is the state of a keypress, it
-    /// stops being true the moment the box is empty, and it must be readable
-    /// without scrolling the transcript. Reuses one card, so leaning on Up
-    /// restates the same sentence instead of stacking a wall of them.
-    pub(super) fn hint_history_is_held(&mut self) {
-        let text = "Suelta ↑ y púlsalo otra vez para recuperar un mensaje anterior. \
-                    Sustituiría lo que estás escribiendo.";
+    pub(super) fn arrow_down_is_held(&mut self, kind: crossterm::event::KeyEventKind) -> bool {
+        let now = std::time::Instant::now();
+        let held = kind == crossterm::event::KeyEventKind::Repeat
+            || self.last_arrow_down.is_some_and(|previous| {
+                now.duration_since(previous) < std::time::Duration::from_millis(250)
+            });
+        self.last_arrow_down = Some(now);
+        held
+    }
+
+    /// Reused toast explaining that a held arrow cannot replace a prompt with history.
+    pub(super) fn hint_history_is_held(&mut self, up: bool) {
+        let text = if up {
+            "Suelta ↑ y púlsalo otra vez para recuperar un mensaje anterior. Sustituiría lo que estás escribiendo."
+        } else {
+            "Suelta ↓ y púlsalo otra vez para avanzar en el historial. Sustituiría el mensaje actual."
+        };
         if let Some(id) = self.history_hint_toast {
             if self.toasts.refresh(id, text) {
                 return;
@@ -240,5 +285,66 @@ impl App {
             }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app_with_input(input: &str, cursor: usize, width: usize) -> App {
+        let mut app = App::default();
+        app.last_input_available_width = width;
+        let session = app.active_session_mut().expect("default session");
+        session.input = input.to_string();
+        session.input_cursor = cursor;
+        session.input_available_width = width;
+        app
+    }
+
+    #[test]
+    fn up_from_first_visual_line_moves_to_prompt_start_before_history() {
+        let mut app = app_with_input("ab\ncd", 1, 10);
+        assert!(app.move_input_cursor_vertical(-1));
+        assert_eq!(app.active_session().unwrap().input_cursor, 0);
+        assert!(!app.move_input_cursor_vertical(-1));
+    }
+
+    #[test]
+    fn down_from_last_visual_line_moves_to_prompt_end_before_history() {
+        let mut app = app_with_input("ab\ncd", 3, 10);
+        assert!(app.move_input_cursor_vertical(1));
+        assert_eq!(app.active_session().unwrap().input_cursor, 5);
+        assert!(!app.move_input_cursor_vertical(1));
+    }
+
+    #[test]
+    fn one_line_prompts_still_reach_the_start_and_end_before_history() {
+        let mut app = app_with_input("hello", 2, 80);
+        assert!(app.move_input_cursor_vertical(-1));
+        assert_eq!(app.active_session().unwrap().input_cursor, 0);
+        assert!(app.move_input_cursor_vertical(1));
+        assert_eq!(app.active_session().unwrap().input_cursor, 5);
+    }
+
+    #[test]
+    fn vertical_movement_preserves_column_across_soft_wrapping() {
+        let mut app = app_with_input("abcde", 4, 3);
+        assert!(app.move_input_cursor_vertical(-1));
+        assert_eq!(app.active_session().unwrap().input_cursor, 1);
+    }
+
+    #[test]
+    fn exact_width_end_cursor_occupies_its_own_visual_row() {
+        let mut app = app_with_input("abcd", 4, 4);
+        assert!(app.move_input_cursor_vertical(-1));
+        assert_eq!(app.active_session().unwrap().input_cursor, 0);
+    }
+
+    #[test]
+    fn explicit_kitty_repeats_are_classified_as_held_in_both_directions() {
+        let mut app = App::default();
+        assert!(app.arrow_up_is_held(crossterm::event::KeyEventKind::Repeat));
+        assert!(app.arrow_down_is_held(crossterm::event::KeyEventKind::Repeat));
     }
 }

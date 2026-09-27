@@ -52,6 +52,7 @@ fn keyboard_enhancement_flags() -> KeyboardEnhancementFlags {
     KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
         | KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES
         | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
+        | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
 }
 
 #[cfg(test)]
@@ -71,6 +72,7 @@ mod tests {
              layout-correct character once REPORT_ALL_KEYS_AS_ESCAPE_CODES \
              forces every key through the CSI-u path"
         );
+        assert!(flags.contains(KeyboardEnhancementFlags::REPORT_EVENT_TYPES));
         // Don't regress the two flags the 2026-07-06 fix already established.
         assert!(flags.contains(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES));
         assert!(flags.contains(KeyboardEnhancementFlags::REPORT_ALL_KEYS_AS_ESCAPE_CODES));

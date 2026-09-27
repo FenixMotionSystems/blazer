@@ -5,6 +5,52 @@ use blazer_common::llm::load_direct_provider_catalog;
 use blazer_common::{auth_lookup_namespaces, resolve_provider_api_key, store_provider_api_key};
 use regex::RegexBuilder;
 
+fn fold_provider_search_text(value: &str) -> String {
+    value
+        .chars()
+        .flat_map(|ch| ch.to_lowercase())
+        .map(|ch| match ch {
+            'á' | 'à' | 'ä' | 'â' | 'ã' | 'å' => 'a',
+            'é' | 'è' | 'ë' | 'ê' => 'e',
+            'í' | 'ì' | 'ï' | 'î' => 'i',
+            'ó' | 'ò' | 'ö' | 'ô' | 'õ' => 'o',
+            'ú' | 'ù' | 'ü' | 'û' => 'u',
+            'ñ' => 'n',
+            other => other,
+        })
+        .filter(|ch| ch.is_alphanumeric())
+        .collect()
+}
+
+fn provider_entry_search_text(entry: &ProviderPickerEntry) -> String {
+    let mut text = format!(
+        "{} {} {} {} {} {}",
+        entry.label,
+        entry.detail,
+        entry.provider_id,
+        entry.provider_kind.as_deref().unwrap_or_default(),
+        entry.base_url.as_deref().unwrap_or_default(),
+        entry.model_name.as_deref().unwrap_or_default(),
+    );
+    if entry.source == ProviderPickerSource::ChatGptAccount
+        || entry.provider_id.eq_ignore_ascii_case("chatgpt")
+    {
+        // Keep the account row discoverable even when a locale or server uses
+        // "Chat GPT", "OpenAI", or "subscription" instead of one exact label.
+        text.push_str(" chat gpt openai subscription suscripcion sus cuenta account");
+    }
+    text
+}
+
+fn provider_filter_fragment_is_plain(fragment: &str) -> bool {
+    !fragment.chars().any(|ch| {
+        matches!(
+            ch,
+            '\\' | '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|'
+        )
+    })
+}
+
 impl App {
     fn server_response_error(status: reqwest::StatusCode, body: &str) -> String {
         let lang = i18n::resolve_lang();
@@ -79,8 +125,21 @@ impl App {
         } else {
             let regexes = filter
                 .split_whitespace()
-                .map(|fragment| RegexBuilder::new(fragment).case_insensitive(true).build())
-                .collect::<std::result::Result<Vec<_>, _>>();
+                .map(|fragment| {
+                    let regex = RegexBuilder::new(fragment).case_insensitive(true).build()?;
+                    let folded_regex = if provider_filter_fragment_is_plain(fragment) {
+                        let folded = fold_provider_search_text(fragment);
+                        if folded.is_empty() {
+                            None
+                        } else {
+                            Some(RegexBuilder::new(&folded).case_insensitive(true).build()?)
+                        }
+                    } else {
+                        None
+                    };
+                    Ok((regex, folded_regex))
+                })
+                .collect::<std::result::Result<Vec<_>, regex::Error>>();
 
             match regexes {
                 Ok(regexes) => {
@@ -89,9 +148,14 @@ impl App {
                         .iter()
                         .enumerate()
                         .filter(|(_, entry)| {
-                            let haystack =
-                                format!("{} {} {}", entry.label, entry.detail, entry.provider_id);
-                            regexes.iter().all(|regex| regex.is_match(&haystack))
+                            let haystack = provider_entry_search_text(entry);
+                            let folded_haystack = fold_provider_search_text(&haystack);
+                            regexes.iter().all(|(regex, folded_regex)| {
+                                regex.is_match(&haystack)
+                                    || folded_regex
+                                        .as_ref()
+                                        .is_some_and(|regex| regex.is_match(&folded_haystack))
+                            })
                         })
                         .map(|(idx, _)| idx)
                         .collect();
@@ -995,41 +1059,44 @@ impl App {
                     model_name: None,
                     configured: chatgpt_linked,
                 }];
-                entries.extend(load_direct_provider_catalog(cwd.as_deref())
-                    .into_iter()
-                    .map(|entry| {
-                        let api_key_configured = if let Some(ref k) = entry.api_key {
-                            !k.trim().is_empty()
-                        } else if let Some(ref env_var) = entry.api_key_env {
-                            std::env::var(env_var)
-                                .map(|v| !v.trim().is_empty())
-                                .unwrap_or(false)
-                                || resolve_provider_api_key(&auth_namespaces, &entry.id).is_some()
-                        } else {
-                            true
-                        };
-                        let configured = configured_ids.contains(&entry.id);
-                        ProviderPickerEntry {
-                            label: entry.label.clone().unwrap_or_else(|| entry.id.clone()),
-                            detail: format!(
-                                "{} · {}",
-                                entry.base_url,
-                                entry
-                                    .default_model
-                                    .clone()
-                                    .unwrap_or_else(|| no_default_model.clone())
-                            ),
-                            current: current_provider.as_deref() == Some(entry.id.as_str()),
-                            api_key_env: entry.api_key_env.clone(),
-                            provider_kind: entry.provider.clone(),
-                            base_url: Some(entry.base_url.clone()),
-                            model_name: entry.default_model.clone(),
-                            provider_id: entry.id,
-                            source: ProviderPickerSource::Direct,
-                            api_key_configured,
-                            configured,
-                        }
-                    }));
+                entries.extend(
+                    load_direct_provider_catalog(cwd.as_deref())
+                        .into_iter()
+                        .map(|entry| {
+                            let api_key_configured = if let Some(ref k) = entry.api_key {
+                                !k.trim().is_empty()
+                            } else if let Some(ref env_var) = entry.api_key_env {
+                                std::env::var(env_var)
+                                    .map(|v| !v.trim().is_empty())
+                                    .unwrap_or(false)
+                                    || resolve_provider_api_key(&auth_namespaces, &entry.id)
+                                        .is_some()
+                            } else {
+                                true
+                            };
+                            let configured = configured_ids.contains(&entry.id);
+                            ProviderPickerEntry {
+                                label: entry.label.clone().unwrap_or_else(|| entry.id.clone()),
+                                detail: format!(
+                                    "{} · {}",
+                                    entry.base_url,
+                                    entry
+                                        .default_model
+                                        .clone()
+                                        .unwrap_or_else(|| no_default_model.clone())
+                                ),
+                                current: current_provider.as_deref() == Some(entry.id.as_str()),
+                                api_key_env: entry.api_key_env.clone(),
+                                provider_kind: entry.provider.clone(),
+                                base_url: Some(entry.base_url.clone()),
+                                model_name: entry.default_model.clone(),
+                                provider_id: entry.id,
+                                source: ProviderPickerSource::Direct,
+                                api_key_configured,
+                                configured,
+                            }
+                        }),
+                );
                 self.open_provider_picker_modal(
                     i18n::t_simple(&self.lang, "provider-picker-title"),
                     "Modo directo",
@@ -1076,6 +1143,78 @@ mod tests {
             "contextSize": null,
         }))
         .expect("the fixture matches the wire shape")
+    }
+
+    fn chatgpt_entry() -> ProviderPickerEntry {
+        ProviderPickerEntry {
+            label: "ChatGPT (suscripción)".into(),
+            detail: "Vincula tu cuenta — sin clave de API".into(),
+            provider_id: "chatgpt".into(),
+            current: false,
+            source: ProviderPickerSource::ChatGptAccount,
+            api_key_configured: false,
+            api_key_env: None,
+            provider_kind: None,
+            base_url: None,
+            model_name: None,
+            configured: false,
+        }
+    }
+
+    fn refilter_for(query: &str) -> ProviderPickerModal {
+        let entries = vec![
+            chatgpt_entry(),
+            ProviderPickerEntry {
+                label: "OpenAI API".into(),
+                detail: "openai.com · gpt-4.1".into(),
+                provider_id: "openai".into(),
+                current: false,
+                source: ProviderPickerSource::Direct,
+                api_key_configured: true,
+                api_key_env: None,
+                provider_kind: Some("openai".into()),
+                base_url: Some("https://api.openai.com/v1".into()),
+                model_name: Some("gpt-4.1".into()),
+                configured: true,
+            },
+        ];
+        let mut modal = ProviderPickerModal {
+            title: String::new(),
+            subtitle: String::new(),
+            filtered_indices: (0..entries.len()).collect(),
+            entries,
+            filter: query.into(),
+            regex_error: None,
+            selected: 0,
+            scroll: 0,
+            api_key_step: None,
+        };
+        App::refilter_provider_picker(&mut modal);
+        modal
+    }
+
+    #[test]
+    fn chatgpt_subscription_is_searchable_by_compact_or_split_name() {
+        for query in ["chatgpt", "chat gpt"] {
+            let modal = refilter_for(query);
+            assert_eq!(modal.filtered_indices, vec![0], "query: {query}");
+        }
+    }
+
+    #[test]
+    fn subscription_search_is_accent_insensitive_and_keeps_short_alias() {
+        for query in ["sus", "suscripcion"] {
+            let modal = refilter_for(query);
+            assert_eq!(modal.filtered_indices, vec![0], "query: {query}");
+        }
+    }
+
+    #[test]
+    fn provider_search_still_supports_regex_and_reports_invalid_patterns() {
+        assert_eq!(refilter_for("gpt-4\\.1").filtered_indices, vec![1]);
+        let modal = refilter_for("[");
+        assert!(modal.filtered_indices.is_empty());
+        assert!(modal.regex_error.is_some());
     }
 
     #[test]

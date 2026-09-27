@@ -37,22 +37,16 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
     // (and a chip counting pending images, if any). The title is
     // otherwise unchanged.
     let now = Instant::now();
-    let is_running = app
-        .active_session()
-        .is_some_and(|s| s.is_agent_running);
+    let is_running = app.active_session().is_some_and(|s| s.is_agent_running);
     let spinner = if is_running {
-        let step = (now
-            .saturating_duration_since(app.anim_epoch)
-            .as_millis()
+        let step = (now.saturating_duration_since(app.anim_epoch).as_millis()
             / animation::TOOL_SPINNER_STEP_MS as u128) as usize
             % animation::TOOL_SPINNER.len();
         format!("{} ", animation::TOOL_SPINNER[step])
     } else {
         String::new()
     };
-    let image_count = app
-        .active_session()
-        .map_or(0, |s| s.pending_images.len());
+    let image_count = app.active_session().map_or(0, |s| s.pending_images.len());
     let image_chip = if image_count > 0 {
         format!(" 🖼 {} ", image_count)
     } else {
@@ -60,12 +54,22 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
     };
     let (title_text, title_color) = if lower.starts_with("!reminder") {
         (
-            format!(" {}{}{} ", spinner, tr!(app, "input-title-reminder"), image_chip),
+            format!(
+                " {}{}{} ",
+                spinner,
+                tr!(app, "input-title-reminder"),
+                image_chip
+            ),
             theme.warning,
         )
     } else if lower.starts_with("!steer") {
         (
-            format!(" {}{}{} ", spinner, tr!(app, "input-title-steer"), image_chip),
+            format!(
+                " {}{}{} ",
+                spinner,
+                tr!(app, "input-title-steer"),
+                image_chip
+            ),
             theme.accent,
         )
     } else {
@@ -148,6 +152,9 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
 
     let available = input_area.width.saturating_sub(2).max(1) as usize;
     app.last_input_available_width = available;
+    if let Some(session) = app.active_session_mut() {
+        session.input_available_width = available;
+    }
 
     let session_input = app
         .active_session()
@@ -170,7 +177,7 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
     let cursor_char = session_input[session_cursor..]
         .chars()
         .next()
-        .unwrap_or(' ');
+        .unwrap_or('\u{00a0}');
     let after = if session_cursor < session_input.len() {
         &session_input[session_cursor + cursor_char.len_utf8()..]
     } else {
@@ -215,8 +222,14 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
 
     let mut wrapped: Vec<Line> = Vec::new();
     let display_chars: Vec<char> = styled_chars.iter().map(|(ch, _)| *ch).collect();
+    let ranges = wrap_char_ranges(&display_chars, available);
+    let cursor_char_index = before.chars().count();
+    let cursor_line = ranges
+        .iter()
+        .position(|&(start, end)| cursor_char_index >= start && cursor_char_index < end)
+        .unwrap_or_else(|| ranges.len().saturating_sub(1));
     let mut first = true;
-    for (start, end) in wrap_char_ranges(&display_chars, available) {
+    for (start, end) in ranges {
         let mut spans = vec![Span::styled(
             if first { prefix_first } else { prefix_next },
             Style::default().fg(theme.primary),
@@ -257,8 +270,15 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
     }
 
     let visible_count = input_area.height as usize;
-    let start = wrapped.len().saturating_sub(visible_count);
-    let visible = wrapped.into_iter().skip(start).collect::<Vec<_>>();
+    let start = cursor_line
+        .saturating_add(1)
+        .saturating_sub(visible_count)
+        .min(wrapped.len().saturating_sub(visible_count));
+    let visible = wrapped
+        .into_iter()
+        .skip(start)
+        .take(visible_count)
+        .collect::<Vec<_>>();
     f.render_widget(Paragraph::new(visible), input_area);
 }
 
@@ -576,16 +596,48 @@ mod input_render_tests {
         let left = buf.cell((left_x, y)).unwrap();
         let right = buf.cell((right_x, y)).unwrap();
         assert_eq!(left.symbol(), "─", "expected a '─' segment near the left");
-        assert_eq!(
-            right.symbol(),
-            "─",
-            "expected a '─' segment near the right"
-        );
+        assert_eq!(right.symbol(), "─", "expected a '─' segment near the right");
         let left_fg = left.fg;
         let right_fg = right.fg;
         assert_ne!(
             left_fg, right_fg,
             "gradient endpoints should differ: {left_fg:?} vs {right_fg:?}"
         );
+    }
+
+    fn render_input_text(input: &str, cursor: usize) -> String {
+        let mut app = App::default();
+        let session = app.active_session_mut().expect("default session");
+        session.input = input.to_string();
+        session.input_cursor = cursor;
+
+        let theme = Theme::default();
+        let backend = TestBackend::new(24, 6);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| render_input_area(f, Rect::new(0, 0, 24, 6), &mut app, &theme))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn input_viewport_follows_cursor_instead_of_staying_at_the_bottom() {
+        let prompt = "first\nsecond\nthird\nfourth\nfifth\nsixth";
+        let top = render_input_text(prompt, 0);
+        assert!(top.contains("first"));
+        assert!(top.contains("fourth"));
+        assert!(!top.contains("fifth"));
+        assert!(!top.contains("sixth"));
+
+        let bottom = render_input_text(prompt, prompt.len());
+        assert!(!bottom.contains("first"));
+        assert!(bottom.contains("third"));
+        assert!(bottom.contains("sixth"));
     }
 }

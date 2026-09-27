@@ -7,6 +7,40 @@ use crate::tr;
 /// terminal wait for one full render per character.
 const INPUT_REDRAW_MIN: Duration = Duration::from_millis(16);
 
+fn is_clear_queue_shortcut(code: KeyCode, modifiers: KeyModifiers) -> bool {
+    matches!(code, KeyCode::Char('t' | 'T'))
+        && modifiers.contains(KeyModifiers::CONTROL)
+        && modifiers.contains(KeyModifiers::SHIFT)
+}
+
+#[cfg(test)]
+mod key_chord_tests {
+    use super::*;
+
+    #[test]
+    fn clear_queue_shortcut_accepts_kitty_lowercase_and_uppercase_codes() {
+        let modifiers = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        assert!(is_clear_queue_shortcut(KeyCode::Char('t'), modifiers));
+        assert!(is_clear_queue_shortcut(KeyCode::Char('T'), modifiers));
+    }
+
+    #[test]
+    fn clear_queue_shortcut_requires_both_modifiers() {
+        assert!(!is_clear_queue_shortcut(
+            KeyCode::Char('t'),
+            KeyModifiers::CONTROL
+        ));
+        assert!(!is_clear_queue_shortcut(
+            KeyCode::Char('T'),
+            KeyModifiers::SHIFT
+        ));
+        assert!(!is_clear_queue_shortcut(
+            KeyCode::Char('x'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT
+        ));
+    }
+}
+
 pub async fn run_app<B: Backend>(
     terminal: &mut Terminal<B>,
     resume_session_id: Option<String>,
@@ -117,7 +151,6 @@ where
         if is_currently_image_preview {
             last_modal_was_image_preview = true;
         }
-
 
         // Clear expired exit prompt
         if app.exit_prompt_until.map_or(false, |t| Instant::now() >= t) {
@@ -311,8 +344,7 @@ where
             // as individual key events cannot force one full frame per char.
             (needs_redraw && last_draw_time.elapsed() >= INPUT_REDRAW_MIN)
                 || (hover_dirty
-                    && last_draw_time.elapsed()
-                        >= Duration::from_millis(animation::ANIM_FRAME_MS))
+                    && last_draw_time.elapsed() >= Duration::from_millis(animation::ANIM_FRAME_MS))
                 || last_draw_time.elapsed() >= Duration::from_millis(1000)
         };
         if should_draw {
@@ -453,9 +485,8 @@ where
             Duration::from_millis(250)
         };
         if needs_redraw && !wants_anim && !is_streaming {
-            timeout_duration = timeout_duration.min(
-                INPUT_REDRAW_MIN.saturating_sub(last_draw_time.elapsed()),
-            );
+            timeout_duration =
+                timeout_duration.min(INPUT_REDRAW_MIN.saturating_sub(last_draw_time.elapsed()));
         }
 
         tokio::select! {
@@ -568,7 +599,18 @@ where
                         if let Some(Ok(evt)) = maybe_evt {
                             needs_redraw = true;
                             match evt {
-                        Event::Key(key) if key.kind == KeyEventKind::Press => {
+                        Event::Key(key) if key.kind == KeyEventKind::Release => {
+                            match key.code {
+                                KeyCode::Up => app.last_arrow_up = None,
+                                KeyCode::Down => app.last_arrow_down = None,
+                                _ => {}
+                            }
+                        }
+                        Event::Key(key)
+                            if key.kind == KeyEventKind::Press
+                                || (key.kind == KeyEventKind::Repeat
+                                    && matches!(key.code, KeyCode::Up | KeyCode::Down)) =>
+                        {
                             // What the terminal actually sent, before any arm
                             // of the match below decides to swallow it.
                             //
@@ -726,9 +768,8 @@ where
                                         }
                                     }
                                 }
-                                (KeyCode::Char('t'), modifiers)
-                                    if modifiers.contains(KeyModifiers::CONTROL)
-                                        && modifiers.contains(KeyModifiers::SHIFT)
+                                (code, modifiers)
+                                    if is_clear_queue_shortcut(code, modifiers)
                                         && app.modal.is_none() =>
                                 {
                                     if !app.command_queue.is_empty() {
@@ -890,50 +931,39 @@ where
                                 {
                                     let text = app
                                         .active_session()
-                                        .map(|s| s.input.trim().to_string())
+                                        .map(|session| session.input.trim().to_string())
                                         .unwrap_or_default();
-                                    if text.is_empty() {
+                                    let has_images = app
+                                        .active_session()
+                                        .is_some_and(|session| !session.pending_images.is_empty());
+                                    if text.is_empty() && !has_images {
                                         continue;
                                     }
-                                    // Must match handle_submit()'s own busy-check (mod.rs) — a
-                                    // 2-of-3 check here let AppStatus::WaitingUserInput fall
-                                    // through to the `else` branch below, which calls
-                                    // handle_submit() directly; ITS internal check (that DOES
-                                    // include WaitingUserInput) then silently queued the
-                                    // "reminder" as a plain QueuedCommand::UserMessage instead
-                                    // of sending HostMessage::Reminder — so it never reached
-                                    // pending_system_reminders/the model at all, just sat in
-                                    // command_queue until the turn fully ended. Reported live
-                                    // 2026-07-01: the model, asked to confirm receipt, never saw it.
+                                    // Match handle_submit()'s per-session busy gate: reminders
+                                    // travel out-of-band and do not interrupt the active call.
                                     let is_busy = app.is_agent_busy();
                                     let clean = strip_type_prefix(&text);
                                     if is_busy {
-                                        let mut sent = false;
-                                        if let Some(s) = app.active_session() {
-                                            if let Some(tx) = &s.agent_host_tx {
-                                                sent = tx.send(HostMessage::Reminder { text: clean }).is_ok();
+                                        let sent = app.send_active_reminder(clean);
+                                        if sent {
+                                            app.push_system_message(
+                                                i18n::t_simple(&app.lang, "reminder-saved").to_string(),
+                                            );
+                                            if let Some(session) = app.active_session_mut() {
+                                                session.input.clear();
+                                                session.input_cursor = 0;
                                             }
-                                        }
-                                        // Silent otherwise: the reminder folds into the NEXT loop
-                                        // iteration's system prompt (drain_host_reminders, non-
-                                        // interrupting by design), never a chat bubble — with no
-                                        // feedback at all it looked "stuck" to the user, since Enter
-                                        // just cleared the input and nothing else visibly happened.
-                                        app.push_system_message(if sent {
-                                            i18n::t_simple(&app.lang, "reminder-saved").to_string()
                                         } else {
-                                            i18n::t(&app.lang, "reminder-failed", &[]).to_string()
-                                        });
+                                            app.push_system_message(
+                                                i18n::t(&app.lang, "reminder-failed", &[]).to_string(),
+                                            );
+                                        }
                                     } else {
-                                        if let Some(s) = app.active_session_mut() {
-                                            s.input = clean;
-                                            s.input_cursor = s.input.len();
+                                        if let Some(session) = app.active_session_mut() {
+                                            session.input = clean;
+                                            session.input_cursor = session.input.len();
                                         }
                                         app.handle_submit().await;
-                                    }
-                                    if let Some(s) = app.active_session_mut() {
-                                        s.input.clear();
-                                        s.input_cursor = 0;
                                     }
                                 }
                                 (KeyCode::Enter, modifiers)
@@ -1986,44 +2016,20 @@ where
                                         } else {
                                             app.approval_selected - 1
                                         };
-                                    } else if app.move_input_cursor_vertical(-1) {
-                                        app.scroll_to_bottom();
                                     } else {
-                                        let at_start =
-                                            app.active_session().map_or(false, |s| s.input_cursor == 0);
-                                        // Recalling a previous prompt REPLACES
-                                        // what is being written. Holding Up
-                                        // through an eleven-line draft reaches
-                                        // the top and then swaps it out on the
-                                        // very next repeat — an accident, never
-                                        // an intention. The draft is stashed and
-                                        // Down brings it back, but a rescue
-                                        // nobody knows about is not a defence.
-                                        //
-                                        // So the jump is refused while the key
-                                        // is HELD, and allowed on a press of its
-                                        // own. Not a modifier: the gesture
-                                        // people already make is to stop
-                                        // pressing and press again, and asking
-                                        // for a chord instead would be teaching
-                                        // a new habit to solve a problem that
-                                        // the old one already expresses.
-                                        //
-                                        // An empty box skips all of this — there
-                                        // is nothing to lose, and recalling
-                                        // history is what Up is FOR there.
+                                        let held = app.arrow_up_is_held(key.kind);
+                                        if app.move_input_cursor_vertical(-1) {
+                                            continue;
+                                        }
+                                        let at_start = app
+                                            .active_session()
+                                            .map_or(false, |s| s.input_cursor == 0);
                                         let has_draft = app
                                             .active_session()
                                             .map_or(false, |s| !s.input.trim().is_empty());
-                                        let held = app.arrow_up_is_held(key.kind);
                                         if at_start && has_draft && held {
-                                            app.hint_history_is_held();
+                                            app.hint_history_is_held(true);
                                         } else if at_start {
-                                            // Nothing further up to reach: the
-                                            // transcript is Ctrl's now, so the
-                                            // end of the history is simply the
-                                            // end rather than a handoff into
-                                            // scrolling the screen.
                                             app.history_prev();
                                         }
                                     }
@@ -2096,14 +2102,26 @@ where
                                     {
                                         // Navigate approval options
                                         app.approval_selected = (app.approval_selected + 1) % 3;
-                                    } else if app.move_input_cursor_vertical(1) {
-                                        app.scroll_to_bottom();
                                     } else {
-                                        let at_end = app
-                                            .active_session()
-                                            .map_or(false, |s| s.input_cursor == s.input.len());
+                                        let held = app.arrow_down_is_held(key.kind);
+                                        if app.move_input_cursor_vertical(1) {
+                                            continue;
+                                        }
+                                        let (at_end, can_advance) = app.active_session().map_or(
+                                            (false, false),
+                                            |s| {
+                                                (
+                                                    s.input_cursor == s.input.len(),
+                                                    s.input_history_index.is_some(),
+                                                )
+                                            },
+                                        );
                                         if at_end {
-                                            app.history_next();
+                                            if held && can_advance {
+                                                app.hint_history_is_held(false);
+                                            } else {
+                                                app.history_next();
+                                            }
                                         }
                                     }
                                 }

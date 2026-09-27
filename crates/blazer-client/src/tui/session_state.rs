@@ -16,6 +16,8 @@ pub struct TuiSessionState {
     pub messages: Vec<ChatMessage>,
     pub input: String,
     pub input_cursor: usize,
+    /// Last rendered width available to this session's input text, excluding the prompt prefix.
+    pub input_available_width: usize,
     pub input_history: Vec<String>,
     pub input_history_index: Option<usize>,
     pub input_draft: String,
@@ -104,6 +106,7 @@ impl TuiSessionState {
             messages: vec![],
             input: String::new(),
             input_cursor: 0,
+            input_available_width: 0,
             input_history: vec![],
             input_history_index: None,
             input_draft: String::new(),

@@ -1236,10 +1236,10 @@ impl App {
                 self.handle_submit().await;
             }
             QueuedCommand::Reminder(text) => {
-                if let Some(s) = self.active_session() {
-                    if let Some(tx) = &s.agent_host_tx {
-                        let _ = tx.send(HostMessage::Reminder { text });
-                    }
+                if !self.send_active_reminder(text) {
+                    self.push_system_message(
+                        i18n::t(&self.lang, "reminder-failed", &[]).to_string(),
+                    );
                 }
             }
             QueuedCommand::Steer(text) => {
