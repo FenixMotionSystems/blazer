@@ -26,9 +26,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use blazer_common::sandbox::{
-    build_bwrap_command_with_options, SandboxOptions, WorkspaceManifest,
-};
+use blazer_common::sandbox::{build_bwrap_command_with_options, SandboxOptions, WorkspaceManifest};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -99,7 +97,9 @@ impl Drop for RunCgroup {
 fn setup_run_cgroup(run_id: &str) -> Option<RunCgroup> {
     let root = Path::new(CGROUP_ROOT);
     if std::fs::create_dir_all(root).is_err() {
-        tracing::warn!("cgroupfs not writable ({CGROUP_ROOT}); snippet runs WITHOUT pids/mem/cpu caps");
+        tracing::warn!(
+            "cgroupfs not writable ({CGROUP_ROOT}); snippet runs WITHOUT pids/mem/cpu caps"
+        );
         return None;
     }
     // The controllers must be enabled in OUR subtree_control before children
@@ -260,8 +260,8 @@ pub async fn spawn_snippet(
     {
         anyhow::bail!("invalid run_id");
     }
-    let (_, interpreter, file_name) = lang_spec(&req.lang)
-        .ok_or_else(|| anyhow::anyhow!("unknown lang '{}'", req.lang))?;
+    let (_, interpreter, file_name) =
+        lang_spec(&req.lang).ok_or_else(|| anyhow::anyhow!("unknown lang '{}'", req.lang))?;
     if !interpreter_available(interpreter) {
         anyhow::bail!("interpreter '{interpreter}' not installed on this runner");
     }
@@ -281,7 +281,10 @@ pub async fn spawn_snippet(
     // leaves behind the 7-day TTL for free (design §4), and the jail layout
     // comes from the existing manifest machinery.
     let meta = store.create_with_scope(
-        Some(format!("snippet-{}", &req.run_id[..req.run_id.len().min(8)])),
+        Some(format!(
+            "snippet-{}",
+            &req.run_id[..req.run_id.len().min(8)]
+        )),
         Kind::Ephemeral,
         None,
         Some("snippets".into()),
@@ -292,7 +295,14 @@ pub async fn spawn_snippet(
     std::fs::write(cwd.join(file_name), &req.code)?;
     // python needs -u or prints sit in the buffer until exit — streaming
     // output is the whole point.
-    let shell_command = format!("{interpreter}{}{file_name}", if *interpreter == "python3" { " -u " } else { " " });
+    let shell_command = format!(
+        "{interpreter}{}{file_name}",
+        if *interpreter == "python3" {
+            " -u "
+        } else {
+            " "
+        }
+    );
 
     let cmd = build_snippet_command(&manifest, &cwd, &shell_command, timeout_s);
     let mut cmd = tokio::process::Command::from(cmd);
@@ -487,7 +497,8 @@ mod tests {
     fn snippet_command_hardens_the_jail() {
         let dir = tempfile::tempdir().unwrap();
         let m = test_manifest(dir.path());
-        let cmd = build_snippet_command(&m, &dir.path().join("scratch"), "python3 -u snippet.py", 30);
+        let cmd =
+            build_snippet_command(&m, &dir.path().join("scratch"), "python3 -u snippet.py", 30);
         assert_eq!(cmd.get_program().to_string_lossy(), "timeout");
         let args = args_of(&cmd);
         let has = |needle: &str| args.iter().any(|a| a == needle);
@@ -526,8 +537,14 @@ mod tests {
     #[test]
     fn langs_are_filtered_by_availability() {
         let langs = supported_langs();
-        assert!(langs.contains(&"bash"), "bash must exist on any Linux runner");
-        assert!(!langs.contains(&"node"), "this dev box has no node — it must be filtered out");
+        assert!(
+            langs.contains(&"bash"),
+            "bash must exist on any Linux runner"
+        );
+        assert!(
+            !langs.contains(&"node"),
+            "this dev box has no node — it must be filtered out"
+        );
         for id in &langs {
             let (_, bin, _) = LANGS.iter().find(|(l, _, _)| l == id).unwrap();
             assert!(interpreter_available(bin));
@@ -549,10 +566,7 @@ mod tests {
         }
     }
 
-    async fn drain(
-        mut rx: mpsc::Receiver<SnippetEvent>,
-        budget: Duration,
-    ) -> Vec<SnippetEvent> {
+    async fn drain(mut rx: mpsc::Receiver<SnippetEvent>, budget: Duration) -> Vec<SnippetEvent> {
         let mut events = Vec::new();
         let deadline = tokio::time::Instant::now() + budget;
         while let Ok(Some(ev)) = tokio::time::timeout_at(deadline, rx.recv()).await {
@@ -580,7 +594,11 @@ mod tests {
         let (_d, store) = test_store();
         let bad = spawn_snippet(&store, &req("r1", "cobol", "DISPLAY 1")).await;
         assert!(bad.unwrap_err().to_string().contains("unknown lang"));
-        let big = spawn_snippet(&store, &req("r2", "python", &"x".repeat(MAX_CODE_BYTES + 1))).await;
+        let big = spawn_snippet(
+            &store,
+            &req("r2", "python", &"x".repeat(MAX_CODE_BYTES + 1)),
+        )
+        .await;
         assert!(big.unwrap_err().to_string().contains("exceeds"));
     }
 
@@ -628,7 +646,9 @@ try:
 except OSError as e:
     print("NET-BLOCKED", e.errno)
 "#;
-        let rx = spawn_snippet(&store, &req(&id, "python", code)).await.unwrap();
+        let rx = spawn_snippet(&store, &req(&id, "python", code))
+            .await
+            .unwrap();
         let events = drain(rx, Duration::from_secs(20)).await;
         let out = out_text(&events);
         assert!(out.contains("NET-BLOCKED 101"), "{out}");
@@ -637,7 +657,10 @@ except OSError as e:
             Some(SnippetEvent::Exit { elapsed_ms, .. }) => *elapsed_ms,
             other => panic!("no exit event: {other:?}"),
         };
-        assert!(elapsed < 2000, "instant ENETUNREACH proves the net ns is gone; took {elapsed}ms");
+        assert!(
+            elapsed < 2000,
+            "instant ENETUNREACH proves the net ns is gone; took {elapsed}ms"
+        );
     }
 
     #[tokio::test]
@@ -694,12 +717,15 @@ except OSError as e:
         let rx = spawn_snippet(&store, &r).await.unwrap();
         let events = drain(rx, Duration::from_secs(10)).await;
         // `timeout` exits 124 when it had to kill.
-        assert!(matches!(
-            events.last(),
-            Some(SnippetEvent::Exit {
-                code: Some(124),
-                ..
-            })
-        ), "{events:?}");
+        assert!(
+            matches!(
+                events.last(),
+                Some(SnippetEvent::Exit {
+                    code: Some(124),
+                    ..
+                })
+            ),
+            "{events:?}"
+        );
     }
 }

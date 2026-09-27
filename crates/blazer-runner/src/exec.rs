@@ -51,11 +51,35 @@ fn read_capped(mut reader: impl Read, cap: usize) -> (Vec<u8>, bool) {
 
 /// Wall-clock budget for a single exec, overridable via env. 0/invalid → default.
 fn exec_timeout_secs() -> u64 {
+    exec_timeout_ceiling().unwrap_or(DEFAULT_EXEC_TIMEOUT_SECS)
+}
+
+/// The operator's ceiling, when they set one. `None` means they did not, and
+/// the request is then free to ask for as much as the client allows.
+pub fn exec_timeout_ceiling() -> Option<u64> {
     std::env::var("BLAZER_RUNNER_EXEC_TIMEOUT_SECS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&n| n > 0)
-        .unwrap_or(DEFAULT_EXEC_TIMEOUT_SECS)
+}
+
+/// The wall-clock budget for one exec, in seconds: what the client asked for,
+/// rounded UP, and never more than the operator's ceiling.
+///
+/// `None` means the request asked for no budget at all, which is not the same
+/// as zero — the caller then runs the command with the runner's own default
+/// (the ceiling, or [`DEFAULT_EXEC_TIMEOUT_SECS`]).
+pub fn resolve_exec_timeout_secs(requested_ms: Option<u64>, ceiling: Option<u64>) -> Option<u64> {
+    // `timeout` takes whole seconds, so a request that is not a multiple of
+    // 1000 rounds up: `(ms / 1000)` cut 1.500 ms down to 1 s, and a command
+    // died a second before the time it had been granted.
+    let requested = requested_ms?.div_ceil(1000).max(1);
+    Some(match ceiling {
+        // The operator's number is a bound on this runner, not a suggestion the
+        // model can raise by asking for more.
+        Some(ceiling) => requested.min(ceiling),
+        None => requested,
+    })
 }
 
 /// Run `command` inside the workspace jail. `cwd` MUST be inside the workspace.
@@ -131,6 +155,43 @@ pub fn run_with_timeout(
 mod tests {
     use super::*;
     use blazer_common::sandbox::bubblewrap_supported;
+
+    // The operator's env var exists to bound a runner they do not trust the
+    // model on. Since the client learned to send the model's own `timeout_ms`
+    // (up to 600 s), that bound stopped being a bound: asking for more simply
+    // raised the ceiling. So the variable is a CEILING, not a default.
+    #[test]
+    fn the_operator_variable_caps_what_the_model_asked_for() {
+        assert_eq!(resolve_exec_timeout_secs(Some(600_000), Some(30)), Some(30));
+        // …and never raises it either: a smaller request is honoured as is.
+        assert_eq!(resolve_exec_timeout_secs(Some(5_000), Some(300)), Some(5));
+    }
+
+    #[test]
+    fn without_the_operator_variable_the_request_decides() {
+        // The client already clips this to 600 s; the runner does not second-guess.
+        assert_eq!(resolve_exec_timeout_secs(Some(600_000), None), Some(600));
+        assert_eq!(resolve_exec_timeout_secs(Some(120_000), None), Some(120));
+    }
+
+    #[test]
+    fn a_request_with_no_timeout_keeps_the_runner_default() {
+        // `None` here is not a zero-second budget: it is the signal to fall back
+        // to `run`, which uses the operator's variable or the built-in default.
+        assert_eq!(resolve_exec_timeout_secs(None, Some(30)), None);
+        assert_eq!(resolve_exec_timeout_secs(None, None), None);
+    }
+
+    #[test]
+    fn milliseconds_round_up_instead_of_being_truncated() {
+        // 1.500 ms became 1 s, so a command was cut a second early of what it
+        // had been granted. Rounding up can only give a little more than asked.
+        assert_eq!(resolve_exec_timeout_secs(Some(1_500), None), Some(2));
+        assert_eq!(resolve_exec_timeout_secs(Some(1), None), Some(1));
+        assert_eq!(resolve_exec_timeout_secs(Some(999), None), Some(1));
+        // An exact second is not inflated.
+        assert_eq!(resolve_exec_timeout_secs(Some(2_000), None), Some(2));
+    }
 
     // Bug: `Command::output()` buffers stdout/stderr fully in memory with no
     // cap. A jailed command that writes gigabytes before the wall-clock

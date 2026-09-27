@@ -255,12 +255,15 @@ pub async fn exec(
     // Flag the workspace as executing for the duration of the command so other
     // sessions see a live "executing" status; cleared even if the task fails.
     store.mark_busy(&id);
-    // The requested timeout wins when present (the client resolves the model's
-    // timeout_ms with a 120 s default and a 600 s cap); otherwise the runner
-    // keeps its own default.
-    let res = match req.timeout_ms {
-        Some(ms) => {
-            let timeout_secs = (ms / 1000).max(1);
+    // What the client asked for wins, rounded up to whole seconds — but never
+    // above the operator's own ceiling, which is what makes it a bound: the
+    // model's own budget (up to 600 s) cannot raise a limit the person running
+    // this runner chose. With no `timeout_ms`, the command runs on the
+    // runner's default, as before.
+    let timeout_secs =
+        exec::resolve_exec_timeout_secs(req.timeout_ms, exec::exec_timeout_ceiling());
+    let res = match timeout_secs {
+        Some(timeout_secs) => {
             tokio::task::spawn_blocking(move || {
                 exec::run_with_timeout(&manifest, &req.profile, &req.command, &cwd, timeout_secs)
             })
