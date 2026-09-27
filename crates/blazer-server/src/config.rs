@@ -420,6 +420,15 @@ pub struct LlmConfig {
     /// catalog (`tool_call` flag). Only consulted when the mode is "auto".
     #[serde(default)]
     pub model_tool_call: BTreeMap<String, bool>,
+    /// Where a model's per-model metadata above actually came from, when it
+    /// was gap-filled from a DIFFERENT catalog entry — e.g. PrimaLabs isn't
+    /// in models.dev at all, so its MiMo model's context/vision here were
+    /// resolved from xiaomi's own `mimo-v2.6-pro` entry
+    /// (`blazer_common::models_dev::find_model_origin`). `"xiaomi/mimo-v2.6-pro"`.
+    /// Empty for a model whose data came from its own provider's catalog
+    /// entry, or from nowhere at all.
+    #[serde(default)]
+    pub model_metadata_source: BTreeMap<String, String>,
     /// Raw LLM options, provider channel (apiKey, baseURL, organization, headers, body…).
     /// Lowered per dialect by blazer_common::provider_options::ConfigProviderOptionsV1.
     #[serde(default)]
@@ -953,6 +962,7 @@ impl Default for LlmConfig {
             tool_mode: None,
             model_tool_modes: BTreeMap::new(),
             model_tool_call: BTreeMap::new(),
+            model_metadata_source: BTreeMap::new(),
             preserve_reasoning: None,
             provider_options: BTreeMap::new(),
             request_options: BTreeMap::new(),

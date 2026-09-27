@@ -1166,14 +1166,21 @@ pub fn load_direct_provider_catalog(anchor: Option<&Path>) -> Vec<DirectProvider
     }
 
     // models.dev baked snapshot — overrides the minimal const seeds, but user/
-    // project files (merged below) still win.
+    // project files (merged below) still win. `models_dev_ids` remembers which
+    // ids models.dev itself vouches for, so the fallback fill below (a
+    // full-catalog scan per model) is only ever paid by the handful of
+    // providers that actually need it, not by these ~200+ baked-in entries
+    // scanning each other's thousands of models for nothing.
+    let mut models_dev_ids = std::collections::HashSet::new();
     for entry in crate::models_dev::baked_snapshot() {
+        models_dev_ids.insert(entry.id.clone());
         merged.insert(entry.id.clone(), entry);
     }
 
     // Refreshed models.dev cache (~/.blazer/models.json) — fresher than the baked
     // snapshot, still below user/project files.
     for entry in crate::models_dev::cached_entries() {
+        models_dev_ids.insert(entry.id.clone());
         merged.insert(entry.id.clone(), entry);
     }
 
@@ -1186,7 +1193,25 @@ pub fn load_direct_provider_catalog(anchor: Option<&Path>) -> Vec<DirectProvider
         }
     }
 
-    merged.into_values().collect()
+    let mut entries: Vec<DirectProviderCatalogEntry> = merged.into_values().collect();
+    // Gap-fill per-model metadata for providers models.dev doesn't know at
+    // all (a user's PrimaLabs connection, id "primalabs") or only partially
+    // describes: the MODELS they serve are usually catalogued elsewhere
+    // (PrimaLabs' MiMo is xiaomi's own `mimo-v2.6-pro`). Snapshot first —
+    // filling must read every entry's own (pre-fill) data, not another
+    // entry's already-filled copy. Restricted to non-models.dev ids: running
+    // this (an O(models-in-entry × models-in-whole-catalog) scan) over every
+    // one of the ~200 models.dev entries too made a single catalog load do
+    // tens of millions of string comparisons for a fallback none of them
+    // needed — that pathological cost is what made a plain provider-config
+    // reload (`normalized_provider_configs`) look hung.
+    let snapshot = entries.clone();
+    for entry in entries.iter_mut() {
+        if !models_dev_ids.contains(&entry.id) {
+            crate::models_dev::fill_model_metadata_from_origins(entry, &snapshot);
+        }
+    }
+    entries
 }
 
 pub fn resolve_direct_provider(
@@ -3281,6 +3306,82 @@ mod openai_compat_tests {
         let input = ChatInput::default();
         assert!(input.temperature.is_none());
         assert!(input.top_p.is_none());
+    }
+
+    /// `load_direct_provider_catalog` is what the TUI (direct mode) reads its
+    /// per-model data from. A user-configured PrimaLabs connection has none
+    /// of its own — models.dev has neither the "primalabs" id nor its
+    /// base_url — but the fill pass wired into this function must resolve
+    /// its models against their real origin elsewhere in the merged
+    /// catalog, the same way the server does.
+    #[test]
+    fn load_direct_provider_catalog_fills_primalabs_models_from_their_origins() {
+        let dir = std::env::temp_dir().join(format!(
+            "blazer-catalog-test-primalabs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let blazer_dir = dir.join(".blazer");
+        std::fs::create_dir_all(&blazer_dir).unwrap();
+        std::fs::write(
+            blazer_dir.join("providers.json"),
+            r#"{"providers": [{
+                "id": "primalabs",
+                "baseUrl": "https://api.primalabs.ai/v1",
+                "models": ["primalabs-ai/MiMo-V2.6-Pro-RL", "primalabs-ai/DeepSeek-V4-Flash-0731"]
+            }]}"#,
+        )
+        .unwrap();
+
+        let catalog = load_direct_provider_catalog(Some(&dir));
+        let primalabs = catalog
+            .iter()
+            .find(|e| e.id == "primalabs")
+            .expect("primalabs entry present");
+
+        let mimo_context = primalabs
+            .model_context_sizes
+            .get("primalabs-ai/MiMo-V2.6-Pro-RL")
+            .copied();
+        assert!(
+            mimo_context.is_some_and(|c| c >= 1_000_000),
+            "MiMo should resolve to its real ~1M context, got {mimo_context:?}"
+        );
+
+        assert_eq!(
+            primalabs
+                .model_vision_support
+                .get("primalabs-ai/DeepSeek-V4-Flash-0731"),
+            Some(&false),
+            "DeepSeek V4 Flash must end up WITHOUT vision, even though nothing \
+             in this hand-written providers.json said so"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Regression: the origin fallback originally ran over EVERY entry in the
+    /// merged catalog, not just the ones models.dev doesn't know — so a
+    /// single call did an O(total_models²) scan (~7,600 models against
+    /// themselves) for the ~200 models.dev entries that never needed it.
+    /// That turned a normal catalog load into a multi-minute stall
+    /// indistinguishable from a hang (it was mistaken for exactly that while
+    /// debugging this feature). Bounded generously so this fails fast, long
+    /// before anything downstream would time out.
+    #[test]
+    fn load_direct_provider_catalog_is_fast_even_with_the_full_baked_snapshot() {
+        let start = std::time::Instant::now();
+        let _ = load_direct_provider_catalog(None);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "load_direct_provider_catalog took {elapsed:?} — the origin fallback is \
+             probably running over models.dev's own entries again, not just the \
+             uncatalogued ones"
+        );
     }
 
     #[test]

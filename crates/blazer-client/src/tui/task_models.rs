@@ -585,6 +585,61 @@ mod tests {
         assert!(title_providers.contains(&"text-only".to_string()));
     }
 
+    /// Full TUI-side path: a PrimaLabs connection (not in models.dev at all)
+    /// declared in a project's `.blazer/providers.json`, read through
+    /// `load_direct_provider_catalog` exactly like `app_context_metrics.rs`
+    /// and `app_model_selection.rs` do, then filtered by the vision row the
+    /// same way `task_model_options` always has. MiMo must be offered,
+    /// DeepSeek V4 Flash must not — with nothing in the hand-written
+    /// providers.json saying either way, only the shared origin fallback in
+    /// blazer-common's `load_direct_provider_catalog`.
+    #[test]
+    fn primalabs_models_resolve_their_vision_capability_through_the_shared_catalog_loader() {
+        let dir = std::env::temp_dir().join(format!(
+            "blazer-tui-task-models-primalabs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let blazer_dir = dir.join(".blazer");
+        std::fs::create_dir_all(&blazer_dir).unwrap();
+        std::fs::write(
+            blazer_dir.join("providers.json"),
+            r#"{"providers": [{
+                "id": "primalabs",
+                "baseUrl": "https://api.primalabs.ai/v1",
+                "models": ["primalabs-ai/MiMo-V2.6-Pro-RL", "primalabs-ai/DeepSeek-V4-Flash-0731"]
+            }]}"#,
+        )
+        .unwrap();
+
+        let catalog = blazer_common::llm::load_direct_provider_catalog(Some(&dir));
+        let (_, models_by_provider) =
+            task_model_options(TaskSlot::Vision, false, &[], &catalog);
+        let primalabs = models_by_provider
+            .iter()
+            .find(|(id, _)| id == "primalabs")
+            .expect("primalabs offered in the vision row (MiMo sees)");
+        assert!(
+            primalabs
+                .1
+                .contains(&"primalabs-ai/MiMo-V2.6-Pro-RL".to_string()),
+            "MiMo must be offered for vision: {:?}",
+            primalabs.1
+        );
+        assert!(
+            !primalabs
+                .1
+                .contains(&"primalabs-ai/DeepSeek-V4-Flash-0731".to_string()),
+            "DeepSeek V4 Flash has no vision and must not be offered: {:?}",
+            primalabs.1
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn per_model_vision_support_beats_the_provider_wide_flag() {
         // Mirrors llm.rs's precedence — the model-level map wins, the provider flag is

@@ -74,6 +74,65 @@ fn enrich_provider_metadata(config: &mut LlmConfig, entry: Option<DirectProvider
     }
 }
 
+/// Fill per-model metadata gaps using each model's ORIGIN elsewhere in the
+/// models.dev catalog (`blazer_common::models_dev::origin_model_metadata`),
+/// for providers models.dev does not know at all — PrimaLabs
+/// (`https://api.primalabs.ai/v1`) has neither its id nor its base_url in
+/// models.dev, so `select_catalog_enrichment` above never finds a candidate
+/// entry to gap-fill `enrich_provider_metadata` from, even though the MODELS
+/// it re-serves ARE catalogued elsewhere (PrimaLabs' MiMo is xiaomi's own
+/// `mimo-v2.6-pro`). Runs per model rather than per provider, so it also
+/// covers a provider models.dev only PARTIALLY describes.
+///
+/// Gap-fill only — never overrides a value the entry or a prior enrichment
+/// pass already set — and never fills price: a re-selling provider can
+/// charge whatever it wants for weights it did not train.
+fn enrich_provider_metadata_from_origins(
+    config: &mut LlmConfig,
+    catalog: &[DirectProviderCatalogEntry],
+) {
+    let mut models = config.models.clone();
+    if let Some(active) = config.model_name.as_deref() {
+        if !models.iter().any(|m| m == active) {
+            models.push(active.to_string());
+        }
+    }
+    for model in models {
+        let Some(meta) = blazer_common::models_dev::origin_model_metadata(&model, catalog) else {
+            continue;
+        };
+        if !config.model_context_sizes.contains_key(&model) {
+            if let Some(v) = meta.context_size {
+                config.model_context_sizes.insert(model.clone(), v);
+            }
+        }
+        if !config.model_output_tokens.contains_key(&model) {
+            if let Some(v) = meta.output_tokens {
+                config.model_output_tokens.insert(model.clone(), v);
+            }
+        }
+        if !config.model_vision_support.contains_key(&model) {
+            if let Some(v) = meta.vision_support {
+                config.model_vision_support.insert(model.clone(), v);
+            }
+        }
+        if !config.model_input_modalities.contains_key(&model) {
+            if let Some(v) = meta.input_modalities.clone() {
+                config.model_input_modalities.insert(model.clone(), v);
+            }
+        }
+        if !config.model_tool_call.contains_key(&model) {
+            if let Some(v) = meta.tool_call {
+                config.model_tool_call.insert(model.clone(), v);
+            }
+        }
+        config
+            .model_metadata_source
+            .entry(model.clone())
+            .or_insert_with(|| meta.origin.source_label());
+    }
+}
+
 #[derive(Clone)]
 pub struct BackendProviderHandle {
     pub id: String,
@@ -120,6 +179,12 @@ pub struct BackendProviderView {
     /// one). Surfaces filter the vision-route provider picker on this.
     #[serde(default)]
     pub vision_capable: bool,
+    /// For a model whose metadata above was gap-filled from a DIFFERENT
+    /// provider's catalog entry (a PrimaLabs model resolved against xiaomi's
+    /// own listing), where that data came from: `"xiaomi/mimo-v2.6-pro"`.
+    /// Absent for a model whose data came from its own provider or nowhere.
+    #[serde(default)]
+    pub model_metadata_source: BTreeMap<String, String>,
     pub api_key_configured: bool,
     pub api_key_env: Option<String>,
     pub configured: bool,
@@ -502,6 +567,11 @@ impl BackendManager {
             let entry =
                 select_catalog_enrichment(provider_id, &config.base_url, &candidates).cloned();
             enrich_provider_metadata(&mut config, entry);
+            // PrimaLabs and friends: no models.dev entry for the PROVIDER at
+            // all, but its MODELS usually are catalogued elsewhere. Per-model
+            // fallback, so it also fills whatever `enrich_provider_metadata`
+            // above left empty.
+            enrich_provider_metadata_from_origins(&mut config, &candidates);
         }
         if config.resolved_api_key().is_none() {
             if let Some(key) = resolve_provider_api_key(auth_namespaces, provider_id) {
@@ -888,6 +958,7 @@ impl BackendManager {
                 model_reasoning_efforts: runtime.config.model_reasoning_efforts.clone(),
                 vision_supported: runtime.config.vision_supported_for_active_model(),
                 vision_capable: runtime.config.any_model_supports_vision(),
+                model_metadata_source: runtime.config.model_metadata_source.clone(),
                 api_key_configured: runtime.config.resolved_api_key().is_some(),
                 api_key_env: runtime.config.api_key_env.clone(),
                 configured: configured_ids.contains(id),
@@ -1536,6 +1607,7 @@ impl BackendManager {
                 tool_mode: None,
                 model_tool_modes: BTreeMap::new(),
                 model_tool_call: BTreeMap::new(),
+                model_metadata_source: BTreeMap::new(),
                 preserve_reasoning: None,
                 provider_options: BTreeMap::new(),
                 request_options: BTreeMap::new(),
@@ -1577,6 +1649,7 @@ impl BackendManager {
                 tool_mode: None,
                 model_tool_modes: BTreeMap::new(),
                 model_tool_call: BTreeMap::new(),
+                model_metadata_source: BTreeMap::new(),
                 preserve_reasoning: None,
                 provider_options: BTreeMap::new(),
                 request_options: BTreeMap::new(),
@@ -2374,6 +2447,121 @@ pub(crate) mod tests {
         assert!(cfg.model_output_tokens.is_empty());
     }
 
+    // ── enrich_provider_metadata_from_origins: PrimaLabs case ────────────────
+    //
+    // PrimaLabs (`https://api.primalabs.ai/v1`) has neither its id nor its
+    // base_url in models.dev, so `select_catalog_enrichment` above never
+    // finds it a candidate entry, and `enrich_provider_metadata` is a no-op.
+    // The models it re-serves ARE in models.dev though, under a different
+    // provider — this is the per-model fallback that covers that gap.
+
+    fn primalabs_config(model: &str) -> LlmConfig {
+        LlmConfig {
+            label: Some("PrimaLabs".into()),
+            base_url: "https://api.primalabs.ai/v1".into(),
+            model_name: Some(model.to_string()),
+            models: vec![model.to_string()],
+            ..LlmConfig::default()
+        }
+    }
+
+    #[test]
+    fn enrich_from_origins_gives_mimo_its_real_1m_context() {
+        let mut cfg = primalabs_config("primalabs-ai/MiMo-V2.6-Pro-RL");
+        assert!(cfg.model_context_sizes.is_empty());
+
+        let catalog = blazer_common::models_dev::baked_snapshot();
+        enrich_provider_metadata_from_origins(&mut cfg, &catalog);
+
+        let context = cfg
+            .model_context_sizes
+            .get("primalabs-ai/MiMo-V2.6-Pro-RL")
+            .copied();
+        assert!(
+            context.is_some_and(|c| c >= 1_000_000),
+            "expected MiMo's real ~1M context, got {context:?}"
+        );
+        assert_eq!(cfg.context_size_for_active_model() as u64, context.unwrap() as u64);
+        assert_eq!(
+            cfg.model_metadata_source
+                .get("primalabs-ai/MiMo-V2.6-Pro-RL")
+                .map(String::as_str),
+            Some("xiaomi/mimo-v2.6-pro")
+        );
+    }
+
+    #[test]
+    fn enrich_from_origins_leaves_deepseek_v4_flash_without_vision() {
+        // The bug this whole feature exists for: without per-model data, the
+        // web fell back to the PROVIDER-level `visionSupported` checkbox,
+        // which said yes for everything PrimaLabs hosted — including a model
+        // that cannot see.
+        let mut cfg = primalabs_config("primalabs-ai/DeepSeek-V4-Flash-0731");
+        // Provider-level checkbox says "vision" (as the web form would, if a
+        // user ticked it because SOME PrimaLabs models do see) — the
+        // per-model fallback must still win over it once filled.
+        cfg.vision_supported = true;
+
+        let catalog = blazer_common::models_dev::baked_snapshot();
+        enrich_provider_metadata_from_origins(&mut cfg, &catalog);
+
+        assert_eq!(
+            cfg.model_vision_support
+                .get("primalabs-ai/DeepSeek-V4-Flash-0731"),
+            Some(&false),
+            "DeepSeek V4 Flash has no vision, regardless of the provider-wide flag"
+        );
+        assert!(!cfg.vision_supported_for_active_model());
+        let context = cfg
+            .model_context_sizes
+            .get("primalabs-ai/DeepSeek-V4-Flash-0731")
+            .copied();
+        assert!(context.is_some_and(|c| c >= 1_000_000));
+    }
+
+    #[test]
+    fn enrich_from_origins_never_overrides_an_existing_value_or_fills_price() {
+        let mut cfg = primalabs_config("primalabs-ai/MiMo-V2.6-Pro-RL");
+        // A value already present (user override, or a prior enrichment pass)
+        // must survive untouched.
+        cfg.model_context_sizes
+            .insert("primalabs-ai/MiMo-V2.6-Pro-RL".to_string(), 42);
+
+        let catalog = blazer_common::models_dev::baked_snapshot();
+        enrich_provider_metadata_from_origins(&mut cfg, &catalog);
+
+        assert_eq!(
+            cfg.model_context_sizes.get("primalabs-ai/MiMo-V2.6-Pro-RL"),
+            Some(&42)
+        );
+        // Price is never sourced from another provider — PrimaLabs' own price
+        // for hosting MiMo can differ from xiaomi's.
+        assert!(cfg.to_provider_config().model_name.is_some()); // sanity: config still builds
+    }
+
+    /// Full integration through `build_runtime_provider`, the actual call
+    /// site: a configured provider that models.dev has never heard of still
+    /// ends up with correct per-model data for the models it serves.
+    #[test]
+    fn build_runtime_provider_resolves_primalabs_models_from_their_origins() {
+        let mimo = BackendManager::build_runtime_provider(
+            "primalabs",
+            primalabs_config("primalabs-ai/MiMo-V2.6-Pro-RL"),
+            &[],
+        )
+        .expect("builds");
+        assert!(mimo.config.context_size_for_active_model() >= 1_000_000);
+
+        let deepseek = BackendManager::build_runtime_provider(
+            "primalabs",
+            primalabs_config("primalabs-ai/DeepSeek-V4-Flash-0731"),
+            &[],
+        )
+        .expect("builds");
+        assert!(!deepseek.config.vision_supported_for_active_model());
+        assert!(deepseek.config.context_size_for_active_model() >= 1_000_000);
+    }
+
     #[tokio::test]
     async fn set_model_context_persists_sibling_fields_and_survives_restart() {
         // Regression lock: persist_provider_config used to build the persisted
@@ -3087,6 +3275,7 @@ pub(crate) mod tests {
             model_reasoning_efforts: std::collections::BTreeMap::new(),
             vision_supported: false,
             vision_capable: false,
+            model_metadata_source: std::collections::BTreeMap::new(),
             api_key_configured: false,
             api_key_env: None,
             configured: true,

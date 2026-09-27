@@ -544,6 +544,270 @@ pub async fn refresh_cache_if_stale() -> Result<()> {
     Ok(())
 }
 
+// ── Cross-provider model origin resolution ─────────────────────────────────
+//
+// A provider models.dev has never heard of (PrimaLabs, id `primalabs`, not in
+// the catalogue at all) can still serve models models.dev DOES know, just
+// under a different served id and vendor prefix
+// (`primalabs-ai/MiMo-V2.6-Pro-RL` is the same weights as xiaomi's
+// `mimo-v2.6-pro`). `find_model_origin` finds that other entry so its
+// per-model data (context window, modalities, reasoning, tool-calling — never
+// price) can gap-fill the uncatalogued provider instead of leaving it with
+// nothing.
+
+/// One served model, tracked back to the models.dev entry that actually
+/// carries data for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelOrigin {
+    pub provider_id: String,
+    pub model_key: String,
+}
+
+impl ModelOrigin {
+    /// "xiaomi/mimo-v2.6-pro" — what a UI would show as where the numbers
+    /// displayed for an uncatalogued provider's model actually came from.
+    pub fn source_label(&self) -> String {
+        format!("{}/{}", self.provider_id, self.model_key)
+    }
+}
+
+/// Drop an org/vendor prefix ("primalabs-ai/mimo..." → "mimo...") and
+/// lowercase, so a re-selling provider's served id compares against
+/// models.dev's own (already bare) spelling.
+fn normalize_model_id(model_id: &str) -> String {
+    let trimmed = model_id.trim();
+    let bare = trimmed.rsplit_once('/').map(|(_, m)| m).unwrap_or(trimmed);
+    bare.to_ascii_lowercase()
+}
+
+/// One pass of suffix stripping: a re-selling provider's id often carries a
+/// checkpoint tag models.dev's canonical id does not (`-rl`, a release date,
+/// `-instruct`). Removes at most ONE known suffix — stacking guesses on top
+/// of a guess is how a match goes from absent to silently wrong, and the
+/// brief is explicit that nothing else gets stripped.
+fn strip_known_suffix(id: &str) -> Option<String> {
+    for suffix in ["-rl", "-instruct"] {
+        if let Some(stripped) = id.strip_suffix(suffix) {
+            if !stripped.is_empty() {
+                return Some(stripped.to_string());
+            }
+        }
+    }
+    // Trailing date tag: "-0731" (MMDD) or "-20250731" (YYYYMMDD).
+    if let Some((head, tail)) = id.rsplit_once('-') {
+        if !head.is_empty()
+            && (tail.len() == 4 || tail.len() == 8)
+            && tail.chars().all(|c| c.is_ascii_digit())
+        {
+            return Some(head.to_string());
+        }
+    }
+    None
+}
+
+/// The leading alphabetic family token of a normalized model id ("mimo" out
+/// of "mimo-v2.6-pro", "deepseek" out of "deepseek-v4-flash"): everything
+/// before the first digit, trimmed of a trailing separator. Used only to
+/// break ties between several catalogue entries that list the exact same
+/// model — never to decide whether two ids ARE the same model, so a wrong
+/// guess here costs determinism, not correctness.
+fn family_stem(normalized_model: &str) -> String {
+    let stem: String = normalized_model
+        .chars()
+        .take_while(|c| !c.is_ascii_digit())
+        .collect();
+    let stem = stem.trim_end_matches(['-', '.']);
+    if stem.is_empty() {
+        normalized_model.to_string()
+    } else {
+        stem.to_string()
+    }
+}
+
+/// Fraction of `entry`'s own model list that shares `stem`'s family — the
+/// generic stand-in for "is this the model's first-party lab". A first-party
+/// catalogue entry (xiaomi for MiMo) is mostly or entirely that one family; a
+/// marketplace/aggregator entry that happens to re-list one of its models
+/// sits among hundreds of unrelated ones, so its share is small.
+fn family_share(entry: &DirectProviderCatalogEntry, stem: &str) -> f64 {
+    if entry.models.is_empty() {
+        return 0.0;
+    }
+    let hits = entry
+        .models
+        .iter()
+        .filter(|m| normalize_model_id(m).starts_with(stem))
+        .count();
+    hits as f64 / entry.models.len() as f64
+}
+
+/// Find which catalogue entry actually carries per-model data for
+/// `model_id`, the served id of a model some OTHER (uncatalogued or
+/// partially catalogued) provider re-serves.
+///
+/// Matching: normalize (drop an org prefix, lowercase), try an exact match
+/// against every candidate's model list first; only if that finds nothing,
+/// retry with one known suffix stripped (`-rl`, a trailing date,
+/// `-instruct`) — nothing else, and only one stripped pass. When several
+/// entries carry the same (stripped-or-not) id: a bare id in the candidate's
+/// own listing (no `vendor/` prefix) beats a prefixed one, then the entry
+/// whose own models are mostly that family wins (`family_share`), then the
+/// provider id breaks the tie alphabetically — so the same catalogue always
+/// resolves to the same answer.
+pub fn find_model_origin(
+    model_id: &str,
+    catalog: &[DirectProviderCatalogEntry],
+) -> Option<ModelOrigin> {
+    let query = normalize_model_id(model_id);
+    if query.is_empty() {
+        return None;
+    }
+
+    let matches_for = |needle: &str| -> Vec<(&DirectProviderCatalogEntry, &String)> {
+        let mut out = Vec::new();
+        for entry in catalog {
+            for model in &entry.models {
+                if normalize_model_id(model) == needle {
+                    out.push((entry, model));
+                }
+            }
+        }
+        out
+    };
+
+    let mut candidates = matches_for(&query);
+    let mut matched_query = query;
+    if candidates.is_empty() {
+        if let Some(stripped) = strip_known_suffix(&matched_query) {
+            candidates = matches_for(&stripped);
+            matched_query = stripped;
+        }
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let stem = family_stem(&matched_query);
+    candidates.sort_by(|(entry_a, model_a), (entry_b, model_b)| {
+        let bare_a = !model_a.contains('/');
+        let bare_b = !model_b.contains('/');
+        bare_b
+            .cmp(&bare_a) // bare (true) sorts before prefixed (false)
+            .then_with(|| {
+                family_share(entry_b, &stem)
+                    .partial_cmp(&family_share(entry_a, &stem))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| entry_a.id.cmp(&entry_b.id))
+    });
+
+    let (entry, model) = candidates.into_iter().next()?;
+    Some(ModelOrigin {
+        provider_id: entry.id.clone(),
+        model_key: model.clone(),
+    })
+}
+
+/// Per-model metadata pulled from a model's origin catalogue entry (see
+/// `find_model_origin`), for filling in a provider models.dev only partially
+/// describes or does not describe at all. Price is deliberately absent: a
+/// re-selling provider can charge whatever it wants for weights it did not
+/// train, so a price copied from the origin would be a guess presented as
+/// fact.
+#[derive(Debug, Clone)]
+pub struct OriginModelMetadata {
+    pub origin: ModelOrigin,
+    pub context_size: Option<u32>,
+    pub output_tokens: Option<u32>,
+    pub input_modalities: Option<Vec<String>>,
+    pub vision_support: Option<bool>,
+    pub reasoning_support: Option<bool>,
+    pub effort_values: Option<Vec<String>>,
+    pub tool_call: Option<bool>,
+}
+
+/// `find_model_origin` plus the actual per-model values at that origin.
+pub fn origin_model_metadata(
+    model_id: &str,
+    catalog: &[DirectProviderCatalogEntry],
+) -> Option<OriginModelMetadata> {
+    let origin = find_model_origin(model_id, catalog)?;
+    let entry = catalog.iter().find(|e| e.id == origin.provider_id)?;
+    let key = origin.model_key.as_str();
+    Some(OriginModelMetadata {
+        context_size: entry.model_context_sizes.get(key).copied(),
+        output_tokens: entry.model_output_tokens.get(key).copied(),
+        input_modalities: entry.model_input_modalities.get(key).cloned(),
+        vision_support: entry.model_vision_support.get(key).copied(),
+        reasoning_support: entry.model_reasoning_support.get(key).copied(),
+        effort_values: entry.model_effort_values.get(key).cloned(),
+        tool_call: entry.model_tool_call.get(key).copied(),
+        origin,
+    })
+}
+
+/// Gap-fill `entry`'s own per-model maps from each served model's origin
+/// elsewhere in `catalog` (see `origin_model_metadata`). Existing values —
+/// whether models.dev's own data for this entry or a user's hand-written
+/// override — are never touched, and price is never filled this way. A
+/// model with no origin match is left exactly as it was.
+pub fn fill_model_metadata_from_origins(
+    entry: &mut DirectProviderCatalogEntry,
+    catalog: &[DirectProviderCatalogEntry],
+) {
+    // Exclude the entry itself from the search catalog. `entry`'s own served
+    // ids normalize the same way everyone else's do, so without this a model
+    // like PrimaLabs' `primalabs-ai/MiMo-V2.6-Pro-RL` matches ITS OWN listing
+    // exactly (same normalized id) before the suffix-stripping pass ever gets
+    // a chance to reach xiaomi's `mimo-v2.6-pro` — a self-match that carries
+    // none of the data this function exists to find.
+    let others: Vec<DirectProviderCatalogEntry> = catalog
+        .iter()
+        .filter(|candidate| candidate.id != entry.id)
+        .cloned()
+        .collect();
+    for model in entry.models.clone() {
+        let Some(meta) = origin_model_metadata(&model, &others) else {
+            continue;
+        };
+        if !entry.model_context_sizes.contains_key(&model) {
+            if let Some(v) = meta.context_size {
+                entry.model_context_sizes.insert(model.clone(), v);
+            }
+        }
+        if !entry.model_output_tokens.contains_key(&model) {
+            if let Some(v) = meta.output_tokens {
+                entry.model_output_tokens.insert(model.clone(), v);
+            }
+        }
+        if !entry.model_input_modalities.contains_key(&model) {
+            if let Some(v) = meta.input_modalities.clone() {
+                entry.model_input_modalities.insert(model.clone(), v);
+            }
+        }
+        if !entry.model_vision_support.contains_key(&model) {
+            if let Some(v) = meta.vision_support {
+                entry.model_vision_support.insert(model.clone(), v);
+            }
+        }
+        if !entry.model_reasoning_support.contains_key(&model) {
+            if let Some(v) = meta.reasoning_support {
+                entry.model_reasoning_support.insert(model.clone(), v);
+            }
+        }
+        if !entry.model_effort_values.contains_key(&model) {
+            if let Some(v) = meta.effort_values.clone() {
+                entry.model_effort_values.insert(model.clone(), v);
+            }
+        }
+        if !entry.model_tool_call.contains_key(&model) {
+            if let Some(v) = meta.tool_call {
+                entry.model_tool_call.insert(model.clone(), v);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1209,5 +1473,243 @@ mod tests {
                 "{model} should be Responses in the live catalogue"
             );
         }
+    }
+
+    // ── find_model_origin / origin_model_metadata ──────────────────────────
+
+    fn make_entry(id: &str, models: &[&str]) -> DirectProviderCatalogEntry {
+        DirectProviderCatalogEntry {
+            id: id.to_string(),
+            models: models.iter().map(|s| s.to_string()).collect(),
+            ..Default::default()
+        }
+    }
+
+    /// PrimaLabs (`primalabs`, not in models.dev at all) re-serves the exact
+    /// weights xiaomi's own catalogue entry calls `mimo-v2.6-pro`, with a
+    /// vendor prefix and an `-RL` checkpoint tag models.dev's id doesn't
+    /// carry. This is the concrete bug the whole feature exists for.
+    #[test]
+    fn finds_mimo_origin_in_the_real_catalogue() {
+        let catalog = baked_snapshot();
+        let origin = find_model_origin("primalabs-ai/MiMo-V2.6-Pro-RL", &catalog)
+            .expect("MiMo should resolve to its xiaomi origin");
+        assert_eq!(origin.provider_id, "xiaomi");
+        assert_eq!(origin.model_key, "mimo-v2.6-pro");
+        assert_eq!(origin.source_label(), "xiaomi/mimo-v2.6-pro");
+
+        let meta = origin_model_metadata("primalabs-ai/MiMo-V2.6-Pro-RL", &catalog)
+            .expect("metadata should resolve");
+        assert!(
+            meta.context_size.is_some_and(|c| c >= 1_000_000),
+            "MiMo's real context is ~1M, got {:?}",
+            meta.context_size
+        );
+    }
+
+    /// DeepSeek V4 Flash: same normalization/suffix-stripping machinery, but
+    /// this model has NO vision — the case that catches a naive
+    /// "just copy the provider's visionSupported checkbox" implementation.
+    #[test]
+    fn finds_deepseek_origin_in_the_real_catalogue_with_no_vision() {
+        let catalog = baked_snapshot();
+        let origin = find_model_origin("primalabs-ai/DeepSeek-V4-Flash-0731", &catalog)
+            .expect("DeepSeek V4 Flash should resolve to an origin");
+        // Case-insensitive: some catalogue entries keep mixed-case served ids
+        // verbatim (e.g. `scnet-token-plan`'s own "DeepSeek-V4-Flash-0731").
+        assert_eq!(
+            origin.model_key.to_ascii_lowercase(),
+            "deepseek-v4-flash-0731"
+        );
+
+        let meta = origin_model_metadata("primalabs-ai/DeepSeek-V4-Flash-0731", &catalog)
+            .expect("metadata should resolve");
+        assert_eq!(
+            meta.vision_support,
+            Some(false),
+            "DeepSeek V4 Flash has no vision"
+        );
+        assert!(
+            meta.context_size.is_some_and(|c| c >= 1_000_000),
+            "DeepSeek V4 Flash's real context is ~1M, got {:?}",
+            meta.context_size
+        );
+    }
+
+    #[test]
+    fn an_unknown_model_resolves_to_none() {
+        let catalog = baked_snapshot();
+        assert!(find_model_origin(
+            "primalabs-ai/TotallyMadeUpModel-9000",
+            &catalog
+        )
+        .is_none());
+        assert!(origin_model_metadata("primalabs-ai/TotallyMadeUpModel-9000", &catalog).is_none());
+        // Edge cases: empty and whitespace-only ids.
+        assert!(find_model_origin("", &catalog).is_none());
+        assert!(find_model_origin("   ", &catalog).is_none());
+    }
+
+    /// An exact (bare, normalized) match must win over anything only
+    /// reachable by stripping a suffix, even when a stripped match exists
+    /// too — stripping is a fallback for when nothing named itself exactly
+    /// that way, not a first resort.
+    #[test]
+    fn exact_match_is_preferred_over_suffix_stripped() {
+        let catalog = vec![
+            // Only reachable by stripping the trailing date "-2024".
+            make_entry("only-via-strip", &["foo-bar"]),
+            // Carries the exact (dated) id itself.
+            make_entry("exact-carrier", &["foo-bar-2024"]),
+        ];
+        let origin = find_model_origin("acme-corp/foo-bar-2024", &catalog).expect("resolves");
+        assert_eq!(origin.provider_id, "exact-carrier");
+        assert_eq!(origin.model_key, "foo-bar-2024");
+    }
+
+    /// Several providers can carry the same bare model id — most of them
+    /// marketplaces that only re-list a handful of models from many
+    /// unrelated families. The one whose OWN catalogue is mostly that family
+    /// (the lab) wins, deterministically.
+    #[test]
+    fn the_labs_own_provider_is_preferred_among_several_bare_matches() {
+        let catalog = vec![
+            make_entry(
+                "big-marketplace",
+                &[
+                    "gpt-9", "claude-x", "llama-5", "gemini-3", "mimo-v2.6-pro", "grok-7",
+                ],
+            ),
+            make_entry(
+                "another-reseller",
+                &["mimo-v2.6-pro", "totally-unrelated-model"],
+            ),
+            make_entry(
+                "xiaomi",
+                &["mimo-v2-flash", "mimo-v2-omni", "mimo-v2.6-pro"],
+            ),
+        ];
+        let origin = find_model_origin("primalabs-ai/mimo-v2.6-pro", &catalog).expect("resolves");
+        assert_eq!(
+            origin.provider_id, "xiaomi",
+            "the entry that is mostly the same model family should win over marketplaces \
+             that only happen to also list it"
+        );
+    }
+
+    /// A bare listing (no `vendor/` prefix in the candidate's own model list)
+    /// beats a prefixed one outright, regardless of family share.
+    #[test]
+    fn a_bare_listing_beats_a_vendor_prefixed_one() {
+        let catalog = vec![
+            // Prefixed, and otherwise a pure MiMo shop (would win on family
+            // share alone) — but the bare listing must still win.
+            make_entry("openrouter-mirror", &["xiaomi/mimo-v2.6-pro"]),
+            make_entry(
+                "aggregator",
+                &["mimo-v2.6-pro", "some-other-model", "yet-another"],
+            ),
+        ];
+        let origin = find_model_origin("mimo-v2.6-pro", &catalog).expect("resolves");
+        assert_eq!(origin.provider_id, "aggregator");
+        assert_eq!(origin.model_key, "mimo-v2.6-pro");
+    }
+
+    /// `fill_model_metadata_from_origins` gap-fills per-model maps from the
+    /// origin entry, but never overwrites a value the entry already carries
+    /// (even a deliberately "wrong" one — a user override or a models.dev
+    /// value must win), and never touches price.
+    #[test]
+    fn fill_model_metadata_from_origins_only_fills_gaps_and_never_price() {
+        let mut xiaomi = make_entry(
+            "xiaomi",
+            &["mimo-v2.6-pro", "mimo-v2-flash", "deepseek-v4-flash-0731"],
+        );
+        xiaomi
+            .model_context_sizes
+            .insert("mimo-v2.6-pro".to_string(), 1_048_576);
+        xiaomi
+            .model_vision_support
+            .insert("mimo-v2.6-pro".to_string(), true);
+        xiaomi
+            .model_context_sizes
+            .insert("deepseek-v4-flash-0731".to_string(), 1_000_000);
+        xiaomi
+            .model_vision_support
+            .insert("deepseek-v4-flash-0731".to_string(), false);
+        let catalog = vec![xiaomi];
+
+        let mut prima = make_entry(
+            "primalabs",
+            &["primalabs-ai/MiMo-V2.6-Pro-RL", "deepseek-v4-flash-0731"],
+        );
+        // A pre-existing (user-set) value for one model must survive untouched.
+        prima
+            .model_context_sizes
+            .insert("primalabs-ai/MiMo-V2.6-Pro-RL".to_string(), 42);
+        prima
+            .model_costs
+            .insert("deepseek-v4-flash-0731".to_string(), crate::cost::ModelCost {
+                input: 1.0,
+                output: 2.0,
+                cache_read: None,
+                cache_write: None,
+            });
+
+        fill_model_metadata_from_origins(&mut prima, &catalog);
+
+        assert_eq!(
+            prima.model_context_sizes.get("primalabs-ai/MiMo-V2.6-Pro-RL"),
+            Some(&42),
+            "an existing value must never be overridden"
+        );
+        assert_eq!(
+            prima.model_context_sizes.get("deepseek-v4-flash-0731"),
+            Some(&1_000_000),
+            "the gap is filled from the origin"
+        );
+        assert_eq!(
+            prima.model_vision_support.get("deepseek-v4-flash-0731"),
+            Some(&false)
+        );
+        // Price is a provider-specific fact, never copied from the origin.
+        assert_eq!(
+            prima.model_costs.get("deepseek-v4-flash-0731").map(|c| c.input),
+            Some(1.0),
+            "the pre-existing price is untouched, and nothing else adds one"
+        );
+    }
+
+    /// Regression: `catalog` here is the FULL merged catalog, which includes
+    /// `entry` itself. `primalabs-ai/MiMo-V2.6-Pro-RL` normalizes to exactly
+    /// the same string whether it is read off PrimaLabs' own listing or
+    /// xiaomi's — so scanning the whole catalog without excluding `entry`
+    /// "resolved" the model to its OWN (empty) listing before the
+    /// suffix-stripping pass ever got a chance to reach xiaomi. Caught by
+    /// `load_direct_provider_catalog_fills_primalabs_models_from_their_origins`
+    /// in llm.rs, which exercises this through the real, self-inclusive
+    /// catalog exactly as the TUI and server see it.
+    #[test]
+    fn fill_model_metadata_from_origins_does_not_match_the_entry_against_itself() {
+        let xiaomi = {
+            let mut e = make_entry("xiaomi", &["mimo-v2.6-pro"]);
+            e.model_context_sizes
+                .insert("mimo-v2.6-pro".to_string(), 1_048_576);
+            e
+        };
+        let mut prima = make_entry("primalabs", &["primalabs-ai/MiMo-V2.6-Pro-RL"]);
+        // The catalog passed in is self-inclusive, exactly like the merged
+        // catalog `load_direct_provider_catalog` builds.
+        let catalog = vec![xiaomi, prima.clone()];
+
+        fill_model_metadata_from_origins(&mut prima, &catalog);
+
+        assert_eq!(
+            prima
+                .model_context_sizes
+                .get("primalabs-ai/MiMo-V2.6-Pro-RL"),
+            Some(&1_048_576),
+            "must resolve through xiaomi, not self-match its own (empty) listing"
+        );
     }
 }
