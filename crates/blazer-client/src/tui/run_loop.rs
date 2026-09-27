@@ -751,7 +751,10 @@ where
                             if is_copy_shortcut {
                                 if let Some(selected_input) = app.input_selection_text() {
                                     if !selected_input.trim().is_empty() {
-                                        let _ = try_copy_to_clipboard(&selected_input);
+                                        let copied = try_copy_to_clipboard(&selected_input);
+                                        crate::tui::clipboard::push_copy_toast(
+                                            &mut app.toasts, copied,
+                                        );
                                         continue;
                                     }
                                 }
@@ -763,7 +766,10 @@ where
                                 let chat_sel =
                                     full_range.unwrap_or_else(|| app.selection_text.clone());
                                 if !chat_sel.trim().is_empty() {
-                                    let _ = try_copy_to_clipboard(&chat_sel);
+                                    let copied = try_copy_to_clipboard(&chat_sel);
+                                    crate::tui::clipboard::push_copy_toast(
+                                        &mut app.toasts, copied,
+                                    );
                                     app.pending_selection_copy = false;
                                     app.clear_selection();
                                     continue;
