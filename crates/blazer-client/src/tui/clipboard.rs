@@ -1,3 +1,6 @@
+use crate::tui::i18n::t_simple;
+use unic_langid::LanguageIdentifier;
+
 /// Returns `true` if the system clipboard currently holds image data.
 pub fn clipboard_has_image() -> bool {
     #[cfg(target_os = "windows")]
@@ -83,17 +86,24 @@ pub fn try_copy_to_clipboard(text: &str) -> bool {
 /// result, so a dead clipboard (no pbcopy, no X/Wayland server) looked
 /// exactly like a successful copy — the only way to tell them apart was the
 /// text still being selected.
-pub fn copy_result_message(copied: bool) -> &'static str {
+///
+/// Translated like the rest of the TUI: this text reaches the user, and it used
+/// to be Spanish in an English session.
+pub fn copy_result_message(lang: &LanguageIdentifier, copied: bool) -> String {
     if copied {
-        "Copiado"
+        t_simple(lang, "clipboard-copied").into_owned()
     } else {
-        "No se pudo copiar"
+        t_simple(lang, "clipboard-copy-failed").into_owned()
     }
 }
 
 /// Push the copy outcome as a toast. Extracted from the run loop so the
 /// feedback is testable without a terminal.
-pub fn push_copy_toast(toasts: &mut crate::tui::toast::Toasts, copied: bool) {
+pub fn push_copy_toast(
+    toasts: &mut crate::tui::toast::Toasts,
+    lang: &LanguageIdentifier,
+    copied: bool,
+) {
     toasts.push(
         if copied {
             crate::tui::toast::ToastKind::Success
@@ -101,13 +111,14 @@ pub fn push_copy_toast(toasts: &mut crate::tui::toast::Toasts, copied: bool) {
             crate::tui::toast::ToastKind::Error
         },
         "Blazer",
-        copy_result_message(copied),
+        copy_result_message(lang, copied),
     );
 }
 
 #[cfg(test)]
 mod copy_result_message_tests {
     use super::*;
+    use crate::tui::i18n::{lang_en, lang_es};
 
     // The run loop calls push_copy_toast after every Ctrl+C; the clipboard
     // itself is usually unavailable in tests, so the toast decision is what is
@@ -116,20 +127,34 @@ mod copy_result_message_tests {
     fn a_successful_copy_pushes_a_copied_toast_and_a_failed_one_a_warning() {
         let mut toasts = crate::tui::toast::Toasts::default();
         assert!(toasts.is_empty());
+        let lang = lang_es();
 
-        push_copy_toast(&mut toasts, true);
+        push_copy_toast(&mut toasts, &lang, true);
         assert_eq!(toasts.iter().count(), 1, "one toast after copying");
         assert_eq!(
-            toasts.iter().next().unwrap().body, "Copiado",
+            toasts.iter().next().unwrap().body,
+            t_simple(&lang, "clipboard-copied"),
             "the toast says the copy worked"
         );
 
-        push_copy_toast(&mut toasts, false);
+        push_copy_toast(&mut toasts, &lang, false);
         assert_eq!(toasts.iter().count(), 2, "one toast per attempt");
         assert_eq!(
-            toasts.iter().nth(1).unwrap().body, "No se pudo copiar",
+            toasts.iter().nth(1).unwrap().body,
+            t_simple(&lang, "clipboard-copy-failed"),
             "the toast says the copy failed"
         );
+    }
+
+    /// The bug: both strings were literals, so an English session was told
+    /// «Copiado» / «No se pudo copiar».
+    #[test]
+    fn the_copy_toast_speaks_the_language_of_the_session() {
+        let en = lang_en();
+        assert_eq!(copy_result_message(&en, true), "Copied");
+        assert_eq!(copy_result_message(&en, false), "Could not copy");
+        assert_eq!(copy_result_message(&lang_es(), true), "Copiado");
+        assert_eq!(copy_result_message(&lang_es(), false), "No se pudo copiar");
     }
 }
 

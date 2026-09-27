@@ -753,7 +753,9 @@ where
                                     if !selected_input.trim().is_empty() {
                                         let copied = try_copy_to_clipboard(&selected_input);
                                         crate::tui::clipboard::push_copy_toast(
-                                            &mut app.toasts, copied,
+                                            &mut app.toasts,
+                                            &app.lang,
+                                            copied,
                                         );
                                         continue;
                                     }
@@ -768,7 +770,9 @@ where
                                 if !chat_sel.trim().is_empty() {
                                     let copied = try_copy_to_clipboard(&chat_sel);
                                     crate::tui::clipboard::push_copy_toast(
-                                        &mut app.toasts, copied,
+                                        &mut app.toasts,
+                                        &app.lang,
+                                        copied,
                                     );
                                     app.pending_selection_copy = false;
                                     app.clear_selection();

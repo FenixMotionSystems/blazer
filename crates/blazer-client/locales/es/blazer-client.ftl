@@ -71,6 +71,12 @@ tool-host-capabilities = Inspeccionando el entorno…
 tool-processing = Procesando…
 
 # ==============================================================================
+# Portapapeles
+# ==============================================================================
+clipboard-copied = Copiado
+clipboard-copy-failed = No se pudo copiar
+
+# ==============================================================================
 # Session picker
 # ==============================================================================
 session-picker-title = Sesiones

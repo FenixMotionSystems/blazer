@@ -185,9 +185,12 @@ impl App {
     /// deleted, failed — gets its own card, because those are events rather
     /// than a state being restated.
     pub(super) fn raise_session_delete_toast(&mut self, kind: ToastKind, message: String) {
+        // Translated like the rest: the title used to be the Spanish literal
+        // "Sesiones", which is also the picker's own title.
+        let title = i18n::t_simple(&self.lang, "session-picker-title");
         if kind != ToastKind::Warning {
             self.session_delete_toast = None;
-            self.toasts.push(kind, "Sesiones", message);
+            self.toasts.push(kind, title, message);
             return;
         }
         if let Some(id) = self.session_delete_toast {
@@ -195,7 +198,7 @@ impl App {
                 return;
             }
         }
-        self.session_delete_toast = Some(self.toasts.push(kind, "Sesiones", message));
+        self.session_delete_toast = Some(self.toasts.push(kind, title, message));
     }
 
     pub(super) fn refilter_session_picker(modal: &mut SessionPickerModal) {
