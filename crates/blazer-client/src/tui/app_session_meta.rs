@@ -285,15 +285,23 @@ impl App {
         // Confirmed live in ~/.blazer/tui.log 2026-06-29: a session sat in
         // "skip: already inflight" for 6 minutes straight after exactly this drop.
         let routing_id = self.active_session_id.clone().unwrap_or_default();
-        // The metadata call names the title model when one was chosen; computed
-        // before the spawn so nothing borrows `self` inside the async block.
-        let requested_model = Self::task_binding(TaskSlot::Title)
+        // The metadata call names the title model when one was chosen, and
+        // the connection itself — mode, provider/model, server url/token —
+        // is captured here too: both computed before the spawn so nothing
+        // borrows `self` inside the async block. The connection clone is the
+        // omen-alpha fix for this path: without it `backend_complete`/
+        // `backend_title` would re-read `client.toml` from inside the
+        // detached task, and a sibling TUI process could rewrite it while
+        // this metadata call is in flight.
+        let connection = self.connection_snapshot.clone();
+        let requested_model = Self::task_binding(&connection, TaskSlot::Title)
             .map(|binding| binding.model().to_string());
 
         tokio::spawn(async move {
             let meta_session = Some(session_id.clone());
             let backend_result =
-                Self::backend_complete(system, prompt, 512, requested_model, meta_session).await;
+                Self::backend_complete(&connection, system, prompt, 512, requested_model, meta_session)
+                    .await;
             match &backend_result {
                 Ok(value) => {
                     tracing::warn!(target: "blazer::naming", session_id = %session_id, len = value.len(), "backend_complete OK")
@@ -306,7 +314,8 @@ impl App {
             // Prefer the dedicated title route (separate provider → runs in
             // parallel with the main turn); fall back to the <META> parse.
             let title_session = Some(session_id.clone());
-            let title = match Self::backend_title(representative_user.clone(), title_session).await
+            let title = match Self::backend_title(&connection, representative_user.clone(), title_session)
+                .await
             {
                 Ok(t) if !t.trim().is_empty() => t,
                 _ => metadata_xml

@@ -49,7 +49,7 @@ impl App {
             v.sort();
             v
         };
-        let is_server = Self::resolved_connection_mode() == "server";
+        let is_server = self.resolved_connection_mode_snapshot() == "server";
         let server_ids: Vec<String> = self
             .server_backend_state
             .as_ref()

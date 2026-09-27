@@ -92,7 +92,7 @@ impl App {
     /// Server mode shows a device code; direct mode runs the browser flow,
     /// because there `localhost` really is this machine.
     pub(super) fn open_chatgpt_modal(&mut self) {
-        if Self::resolved_connection_mode() != "server" {
+        if self.resolved_connection_mode_snapshot() != "server" {
             // Direct mode gets the browser flow instead of this modal: the
             // account belongs to this machine, and here `localhost` really is
             // this machine, so there is nothing to read off a screen and retype.

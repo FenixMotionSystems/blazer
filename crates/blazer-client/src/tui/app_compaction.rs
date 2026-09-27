@@ -40,16 +40,25 @@ impl App {
     /// shares no prompt prefix with the conversation's turns, so it is worth
     /// revisiting if OpenCode ever documents what the session key does.)
     /// `None` still sends a header — a process-stable fallback — never nothing.
+    /// `connection` is a `[connection]` snapshot the caller captured before
+    /// this ran — from `self.connection_snapshot` when called inline (with
+    /// `self` in scope), or cloned out before a `tokio::spawn` when it is
+    /// not (`app_session_meta.rs`'s metadata task). Never re-reads
+    /// `client.toml` itself: the omen-alpha fix applies here too, since a
+    /// title/summary call started in this process must resolve against THIS
+    /// process's own connection even if a sibling TUI rewrites the file
+    /// while it is in flight.
     pub(super) async fn backend_complete(
+        connection: &BlazerClientTomlConnection,
         system: String,
         prompt: String,
         max_tokens: u32,
         requested_model: Option<String>,
         session_id: Option<String>,
     ) -> std::result::Result<String, String> {
-        match Self::resolved_connection_mode().as_str() {
+        match Self::resolved_connection_mode_for(connection).as_str() {
             "server" => {
-                let base = Self::server_http_base_url(&Self::resolved_server_url());
+                let base = Self::server_http_base_url(&Self::resolved_server_url_for(connection));
                 // Bound the request: without a timeout a stalled server would hang
                 // this task forever, leaving session_metadata_inflight stuck so the
                 // title never regenerates ("no genera ningún título").
@@ -75,8 +84,13 @@ impl App {
                 // 502/503/504 so a gateway hiccup doesn't abort auto-compaction and
                 // leave the context over the limit.
                 let url = format!("{}/api/backend/complete", base);
-                let response =
-                    backend_post_with_retry(&client, &url, &body, Self::server_api_token()).await?;
+                let response = backend_post_with_retry(
+                    &client,
+                    &url,
+                    &body,
+                    Self::server_api_token_for(connection),
+                )
+                .await?;
                 let payload = response
                     .json::<BackendCompletionResponse>()
                     .await
@@ -84,7 +98,7 @@ impl App {
                 Ok(payload.content)
             }
             _ => {
-                let mut config = Self::active_provider_config()?;
+                let mut config = Self::active_provider_config_for(connection)?;
                 config.temperature = Some(0.2);
                 // Explicit per-call cap (title/summary) — a declared value.
                 config.max_tokens = Some(max_tokens);
@@ -116,23 +130,29 @@ impl App {
         }
     }
 
-    /// See [`Self::backend_complete`] for what `session_id` carries.
+    /// See [`Self::backend_complete`] for what `session_id` and `connection` carry.
     pub(super) async fn backend_title(
+        connection: &BlazerClientTomlConnection,
         message: String,
         session_id: Option<String>,
     ) -> std::result::Result<String, String> {
-        let binding = Self::task_binding(TaskSlot::Title);
-        match Self::resolved_connection_mode().as_str() {
+        let binding = Self::task_binding(connection, TaskSlot::Title);
+        match Self::resolved_connection_mode_for(connection).as_str() {
             "server" => {
-                let base = Self::server_http_base_url(&Self::resolved_server_url());
+                let base = Self::server_http_base_url(&Self::resolved_server_url_for(connection));
                 let client = reqwest::Client::builder()
                     .timeout(std::time::Duration::from_secs(45))
                     .build()
                     .map_err(|error| error.to_string())?;
                 let body = title_request_body(&message, binding.as_ref());
                 let url = format!("{}/api/backend/title", base);
-                let response =
-                    backend_post_with_retry(&client, &url, &body, Self::server_api_token()).await?;
+                let response = backend_post_with_retry(
+                    &client,
+                    &url,
+                    &body,
+                    Self::server_api_token_for(connection),
+                )
+                .await?;
                 let payload: serde_json::Value =
                     response.json().await.map_err(|e| e.to_string())?;
                 payload
@@ -158,10 +178,10 @@ impl App {
                 // hand-built one carries neither — which sent OpenAI-shaped
                 // requests to Anthropic endpoints and no key at all to every
                 // `api_key_env` provider.
-                let config = match Self::task_provider_config(TaskSlot::Title) {
+                let config = match Self::task_provider_config(connection, TaskSlot::Title) {
                     Some(config) => config,
                     None => {
-                        let mut config = Self::active_provider_config()?;
+                        let mut config = Self::active_provider_config_for(connection)?;
                         config.temperature = Some(0.2);
                         // Deliberately not the 32 the server's title provider
                         // uses. That number assumes a small, non-reasoning
@@ -261,6 +281,7 @@ impl App {
             return Err(tr!(self, "compact-no-accumulated").to_string());
         }
         let raw_summary = Self::backend_complete(
+            &self.connection_snapshot,
             COMPACTION_PROMPT.to_string(),
             prompt,
             COMPACTION_RESPONSE_MAX_TOKENS,

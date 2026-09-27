@@ -1424,11 +1424,12 @@ impl App {
         };
 
         let server_tool_base_url = (connection_mode == "server")
-            .then(|| Self::resolved_server_url())
+            .then(|| self.resolved_server_url_snapshot())
             .filter(|url| !url.trim().is_empty());
 
         let session_store_dir = Self::sessions_dir_for_workspace(&workspace_dir);
-        let vision_configured = Self::task_binding(TaskSlot::Vision).is_some();
+        let vision_configured =
+            Self::task_binding(&self.connection_snapshot, TaskSlot::Vision).is_some();
         let local_host_manifest = build_local_host_manifest(
             &workspace_dir,
             &global_memory_dir,
@@ -1555,7 +1556,9 @@ impl App {
         // and the fact that `/api/vision` does not exist so server mode has to
         // go through the relay — lives in `task_provider_config`. Assembling it
         // here is what pointed this at a route nothing serves.
-        if let Some(mut config) = Self::task_provider_config(TaskSlot::Vision) {
+        if let Some(mut config) =
+            Self::task_provider_config(&self.connection_snapshot, TaskSlot::Vision)
+        {
             // The helper is chosen precisely because it can see; say so, rather
             // than inheriting whatever the catalog guessed for the main model.
             config.vision_supported = true;
@@ -1652,7 +1655,10 @@ impl App {
 
     /// Get the active model name across modes.
     fn active_model_name(&self) -> Option<String> {
-        match Self::resolved_connection_mode().as_str() {
+        // Snapshot-backed — the omen-alpha fix, display half: this process's
+        // header must show what THIS process is on, not whatever a sibling
+        // TUI most recently wrote to `client.toml`.
+        match self.resolved_connection_mode_snapshot().as_str() {
             "server" => {
                 if let Some(state) = &self.server_backend_state {
                     state
@@ -1665,14 +1671,13 @@ impl App {
                     None
                 }
             }
-            _ => {
-                let (_, config) = Self::load_client_toml_for_write().ok()?;
-                let conn = config.connection?;
-                conn.model_name
-                    .or(conn.model)
-                    .map(|m| m.trim().to_string())
-                    .filter(|m| !m.is_empty())
-            }
+            _ => self
+                .connection_snapshot
+                .model_name
+                .clone()
+                .or_else(|| self.connection_snapshot.model.clone())
+                .map(|m| m.trim().to_string())
+                .filter(|m| !m.is_empty()),
         }
     }
 }

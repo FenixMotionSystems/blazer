@@ -39,14 +39,16 @@ impl App {
     /// `self.connection_snapshot` instead of a fresh disk read — the
     /// omen-alpha fix. Used by `llm_for_server_relay`, on the turn-sending
     /// path.
-    pub(super) fn server_api_token_snapshot(&self) -> Option<String> {
+    /// `server_api_token`, against an explicit `[connection]` snapshot — the
+    /// form `backend_complete`/`backend_title` use, since they run detached
+    /// from `self` inside a `tokio::spawn`.
+    pub(super) fn server_api_token_for(connection: &BlazerClientTomlConnection) -> Option<String> {
         std::env::var("BLAZER_API_TOKEN")
             .ok()
             .map(|token| token.trim().to_string())
             .filter(|token| !token.is_empty())
             .or_else(|| {
-                let namespace = self
-                    .connection_snapshot
+                let namespace = connection
                     .auth_namespace
                     .clone()
                     .unwrap_or_else(|| "tui".into());
@@ -56,6 +58,11 @@ impl App {
                     blazer_common::BLAZER_SERVER_PROVIDER_ID,
                 )
             })
+    }
+
+    /// `server_api_token_for`, against `self.connection_snapshot`.
+    pub(super) fn server_api_token_snapshot(&self) -> Option<String> {
+        Self::server_api_token_for(&self.connection_snapshot)
     }
 
     pub(super) fn server_http_client() -> reqwest::Client {
@@ -312,13 +319,20 @@ impl App {
 
     /// `resolved_server_url`, snapshot-backed — the omen-alpha fix. Used by
     /// `llm_for_server_relay`, on the turn-sending path.
-    pub(super) fn resolved_server_url_snapshot(&self) -> String {
-        self.connection_snapshot
+    /// `resolved_server_url`, against an explicit `[connection]` snapshot —
+    /// see `server_api_token_for`.
+    pub(super) fn resolved_server_url_for(connection: &BlazerClientTomlConnection) -> String {
+        connection
             .server_url
             .as_deref()
             .map(|url| url.trim().trim_end_matches('/').to_string())
             .filter(|url| !url.is_empty())
             .unwrap_or_else(|| "http://localhost:8080".into())
+    }
+
+    /// `resolved_server_url_for`, against `self.connection_snapshot`.
+    pub(super) fn resolved_server_url_snapshot(&self) -> String {
+        Self::resolved_server_url_for(&self.connection_snapshot)
     }
 
     pub(super) fn preferred_server_provider_id() -> Option<String> {
@@ -340,13 +354,22 @@ impl App {
     /// `preferred_server_model`, snapshot-backed — the omen-alpha fix. Used
     /// by `llm_for_server_relay` as the fallback when this process has not
     /// yet fetched `server_backend_state.active_model`.
-    pub(super) fn preferred_server_model_snapshot(&self) -> Option<String> {
-        self.connection_snapshot
+    /// `preferred_server_model`, against an explicit `[connection]` snapshot
+    /// — see `server_api_token_for`.
+    pub(super) fn preferred_server_model_for(
+        connection: &BlazerClientTomlConnection,
+    ) -> Option<String> {
+        connection
             .server_model
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())
             .map(str::to_string)
+    }
+
+    /// `preferred_server_model_for`, against `self.connection_snapshot`.
+    pub(super) fn preferred_server_model_snapshot(&self) -> Option<String> {
+        Self::preferred_server_model_for(&self.connection_snapshot)
     }
 
     pub(super) fn remember_server_backend_selection(
@@ -419,8 +442,27 @@ impl App {
     /// three callers: `backend_complete` overwrites it with its own per-call
     /// cap on the very next line, and `fetch_openai_compat_models` reads only
     /// `base_url` and `api_key`.
-    pub(super) fn active_provider_config() -> std::result::Result<ProviderConfig, String> {
-        Ok(Self::resolved_direct_provider_config(&Self::llm_from_env()?))
+    ///
+    /// Pure over `connection` — the omen-alpha fix — so this one function
+    /// serves `active_provider_config_snapshot` (via `self.connection_snapshot`)
+    /// and `backend_complete`/`backend_title` directly (they run detached from
+    /// `self` inside a `tokio::spawn` and are handed a clone captured before
+    /// the spawn), so the answer always matches the connection that was
+    /// actually captured, never whatever a sibling TUI wrote most recently.
+    pub(super) fn active_provider_config_for(
+        connection: &BlazerClientTomlConnection,
+    ) -> std::result::Result<ProviderConfig, String> {
+        Ok(Self::resolved_direct_provider_config_for(
+            connection,
+            &Self::llm_from_env_for(connection)?,
+        ))
+    }
+
+    /// `active_provider_config_for`, against `self.connection_snapshot`.
+    pub(super) fn active_provider_config_snapshot(
+        &self,
+    ) -> std::result::Result<ProviderConfig, String> {
+        Self::active_provider_config_for(&self.connection_snapshot)
     }
 
     pub(super) fn server_http_base_url(server_url: &str) -> String {

@@ -282,10 +282,12 @@ These extras are additive. Prefer local tools for all file and workspace operati
     }
 
     pub(super) fn add_welcome_message(&mut self) {
-        let connection_mode = Self::resolved_connection_mode();
+        // Snapshot-backed: this greets the user with THIS process's own
+        // connection, not whatever a sibling TUI last wrote to the file.
+        let connection_mode = self.resolved_connection_mode_snapshot();
         let (llm_info, status) = match connection_mode.as_str() {
             "server" => {
-                let server_url = Self::resolved_server_url();
+                let server_url = self.resolved_server_url_snapshot();
                 match self.refresh_server_backend_state() {
                     Ok(state) => {
                         let active_model = state.active_model.clone().unwrap_or_else(|| "—".into());
@@ -307,7 +309,7 @@ These extras are additive. Prefer local tools for all file and workspace operati
                 }
             }
             "offline" => ("[offline]".into(), AppStatus::Ready),
-            _ => match Self::llm_from_env() {
+            _ => match self.llm_from_env_snapshot() {
                 Ok(cfg) => (
                     format!("[{}  {}]", cfg.model, cfg.endpoint),
                     AppStatus::Ready,
@@ -413,11 +415,25 @@ mod omen_alpha_tests {
         std::fs::write(path, format!("[connection]\n{body}")).expect("write temp client.toml");
     }
 
+    /// `update_client_connection_at` sets `CODEX_LLM_*` as PROCESS env vars
+    /// (`apply_connection_runtime_overrides`) — harmless between two real TUI
+    /// processes, each with its own environment, but every test below runs
+    /// in the SAME process, and `cargo test` runs tests in parallel threads
+    /// by default. Without serializing the tests that call
+    /// `update_client_connection_at`, one test's env-var write can land
+    /// mid-assertion in another, unrelated to anything the omen-alpha fix
+    /// itself gets wrong. Each such test holds this for its full body.
+    fn env_llm_test_lock() -> &'static std::sync::Mutex<()> {
+        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| std::sync::Mutex::new(()))
+    }
+
     /// Two `App`s that both started on the same file, one in server mode on
     /// a local model, the other about to switch to direct/OpenAI — exactly
     /// the omen-alpha scenario. B's switch must not reach A.
     #[test]
     fn a_sibling_processs_mode_switch_does_not_reach_this_processs_next_send() {
+        let _guard = env_llm_test_lock().lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("blazer-client.toml");
         write_connection_toml(
@@ -468,6 +484,7 @@ mod omen_alpha_tests {
     /// restart) — and still land on disk for a TUI opened later.
     #[test]
     fn a_change_made_in_this_process_is_immediate_and_still_persists() {
+        let _guard = env_llm_test_lock().lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("blazer-client.toml");
         write_connection_toml(&path, "mode = \"server\"\n");
@@ -526,5 +543,61 @@ mod omen_alpha_tests {
         let mut app = App::default();
         app.connection_snapshot = App::connection_snapshot_at(&path);
         assert_eq!(app.resolved_connection_mode_snapshot(), "direct");
+    }
+
+    /// The display half of the omen-alpha fix: `active_model_provider_label`
+    /// is exactly what `context_meter_text` (the status bar / header) shows.
+    /// If it read the file live, A's header would say "gpt-5" the instant B
+    /// switched providers even though A still sends to its own llama3 — the
+    /// UI would lie about where messages actually go. It must keep showing
+    /// A's own model after B's write, same as the routing itself already did.
+    /// `update_client_connection_at` also calls `apply_connection_runtime_overrides`,
+    /// which sets `CODEX_LLM_ENDPOINT`/`_MODEL`/`_API_KEY` as PROCESS env vars —
+    /// step 1 of `llm_from_env`'s priority ladder, ahead of the file/snapshot.
+    /// Between two real TUI processes that is harmless (each OS process has
+    /// its own environment); inside this one test BINARY, where "process A"
+    /// and "process B" are two `App`s sharing the same env, "B"'s write would
+    /// otherwise leak into "A"'s env-var read. Clearing them isolates the
+    /// scenario this test is actually about — file/snapshot resolution — the
+    /// same way the real omen-alpha bug never involved shared env vars.
+    fn clear_env_llm_overrides() {
+        std::env::remove_var("CODEX_LLM_ENDPOINT");
+        std::env::remove_var("CODEX_LLM_MODEL");
+        std::env::remove_var("CODEX_LLM_API_KEY");
+    }
+
+    #[test]
+    fn the_status_bars_displayed_model_is_this_processs_own_after_a_sibling_rewrites_the_file() {
+        let _guard = env_llm_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        clear_env_llm_overrides();
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("blazer-client.toml");
+        write_connection_toml(
+            &path,
+            "mode = \"direct\"\nprovider = \"custom\"\nbase_url = \"http://localhost:11434/v1\"\nmodel = \"llama3\"\n",
+        );
+
+        let mut app_a = App::default();
+        app_a.connection_snapshot = App::connection_snapshot_at(&path);
+        assert_eq!(app_a.active_model_provider_label(), "llama3");
+
+        // Sibling process B opens on the same file, then switches to a
+        // different direct provider/model — through the same code path the
+        // provider/model pickers use.
+        let mut app_b = App::default();
+        app_b.connection_snapshot = App::connection_snapshot_at(&path);
+        app_b
+            .update_client_connection_at(&path, |connection| {
+                connection.provider = Some("openai".into());
+                connection.base_url = Some("https://api.openai.com/v1".into());
+                connection.model = Some("gpt-5".into());
+            })
+            .expect("B writes its own provider switch");
+        // See `clear_env_llm_overrides` doc: undo the env-var side effect of
+        // B's write, which real separate OS processes would never share.
+        clear_env_llm_overrides();
+
+        // A's header must still say llama3 — its own model, not B's.
+        assert_eq!(app_a.active_model_provider_label(), "llama3");
     }
 }

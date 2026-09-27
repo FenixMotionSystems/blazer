@@ -11,11 +11,16 @@ use blazer_common::usage::{pressure_of, UsagePressure, UsageWindow};
 impl App {
     /// The body of `/usage`.
     pub(super) fn usage_report(&self) -> String {
-        let provider = Self::current_client_direct_provider_id()
-            .unwrap_or_else(|| Self::resolved_connection_mode());
-        let model = Self::current_client_connection()
-            .ok()
-            .and_then(|connection| connection.model_name.or(connection.model))
+        // Snapshot-backed: `/usage` must name THIS process's provider/model,
+        // not whatever a sibling TUI last wrote to `client.toml`.
+        let provider = self
+            .current_client_direct_provider_id_snapshot()
+            .unwrap_or_else(|| self.resolved_connection_mode_snapshot());
+        let model = self
+            .connection_snapshot
+            .model_name
+            .clone()
+            .or_else(|| self.connection_snapshot.model.clone())
             .map(|model| model.trim().to_string())
             .filter(|model| !model.is_empty())
             .unwrap_or_else(|| "—".to_string());

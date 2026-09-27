@@ -39,7 +39,7 @@ impl App {
     /// mode, `load_direct_provider_catalog` in direct mode); rows already
     /// configured open on their saved value.
     pub(super) fn open_task_models_modal(&mut self) {
-        let is_server = Self::resolved_connection_mode() == "server";
+        let is_server = self.resolved_connection_mode_snapshot() == "server";
         let server_providers: Vec<(String, Vec<String>, Vec<String>)> = self
             .server_backend_state
             .as_ref()
@@ -65,7 +65,7 @@ impl App {
             .map(|slot| task_model_options(*slot, is_server, &server_providers, &direct_catalog))
             .collect();
         let header = if is_server {
-            format!("pidiendo a Aura · {}", Self::resolved_server_url())
+            format!("pidiendo a Aura · {}", self.resolved_server_url_snapshot())
         } else {
             "configuración local de esta TUI".to_string()
         };

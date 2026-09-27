@@ -233,7 +233,7 @@ where
                 if app.active_session().map_or(true, |s| s.messages.is_empty()) {
                     app.add_welcome_message();
                 } else {
-                    app.status = match App::resolved_connection_mode().as_str() {
+                    app.status = match app.resolved_connection_mode_snapshot().as_str() {
                         "server" => match app.refresh_server_backend_state() {
                             Ok(_) => {
                                 app.refresh_sync_folders().await;
@@ -247,7 +247,7 @@ where
                         },
                         "offline" => AppStatus::Ready,
                         _ => {
-                            if App::llm_from_env().is_ok() {
+                            if app.llm_from_env_snapshot().is_ok() {
                                 AppStatus::Ready
                             } else {
                                 AppStatus::Error(
@@ -349,7 +349,7 @@ where
         if app.server_backend_state.is_none()
             && matches!(app.status, AppStatus::Ready | AppStatus::Error(_))
             && last_backend_retry.elapsed() >= Duration::from_secs(5)
-            && App::resolved_connection_mode() == "server"
+            && app.resolved_connection_mode_snapshot() == "server"
         {
             last_backend_retry = Instant::now();
             if let Ok(state) = app.refresh_server_backend_state() {
@@ -962,7 +962,7 @@ where
                                         // In server mode, tell the server to stop generating
                                         // (local HostMessage::Cancel only stops a local agent).
                                         if crate::tui::utils::esc_should_send_ws_stop(
-                                            &App::resolved_connection_mode(),
+                                            &app.resolved_connection_mode_snapshot(),
                                             true,
                                         ) {
                                             if let Some(ws_tx) = app.server_ws_tx.clone() {

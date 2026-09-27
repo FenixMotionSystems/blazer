@@ -102,7 +102,7 @@ impl App {
     }
 
     pub(super) fn current_reasoning_effort_status(&mut self) -> String {
-        match Self::resolved_connection_mode().as_str() {
+        match self.resolved_connection_mode_snapshot().as_str() {
             "server" => match self.refresh_server_backend_state() {
                 Ok(state) => {
                     let current = state
@@ -121,13 +121,14 @@ impl App {
                 }
                 Err(error) => format!("No se pudo leer el effort del server: {}", error),
             },
-            _ => match Self::current_client_connection() {
-                Ok(connection) => {
-                    let current = connection.reasoning_effort.unwrap_or_else(|| "auto".into());
-                    format!("Reasoning effort actual: {}", current)
-                }
-                Err(error) => format!("No se pudo leer el effort: {}", error),
-            },
+            _ => {
+                let current = self
+                    .connection_snapshot
+                    .reasoning_effort
+                    .clone()
+                    .unwrap_or_else(|| "auto".into());
+                format!("Reasoning effort actual: {}", current)
+            }
         }
     }
 
@@ -135,15 +136,16 @@ impl App {
     /// (`valid_efforts_for_provider`), covering both connection modes. Empty
     /// strings when unknown fall back to the generic OpenAI-compatible entry.
     pub(super) fn active_provider_and_model(&self) -> (String, String) {
-        if Self::resolved_connection_mode() == "server" {
+        if self.resolved_connection_mode_snapshot() == "server" {
             self.server_backend_state
                 .as_ref()
                 .map(|s| (s.active_provider_id.clone(), s.active_model.clone().unwrap_or_default()))
                 .unwrap_or_default()
         } else {
-            Self::current_client_connection()
-                .map(|c| (c.provider.unwrap_or_default(), c.model.unwrap_or_default()))
-                .unwrap_or_default()
+            (
+                self.connection_snapshot.provider.clone().unwrap_or_default(),
+                self.connection_snapshot.model.clone().unwrap_or_default(),
+            )
         }
     }
 
@@ -200,9 +202,9 @@ impl App {
             None
         };
 
-        match Self::resolved_connection_mode().as_str() {
+        match self.resolved_connection_mode_snapshot().as_str() {
             "server" => {
-                let server_url = Self::resolved_server_url();
+                let server_url = self.resolved_server_url_snapshot();
                 let state_for_lookup = self
                     .server_backend_state
                     .clone()
@@ -278,9 +280,9 @@ impl App {
             return tr!(self, "model-usage").into_owned();
         }
 
-        let msg = match Self::resolved_connection_mode().as_str() {
+        let msg = match self.resolved_connection_mode_snapshot().as_str() {
             "server" => {
-                let server_url = Self::resolved_server_url();
+                let server_url = self.resolved_server_url_snapshot();
                 let active_provider_id = self
                     .server_backend_state
                     .as_ref()
@@ -449,14 +451,14 @@ impl App {
     /// silence there means "unknown", and clearing a working setting on a
     /// guess would be worse than leaving it.
     pub(super) fn clamp_effort_to_model(&mut self) -> Option<String> {
-        let connection = Self::current_client_connection().ok()?;
+        let connection = self.connection_snapshot.clone();
         let effort = connection
             .reasoning_effort
             .as_deref()
             .map(str::trim)
             .filter(|value| !value.is_empty())?
             .to_string();
-        let provider_id = Self::current_client_direct_provider_id()?;
+        let provider_id = self.current_client_direct_provider_id_snapshot()?;
         let model = connection
             .model_name
             .or(connection.model)

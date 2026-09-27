@@ -288,7 +288,7 @@ impl App {
             // heard of. In server mode the entry means one thing only: start
             // the device login. Once that succeeds the server registers the
             // provider and it arrives as an ordinary row.
-            if Self::resolved_connection_mode() == "server" {
+            if self.resolved_connection_mode_snapshot() == "server" {
                 self.open_chatgpt_modal();
                 return true;
             }
@@ -366,7 +366,7 @@ impl App {
 
         let msg = match source {
             ProviderPickerSource::Server => {
-                let server_url = Self::resolved_server_url();
+                let server_url = self.resolved_server_url_snapshot();
                 match Self::remove_server_provider(&server_url, &provider_id) {
                     Ok(updated) => {
                         self.update_server_backend_cache(updated.clone());
@@ -386,17 +386,22 @@ impl App {
                 }
             }
             ProviderPickerSource::Direct => {
-                let auth_namespace = Self::current_client_connection()
-                    .ok()
-                    .and_then(|connection| connection.auth_namespace)
+                let auth_namespace = self
+                    .connection_snapshot
+                    .auth_namespace
+                    .clone()
                     .unwrap_or_else(|| "tui".into());
                 let _ = blazer_common::remove_provider_credential(&auth_namespace, &provider_id);
                 if let Some(path) = blazer_common::llm::writable_providers_path() {
                     match blazer_common::providers_store::remove_at(&path, &provider_id) {
                         Ok(true) => {
-                            let is_current = Self::current_client_connection()
-                                .ok()
-                                .and_then(|connection| connection.provider)
+                            // Snapshot-backed "current" marker: this decides
+                            // whether the picker must also clear the active
+                            // provider — must be THIS process's own current
+                            // provider, not whatever the file says now.
+                            let is_current = self
+                                .connection_snapshot
+                                .provider
                                 .as_deref()
                                 == Some(provider_id.as_str());
                             if is_current {
@@ -489,7 +494,7 @@ impl App {
 
         let msg = match step.source {
             ProviderPickerSource::Server => {
-                let server_url = Self::resolved_server_url();
+                let server_url = self.resolved_server_url_snapshot();
                 match Self::update_server_backend_api_key(&server_url, &provider_id, &api_key) {
                     Ok(()) => match Self::select_server_backend(&server_url, &provider_id, None) {
                         Ok(updated) => {
@@ -530,9 +535,10 @@ impl App {
                 }
             }
             ProviderPickerSource::Direct => {
-                let auth_namespace = Self::current_client_connection()
-                    .ok()
-                    .and_then(|c| c.auth_namespace)
+                let auth_namespace = self
+                    .connection_snapshot
+                    .auth_namespace
+                    .clone()
                     .unwrap_or_else(|| "tui".into());
                 match store_provider_api_key(&auth_namespace, &provider_id, &api_key) {
                     Ok(_) => {
@@ -557,7 +563,7 @@ impl App {
                 }
             }
             ProviderPickerSource::ServerAddable => {
-                let server_url = Self::resolved_server_url();
+                let server_url = self.resolved_server_url_snapshot();
                 match Self::add_server_provider(&server_url, &step, &api_key) {
                     Ok(()) => {
                         self.close_modal();
@@ -733,7 +739,7 @@ impl App {
         } else {
             ""
         };
-        let server_url = Self::resolved_server_url();
+        let server_url = self.resolved_server_url_snapshot();
         match Self::add_server_provider(&server_url, &step, api_key_for_request) {
             Ok(()) => {
                 self.close_modal();
@@ -896,9 +902,9 @@ impl App {
     }
 
     pub(super) fn open_provider_picker(&mut self) -> String {
-        match Self::resolved_connection_mode().as_str() {
+        match self.resolved_connection_mode_snapshot().as_str() {
             "server" => {
-                let server_url = Self::resolved_server_url();
+                let server_url = self.resolved_server_url_snapshot();
                 match self.refresh_server_backend_state() {
                     Ok(state) => {
                         let active = state.active_provider_id.clone();
@@ -1030,9 +1036,9 @@ impl App {
             }
             _ => {
                 let cwd = std::env::current_dir().ok();
-                let current_provider = Self::current_client_connection()
-                    .ok()
-                    .and_then(|connection| connection.provider);
+                // Snapshot-backed: the "current" marker must point at THIS
+                // process's own provider, not whatever a sibling TUI wrote.
+                let current_provider = self.connection_snapshot.provider.clone();
                 let auth_namespaces = auth_lookup_namespaces(Some("tui"));
                 let configured_ids = blazer_common::llm::writable_providers_path()
                     .map(|path| {

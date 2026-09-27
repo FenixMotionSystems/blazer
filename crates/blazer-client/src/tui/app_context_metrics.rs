@@ -45,8 +45,10 @@ pub(crate) fn declared_context_for_with_default(
 }
 
 impl App {
+    // Snapshot-backed — the header must name THIS process's model, not
+    // whatever a sibling TUI most recently wrote to `client.toml`.
     pub(super) fn active_model_provider_label(&self) -> String {
-        match Self::resolved_connection_mode().as_str() {
+        match self.resolved_connection_mode_snapshot().as_str() {
             "server" => {
                 if let Some(state) = &self.server_backend_state {
                     state.active_model.clone().unwrap_or_else(|| "—".into())
@@ -55,7 +57,8 @@ impl App {
                 }
             }
             "offline" => "offline".into(),
-            _ => Self::llm_from_env()
+            _ => self
+                .llm_from_env_snapshot()
                 .map(|cfg| cfg.model)
                 .unwrap_or_else(|_| "sin modelo".into()),
         }
@@ -204,7 +207,7 @@ impl App {
 
         // Cache system prompt (avoids rebuilding tool defs + permission prompt per frame).
         if let Some(prompt) = self.current_system_prompt_for_metrics() {
-            let conn_mode = Self::resolved_connection_mode();
+            let conn_mode = self.resolved_connection_mode_snapshot();
             let session_mode = self
                 .active_session()
                 .map_or("chat".to_string(), |s| s.mode.clone());
@@ -377,12 +380,22 @@ impl App {
     /// entirely (no artificial floor).
     /// Server mode leaves the resolution to the server side (the relay
     /// inherits the server handle's resolved value).
-    pub(super) fn resolved_max_output_tokens(model: &str) -> Option<u32> {
-        let user_override = Self::current_client_connection()
-            .ok()
-            .and_then(|conn| resolve_context_from_map(&conn.model_output_tokens, model))
-            .map(|v| v as u32);
-        let (catalog_output, provider_max) = Self::current_client_direct_provider_id()
+    ///
+    /// Against an explicit `[connection]` snapshot — used by
+    /// `resolved_direct_provider_config_for` (the
+    /// turn-sending path, and `backend_complete`/`backend_title` which run
+    /// detached from `self`) and by `max_output_status` (the `/maxoutput`
+    /// status line), so the cap actually applied and the cap displayed always
+    /// agree for this process, regardless of what a sibling TUI has since
+    /// written. Pure over `connection` for the same reason as
+    /// `App::current_client_direct_provider_id_for`.
+    pub(super) fn resolved_max_output_tokens_for(
+        connection: &BlazerClientTomlConnection,
+        model: &str,
+    ) -> Option<u32> {
+        let user_override =
+            resolve_context_from_map(&connection.model_output_tokens, model).map(|v| v as u32);
+        let (catalog_output, provider_max) = Self::current_client_direct_provider_id_for(connection)
             .and_then(|pid| {
                 let cwd = std::env::current_dir().ok()?;
                 load_direct_provider_catalog(Some(cwd.as_path()))
@@ -402,6 +415,11 @@ impl App {
         blazer_common::llm::resolve_max_output_tokens(user_override, catalog_output, provider_max)
     }
 
+    /// `resolved_max_output_tokens_for`, against `self.connection_snapshot`.
+    pub(super) fn resolved_max_output_tokens_snapshot(&self, model: &str) -> Option<u32> {
+        Self::resolved_max_output_tokens_for(&self.connection_snapshot, model)
+    }
+
     /// (value, declared) for the `/maxoutput` status line. `None` means no
     /// declared cap anywhere → the request omits `max_tokens` ("auto, sin
     /// tope"). Server mode reads the active provider's effective per-model map
@@ -411,7 +429,7 @@ impl App {
     /// the full local chain and reports whether any explicit value (user
     /// override or catalog) exists for the model.
     pub(super) fn max_output_status(&self, model: &str) -> (Option<u32>, bool) {
-        if Self::resolved_connection_mode() == "server" {
+        if self.resolved_connection_mode_snapshot() == "server" {
             if let Some(state) = &self.server_backend_state {
                 if let Some(provider) = state
                     .providers
@@ -426,10 +444,10 @@ impl App {
             }
             return (None, false);
         }
-        let user_override = Self::current_client_connection()
-            .ok()
-            .and_then(|conn| resolve_context_from_map(&conn.model_output_tokens, model));
-        let catalog_output = Self::current_client_direct_provider_id()
+        let user_override =
+            resolve_context_from_map(&self.connection_snapshot.model_output_tokens, model);
+        let catalog_output = self
+            .current_client_direct_provider_id_snapshot()
             .and_then(|pid| {
                 let cwd = std::env::current_dir().ok()?;
                 load_direct_provider_catalog(Some(cwd.as_path()))
@@ -440,7 +458,7 @@ impl App {
             })
             .and_then(|entry| resolve_context_from_map(&entry.model_output_tokens, model));
         let declared = user_override.is_some() || catalog_output.is_some();
-        (Self::resolved_max_output_tokens(model), declared)
+        (self.resolved_max_output_tokens_snapshot(model), declared)
     }
 
     /// True when the active (provider, model) has a known context (user-declared or
@@ -474,13 +492,15 @@ impl App {
             }
         }
         // Direct mode: client.toml connection.model_context_sizes + models.dev catalog.
-        let (model, map) = Self::current_client_model_and_context_map();
+        // Snapshot-backed: the header's context figure must describe THIS
+        // process's model, not a sibling TUI's.
+        let (model, map) = self.current_client_model_and_context_map_snapshot();
         let model = model.unwrap_or_default();
         if let Some(v) = resolve_context_from_map(&map, &model) {
             return Some(v);
         }
         // models.dev catalog by provider id (direct mode provider id from connection).
-        if let Some(pid) = Self::current_client_direct_provider_id() {
+        if let Some(pid) = self.current_client_direct_provider_id_snapshot() {
             if let Some(v) = Self::catalog_model_context_tokens(&pid, Some(&model)) {
                 return Some(v);
             }
@@ -499,7 +519,9 @@ impl App {
 
     pub(super) fn current_system_prompt_for_metrics(&self) -> Option<String> {
         // Return cached prompt if connection mode and session mode haven't changed.
-        let conn_mode = Self::resolved_connection_mode();
+        // Snapshot-backed: this feeds the header's token ESTIMATE, which must
+        // describe THIS process's connection.
+        let conn_mode = self.resolved_connection_mode_snapshot();
         let session_mode = self
             .active_session()
             .map_or("chat".to_string(), |s| s.mode.clone());
@@ -514,7 +536,7 @@ impl App {
     }
 
     fn current_system_prompt_for_metrics_uncached(&self) -> Option<String> {
-        let connection_mode = Self::resolved_connection_mode();
+        let connection_mode = self.resolved_connection_mode_snapshot();
         let cwd = std::env::current_dir().ok();
         let profile = Self::current_prompt_profile(connection_mode.as_str());
         let base_prompt = build_system_prompt_with_workspace(&profile, cwd.as_deref());

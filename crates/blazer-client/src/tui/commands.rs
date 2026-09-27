@@ -93,11 +93,13 @@ impl App {
                 self.push_system_message(msg);
             }
             "/provider" | "/p" => {
-                let connection_mode = Self::resolved_connection_mode();
+                // Snapshot-backed: which arm even runs (server vs direct)
+                // must match THIS process's own connection.
+                let connection_mode = self.resolved_connection_mode_snapshot();
                 let msg = match (connection_mode.as_str(), parts.get(1).copied()) {
                     ("server", None) => self.open_provider_picker(),
                     ("server", Some("models")) => {
-                        let server_url = Self::resolved_server_url();
+                        let server_url = self.resolved_server_url_snapshot();
                         let active_provider_id = self
                             .server_backend_state
                             .as_ref()
@@ -157,7 +159,7 @@ impl App {
                         // A2 parity: show the server's full workload routing
                         // (agent/title/vision/oracle/ocr/fim/embeddings) — the
                         // TUI used to discard all of it on deserialize.
-                        let server_url = Self::resolved_server_url();
+                        let server_url = self.resolved_server_url_snapshot();
                         match Self::fetch_server_backend_state(&server_url) {
                             Ok(state) => {
                                 self.update_server_backend_cache(state.clone());
@@ -213,7 +215,7 @@ impl App {
                         }
                     }
                     ("server", Some("oracle")) => {
-                        let server_url = Self::resolved_server_url();
+                        let server_url = self.resolved_server_url_snapshot();
                         let oracle_id = parts.get(2).copied();
                         let current = self
                             .server_backend_state
@@ -286,7 +288,7 @@ impl App {
                         if api_key.trim().is_empty() {
                             "Usa /provider api-key <token|clear>".to_string()
                         } else {
-                            let server_url = Self::resolved_server_url();
+                            let server_url = self.resolved_server_url_snapshot();
                             let provider_id = self
                                 .server_backend_state
                                 .as_ref()
@@ -338,7 +340,7 @@ impl App {
                         }
                     }
                     ("server", Some("disconnect" | "remove")) => {
-                        let server_url = Self::resolved_server_url();
+                        let server_url = self.resolved_server_url_snapshot();
                         let provider_id = parts
                             .get(2)
                             .map(|value| value.trim().to_string())
@@ -439,7 +441,7 @@ impl App {
                                 cursor: 0,
                                 show_key: false,
                             };
-                            let server_url = Self::resolved_server_url();
+                            let server_url = self.resolved_server_url_snapshot();
                             match Self::add_server_provider(
                                 &server_url,
                                 &step,
@@ -470,7 +472,7 @@ impl App {
                         }
                     }
                     ("server", Some(provider_id)) if !provider_id.trim().is_empty() => {
-                        let server_url = Self::resolved_server_url();
+                        let server_url = self.resolved_server_url_snapshot();
                         match Self::select_server_backend(&server_url, provider_id.trim(), None) {
                             Ok(updated) => {
                                 self.update_server_backend_cache(updated.clone());
@@ -490,7 +492,7 @@ impl App {
                         }
                     }
                     (_, None) => self.open_provider_picker(),
-                    (_, Some("models")) => match Self::active_provider_config() {
+                    (_, Some("models")) => match self.active_provider_config_snapshot() {
                         Ok(provider_config) => {
                             match tokio::task::block_in_place(|| {
                                 tokio::runtime::Handle::current()
@@ -551,7 +553,9 @@ impl App {
                         if api_key.trim().is_empty() {
                             "Usa /provider api-key <token>".to_string()
                         } else {
-                            match Self::current_client_connection() {
+                            // Snapshot-backed: the provider/namespace this key
+                            // gets filed under is THIS process's own.
+                            match Ok::<_, String>(self.connection_snapshot.clone()) {
                                 Err(error) => {
                                     format!("No se pudo leer la config actual: {}", error)
                                 }
@@ -660,9 +664,10 @@ impl App {
                             let catalog = std::env::current_dir().ok().and_then(|cwd| {
                                 resolve_direct_provider(Some(&cwd), &provider_trimmed)
                             });
-                            let auth_namespace = Self::current_client_connection()
-                                .ok()
-                                .and_then(|connection| connection.auth_namespace)
+                            let auth_namespace = self
+                                .connection_snapshot
+                                .auth_namespace
+                                .clone()
                                 .unwrap_or_else(|| "tui".into());
                             match store_provider_api_key(&auth_namespace, &provider_trimmed, api_key.trim()) {
                                 Ok(auth_path) => match self.update_client_connection(|connection| {
@@ -863,7 +868,7 @@ impl App {
                         other
                     ),
                     None => {
-                        let current = Self::resolved_api_format();
+                        let current = self.resolved_api_format_snapshot();
                         format!(
                             "Formato actual: {}  —  Usa /apiformat openai o /apiformat anthropic",
                             current
@@ -880,7 +885,7 @@ impl App {
                         }) {
                             Ok(path) => {
                                 self.clear_server_backend_cache();
-                                self.status = if Self::llm_from_env().is_ok() {
+                                self.status = if self.llm_from_env_snapshot().is_ok() {
                                     AppStatus::Ready
                                 } else {
                                     AppStatus::Error(
@@ -926,9 +931,11 @@ impl App {
                             Err(error) => format!("No se pudo guardar server_url: {}", error),
                         }
                     }
-                    _ => match Self::load_client_toml_for_write() {
-                        Ok((path, config)) => {
-                            let connection = config.connection.unwrap_or_default();
+                    // Snapshot-backed status display: THIS process's own
+                    // server_url/mode, not whatever the file currently says.
+                    _ => match Self::client_config_path_for_write() {
+                        Ok(path) => {
+                            let connection = self.connection_snapshot.clone();
                             let server_url = connection
                                 .server_url
                                 .unwrap_or_else(|| "http://localhost:8080".into());
@@ -1112,9 +1119,10 @@ impl App {
             }
             "/exa" => {
                 use crate::tui::utils::{mask_secret, parse_exa_command, ExaCommand};
-                let namespace = Self::current_client_connection()
-                    .ok()
-                    .and_then(|connection| connection.auth_namespace)
+                let namespace = self
+                    .connection_snapshot
+                    .auth_namespace
+                    .clone()
                     .unwrap_or_else(|| "tui".to_string());
                 match parse_exa_command(cmd) {
                     ExaCommand::Set(key) => {

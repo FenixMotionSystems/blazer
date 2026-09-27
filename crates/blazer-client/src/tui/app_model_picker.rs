@@ -36,13 +36,17 @@ impl App {
     ///
     /// A value the user set with `/context` is their decision and outranks
     /// this; only models we know nothing about get one.
-    pub(super) fn record_declared_contexts(contexts: &std::collections::BTreeMap<String, u32>) {
+    pub(super) fn record_declared_contexts(
+        &self,
+        contexts: &std::collections::BTreeMap<String, u32>,
+    ) {
         if contexts.is_empty() {
             return;
         }
-        let known = Self::current_client_connection()
-            .map(|connection| connection.model_context_sizes)
-            .unwrap_or_default();
+        // Snapshot-backed: "already declared for THIS process's model" — a
+        // sibling TUI's writes to the same map must not be read as if they
+        // were this process's own.
+        let known = &self.connection_snapshot.model_context_sizes;
         for (model, window) in contexts {
             if known.contains_key(model) {
                 continue;
@@ -60,7 +64,7 @@ impl App {
     /// have to know. Best-effort — a provider that cannot be reached, or one
     /// that declares nothing, simply leaves the gap it already had.
     pub(super) fn refresh_declared_contexts(&mut self) {
-        let Ok(config) = Self::active_provider_config() else {
+        let Ok(config) = self.active_provider_config_snapshot() else {
             return;
         };
         let fetched = tokio::task::block_in_place(|| {
@@ -68,7 +72,7 @@ impl App {
                 .block_on(fetch_openai_compat_models_with_context(&config))
         });
         if let Ok((_, contexts)) = fetched {
-            Self::record_declared_contexts(&contexts);
+            self.record_declared_contexts(&contexts);
         }
     }
 
@@ -105,9 +109,9 @@ impl App {
     }
 
     pub(super) fn open_model_picker(&mut self) -> String {
-        match Self::resolved_connection_mode().as_str() {
+        match self.resolved_connection_mode_snapshot().as_str() {
             "server" => {
-                let server_url = Self::resolved_server_url();
+                let server_url = self.resolved_server_url_snapshot();
                 let active_provider_id = self
                     .server_backend_state
                     .as_ref()
@@ -211,13 +215,13 @@ impl App {
                     }
                 }
             }
-            _ => match Self::active_provider_config() {
+            _ => match self.active_provider_config_snapshot() {
                 Ok(provider_config) => match tokio::task::block_in_place(|| {
                     tokio::runtime::Handle::current()
                         .block_on(fetch_openai_compat_models_with_context(&provider_config))
                 }) {
                     Ok((models, contexts)) => {
-                        Self::record_declared_contexts(&contexts);
+                        self.record_declared_contexts(&contexts);
                         self.open_model_picker_modal(
                             i18n::t_simple(&self.lang, "model-picker-direct-title").to_string(),
                             provider_config.base_url.clone(),
@@ -292,7 +296,7 @@ impl App {
         // Server mode still waits for the backend to confirm the switch, because
         // there the effort is resolved server-side per (provider, model); direct
         // mode resolves locally and has nothing to wait for.
-        let ready = if Self::resolved_connection_mode() == "server" {
+        let ready = if self.resolved_connection_mode_snapshot() == "server" {
             self.server_backend_state
                 .as_ref()
                 .and_then(|state| state.active_model.as_deref())

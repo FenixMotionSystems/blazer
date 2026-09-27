@@ -2,7 +2,7 @@
 //! current connection mode. See
 //! `docs/specs/2026-08-13-tui-per-task-models-design.md`.
 
-use super::models::BlazerClientTomlWorkloads;
+use super::models::{BlazerClientTomlConnection, BlazerClientTomlWorkloads};
 use blazer_common::llm::{DirectProviderCatalogEntry, ProviderConfig};
 use blazer_common::workload::WorkloadBinding;
 
@@ -212,24 +212,39 @@ fn relay_provider_config(
 impl super::App {
     /// This TUI's chosen model for `slot`, resolved against the current mode.
     /// `None` means "no preference" — callers must fall back to exactly what
-    /// they did before this feature existed. Associated rather than taking
-    /// `&self`: the title/metadata paths run in spawned tasks without an
-    /// `App` in scope, and resolution reads config, not instance state.
-    pub(super) fn task_binding(slot: TaskSlot) -> Option<WorkloadBinding> {
+    /// they did before this feature existed.
+    ///
+    /// `connection` is a `[connection]` snapshot the caller already has —
+    /// `&self.connection_snapshot` when called inline, or a clone captured
+    /// before a `tokio::spawn` when `self` is not in scope
+    /// (`app_session_meta.rs`'s metadata task). Mode/server/token used to be
+    /// re-read from disk on every call here, which meant even a vision-helper
+    /// or title-generation call on the MAIN send path could resolve against
+    /// a sibling TUI's mode switch — the same omen-alpha bug the send path
+    /// itself was fixed for. `[workloads]` (which model/provider this task
+    /// slot is bound to) is a separate section from `[connection]` and stays
+    /// a live read: it is shared, project-level configuration, not a single
+    /// process's connection identity.
+    pub(super) fn task_binding(
+        connection: &BlazerClientTomlConnection,
+        slot: TaskSlot,
+    ) -> Option<WorkloadBinding> {
         let (_, config) = Self::load_client_toml_for_write().ok()?;
-        // `direct_provider_catalog()`, NOT the raw `load_direct_provider_catalog`.
+        // `direct_provider_catalog_for()`, NOT the raw `load_direct_provider_catalog`.
         // The raw catalog describes what COULD be configured — presets and
         // models.dev entries the user never set up — and its `api_key` is empty
         // for every provider that keys from `api_key_env`, which is most of the
         // remote ones. The App helper filters to providers.json and resolves the
         // key namespace-aware, which is the host's job by design.
-        let catalog = Self::direct_provider_catalog();
+        let catalog = Self::direct_provider_catalog_for_namespace(
+            connection.auth_namespace.as_deref().unwrap_or("tui"),
+        );
         resolve_task_binding(
             config.workloads.as_ref(),
             slot,
-            &Self::resolved_connection_mode(),
-            &Self::resolved_server_url(),
-            Self::server_api_token().as_deref(),
+            &Self::resolved_connection_mode_for(connection),
+            &Self::resolved_server_url_for(connection),
+            Self::server_api_token_for(connection).as_deref(),
             |id| {
                 catalog
                     .get(id)
@@ -258,11 +273,14 @@ impl super::App {
     ///   resolves a bare model name to whichever provider serves it. It must be
     ///   the ROOT: `chat_completions_url()` appends `/v1/chat/completions` to
     ///   whatever it is given, so handing it a full path doubles the suffix.
-    pub(super) fn task_provider_config(slot: TaskSlot) -> Option<ProviderConfig> {
-        match Self::task_binding(slot)? {
+    pub(super) fn task_provider_config(
+        connection: &BlazerClientTomlConnection,
+        slot: TaskSlot,
+    ) -> Option<ProviderConfig> {
+        match Self::task_binding(connection, slot)? {
             WorkloadBinding::Server { auth, model, .. } => Some(relay_provider_config(
-                &Self::server_http_base_url(&Self::resolved_server_url()),
-                Self::resolved_provider_kind(),
+                &Self::server_http_base_url(&Self::resolved_server_url_for(connection)),
+                Self::resolved_provider_kind_for(connection),
                 auth,
                 model,
             )),
@@ -275,7 +293,11 @@ impl super::App {
                     .get(slot.as_str())?
                     .provider
                     .clone()?;
-                let mut resolved = Self::direct_provider_catalog().get(&provider_id)?.clone();
+                let mut resolved = Self::direct_provider_catalog_for_namespace(
+                    connection.auth_namespace.as_deref().unwrap_or("tui"),
+                )
+                .get(&provider_id)?
+                .clone();
                 resolved.model_name = Some(model);
                 Some(resolved)
             }
