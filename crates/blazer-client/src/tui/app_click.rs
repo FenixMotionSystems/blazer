@@ -216,12 +216,40 @@ impl App {
                         return;
                     }
                     ClickAction::PreviewImage(idx) => {
-                        let path = self
+                        let attachment = self
                             .active_session()
                             .and_then(|s| s.pending_images.get(*idx))
-                            .map(|img| img.path.clone());
-                        if let Some(path) = path {
-                            self.modal = Some(AppModal::ImagePreview(path));
+                            .cloned();
+                        if let Some(attachment) = attachment {
+                            if attachment.mime_type.starts_with("image/") {
+                                self.modal = Some(AppModal::ImagePreview(attachment.path));
+                            } else {
+                                // Audio and video have no preview to open —
+                                // say what was attached instead of pretending
+                                // the image preview worked.
+                                let size = std::fs::metadata(&attachment.path)
+                                    .map(|m| {
+                                        let b = m.len();
+                                        if b >= 1_048_576 {
+                                            format!("{:.1} MB", b as f64 / 1_048_576.0)
+                                        } else if b >= 1_024 {
+                                            format!("{:.1} KB", b as f64 / 1_024.0)
+                                        } else {
+                                            format!("{} B", b)
+                                        }
+                                    })
+                                    .unwrap_or_else(|_| {
+                                        tr!(self, "image-preview-unknown-size").to_string()
+                                    });
+                                self.push_system_message(format!(
+                                    "{} {} ({})",
+                                    crate::tui::render::input::attachment_icon(
+                                        &attachment.mime_type
+                                    ),
+                                    attachment.path,
+                                    size
+                                ));
+                            }
                         }
                         return;
                     }
@@ -701,6 +729,90 @@ mod panel_focus_click_tests {
         assert!(app.badge_party_started.is_some(), "party mode started");
         assert_eq!(app.brand_badge_clicks.len(), 1);
         assert_eq!(app.matrix_started, before, "no matrix from a single click");
+    }
+
+    // /attach accepts audio and video now (dd9e36bc): clicking their chip
+    // must not open the image preview — there is nothing to preview. A system
+    // message with the path and size says what was attached instead.
+    #[test]
+    fn clicking_an_audio_chip_shows_file_info_instead_of_the_image_preview() {
+        let mut app = App::default();
+        let path = std::env::temp_dir().join("blazer-test-audio.mp3");
+        std::fs::write(&path, [0u8; 2048]).unwrap();
+        app.active_session_mut()
+            .expect("default session")
+            .pending_images
+            .push(blazer_common::llm::ImageAttachment {
+                path: path.to_string_lossy().into_owned(),
+                mime_type: "audio/mpeg".into(),
+            });
+        app.clickable_regions.push(ClickableRegion {
+            rect: ratatui::layout::Rect::new(0, 0, 10, 1),
+            action: ClickAction::PreviewImage(0),
+        });
+
+        app.handle_click(2, 0);
+
+        assert!(
+            app.modal.is_none(),
+            "audio must not open the image preview modal"
+        );
+        let session = app.active_session().unwrap();
+        assert_eq!(session.messages.len(), 1, "one system message expected");
+        let content = &session.messages[0].content;
+        assert!(content.contains('🎵'), "the message carries the audio icon");
+        assert!(content.contains(path.to_str().unwrap()), "the path is shown");
+        assert!(content.contains("2.0 KB"), "the size is shown");
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn clicking_a_video_chip_shows_file_info_instead_of_the_image_preview() {
+        let mut app = App::default();
+        app.active_session_mut()
+            .expect("default session")
+            .pending_images
+            .push(blazer_common::llm::ImageAttachment {
+                path: "/tmp/clip.mp4".into(),
+                mime_type: "video/mp4".into(),
+            });
+        app.clickable_regions.push(ClickableRegion {
+            rect: ratatui::layout::Rect::new(0, 0, 10, 1),
+            action: ClickAction::PreviewImage(0),
+        });
+
+        app.handle_click(2, 0);
+
+        assert!(
+            app.modal.is_none(),
+            "video must not open the image preview modal"
+        );
+        let content = &app.active_session().unwrap().messages[0].content;
+        assert!(content.contains('🎬'), "the message carries the video icon");
+        assert!(content.contains("/tmp/clip.mp4"));
+    }
+
+    #[test]
+    fn clicking_an_image_chip_still_opens_the_image_preview() {
+        let mut app = App::default();
+        app.active_session_mut()
+            .expect("default session")
+            .pending_images
+            .push(blazer_common::llm::ImageAttachment {
+                path: "/tmp/pic.png".into(),
+                mime_type: "image/png".into(),
+            });
+        app.clickable_regions.push(ClickableRegion {
+            rect: ratatui::layout::Rect::new(0, 0, 10, 1),
+            action: ClickAction::PreviewImage(0),
+        });
+
+        app.handle_click(2, 0);
+
+        assert!(
+            matches!(app.modal, Some(AppModal::ImagePreview(_))),
+            "images keep opening the preview modal"
+        );
     }
 
     // P8 — 5 clicks within the 2s window trigger the Matrix rain.

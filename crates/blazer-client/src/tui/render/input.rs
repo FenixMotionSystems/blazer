@@ -282,6 +282,19 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
     f.render_widget(Paragraph::new(visible), input_area);
 }
 
+/// Icon for an attachment chip, decided by MIME type: audio and video ride the
+/// same `/attach` path as images (commit dd9e36bc), and the chip has to say
+/// which is which.
+pub fn attachment_icon(mime_type: &str) -> &'static str {
+    if mime_type.starts_with("audio/") {
+        "🎵"
+    } else if mime_type.starts_with("video/") {
+        "🎬"
+    } else {
+        "🖼"
+    }
+}
+
 pub fn render_image_chips_modal(f: &mut Frame, input_area: Rect, app: &mut App, theme: &Theme) {
     let pending_images: Vec<_> = app
         .active_session()
@@ -308,9 +321,8 @@ pub fn render_image_chips_modal(f: &mut Frame, input_area: Rect, app: &mut App, 
     let inner = block.inner(modal_area);
     f.render_widget(block, modal_area);
 
-    let prefix = "🖼 ";
-    let mut x_offset: u16 = inner.x + UnicodeWidthStr::width(prefix) as u16;
-    let mut spans = vec![Span::styled(prefix, Style::default().fg(theme.accent))];
+    let mut x_offset: u16 = inner.x;
+    let mut spans = vec![];
 
     for (i, img) in pending_images.iter().enumerate() {
         let name = std::path::Path::new(&img.path)
@@ -322,8 +334,9 @@ pub fn render_image_chips_modal(f: &mut Frame, input_area: Rect, app: &mut App, 
             spans.push(Span::styled(sep, Style::default()));
             x_offset += UnicodeWidthStr::width(sep) as u16;
         }
-        // Body: " name " → opens preview modal
-        let body_text = format!(" {} ", name);
+        // Body: " 🖼 name " → opens the attachment (preview for images, file
+        // info for audio/video); the icon says which kind of file it is.
+        let body_text = format!(" {} {} ", attachment_icon(&img.mime_type), name);
         let body_width = UnicodeWidthStr::width(body_text.as_str()) as u16;
         spans.push(Span::styled(
             body_text,
@@ -624,6 +637,22 @@ mod input_render_tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect()
+    }
+
+    // Audio and video ride the same /attach path as images; the chip icon
+    // says which kind of file it is.
+    #[test]
+    fn attachment_icon_follows_the_mime_type() {
+        assert_eq!(attachment_icon("image/png"), "🖼");
+        assert_eq!(attachment_icon("image/jpeg"), "🖼");
+        assert_eq!(attachment_icon("audio/mpeg"), "🎵");
+        assert_eq!(attachment_icon("audio/wav"), "🎵");
+        assert_eq!(attachment_icon("video/mp4"), "🎬");
+        assert_eq!(attachment_icon("video/webm"), "🎬");
+        // Unknown or empty MIME: the attachment is still shown, as an image —
+        // ImageAttachment::from_path falls back to image/png.
+        assert_eq!(attachment_icon(""), "🖼");
+        assert_eq!(attachment_icon("application/pdf"), "🖼");
     }
 
     #[test]
