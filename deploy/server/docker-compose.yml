@@ -4,7 +4,10 @@ services:
     container_name: blazer
     restart: unless-stopped
     ports:
-      - "127.0.0.1:8181:8080"
+      # Localhost by default: a public install puts a reverse proxy in front.
+      # A home server reached directly over the LAN or Tailscale sets
+      # BLAZER_BIND_ADDRESS=0.0.0.0 in its .env (not in git, deploys keep it).
+      - "${BLAZER_BIND_ADDRESS:-127.0.0.1}:8181:8080"
     volumes:
       - blazer-sessions:/opt/blazer/data/sessions
       - blazer-shadow-git:/opt/blazer/data/shadow-git
