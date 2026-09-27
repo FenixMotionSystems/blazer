@@ -57,7 +57,9 @@ RUN printf '#!/bin/sh\nexec pdftoppm -png -r 150 -f 1 -l 1 "$1" "${2:-preview}"\
 # docs profile: md2pdf — lean Markdown→PDF without LaTeX/typst/pandoc PDF engines.
 # Reads markdown from stdin or a file arg; writes PDF via reportlab. Primary path
 # for document work in the docs profile (host_capabilities howToUse points here).
-RUN cat > /usr/local/bin/md2pdf <<'PY'
+# The chmod rides the RUN line: anything after the heredoc's closing `PY` is
+# parsed as a NEW Dockerfile instruction ("unknown instruction: chmod").
+RUN cat > /usr/local/bin/md2pdf <<'PY' && chmod +x /usr/local/bin/md2pdf
 #!/usr/bin/env python3
 """md2pdf — Markdown to PDF using reportlab (no LaTeX, no network).
 
@@ -80,7 +82,9 @@ def main() -> None:
     # Resolve input path and optional output path.
     input_path = None
     output_path = None
-    if argv and not argv[0].startswith("-") and argv[0] != "-":
+    # `cat in.md | md2pdf out.pdf`: a lone .pdf argument is the OUTPUT.
+    lone_pdf = len(argv) == 1 and argv[0].lower().endswith(".pdf")
+    if argv and not lone_pdf and not argv[0].startswith("-") and argv[0] != "-":
         input_path = argv[0]
         argv = argv[1:]
     if argv and not argv[0].startswith("-"):
@@ -121,20 +125,24 @@ def main() -> None:
         from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
         from reportlab.lib.units import mm
         from reportlab.platypus import (
-            SimpleDocTemplate, Paragraph, Spacer, Preformatted, ListFlowable, ListItem
+            SimpleDocTemplate, Paragraph, Spacer, Preformatted, ListFlowable, ListItem,
+            Table, TableStyle,
         )
+        from xml.sax.saxutils import escape as esc
         from reportlab.lib.enums import TA_LEFT, TA_CENTER
         import markdown as md_lib
     except ImportError as e:
         fail(f"missing python package (need reportlab + markdown): {e}")
 
     # Convert markdown → HTML, then walk a simple HTML subset for flowables.
-    html = md_lib.markdown(text, extensions=["extra", "codehilite", "toc"])
+    # No codehilite: its <span> soup ended up printed verbatim inside code blocks.
+    html = md_lib.markdown(text, extensions=["extra", "toc"])
     styles = getSampleStyleSheet()
-    styles.add(ParagraphStyle(
-        name="Code", parent=styles["Code"], fontName="Courier", fontSize=8.5,
-        leading=11, leftIndent=4*mm, rightIndent=4*mm, spaceBefore=4, spaceAfter=4,
-    ))
+    # The sample sheet already defines "Code"; adding it again raises KeyError.
+    code = styles["Code"]
+    code.fontName, code.fontSize, code.leading = "Courier", 8.5, 11
+    code.leftIndent, code.rightIndent = 4*mm, 4*mm
+    code.spaceBefore, code.spaceAfter = 4, 4
     styles.add(ParagraphStyle(
         name="H1Center", parent=styles["Heading1"], alignment=TA_CENTER,
     ))
@@ -155,8 +163,30 @@ def main() -> None:
             self.flow = []           # finished flowables
             self.buf = ""
             self.list_stack = []     # (tag, items)
+            self.in_pre = False      # inside a code block: text is literal
+            self.table = None        # rows of cells while inside <table>
+            self.row = None
+            self.cell = None         # markup of the cell being read
+            self.cell_is_header = False
 
         def handle_starttag(self, tag, attrs):
+            # Code blocks are literal: markup inside them is not formatting.
+            if self.in_pre and tag != "pre":
+                return
+            if tag == "table":
+                self.flush()
+                self.table = []
+                return
+            if tag == "tr" and self.table is not None:
+                self.row = []
+                return
+            if tag in ("td", "th") and self.row is not None:
+                self.cell = ""
+                self.cell_is_header = tag == "th"
+                return
+            if self.cell is not None and tag in ("strong", "em", "code"):
+                self.cell += {"strong": "<b>", "em": "<i>", "code": '<font face="Courier">'}[tag]
+                return
             if tag in ("br",):
                 self.buf += "<br/>"
                 return
@@ -174,10 +204,13 @@ def main() -> None:
                     self.flush()
                     self.stack.append((tag, attrs, ""))
                     self.buf = ""
+                    self.in_pre = True
                     return
                 if tag in ("strong","em","code","a","span"):
                     # inline — accumulate into buf as raw html
                     open_t = f"<{tag}>"
+                    if tag == "code":
+                        open_t = '<font face="Courier">'
                     if tag == "a":
                         href = dict(attrs).get("href","")
                         open_t = f'<a href="{href}">'
@@ -193,6 +226,39 @@ def main() -> None:
             self.stack.append((tag, attrs, ""))
 
         def handle_endtag(self, tag):
+            if self.in_pre and tag != "pre":
+                return
+            if tag == "pre":
+                self.in_pre = False
+            if self.cell is not None and tag in ("strong", "em", "code"):
+                self.cell += {"strong": "</b>", "em": "</i>", "code": "</font>"}[tag]
+                return
+            if tag in ("td", "th") and self.cell is not None:
+                style = styles["BodyText"]
+                markup = f"<b>{self.cell}</b>" if self.cell_is_header else self.cell
+                self.row.append(Paragraph(markup.strip() or "&nbsp;", style))
+                self.cell = None
+                return
+            if tag == "tr" and self.row is not None:
+                if self.row:
+                    self.table.append(self.row)
+                self.row = None
+                return
+            if tag == "table" and self.table is not None:
+                if self.table:
+                    width = max(len(r) for r in self.table)
+                    rows = [r + [Paragraph("&nbsp;", styles["BodyText"])] * (width - len(r))
+                            for r in self.table]
+                    grid = Table(rows, repeatRows=1, hAlign="LEFT")
+                    grid.setStyle(TableStyle([
+                        ("GRID", (0, 0), (-1, -1), 0.5, "#999999"),
+                        ("BACKGROUND", (0, 0), (-1, 0), "#eeeeee"),
+                        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+                    ]))
+                    self.flow.append(grid)
+                    self.flow.append(Spacer(1, 6))
+                self.table = None
+                return
             if tag in ("ul","ol"):
                 if self.list_stack:
                     t, items = self.list_stack.pop()
@@ -203,7 +269,7 @@ def main() -> None:
                         ))
                 return
             if tag in ("strong","em","code","a","span"):
-                close = f"</{tag}>"
+                close = "</font>" if tag == "code" else f"</{tag}>"
                 self.buf += close
                 return
             if tag in ("p","h1","h2","h3","h4","h5","h6","li","pre","blockquote"):
@@ -228,6 +294,15 @@ def main() -> None:
                 self.stack.pop()
 
         def handle_data(self, data):
+            if self.cell is not None:
+                self.cell += esc(data)
+                return
+            if self.table is not None:
+                return  # whitespace between rows/cells
+            if not self.in_pre:
+                # Paragraph parses its own markup: a bare `<` in prose
+                # (`a < b`, `Vec<String>`) would break the whole document.
+                data = esc(data)
             # If inside li, append to the li's buffer on stack.
             if self.stack and self.stack[-1][0] == "li":
                 self.stack[-1] = ("li", self.stack[-1][1], self.stack[-1][2] + data)
@@ -307,7 +382,6 @@ def main() -> None:
 if __name__ == "__main__":
     main()
 PY
-chmod +x /usr/local/bin/md2pdf
 # bun (node profile): install under /opt (bound), not /root.
 RUN BUN_INSTALL=/opt/bun bash -c 'curl -fsSL https://bun.sh/install | bash' \
     && ln -sf /opt/bun/bin/bun /usr/local/bin/bun
