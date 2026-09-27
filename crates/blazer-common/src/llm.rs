@@ -2162,14 +2162,16 @@ pub(crate) struct MediaInputs {
     pub audio_as_data_uri: bool,
 }
 
+// pub(crate): the Anthropic and Responses paths (different modules) need this
+// too, to recognise an audio/video attachment they have no media block for.
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum MediaKind {
+pub(crate) enum MediaKind {
     Audio,
     Video,
 }
 
 impl MediaKind {
-    fn of(mime: &str) -> Option<Self> {
+    pub(crate) fn of(mime: &str) -> Option<Self> {
         if mime.starts_with("audio/") {
             Some(Self::Audio)
         } else if mime.starts_with("video/") {
@@ -2178,6 +2180,49 @@ impl MediaKind {
             None
         }
     }
+}
+
+/// The note for an audio/video attachment a path has no media block for (the
+/// Anthropic and Responses image paths, unlike Chat Completions' `media_part`
+/// above). Same wording, so a user sees one consistent message regardless of
+/// which provider dropped the file.
+pub(crate) fn media_unsupported_note(path: &str, kind: MediaKind) -> String {
+    let word = match kind {
+        MediaKind::Audio => "audio",
+        MediaKind::Video => "video",
+    };
+    let name = std::path::Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.to_string());
+    format!("[{word} attached: '{name}' — the current model does not accept {word}, file ignored]")
+}
+
+/// The note for an image attachment sent to a model without vision — same
+/// wording the Chat Completions path already uses.
+pub(crate) fn vision_unsupported_note(img: &ImageAttachment) -> String {
+    let label = if img.path.starts_with("data:") {
+        "inline image"
+    } else {
+        img.path.as_str()
+    };
+    format!("[Image attached: '{label}' — current model does not support vision, image ignored]")
+}
+
+/// Base64 image bytes plus the MIME type to send with them: read from disk
+/// normally, or unpacked from an inline `data:<mime>;base64,<data>` path. The
+/// same fallible shape the Chat Completions path uses, so a missing/unreadable
+/// file becomes a text note here too, never a panic.
+pub(crate) fn image_base64(img: &ImageAttachment) -> Result<(String, String), String> {
+    if let Some(rest) = img.path.strip_prefix("data:") {
+        return rest
+            .split_once(";base64,")
+            .map(|(mime, data)| (mime.to_string(), data.to_string()))
+            .ok_or_else(|| format!("[Image '{}' could not be read: not a base64 data URI]", img.path));
+    }
+    std::fs::read(&img.path)
+        .map(|bytes| (img.mime_type.clone(), B64.encode(&bytes)))
+        .map_err(|e| format!("[Image '{}' could not be read: {}]", img.path, e))
 }
 
 /// Marks where a media part goes, inside a text part `async-openai` can carry.
@@ -3433,7 +3478,11 @@ fn anthropic_thinking_blocks(msg: &ChatMessage, emit_signed: bool) -> Vec<serde_
         .collect()
 }
 
-fn anthropic_message_content(msg: &ChatMessage, emit_signed: bool) -> serde_json::Value {
+fn anthropic_message_content(
+    msg: &ChatMessage,
+    emit_signed: bool,
+    vision_supported: bool,
+) -> serde_json::Value {
     if msg.role == "tool" {
         return serde_json::json!([{
             "type": "tool_result",
@@ -3470,7 +3519,40 @@ fn anthropic_message_content(msg: &ChatMessage, emit_signed: bool) -> serde_json
         }
         return serde_json::Value::Array(blocks);
     }
+    // Images turn the content into a block array too — text first, then one
+    // "image" block per attachment (or a text note when the attachment is
+    // audio/video, vision is off, or the file could not be read). A plain
+    // turn with no images at all keeps the bare string above, unchanged.
+    if !msg.images.is_empty() {
+        let mut blocks = vec![serde_json::json!({ "type": "text", "text": msg.content })];
+        blocks.extend(
+            msg.images
+                .iter()
+                .map(|img| anthropic_image_block(img, vision_supported)),
+        );
+        return serde_json::Value::Array(blocks);
+    }
     serde_json::Value::String(msg.content.clone())
+}
+
+/// One image attachment as an Anthropic content block: an `"image"` block with
+/// inline base64 data, or a text note when it cannot be sent — the attachment
+/// is audio/video (this path has no media block at all, unlike Chat
+/// Completions), vision is off, or the file could not be read. Never a panic.
+fn anthropic_image_block(img: &ImageAttachment, vision_supported: bool) -> serde_json::Value {
+    if let Some(kind) = MediaKind::of(&img.mime_type) {
+        return serde_json::json!({ "type": "text", "text": media_unsupported_note(&img.path, kind) });
+    }
+    if !vision_supported {
+        return serde_json::json!({ "type": "text", "text": vision_unsupported_note(img) });
+    }
+    match image_base64(img) {
+        Ok((media_type, data)) => serde_json::json!({
+            "type": "image",
+            "source": { "type": "base64", "media_type": media_type, "data": data },
+        }),
+        Err(note) => serde_json::json!({ "type": "text", "text": note }),
+    }
 }
 
 // ── Implementation ────────────────────────────────────────────────────────────
@@ -3543,6 +3625,9 @@ impl LlmProvider for AnthropicCompatClient {
         // is no cost saving in a mode that refuses to run.
         let native_tools = input.tools.as_ref().is_some_and(|tools| !tools.is_empty());
         let emit_signed = self.config.preserve_reasoning || native_tools;
+        // Same vision gate the Chat Completions path applies — a model without
+        // it still gets a text note instead of an image block it would 400 on.
+        let vision_supported = self.config.vision_supported;
         if !self.config.preserve_reasoning
             && native_tools
             && input
@@ -3573,7 +3658,7 @@ impl LlmProvider for AnthropicCompatClient {
                     // Anthropic has no "tool" role: tool results travel as a
                     // user message carrying tool_result content blocks.
                     role: if m.role == "tool" { "user" } else { &m.role },
-                    content: anthropic_message_content(m, emit_signed),
+                    content: anthropic_message_content(m, emit_signed, vision_supported),
                 })
                 .collect();
 
@@ -4265,7 +4350,7 @@ mod native_tool_tests {
             }],
         });
 
-        let content = anthropic_message_content(&msg, true);
+        let content = anthropic_message_content(&msg, true, true);
         let blocks = content.as_array().expect("a tool turn is a block array");
         assert_eq!(blocks[0]["type"], "thinking", "thinking must come FIRST");
         assert_eq!(blocks[0]["thinking"], "I should read the file.");
@@ -4285,7 +4370,7 @@ mod native_tool_tests {
                 redacted_data: Some("opaque-payload".into()),
             }],
         });
-        let content = anthropic_message_content(&msg, true);
+        let content = anthropic_message_content(&msg, true, true);
         let blocks = content.as_array().expect("a trace forces the block form");
         assert_eq!(blocks[0]["type"], "redacted_thinking");
         assert_eq!(blocks[0]["data"], "opaque-payload");
@@ -4297,7 +4382,7 @@ mod native_tool_tests {
         // protocol today, and their request must not change by one byte.
         let plain = ChatMessage::text("assistant", "Hello.");
         assert_eq!(
-            anthropic_message_content(&plain, true),
+            anthropic_message_content(&plain, true, true),
             serde_json::Value::String("Hello.".into()),
             "a plain turn stays a bare string, not a block array"
         );
@@ -4310,11 +4395,112 @@ mod native_tool_tests {
                 arguments: serde_json::json!({"path": "/a"}),
             }],
         );
-        let blocks = anthropic_message_content(&with_tools, true);
+        let blocks = anthropic_message_content(&with_tools, true, true);
         let blocks = blocks.as_array().unwrap();
         assert_eq!(blocks.len(), 2, "text + tool_use, no thinking block");
         assert_eq!(blocks[0]["type"], "text");
         assert_eq!(blocks[1]["type"], "tool_use");
+    }
+
+    #[test]
+    fn anthropic_sends_image_attachments_as_base64_blocks() {
+        // Anthropic wants a content-block array with the text first, then one
+        // "image" block per attachment — never a bare string once there is an
+        // image to send, or the attachment silently never reaches the model.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("foto.png");
+        std::fs::write(&path, b"PNG").unwrap();
+        let msg = ChatMessage::with_images(
+            "user",
+            "mira esto",
+            vec![ImageAttachment::from_path(path.to_string_lossy().into_owned())],
+        );
+
+        let content = anthropic_message_content(&msg, true, true);
+        let blocks = content.as_array().expect("images force the block array form");
+        assert_eq!(blocks[0]["type"], "text");
+        assert_eq!(blocks[0]["text"], "mira esto");
+        assert_eq!(blocks[1]["type"], "image");
+        assert_eq!(blocks[1]["source"]["type"], "base64");
+        assert_eq!(blocks[1]["source"]["media_type"], "image/png");
+        assert_eq!(blocks[1]["source"]["data"], B64.encode(b"PNG"));
+    }
+
+    #[test]
+    fn anthropic_notes_when_vision_is_unsupported() {
+        // Same courtesy the Chat Completions path gives: without vision, the
+        // model is told an image was dropped rather than the file vanishing
+        // with no explanation.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("foto.png");
+        std::fs::write(&path, b"PNG").unwrap();
+        let image_path = path.to_string_lossy().into_owned();
+        let msg = ChatMessage::with_images(
+            "user",
+            "mira esto",
+            vec![ImageAttachment::from_path(image_path.clone())],
+        );
+
+        let content = anthropic_message_content(&msg, true, false);
+        let blocks = content.as_array().unwrap();
+        assert!(blocks.iter().all(|b| b["type"] == "text"));
+        assert!(
+            blocks[1]["text"]
+                .as_str()
+                .unwrap()
+                .contains("does not support vision"),
+            "{blocks:?}"
+        );
+        assert!(blocks[1]["text"].as_str().unwrap().contains(&image_path));
+    }
+
+    #[test]
+    fn anthropic_notes_audio_and_video_instead_of_sending_them() {
+        // The Anthropic image path has no audio/video block at all — sending
+        // either as an "image" block would just get the whole turn rejected,
+        // so both become a text note instead.
+        let dir = tempfile::tempdir().unwrap();
+        let audio_path = dir.path().join("nota.mp3");
+        std::fs::write(&audio_path, b"ID3").unwrap();
+        let msg = ChatMessage::with_images(
+            "user",
+            "escucha esto",
+            vec![ImageAttachment::from_path(
+                audio_path.to_string_lossy().into_owned(),
+            )],
+        );
+
+        let content = anthropic_message_content(&msg, true, true);
+        let blocks = content.as_array().unwrap();
+        assert!(blocks.iter().all(|b| b["type"] == "text"));
+        let note = blocks[1]["text"].as_str().unwrap();
+        assert!(note.contains("audio"), "{note}");
+        assert!(note.contains("nota.mp3"), "{note}");
+        assert!(note.contains("does not accept audio"), "{note}");
+    }
+
+    #[test]
+    fn anthropic_notes_when_image_file_cannot_be_read() {
+        // A missing/unreadable file must never panic — it degrades to a note,
+        // same as the Chat Completions path.
+        let msg = ChatMessage::with_images(
+            "user",
+            "mira esto",
+            vec![ImageAttachment::from_path(
+                "/does/not/exist/foto.png".to_string(),
+            )],
+        );
+
+        let content = anthropic_message_content(&msg, true, true);
+        let blocks = content.as_array().unwrap();
+        assert!(blocks.iter().all(|b| b["type"] == "text"));
+        assert!(
+            blocks[1]["text"]
+                .as_str()
+                .unwrap()
+                .contains("could not be read"),
+            "{blocks:?}"
+        );
     }
 
     #[test]
@@ -4331,7 +4517,7 @@ mod native_tool_tests {
         // Off + no native tools → the turn goes back to the bare string, even
         // though a trace is present.
         assert_eq!(
-            anthropic_message_content(&msg, false),
+            anthropic_message_content(&msg, false, true),
             serde_json::Value::String("Hello.".into()),
             "off: the signed blocks must not travel"
         );
@@ -4362,7 +4548,7 @@ mod native_tool_tests {
 
         // `emit_signed` is true because native tools are active — what the
         // client computes for a native-tools request.
-        let content = anthropic_message_content(&msg, true);
+        let content = anthropic_message_content(&msg, true, true);
         let blocks = content.as_array().expect("a tool turn is a block array");
         assert_eq!(blocks[0]["type"], "thinking");
         assert_eq!(blocks[0]["signature"], "sig-abc==");
@@ -4379,7 +4565,7 @@ mod native_tool_tests {
             text: "some reasoning".into(),
         });
         assert_eq!(
-            anthropic_message_content(&msg, true),
+            anthropic_message_content(&msg, true, true),
             serde_json::Value::String("Hello.".into())
         );
     }

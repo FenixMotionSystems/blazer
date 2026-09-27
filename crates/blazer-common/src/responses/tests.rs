@@ -1,5 +1,6 @@
 use super::*;
-use crate::llm::{ChatMessage, NativeToolDef, ProviderKind, ReasoningTrace};
+use crate::llm::{ChatMessage, ImageAttachment, NativeToolDef, ProviderKind, ReasoningTrace};
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 fn config(base_url: &str) -> ProviderConfig {
@@ -51,7 +52,7 @@ fn url_appends_the_endpoint_but_never_doubles_it() {
 fn assistant_turns_use_output_text_and_the_rest_input_text() {
     // The API rejects the wrong content type for the role, which is easy to get
     // backwards because Chat Completions has no such distinction.
-    let items = OpenAiResponsesClient::build_input(&chat_input(), true);
+    let items = OpenAiResponsesClient::build_input(&chat_input(), true, true);
     assert_eq!(items[0]["role"], "user");
     assert_eq!(items[0]["content"][0]["type"], "input_text");
     assert_eq!(items[1]["role"], "assistant");
@@ -116,7 +117,7 @@ fn a_tool_result_becomes_a_function_call_output_not_a_tool_role() {
         },
     ];
 
-    let items = OpenAiResponsesClient::build_input(&input, false);
+    let items = OpenAiResponsesClient::build_input(&input, false, true);
 
     assert!(
         items.iter().all(|item| item["role"] != "tool"),
@@ -155,7 +156,7 @@ fn an_assistant_turn_that_only_called_tools_sends_no_empty_text() {
         ..ChatMessage::text("assistant", "")
     }];
 
-    let items = OpenAiResponsesClient::build_input(&input, false);
+    let items = OpenAiResponsesClient::build_input(&input, false, true);
 
     assert!(
         items.iter().all(|item| item.get("content").is_none()),
@@ -181,7 +182,7 @@ fn encrypted_reasoning_items_are_echoed_back_verbatim() {
         items: vec![item.clone()],
     });
 
-    let items = OpenAiResponsesClient::build_input(&input, true);
+    let items = OpenAiResponsesClient::build_input(&input, true, true);
     // The reasoning item keeps the provider's output order: it precedes the
     // assistant item it produced.
     assert_eq!(items.len(), 3);
@@ -222,7 +223,7 @@ fn reasoning_keeps_its_order_before_a_function_call_and_output() {
         },
     ];
 
-    let items = OpenAiResponsesClient::build_input(&input, true);
+    let items = OpenAiResponsesClient::build_input(&input, true, true);
     let order: Vec<&str> = items
         .iter()
         .map(|item| {
@@ -245,7 +246,7 @@ fn reasoning_keeps_its_order_before_a_function_call_and_output() {
 fn without_a_trace_the_input_shape_is_unchanged() {
     // Regression guard for everyone who does not use reasoning: the input
     // items must be exactly what they were before the round-trip existed.
-    let items = OpenAiResponsesClient::build_input(&chat_input(), true);
+    let items = OpenAiResponsesClient::build_input(&chat_input(), true, true);
     assert_eq!(items.len(), 2);
     assert_eq!(items[0]["role"], "user");
     assert_eq!(items[1]["role"], "assistant");
@@ -260,8 +261,108 @@ fn preserve_off_never_appends_encrypted_items() {
     input.messages[1].reasoning_trace = Some(ReasoningTrace::Encrypted {
         items: vec![serde_json::json!({"type": "reasoning", "encrypted_content": "x"})],
     });
-    let items = OpenAiResponsesClient::build_input(&input, false);
+    let items = OpenAiResponsesClient::build_input(&input, false, true);
     assert_eq!(items.len(), 2, "off: no reasoning items on the wire");
+}
+
+#[test]
+fn images_go_out_as_input_image_parts() {
+    // The Responses API takes images as `input_image` parts sitting next to
+    // `input_text`, not as a separate message — dropped silently before this.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("foto.png");
+    std::fs::write(&path, b"PNG").unwrap();
+    let mut input = chat_input();
+    input.messages = vec![ChatMessage::with_images(
+        "user",
+        "mira esto",
+        vec![ImageAttachment::from_path(path.to_string_lossy().into_owned())],
+    )];
+
+    let items = OpenAiResponsesClient::build_input(&input, true, true);
+    assert_eq!(items.len(), 1);
+    let content = items[0]["content"].as_array().expect("content array");
+    assert_eq!(content[0]["type"], "input_text");
+    assert_eq!(content[0]["text"], "mira esto");
+    assert_eq!(content[1]["type"], "input_image");
+    assert_eq!(
+        content[1]["image_url"],
+        format!("data:image/png;base64,{}", B64.encode(b"PNG"))
+    );
+}
+
+#[test]
+fn images_are_noted_instead_of_sent_when_vision_is_unsupported() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("foto.png");
+    std::fs::write(&path, b"PNG").unwrap();
+    let image_path = path.to_string_lossy().into_owned();
+    let mut input = chat_input();
+    input.messages = vec![ChatMessage::with_images(
+        "user",
+        "mira esto",
+        vec![ImageAttachment::from_path(image_path.clone())],
+    )];
+
+    let items = OpenAiResponsesClient::build_input(&input, true, false);
+    let content = items[0]["content"].as_array().unwrap();
+    assert!(content.iter().all(|part| part["type"] == "input_text"));
+    assert!(
+        content[1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("does not support vision"),
+        "{content:?}"
+    );
+    assert!(content[1]["text"].as_str().unwrap().contains(&image_path));
+}
+
+#[test]
+fn audio_and_video_are_noted_instead_of_sent() {
+    // Neither the "image" nor a media part exists on this wire format's user
+    // content today — both become a text note so nothing silently vanishes.
+    let dir = tempfile::tempdir().unwrap();
+    let audio_path = dir.path().join("nota.mp3");
+    std::fs::write(&audio_path, b"ID3").unwrap();
+    let mut input = chat_input();
+    input.messages = vec![ChatMessage::with_images(
+        "user",
+        "escucha esto",
+        vec![ImageAttachment::from_path(
+            audio_path.to_string_lossy().into_owned(),
+        )],
+    )];
+
+    let items = OpenAiResponsesClient::build_input(&input, true, true);
+    let content = items[0]["content"].as_array().unwrap();
+    assert!(content.iter().all(|part| part["type"] == "input_text"));
+    let note = content[1]["text"].as_str().unwrap();
+    assert!(note.contains("audio"), "{note}");
+    assert!(note.contains("nota.mp3"), "{note}");
+    assert!(note.contains("does not accept audio"), "{note}");
+}
+
+#[test]
+fn an_unreadable_image_becomes_a_note_not_a_panic() {
+    let mut input = chat_input();
+    input.messages = vec![ChatMessage::with_images(
+        "user",
+        "mira esto",
+        vec![ImageAttachment::from_path(
+            "/does/not/exist/foto.png".to_string(),
+        )],
+    )];
+
+    let items = OpenAiResponsesClient::build_input(&input, true, true);
+    let content = items[0]["content"].as_array().unwrap();
+    assert!(content.iter().all(|part| part["type"] == "input_text"));
+    assert!(
+        content[1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("could not be read"),
+        "{content:?}"
+    );
 }
 
 /// One-shot server that replies to the first POST with `sse` and hands back the

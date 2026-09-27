@@ -15,8 +15,8 @@
 //! runtime speaks, so this exists alongside it, never replacing it.
 
 use crate::llm::{
-    push_utf8_streaming, ChatInput, LlmHealth, LlmProvider, NativeToolCall, ProviderConfig,
-    StreamEvent,
+    image_base64, media_unsupported_note, push_utf8_streaming, vision_unsupported_note, ChatInput,
+    ImageAttachment, LlmHealth, LlmProvider, MediaKind, NativeToolCall, ProviderConfig, StreamEvent,
 };
 use anyhow::Result;
 use futures::StreamExt;
@@ -221,7 +221,11 @@ impl OpenAiResponsesClient {
     /// They are opaque — parsing them to re-serialize is how they stop
     /// decrypting on the other side. When off, the items do not travel: each
     /// one is prompt tokens, and the toggle governs cost.
-    fn build_input(input: &ChatInput, preserve_reasoning: bool) -> Vec<Value> {
+    ///
+    /// `vision_supported` gates image attachments the same way the Chat
+    /// Completions path gates them: on, an image becomes an `input_image`
+    /// part; off, it becomes a text note instead so nothing silently vanishes.
+    fn build_input(input: &ChatInput, preserve_reasoning: bool, vision_supported: bool) -> Vec<Value> {
         let mut items = Vec::new();
         for message in &input.messages {
             // A tool result is NOT a message here.
@@ -263,9 +267,21 @@ impl OpenAiResponsesClient {
             } else {
                 "input_text"
             };
-            // An assistant turn that called tools may carry no text at all, and
-            // an empty content item is itself rejected.
-            if !message.content.is_empty() || message.tool_calls.is_none() {
+            if !message.images.is_empty() {
+                // Images push the content into an array regardless of whether
+                // there is text: an image with no caption is still a turn
+                // worth sending, unlike an empty text-only message below.
+                let mut content = vec![json!({"type": content_type, "text": message.content})];
+                content.extend(
+                    message
+                        .images
+                        .iter()
+                        .map(|img| Self::responses_media_part(img, content_type, vision_supported)),
+                );
+                items.push(json!({ "role": message.role, "content": content }));
+            } else if !message.content.is_empty() || message.tool_calls.is_none() {
+                // An assistant turn that called tools may carry no text at
+                // all, and an empty content item is itself rejected.
                 items.push(json!({
                     "role": message.role,
                     "content": [{"type": content_type, "text": message.content}],
@@ -290,6 +306,27 @@ impl OpenAiResponsesClient {
             }
         }
         items
+    }
+
+    /// One image attachment as a Responses content part: `input_image` with a
+    /// data URI, or a text note (same `content_type` as the surrounding
+    /// message) when it cannot be sent — the attachment is audio/video (no
+    /// media part exists on this wire format's user content), vision is off,
+    /// or the file could not be read. Never a panic.
+    fn responses_media_part(img: &ImageAttachment, content_type: &str, vision_supported: bool) -> Value {
+        if let Some(kind) = MediaKind::of(&img.mime_type) {
+            return json!({"type": content_type, "text": media_unsupported_note(&img.path, kind)});
+        }
+        if !vision_supported {
+            return json!({"type": content_type, "text": vision_unsupported_note(img)});
+        }
+        match image_base64(img) {
+            Ok((mime, data)) => json!({
+                "type": "input_image",
+                "image_url": format!("data:{mime};base64,{data}"),
+            }),
+            Err(note) => json!({"type": content_type, "text": note}),
+        }
     }
 
     /// Tools in the Responses shape: flat, not wrapped in `{type: "function",
@@ -371,6 +408,10 @@ impl LlmProvider for OpenAiResponsesClient {
         let http = self.http.clone();
         let api_key = self.config.api_key.clone().unwrap_or_default();
         let preserve_reasoning = self.config.preserve_reasoning;
+        // Same vision gate the Chat Completions path applies — a model
+        // without it gets a text note instead of an input_image it would
+        // reject.
+        let vision_supported = self.config.vision_supported;
         // Raw passthrough layers (see llm::merge_extra_body).
         let input_extra_body = input.extra_body.clone();
         let config_extra_body = self.config.extra_body.clone();
@@ -391,7 +432,7 @@ impl LlmProvider for OpenAiResponsesClient {
             let start = Instant::now();
             let mut body = json!({
                 "model": model,
-                "input": Self::build_input(&input, preserve_reasoning),
+                "input": Self::build_input(&input, preserve_reasoning, vision_supported),
                 "stream": true,
                 // Blazer keeps the transcript itself; letting the server also
                 // retain it would fork the source of truth and leave data behind
