@@ -174,10 +174,18 @@
 
 {#each messages as msg (msg.id)}
   {#if msg.kind === 'compaction'}
-    <!-- Distinct, non-bubble marker overlaid on the background. -->
+    <!-- Distinct, non-bubble marker overlaid on the background. Expandable
+         when there is a summary/report to show (design point D). -->
     <div class="compaction-marker">
       <span class="compaction-rule"></span>
-      <span class="compaction-text">⟲ {msg.content}</span>
+      {#if msg.compactionDetail}
+        <details class="compaction-details">
+          <summary class="compaction-text">⟲ {msg.content}</summary>
+          <div class="compaction-body">{msg.compactionDetail}</div>
+        </details>
+      {:else}
+        <span class="compaction-text">⟲ {msg.content}</span>
+      {/if}
       <span class="compaction-rule"></span>
     </div>
   {:else if msg.kind === 'injected'}
@@ -552,6 +560,18 @@
   font-size: 11px; font-weight: 600; letter-spacing: 0.05em;
   text-transform: uppercase; white-space: nowrap;
   color: var(--text-3);
+}
+/* Expandable variant: the summary/report a compaction left behind. */
+.compaction-details { user-select: text; }
+.compaction-details > .compaction-text {
+  cursor: pointer; white-space: normal;
+}
+.compaction-body {
+  margin: 8px auto 0; max-width: 640px;
+  padding: 10px 14px; border-radius: 10px;
+  background: var(--surface-2); border: 1px solid var(--border);
+  font-size: 12.5px; line-height: 1.5; color: var(--text-2);
+  white-space: pre-wrap; text-transform: none; letter-spacing: normal;
 }
 
 /* Runtime-authored user-role turn: present, readable, and visibly not the user. */

@@ -164,6 +164,13 @@ export interface ChatMessage {
   done?: boolean; // streaming complete
   errorText?: string; // raw upstream/server error to surface in the bubble
   kind?: ChatMessageKind;
+  /** `kind: 'compaction'` only: the expanded body — the auto rung's summary
+   *  text and/or the before/after report (messages/tokens, what was dropped,
+   *  the error if the summary call failed). `content` stays the one-line
+   *  collapsed marker; this is what a `<details>` reveals (design point D,
+   *  compaction redesign 2026-09-28). Absent for a marker with nothing to
+   *  expand. */
+  compactionDetail?: string;
 }
 
 export interface ChatSession {

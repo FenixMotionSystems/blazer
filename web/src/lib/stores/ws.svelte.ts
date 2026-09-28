@@ -22,6 +22,11 @@ import { splitThinkingChunk } from '$lib/thinkStream';
 import { projectSlugFromWorkspace } from '$lib/projectBinding';
 import { copyFor } from '$lib/i18n';
 import type { ResearchCardData } from '$lib/types';
+import {
+  compactionMarkerFromReport,
+  parseLegacyCompactionContent,
+  type CompactionReport,
+} from '$lib/chat/compactionMarker';
 
 export type WsStatus = 'idle' | 'connecting' | 'connected' | 'error' | 'closed';
 
@@ -429,7 +434,7 @@ interface WireChatMessage {
 /** Kinds the server sends that this client knows how to render. Anything else
  *  is dropped rather than passed through, so an unknown kind falls back to the
  *  ordinary bubble instead of silently matching nothing. */
-const WIRE_MESSAGE_KINDS: readonly string[] = ['injected', 'research_report'];
+const WIRE_MESSAGE_KINDS: readonly string[] = ['injected', 'research_report', 'compaction'];
 
 function mapWireMessageKind(kind: string | null | undefined): ChatMessageKind | undefined {
   return kind && WIRE_MESSAGE_KINDS.includes(kind) ? (kind as ChatMessageKind) : undefined;
@@ -538,33 +543,61 @@ function mapWireAttachmentKind(kind?: string | null, mimeType?: string | null): 
 
 function mapWireMessages(messages: WireChatMessage[]): ChatMessage[] {
   return messages
-    .filter((message) => message.role === 'user' || message.role === 'assistant')
-    .map((message) => ({
-      id: message.id,
-      role: message.role,
-      content: message.content,
-      kind: mapWireMessageKind(message.kind),
-      timestamp: formatClock(message.timestamp),
-      thinkingContent: message.thinking ?? undefined,
-      isThinking: Boolean(message.thinking && message.thinking.trim().length > 0),
-      done: true,
-      attachments: (message.attachments ?? []).map((attachment) => ({
-        id: attachment.id,
-        name: attachment.name,
-        type: mapWireAttachmentKind(attachment.kind, attachment.mimeType),
-        mimeType: attachment.mimeType ?? undefined,
-        kind: attachment.kind ?? undefined,
-        relativePath: attachment.relativePath ?? undefined,
-        size: attachment.sizeBytes ? `${attachment.sizeBytes} B` : undefined,
-      })),
-      toolCalls: (message.tools ?? []).map((tool) => ({
-        id: tool.id,
-        name: tool.tool_name,
-        args: JSON.stringify(tool.args),
-        status: mapWireToolStatus(tool.status),
-        output: tool.result?.output,
-      })),
-    }));
+    // A reload's `SessionEntry::Compaction` marker is role System (see
+    // `protocol_session_from_entries` in blazer-core) — everything else this
+    // client ever renders is user/assistant, so it is singled out here
+    // rather than opening the filter to every System message.
+    .filter(
+      (message) =>
+        message.role === 'user' ||
+        message.role === 'assistant' ||
+        (message.role === 'system' && message.kind === 'compaction'),
+    )
+    .map((message) => {
+      // The reload path's marker text is Rust-authored, Spanish-default,
+      // rung-tagged prose (design point B/D) — split it into the same
+      // {content, compactionDetail} shape the live `compacted` event
+      // produces, so both render through the same `<details>` in
+      // MessageList.svelte.
+      if (message.kind === 'compaction') {
+        const parsed = parseLegacyCompactionContent(message.content);
+        return {
+          id: message.id,
+          role: 'assistant' as const,
+          content: parsed.content,
+          compactionDetail: parsed.compactionDetail,
+          kind: 'compaction' as ChatMessageKind,
+          timestamp: formatClock(message.timestamp),
+          done: true,
+        };
+      }
+      return {
+        id: message.id,
+        role: message.role,
+        content: message.content,
+        kind: mapWireMessageKind(message.kind),
+        timestamp: formatClock(message.timestamp),
+        thinkingContent: message.thinking ?? undefined,
+        isThinking: Boolean(message.thinking && message.thinking.trim().length > 0),
+        done: true,
+        attachments: (message.attachments ?? []).map((attachment) => ({
+          id: attachment.id,
+          name: attachment.name,
+          type: mapWireAttachmentKind(attachment.kind, attachment.mimeType),
+          mimeType: attachment.mimeType ?? undefined,
+          kind: attachment.kind ?? undefined,
+          relativePath: attachment.relativePath ?? undefined,
+          size: attachment.sizeBytes ? `${attachment.sizeBytes} B` : undefined,
+        })),
+        toolCalls: (message.tools ?? []).map((tool) => ({
+          id: tool.id,
+          name: tool.tool_name,
+          args: JSON.stringify(tool.args),
+          status: mapWireToolStatus(tool.status),
+          output: tool.result?.output,
+        })),
+      };
+    });
 }
 
 /** Send a control frame.
@@ -1982,19 +2015,33 @@ function handleMessage(msg: Record<string, unknown>): void {
     }
 
     case 'compacted': {
-      // Auto-compaction finished — clear the affordance and drop a distinct
-      // (non-bubble) "session compacted" marker into the transcript.
-      // If the server switched to a new child session, follow it.
-      const newSid = typeof msg.new_session_id === 'string' ? msg.new_session_id : undefined;
+      // A compaction rung finished (summary/prune/emergency) — clear the
+      // affordance and drop a distinct (non-bubble), expandable "session
+      // compacted" marker into the transcript naming the rung and the
+      // before/after tokens (design point D, 2026-09-28 redesign).
+      // Compaction never creates a child session — it stays in the one it
+      // ran in — so there is no session to follow here any more.
       if (msgSessionId) {
         app.compactingSessions.delete(msgSessionId);
+        const report = (msg.report ?? null) as CompactionReport | null;
+        const fields = compactionMarkerFromReport(
+          copyFor(app.locale),
+          report,
+          typeof msg.summary === 'string' ? msg.summary : '',
+          {
+            messagesCompacted: Number(msg.messages_compacted ?? 0),
+            tokensBefore: Number(msg.tokens_before ?? 0),
+            tokensAfter: Number(msg.tokens_after ?? 0),
+          },
+        );
         const marker = {
           id: crypto.randomUUID(),
           role: 'assistant',
-          content: copyFor(app.locale).sessionCompacted,
+          content: fields.content,
+          compactionDetail: fields.compactionDetail,
           timestamp: new Date().toISOString(),
           done: true,
-          kind: 'compaction',
+          kind: fields.kind,
         };
         // The foreground session renders from app.messages (a working copy that
         // is only synced back to chatMessages on save), so push there when it's
@@ -2003,10 +2050,6 @@ function handleMessage(msg: Record<string, unknown>): void {
           app.messages.push(marker as any);
         } else {
           (app.chatMessages[msgSessionId] ??= []).push(marker as any);
-        }
-        // Switch active chat to the new child session if provided.
-        if (newSid && newSid !== msgSessionId) {
-          app.activeChatId = newSid;
         }
       }
       break;
