@@ -48,6 +48,43 @@ impl ChatGptModal {
     }
 }
 
+/// Which toast to show, and the key of its message. Keys, never text: these
+/// lines used to be Spanish in the source, so an English session was told
+/// «Código copiado.» in the middle of the login flow. Split out from the modal
+/// so both languages can be asserted without a clipboard or a browser.
+fn chatgpt_assist_toast(
+    browser_opened: bool,
+    code_copied: bool,
+) -> (crate::tui::toast::ToastKind, &'static str) {
+    use crate::tui::toast::ToastKind;
+    match (browser_opened, code_copied) {
+        (true, true) => (ToastKind::Success, "chatgpt-assist-done"),
+        (true, false) => (ToastKind::Warning, "chatgpt-assist-no-code"),
+        (false, true) => (ToastKind::Warning, "chatgpt-assist-no-browser"),
+        (false, false) => (ToastKind::Error, "chatgpt-assist-nothing"),
+    }
+}
+
+/// The `c` key: copying the code again, on request.
+fn chatgpt_code_toast(copied: bool) -> (crate::tui::toast::ToastKind, &'static str) {
+    use crate::tui::toast::ToastKind;
+    if copied {
+        (ToastKind::Success, "chatgpt-code-copied")
+    } else {
+        (ToastKind::Error, "chatgpt-code-copy-failed")
+    }
+}
+
+/// The `o` key: opening the verification page again, on request.
+fn chatgpt_browser_toast(opened: bool) -> (crate::tui::toast::ToastKind, &'static str) {
+    use crate::tui::toast::ToastKind;
+    if opened {
+        (ToastKind::Success, "chatgpt-browser-opened")
+    } else {
+        (ToastKind::Error, "chatgpt-browser-failed")
+    }
+}
+
 /// Parse the server's `LinkState` JSON. Unknown shapes become an error rather
 /// than `None`: "I could not understand the server" and "nothing is linked" are
 /// different answers and must not look the same.
@@ -187,25 +224,12 @@ impl App {
                 modal.code_copied = code_copied;
                 modal.browser_opened = browser_opened;
             }
-            let (kind, body) = match (browser_opened, code_copied) {
-                (true, true) => (
-                    crate::tui::toast::ToastKind::Success,
-                    "Navegador abierto y código copiado.",
-                ),
-                (true, false) => (
-                    crate::tui::toast::ToastKind::Warning,
-                    "Navegador abierto, pero no se pudo copiar el código. Pulsa c para reintentar.",
-                ),
-                (false, true) => (
-                    crate::tui::toast::ToastKind::Warning,
-                    "Código copiado, pero no se pudo abrir el navegador. Pulsa o para reintentar.",
-                ),
-                (false, false) => (
-                    crate::tui::toast::ToastKind::Error,
-                    "No se pudo abrir el navegador ni copiar el código. Usa c y o para reintentar.",
-                ),
-            };
-            self.toasts.push(kind, "ChatGPT", body);
+            let (kind, key) = chatgpt_assist_toast(browser_opened, code_copied);
+            self.toasts.push(
+                kind,
+                tr!(self, "chatgpt-title").to_string(),
+                crate::tui::i18n::t_simple(&self.lang, key).to_string(),
+            );
         }
     }
 
@@ -238,14 +262,11 @@ impl App {
                 if let Some(AppModal::ChatGpt(modal)) = self.modal.as_mut() {
                     modal.code_copied = copied;
                 }
+                let (kind, key) = chatgpt_code_toast(copied);
                 self.toasts.push(
-                    if copied {
-                        crate::tui::toast::ToastKind::Success
-                    } else {
-                        crate::tui::toast::ToastKind::Error
-                    },
-                    "ChatGPT",
-                    if copied { "Código copiado." } else { "No se pudo copiar el código." },
+                    kind,
+                    tr!(self, "chatgpt-title").to_string(),
+                    crate::tui::i18n::t_simple(&self.lang, key).to_string(),
                 );
             }
             KeyCode::Char('o') | KeyCode::Char('O') if pending.is_some() => {
@@ -253,14 +274,11 @@ impl App {
                 if let Some(AppModal::ChatGpt(modal)) = self.modal.as_mut() {
                     modal.browser_opened = opened;
                 }
+                let (kind, key) = chatgpt_browser_toast(opened);
                 self.toasts.push(
-                    if opened {
-                        crate::tui::toast::ToastKind::Success
-                    } else {
-                        crate::tui::toast::ToastKind::Error
-                    },
-                    "ChatGPT",
-                    if opened { "Navegador abierto." } else { "No se pudo abrir el navegador." },
+                    kind,
+                    tr!(self, "chatgpt-title").to_string(),
+                    crate::tui::i18n::t_simple(&self.lang, key).to_string(),
                 );
             }
             _ => return false,
@@ -327,5 +345,94 @@ mod tests {
         assert!(modal.assisted_user_code.is_none());
         assert!(!modal.code_copied);
         assert!(!modal.browser_opened);
+    }
+
+    #[test]
+    fn the_chatgpt_toasts_speak_the_language_of_the_session() {
+        use crate::tui::i18n::{lang_en, lang_es, t_simple};
+
+        // These strings were hardcoded in Spanish, so an English interface
+        // announced the link flow in the wrong language — right when the user is
+        // authenticating and needs to read them.
+        let assist: [((bool, bool), &str, &str); 4] = [
+            (
+                (true, true),
+                "Navegador abierto y código copiado.",
+                "Browser opened and code copied.",
+            ),
+            (
+                (true, false),
+                "Navegador abierto, pero no se pudo copiar el código. Pulsa c para reintentar.",
+                "Browser opened, but the code could not be copied. Press c to retry.",
+            ),
+            (
+                (false, true),
+                "Código copiado, pero no se pudo abrir el navegador. Pulsa o para reintentar.",
+                "Code copied, but the browser could not be opened. Press o to retry.",
+            ),
+            (
+                (false, false),
+                "No se pudo abrir el navegador ni copiar el código. Usa c y o para reintentar.",
+                "Could not open the browser or copy the code. Use c and o to retry.",
+            ),
+        ];
+        for ((browser_opened, code_copied), es, en) in assist {
+            let (_kind, key) = chatgpt_assist_toast(browser_opened, code_copied);
+            assert_eq!(t_simple(&lang_es(), key), es, "key {key}");
+            assert_eq!(t_simple(&lang_en(), key), en, "key {key}");
+        }
+
+        // The two retries behind `c` and `o`, and the title every one of them
+        // carries.
+        for (ok, es, en) in [
+            (true, "Código copiado.", "Code copied."),
+            (
+                false,
+                "No se pudo copiar el código.",
+                "Could not copy the code.",
+            ),
+        ] {
+            let (_kind, key) = chatgpt_code_toast(ok);
+            assert_eq!(t_simple(&lang_es(), key), es, "key {key}");
+            assert_eq!(t_simple(&lang_en(), key), en, "key {key}");
+        }
+        for (ok, es, en) in [
+            (true, "Navegador abierto.", "Browser opened."),
+            (
+                false,
+                "No se pudo abrir el navegador.",
+                "Could not open the browser.",
+            ),
+        ] {
+            let (_kind, key) = chatgpt_browser_toast(ok);
+            assert_eq!(t_simple(&lang_es(), key), es, "key {key}");
+            assert_eq!(t_simple(&lang_en(), key), en, "key {key}");
+        }
+        assert_eq!(t_simple(&lang_es(), "chatgpt-title"), "ChatGPT");
+        assert_eq!(t_simple(&lang_en(), "chatgpt-title"), "ChatGPT");
+    }
+
+    #[test]
+    fn a_failed_assist_keeps_its_warning_and_only_a_total_failure_is_an_error() {
+        use crate::tui::toast::ToastKind;
+        let kinds: Vec<ToastKind> = [(true, true), (true, false), (false, true), (false, false)]
+            .into_iter()
+            .map(|(browser, code)| chatgpt_assist_toast(browser, code).0)
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ToastKind::Success,
+                ToastKind::Warning,
+                ToastKind::Warning,
+                ToastKind::Error
+            ]
+        );
+        // A retry that worked is a success; one that did not is an error, so the
+        // user can tell "already done" from "try again".
+        assert_eq!(chatgpt_code_toast(true).0, ToastKind::Success);
+        assert_eq!(chatgpt_code_toast(false).0, ToastKind::Error);
+        assert_eq!(chatgpt_browser_toast(true).0, ToastKind::Success);
+        assert_eq!(chatgpt_browser_toast(false).0, ToastKind::Error);
     }
 }

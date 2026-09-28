@@ -78,6 +78,26 @@ clipboard-copied = Copiado
 clipboard-copy-failed = No se pudo copiar
 
 # ==============================================================================
+# ChatGPT link (app_chatgpt_modal.rs)
+# ==============================================================================
+chatgpt-title = ChatGPT
+chatgpt-assist-done = Navegador abierto y código copiado.
+chatgpt-assist-no-code = Navegador abierto, pero no se pudo copiar el código. Pulsa c para reintentar.
+chatgpt-assist-no-browser = Código copiado, pero no se pudo abrir el navegador. Pulsa o para reintentar.
+chatgpt-assist-nothing = No se pudo abrir el navegador ni copiar el código. Usa c y o para reintentar.
+chatgpt-code-copied = Código copiado.
+chatgpt-code-copy-failed = No se pudo copiar el código.
+chatgpt-browser-opened = Navegador abierto.
+chatgpt-browser-failed = No se pudo abrir el navegador.
+
+# ==============================================================================
+# Historial de la caja de texto (app_input.rs)
+# ==============================================================================
+history-hint-title = Historial
+history-hint-held-up = Suelta ↑ y púlsalo otra vez para recuperar un mensaje anterior. Sustituiría lo que estás escribiendo.
+history-hint-held-down = Suelta ↓ y púlsalo otra vez para avanzar en el historial. Sustituiría el mensaje actual.
+
+# ==============================================================================
 # Session picker
 # ==============================================================================
 session-picker-title = Sesiones

@@ -218,19 +218,15 @@ impl App {
 
     /// Reused toast explaining that a held arrow cannot replace a prompt with history.
     pub(super) fn hint_history_is_held(&mut self, up: bool) {
-        let text = if up {
-            "Suelta ↑ y púlsalo otra vez para recuperar un mensaje anterior. Sustituiría lo que estás escribiendo."
-        } else {
-            "Suelta ↓ y púlsalo otra vez para avanzar en el historial. Sustituiría el mensaje actual."
-        };
+        let (title, text) = history_hint_text(&self.lang.clone(), up);
         if let Some(id) = self.history_hint_toast {
-            if self.toasts.refresh(id, text) {
+            if self.toasts.refresh(id, text.clone()) {
                 return;
             }
         }
         self.history_hint_toast = Some(self.toasts.push(
             crate::tui::toast::ToastKind::Info,
-            "Historial",
+            title,
             text,
         ));
     }
@@ -297,6 +293,22 @@ impl App {
     }
 }
 
+/// Title and body of the held-arrow hint, in the session's language. Pure, so
+/// both languages can be asserted without an `App`: the two lines were Spanish
+/// in the source, and an English user holding ↑ read «Suelta ↑ y púlsalo otra
+/// vez…».
+fn history_hint_text(lang: &unic_langid::LanguageIdentifier, up: bool) -> (String, String) {
+    let key = if up {
+        "history-hint-held-up"
+    } else {
+        "history-hint-held-down"
+    };
+    (
+        crate::tui::i18n::t_simple(lang, "history-hint-title").into_owned(),
+        crate::tui::i18n::t_simple(lang, key).into_owned(),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -355,5 +367,30 @@ mod tests {
         let mut app = App::default();
         assert!(app.arrow_up_is_held(crossterm::event::KeyEventKind::Repeat));
         assert!(app.arrow_down_is_held(crossterm::event::KeyEventKind::Repeat));
+    }
+
+    #[test]
+    fn the_held_arrow_hint_speaks_the_language_of_the_session() {
+        use crate::tui::i18n::{lang_en, lang_es};
+
+        let (title, up) = history_hint_text(&lang_es(), true);
+        assert_eq!(title, "Historial");
+        assert!(up.contains('↑'), "{up}");
+        let (title, down) = history_hint_text(&lang_es(), false);
+        assert_eq!(title, "Historial");
+        assert!(down.contains('↓'), "{down}");
+
+        // The regression: both lines were Spanish in the source, so an English
+        // user was told to release an arrow in Spanish.
+        let (title_en, up_en) = history_hint_text(&lang_en(), true);
+        assert_eq!(title_en, "History");
+        assert!(up_en.contains('↑'), "{up_en}");
+        assert_ne!(up_en, up, "the up hint must not stay Spanish: {up_en}");
+        let (_, down_en) = history_hint_text(&lang_en(), false);
+        assert!(down_en.contains('↓'), "{down_en}");
+        assert_ne!(
+            down_en, down,
+            "the down hint must not stay Spanish: {down_en}"
+        );
     }
 }
