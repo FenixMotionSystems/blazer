@@ -23,6 +23,33 @@ use ratatui::{
 use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
+/// A compaction marker's content, once split into its rung-aware parts.
+/// `App::compaction_marker_content` (app_compaction_helpers.rs) writes this
+/// shape: `"[Compactado:{tag}]\n{collapsed}\n{body}"`. Entries written
+/// before the redesign (design point 5, 2026-09-28) carry the old
+/// `"[Compactado]\n{summary}"` shape instead — `parse_compaction_marker`
+/// returns `None` for those, and callers fall back to the exact old
+/// rendering so pre-existing sessions are unaffected.
+struct CompactionMarkerParts<'a> {
+    /// The collapsed one-liner (already i18n'd, rung-specific — e.g. "Sesión
+    /// compactada · resumen · 182k → 41k tokens").
+    collapsed: &'a str,
+    /// Everything shown only when the marker is expanded: the summary text
+    /// (Auto rung) and/or the before/after report.
+    body: &'a str,
+}
+
+fn parse_compaction_marker(content: &str) -> Option<CompactionMarkerParts<'_>> {
+    if !content.starts_with("[Compactado:") {
+        return None;
+    }
+    let mut lines = content.splitn(3, '\n');
+    let _tag_line = lines.next()?;
+    let collapsed = lines.next()?;
+    let body = lines.next().unwrap_or("");
+    Some(CompactionMarkerParts { collapsed, body })
+}
+
 /// A clickable region expressed as an absolute y_offset from transcript top,
 /// before the final scroll offset is known. Converted to screen Rects after
 /// scroll math in a second pass.
@@ -194,7 +221,7 @@ fn build_message_lines(
         // must render as system markers, never as "You" messages.
         let is_compaction_note = is_user && msg.content.starts_with("[emergency compaction:");
         let is_compaction_marker = matches!(msg.role, MessageRole::System)
-            && msg.content.starts_with("[Compactado]");
+            && msg.content.starts_with("[Compactado");
 
         let timestamp = chrono::DateTime::<chrono::Local>::from(msg.timestamp)
             .format("%H:%M")
@@ -248,10 +275,12 @@ fn build_message_lines(
             ]),
             MessageRole::System if is_compaction_marker => {
                 let is_collapsed = collapsed_compaction.contains(&msg.id);
-                let marker_text = if is_collapsed {
-                    "--- compactado ---"
-                } else {
-                    "--- compactado ▾ ---"
+                let marker_text = match parse_compaction_marker(&msg.content) {
+                    Some(parts) if is_collapsed => parts.collapsed.to_string(),
+                    Some(parts) => format!("{} ▾", parts.collapsed),
+                    // Legacy entries (no rung tag): keep the exact old text.
+                    None if is_collapsed => "--- compactado ---".to_string(),
+                    None => "--- compactado ▾ ---".to_string(),
                 };
                 pending_clickables.push(PendingClickable {
                     y_offset: base_y + current_y,
@@ -655,6 +684,22 @@ fn build_message_lines(
         // Compaction markers: only render body when expanded (not collapsed).
         let rendered_body = if is_compaction_marker && collapsed_compaction.contains(&msg.id) {
             Vec::new()
+        } else if is_compaction_marker {
+            // Expanded: show only the detail (summary/report), never the
+            // machine-readable tag line. Legacy entries (no tag) fall back
+            // to the full content, unchanged from before.
+            let body_text: &str = match parse_compaction_marker(&msg.content) {
+                Some(parts) => parts.body,
+                None => &msg.content,
+            };
+            render_markdown_prefixed(
+                body_text,
+                inner.width as usize,
+                "",
+                Style::default(),
+                Style::default().fg(theme.fg_dim),
+                theme,
+            )
         } else if is_compaction_note {
             render_markdown_prefixed(
                 &msg.content,
@@ -2465,6 +2510,122 @@ mod scroll_bottom_tests {
             screen.contains("emergency compaction"),
             "the compaction note text must still be visible"
         );
+    }
+
+    /// Point 3 of the compaction redesign: the collapsed marker names the
+    /// rung and the before/after tokens, and expanding it shows the report's
+    /// "what was dropped" detail. All three rungs must render — a Micro or
+    /// Emergency rung never sends a live `Compacted` event, so this is the
+    /// on-reload path (`App::compaction_marker_content`).
+    #[test]
+    fn compaction_marker_renders_the_rung_and_report_detail_when_expanded() {
+        let report = blazer_core::CompactionReport {
+            rung: blazer_core::CompactionLevel::Micro,
+            trigger: blazer_core::CompactionTrigger::Threshold,
+            messages_before: 80,
+            messages_after: 30,
+            tokens_before: 182_000,
+            tokens_after: 41_000,
+            dropped: "3 resultados de herramientas podados (12000 caracteres)".to_string(),
+            error: None,
+        };
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        let lang = app.lang.clone();
+        if let Some(s) = app.active_session_mut() {
+            s.messages.push(ChatMessage {
+                id: "compact-part-1".into(),
+                role: MessageRole::System,
+                content: crate::tui::App::compaction_marker_content(&lang, "", Some(&report)),
+                thinking: None,
+                tools: vec![],
+                attachments: vec![],
+                timestamp: chrono::Utc::now(),
+                kind: None,
+            });
+        }
+        let theme = Theme::default();
+        let backend = TestBackend::new(100, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| render_chat_area(f, f.area(), &mut app, &theme))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(
+            screen.contains("poda"),
+            "collapsed marker must name the Micro rung: {screen}"
+        );
+        assert!(
+            screen.contains("podados"),
+            "expanded (default) marker must show the report's dropped detail: {screen}"
+        );
+        assert!(
+            !screen.contains("[Compactado:"),
+            "the machine-readable tag line must never be shown to the user: {screen}"
+        );
+
+        // Collapse it — the report detail must disappear, the rung label stays.
+        if let Some(s) = app.active_session_mut() {
+            s.collapsed_compaction.insert("compact-part-1".to_string());
+        }
+        terminal
+            .draw(|f| render_chat_area(f, f.area(), &mut app, &theme))
+            .unwrap();
+        let collapsed_screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(
+            collapsed_screen.contains("poda"),
+            "collapsed header must still name the rung: {collapsed_screen}"
+        );
+        assert!(
+            !collapsed_screen.contains("podados"),
+            "collapsed marker must hide the expanded detail: {collapsed_screen}"
+        );
+    }
+
+    /// Legacy `SessionEntry::Compaction` rows (no `rung`/`report`) must keep
+    /// rendering with the exact old fixed marker text.
+    #[test]
+    fn legacy_compaction_marker_without_a_report_still_renders() {
+        let mut app = App::default();
+        if let Some(s) = app.active_session_mut() {
+            s.messages.push(ChatMessage {
+                id: "compact-part-1".into(),
+                role: MessageRole::System,
+                content: "[Compactado]\nresumen antiguo".into(),
+                thinking: None,
+                tools: vec![],
+                attachments: vec![],
+                timestamp: chrono::Utc::now(),
+                kind: None,
+            });
+        }
+        let theme = Theme::default();
+        let backend = TestBackend::new(100, 12);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| render_chat_area(f, f.area(), &mut app, &theme))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(screen.contains("compactado"), "screen: {screen}");
+        assert!(screen.contains("resumen antiguo"), "screen: {screen}");
     }
 }
 

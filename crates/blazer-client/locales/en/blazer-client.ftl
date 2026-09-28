@@ -362,20 +362,17 @@ user-input-hint = ↑↓ options · Enter respond · 1..9 · Esc cancel
 # Compaction
 # ==============================================================================
 compact-busy = Cannot compact while a response is in progress.
-compact-no-history = Not enough history to compact.
-compact-no-accumulated = Not enough accumulated conversation to compact yet.
-compact-invalid-response = Compaction response was invalid: { $error }
-compact-previous-session = previous session
-compact-divider = ----------- context compacted -----------
-compact-auto-summary = Auto-compaction triggered ({ $current }/{ $max } tokens, threshold { $threshold }).\nSource session: { $source }\n\n{ $summary }
 compact-manual-summary = Manual compaction complete.\nSource session: { $source }\n\n{ $summary }
-compact-micro-no-history = Not enough history to micro-compact.
-compact-micro-done-sysmsg = Micro-compaction complete (no LLM call).
-compact-micro-done = Micro-compaction complete.
-compact-emergency-no-history = Not enough history for emergency compaction.
-compact-emergency-done-sysmsg = Emergency compaction complete (old messages dropped, full history on disk).
-compact-emergency-done = Emergency compaction complete.
 compact-session-title = Blazer Session { $time }
+# Collapsed one-liner shown on the "--- compacted ---" marker, one per rung.
+compact-marker-auto = Session compacted · summary · { $before } → { $after } tokens
+compact-marker-micro = Session compacted · tool pruning · { $before } → { $after } tokens
+compact-marker-emergency = Session compacted · emergency · { $before } → { $after } tokens
+# Expanded detail shown when the marker is unfolded.
+compact-marker-report = Messages: { $messages_before } → { $messages_after } · Tokens: { $tokens_before } → { $tokens_after }\n{ $dropped }
+compact-marker-error = Failed: { $error }
+# Status-bar animation while a compaction is in flight (design point 7).
+compacting-label = compacting
 
 # ==============================================================================
 # Empty stream diagnostics

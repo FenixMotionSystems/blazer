@@ -722,8 +722,14 @@ impl App {
                 turn_input_tokens,
                 turn_output_tokens,
                 finish_reason,
+                compaction_trigger_tokens,
                 ..
             } => {
+                // Same source as the core's own decision — never recomputed
+                // locally (compaction redesign point 3, 2026-09-28).
+                if is_active {
+                    self.compaction_trigger_tokens = Some(compaction_trigger_tokens);
+                }
                 // Every session keeps its OWN real counts, viewed or not. The
                 // App-global twins below are reset on each session switch, so
                 // storing only those threw a member's numbers away the instant
@@ -959,17 +965,31 @@ impl App {
                 new_session_id: _,
                 part,
                 summary,
+                tokens_after,
+                report,
                 ..
             } => {
-                self.last_input_tokens = 0;
+                // The header must reflect the POST-compaction size, not a
+                // stale pre-compaction number and not a misleading zero: a
+                // compaction that just ran always knows exactly how many
+                // tokens the model-facing history now holds
+                // (`tokens_after`), so that is what the header shows until
+                // the next real LLM turn produces a fresh real count
+                // (compaction redesign point 5, 2026-09-28).
+                self.last_input_tokens = tokens_after as u64;
                 self.last_output_tokens = 0;
-                self.last_response_tokens_used = 0;
+                self.last_response_tokens_used = tokens_after;
+                let marker_content =
+                    Self::compaction_marker_content(&self.lang, &summary, report.as_ref());
                 if let Some(s) = self.active_session_mut() {
                     s.compacting_since = None;
+                    // Exactly one marker entry appended — never a clear,
+                    // truncate or replace of `s.messages` (point 2): the
+                    // user's visible chat must survive compaction untouched.
                     s.messages.push(ChatMessage {
                         id: format!("compact-part-{part}"),
                         role: MessageRole::System,
-                        content: format!("[Compactado]\n{}", summary),
+                        content: marker_content,
                         thinking: None,
                         tools: vec![],
                         attachments: vec![],
@@ -1630,5 +1650,152 @@ mod compaction_same_session_tests {
             before_len + 1,
             "marker added to the same session"
         );
+    }
+
+    // Point 5 of the compaction redesign (2026-09-28): the header must
+    // reflect `tokens_after` from the report the `Compacted` event carries,
+    // never a stale pre-compaction count. Replaces the old
+    // `emergency_compact_resets_stale_token_counters` test, which pinned the
+    // client-side emergency-compaction function this task removes.
+    #[test]
+    fn compacted_report_replaces_stale_token_counters_with_tokens_after() {
+        let mut app = App::default();
+        app.last_input_tokens = 121_000;
+        app.last_output_tokens = 4_000;
+        app.last_response_tokens_used = 125_000;
+        let session_id = app.active_session_id.clone().unwrap();
+
+        app.handle_session_agent_message(
+            &session_id,
+            AgentMessage::Compacted {
+                messages_compacted: 40,
+                tokens_before: 121_000,
+                tokens_after: 18_500,
+                part: 1,
+                new_session_id: session_id.clone(),
+                summary: "resumen".to_string(),
+                report: None,
+            },
+        );
+
+        assert_eq!(
+            app.last_input_tokens, 18_500,
+            "header must show the post-compaction size, not zero and not the stale pre-compaction count"
+        );
+        assert_eq!(app.last_output_tokens, 0);
+        assert_eq!(app.last_response_tokens_used, 18_500);
+    }
+
+    // Point 2: compaction must never clear, truncate or replace the visible
+    // chat — only append exactly one marker.
+    #[test]
+    fn compacted_never_clears_or_replaces_existing_messages() {
+        let mut app = App::default();
+        let session_id = app.active_session_id.clone().unwrap();
+        if let Some(s) = app.active_session_mut() {
+            s.messages.push(ChatMessage::new_user("hola".to_string()));
+            s.messages.push(ChatMessage::new_user("adios".to_string()));
+        }
+        let before = app.active_session().unwrap().messages.clone();
+
+        app.handle_session_agent_message(
+            &session_id,
+            AgentMessage::Compacted {
+                messages_compacted: 2,
+                tokens_before: 900,
+                tokens_after: 100,
+                part: 1,
+                new_session_id: session_id.clone(),
+                summary: "resumen".into(),
+                report: None,
+            },
+        );
+
+        let after = &app.active_session().unwrap().messages;
+        assert_eq!(after.len(), before.len() + 1, "exactly one marker appended");
+        for (a, b) in before.iter().zip(after.iter()) {
+            assert_eq!(
+                a.id, b.id,
+                "no pre-existing message may be reordered or replaced"
+            );
+        }
+    }
+
+    // Point 3: the collapsed marker must name the rung that ran and the
+    // before/after token counts, for all three rungs, i18n'd.
+    #[test]
+    fn compacted_marker_names_the_rung_for_all_three_levels() {
+        let cases = [
+            (blazer_core::CompactionLevel::Auto, "resumen"),
+            (blazer_core::CompactionLevel::Micro, "poda"),
+            (blazer_core::CompactionLevel::Emergency, "emergencia"),
+        ];
+        for (rung, expect_fragment) in cases {
+            let mut app = App::default();
+            app.lang = crate::tui::i18n::lang_es();
+            let session_id = app.active_session_id.clone().unwrap();
+            let report = blazer_core::CompactionReport {
+                rung,
+                trigger: blazer_core::CompactionTrigger::Threshold,
+                messages_before: 40,
+                messages_after: 10,
+                tokens_before: 180_000,
+                tokens_after: 40_000,
+                dropped: "detalle de lo descartado".to_string(),
+                error: None,
+            };
+            app.handle_session_agent_message(
+                &session_id,
+                AgentMessage::Compacted {
+                    messages_compacted: 30,
+                    tokens_before: 180_000,
+                    tokens_after: 40_000,
+                    part: 1,
+                    new_session_id: session_id.clone(),
+                    summary: "resumen del contenido".into(),
+                    report: Some(report),
+                },
+            );
+            let marker = app.active_session().unwrap().messages.last().unwrap();
+            assert!(
+                marker.content.contains(expect_fragment),
+                "rung {:?}: collapsed marker must name the rung, got {:?}",
+                rung,
+                marker.content
+            );
+            assert!(
+                marker.content.contains("180"),
+                "rung {:?}: must show the before-token count, got {:?}",
+                rung,
+                marker.content
+            );
+            assert!(
+                marker.content.contains("detalle de lo descartado"),
+                "rung {:?}: expanded body must show what the report says was dropped, got {:?}",
+                rung,
+                marker.content
+            );
+        }
+    }
+
+    // Legacy entries (no report) must keep rendering exactly as before.
+    #[test]
+    fn compacted_without_a_report_keeps_the_legacy_marker_shape() {
+        let mut app = App::default();
+        let session_id = app.active_session_id.clone().unwrap();
+        app.handle_session_agent_message(
+            &session_id,
+            AgentMessage::Compacted {
+                messages_compacted: 5,
+                tokens_before: 1000,
+                tokens_after: 200,
+                part: 1,
+                new_session_id: session_id.clone(),
+                summary: "session summary".to_string(),
+                report: None,
+            },
+        );
+        let marker = app.active_session().unwrap().messages.last().unwrap();
+        assert_eq!(marker.content, "[Compactado]\nsession summary");
     }
 }

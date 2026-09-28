@@ -439,6 +439,22 @@ fn chip_spans(text: &str, theme: &Theme) -> Vec<Span<'static>> {
 }
 
 fn status_summary(app: &App, theme: &Theme) -> (&'static str, String, ratatui::style::Color) {
+    // Point 7 of the compaction redesign (2026-09-28): pure rendering, never
+    // blocking. `compacting_since` is set/cleared by the `Compacting`/
+    // `Compacted` events that already flow through the normal AgentMessage
+    // channel (session_handler.rs), off the main event loop — this only
+    // reads a timestamp already sitting on the session.
+    if let Some(since) = app.active_session().and_then(|s| s.compacting_since) {
+        let elapsed = since.elapsed().as_secs();
+        let tick = app.anim_frame();
+        let label = tr!(app, "compacting-label").to_string();
+        return (
+            "",
+            crate::tui::render::activity::activity_line(&label, tick, elapsed),
+            theme.accent,
+        );
+    }
+
     if app
         .active_session()
         .map_or(false, |s| !s.pending_approvals.is_empty())
@@ -709,5 +725,46 @@ mod status_chip_tests {
         let help = chip_spans("/help", &theme);
         assert_eq!(help[0].content, "/help");
         assert_eq!(help[0].style.fg, Some(theme.fg_dim));
+    }
+}
+
+#[cfg(test)]
+mod compacting_status_tests {
+    use super::{status_summary, App};
+    use crate::tui::theme::Theme;
+
+    // Point 7 of the compaction redesign: the status bar must show the
+    // "compactando…" activity line for as long as `compacting_since` is
+    // set — this is what makes `activity_line` (previously built but never
+    // called from real rendering) actually reach the screen.
+    #[test]
+    fn compacting_since_drives_the_status_bar_activity_line() {
+        let mut app = App::default();
+        app.lang = crate::tui::i18n::lang_es();
+        if let Some(s) = app.active_session_mut() {
+            s.compacting_since =
+                Some(std::time::Instant::now() - std::time::Duration::from_secs(2));
+        }
+        let theme = Theme::default();
+        let (_, text, _) = status_summary(&app, &theme);
+        assert!(
+            text.contains("compactando"),
+            "status text must show the compacting label: {text:?}"
+        );
+        assert!(
+            text.contains("2s") || text.contains("3s"),
+            "status text must show elapsed seconds: {text:?}"
+        );
+    }
+
+    #[test]
+    fn no_compaction_in_flight_does_not_show_the_activity_line() {
+        let app = App::default();
+        let theme = Theme::default();
+        let (_, text, _) = status_summary(&app, &theme);
+        assert!(
+            !text.contains("compactando"),
+            "must not show the compacting line when nothing is compacting: {text:?}"
+        );
     }
 }

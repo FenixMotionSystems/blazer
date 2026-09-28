@@ -247,6 +247,13 @@ impl App {
             return true;
         }
         if let Some(s) = self.active_session() {
+            // Compacting spinner (point 7 of the compaction redesign,
+            // 2026-09-28): keep the ~25fps redraw ticking for as long as
+            // `compacting_since` is set, same as every other in-progress
+            // indicator below.
+            if s.compacting_since.is_some() {
+                return true;
+            }
             // Streaming label shimmer.
             if s.streaming_response.is_some() {
                 return true;

@@ -91,11 +91,9 @@ use blazer_common::{
 use blazer_common::{expand_env_placeholders, load_dotenv_for_path};
 use blazer_core::lsp::hook::LspDiagnosticsHook;
 use blazer_core::{
-    build_away_summary, estimate_conversation_tokens, now_ts, parse_compaction_output,
-    AgentBuilder, AgentMessage, CommandPriority, CommandQueue, HostMessage, McpToolEntry,
-    PermissionMode, QueuedCommand, SessionEntry, SessionIndexEntry, SessionStore,
-    WorkspaceChangeHook, AWAY_SUMMARY_PREFIX, COMPACTION_PROMPT, COMPACTION_RESPONSE_MAX_TOKENS,
-    DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
+    build_away_summary, now_ts, AgentBuilder, AgentMessage, CommandPriority, CommandQueue,
+    HostMessage, McpToolEntry, PermissionMode, QueuedCommand, SessionEntry, SessionIndexEntry,
+    SessionStore, WorkspaceChangeHook, AWAY_SUMMARY_PREFIX,
 };
 use clipboard::{clipboard_has_image, try_copy_to_clipboard, try_paste_from_clipboard};
 use config_paths::{find_client_config_path, find_server_config_path};
@@ -408,6 +406,14 @@ pub struct App {
     // Real token counts from the last LLM call (from API usage field).
     last_input_tokens: u64,
     last_output_tokens: u64,
+    // The token count at which the core Agent will trigger the next auto
+    // compaction — `CompactionConfig::trigger_threshold()`, reported
+    // verbatim by `ResponseComplete`. The TUI never recomputes this itself
+    // (compaction redesign point 3, 2026-09-28): both the header and the
+    // core's own decision must read the exact same number, or a TUI-side
+    // recomputation using a slightly different formula could show a figure
+    // that disagrees with when compaction actually fires.
+    compaction_trigger_tokens: Option<usize>,
 
     // Cached backend state while running in server mode
     server_backend_state: Option<ServerBackendStateView>,
@@ -633,6 +639,7 @@ impl Default for App {
             last_response_tokens_used: 0,
             last_input_tokens: 0,
             last_output_tokens: 0,
+            compaction_trigger_tokens: None,
             server_backend_state: None,
             sync_folders: Vec::new(),
             memory_entries: Vec::new(),
@@ -1267,9 +1274,13 @@ impl App {
             return;
         }
 
-        if !internal_mailbox_turn {
-            self.run_pre_submit_compaction_ladder(&user_input).await;
-        }
+        // Compaction is no longer decided here. The core `Agent` (in both
+        // direct and server mode) checks at turn start inside
+        // `run_loop_from_history` with the real provider usage, so a
+        // pre-submit ladder running on the main event loop — blocking
+        // redraw and Ctrl+C for the length of an LLM round trip — is no
+        // longer needed and would duplicate a decision the core already
+        // owns exclusively (compaction redesign, 2026-09-28, point 1).
 
         // Push user message, including any image attachments for display
         if !internal_mailbox_turn {

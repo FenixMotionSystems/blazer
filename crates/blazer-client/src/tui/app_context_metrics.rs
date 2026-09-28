@@ -4,8 +4,8 @@ use super::text_utils::compact_token_count;
 use blazer_common::build_system_prompt_with_workspace;
 use blazer_common::llm::load_direct_provider_catalog;
 use blazer_core::{
-    build_tool_definitions, compute_context_window_metrics, estimate_context_window_tokens,
-    prompt_tools_from_host_manifest, Agent, PermissionMode, DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
+    build_tool_definitions, compute_context_window_metrics, prompt_tools_from_host_manifest,
+    Agent, PermissionMode, DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
 };
 
 /// Rendering floor used only while the active model's context is undeclared; the
@@ -139,14 +139,24 @@ impl App {
         if input_tokens > 0 {
             let pct = ((input_tokens as f64 / max_ctx as f64) * 100.0).round() as usize;
             let pct = pct.min(999);
+            // The trigger figure is never recomputed here — it is exactly
+            // what the core reported on the last `ResponseComplete`
+            // (`CompactionConfig::trigger_threshold()`), so the header and
+            // the core's own compaction decision can never disagree
+            // (compaction redesign point 3, 2026-09-28).
+            let trigger_suffix = self
+                .compaction_trigger_tokens
+                .map(|t| format!(" · compacta a {}", compact_token_count(t as u64)))
+                .unwrap_or_default();
             return (
                 format!(
-                    "{}/{} · {}% · in {} out {}",
+                    "{}/{} · {}% · in {} out {}{}",
                     compact_token_count(input_tokens),
                     compact_token_count(max_ctx as u64),
                     pct,
                     compact_token_count(input_tokens),
                     compact_token_count(output_tokens),
+                    trigger_suffix,
                 ),
                 pct,
             );
@@ -508,15 +518,6 @@ impl App {
         None
     }
 
-    pub(super) fn estimated_context_tokens(&self, next_user_input: Option<&str>) -> usize {
-        let system_prompt = self.current_system_prompt_for_metrics();
-        estimate_context_window_tokens(
-            &self.session_entries_for_current_context(),
-            next_user_input,
-            system_prompt.as_deref(),
-        )
-    }
-
     pub(super) fn current_system_prompt_for_metrics(&self) -> Option<String> {
         // Return cached prompt if connection mode and session mode haven't changed.
         // Snapshot-backed: this feeds the header's token ESTIMATE, which must
@@ -742,6 +743,45 @@ mod context_resolution_tests {
         assert_eq!(
             super::App::catalog_model_context_tokens("kimi-for-coding", Some("k3")),
             Some(1_048_576)
+        );
+    }
+}
+
+#[cfg(test)]
+mod compaction_trigger_header_tests {
+    use super::App;
+
+    // Point 3 of the compaction redesign (2026-09-28): the header's
+    // "compacta a X" figure must be exactly what the core reported, never a
+    // value the TUI computed itself.
+    #[test]
+    fn header_shows_the_cores_own_trigger_figure_when_known() {
+        let mut app = App::default();
+        app.last_input_tokens = 100_000;
+        app.last_output_tokens = 2_000;
+        app.compaction_trigger_tokens = Some(184_000);
+
+        let (text, _pct) = app.compute_context_usage_text_inner(0);
+
+        assert!(
+            text.contains("compacta a 184.0k") || text.contains("compacta a 184k"),
+            "header must show the core-reported trigger figure verbatim: {text:?}"
+        );
+    }
+
+    #[test]
+    fn header_omits_the_trigger_figure_when_not_yet_known() {
+        let mut app = App::default();
+        app.last_input_tokens = 100_000;
+        app.last_output_tokens = 2_000;
+        // No ResponseComplete has arrived yet in this session.
+        app.compaction_trigger_tokens = None;
+
+        let (text, _pct) = app.compute_context_usage_text_inner(0);
+
+        assert!(
+            !text.contains("compacta a"),
+            "must not show a figure the core has never actually reported: {text:?}"
         );
     }
 }

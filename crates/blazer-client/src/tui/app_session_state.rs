@@ -948,7 +948,10 @@ impl App {
     /// Only produces User, Assistant, ToolCall and Compaction entries as chat
     /// messages; structural entries (SessionStart, SessionMeta, CompactionLink,
     /// Attachment, Artifact) are skipped or aggregated.
-    pub(super) fn session_entries_to_chat_messages(entries: &[SessionEntry]) -> Vec<ChatMessage> {
+    pub(super) fn session_entries_to_chat_messages(
+        entries: &[SessionEntry],
+        lang: &unic_langid::LanguageIdentifier,
+    ) -> Vec<ChatMessage> {
         use blazer_common::ChatAttachment;
 
         let mut messages: Vec<ChatMessage> = Vec::new();
@@ -1080,14 +1083,20 @@ impl App {
                         });
                     }
                 }
-                SessionEntry::Compaction { summary, ts, .. } => {
+                SessionEntry::Compaction {
+                    summary, ts, report, ..
+                } => {
                     let timestamp = chrono::DateTime::parse_from_rfc3339(&ts)
                         .map(|dt| dt.with_timezone(&chrono::Utc))
                         .unwrap_or_else(|_| chrono::Utc::now());
                     messages.push(ChatMessage {
                         id: uuid::Uuid::new_v4().to_string(),
                         role: MessageRole::System,
-                        content: format!("[Compactado]\n{}", summary),
+                        content: Self::compaction_marker_content(
+                            lang,
+                            summary,
+                            report.as_ref(),
+                        ),
                         thinking: None,
                         tools: vec![],
                         attachments: vec![],
@@ -1581,7 +1590,8 @@ mod rebuilt_transcript_tests {
             kind: None,
         }];
 
-        let messages = App::session_entries_to_chat_messages(&entries);
+        let messages =
+            App::session_entries_to_chat_messages(&entries, &crate::tui::i18n::lang_es());
 
         assert_eq!(messages.len(), 1);
         assert!(

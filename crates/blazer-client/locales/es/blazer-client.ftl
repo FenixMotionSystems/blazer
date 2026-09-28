@@ -362,20 +362,17 @@ user-input-hint = ↑↓ opciones · Enter responder · 1..9 · Esc cancelar
 # Compaction
 # ==============================================================================
 compact-busy = No se puede compactar mientras hay una respuesta en curso.
-compact-no-history = No hay historial suficiente para compactar.
-compact-no-accumulated = No hay suficiente conversación acumulada para compactar todavía.
-compact-invalid-response = La respuesta de compactación no fue válida: { $error }
-compact-previous-session = sesión anterior
-compact-divider = ----------- contexto compactado -----------
-compact-auto-summary = Auto-compactación activada ({ $current }/{ $max } tokens, umbral { $threshold }).\nSesión origen: { $source }\n\n{ $summary }
 compact-manual-summary = Compactación manual completada.\nSesión origen: { $source }\n\n{ $summary }
-compact-micro-no-history = No hay historial suficiente para micro-compactar.
-compact-micro-done-sysmsg = Micro-compactación completada (sin llamada LLM).
-compact-micro-done = Micro-compactación completada.
-compact-emergency-no-history = No hay historial suficiente para compactación de emergencia.
-compact-emergency-done-sysmsg = Compactación de emergencia completada (mensajes antiguos descartados, historial completo en disco).
-compact-emergency-done = Compactación de emergencia completada.
 compact-session-title = Blazer Session { $time }
+# Collapsed one-liner shown on the "--- compactado ---" marker, one per rung.
+compact-marker-auto = Sesión compactada · resumen · { $before } → { $after } tokens
+compact-marker-micro = Sesión compactada · poda de herramientas · { $before } → { $after } tokens
+compact-marker-emergency = Sesión compactada · emergencia · { $before } → { $after } tokens
+# Expanded detail shown when the marker is unfolded.
+compact-marker-report = Mensajes: { $messages_before } → { $messages_after } · Tokens: { $tokens_before } → { $tokens_after }\n{ $dropped }
+compact-marker-error = Fallo: { $error }
+# Status-bar animation while a compaction is in flight (design point 7).
+compacting-label = compactando
 
 # ==============================================================================
 # Empty stream diagnostics
