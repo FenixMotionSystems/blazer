@@ -570,6 +570,7 @@ async fn a_non_reasoning_request_does_not_ask_for_the_items() {
 async fn reasoning_items_from_the_stream_are_captured_verbatim() {
     const ITEM_SSE: &str = concat!(
         "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"encrypted_content\":\"gAAAAABm-opaque-\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"checking\"}]}}\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
         "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n",
     );
     let (base, _server) = spawn_sse_server(ITEM_SSE).await;
@@ -606,6 +607,7 @@ async fn the_encrypted_blob_is_taken_from_done_not_from_added() {
     const ITEM_SSE: &str = concat!(
         "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"status\":\"in_progress\",\"summary\":[]}}\n\n",
         "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"status\":\"completed\",\"summary\":[],\"encrypted_content\":\"gAAAAABm-real-blob-\"}}\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
         "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n",
     );
     let (base, _server) = spawn_sse_server(ITEM_SSE).await;
@@ -639,6 +641,7 @@ async fn a_reasoning_item_that_never_completes_still_replays_what_arrived() {
     // recognises by id is more use than a gap.
     const ITEM_SSE: &str = concat!(
         "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_9\",\"summary\":[]}}\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
         "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n",
     );
     let (base, _server) = spawn_sse_server(ITEM_SSE).await;
@@ -951,6 +954,7 @@ async fn two_distinct_reasoning_items_are_both_kept() {
     const ITEM_SSE: &str = concat!(
         "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_a\",\"encrypted_content\":\"aaa\"}}\n\n",
         "data: {\"type\":\"response.output_item.done\",\"output_index\":2,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_b\",\"encrypted_content\":\"bbb\"}}\n\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
         "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n",
     );
     let (base, _server) = spawn_sse_server(ITEM_SSE).await;
@@ -1096,4 +1100,138 @@ fn tool_calls_are_recovered_from_the_terminal_event_too() {
     assert_eq!(call.id, "call_1");
     assert_eq!(call.name, "read_file");
     assert_eq!(call.arguments, "{\"path\":\"a.md\"}");
+}
+
+// ── Stream limits and empty-stream diagnosis ────────────────────────────────
+//
+// Same contract as the chat clients: a stalled provider ends the turn with the
+// limit that tripped, and a stream with no answer says why.
+
+mod stream_limits {
+    use super::*;
+    use crate::stream_guard::test_server::{spawn, Step};
+    use crate::stream_guard::StreamLimits;
+    use std::time::Duration;
+
+    fn client(base_url: String) -> OpenAiResponsesClient {
+        OpenAiResponsesClient::new(ProviderConfig {
+            stream_limits: StreamLimits {
+                first_byte: Duration::from_millis(250),
+                silence: Duration::from_millis(250),
+            },
+            ..config(&base_url)
+        })
+    }
+
+    async fn run(url: String) -> Vec<StreamEvent> {
+        let mut rx = client(url).stream_completion(chat_input(), CancellationToken::new());
+        let mut events = Vec::new();
+        loop {
+            let event = match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+                Ok(Some(event)) => event,
+                Ok(None) => break,
+                Err(_) => panic!("the stream hung; got {events:?}"),
+            };
+            let terminal = matches!(event, StreamEvent::Done { .. } | StreamEvent::Error { .. });
+            events.push(event);
+            if terminal {
+                break;
+            }
+        }
+        events
+    }
+
+    fn error_of(events: &[StreamEvent]) -> String {
+        match events.last() {
+            Some(StreamEvent::Error { message }) => message.clone(),
+            other => panic!("expected a terminal Error, got {other:?} in {events:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn no_response_at_all_trips_the_first_byte_limit() {
+        let events = run(spawn(vec![Step::Hang]).await).await;
+        assert!(error_of(&events).contains("first-byte"));
+        let events = run(spawn(vec![Step::Head, Step::Hang]).await).await;
+        assert!(error_of(&events).contains("first-byte"));
+    }
+
+    #[tokio::test]
+    async fn a_stall_mid_stream_trips_the_silence_limit() {
+        let url = spawn(vec![
+            Step::Head,
+            Step::Write("data: {\"type\":\"response.output_text.delta\",\"delta\":\"par\"}\n\n"),
+            Step::Hang,
+        ])
+        .await;
+        let events = run(url).await;
+        assert!(
+            events.iter().any(|e| matches!(e, StreamEvent::Token { content } if content == "par")),
+            "{events:?}"
+        );
+        assert!(error_of(&events).contains("silent"));
+    }
+
+    #[tokio::test]
+    async fn reasoning_deltas_count_as_activity() {
+        let url = spawn(vec![
+            Step::Head,
+            Step::Sleep(Duration::from_millis(150)),
+            Step::Write("data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"a\"}\n\n"),
+            Step::Sleep(Duration::from_millis(150)),
+            Step::Write(": keep-alive\n\n"),
+            Step::Sleep(Duration::from_millis(150)),
+            Step::Write("data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n"),
+            Step::Write("data: {\"type\":\"response.completed\",\"response\":{}}\n\n"),
+        ])
+        .await;
+        let events = run(url).await;
+        assert!(matches!(events.last(), Some(StreamEvent::Done { .. })), "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn reasoning_only_is_reported() {
+        let url = spawn(vec![
+            Step::Head,
+            Step::Write("data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"seven c\"}\n\n"),
+            Step::Write("data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}\n\n"),
+        ])
+        .await;
+        let message = error_of(&run(url).await);
+        assert!(message.contains("only produced reasoning"), "{message}");
+        assert!(message.contains("7 characters"), "{message}");
+        assert!(message.contains("max_output_tokens"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn hidden_reasoning_only_is_reported_as_hidden() {
+        let url = spawn(vec![
+            Step::Head,
+            Step::Write("data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"id\":\"r1\",\"summary\":[],\"encrypted_content\":\"zz\"}}\n\n"),
+            Step::Write("data: {\"type\":\"response.completed\",\"response\":{}}\n\n"),
+        ])
+        .await;
+        let message = error_of(&run(url).await);
+        assert!(message.contains("only produced reasoning") && message.contains("hidden"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn an_error_object_inside_a_200_is_surfaced_in_every_shape() {
+        for frame in [
+            "data: {\"type\":\"error\",\"error\":{\"message\":\"boom\",\"type\":\"server_error\"}}\n\n",
+            "data: {\"error\":{\"message\":\"boom\"}}\n\n",
+            "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"boom\"}}}\n\n",
+        ] {
+            let url = spawn(vec![Step::Head, Step::Write(frame), Step::Close]).await;
+            let message = error_of(&run(url).await);
+            assert!(message.contains("boom"), "{frame}: {message}");
+            assert!(message.contains("error inside the stream"), "{frame}: {message}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_closes_with_nothing_says_so() {
+        let message = error_of(&run(spawn(vec![Step::Head, Step::Close]).await).await);
+        assert!(message.contains("closed with nothing"), "{message}");
+    }
 }

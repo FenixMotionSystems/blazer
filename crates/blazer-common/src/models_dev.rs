@@ -298,6 +298,8 @@ pub fn map_models_dev(api_json: &str) -> Result<Vec<DirectProviderCatalogEntry>>
             api_key: None,
             provider: Some(provider_kind),
             source: Some("cloud".to_string()),
+            first_byte_timeout_secs: None,
+            silence_timeout_secs: None,
             context_size,
             model_names,
             model_context_sizes,

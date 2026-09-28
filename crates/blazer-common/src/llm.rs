@@ -571,6 +571,10 @@ pub struct ProviderConfig {
     /// `ChatInput::extra_body`, AFTER it — the request-level passthrough wins
     /// over the provider-level one, and both lose to managed keys.
     pub extra_body: Option<serde_json::Value>,
+    /// First-byte and silence deadlines for this provider's streams, already
+    /// resolved from its `source` and any per-provider override (see
+    /// `stream_guard`). The default is the generous local one.
+    pub stream_limits: crate::stream_guard::StreamLimits,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -603,6 +607,14 @@ pub struct DirectProviderCatalogEntry {
     pub provider: Option<String>,
     #[serde(default)]
     pub source: Option<String>,
+    /// Seconds to wait for the first byte of a stream before giving up. `None`
+    /// takes the default for the provider's `source` (see `stream_guard`).
+    #[serde(default)]
+    pub first_byte_timeout_secs: Option<u64>,
+    /// Longest silence, in seconds, allowed between two chunks of a stream that
+    /// has started. `None` takes the default for the provider's `source`.
+    #[serde(default)]
+    pub silence_timeout_secs: Option<u64>,
     /// Models the user explicitly deleted from this provider. `refresh_models`
     /// re-fetches `/v1/models` and merges the live list back in, so without
     /// this suppression set every deleted model reappeared on the next
@@ -967,8 +979,18 @@ pub fn provider_config_for_entry(
             .as_deref()
             .and_then(|name| entry.model_tool_modes.get(name).copied()),
         model_name: model,
+        stream_limits: stream_limits_for_entry(entry),
         ..ProviderConfig::default()
     }
+}
+
+/// The stream deadlines of a configured provider: the default for its `source`
+/// (or for its address when it declared none), with its own overrides on top.
+pub fn stream_limits_for_entry(
+    entry: &DirectProviderCatalogEntry,
+) -> crate::stream_guard::StreamLimits {
+    crate::stream_guard::StreamLimits::for_endpoint(entry.source.as_deref(), &entry.base_url)
+        .with_overrides(entry.first_byte_timeout_secs, entry.silence_timeout_secs)
 }
 
 /// Every configured direct provider, as configs a child agent could be built
@@ -1036,6 +1058,8 @@ fn seed_direct_provider_catalog() -> Vec<DirectProviderCatalogEntry> {
             api_key: None,
             provider: Some("openai_compat".to_string()),
             source: None,
+            first_byte_timeout_secs: None,
+            silence_timeout_secs: None,
             context_size: preset.context_size,
             model_names: Default::default(),
             model_context_sizes: BTreeMap::new(),
@@ -1526,6 +1550,7 @@ impl Default for ProviderConfig {
             preserve_reasoning: true,
             extra_headers: Vec::new(),
             extra_body: None,
+            stream_limits: crate::stream_guard::StreamLimits::default(),
         }
     }
 }
@@ -1768,6 +1793,9 @@ pub fn server_relay_provider_config(
         // they reach the relay.
         vision_supported: true,
         reasoning_effort: None,
+        // The relay enforces the real provider's limits and says which one
+        // tripped; this client only bounds a relay that is itself dead.
+        stream_limits: crate::stream_guard::StreamLimits::BEHIND_RELAY,
         ..ProviderConfig::default()
     })
 }
@@ -2638,6 +2666,7 @@ impl LlmProvider for OpenAiCompatClient {
         // The round-trip toggle for this provider (see ProviderConfig). Copied
         // out of `self` before the spawn: the task must not borrow the client.
         let preserve_reasoning = self.config.preserve_reasoning;
+        let stream_limits = self.config.stream_limits;
 
         tokio::spawn(async move {
             let start = Instant::now();
@@ -2648,13 +2677,21 @@ impl LlmProvider for OpenAiCompatClient {
 
         let reasoning_caps = caps_cell
             .get_or_init(|| async {
-                match caps_http.get(&caps_props_url).send().await {
-                    Ok(resp) => match resp.text().await {
-                        Ok(b) => crate::reasoning::parse_props_caps(&b),
+                // A capability probe, not the answer: a host that accepts the
+                // connection and then says nothing must not hold the turn
+                // hostage before the stream limits even start.
+                let probe = async {
+                    match caps_http.get(&caps_props_url).send().await {
+                        Ok(resp) => match resp.text().await {
+                            Ok(b) => crate::reasoning::parse_props_caps(&b),
+                            Err(_) => crate::reasoning::ReasoningCaps::default(),
+                        },
                         Err(_) => crate::reasoning::ReasoningCaps::default(),
-                    },
-                    Err(_) => crate::reasoning::ReasoningCaps::default(),
-                }
+                    }
+                };
+                tokio::time::timeout(Duration::from_secs(20), probe)
+                    .await
+                    .unwrap_or_default()
             })
             .await
             .clone();
@@ -2823,7 +2860,7 @@ impl LlmProvider for OpenAiCompatClient {
                     );
                 }
 
-                let resp = {
+                let (resp, mut clock) = {
                     let mut send_attempt: usize = 0;
                     loop {
                         if vision_retry || temperature_retry {
@@ -2851,8 +2888,23 @@ impl LlmProvider for OpenAiCompatClient {
                             &extra_headers,
                         );
 
-                        match req.send().await {
-                            Ok(resp) if resp.status().is_success() => break resp,
+                        // The first-byte limit starts here and covers the wait
+                        // for the response head too: llama.cpp may send its
+                        // headers only once the first token is ready, after a
+                        // prefill that can take minutes. Cancellable, so a
+                        // pause does not have to wait that out.
+                        let clock = crate::stream_guard::StreamClock::start(stream_limits);
+                        let sent = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return Ok(None),
+                            sent = tokio::time::timeout_at(clock.deadline(), req.send()) => sent,
+                        };
+                        let sent = match sent {
+                            Ok(sent) => sent,
+                            Err(_) => return Err(clock.stall_message()),
+                        };
+                        match sent {
+                            Ok(resp) if resp.status().is_success() => break (resp, clock),
                             Ok(resp) => {
                                 let status = resp.status().as_u16();
                                 let body = resp.text().await.unwrap_or_default();
@@ -2937,15 +2989,15 @@ impl LlmProvider for OpenAiCompatClient {
                 let mut plain_reasoning = String::new();
                 let mut done = false;
                 let mut finish_reason: Option<String> = None;
-                let mut saw_data_frame = false;
-                let mut saw_visible_delta = false;
                 // Whether any answer text has reached the token stream yet.
                 // Once it has, a `<think>` opened afterwards meets a renderer
                 // whose thinking block is already closed, and the tags come out
                 // as literal text in the reply.
                 let mut emitted_text = false;
-                let mut saw_done_marker = false;
                 let mut last_stream_detail: Option<String> = None;
+                // The `event:` line that announced the next `data:` frame, if
+                // any — `event: error` is how some providers say it failed.
+                let mut pending_event: Option<String> = None;
                 // Native tool-call deltas indexed by their `index` field.
                 let mut tool_calls_acc: BTreeMap<u64, PendingToolCall> = BTreeMap::new();
 
@@ -2956,28 +3008,46 @@ impl LlmProvider for OpenAiCompatClient {
                             debug!("openai-compat: cancelled");
                             break;
                         }
-                        item = stream.next() => match item {
-                            Some(Ok(bytes)) => {
+                        item = tokio::time::timeout_at(clock.deadline(), stream.next()) => match item {
+                            Err(_) => return Err(clock.stall_message()),
+                            Ok(Some(Ok(bytes))) => {
+                                // Anything at all — a keep-alive comment, a
+                                // reasoning chunk, a tool-call fragment — is
+                                // proof the provider is alive.
+                                clock.touch();
                                 push_utf8_streaming(&mut byte_carry, &bytes, &mut buf);
                                 while let Some(nl) = buf.find('\n') {
                                     let line = buf[..nl].trim_end_matches('\r').to_string();
                                     buf = buf[nl + 1..].to_string();
                                     if !line.starts_with("data:") {
+                                        if let Some(name) = line.strip_prefix("event:") {
+                                            pending_event = Some(name.trim().to_string());
+                                        }
                                         let detail = line.trim();
                                         if !detail.is_empty() {
                                             last_stream_detail = Some(detail.chars().take(500).collect());
                                         }
                                         continue;
                                     }
+                                    let event_name = pending_event.take();
                                     let data = line["data:".len()..].trim();
                                     if data == "[DONE]" {
-                                        saw_done_marker = true;
                                         done = true;
                                         break;
                                     }
                                     let value: serde_json::Value = match serde_json::from_str(data) {
                                         Ok(value) => {
-                                            saw_data_frame = true;
+                                            // An error can arrive inside a 200:
+                                            // the status line was already sent
+                                            // when the provider failed.
+                                            if let Some(detail) =
+                                                crate::stream_guard::stream_error_in_frame(
+                                                    event_name.as_deref(),
+                                                    &value,
+                                                )
+                                            {
+                                                return Err(crate::stream_guard::stream_error_message(&detail));
+                                            }
                                             last_stream_detail = Some(data.chars().take(500).collect());
                                             if crate::wire_log::enabled() {
                                                 crate::wire_log::record(
@@ -2989,7 +3059,19 @@ impl LlmProvider for OpenAiCompatClient {
                                             }
                                             value
                                         }
-                                        Err(_) => continue,
+                                        Err(_) => {
+                                            // `event: error` with a body that
+                                            // is not JSON at all.
+                                            if event_name
+                                                .as_deref()
+                                                .is_some_and(|n| n.eq_ignore_ascii_case("error"))
+                                            {
+                                                return Err(crate::stream_guard::stream_error_message(
+                                                    &data.chars().take(500).collect::<String>(),
+                                                ));
+                                            }
+                                            continue;
+                                        }
                                     };
                                     let (prompt_tokens, completion_tokens) =
                                         openai_compat_usage_counts(&value);
@@ -3010,7 +3092,6 @@ impl LlmProvider for OpenAiCompatClient {
                                                 .and_then(|v| v.as_str())
                                                 .filter(|text| !text.is_empty());
                                             if let Some(reasoning) = reasoning {
-                                                saw_visible_delta = true;
                                                 // A new summary heading starts its own
                                                 // paragraph.
                                                 //
@@ -3063,7 +3144,6 @@ impl LlmProvider for OpenAiCompatClient {
                                                 .and_then(|v| v.as_str())
                                                 .filter(|text| !text.is_empty());
                                             if let Some(content) = content {
-                                                saw_visible_delta = true;
                                                 emitted_text = true;
                                                 if reasoning_open {
                                                     let _ = tx.send(StreamEvent::Token { content: "</think>".into() }).await;
@@ -3081,7 +3161,6 @@ impl LlmProvider for OpenAiCompatClient {
                                                 delta.get("tool_calls").and_then(|v| v.as_array())
                                             {
                                                 for call in tool_calls {
-                                                    saw_visible_delta = true;
                                                     let index = call
                                                         .get("index")
                                                         .and_then(|v| v.as_u64())
@@ -3130,11 +3209,11 @@ impl LlmProvider for OpenAiCompatClient {
                                     break;
                                 }
                             }
-                            Some(Err(e)) => {
+                            Ok(Some(Err(e))) => {
                                 let message = Self::normalize_stream_error(&e.to_string());
                                 return Err(format!("stream chunk error: {}", message));
                             }
-                            None => break, // stream ended normally
+                            Ok(None) => break, // stream ended normally
                         }
                     }
                 }
@@ -3143,6 +3222,8 @@ impl LlmProvider for OpenAiCompatClient {
                 }
                 // The captured reasoning rides on the assistant message this
                 // call produces, ready for the next request to send back.
+                let reasoning_chars = plain_reasoning.chars().count();
+                let had_tool_calls = !tool_calls_acc.is_empty();
                 if !plain_reasoning.is_empty() {
                     let _ = tx
                         .send(StreamEvent::Reasoning(ReasoningTrace::Plain {
@@ -3162,25 +3243,31 @@ impl LlmProvider for OpenAiCompatClient {
                         .collect::<Vec<_>>();
                     let _ = tx.send(StreamEvent::ToolCalls(calls)).await;
                 }
-                if !saw_visible_delta && finish_reason.is_none() {
+                // No text and no tool calls: say WHY rather than hand back an
+                // empty answer. Reasoning-only used to pass here as a success
+                // because reasoning counted as a "visible delta"; the user got
+                // an empty reply with nothing said about it.
+                if !cancel.is_cancelled() && !emitted_text && !had_tool_calls {
                     let trailing = buf.trim();
                     if !trailing.is_empty() {
                         last_stream_detail = Some(trailing.chars().take(500).collect());
                     }
-                    let mut message = if saw_data_frame || saw_done_marker {
-                        "provider stream ended without visible deltas or finish_reason".to_string()
-                    } else {
-                        "provider stream ended without SSE data".to_string()
-                    };
+                    // A plain JSON error body (no `data:` framing) inside a 200.
                     if let Some(detail) = last_stream_detail
                         .as_deref()
-                        .map(str::trim)
-                        .filter(|value| !value.is_empty())
+                        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+                        .and_then(|value| crate::stream_guard::stream_error_in_frame(None, &value))
                     {
-                        message.push_str(": ");
-                        message.push_str(detail);
+                        return Err(crate::stream_guard::stream_error_message(&detail));
                     }
-                    return Err(message);
+                    return Err(crate::stream_guard::diagnose_empty_stream(
+                        &crate::stream_guard::EmptyStream {
+                            reasoning_chars,
+                            reasoning_hidden: false,
+                            finish_reason: finish_reason.as_deref(),
+                            detail: last_stream_detail.as_deref(),
+                        },
+                    ));
                 }
                 Ok(finish_reason)
             }
@@ -3715,8 +3802,10 @@ struct AnthropicContentBlockInfo {
 
 #[derive(Deserialize)]
 struct AnthropicDelta {
-    #[serde(rename = "type")]
+    // `message_delta` carries a delta with a `stop_reason` and no `type`.
+    #[serde(rename = "type", default)]
     kind: String,
+    stop_reason: Option<String>,
     text: Option<String>,
     thinking: Option<String>,
     // signature_delta carries the cryptographic signature of a thinking block.
@@ -3947,6 +4036,7 @@ impl LlmProvider for AnthropicCompatClient {
         let input_extra_body = input.extra_body.clone();
         let config_extra_body = self.config.extra_body.clone();
         let extra_headers = self.config.extra_headers.clone();
+        let stream_limits = self.config.stream_limits;
         // See opencode_session_header — per-request, never off the shared config.
         let session_id = input.session_id.clone();
         // Per-turn wins over the model-wide setting (see ChatInput).
@@ -4061,11 +4151,28 @@ impl LlmProvider for AnthropicCompatClient {
                     &extra_headers,
                 );
 
-                let resp = req
-                    .json(&body)
-                    .send()
-                    .await
-                    .map_err(|e| format!("request error: {e}"))?;
+                // First-byte limit starts with the request (see the OpenAI
+                // client); cancellable so a pause need not wait it out.
+                let mut clock = crate::stream_guard::StreamClock::start(stream_limits);
+                let sent = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => {
+                        let _ = tx
+                            .send(StreamEvent::Done {
+                                tokens_predicted: 0,
+                                tokens_evaluated: 0,
+                                duration_ms: start.elapsed().as_millis() as u64,
+                                finish_reason: None,
+                            })
+                            .await;
+                        return Ok(());
+                    }
+                    sent = tokio::time::timeout_at(clock.deadline(), req.json(&body).send()) => sent,
+                };
+                let resp = match sent {
+                    Ok(sent) => sent.map_err(|e| format!("request error: {e}"))?,
+                    Err(_) => return Err(clock.stall_message()),
+                };
 
                 if !resp.status().is_success() {
                     let status = resp.status().as_u16();
@@ -4075,6 +4182,12 @@ impl LlmProvider for AnthropicCompatClient {
                 }
 
                 let mut stream = resp.bytes_stream();
+                // What the answer amounted to, for the empty-stream diagnosis.
+                let mut emitted_text = false;
+                let mut thinking_chars: usize = 0;
+                let mut redacted_thinking = false;
+                let mut stop_reason: Option<String> = None;
+                let mut pending_event: Option<String> = None;
                 // Buffer to accumulate partial lines across chunks.
                 let mut buf = String::new();
                 let mut byte_carry: Vec<u8> = Vec::new();
@@ -4101,12 +4214,15 @@ impl LlmProvider for AnthropicCompatClient {
                             debug!("anthropic-compat: cancelled");
                             break;
                         }
-                        chunk = stream.next() => {
+                        chunk = tokio::time::timeout_at(clock.deadline(), stream.next()) => {
                             let bytes = match chunk {
-                                Some(Ok(b)) => b,
-                                Some(Err(e)) => return Err(format!("stream chunk error: {e}")),
-                                None => break,
+                                Err(_) => return Err(clock.stall_message()),
+                                Ok(Some(Ok(b))) => b,
+                                Ok(Some(Err(e))) => return Err(format!("stream chunk error: {e}")),
+                                Ok(None) => break,
                             };
+                            // Pings, thinking and tool-input fragments all count.
+                            clock.touch();
 
                             push_utf8_streaming(&mut byte_carry, &bytes, &mut buf);
 
@@ -4116,11 +4232,41 @@ impl LlmProvider for AnthropicCompatClient {
                                 buf = buf[nl + 1..].to_string();
 
                                 if !line.starts_with("data:") {
+                                    if let Some(name) = line.strip_prefix("event:") {
+                                        pending_event = Some(name.trim().to_string());
+                                    }
                                     continue;
                                 }
+                                let event_name = pending_event.take();
                                 let data = line["data:".len()..].trim();
                                 if data == "[DONE]" {
                                     break;
+                                }
+
+                                // `event: error` (Anthropic's overloaded_error
+                                // and friends) arrives inside a 200.
+                                let announced_error = event_name
+                                    .as_deref()
+                                    .is_some_and(|n| n.eq_ignore_ascii_case("error"));
+                                if announced_error || data.contains("\"error\"") {
+                                    match serde_json::from_str::<serde_json::Value>(data) {
+                                        Ok(value) => {
+                                            if let Some(detail) =
+                                                crate::stream_guard::stream_error_in_frame(
+                                                    event_name.as_deref(),
+                                                    &value,
+                                                )
+                                            {
+                                                return Err(crate::stream_guard::stream_error_message(&detail));
+                                            }
+                                        }
+                                        Err(_) if announced_error => {
+                                            return Err(crate::stream_guard::stream_error_message(
+                                                &data.chars().take(500).collect::<String>(),
+                                            ));
+                                        }
+                                        Err(_) => {}
+                                    }
                                 }
 
                                 let event: AnthropicSseEvent = match serde_json::from_str(data) {
@@ -4161,6 +4307,9 @@ impl LlmProvider for AnthropicCompatClient {
                                             (event.index, event.content_block)
                                         {
                                             block_types.insert(idx, block.kind.clone());
+                                            if block.kind == "redacted_thinking" {
+                                                redacted_thinking = true;
+                                            }
                                             if block.kind == "thinking"
                                                 || block.kind == "redacted_thinking"
                                             {
@@ -4198,6 +4347,7 @@ impl LlmProvider for AnthropicCompatClient {
                                                 "text_delta" => {
                                                     if let Some(text) = delta.text {
                                                         if !text.is_empty() {
+                                                            emitted_text = true;
                                                             let _ = tx
                                                                 .send(StreamEvent::Token {
                                                                     content: text,
@@ -4209,6 +4359,7 @@ impl LlmProvider for AnthropicCompatClient {
                                                 "thinking_delta" => {
                                                     if let Some(text) = delta.thinking {
                                                         if !text.is_empty() {
+                                                            thinking_chars += text.chars().count();
                                                             // Accumulate for replay as well as
                                                             // render: the block must go back
                                                             // whole, and the rendered stream is
@@ -4283,12 +4434,30 @@ impl LlmProvider for AnthropicCompatClient {
                                         if let Some(u) = event.usage {
                                             tok_out = u.output_tokens.unwrap_or(0);
                                         }
+                                        if let Some(reason) =
+                                            event.delta.and_then(|d| d.stop_reason)
+                                        {
+                                            stop_reason = Some(reason);
+                                        }
                                     }
                                     _ => {}
                                 }
                             }
                         }
                     }
+                }
+
+                // No text and no tool call: say why instead of returning an
+                // empty answer.
+                if !cancel.is_cancelled() && !emitted_text && tool_calls.is_empty() {
+                    return Err(crate::stream_guard::diagnose_empty_stream(
+                        &crate::stream_guard::EmptyStream {
+                            reasoning_chars: thinking_chars,
+                            reasoning_hidden: redacted_thinking,
+                            finish_reason: stop_reason.as_deref(),
+                            detail: None,
+                        },
+                    ));
                 }
 
                 let dur = start.elapsed().as_millis() as u64;
@@ -6880,5 +7049,291 @@ mod media_input_tests {
             image["image_url"]["url"],
             format!("data:image/png;base64,{}", B64.encode(b"PNG"))
         );
+    }
+}
+
+// =============================================================================
+// Stream limits: a stalled provider, reasoning-only answers and errors inside
+// a 200 must end the turn with a clear message instead of hanging or coming
+// back empty. Driven end-to-end against a scripted local SSE server, with
+// millisecond deadlines.
+// =============================================================================
+
+#[cfg(test)]
+mod stream_limit_tests {
+    use super::*;
+    use crate::stream_guard::test_server::{spawn, Step};
+    use crate::stream_guard::StreamLimits;
+
+    const CHAT_HEAD: Step = Step::Head;
+
+    fn limits() -> StreamLimits {
+        StreamLimits {
+            first_byte: Duration::from_millis(250),
+            silence: Duration::from_millis(250),
+        }
+    }
+
+    fn chat_client(base_url: String) -> OpenAiCompatClient {
+        OpenAiCompatClient::new(ProviderConfig {
+            base_url,
+            model_name: Some("m".into()),
+            stream_limits: limits(),
+            ..ProviderConfig::default()
+        })
+    }
+
+    fn anthropic_client(base_url: String) -> AnthropicCompatClient {
+        AnthropicCompatClient::new(ProviderConfig {
+            provider: ProviderKind::AnthropicCompat,
+            base_url,
+            model_name: Some("claude-test".into()),
+            stream_limits: limits(),
+            ..ProviderConfig::default()
+        })
+    }
+
+    fn input() -> ChatInput {
+        ChatInput {
+            system: "s".into(),
+            messages: vec![ChatMessage::text("user", "hi")],
+            ..Default::default()
+        }
+    }
+
+    /// Drain to the terminal event; a hang is a failure, so cap it well above
+    /// the millisecond limits but far below "forever".
+    async fn run(mut rx: mpsc::Receiver<StreamEvent>) -> Vec<StreamEvent> {
+        let mut events = Vec::new();
+        loop {
+            let event = match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+                Ok(Some(event)) => event,
+                Ok(None) => break,
+                Err(_) => panic!("the stream hung: no terminal event within 5 s; got {events:?}"),
+            };
+            let terminal = matches!(event, StreamEvent::Done { .. } | StreamEvent::Error { .. });
+            events.push(event);
+            if terminal {
+                break;
+            }
+        }
+        events
+    }
+
+    fn error_of(events: &[StreamEvent]) -> String {
+        match events.last() {
+            Some(StreamEvent::Error { message }) => message.clone(),
+            other => panic!("expected a terminal Error, got {other:?} in {events:?}"),
+        }
+    }
+
+    fn text_of(events: &[StreamEvent]) -> String {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::Token { content } => Some(content.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    // ── chat completions ────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn chat_no_response_head_at_all_trips_the_first_byte_limit() {
+        let url = spawn(vec![Step::Hang]).await;
+        let events = run(chat_client(url).stream_completion(input(), CancellationToken::new())).await;
+        let message = error_of(&events);
+        assert!(message.contains("first-byte"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn chat_head_but_no_body_trips_the_first_byte_limit() {
+        let url = spawn(vec![CHAT_HEAD, Step::Hang]).await;
+        let events = run(chat_client(url).stream_completion(input(), CancellationToken::new())).await;
+        let message = error_of(&events);
+        assert!(message.contains("first-byte"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn chat_stall_mid_stream_trips_the_silence_limit_and_keeps_the_partial_text() {
+        let url = spawn(vec![
+            CHAT_HEAD,
+            Step::Write("data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"),
+            Step::Hang,
+        ])
+        .await;
+        let events = run(chat_client(url).stream_completion(input(), CancellationToken::new())).await;
+        assert_eq!(text_of(&events), "partial");
+        let message = error_of(&events);
+        assert!(message.contains("silent"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn chat_reasoning_and_keepalives_count_as_activity() {
+        // 6 gaps of 100 ms against a 250 ms silence limit: 600 ms in total,
+        // longer than either limit on its own, and never a gap that long.
+        let url = spawn(vec![
+            CHAT_HEAD,
+            Step::Sleep(Duration::from_millis(100)),
+            Step::Write(": keep-alive\n\n"),
+            Step::Sleep(Duration::from_millis(100)),
+            Step::Write("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"hmm\"}}]}\n\n"),
+            Step::Sleep(Duration::from_millis(100)),
+            Step::Write("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"c1\",\"function\":{\"name\":\"t\",\"arguments\":\"{\"}}]}}]}\n\n"),
+            Step::Sleep(Duration::from_millis(100)),
+            Step::Write("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"}\"}}]}}]}\n\n"),
+            Step::Sleep(Duration::from_millis(100)),
+            Step::Write(": keep-alive\n\n"),
+            Step::Sleep(Duration::from_millis(100)),
+            Step::Write("data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"),
+        ])
+        .await;
+        let events = run(chat_client(url).stream_completion(input(), CancellationToken::new())).await;
+        assert!(
+            matches!(events.last(), Some(StreamEvent::Done { .. })),
+            "a slow but live stream must finish: {events:?}"
+        );
+        assert!(text_of(&events).contains("done"));
+    }
+
+    #[tokio::test]
+    async fn chat_reasoning_only_is_reported_not_returned_as_an_empty_answer() {
+        let url = spawn(vec![
+            CHAT_HEAD,
+            Step::Write("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"abcde\"}}]}\n\n"),
+            Step::Write("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"fghij\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n"),
+        ])
+        .await;
+        let events = run(chat_client(url).stream_completion(input(), CancellationToken::new())).await;
+        let message = error_of(&events);
+        assert!(message.contains("only produced reasoning"), "{message}");
+        assert!(message.contains("10 characters"), "{message}");
+        assert!(message.contains("length"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn chat_error_object_inside_a_200_is_surfaced() {
+        let url = spawn(vec![
+            CHAT_HEAD,
+            Step::Write("data: {\"error\":{\"message\":\"upstream exploded\",\"type\":\"server_error\"}}\n\n"),
+            Step::Write("data: [DONE]\n\n"),
+        ])
+        .await;
+        let events = run(chat_client(url).stream_completion(input(), CancellationToken::new())).await;
+        let message = error_of(&events);
+        assert!(message.contains("error inside the stream"), "{message}");
+        assert!(message.contains("upstream exploded"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn chat_error_frame_after_an_event_error_line_is_surfaced() {
+        let url = spawn(vec![
+            CHAT_HEAD,
+            Step::Write("event: error\ndata: {\"message\":\"no capacity\"}\n\n"),
+            Step::Close,
+        ])
+        .await;
+        let events = run(chat_client(url).stream_completion(input(), CancellationToken::new())).await;
+        let message = error_of(&events);
+        assert!(message.contains("error inside the stream") && message.contains("no capacity"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn chat_a_stream_that_closes_with_nothing_says_so() {
+        let url = spawn(vec![CHAT_HEAD, Step::Close]).await;
+        let events = run(chat_client(url).stream_completion(input(), CancellationToken::new())).await;
+        let message = error_of(&events);
+        assert!(message.contains("closed with nothing"), "{message}");
+    }
+
+    // ── anthropic ───────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn anthropic_stall_before_and_during_the_stream_trips_the_right_limit() {
+        let url = spawn(vec![Step::Hang]).await;
+        let events = run(anthropic_client(url).stream_completion(input(), CancellationToken::new())).await;
+        assert!(error_of(&events).contains("first-byte"));
+
+        let url = spawn(vec![
+            Step::Head,
+            Step::Write("event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":3}}}\n\n"),
+            Step::Hang,
+        ])
+        .await;
+        let events = run(anthropic_client(url).stream_completion(input(), CancellationToken::new())).await;
+        assert!(error_of(&events).contains("silent"), "{events:?}");
+    }
+
+    #[tokio::test]
+    async fn anthropic_error_event_is_surfaced() {
+        let url = spawn(vec![
+            Step::Head,
+            Step::Write("event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n"),
+            Step::Close,
+        ])
+        .await;
+        let events = run(anthropic_client(url).stream_completion(input(), CancellationToken::new())).await;
+        let message = error_of(&events);
+        assert!(message.contains("error inside the stream") && message.contains("Overloaded"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn anthropic_thinking_only_is_reported() {
+        let url = spawn(vec![
+            Step::Head,
+            Step::Write("data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\"}}\n\n"),
+            Step::Write("data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"twelve chars\"}}\n\n"),
+            Step::Write("data: {\"type\":\"content_block_stop\",\"index\":0}\n\n"),
+            Step::Write("data: {\"type\":\"message_delta\",\"delta\":{\"type\":\"x\",\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":5}}\n\n"),
+            Step::Write("data: {\"type\":\"message_stop\"}\n\n"),
+        ])
+        .await;
+        let events = run(anthropic_client(url).stream_completion(input(), CancellationToken::new())).await;
+        let message = error_of(&events);
+        assert!(message.contains("only produced reasoning"), "{message}");
+        assert!(message.contains("12 characters"), "{message}");
+        assert!(message.contains("max_tokens"), "{message}");
+    }
+
+    // ── config ──────────────────────────────────────────────────────────────
+
+    #[test]
+    fn provider_entry_picks_limits_by_source_and_honours_overrides() {
+        let cloud = DirectProviderCatalogEntry {
+            id: "x".into(),
+            base_url: "https://api.example.com/v1".into(),
+            source: Some("cloud".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            provider_config_for_entry(&cloud, None, None).stream_limits,
+            StreamLimits::CLOUD
+        );
+        let local = DirectProviderCatalogEntry {
+            source: Some("local".into()),
+            first_byte_timeout_secs: Some(1800),
+            silence_timeout_secs: Some(600),
+            ..cloud.clone()
+        };
+        let limits = provider_config_for_entry(&local, None, None).stream_limits;
+        assert_eq!(limits.first_byte, Duration::from_secs(1800));
+        assert_eq!(limits.silence, Duration::from_secs(600));
+    }
+
+    #[test]
+    fn an_old_providers_json_without_the_new_fields_still_loads() {
+        let entry: DirectProviderCatalogEntry = serde_json::from_str(
+            r#"{"id":"aura","baseUrl":"http://server:8080/v1","source":"lan"}"#,
+        )
+        .unwrap();
+        assert_eq!(entry.first_byte_timeout_secs, None);
+        assert_eq!(entry.silence_timeout_secs, None);
+        let tuned: DirectProviderCatalogEntry = serde_json::from_str(
+            r#"{"id":"aura","baseUrl":"http://server:8080/v1","firstByteTimeoutSecs":900,"silenceTimeoutSecs":240}"#,
+        )
+        .unwrap();
+        assert_eq!(tuned.first_byte_timeout_secs, Some(900));
+        assert_eq!(tuned.silence_timeout_secs, Some(240));
     }
 }

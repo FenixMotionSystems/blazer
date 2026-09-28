@@ -205,6 +205,8 @@ fn relay_provider_config(
         base_url: server_base.trim_end_matches('/').to_string(),
         api_key: auth,
         model_name: Some(model),
+        // Through the server relay, which enforces the real limits itself.
+        stream_limits: blazer_common::stream_guard::StreamLimits::BEHIND_RELAY,
         ..ProviderConfig::default()
     }
 }

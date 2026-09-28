@@ -21,6 +21,7 @@ pub mod retry;
 pub mod routes_store;
 pub mod sandbox;
 pub mod session_sync;
+pub mod stream_guard;
 pub mod tools;
 pub mod types;
 pub mod wire_log;

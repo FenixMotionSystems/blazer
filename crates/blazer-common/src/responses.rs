@@ -416,6 +416,7 @@ impl LlmProvider for OpenAiResponsesClient {
         let input_extra_body = input.extra_body.clone();
         let config_extra_body = self.config.extra_body.clone();
         let extra_headers = self.config.extra_headers.clone();
+        let stream_limits = self.config.stream_limits;
         // See llm::opencode_session_header — per-request, because the provider
         // config (and the client built from it) is shared across sessions.
         let session_id = input.session_id.clone();
@@ -520,7 +521,38 @@ impl LlmProvider for OpenAiResponsesClient {
                 &extra_headers,
             );
 
-            let response = match request.send().await {
+            // The first-byte limit starts with the request and covers the wait
+            // for the response head too. Cancellable, so a pause need not wait
+            // out a long prefill.
+            let mut clock = crate::stream_guard::StreamClock::start(stream_limits);
+            let sent = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    debug!("responses: cancelled before the response");
+                    let _ = tx
+                        .send(StreamEvent::Done {
+                            tokens_predicted: 0,
+                            tokens_evaluated: 0,
+                            duration_ms: start.elapsed().as_millis() as u64,
+                            finish_reason: None,
+                        })
+                        .await;
+                    return;
+                }
+                sent = tokio::time::timeout_at(clock.deadline(), request.send()) => sent,
+            };
+            let sent = match sent {
+                Ok(sent) => sent,
+                Err(_) => {
+                    let _ = tx
+                        .send(StreamEvent::Error {
+                            message: clock.stall_message(),
+                        })
+                        .await;
+                    return;
+                }
+            };
+            let response = match sent {
                 Ok(response) => response,
                 Err(e) => {
                     let _ = tx
@@ -583,6 +615,10 @@ impl LlmProvider for OpenAiResponsesClient {
             // Same question for the reasoning summary, which some providers
             // stream and others only deliver whole on `output_item.done`.
             let mut emitted_reasoning = false;
+            // How much reasoning text came through, for the empty-stream
+            // diagnosis, and the `event:` line announcing the next frame.
+            let mut reasoning_chars: usize = 0;
+            let mut pending_event: Option<String> = None;
 
             'outer: loop {
                 tokio::select! {
@@ -591,15 +627,27 @@ impl LlmProvider for OpenAiResponsesClient {
                         debug!("responses: cancelled");
                         break;
                     }
-                    item = stream.next() => match item {
-                        Some(Ok(bytes)) => {
+                    item = tokio::time::timeout_at(clock.deadline(), stream.next()) => match item {
+                        Err(_) => {
+                            let _ = tx.send(StreamEvent::Error { message: clock.stall_message() }).await;
+                            return;
+                        }
+                        Ok(Some(Ok(bytes))) => {
+                            // Anything at all — a keep-alive comment, a summary
+                            // delta, an argument fragment — proves the provider
+                            // is alive.
+                            clock.touch();
                             push_utf8_streaming(&mut byte_carry, &bytes, &mut buf);
                             while let Some(nl) = buf.find('\n') {
                                 let line = buf[..nl].trim_end_matches('\r').to_string();
                                 buf = buf[nl + 1..].to_string();
                                 if !line.starts_with("data:") {
+                                    if let Some(name) = line.strip_prefix("event:") {
+                                        pending_event = Some(name.trim().to_string());
+                                    }
                                     continue;
                                 }
+                                let event_name = pending_event.take();
                                 let data = line["data:".len()..].trim();
                                 if data.is_empty() || data == "[DONE]" {
                                     continue;
@@ -621,9 +669,43 @@ impl LlmProvider for OpenAiResponsesClient {
                                         data,
                                     );
                                 }
+                                let announced_error = event_name
+                                    .as_deref()
+                                    .is_some_and(|n| n.eq_ignore_ascii_case("error"));
                                 let Ok(event) = serde_json::from_str::<Value>(data) else {
+                                    if announced_error {
+                                        let _ = tx
+                                            .send(StreamEvent::Error {
+                                                message: crate::stream_guard::stream_error_message(
+                                                    &data.chars().take(500).collect::<String>(),
+                                                ),
+                                            })
+                                            .await;
+                                        return;
+                                    }
                                     continue;
                                 };
+                                // An error can arrive inside a 200 — the status
+                                // line was sent before the provider failed —
+                                // as `{"error":..}`, `{"type":"error",..}`,
+                                // `event: error`, or a `response.failed`.
+                                if let Some(detail) =
+                                    crate::stream_guard::stream_error_in_frame(event_name.as_deref(), &event)
+                                        .or_else(|| {
+                                            (event.get("type").and_then(Value::as_str)
+                                                == Some("response.failed"))
+                                            .then(|| event.get("response"))
+                                            .flatten()
+                                            .and_then(|r| crate::stream_guard::stream_error_in_frame(None, r))
+                                        })
+                                {
+                                    let _ = tx
+                                        .send(StreamEvent::Error {
+                                            message: crate::stream_guard::stream_error_message(&detail),
+                                        })
+                                        .await;
+                                    return;
+                                }
                                 let Some(kind) = event.get("type").and_then(Value::as_str) else {
                                     continue;
                                 };
@@ -695,6 +777,7 @@ impl LlmProvider for OpenAiResponsesClient {
                                                 reasoning_open = true;
                                             }
                                             emitted_reasoning = true;
+                                            reasoning_chars += delta.chars().count();
                                             let _ = tx.send(StreamEvent::Token { content: delta.to_string() }).await;
                                         }
                                     }
@@ -789,6 +872,10 @@ impl LlmProvider for OpenAiResponsesClient {
                                             if !emitted_reasoning && !emitted_text {
                                                 let summaries = summary_texts(item);
                                                 if !summaries.is_empty() {
+                                                    reasoning_chars += summaries
+                                                        .iter()
+                                                        .map(|s| s.chars().count())
+                                                        .sum::<usize>();
                                                     // One block, entries
                                                     // separated by a blank
                                                     // line. Emitting a tag pair
@@ -896,11 +983,11 @@ impl LlmProvider for OpenAiResponsesClient {
                                 break;
                             }
                         }
-                        Some(Err(e)) => {
+                        Ok(Some(Err(e))) => {
                             let _ = tx.send(StreamEvent::Error { message: format!("responses stream error: {e}") }).await;
                             return;
                         }
-                        None => break,
+                        Ok(None) => break,
                     }
                 }
             }
@@ -911,6 +998,24 @@ impl LlmProvider for OpenAiResponsesClient {
                         content: "</think>".into(),
                     })
                     .await;
+            }
+
+            // No text and no tool call: say why instead of returning an empty
+            // answer.
+            if !cancel.is_cancelled()
+                && !emitted_text
+                && !calls.values().any(|call| !call.name.is_empty())
+            {
+                let message = crate::stream_guard::diagnose_empty_stream(
+                    &crate::stream_guard::EmptyStream {
+                        reasoning_chars,
+                        reasoning_hidden: reasoning_chars == 0 && !encrypted_items.is_empty(),
+                        finish_reason: finish_reason.as_deref(),
+                        detail: None,
+                    },
+                );
+                let _ = tx.send(StreamEvent::Error { message }).await;
+                return;
             }
 
             // The reasoning items lead the replay: the agent stores them on the

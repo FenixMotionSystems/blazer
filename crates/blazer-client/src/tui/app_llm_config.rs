@@ -83,7 +83,29 @@ impl App {
             Self::current_client_direct_provider_id_for(connection).as_deref(),
             &mut config,
         );
+        config.stream_limits = Self::stream_limits_for(connection, &llm.endpoint);
         config
+    }
+
+    /// The stream deadlines for the provider this connection points at: its
+    /// catalogue entry's `source` and per-provider overrides when it has one,
+    /// otherwise whatever the endpoint's address suggests (a custom local
+    /// llama.cpp gets the generous local limits, a public host the cloud ones).
+    fn stream_limits_for(
+        connection: &BlazerClientTomlConnection,
+        endpoint: &str,
+    ) -> blazer_common::stream_guard::StreamLimits {
+        let entry = Self::current_client_direct_provider_id_for(connection).and_then(|id| {
+            let cwd = std::env::current_dir().ok();
+            let wanted = blazer_common::models_dev::normalize_provider_id(&id);
+            blazer_common::llm::load_direct_provider_catalog(cwd.as_deref())
+                .into_iter()
+                .find(|entry| entry.id == wanted)
+        });
+        match entry {
+            Some(entry) => blazer_common::llm::stream_limits_for_entry(&entry),
+            None => blazer_common::stream_guard::StreamLimits::for_endpoint(None, endpoint),
+        }
     }
 
     /// `resolved_direct_provider_config_for`, against `self.connection_snapshot`.

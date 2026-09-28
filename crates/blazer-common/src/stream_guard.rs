@@ -1,0 +1,630 @@
+//! Silence limits and empty-stream diagnosis for LLM streams.
+//!
+//! Until this existed the only bound on a provider call was a 30 s
+//! `connect_timeout`. A provider that accepted the connection and then stalled
+//! hung the turn forever, and a stream that ended with only reasoning, or with
+//! an error object inside an HTTP 200, ended as an EMPTY answer with nothing
+//! said about why.
+//!
+//! Two deadlines, deliberately separate, and NO total timeout:
+//!
+//! * **first byte** — from sending the request to the first thing that
+//!   arrives on the stream. A local llama.cpp sends nothing while it prefills
+//!   a big prompt, which on a Tesla P100 or an MI50 takes minutes, so this one
+//!   is the most generous.
+//! * **silence** — the longest gap between two consecutive arrivals once the
+//!   stream has started. ANY bytes count as activity: reasoning chunks,
+//!   tool-call deltas and SSE keep-alive comments all reset it, because they
+//!   all prove the provider is alive.
+//!
+//! A slow model that keeps producing is never cut, however long the answer.
+
+use std::time::Duration;
+
+use serde_json::Value;
+use tokio::sync::mpsc;
+use tokio::time::Instant;
+
+use crate::llm::StreamEvent;
+
+/// The two deadlines of one provider. See the module docs for what each one
+/// measures.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StreamLimits {
+    pub first_byte: Duration,
+    pub silence: Duration,
+}
+
+impl StreamLimits {
+    /// Local and LAN endpoints (llama.cpp, vLLM, LM Studio on this machine or
+    /// on the GPU box next door): 15 minutes to the first byte, 5 of silence.
+    ///
+    /// The first-byte figure has to cover prefill. llama.cpp on a P100 reads
+    /// roughly 300-500 prompt tokens per second, so a 150k-token context is
+    /// 5-8 minutes of pure silence before the first token; 15 minutes leaves
+    /// headroom for a bigger prompt or a busy card. The silence figure covers
+    /// a context shift or a long grammar-constrained tool call between two
+    /// tokens on a slow card.
+    pub const LOCAL: StreamLimits = StreamLimits {
+        first_byte: Duration::from_secs(900),
+        silence: Duration::from_secs(300),
+    };
+
+    /// Cloud endpoints: 5 minutes to the first byte, 3 of silence.
+    ///
+    /// Not tighter because hidden reasoning is silent: a high-effort model on
+    /// chat completions returns nothing until it has finished thinking, and
+    /// the Responses API sends no frames between the start of a hidden
+    /// reasoning item and its end. Codex uses 5 minutes of idle for the same
+    /// reason. Anything that still stalls past that is a dead connection, not
+    /// a slow model.
+    pub const CLOUD: StreamLimits = StreamLimits {
+        first_byte: Duration::from_secs(300),
+        silence: Duration::from_secs(180),
+    };
+
+    /// What a local client waits on when the endpoint is a blazer-server
+    /// relay. The relay enforces the real provider's limits itself (and says
+    /// which one tripped), so the client must not cut first: it only exists to
+    /// bound a relay that is itself dead. Deliberately above every default and
+    /// every sensible override.
+    pub const BEHIND_RELAY: StreamLimits = StreamLimits {
+        first_byte: Duration::from_secs(3600),
+        silence: Duration::from_secs(1200),
+    };
+
+    /// Defaults by the provider's declared `source` ("local" | "lan" |
+    /// "cloud"). Anything else, or nothing, is treated as local: the generous
+    /// side is the safe one, because cutting a slow model that was working is
+    /// worse than waiting for a dead one.
+    pub fn for_source(source: Option<&str>) -> Self {
+        match source.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("cloud") => Self::CLOUD,
+            _ => Self::LOCAL,
+        }
+    }
+
+    /// Like [`for_source`](Self::for_source), but when the provider declared
+    /// no `source` it is inferred from the address: loopback, private and
+    /// link-local IPs, `localhost`, `.local` and single-label host names are
+    /// local; everything else is cloud.
+    pub fn for_endpoint(source: Option<&str>, base_url: &str) -> Self {
+        if source.is_some_and(|s| !s.trim().is_empty()) {
+            return Self::for_source(source);
+        }
+        if endpoint_is_local(base_url) {
+            Self::LOCAL
+        } else {
+            Self::CLOUD
+        }
+    }
+
+    /// Apply the per-provider overrides, in seconds. `None` or `0` keeps the
+    /// default (zero would mean "cut immediately", which nobody wants).
+    pub fn with_overrides(
+        mut self,
+        first_byte_secs: Option<u64>,
+        silence_secs: Option<u64>,
+    ) -> Self {
+        if let Some(secs) = first_byte_secs.filter(|s| *s > 0) {
+            self.first_byte = Duration::from_secs(secs);
+        }
+        if let Some(secs) = silence_secs.filter(|s| *s > 0) {
+            self.silence = Duration::from_secs(secs);
+        }
+        self
+    }
+}
+
+impl Default for StreamLimits {
+    fn default() -> Self {
+        Self::LOCAL
+    }
+}
+
+fn endpoint_is_local(base_url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(base_url.trim()) else {
+        return true;
+    };
+    let Some(host) = url.host_str() else {
+        return true;
+    };
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
+        Ok(std::net::IpAddr::V6(ip)) => ip.is_loopback(),
+        Err(_) => {
+            let name = host.to_ascii_lowercase();
+            name == "localhost" || name.ends_with(".local") || !name.contains('.')
+        }
+    }
+}
+
+/// Human duration for a message: "250 ms", "45 s", "12 min".
+pub fn describe_duration(duration: Duration) -> String {
+    let ms = duration.as_millis();
+    if ms < 1000 {
+        format!("{ms} ms")
+    } else if duration.as_secs() < 120 {
+        format!("{} s", duration.as_secs())
+    } else {
+        format!("{} min", duration.as_secs() / 60)
+    }
+}
+
+/// The running deadline of one stream. Built when the request is about to be
+/// sent, so the first-byte allowance covers the wait for the response head as
+/// well as for the first body chunk (llama.cpp may send its headers only when
+/// the first token is ready).
+///
+/// Wrap every wait in `tokio::time::timeout_at(clock.deadline(), ...)` and call
+/// [`touch`](Self::touch) whenever something arrives. On expiry,
+/// [`stall_message`](Self::stall_message) says which limit tripped.
+#[derive(Debug, Clone, Copy)]
+pub struct StreamClock {
+    limits: StreamLimits,
+    deadline: Instant,
+    started: bool,
+}
+
+impl StreamClock {
+    pub fn start(limits: StreamLimits) -> Self {
+        Self {
+            limits,
+            deadline: Instant::now() + limits.first_byte,
+            started: false,
+        }
+    }
+
+    pub fn deadline(&self) -> Instant {
+        self.deadline
+    }
+
+    /// Something arrived: from now on the silence limit applies.
+    pub fn touch(&mut self) {
+        self.started = true;
+        self.deadline = Instant::now() + self.limits.silence;
+    }
+
+    pub fn started(&self) -> bool {
+        self.started
+    }
+
+    /// What to tell the user when the deadline passes. Worded to avoid the
+    /// phrases the send-retry and error classifiers key on ("timed out",
+    /// "rate limit", "context window"): a stall must not be retried blindly
+    /// for another quarter of an hour.
+    pub fn stall_message(&self) -> String {
+        if self.started {
+            format!(
+                "the provider went silent: nothing arrived for {} in the middle of the answer \
+                 (silence limit). The connection is probably dead; try again, or raise \
+                 `silence_timeout_secs` for this provider if the model is just slow",
+                describe_duration(self.limits.silence)
+            )
+        } else {
+            format!(
+                "no response from the provider within {} (first-byte limit). A local model \
+                 may still be reading a very large prompt: raise `first_byte_timeout_secs` \
+                 for this provider if so; otherwise the provider is stuck, try again",
+                describe_duration(self.limits.first_byte)
+            )
+        }
+    }
+}
+
+// ── Errors delivered inside the stream ──────────────────────────────────────
+
+/// If this SSE frame carries an error, the text to show for it.
+///
+/// Covers the OpenAI shapes (`{"error":{"message":..,"type":..,"code":..}}`,
+/// `{"error":"text"}`), Anthropic's `event: error` frame
+/// (`{"type":"error","error":{"type":"overloaded_error","message":".."}}`) and
+/// any frame that follows an `event: error` line, whatever its body looks
+/// like. A provider that fails mid-answer often does it inside a 200, so the
+/// status line cannot be trusted to say so.
+pub fn stream_error_in_frame(event_name: Option<&str>, data: &Value) -> Option<String> {
+    let announced = event_name.is_some_and(|name| name.trim().eq_ignore_ascii_case("error"));
+    let typed = data.get("type").and_then(Value::as_str) == Some("error");
+    let error = data.get("error").filter(|e| !e.is_null());
+    if !announced && !typed && error.is_none() {
+        return None;
+    }
+    let body = error.unwrap_or(data);
+    let text = match body {
+        Value::String(text) => text.clone(),
+        Value::Object(map) => {
+            let message = map
+                .get("message")
+                .and_then(Value::as_str)
+                .filter(|m| !m.is_empty());
+            let kind = map
+                .get("type")
+                .or_else(|| map.get("code"))
+                .and_then(|v| match v {
+                    Value::String(s) => Some(s.clone()),
+                    Value::Number(n) => Some(n.to_string()),
+                    _ => None,
+                })
+                .filter(|k| !k.is_empty() && k != "error");
+            match (message, kind) {
+                (Some(message), Some(kind)) => format!("{message} ({kind})"),
+                (Some(message), None) => message.to_string(),
+                (None, Some(kind)) => kind,
+                (None, None) => body.to_string(),
+            }
+        }
+        other => other.to_string(),
+    };
+    Some(text.chars().take(500).collect())
+}
+
+/// The message for an error frame found inside the stream.
+pub fn stream_error_message(detail: &str) -> String {
+    format!("the provider sent an error inside the stream: {detail}")
+}
+
+// ── Empty-stream diagnosis ──────────────────────────────────────────────────
+
+/// What a stream that ended with no text and no tool calls did produce.
+#[derive(Debug, Clone, Default)]
+pub struct EmptyStream<'a> {
+    /// Characters of reasoning / thinking text received.
+    pub reasoning_chars: usize,
+    /// Reasoning happened but the provider does not expose its text (an
+    /// encrypted Responses item, a redacted thinking block).
+    pub reasoning_hidden: bool,
+    /// Why the provider says it stopped, when it said.
+    pub finish_reason: Option<&'a str>,
+    /// The last thing seen on the wire, for the "nothing" case.
+    pub detail: Option<&'a str>,
+}
+
+/// Say WHY a stream produced no answer, instead of handing back an empty one.
+///
+/// Error frames are diagnosed where they are found (see
+/// [`stream_error_message`]); this covers the two silent endings.
+pub fn diagnose_empty_stream(stream: &EmptyStream<'_>) -> String {
+    let finish = stream
+        .finish_reason
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+        .map(|r| format!(" (finish reason: {r})"))
+        .unwrap_or_default();
+    if stream.reasoning_chars > 0 || stream.reasoning_hidden {
+        let amount = if stream.reasoning_chars > 0 {
+            format!("{} characters", stream.reasoning_chars)
+        } else {
+            "hidden by the provider, no text available".to_string()
+        };
+        return format!(
+            "the model only produced reasoning ({amount}) and no answer{finish}. It may have \
+             spent its whole output allowance thinking: try again, raise the output limit or \
+             lower the reasoning effort"
+        );
+    }
+    let mut message = format!("the stream closed with nothing: no text, no reasoning, no tool calls{finish}");
+    if let Some(detail) = stream.detail.map(str::trim).filter(|d| !d.is_empty()) {
+        message.push_str(": ");
+        message.push_str(&detail.chars().take(500).collect::<String>());
+    }
+    message
+}
+
+// ── Guarding a whole event channel ──────────────────────────────────────────
+
+/// Put the two deadlines on an already-built event channel.
+///
+/// The provider clients guard their own HTTP streams, and that is where the
+/// precise deadline lives (only there are keep-alive comments visible). This is
+/// the backstop for anything that hands back a channel and then never writes
+/// to it — used by the relay, which must not wait forever for a first event
+/// whatever is behind it.
+///
+/// Every event counts as activity. On expiry a single `Error` is delivered, the
+/// inner receiver is dropped, and the channel closes.
+pub fn guard_events(
+    mut inner: mpsc::Receiver<StreamEvent>,
+    limits: StreamLimits,
+) -> mpsc::Receiver<StreamEvent> {
+    let (tx, rx) = mpsc::channel(64);
+    tokio::spawn(async move {
+        let mut clock = StreamClock::start(limits);
+        loop {
+            match tokio::time::timeout_at(clock.deadline(), inner.recv()).await {
+                Ok(Some(event)) => {
+                    clock.touch();
+                    let terminal =
+                        matches!(event, StreamEvent::Done { .. } | StreamEvent::Error { .. });
+                    if tx.send(event).await.is_err() || terminal {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    let _ = tx
+                        .send(StreamEvent::Error {
+                            message: clock.stall_message(),
+                        })
+                        .await;
+                    break;
+                }
+            }
+        }
+    });
+    rx
+}
+
+// ── Test support: a scripted SSE server ─────────────────────────────────────
+
+#[cfg(test)]
+pub(crate) mod test_server {
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// One step of what the server does on the first POST it receives.
+    pub enum Step {
+        /// Write the 200 response head (`text/event-stream`).
+        Head,
+        /// Write raw bytes (SSE lines).
+        Write(&'static str),
+        /// Wait this long.
+        Sleep(Duration),
+        /// Never do anything again (the client must give up on its own).
+        Hang,
+        /// Close the connection.
+        Close,
+    }
+
+    /// Serve `steps` on the first POST; answer any other request (the OpenAI
+    /// client probes `GET /props`) with a 404. Returns the base URL.
+    pub async fn spawn(steps: Vec<Step>) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut steps = Some(steps);
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let head = read_head(&mut socket).await;
+                if !head.starts_with("POST") {
+                    let _ = socket
+                        .write_all(
+                            b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                        )
+                        .await;
+                    let _ = socket.shutdown().await;
+                    continue;
+                }
+                let Some(steps) = steps.take() else {
+                    return;
+                };
+                tokio::spawn(async move {
+                    for step in steps {
+                        match step {
+                            Step::Head => {
+                                let _ = socket
+                                    .write_all(
+                                        b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",
+                                    )
+                                    .await;
+                            }
+                            Step::Write(text) => {
+                                let _ = socket.write_all(text.as_bytes()).await;
+                                let _ = socket.flush().await;
+                            }
+                            Step::Sleep(duration) => tokio::time::sleep(duration).await,
+                            Step::Hang => tokio::time::sleep(Duration::from_secs(3600)).await,
+                            Step::Close => {
+                                let _ = socket.shutdown().await;
+                                return;
+                            }
+                        }
+                    }
+                    let _ = socket.shutdown().await;
+                });
+                return;
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    async fn read_head(socket: &mut tokio::net::TcpStream) -> String {
+        let mut buf: Vec<u8> = Vec::new();
+        let mut chunk = [0u8; 8192];
+        let mut head_end = None;
+        while head_end.is_none() {
+            match socket.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    head_end = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4);
+                }
+            }
+        }
+        let head_end = head_end.unwrap_or(buf.len());
+        let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+        let content_length: usize = head
+            .lines()
+            .find_map(|line| {
+                line.to_ascii_lowercase()
+                    .strip_prefix("content-length:")
+                    .and_then(|v| v.trim().parse().ok())
+            })
+            .unwrap_or(0);
+        while buf.len() < head_end + content_length {
+            match socket.read(&mut chunk).await {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            }
+        }
+        head
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn defaults_are_generous_and_cloud_is_the_tighter_one() {
+        let local = StreamLimits::for_source(Some("local"));
+        let lan = StreamLimits::for_source(Some("lan"));
+        let cloud = StreamLimits::for_source(Some("cloud"));
+        assert_eq!(local, lan);
+        assert!(local.first_byte >= Duration::from_secs(600), "prefill of a big prompt takes minutes");
+        assert!(cloud.first_byte < local.first_byte);
+        assert!(cloud.silence < local.silence);
+        assert!(cloud.first_byte >= Duration::from_secs(120));
+        // Unknown falls on the generous side.
+        assert_eq!(StreamLimits::for_source(None), local);
+        assert_eq!(StreamLimits::for_source(Some("mars")), local);
+    }
+
+    #[test]
+    fn overrides_replace_only_what_they_set_and_ignore_zero() {
+        let base = StreamLimits::CLOUD;
+        let tuned = base.with_overrides(Some(1200), None);
+        assert_eq!(tuned.first_byte, Duration::from_secs(1200));
+        assert_eq!(tuned.silence, base.silence);
+        assert_eq!(base.with_overrides(Some(0), Some(0)), base);
+    }
+
+    #[test]
+    fn a_missing_source_is_inferred_from_the_address() {
+        for local in [
+            "http://localhost:8081",
+            "http://127.0.0.1:8080/v1",
+            "http://192.168.1.50:8080",
+            "http://10.0.0.7",
+            "http://server:8080",
+            "http://gpu.local:8080",
+        ] {
+            assert_eq!(StreamLimits::for_endpoint(None, local), StreamLimits::LOCAL, "{local}");
+        }
+        assert_eq!(
+            StreamLimits::for_endpoint(None, "https://api.openai.com/v1"),
+            StreamLimits::CLOUD
+        );
+        // A declared source always wins over the address.
+        assert_eq!(
+            StreamLimits::for_endpoint(Some("cloud"), "http://localhost:1"),
+            StreamLimits::CLOUD
+        );
+        assert_eq!(
+            StreamLimits::for_endpoint(Some("local"), "https://api.openai.com/v1"),
+            StreamLimits::LOCAL
+        );
+    }
+
+    #[test]
+    fn the_stall_message_names_the_limit_that_tripped_and_avoids_retry_words() {
+        let mut clock = StreamClock::start(StreamLimits {
+            first_byte: Duration::from_secs(600),
+            silence: Duration::from_secs(90),
+        });
+        let first = clock.stall_message();
+        assert!(first.contains("first-byte") && first.contains("10 min"), "{first}");
+        clock.touch();
+        let mid = clock.stall_message();
+        assert!(mid.contains("silent") && mid.contains("90 s"), "{mid}");
+        for message in [first, mid] {
+            let lowered = message.to_ascii_lowercase();
+            assert!(!lowered.contains("timed out"), "would be retried by the send loop");
+            assert_eq!(
+                crate::provider_error::classify(None, &message),
+                crate::provider_error::ProviderErrorKind::Other
+            );
+        }
+    }
+
+    #[test]
+    fn error_frames_are_read_in_every_shape() {
+        let openai = json!({"error": {"message": "The server had an error", "type": "server_error"}});
+        assert_eq!(
+            stream_error_in_frame(None, &openai).as_deref(),
+            Some("The server had an error (server_error)")
+        );
+        let plain = json!({"error": "upstream exploded"});
+        assert_eq!(stream_error_in_frame(None, &plain).as_deref(), Some("upstream exploded"));
+        let anthropic = json!({"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}});
+        assert_eq!(
+            stream_error_in_frame(Some("error"), &anthropic).as_deref(),
+            Some("Overloaded (overloaded_error)")
+        );
+        // `event: error` with a body that has no `error` key at all.
+        let bare = json!({"message": "boom"});
+        assert_eq!(stream_error_in_frame(Some("error"), &bare).as_deref(), Some("boom"));
+        // Ordinary frames are not errors, and neither is a null `error`.
+        assert!(stream_error_in_frame(None, &json!({"choices": [{"delta": {"content": "hi"}}]})).is_none());
+        assert!(stream_error_in_frame(None, &json!({"choices": [], "error": null})).is_none());
+        assert!(stream_error_in_frame(Some("message_start"), &json!({"type": "message_start"})).is_none());
+    }
+
+    #[test]
+    fn empty_stream_diagnosis_says_why() {
+        let reasoning = diagnose_empty_stream(&EmptyStream {
+            reasoning_chars: 1234,
+            finish_reason: Some("length"),
+            ..Default::default()
+        });
+        assert!(reasoning.contains("only produced reasoning"), "{reasoning}");
+        assert!(reasoning.contains("1234"), "{reasoning}");
+        assert!(reasoning.contains("length"), "{reasoning}");
+
+        let hidden = diagnose_empty_stream(&EmptyStream {
+            reasoning_hidden: true,
+            ..Default::default()
+        });
+        assert!(hidden.contains("only produced reasoning") && hidden.contains("hidden"), "{hidden}");
+
+        let nothing = diagnose_empty_stream(&EmptyStream {
+            detail: Some(": keep-alive"),
+            ..Default::default()
+        });
+        assert!(nothing.contains("closed with nothing"), "{nothing}");
+        assert!(nothing.contains("keep-alive"), "{nothing}");
+    }
+
+    #[tokio::test]
+    async fn guard_events_fails_a_channel_that_never_speaks() {
+        let (_keep_open, inner) = mpsc::channel::<StreamEvent>(1);
+        let mut guarded = guard_events(
+            inner,
+            StreamLimits {
+                first_byte: Duration::from_millis(60),
+                silence: Duration::from_millis(40),
+            },
+        );
+        match guarded.recv().await {
+            Some(StreamEvent::Error { message }) => assert!(message.contains("first-byte"), "{message}"),
+            other => panic!("expected the first-byte error, got {other:?}"),
+        }
+        assert!(guarded.recv().await.is_none(), "the channel closes after the error");
+    }
+
+    #[tokio::test]
+    async fn guard_events_treats_every_event_as_activity_then_enforces_silence() {
+        let (tx, inner) = mpsc::channel::<StreamEvent>(8);
+        let mut guarded = guard_events(
+            inner,
+            StreamLimits {
+                first_byte: Duration::from_millis(400),
+                silence: Duration::from_millis(250),
+            },
+        );
+        // Longer in total than any single limit, but every gap is shorter
+        // than the silence limit.
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            tx.send(StreamEvent::Token { content: "x".into() }).await.unwrap();
+            assert!(matches!(guarded.recv().await, Some(StreamEvent::Token { .. })));
+        }
+        match guarded.recv().await {
+            Some(StreamEvent::Error { message }) => assert!(message.contains("silent"), "{message}"),
+            other => panic!("expected the silence error, got {other:?}"),
+        }
+    }
+}

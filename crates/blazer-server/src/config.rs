@@ -341,6 +341,15 @@ pub struct LlmConfig {
     /// Where this endpoint lives from the app point of view.
     #[serde(default)]
     pub source: ProviderSource,
+    /// Seconds to wait for the first byte of a stream. `None` takes the
+    /// default for `source` (see `blazer_common::stream_guard`). A local model
+    /// reading a huge prompt may need more.
+    #[serde(default)]
+    pub first_byte_timeout_secs: Option<u64>,
+    /// Longest silence, in seconds, between two chunks of a stream that has
+    /// started. `None` takes the default for `source`.
+    #[serde(default)]
+    pub silence_timeout_secs: Option<u64>,
     /// Base URL (see blazer_common::llm::ProviderConfig for format)
     pub base_url: String,
     /// Model name — required for OpenAI-compat providers, ignored by llama.cpp
@@ -760,6 +769,10 @@ impl LlmConfig {
                     tool_mode: Some(self.tool_mode_for_active_model()),
                     preserve_reasoning: self.preserve_reasoning.unwrap_or(true),
                     extra_body,
+                    // A subscription is a cloud endpoint whatever `source` a
+                    // stale providers.json entry claims.
+                    stream_limits: blazer_common::stream_guard::StreamLimits::CLOUD
+                        .with_overrides(self.first_byte_timeout_secs, self.silence_timeout_secs),
                 };
             }
         }
@@ -782,7 +795,20 @@ impl LlmConfig {
             preserve_reasoning: self.preserve_reasoning.unwrap_or(true),
             extra_headers,
             extra_body,
+            stream_limits: self.stream_limits(),
         }
+    }
+
+    /// The first-byte and silence deadlines for this provider's streams: the
+    /// default for its `source`, with any per-provider override on top.
+    pub fn stream_limits(&self) -> blazer_common::stream_guard::StreamLimits {
+        let source = match self.source {
+            ProviderSource::Local => "local",
+            ProviderSource::Lan => "lan",
+            ProviderSource::Cloud => "cloud",
+        };
+        blazer_common::stream_guard::StreamLimits::for_source(Some(source))
+            .with_overrides(self.first_byte_timeout_secs, self.silence_timeout_secs)
     }
 
     fn resolve_env_placeholders(&mut self) {
@@ -890,6 +916,8 @@ impl LlmConfig {
             .as_deref()
             .and_then(ProviderSource::from_hint)
             .unwrap_or_else(|| ProviderSource::infer_from_base_url(&entry.base_url));
+        config.first_byte_timeout_secs = entry.first_byte_timeout_secs;
+        config.silence_timeout_secs = entry.silence_timeout_secs;
         config.base_url = entry.base_url;
         config.model_name = entry.default_model;
         config.models = entry.models;
@@ -992,6 +1020,8 @@ impl Default for LlmConfig {
             label: None,
             provider: Self::default_provider(),
             source: ProviderSource::Local,
+            first_byte_timeout_secs: None,
+            silence_timeout_secs: None,
             base_url: "http://localhost:8081".into(),
             model_name: None,
             models: Vec::new(),
@@ -1612,6 +1642,31 @@ impl Default for Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stream_limits_follow_the_source_and_take_per_provider_overrides() {
+        use blazer_common::stream_guard::StreamLimits;
+        use std::time::Duration;
+
+        let mut config: LlmConfig =
+            toml::from_str("base_url = \"https://api.example.com/v1\"\nsource = \"cloud\"\ncontext_size = 8192")
+                .unwrap();
+        assert_eq!(config.stream_limits(), StreamLimits::CLOUD);
+        assert_eq!(config.to_provider_config().stream_limits, StreamLimits::CLOUD);
+
+        // A providers.json written before these fields existed still loads and
+        // gets the defaults for its source.
+        config.source = ProviderSource::Lan;
+        assert_eq!(config.stream_limits(), StreamLimits::LOCAL);
+
+        let tuned: LlmConfig = toml::from_str(
+            "base_url = \"http://gpu:8080/v1\"\nsource = \"lan\"\ncontext_size = 8192\nfirst_byte_timeout_secs = 1800\nsilence_timeout_secs = 400",
+        )
+        .unwrap();
+        let limits = tuned.to_provider_config().stream_limits;
+        assert_eq!(limits.first_byte, Duration::from_secs(1800));
+        assert_eq!(limits.silence, Duration::from_secs(400));
+    }
 
     #[test]
     fn the_default_order_leads_with_parallel() {
