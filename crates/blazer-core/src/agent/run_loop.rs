@@ -1380,7 +1380,20 @@ impl Agent {
                         }
                     }
 
-                    if let Some(reason) = self.blocked_tool_reason(&tool_type, &call.name) {
+                    // Hard guardrails run before ANY approval logic, so no mode
+                    // and no subagent shortcut can get past them: the call is
+                    // refused outright and the model is told why.
+                    let guard_ctx = crate::tools::guardrails::GuardContext::for_workspace(
+                        self.workspace_dir.as_deref(),
+                    );
+                    let guarded = crate::tools::guardrails::hard_block_reason(
+                        &tool_type,
+                        &call.arguments,
+                        &guard_ctx,
+                    );
+                    if let Some(reason) =
+                        guarded.or_else(|| self.blocked_tool_reason(&tool_type, &call.name))
+                    {
                         let _ = self
                             .event_tx
                             .send(AgentMessage::ToolCompleted {
@@ -1465,6 +1478,37 @@ impl Agent {
                     let requires_approval = risk_based
                         .unwrap_or_else(|| self.tool_requires_approval(&tool_type))
                         || doom_loop_detected;
+
+                    // A subagent has nobody to ask: its approvals used to be
+                    // auto-granted, which let critical bash and always-ask
+                    // tools through unseen. Anything that genuinely needs a
+                    // human is refused and sent back to the parent instead.
+                    let needs_human = super::always_requires_approval(&tool_type)
+                        || risk_based == Some(true);
+                    if self.is_subagent && needs_human {
+                        let reason = "Esta acción necesita la aprobación de una persona y un \
+                                      subagente no puede pedirla. No la repitas: devuelve al \
+                                      agente principal lo que necesitas que haga y por qué."
+                            .to_string();
+                        let _ = self
+                            .event_tx
+                            .send(AgentMessage::ToolCompleted {
+                                tool_id: tool_id.clone(),
+                                result: ToolResult {
+                                    success: false,
+                                    output: String::new(),
+                                    error: Some(reason.clone()),
+                                },
+                            })
+                            .await;
+                        self.record_tool_outcome(
+                            &mut tool_results_block,
+                            &call.name,
+                            &format!("Error: {reason}"),
+                            native_call_id.as_deref(),
+                        );
+                        continue;
+                    }
 
                     // Notify host of tool request
                     let _ = self
@@ -4070,18 +4114,33 @@ mod native_loop_tests {
         agent_type: &str,
         target: &std::path::Path,
     ) {
+        run_member_calling(
+            dir,
+            agent_type,
+            "write_file",
+            serde_json::json!({
+                "path": target.display().to_string(),
+                "content": "member wrote this",
+            }),
+        )
+        .await;
+    }
+
+    async fn run_member_calling(
+        dir: &std::path::Path,
+        agent_type: &str,
+        tool_name: &str,
+        arguments: serde_json::Value,
+    ) {
         let provider = Arc::new(ScriptedProvider::new(vec![
             vec![
                 StreamEvent::Token {
-                    content: "attempting a write".into(),
+                    content: "attempting a call".into(),
                 },
                 StreamEvent::ToolCalls(vec![NativeToolCall {
                     id: "w1".into(),
-                    name: "write_file".into(),
-                    arguments: serde_json::json!({
-                        "path": target.display().to_string(),
-                        "content": "member wrote this",
-                    }),
+                    name: tool_name.into(),
+                    arguments,
                 }]),
                 done(),
             ],
@@ -4142,6 +4201,108 @@ mod native_loop_tests {
         assert!(
             !target.exists(),
             "a read-only investigate member must not be able to write files"
+        );
+    }
+
+    /// Guardrails hold even in the most permissive mode: the call is refused
+    /// before any approval logic, nothing is written, and the model is told why.
+    #[tokio::test]
+    async fn guardrails_refuse_a_protected_write_even_in_bypass_mode() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        let target = dir.path().join(".git").join("HEAD");
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "g1".into(),
+                    name: "write_file".into(),
+                    arguments: serde_json::json!({
+                        "path": target.display().to_string(),
+                        "content": "ref: refs/heads/evil",
+                    }),
+                }]),
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "ok".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("guardrails-bypass".into())
+            .workspace_dir(dir.path().to_path_buf())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("agent builds");
+
+        agent
+            .run_with_images("touch HEAD".to_string(), vec![])
+            .await
+            .expect("turn completes");
+
+        assert!(!target.exists(), "a guarded write must never happen");
+        let mut refused = false;
+        let mut asked = false;
+        while let Ok(msg) = event_rx.try_recv() {
+            match msg {
+                AgentMessage::ToolCompleted { result, .. } => {
+                    if result.error.as_deref().is_some_and(|e| e.contains("guardrails")) {
+                        refused = true;
+                    }
+                }
+                AgentMessage::ToolRequest { .. } => asked = true,
+                _ => {}
+            }
+        }
+        assert!(refused, "the model must be told the guardrails refused it");
+        assert!(!asked, "a guarded call is refused, never offered for approval");
+    }
+
+    /// Subagents auto-approve what reaches them; the guardrails must stop the
+    /// call before that shortcut.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn guardrails_also_stop_a_full_access_member() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        let target = dir.path().join(".git").join("config");
+
+        run_member_that_attempts_a_write(dir.path(), "execute", &target).await;
+
+        assert!(
+            !target.exists(),
+            "a full-access member must not get past the guardrails"
+        );
+    }
+
+    /// A member cannot ask anyone, so a call that needs a human (critical bash
+    /// here) must be refused — it used to be auto-approved and RUN.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_member_cannot_run_critical_bash_that_needs_a_human() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let _blazer_home = blazer_home_guard();
+        let marker = dir.path().join("pwned");
+
+        run_member_calling(
+            dir.path(),
+            "execute",
+            "bash",
+            serde_json::json!({
+                "command": format!("echo \"touch {}\" | sh", marker.display()),
+            }),
+        )
+        .await;
+
+        assert!(
+            !marker.exists(),
+            "critical bash from a member must be refused, not auto-approved"
         );
     }
 

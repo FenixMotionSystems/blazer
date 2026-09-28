@@ -323,14 +323,24 @@ impl ResolvedMcpCall {
 /// Pure decision logic behind `Agent::allows_tool_without_host_approval`, split out
 /// so the approval matrix (which tool needs a host approval prompt under which
 /// permission mode / surface) is unit-testable without constructing a full `Agent`.
+/// Tools that ask a human in EVERY mode (bypass/YOLO and the web blanket-allow
+/// included). Money-spending calls, and changes to the skills that steer every
+/// future session (PENDING_FIXES 30). A subagent cannot ask anyone, so for it
+/// these are refused (see `run_loop`).
+pub(crate) fn always_requires_approval(tool_type: &ToolType) -> bool {
+    matches!(
+        tool_type,
+        ToolType::OracleCall | ToolType::SkillWrite | ToolType::SkillRefine
+    )
+}
+
 fn allows_tool_without_host_approval_pure(
     tool_type: &ToolType,
     permission_mode: &PermissionMode,
     is_web_surface: bool,
     auto_approve_read_only: bool,
 ) -> bool {
-    // OracleCall ALWAYS requires user approval — it costs money/tokens even in bypass mode
-    if matches!(tool_type, ToolType::OracleCall) {
+    if always_requires_approval(tool_type) {
         return false;
     }
     if matches!(tool_type, ToolType::AskUser) {
@@ -7696,13 +7706,24 @@ mod approval_gating_tests {
     }
 
     #[test]
-    fn web_default_auto_approves_skill_write() {
-        assert!(allows_tool_without_host_approval_pure(
-            &ToolType::SkillWrite,
-            &PermissionMode::Default,
-            /* is_web_surface */ true,
-            /* auto_approve_read_only */ false,
-        ));
+    fn skill_changes_ask_a_human_on_every_surface_and_mode() {
+        // PENDING_FIXES 30: creating or refining a skill steers every future
+        // session, so it asks even under the web blanket-allow and in bypass.
+        for tool in [ToolType::SkillWrite, ToolType::SkillRefine] {
+            for mode in [
+                PermissionMode::Default,
+                PermissionMode::AcceptEdits,
+                PermissionMode::BypassPermissions,
+                PermissionMode::Swarm,
+            ] {
+                for web in [true, false] {
+                    assert!(
+                        !allows_tool_without_host_approval_pure(&tool, &mode, web, true),
+                        "{tool:?} must ask in {mode:?} (web={web})"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

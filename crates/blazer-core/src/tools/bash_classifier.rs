@@ -217,6 +217,11 @@ fn strip_wrappers(cmd: &str) -> &str {
     s
 }
 
+/// Shared with `guardrails`, which refuses fork bombs outright.
+pub(crate) fn is_fork_bomb_pub(cmd: &str) -> bool {
+    is_fork_bomb(cmd.trim())
+}
+
 fn is_fork_bomb(cmd: &str) -> bool {
     if cmd.contains(":(){ :|:&};:") || cmd.contains(":(){ :|:& };:") {
         return true;

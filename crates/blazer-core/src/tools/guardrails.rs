@@ -1,0 +1,802 @@
+//! Hard guardrails: tool calls that are refused instantly, in EVERY permission
+//! mode (the future YOLO included) and for subagents too, without asking
+//! anyone. The model gets the reason back as the tool result and has to take
+//! another route.
+//!
+//! Two kinds of protected places:
+//! - **Protected subtrees**: nothing inside them may be written, moved or
+//!   deleted (`~/.ssh`, `~/.gnupg`, `/etc`, `/usr`, `/boot`, system binary and
+//!   kernel dirs, and any `.git` directory).
+//! - **Protected roots**: they may not be deleted or moved as a whole, nor
+//!   emptied with a glob, but work inside them is fine (`/`, `/home`, the
+//!   user's home, the workspace root, the repository root).
+//!
+//! Deliberately narrow: `rm -rf target/` or `rm -rf /home/me/proj/target`
+//! must keep working. Anything merely risky is the job of the approval layer
+//! (`bash_classifier`), not of this module.
+
+use std::path::{Component, Path, PathBuf};
+
+use blazer_common::tools::ToolType;
+
+/// Where the call runs: what "~", "." and relative paths mean.
+#[derive(Debug, Clone, Default)]
+pub struct GuardContext {
+    pub home: Option<PathBuf>,
+    pub workspace_root: Option<PathBuf>,
+    /// Directory that holds `.git` for the workspace, if any.
+    pub repo_root: Option<PathBuf>,
+}
+
+impl GuardContext {
+    /// Build from the agent's workspace directory, the process HOME, and the
+    /// nearest enclosing git repository.
+    pub fn for_workspace(workspace_root: Option<&Path>) -> Self {
+        let home = std::env::var_os("HOME")
+            .filter(|h| !h.is_empty())
+            .map(PathBuf::from);
+        let workspace_root = workspace_root.map(Path::to_path_buf);
+        let repo_root = workspace_root.as_deref().and_then(find_repo_root);
+        Self {
+            home,
+            workspace_root,
+            repo_root,
+        }
+    }
+}
+
+fn find_repo_root(start: &Path) -> Option<PathBuf> {
+    start
+        .ancestors()
+        .find(|dir| dir.join(".git").exists())
+        .map(Path::to_path_buf)
+}
+
+/// Why this call must not run at all, or `None` if the guardrails have no
+/// objection (the normal approval rules still apply afterwards).
+pub fn hard_block_reason(
+    tool: &ToolType,
+    args: &serde_json::Value,
+    ctx: &GuardContext,
+) -> Option<String> {
+    let str_arg = |key: &str| args.get(key).and_then(|v| v.as_str());
+    let cwd = str_arg("cwd")
+        .map(|c| resolve(c, ctx, None))
+        .or_else(|| ctx.workspace_root.clone());
+    match tool {
+        ToolType::WriteFile | ToolType::EditFile => str_arg("path")
+            .and_then(|p| write_block(&resolve(p, ctx, cwd.as_deref()), ctx)),
+        ToolType::MoveFile => {
+            if let Some(reason) =
+                str_arg("from").and_then(|p| delete_block(&resolve(p, ctx, cwd.as_deref()), ctx))
+            {
+                return Some(reason);
+            }
+            str_arg("to").and_then(|p| write_block(&resolve(p, ctx, cwd.as_deref()), ctx))
+        }
+        ToolType::CopyFile => {
+            str_arg("to").and_then(|p| write_block(&resolve(p, ctx, cwd.as_deref()), ctx))
+        }
+        ToolType::Bash | ToolType::WorkspaceExec => {
+            str_arg("command").and_then(|c| command_block(c, ctx, cwd.as_deref()))
+        }
+        ToolType::SuperShellSpawn | ToolType::SuperShellWrite => {
+            str_arg("text").and_then(|c| command_block(c, ctx, cwd.as_deref()))
+        }
+        _ => None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Paths
+// ---------------------------------------------------------------------------
+
+const SYSTEM_SUBTREES: &[&str] = &[
+    "/etc", "/usr", "/boot", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/sys", "/proc",
+];
+
+/// Writing here is never legitimate for an agent. `/dev` is handled apart
+/// because redirecting to `/dev/null` is everyday shell.
+fn protected_subtrees(ctx: &GuardContext) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = SYSTEM_SUBTREES.iter().map(PathBuf::from).collect();
+    if let Some(home) = &ctx.home {
+        out.push(home.join(".ssh"));
+        out.push(home.join(".gnupg"));
+    }
+    out
+}
+
+fn protected_roots(ctx: &GuardContext) -> Vec<PathBuf> {
+    let mut out = vec![PathBuf::from("/"), PathBuf::from("/home")];
+    out.extend(ctx.home.clone());
+    out.extend(ctx.workspace_root.clone());
+    out.extend(ctx.repo_root.clone());
+    out
+}
+
+/// Expand `~`, `$HOME`, `${HOME}`, make relative paths absolute against `cwd`,
+/// and normalise `.`/`..` lexically.
+fn resolve(raw: &str, ctx: &GuardContext, cwd: Option<&Path>) -> PathBuf {
+    let home = ctx.home.as_deref();
+    let expanded: PathBuf = if raw == "~" {
+        home.map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from(raw))
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        home.map(|h| h.join(rest)).unwrap_or_else(|| PathBuf::from(raw))
+    } else if let Some(rest) = raw
+        .strip_prefix("$HOME")
+        .or_else(|| raw.strip_prefix("${HOME}"))
+    {
+        match home {
+            Some(h) => h.join(rest.trim_start_matches('/')),
+            None => PathBuf::from(raw),
+        }
+    } else {
+        PathBuf::from(raw)
+    };
+    let absolute = if expanded.is_absolute() {
+        expanded
+    } else {
+        match cwd {
+            Some(dir) => dir.join(expanded),
+            None => expanded,
+        }
+    };
+    normalize(&absolute)
+}
+
+fn normalize(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    if out.as_os_str().is_empty() {
+        PathBuf::from("/")
+    } else {
+        out
+    }
+}
+
+/// The path as the OS will actually reach it: follow symlinks in the part that
+/// exists, keep the rest as written. A symlink inside the workspace that points
+/// at `~/.ssh` must not be a way around the guard.
+fn real_path(path: &Path) -> PathBuf {
+    let mut existing = path.to_path_buf();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(&existing) {
+            let mut out = canon;
+            for part in tail.iter().rev() {
+                out.push(part);
+            }
+            return out;
+        }
+        match (existing.file_name().map(|n| n.to_os_string()), existing.parent()) {
+            (Some(name), Some(parent)) => {
+                tail.push(name);
+                existing = parent.to_path_buf();
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
+fn is_git_internal(path: &Path) -> bool {
+    path.components()
+        .any(|c| matches!(c, Component::Normal(n) if n == ".git"))
+}
+
+fn both_forms(path: &Path) -> [PathBuf; 2] {
+    [path.to_path_buf(), real_path(path)]
+}
+
+fn write_block(path: &Path, ctx: &GuardContext) -> Option<String> {
+    for p in both_forms(path) {
+        if let Some(sub) = protected_subtrees(ctx).iter().find(|s| p.starts_with(s)) {
+            return Some(format!(
+                "Blocked by Blazer's guardrails: '{}' is inside the protected directory '{}', which an agent may never modify. Work inside the project instead.",
+                path.display(),
+                sub.display()
+            ));
+        }
+        if is_git_internal(&p) {
+            return Some(format!(
+                "Blocked by Blazer's guardrails: '{}' is inside a .git directory. Change the repository with the git tool, never by editing .git by hand.",
+                path.display()
+            ));
+        }
+    }
+    None
+}
+
+fn delete_block(path: &Path, ctx: &GuardContext) -> Option<String> {
+    if let Some(reason) = write_block(path, ctx) {
+        return Some(reason);
+    }
+    for p in both_forms(path) {
+        // Deleting a protected root, or anything that contains one, wipes it.
+        if let Some(root) = protected_roots(ctx).iter().find(|r| r.starts_with(&p)) {
+            return Some(format!(
+                "Blocked by Blazer's guardrails: deleting or moving '{}' would remove '{}' as a whole. Remove the specific files or folders inside it instead.",
+                path.display(),
+                root.display()
+            ));
+        }
+    }
+    None
+}
+
+/// `rm -rf ~/*`: a glob that is the last component means "everything in the
+/// parent", so the parent is what is really being emptied.
+fn glob_parent(path: &Path) -> Option<PathBuf> {
+    let name = path.file_name()?.to_string_lossy();
+    if name.contains('*') || name.contains('?') || name.contains('[') {
+        path.parent().map(Path::to_path_buf)
+    } else {
+        None
+    }
+}
+
+fn delete_block_with_glob(raw: &str, ctx: &GuardContext, cwd: Option<&Path>) -> Option<String> {
+    let path = resolve(raw, ctx, cwd);
+    if let Some(parent) = glob_parent(&path) {
+        if protected_roots(ctx).iter().any(|r| *r == parent) {
+            return Some(format!(
+                "Blocked by Blazer's guardrails: '{}' would empty '{}' entirely. Name the specific files or folders to remove.",
+                raw,
+                parent.display()
+            ));
+        }
+        return write_block(&parent, ctx);
+    }
+    delete_block(&path, ctx)
+}
+
+// ---------------------------------------------------------------------------
+// Commands
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, PartialEq)]
+enum Tok {
+    Word(String),
+    /// `;`, `&&`, `||`, `|`, `&`, newline: ends a simple command.
+    Sep,
+    /// `>` / `>>` (any fd): the next word is written to.
+    Redirect,
+}
+
+/// Small shell lexer: quotes, backslash escapes, command separators and
+/// output redirections. Enough to find what a command deletes or writes; it
+/// does not try to be a full shell.
+fn lex(input: &str) -> Vec<Tok> {
+    let mut out = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut chars = input.chars().peekable();
+    let flush = |word: &mut String, in_word: &mut bool, out: &mut Vec<Tok>| {
+        if *in_word {
+            out.push(Tok::Word(std::mem::take(word)));
+            *in_word = false;
+        }
+    };
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' => {
+                in_word = true;
+                for q in chars.by_ref() {
+                    if q == '\'' {
+                        break;
+                    }
+                    word.push(q);
+                }
+            }
+            '"' => {
+                in_word = true;
+                while let Some(q) = chars.next() {
+                    match q {
+                        '"' => break,
+                        '\\' => {
+                            if let Some(n) = chars.next() {
+                                word.push(n);
+                            }
+                        }
+                        _ => word.push(q),
+                    }
+                }
+            }
+            '\\' => {
+                in_word = true;
+                if let Some(n) = chars.next() {
+                    if n != '\n' {
+                        word.push(n);
+                    }
+                }
+            }
+            ';' | '\n' | '|' | '&' | '(' | ')' | '`' => {
+                // `2>&1` / `&>`: an ampersand glued to a redirect is not a separator.
+                if c == '&' && chars.peek() == Some(&'>') {
+                    flush(&mut word, &mut in_word, &mut out);
+                    chars.next();
+                    if chars.peek() == Some(&'>') {
+                        chars.next();
+                    }
+                    out.push(Tok::Redirect);
+                    continue;
+                }
+                flush(&mut word, &mut in_word, &mut out);
+                if matches!(c, '|' | '&') && chars.peek() == Some(&c) {
+                    chars.next();
+                }
+                out.push(Tok::Sep);
+            }
+            '>' => {
+                // A leading fd number (`2>`) belongs to the redirect.
+                if in_word && word.chars().all(|d| d.is_ascii_digit()) {
+                    word.clear();
+                    in_word = false;
+                } else {
+                    flush(&mut word, &mut in_word, &mut out);
+                }
+                if chars.peek() == Some(&'>') {
+                    chars.next();
+                }
+                if chars.peek() == Some(&'&') {
+                    // `>&2`: duplicating a descriptor writes no file.
+                    chars.next();
+                    while chars.peek().is_some_and(|d| d.is_ascii_digit() || *d == '-') {
+                        chars.next();
+                    }
+                    continue;
+                }
+                out.push(Tok::Redirect);
+            }
+            c if c.is_whitespace() => flush(&mut word, &mut in_word, &mut out),
+            _ => {
+                in_word = true;
+                word.push(c);
+            }
+        }
+    }
+    flush(&mut word, &mut in_word, &mut out);
+    out
+}
+
+/// Split into simple commands, collecting redirect targets separately.
+fn simple_commands(input: &str) -> Vec<(Vec<String>, Vec<String>)> {
+    let mut cmds = Vec::new();
+    let mut words = Vec::new();
+    let mut redirects = Vec::new();
+    let mut expect_redirect = false;
+    for tok in lex(input) {
+        match tok {
+            Tok::Sep => {
+                if !words.is_empty() || !redirects.is_empty() {
+                    cmds.push((std::mem::take(&mut words), std::mem::take(&mut redirects)));
+                }
+                expect_redirect = false;
+            }
+            Tok::Redirect => expect_redirect = true,
+            Tok::Word(w) => {
+                if expect_redirect {
+                    redirects.push(w);
+                    expect_redirect = false;
+                } else {
+                    words.push(w);
+                }
+            }
+        }
+    }
+    if !words.is_empty() || !redirects.is_empty() {
+        cmds.push((words, redirects));
+    }
+    cmds
+}
+
+const PREFIX_WRAPPERS: &[&str] = &[
+    "sudo", "doas", "env", "nice", "nohup", "ionice", "time", "command", "exec", "builtin",
+];
+
+/// Drop `sudo -u x`, `env A=B`, `nice -n 5`… so the real program is first.
+fn strip_prefixes(words: &[String]) -> &[String] {
+    let mut i = 0;
+    while i < words.len() {
+        let w = words[i].as_str();
+        if PREFIX_WRAPPERS.contains(&w) {
+            i += 1;
+            // Their own options and VAR=value assignments.
+            while i < words.len()
+                && (words[i].starts_with('-') || words[i].contains('=') && !words[i].starts_with('/'))
+            {
+                // `-n 5`, `-u user`: a short option with a separate value.
+                if matches!(words[i].as_str(), "-n" | "-u" | "-g" | "-c") && i + 1 < words.len() {
+                    i += 1;
+                }
+                i += 1;
+            }
+        } else if w.contains('=') && !w.starts_with('/') && !w.starts_with('-') {
+            i += 1; // VAR=value before the command
+        } else {
+            break;
+        }
+    }
+    &words[i..]
+}
+
+fn program_name(word: &str) -> &str {
+    word.rsplit('/').next().unwrap_or(word)
+}
+
+fn operands(args: &[String]) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut after_dashdash = false;
+    for a in args {
+        if !after_dashdash && a == "--" {
+            after_dashdash = true;
+            continue;
+        }
+        if !after_dashdash && a.starts_with('-') && a.len() > 1 {
+            continue;
+        }
+        out.push(a.as_str());
+    }
+    out
+}
+
+fn is_block_device(path: &str) -> bool {
+    let Some(dev) = path.strip_prefix("/dev/") else {
+        return false;
+    };
+    ["sd", "hd", "vd", "xvd", "nvme", "mmcblk", "disk", "md", "dm-", "loop", "mapper/"]
+        .iter()
+        .any(|p| dev.starts_with(p))
+}
+
+fn is_harmless_device(path: &str) -> bool {
+    matches!(
+        path,
+        "/dev/null" | "/dev/stdout" | "/dev/stderr" | "/dev/tty" | "/dev/zero"
+    ) || path.starts_with("/dev/fd/")
+}
+
+fn command_block(command: &str, ctx: &GuardContext, cwd: Option<&Path>) -> Option<String> {
+    if crate::tools::bash_classifier::is_fork_bomb_pub(command) {
+        return Some(
+            "Blocked by Blazer's guardrails: this is a fork bomb.".to_string(),
+        );
+    }
+    // `cd dir && …` changes what relative paths mean for the rest of the line.
+    let mut cwd_buf: Option<PathBuf> = cwd.map(Path::to_path_buf);
+    for (words, redirects) in simple_commands(command) {
+        let cwd = cwd_buf.as_deref();
+        if words.first().map(String::as_str) == Some("cd") {
+            let dest = words.get(1).map(String::as_str).unwrap_or("~");
+            cwd_buf = Some(resolve(dest, ctx, cwd));
+            continue;
+        }
+        for target in &redirects {
+            if is_harmless_device(target) {
+                continue;
+            }
+            if is_block_device(target) {
+                return Some(format!(
+                    "Blocked by Blazer's guardrails: writing to the disk device '{target}' destroys its data."
+                ));
+            }
+            if let Some(reason) = write_block(&resolve(target, ctx, cwd), ctx) {
+                return Some(reason);
+            }
+        }
+        let words = strip_prefixes(&words);
+        let Some((first, args)) = words.split_first() else {
+            continue;
+        };
+        let prog = program_name(first);
+        // `bash -c '…'`, `sh -c`, `eval …`: check the payload as a command.
+        if matches!(prog, "bash" | "sh" | "zsh" | "dash" | "fish") {
+            if let Some(pos) = args.iter().position(|a| a == "-c" || a == "-lc") {
+                if let Some(payload) = args.get(pos + 1) {
+                    if let Some(reason) = command_block(payload, ctx, cwd) {
+                        return Some(reason);
+                    }
+                }
+            }
+            continue;
+        }
+        if prog == "eval" {
+            if let Some(reason) = command_block(&args.join(" "), ctx, cwd) {
+                return Some(reason);
+            }
+            continue;
+        }
+        let reason = match prog {
+            "rm" | "rmdir" | "unlink" | "shred" | "srm" => operands(args)
+                .into_iter()
+                .find_map(|p| {
+                    if prog == "shred" && is_block_device(p) {
+                        return Some(format!(
+                            "Blocked by Blazer's guardrails: shredding the disk device '{p}' destroys its data."
+                        ));
+                    }
+                    delete_block_with_glob(p, ctx, cwd)
+                }),
+            "mv" => {
+                let ops = operands(args);
+                match ops.split_last() {
+                    Some((dest, sources)) if !sources.is_empty() => sources
+                        .iter()
+                        .find_map(|s| delete_block_with_glob(s, ctx, cwd))
+                        .or_else(|| write_block(&resolve(dest, ctx, cwd), ctx)),
+                    _ => None,
+                }
+            }
+            "cp" | "install" | "rsync" | "ln" => {
+                let ops = operands(args);
+                let target = if args.iter().any(|a| a == "-t" || a.starts_with("--target-directory"))
+                {
+                    None
+                } else {
+                    ops.last().copied().filter(|_| ops.len() >= 2)
+                };
+                let delete_extra = prog == "rsync" && args.iter().any(|a| a.starts_with("--delete"));
+                target.and_then(|t| {
+                    let path = resolve(t, ctx, cwd);
+                    if delete_extra {
+                        delete_block(&path, ctx)
+                    } else {
+                        write_block(&path, ctx)
+                    }
+                })
+            }
+            "tee" | "truncate" | "touch" => operands(args)
+                .into_iter()
+                .filter(|p| !is_harmless_device(p))
+                .find_map(|p| write_block(&resolve(p, ctx, cwd), ctx)),
+            "chmod" | "chown" | "chgrp" | "setfacl" | "chattr" => {
+                let recursive = args
+                    .iter()
+                    .any(|a| a == "-R" || a == "--recursive" || (a.starts_with('-') && !a.starts_with("--") && a.contains('R')));
+                operands(args).into_iter().skip(1).find_map(|p| {
+                    let path = resolve(p, ctx, cwd);
+                    if recursive {
+                        delete_block(&path, ctx)
+                    } else {
+                        write_block(&path, ctx)
+                    }
+                })
+            }
+            "dd" => args.iter().find_map(|a| {
+                let of = a.strip_prefix("of=")?;
+                if is_harmless_device(of) {
+                    return None;
+                }
+                if is_block_device(of) {
+                    return Some(format!(
+                        "Blocked by Blazer's guardrails: dd onto the disk device '{of}' destroys its data."
+                    ));
+                }
+                write_block(&resolve(of, ctx, cwd), ctx)
+            }),
+            p if p.starts_with("mkfs") || matches!(p, "wipefs" | "mkswap" | "fdisk" | "sfdisk" | "parted" | "sgdisk" | "blkdiscard") => {
+                Some(format!(
+                    "Blocked by Blazer's guardrails: '{p}' formats or repartitions disks."
+                ))
+            }
+            "find" => {
+                let deletes = args.iter().any(|a| a == "-delete")
+                    || args.windows(2).any(|w| w[0] == "-exec" && program_name(&w[1]) == "rm");
+                // With a filter it deletes matches, not the whole tree:
+                // `find . -name '*.o' -delete` is everyday cleanup.
+                let filtered = args.iter().any(|a| {
+                    matches!(
+                        a.as_str(),
+                        "-name" | "-iname" | "-path" | "-ipath" | "-regex" | "-iregex"
+                            | "-newer" | "-mtime" | "-mmin" | "-size" | "-empty" | "-type"
+                    )
+                });
+                if deletes {
+                    // Start points come before the first expression token.
+                    args.iter()
+                        .take_while(|a| !a.starts_with('-') && *a != "(" && *a != "!")
+                        .find_map(|p| {
+                            let path = resolve(p, ctx, cwd);
+                            if filtered {
+                                write_block(&path, ctx)
+                            } else {
+                                delete_block(&path, ctx)
+                            }
+                        })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if reason.is_some() {
+            return reason;
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn ctx() -> GuardContext {
+        GuardContext {
+            home: Some(PathBuf::from("/home/ana")),
+            workspace_root: Some(PathBuf::from("/home/ana/proyectos/app")),
+            repo_root: Some(PathBuf::from("/home/ana/proyectos/app")),
+        }
+    }
+
+    fn bash(cmd: &str) -> Option<String> {
+        hard_block_reason(&ToolType::Bash, &json!({ "command": cmd }), &ctx())
+    }
+
+    fn blocked(cmd: &str) {
+        assert!(bash(cmd).is_some(), "expected BLOCK: {cmd}");
+    }
+
+    fn allowed(cmd: &str) {
+        assert!(bash(cmd).is_none(), "expected ALLOW: {cmd} -> {:?}", bash(cmd));
+    }
+
+    #[test]
+    fn deleting_protected_roots_is_blocked() {
+        blocked("rm -rf /");
+        blocked("rm -rf ~");
+        blocked("rm -rf ~/");
+        blocked("rm -rf $HOME");
+        blocked("rm -rf \"${HOME}\"");
+        blocked("rm -rf /home");
+        blocked("rm -rf /home/ana");
+        blocked("rm -rf .");
+        blocked("rm -rf ./");
+        blocked("rm -rf ..");
+        blocked("rm -rf /home/ana/proyectos/app");
+        blocked("mv /home/ana/proyectos/app /tmp/x");
+    }
+
+    #[test]
+    fn emptying_a_protected_root_with_a_glob_is_blocked() {
+        blocked("rm -rf ~/*");
+        blocked("rm -rf *");
+        blocked("rm -rf ./*");
+        blocked("rm -rf /*");
+    }
+
+    #[test]
+    fn protected_subtrees_cannot_be_touched() {
+        blocked("rm ~/.ssh/id_ed25519");
+        blocked("rm -rf ~/.gnupg");
+        blocked("echo x > ~/.ssh/authorized_keys");
+        blocked("echo x >> /etc/hosts");
+        blocked("cp key.pub ~/.ssh/authorized_keys");
+        blocked("tee /etc/sudoers.d/agent");
+        blocked("sudo rm -rf /usr/lib/foo");
+        blocked("mv evil /usr/local/bin/ls");
+        blocked("chmod -R 777 /");
+        blocked("chown -R ana ~/");
+    }
+
+    #[test]
+    fn the_git_directory_is_off_limits() {
+        blocked("rm -rf .git");
+        blocked("rm -rf .git/objects");
+        blocked("echo x > .git/HEAD");
+        let edit = hard_block_reason(&ToolType::EditFile, &json!({ "path": ".git/config" }), &ctx());
+        assert!(edit.is_some());
+    }
+
+    #[test]
+    fn disk_destroyers_and_fork_bombs_are_blocked() {
+        blocked("mkfs.ext4 /dev/sdb1");
+        blocked("dd if=/dev/zero of=/dev/sda bs=1M");
+        blocked("wipefs -a /dev/nvme0n1");
+        blocked("shred -n 3 /dev/sda");
+        blocked("cat img > /dev/sdb");
+        blocked(":(){ :|:& };:");
+    }
+
+    #[test]
+    fn wrappers_do_not_hide_the_payload() {
+        blocked("bash -c 'rm -rf ~'");
+        blocked("sh -c \"rm -rf /\"");
+        blocked("eval rm -rf ~");
+        blocked("cd /tmp && rm -rf ~");
+        blocked("ls; rm -rf /home/ana");
+        blocked("env FOO=1 nice -n 5 rm -rf /");
+        blocked("find ~ -delete");
+        blocked("find / -exec rm {} ;");
+        blocked("find ~/.ssh -name '*' -delete");
+        blocked("echo `rm -rf ~`");
+        blocked("echo $(rm -rf ~)");
+    }
+
+    #[test]
+    fn cd_changes_what_relative_paths_mean() {
+        allowed("cd /tmp/scratch && rm -rf *");
+        blocked("cd ~ && rm -rf *");
+        blocked("cd src && rm -rf ../..");
+    }
+
+    #[test]
+    fn everyday_commands_are_not_blocked() {
+        allowed("rm -rf target");
+        allowed("rm -rf target/ node_modules");
+        allowed("rm -rf /home/ana/proyectos/app/target");
+        allowed("rm -rf ./build/*");
+        allowed("rm -f src/old.rs");
+        allowed("cargo build 2>&1 > /dev/null");
+        allowed("make >/dev/null 2>&1");
+        allowed("echo hi >&2");
+        allowed("ls -la ~/.ssh");
+        allowed("cat ~/.ssh/id_ed25519.pub");
+        allowed("git status");
+        allowed("git log --oneline > log.txt");
+        allowed("dd if=/dev/zero of=disk.img bs=1M count=10");
+        allowed("find . -name '*.o' -delete");
+        allowed("cp -r src /tmp/backup");
+        allowed("mv notes.md docs/");
+        allowed("chmod +x scripts/run.sh");
+        allowed("rsync -a src/ /tmp/mirror/");
+        allowed("rm -rf /tmp/scratch");
+    }
+
+    #[test]
+    fn write_tools_respect_the_same_places() {
+        let c = ctx();
+        let block = |tool: ToolType, args: serde_json::Value| hard_block_reason(&tool, &args, &c);
+        assert!(block(ToolType::WriteFile, json!({ "path": "~/.ssh/config" })).is_some());
+        assert!(block(ToolType::WriteFile, json!({ "path": "/etc/hosts" })).is_some());
+        assert!(block(ToolType::WriteFile, json!({ "path": "src/main.rs" })).is_none());
+        assert!(block(ToolType::EditFile, json!({ "path": "/home/ana/.bashrc" })).is_none());
+        assert!(block(ToolType::MoveFile, json!({ "from": "/home/ana/proyectos/app", "to": "/tmp/a" })).is_some());
+        assert!(block(ToolType::MoveFile, json!({ "from": "a.txt", "to": "~/.ssh/a.txt" })).is_some());
+        assert!(block(ToolType::MoveFile, json!({ "from": "a.txt", "to": "b.txt" })).is_none());
+        assert!(block(ToolType::CopyFile, json!({ "from": "a", "to": "/usr/bin/a" })).is_some());
+        assert!(block(ToolType::ReadFile, json!({ "path": "~/.ssh/id_ed25519" })).is_none());
+    }
+
+    #[test]
+    fn shell_tools_other_than_bash_are_checked_too() {
+        let c = ctx();
+        assert!(hard_block_reason(&ToolType::WorkspaceExec, &json!({ "command": "rm -rf /" }), &c).is_some());
+        assert!(hard_block_reason(&ToolType::SuperShellWrite, &json!({ "shell_id": "s1", "text": "rm -rf ~\n" }), &c).is_some());
+        assert!(hard_block_reason(&ToolType::SuperShellWrite, &json!({ "shell_id": "s1", "text": "cargo test\n" }), &c).is_none());
+    }
+
+    #[test]
+    fn a_symlink_into_a_protected_dir_does_not_get_around_the_guard() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let ssh = home.join(".ssh");
+        let ws = home.join("ws");
+        std::fs::create_dir_all(&ssh).unwrap();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::os::unix::fs::symlink(&ssh, ws.join("keys")).unwrap();
+        let c = GuardContext {
+            home: Some(std::fs::canonicalize(&home).unwrap()),
+            workspace_root: Some(std::fs::canonicalize(&ws).unwrap()),
+            repo_root: None,
+        };
+        let r = hard_block_reason(&ToolType::WriteFile, &json!({ "path": "keys/authorized_keys" }), &c);
+        assert!(r.is_some(), "symlinked write into ~/.ssh must be blocked");
+    }
+
+    #[test]
+    fn relative_paths_follow_the_cwd_argument() {
+        let c = ctx();
+        let r = hard_block_reason(&ToolType::Bash, &json!({ "command": "rm -rf ..", "cwd": "/home/ana/proyectos/app/src" }), &c);
+        assert!(r.is_some(), "rm -rf .. from src/ deletes the repo root");
+        let ok = hard_block_reason(&ToolType::Bash, &json!({ "command": "rm -rf old", "cwd": "/home/ana/proyectos/app/src" }), &c);
+        assert!(ok.is_none());
+    }
+}
