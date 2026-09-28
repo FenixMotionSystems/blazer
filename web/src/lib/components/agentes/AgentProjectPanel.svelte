@@ -759,9 +759,15 @@
 </div>
 
 <style>
+  /* The modal body lays this out as a flex ROW item. Without flex:1 +
+     min-width:0 it cannot shrink below the sum of both panes' unbreakable
+     lines (input hints, code), so it grew past the modal: the preview was cut
+     on the right and the modal scrolled sideways. */
   .agent-project-panel {
     display: flex;
     flex-direction: column;
+    flex: 1;
+    min-width: 0;
     height: 100%;
     min-height: 400px;
   }
@@ -928,6 +934,7 @@
   .builder-chat {
     flex: 1;
     min-width: 0;
+    overflow: hidden;
     display: flex; flex-direction: column;
   }
   .chat-header {
@@ -1084,6 +1091,7 @@
   .builder-create {
     flex: 1;
     min-width: 0;
+    overflow: hidden;
     display: flex;
     flex-direction: column;
     border-right: 1px solid var(--border);
