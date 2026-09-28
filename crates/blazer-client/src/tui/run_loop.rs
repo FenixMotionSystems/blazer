@@ -21,9 +21,34 @@ fn is_ctrl_c_key(key: &KeyEvent) -> bool {
     }
 }
 
+/// A key event that is only a modifier going down (Ctrl, Shift, Alt, AltGr…).
+/// With REPORT_ALL_KEYS_AS_ESCAPE_CODES the terminal sends these as keys of
+/// their own, and treating them as "some other key" cleared the chat selection
+/// the instant Ctrl went down — so the C of Ctrl+C found nothing to copy.
+fn is_modifier_only(key: &KeyEvent) -> bool {
+    matches!(key.code, KeyCode::Modifier(_))
+}
+
 #[cfg(test)]
 mod ctrl_c_event_tests {
     use super::*;
+
+    #[test]
+    fn pressing_ctrl_alone_is_not_a_key_that_acts() {
+        use crossterm::event::ModifierKeyCode;
+        for m in [
+            ModifierKeyCode::LeftControl,
+            ModifierKeyCode::RightControl,
+            ModifierKeyCode::LeftShift,
+            ModifierKeyCode::LeftAlt,
+            ModifierKeyCode::IsoLevel3Shift,
+        ] {
+            let key = KeyEvent::new(KeyCode::Modifier(m), KeyModifiers::CONTROL);
+            assert!(is_modifier_only(&key), "{m:?}");
+            assert!(!is_ctrl_c_key(&key));
+        }
+        assert!(!is_modifier_only(&KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
+    }
 
     #[test]
     fn accepts_terminal_variants_of_ctrl_c() {
@@ -720,6 +745,9 @@ where
                                 _ => {}
                             }
                         }
+                        // A modifier going down on its own does nothing: it
+                        // must not clear the selection before Ctrl+C lands.
+                        Event::Key(key) if is_modifier_only(&key) => {}
                         Event::Key(key)
                             if key.kind == KeyEventKind::Press
                                 || (key.kind == KeyEventKind::Repeat
