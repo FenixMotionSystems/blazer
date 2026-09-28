@@ -11,6 +11,7 @@ use axum::{
 use blazer_common::llm::{ChatInput, ChatMessage, ImageAttachment, StreamEvent};
 use blazer_common::provider_error::{classify, is_retryable};
 use blazer_common::retry::{backoff_delay, RetryConfig};
+use blazer_common::stream_guard::{guard_events, StreamLimits};
 use futures::stream;
 use serde::Deserialize;
 use tokio::sync::mpsc;
@@ -113,7 +114,7 @@ pub async fn relay_chat_completions(
         return (StatusCode::BAD_REQUEST, "no messages").into_response();
     }
 
-    let (provider, request_options) =
+    let (provider, request_options, limits) =
         match resolve_relay_provider(&state, request.model.as_deref()).await {
             Ok(resolved) => resolved,
             Err(error) => {
@@ -154,7 +155,7 @@ pub async fn relay_chat_completions(
     // keys are superimposed over the provider's TOML layer — the TUI wins
     // key by key. Managed keys are filtered downstream (merge_extra_body).
     input.extra_body = compose_extra_body(&request_options, request.extra);
-    let rx = stream_with_retry(provider, input).await;
+    let rx = stream_with_retry(provider, input, relay_backstop(limits)).await;
 
     if aggregate {
         return aggregate_completion(rx).await;
@@ -221,6 +222,7 @@ async fn resolve_relay_provider(
     (
         Arc<dyn blazer_common::llm::LlmProvider>,
         blazer_common::provider_options::JsonMap,
+        StreamLimits,
     ),
     String,
 > {
@@ -240,7 +242,7 @@ async fn resolve_relay_provider(
             // would now construct a second client per request and throw away
             // the cached one, on the hottest path there is.
             let request_options = lowered_request_options(&handle.config);
-            return Ok((handle.client, request_options));
+            return Ok((handle.client, request_options, handle.config.stream_limits()));
         }
         // Not a provider id: surfaces usually send BARE model names (and model
         // ids can themselves contain '/'), so resolve against the providers'
@@ -248,7 +250,7 @@ async fn resolve_relay_provider(
         // back to the active provider — one GPU serving an entire swarm.
         if let Ok(handle) = state.backend.provider_handle_for_model(model).await {
             let request_options = lowered_request_options(&handle.config);
-            return Ok((handle.client, request_options));
+            return Ok((handle.client, request_options, handle.config.stream_limits()));
         }
         warn!("relay: model '{model}' did not resolve to a provider; using the active provider");
     }
@@ -256,8 +258,28 @@ async fn resolve_relay_provider(
         .backend
         .active_provider_handle()
         .await
-        .map(|handle| (handle.client, lowered_request_options(&handle.config)))
+        .map(|handle| {
+            (
+                handle.client,
+                lowered_request_options(&handle.config),
+                handle.config.stream_limits(),
+            )
+        })
         .map_err(|error| error.to_string())
+}
+
+/// The relay's own deadlines: double the provider's.
+///
+/// The provider client already enforces the exact limits, and it sees things
+/// the relay cannot — SSE keep-alive comments never become events. So the
+/// relay's guard is only a backstop for a provider path that hands back a
+/// channel and never writes to it, and it must not fire first on a provider
+/// that is merely quiet on the wire (OpenRouter's `: PROCESSING` comments).
+fn relay_backstop(limits: StreamLimits) -> StreamLimits {
+    StreamLimits {
+        first_byte: limits.first_byte * 2,
+        silence: limits.silence * 2,
+    }
 }
 
 /// Lower a provider's raw TOML `request_options` through the dialect of its
@@ -590,12 +612,20 @@ async fn aggregate_completion(mut rx: mpsc::Receiver<StreamEvent>) -> Response {
 async fn stream_with_retry(
     provider: Arc<dyn blazer_common::llm::LlmProvider>,
     input: ChatInput,
+    limits: StreamLimits,
 ) -> mpsc::Receiver<StreamEvent> {
     let config = RetryConfig::default();
     let mut last_error: Option<String> = None;
 
     for attempt in 0..config.max_attempts {
-        let mut rx = provider.stream_completion(input.clone(), CancellationToken::new());
+        // Every attempt gets its own deadlines, and so does everything the
+        // caller drains afterwards: the guard wraps the channel, so waiting for
+        // the first event here, and for each following one in the SSE loop,
+        // can never last forever whatever is behind the provider.
+        let mut rx = guard_events(
+            provider.stream_completion(input.clone(), CancellationToken::new()),
+            limits,
+        );
 
         // Peek the first event.
         let first = rx.recv().await;
@@ -1186,5 +1216,111 @@ mod tests {
         // Both layers empty → None: a plain request produces the exact same
         // body as before passthrough existed.
         assert!(compose_extra_body(&serde_json::Map::new(), serde_json::Map::new()).is_none());
+    }
+
+    // ── Stream limits: the relay never waits forever on what is behind it ───
+
+    use blazer_common::llm::{LlmHealth, LlmProvider};
+    use blazer_common::stream_guard::StreamLimits;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::time::Duration;
+
+    /// A provider that opens its channel and then goes quiet (optionally after
+    /// one token), holding the sender so the channel never closes — exactly a
+    /// stalled upstream.
+    struct StalledProvider {
+        first_token: Option<&'static str>,
+    }
+
+    impl LlmProvider for StalledProvider {
+        fn health(&self) -> Pin<Box<dyn Future<Output = anyhow::Result<LlmHealth>> + Send + '_>> {
+            Box::pin(async {
+                Ok(LlmHealth {
+                    status: "ok".into(),
+                    slots_idle: None,
+                    slots_processing: None,
+                })
+            })
+        }
+
+        fn stream_completion(
+            &self,
+            _input: ChatInput,
+            _cancel: CancellationToken,
+        ) -> mpsc::Receiver<StreamEvent> {
+            let (tx, rx) = mpsc::channel(8);
+            let first_token = self.first_token;
+            tokio::spawn(async move {
+                if let Some(text) = first_token {
+                    let _ = tx.send(StreamEvent::Token { content: text.into() }).await;
+                }
+                tokio::time::sleep(Duration::from_secs(3600)).await;
+                drop(tx);
+            });
+            rx
+        }
+    }
+
+    fn ms_limits() -> StreamLimits {
+        StreamLimits {
+            first_byte: Duration::from_millis(150),
+            silence: Duration::from_millis(150),
+        }
+    }
+
+    async fn next(rx: &mut mpsc::Receiver<StreamEvent>) -> Option<StreamEvent> {
+        tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("the relay hung waiting for its provider")
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_never_answers_ends_with_a_first_byte_error() {
+        let provider: Arc<dyn LlmProvider> = Arc::new(StalledProvider { first_token: None });
+        let mut rx = stream_with_retry(provider, ChatInput::default(), ms_limits()).await;
+        match next(&mut rx).await {
+            Some(StreamEvent::Error { message }) => assert!(message.contains("first-byte"), "{message}"),
+            other => panic!("expected the first-byte error, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_stalls_mid_answer_ends_with_a_silence_error_after_its_text() {
+        let provider: Arc<dyn LlmProvider> = Arc::new(StalledProvider {
+            first_token: Some("hola"),
+        });
+        let mut rx = stream_with_retry(provider, ChatInput::default(), ms_limits()).await;
+        assert!(matches!(next(&mut rx).await, Some(StreamEvent::Token { .. })));
+        match next(&mut rx).await {
+            Some(StreamEvent::Error { message }) => assert!(message.contains("silent"), "{message}"),
+            other => panic!("expected the silence error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_stall_reaches_the_client_as_an_error_frame_the_client_can_read() {
+        let mut had_tool_calls = false;
+        let SsePayload::Terminal(frame) = sse_payload_for_event(
+            Some(StreamEvent::Error {
+                message: "no response from the provider within 5 min (first-byte limit)".into(),
+            }),
+            &mut had_tool_calls,
+        ) else {
+            panic!("an error ends the stream");
+        };
+        assert!(frame.contains("\"error\""), "{frame}");
+        assert!(frame.contains("first-byte limit"), "{frame}");
+    }
+
+    #[test]
+    fn the_relay_backstop_is_looser_than_the_client_deadline() {
+        // The clients see keep-alive comments the relay cannot; their own
+        // deadline is the precise one, so the relay's must never fire first on
+        // a provider that is merely quiet on the wire.
+        let limits = StreamLimits::CLOUD;
+        let backstop = relay_backstop(limits);
+        assert!(backstop.first_byte > limits.first_byte);
+        assert!(backstop.silence > limits.silence);
     }
 }
