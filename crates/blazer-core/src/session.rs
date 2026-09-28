@@ -2141,6 +2141,75 @@ mod swarm_event_session_tests {
     }
 }
 
+/// Build the reload-time content for a compaction marker, mirroring the
+/// shape the live `Compacted` event's marker uses
+/// (`App::compaction_marker_content` in blazer-client) so both paths render
+/// identically and the TUI's `parse_compaction_marker` (which keys off the
+/// `"[Compactado"` prefix) recognizes either one.
+///
+/// This has no access to a viewer's chosen language (a session on disk is
+/// read by whichever surface reloads it, TUI or web, in whatever locale that
+/// surface is in) — Spanish is the shared default here, same as the
+/// LLM-produced summary text itself is never translated. The web parses this
+/// same `"[Compactado:{tag}]\n{collapsed}\n{expanded}"` shape (design point
+/// D) rather than getting the numbers back structured a second way.
+fn compaction_reload_marker_content(
+    summary: &str,
+    rung: Option<crate::context_metrics::CompactionLevel>,
+    report: Option<&CompactionReport>,
+) -> String {
+    use crate::context_metrics::CompactionLevel;
+
+    let Some(report) = report else {
+        return format!("[Compactado]\n{}", summary);
+    };
+    let rung = rung.unwrap_or(report.rung);
+
+    let (tag, label) = match rung {
+        CompactionLevel::Auto => ("auto", "resumen"),
+        CompactionLevel::Micro => ("micro", "poda de herramientas"),
+        CompactionLevel::Emergency => ("emergency", "emergencia"),
+    };
+    let collapsed = format!(
+        "Sesión compactada · {} · {} → {} tokens",
+        label,
+        compact_token_count(report.tokens_before as u64),
+        compact_token_count(report.tokens_after as u64)
+    );
+
+    let mut expanded = String::new();
+    if !summary.trim().is_empty() {
+        expanded.push_str(summary.trim());
+        expanded.push_str("\n\n");
+    }
+    expanded.push_str(&format!(
+        "Mensajes: {} → {} · Tokens: {} → {}\n{}",
+        report.messages_before,
+        report.messages_after,
+        report.tokens_before,
+        report.tokens_after,
+        report.dropped
+    ));
+    if let Some(error) = &report.error {
+        expanded.push('\n');
+        expanded.push_str(&format!("Fallo: {}", error));
+    }
+
+    format!("[Compactado:{}]\n{}\n{}", tag, collapsed, expanded)
+}
+
+/// Short human-readable token count ("41.0k", "182.0k") — mirrors
+/// `blazer_client::tui::text_utils::compact_token_count`, duplicated here
+/// because that crate depends on this one, not the reverse.
+fn compact_token_count(value: u64) -> String {
+    match value {
+        0..=999 => value.to_string(),
+        1_000..=999_949 => format!("{:.1}k", value as f64 / 1_000.0),
+        999_950..=999_949_999 => format!("{:.1}M", value as f64 / 1_000_000.0),
+        _ => format!("{:.1}B", value as f64 / 1_000_000_000.0),
+    }
+}
+
 fn protocol_session_from_entries(
     session_id: &str,
     entries: Vec<SessionEntry>,
@@ -2382,9 +2451,33 @@ fn protocol_session_from_entries(
                     timestamp: updated_at,
                 });
             }
-            SessionEntry::Compaction { .. }
-            | SessionEntry::CompactionLink { .. }
-            | SessionEntry::LlmCallUsage { .. } => {}
+            SessionEntry::Compaction {
+                summary,
+                part: _,
+                ts,
+                rung,
+                trigger: _,
+                report,
+                replay_history: _,
+            } => {
+                updated_at = parse_rfc3339_ts(&ts);
+                messages.push(ProtocolChatMessage {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    role: MessageRole::System,
+                    content: compaction_reload_marker_content(&summary, rung, report.as_ref()),
+                    thinking: None,
+                    tools: Vec::new(),
+                    attachments: std::mem::take(&mut pending_attachments),
+                    // The rung tag and full before/after report already live
+                    // in `content` (`"[Compactado:{tag}]\n{collapsed}\n{expanded}"`,
+                    // legacy entries as `"[Compactado]\n{summary}"`) — the only
+                    // shape both the TUI's `parse_compaction_marker` and the
+                    // web's `parseCompactionMarker` need (design point B/D).
+                    kind: Some("compaction".to_string()),
+                    timestamp: updated_at,
+                });
+            }
+            SessionEntry::CompactionLink { .. } | SessionEntry::LlmCallUsage { .. } => {}
         }
     }
 
@@ -2744,6 +2837,123 @@ mod artifact_attachment_tests {
             .find_map(|m| m.attachments.first())
             .expect("artifact attachment present");
         assert_eq!(attachment.name, "salida.txt");
+    }
+}
+
+/// Design point 5 (2026-09-28): a reload must keep the compaction markers.
+/// `protocol_session_from_entries` used to drop `SessionEntry::Compaction`
+/// entirely (matched into `=> {}`), so a session reloaded from disk (the
+/// path used whenever the history cache is missing or stale) showed no
+/// marker at all — the model's history had shrunk but the user's transcript
+/// looked untouched by anything.
+#[cfg(test)]
+mod compaction_reload_marker_tests {
+    use super::*;
+    use crate::context_metrics::CompactionLevel;
+
+    fn report(rung: CompactionLevel) -> CompactionReport {
+        CompactionReport {
+            rung,
+            trigger: CompactionTrigger::Threshold,
+            messages_before: 40,
+            messages_after: 10,
+            tokens_before: 182_000,
+            tokens_after: 41_000,
+            dropped: "30 mensajes reemplazados por un resumen".to_string(),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn compaction_entry_with_report_becomes_a_tagged_marker_message() {
+        for rung in [
+            CompactionLevel::Auto,
+            CompactionLevel::Micro,
+            CompactionLevel::Emergency,
+        ] {
+            let entries = vec![SessionEntry::Compaction {
+                summary: "resumen de la sesión".to_string(),
+                part: 1,
+                ts: "2026-09-28T10:00:00Z".into(),
+                rung: Some(rung),
+                trigger: Some(CompactionTrigger::Threshold),
+                report: Some(report(rung)),
+                replay_history: None,
+            }];
+            let (_, messages) = protocol_session_from_entries("s1", entries);
+            assert_eq!(
+                messages.len(),
+                1,
+                "rung {:?}: a Compaction entry must produce exactly one marker message",
+                rung
+            );
+            let marker = &messages[0];
+            assert!(
+                matches!(marker.role, MessageRole::System),
+                "rung {:?}: marker must be a System-role message, like the live one",
+                rung
+            );
+            assert_eq!(marker.kind.as_deref(), Some("compaction"));
+            let tag = match rung {
+                CompactionLevel::Auto => "auto",
+                CompactionLevel::Micro => "micro",
+                CompactionLevel::Emergency => "emergency",
+            };
+            assert!(
+                marker.content.starts_with(&format!("[Compactado:{tag}]")),
+                "rung {:?}: content must carry the rung-tagged marker, got {:?}",
+                rung,
+                marker.content
+            );
+            assert!(marker.content.contains("182") && marker.content.contains("41"));
+            assert!(
+                marker.content.contains("30 mensajes reemplazados por un resumen"),
+                "rung {:?}: expanded body must show what the report says was dropped, got {:?}",
+                rung,
+                marker.content
+            );
+        }
+    }
+
+    /// Entries written before the redesign have no `rung`/`report` — the
+    /// reload path must still surface something instead of silently eating
+    /// them, using the pre-redesign shape so older sessions render unchanged.
+    #[test]
+    fn legacy_compaction_entry_without_report_keeps_old_marker_shape() {
+        let entries = vec![SessionEntry::Compaction {
+            summary: "resumen antiguo".to_string(),
+            part: 1,
+            ts: "2026-01-01T00:00:00Z".into(),
+            rung: None,
+            trigger: None,
+            report: None,
+            replay_history: None,
+        }];
+        let (_, messages) = protocol_session_from_entries("s1", entries);
+        assert_eq!(messages.len(), 1);
+        let marker = &messages[0];
+        assert!(matches!(marker.role, MessageRole::System));
+        assert_eq!(marker.kind.as_deref(), Some("compaction"));
+        assert_eq!(marker.content, "[Compactado]\nresumen antiguo");
+    }
+
+    /// Micro/Emergency rungs never produce prose (`summary` is empty on
+    /// disk) — the marker must still be non-empty and carry the report.
+    #[test]
+    fn prune_rung_with_empty_summary_still_renders_from_the_report() {
+        let entries = vec![SessionEntry::Compaction {
+            summary: String::new(),
+            part: 2,
+            ts: "2026-09-28T10:05:00Z".into(),
+            rung: Some(CompactionLevel::Emergency),
+            trigger: Some(CompactionTrigger::Overflow),
+            report: Some(report(CompactionLevel::Emergency)),
+            replay_history: None,
+        }];
+        let (_, messages) = protocol_session_from_entries("s1", entries);
+        let marker = &messages[0];
+        assert!(marker.content.starts_with("[Compactado:emergency]"));
+        assert!(!marker.content.trim().is_empty());
     }
 }
 
