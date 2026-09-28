@@ -289,7 +289,10 @@ pub fn diagnose_empty_stream(stream: &EmptyStream<'_>) -> String {
         .finish_reason
         .map(str::trim)
         .filter(|r| !r.is_empty())
-        .map(|r| format!(" (finish reason: {r})"))
+        // Anthropic's `max_tokens` would read as a context overflow to the
+        // error classifier, and the agent would compact and retry a turn that
+        // simply spent its output allowance thinking.
+        .map(|r| format!(" (finish reason: {})", r.replace("max_tokens", "max tokens")))
         .unwrap_or_default();
     if stream.reasoning_chars > 0 || stream.reasoning_hidden {
         let amount = if stream.reasoning_chars > 0 {
@@ -586,6 +589,24 @@ mod tests {
         });
         assert!(nothing.contains("closed with nothing"), "{nothing}");
         assert!(nothing.contains("keep-alive"), "{nothing}");
+    }
+
+    #[test]
+    fn a_diagnosis_never_reads_as_a_context_overflow_to_the_agent() {
+        // The agent compacts and retries on ContextOverflow; a turn that spent
+        // its output allowance thinking must not trigger that.
+        for reason in ["max_tokens", "length", "max_output_tokens"] {
+            let message = diagnose_empty_stream(&EmptyStream {
+                reasoning_chars: 10,
+                finish_reason: Some(reason),
+                ..Default::default()
+            });
+            assert_eq!(
+                crate::provider_error::classify(None, &message),
+                crate::provider_error::ProviderErrorKind::Other,
+                "{message}"
+            );
+        }
     }
 
     #[tokio::test]

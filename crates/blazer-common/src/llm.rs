@@ -7293,7 +7293,7 @@ mod stream_limit_tests {
         let message = error_of(&events);
         assert!(message.contains("only produced reasoning"), "{message}");
         assert!(message.contains("12 characters"), "{message}");
-        assert!(message.contains("max_tokens"), "{message}");
+        assert!(message.contains("max tokens"), "{message}");
     }
 
     // ── config ──────────────────────────────────────────────────────────────
