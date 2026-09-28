@@ -1620,6 +1620,7 @@ mod compaction_same_session_tests {
                 part: 1,
                 new_session_id: parent_id.clone(),
                 summary: "session summary".to_string(),
+                report: None,
             },
         );
 

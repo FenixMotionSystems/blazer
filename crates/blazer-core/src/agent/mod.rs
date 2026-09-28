@@ -71,6 +71,15 @@ struct PendingUserReminder {
     received_while: &'static str,
 }
 
+/// The real-tokens baseline for the compaction decision (design point 2):
+/// what the provider reported for the last LLM call, and how many
+/// `self.history` messages existed at that moment.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RealInputTokenBaseline {
+    pub(crate) tokens: usize,
+    pub(crate) history_len: usize,
+}
+
 /// Core agent: manages conversation state, tool execution, and session persistence.
 pub struct Agent {
     // Behaviour config
@@ -254,6 +263,18 @@ pub struct Agent {
 
     // Cached token estimate (avoids O(N) disk read per turn)
     cached_context_token_estimate: usize,
+
+    /// The provider's real reported input-token count for the last completed
+    /// LLM call, and how many `self.history` messages existed at that moment.
+    /// The compaction decision (`real_or_estimated_context_tokens`) adds the
+    /// estimate of everything appended to `self.history` since, instead of
+    /// estimating the WHOLE conversation the way the old char-count did.
+    /// `None` when there is no real figure yet, or right after ANY
+    /// compaction rung — which invalidates it until the next provider report,
+    /// so the decision never keeps re-measuring against a pre-compaction
+    /// baseline (see `mod.rs` doc comment on `model_facing_context_tokens`
+    /// for the monotonic-estimate bug this replaces).
+    real_input_token_baseline: Option<RealInputTokenBaseline>,
 
     // Doom-loop detection: signatures of the last few tool-call batches.
     // If three consecutive batches produce the same signature, we force user
@@ -2295,6 +2316,55 @@ impl Agent {
         )
     }
 
+    /// The measurement the compaction DECISION actually uses: the provider's
+    /// real reported input-token count for the last LLM call, plus the
+    /// estimate of every `self.history` message appended since — not the
+    /// whole-conversation char estimate `model_facing_context_tokens` gives.
+    ///
+    /// Falls back to the full estimate when there is no real figure (no call
+    /// yet, the provider did not report usage, or a compaction rung just ran
+    /// and invalidated the baseline — see `real_input_token_baseline`).
+    fn real_or_estimated_context_tokens(&self) -> usize {
+        match self.real_input_token_baseline {
+            Some(baseline) if baseline.history_len <= self.history.len() => {
+                let appended = &self.history[baseline.history_len..];
+                let appended_estimate = estimate_conversation_tokens(
+                    &appended
+                        .iter()
+                        .map(|message| (message.role.clone(), message.content.clone()))
+                        .collect::<Vec<_>>(),
+                );
+                baseline.tokens + appended_estimate
+            }
+            // The baseline predates a history that shrank underneath it
+            // (compaction ran without going through the invalidation path,
+            // e.g. a subagent replaying history) or there is no baseline at
+            // all — the full estimate is always safe.
+            _ => self.model_facing_context_tokens(),
+        }
+    }
+
+    /// Ordinary threshold check: crossed a ladder rung on its own.
+    async fn check_and_trigger_compaction(&mut self) -> anyhow::Result<()> {
+        self.run_compaction_ladder(crate::session::CompactionTrigger::Threshold, None)
+            .await?;
+        Ok(())
+    }
+
+    /// The provider already said the request does not fit. Our own real
+    /// baseline may be stale or absent — that is WHY the provider had to
+    /// tell us — so the measurement is forced to the top of the window,
+    /// guaranteeing the ladder offers at least Emergency instead of silently
+    /// reporting "nothing to do" from an estimate that undercounts.
+    ///
+    /// Returns whether any rung actually ran (freed something), so the
+    /// overflow-retry caller knows whether to retry the call or give up.
+    async fn check_and_trigger_compaction_on_overflow(&mut self) -> anyhow::Result<bool> {
+        let window = self.compaction_config.max_context_tokens;
+        self.run_compaction_ladder(crate::session::CompactionTrigger::Overflow, Some(window))
+            .await
+    }
+
     /// Climb the context-reduction ladder until the context is small enough or
     /// there is nothing left to try.
     ///
@@ -2304,7 +2374,16 @@ impl Agent {
     /// rung at most once and only upward — so this loop runs at most three
     /// iterations even when a rung fails or frees nothing, and it can never
     /// bounce back down to a layer it already spent.
-    async fn check_and_trigger_compaction(&mut self) -> anyhow::Result<()> {
+    ///
+    /// `forced_measurement`, when set, REPLACES the real/estimated measurement
+    /// for every step of this climb — used by the overflow path, where the
+    /// provider has already established the window is full and our own
+    /// number cannot be trusted to say so.
+    async fn run_compaction_ladder(
+        &mut self,
+        trigger: crate::session::CompactionTrigger,
+        forced_measurement: Option<usize>,
+    ) -> anyhow::Result<bool> {
         let window = self.compaction_config.max_context_tokens;
         let thresholds = crate::context_metrics::CompactionThresholds::default();
         // The agent's real summariser budget, not the 8k ceiling: assuming the
@@ -2321,50 +2400,151 @@ impl Agent {
         // is precisely the question you need answered before touching any
         // threshold.
         let climb = uuid::Uuid::new_v4();
+        let mut any_ran = false;
         tracing::debug!(
             target: "blazer::compaction",
             %climb,
+            ?trigger,
             window,
-            tokens_now = self.model_facing_context_tokens(),
+            tokens_now = forced_measurement.unwrap_or_else(|| self.real_or_estimated_context_tokens()),
             messages = self.history.len(),
             keep_recent = self.compaction_config.keep_recent_messages,
             max_output_tokens = self.compaction_config.max_output_tokens,
             "checking whether to compact"
         );
-        while let Some(level) = ladder.next_step(self.model_facing_context_tokens(), window) {
-            let tokens_before = self.model_facing_context_tokens();
+        loop {
+            let measured =
+                forced_measurement.unwrap_or_else(|| self.real_or_estimated_context_tokens());
+            let Some(level) = ladder.next_step(measured, window) else {
+                break;
+            };
+            let tokens_before = self.real_or_estimated_context_tokens();
             let messages_before = self.history.len();
             let produced_summary = match level {
                 crate::context_metrics::CompactionLevel::Auto => {
-                    self.force_compaction(CompactionReason::Auto).await?
+                    self.force_compaction(CompactionReason::Auto, trigger).await?
                 }
                 // The prune rungs drop material; neither writes a summary, and
                 // saying otherwise here would hide exactly what was lost.
                 crate::context_metrics::CompactionLevel::Micro => {
+                    let before = self.history.clone();
                     self.history =
                         crate::compaction::micro_compact_history(&self.history, &thresholds);
+                    // Invalidate the real baseline: the history it was measured
+                    // against no longer exists (see the field doc comment).
+                    self.real_input_token_baseline = None;
+                    let tokens_after = self.real_or_estimated_context_tokens();
+                    let dropped = crate::compaction::describe_micro_prune(&before, &self.history);
+                    self.persist_compaction_rung(
+                        level,
+                        trigger,
+                        messages_before,
+                        self.history.len(),
+                        tokens_before,
+                        tokens_after,
+                        dropped,
+                        None,
+                    );
                     false
                 }
                 crate::context_metrics::CompactionLevel::Emergency => {
+                    let discarded = self.history.len().saturating_sub(
+                        thresholds.emergency_keep_messages.min(self.history.len()),
+                    );
                     self.history =
                         crate::compaction::emergency_compact_history(&self.history, &thresholds);
+                    self.real_input_token_baseline = None;
+                    let tokens_after = self.real_or_estimated_context_tokens();
+                    let dropped = format!(
+                        "{} mensajes descartados, quedan los {} más recientes",
+                        discarded,
+                        self.history.len().saturating_sub(1).min(thresholds.emergency_keep_messages)
+                    );
+                    self.persist_compaction_rung(
+                        level,
+                        trigger,
+                        messages_before,
+                        self.history.len(),
+                        tokens_before,
+                        tokens_after,
+                        dropped,
+                        None,
+                    );
                     false
                 }
             };
+            any_ran = true;
             tracing::info!(
                 target: "blazer::compaction",
                 %climb,
                 rung = ?level,
+                ?trigger,
                 window,
                 tokens_before,
-                tokens_after = self.model_facing_context_tokens(),
+                tokens_after = self.real_or_estimated_context_tokens(),
                 messages_before,
                 messages_after = self.history.len(),
                 produced_summary,
                 "compaction rung finished"
             );
         }
-        Ok(())
+        Ok(any_ran)
+    }
+
+    /// Persist a Micro/Emergency rung so a reload reconstructs exactly what
+    /// the model saw after it ran (design point 5). `self.history` at call
+    /// time IS the post-rung history — stored verbatim in `replay_history`
+    /// since neither rung produces natural-language prose the way Auto's
+    /// `summary` does.
+    #[allow(clippy::too_many_arguments)]
+    fn persist_compaction_rung(
+        &mut self,
+        rung: crate::context_metrics::CompactionLevel,
+        trigger: crate::session::CompactionTrigger,
+        messages_before: usize,
+        messages_after: usize,
+        tokens_before: usize,
+        tokens_after: usize,
+        dropped: String,
+        error: Option<String>,
+    ) {
+        let part = self
+            .session
+            .load()
+            .map(|entries| {
+                entries
+                    .iter()
+                    .filter(|entry| matches!(entry, SessionEntry::Compaction { .. }))
+                    .count() as u32
+                    + 1
+            })
+            .unwrap_or(1);
+        let report = crate::session::CompactionReport {
+            rung,
+            trigger,
+            messages_before,
+            messages_after,
+            tokens_before,
+            tokens_after,
+            dropped,
+            error,
+        };
+        if let Err(error) = self.session.append(&SessionEntry::Compaction {
+            summary: String::new(),
+            part,
+            ts: now_ts(),
+            rung: Some(rung),
+            trigger: Some(trigger),
+            report: Some(report),
+            replay_history: Some(self.history.clone()),
+        }) {
+            tracing::warn!(
+                target: "blazer::compaction",
+                ?rung,
+                ?error,
+                "failed to persist compaction rung"
+            );
+        }
     }
 
     /// Compact now. Returns Ok(true) if it actually compacted (there was
@@ -2386,8 +2566,14 @@ impl Agent {
     /// request does not fit and our local estimate says it does.
     ///
     /// `reason` therefore only decides what happens AFTER a successful
-    /// compaction — see `compaction_should_continue_turn`.
-    async fn force_compaction(&mut self, reason: CompactionReason) -> anyhow::Result<bool> {
+    /// compaction — see `compaction_should_continue_turn`. `trigger` is the
+    /// richer, persisted three-way reason (threshold/overflow/manual) that
+    /// `reason` (Auto/Manual) collapses Threshold and Overflow into.
+    async fn force_compaction(
+        &mut self,
+        reason: CompactionReason,
+        trigger: crate::session::CompactionTrigger,
+    ) -> anyhow::Result<bool> {
         let pairs = self
             .history
             .iter()
@@ -2399,6 +2585,7 @@ impl Agent {
             .saturating_sub(self.compaction_config.keep_recent_messages);
         tracing::debug!(
             ?reason,
+            ?trigger,
             messages_to_compact,
             history_len = self.history.len(),
             "compacting the model-facing history"
@@ -2474,7 +2661,13 @@ impl Agent {
                 StreamEvent::Token { content } => summary_xml.push_str(&content),
                 StreamEvent::Done { .. } => break,
                 StreamEvent::Error { message } => {
-                    eprintln!("Automatic compaction failed: {}", message);
+                    tracing::warn!(
+                        target: "blazer::compaction",
+                        ?reason,
+                        ?trigger,
+                        error = %message,
+                        "automatic compaction summary call failed"
+                    );
                     return Ok(false);
                 }
                 // Text protocol here — compaction never requests native tool calls.
@@ -2514,21 +2707,48 @@ impl Agent {
         ) {
             Ok(summary) => summary,
             Err(error) => {
-                eprintln!("Automatic compaction parse failed: {}", error);
+                tracing::warn!(
+                    target: "blazer::compaction",
+                    ?reason,
+                    ?trigger,
+                    error = %error,
+                    "automatic compaction summary parse failed"
+                );
                 return Ok(false);
             }
         };
 
+        // Compact the model-facing history in place — SAME session.
+        self.history = compacted_history(&summary, &recent);
+        self.current_tokens = self.estimated_context_tokens_now(None);
+        // Invalidate the real baseline: it was measured against the
+        // pre-compaction history, which no longer exists.
+        self.real_input_token_baseline = None;
+
+        let report = crate::session::CompactionReport {
+            rung: crate::context_metrics::CompactionLevel::Auto,
+            trigger,
+            messages_before: compacted.len() + recent.len(),
+            messages_after: self.history.len(),
+            tokens_before: original_tokens,
+            tokens_after: summary.summary_tokens,
+            dropped: format!(
+                "{} mensajes reemplazados por un resumen ({} tokens)",
+                compacted.len(),
+                summary.summary_tokens
+            ),
+            error: None,
+        };
         // Persist the compaction marker into the CURRENT session (same JSONL).
         self.session.append(&SessionEntry::Compaction {
             summary: summary.to_system_message(),
             part,
             ts: now_ts(),
+            rung: Some(crate::context_metrics::CompactionLevel::Auto),
+            trigger: Some(trigger),
+            report: Some(report.clone()),
+            replay_history: None,
         })?;
-
-        // Compact the model-facing history in place — SAME session.
-        self.history = compacted_history(&summary, &recent);
-        self.current_tokens = self.estimated_context_tokens_now(None);
 
         let session_id = self.session.session_id().to_string();
         let summary_text = summary.to_system_message();
@@ -2541,6 +2761,7 @@ impl Agent {
                 part,
                 new_session_id: session_id,
                 summary: summary_text,
+                report: Some(report),
             })
             .await;
 
@@ -2579,7 +2800,9 @@ impl Agent {
         }
 
         let reason = CompactionReason::Manual;
-        let outcome = self.force_compaction(reason).await;
+        let outcome = self
+            .force_compaction(reason, crate::session::CompactionTrigger::Manual)
+            .await;
 
         match outcome {
             Ok(true) => {

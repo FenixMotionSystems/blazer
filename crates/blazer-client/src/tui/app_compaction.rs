@@ -356,6 +356,10 @@ impl App {
                 summary: summary.to_system_message(),
                 part: summary.part,
                 ts: now_ts(),
+                rung: None,
+                trigger: None,
+                report: None,
+                replay_history: None,
             })
             .map_err(|error| error.to_string())?;
         self.save_history();

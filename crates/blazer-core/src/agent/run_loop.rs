@@ -38,6 +38,15 @@ impl Agent {
         // call of the run so the model sees them as part of its opening
         // context rather than as an interruption.
         self.drain_durable_events();
+
+        // Design point 1: check BEFORE the first call of the turn too, not
+        // only after responses/tool rounds. The caller already pushed the new
+        // user message (and any attachments) onto `self.history` before
+        // calling this function — a big message or attachment can fill the
+        // window on its own, and waiting for the post-response checkpoints
+        // would send it over budget on the very first call.
+        self.check_and_trigger_compaction().await?;
+
         let mut total_output_tokens: usize = 0;
         let mut total_input_tokens: usize = 0;
         let mut total_duration_ms: u64 = 0;
@@ -527,6 +536,17 @@ impl Agent {
                                         tokens_evaluated as usize,
                                         self.cached_context_token_estimate,
                                     );
+                                // The compaction DECISION's own baseline
+                                // (design point 2): real tokens for exactly what
+                                // was just sent, plus `self.history.len()` at
+                                // this moment — `self.history` has not had this
+                                // call's response appended yet, so this is
+                                // precisely the history the provider counted.
+                                self.real_input_token_baseline =
+                                    Some(crate::agent::RealInputTokenBaseline {
+                                        tokens: tokens_evaluated as usize,
+                                        history_len: self.history.len(),
+                                    });
                             } else {
                                 // Server omitted usage — estimate from current history so
                                 // ResponseComplete carries a meaningful token count.
@@ -572,8 +592,13 @@ impl Agent {
                             ) {
                                 overflow_retries += 1;
                                 self.host_rx = host_rx;
+                                // The provider already said this does not fit —
+                                // go through the same ladder/logging as any other
+                                // rung (design point 1), treating the window as
+                                // full so it may go straight to Emergency if even
+                                // the summary cannot fit.
                                 if self
-                                    .force_compaction(CompactionReason::Auto)
+                                    .check_and_trigger_compaction_on_overflow()
                                     .await
                                     .unwrap_or(false)
                                 {
@@ -2835,14 +2860,14 @@ mod native_loop_tests {
         for turn in 0..10 {
             store
                 .append(&SessionEntry::User {
-                    content: format!("pregunta {turn} {}", "texto ".repeat(300)),
+                    content: format!("pregunta {turn} {}", "texto ".repeat(3_000)),
                     ts: "2026-01-01T00:00:00Z".into(),
                     kind: None,
                 })
                 .unwrap();
             store
                 .append(&SessionEntry::Assistant {
-                    content: format!("respuesta {turn} {}", "texto ".repeat(300)),
+                    content: format!("respuesta {turn} {}", "texto ".repeat(3_000)),
                     ts: "2026-01-01T00:00:01Z".into(),
                     thinking: None,
                     input_tokens: None,
@@ -2871,8 +2896,12 @@ mod native_loop_tests {
             .build(event_tx)
             .expect("agent builds");
         // Land the finished turn in the summary band, so closing it compacts.
+        // The fixture body is large enough that the fixed ~1.5k-token
+        // summariser-call overhead, and the few tokens `run_with_images`
+        // itself adds before this closes, are both negligible against it —
+        // a percentage divisor alone was too tight on a small history.
         let measured = agent.model_facing_context_tokens();
-        agent.compaction_config.max_context_tokens = ((measured as f32) / 0.81) as usize;
+        agent.compaction_config.max_context_tokens = ((measured as f32) / 0.905) as usize;
         agent.compaction_config.max_output_tokens = 512;
         *provider.during_summary.lock().unwrap() = Some(arm(&mut agent, host_tx));
 
@@ -5105,12 +5134,14 @@ mod native_loop_tests {
             pairs.push(("assistant".to_string(), assistant));
         }
 
-        // 82% of the window: inside the Auto band, below the prune threshold.
+        // ~90.5% of the window: inside the Auto band (90–93%), below the
+        // prune threshold, with just enough headroom for the summariser
+        // request to still fit.
         let measured = crate::compaction::estimate_conversation_tokens(&pairs);
-        let window = ((measured as f32) / 0.82) as usize;
-        // Leaves measured + 2048 + 1024 well under the window, so
+        let window = ((measured as f32) / 0.905) as usize;
+        // Leaves measured + 512 + 1024 under the window, so
         // `auto_compaction_fits` says yes.
-        let reserve = 2_048;
+        let reserve = 512;
         assert!(
             crate::context_metrics::auto_compaction_fits(measured, window, reserve),
             "the fixture must make a summariser call possible"
@@ -5164,7 +5195,7 @@ mod native_loop_tests {
                 .history
                 .iter()
                 .any(|message| message.content.contains("omitted by micro-compact")),
-            "82% is the Auto band — NOTHING may be truncated here. This is the \
+            "91% is the Auto band — NOTHING may be truncated here. This is the \
              assertion a revert to cheapest-first ordering fails."
         );
     }
@@ -5179,7 +5210,11 @@ mod native_loop_tests {
         // Small turns to summarise, then four enormous tool results that all
         // land in the KEPT tail — so the summary is written, and the context is
         // still too big afterwards. Exactly "compaction ran and was not enough".
-        let huge = "dato ".repeat(4_000);
+        // Large enough that the fixed ~1.5k-token summariser-call overhead
+        // (reserve + prompt) is negligible next to it — otherwise sizing the
+        // window from the tail alone leaves no room for both "Auto still
+        // fits" and "the tail alone still crosses 93% afterwards" at once.
+        let huge = "dato ".repeat(20_000);
         let mut store =
             crate::session::SessionStore::new_in_dir(dir.path(), "fallthrough-test").unwrap();
         for turn in 0..10 {
@@ -5230,17 +5265,27 @@ mod native_loop_tests {
             .build(event_tx)
             .expect("agent builds");
 
-        // Size the window FROM the fixture so this lands in the prune band
-        // (85–95%) by construction: the ladder must still open with a summary.
+        // Size the window from the KEPT TAIL, not the whole pre-summary
+        // history: the four huge tool results survive Auto untouched (they
+        // are inside `keep_recent_messages`, never summarised), so they are
+        // what the ladder is still measured against afterwards. Sizing off
+        // the full pre-summary total (as this fixture once did, under the
+        // old 80/85/95 thresholds) put the window comfortably above 93% of
+        // the POST-summary size too, so Micro never got authorised.
+        let tail_tokens = crate::compaction::estimate_tokens(&huge) * 4
+            + crate::compaction::estimate_tokens("respuesta 9")
+            + 200; // headroom for the small real summary Auto will write
         let measured = agent.model_facing_context_tokens();
-        agent.compaction_config.max_context_tokens = ((measured as f32) / 0.88) as usize;
+        agent.compaction_config.max_context_tokens = ((tail_tokens as f32) / 0.95) as usize;
         agent.compaction_config.max_output_tokens = 512;
-        assert_eq!(
-            crate::context_metrics::compaction_level_for(
-                measured,
-                agent.compaction_config.max_context_tokens
+        assert!(
+            matches!(
+                crate::context_metrics::compaction_level_for(
+                    measured,
+                    agent.compaction_config.max_context_tokens
+                ),
+                Some(crate::context_metrics::CompactionLevel::Micro)
             ),
-            Some(crate::context_metrics::CompactionLevel::Micro),
             "the fixture must start in the prune band"
         );
 
@@ -5316,6 +5361,10 @@ mod native_loop_tests {
                 summary: "resumen de lo anterior".into(),
                 part: 1,
                 ts: ts.into(),
+                rung: None,
+                trigger: None,
+                report: None,
+                replay_history: None,
             })
             .unwrap();
         store

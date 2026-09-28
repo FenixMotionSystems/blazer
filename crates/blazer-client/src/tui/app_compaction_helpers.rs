@@ -270,6 +270,7 @@ impl App {
                     summary,
                     part: existing_part,
                     ts,
+                    ..
                 } => {
                     part = part.max(existing_part.saturating_add(1));
                     rendered.push_str(&format!(

@@ -3783,6 +3783,9 @@ async fn handle_client_message(
                             part,
                             new_session_id,
                             summary,
+                            // The web-facing report is deferred to a later
+                            // task (design order: server/web/coder last).
+                            report: _,
                         } => Some(ServerMessage::Compacted {
                             messages_compacted,
                             tokens_before,

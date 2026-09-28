@@ -188,6 +188,11 @@ pub enum AgentMessage {
         new_session_id: String,
         /// Full summary text for display (collapsible marker).
         summary: String,
+        /// Before/after report (design point 6) — additive: `None` for the
+        /// prune rungs' own events today (they do not emit `Compacted`, only
+        /// Auto does) and for any construction site that predates this field.
+        #[serde(default)]
+        report: Option<crate::session::CompactionReport>,
     },
 
     /// Response generation completed
@@ -363,6 +368,7 @@ mod tests {
             part: 1,
             new_session_id: "child-abc".to_string(),
             summary: "session summary".to_string(),
+            report: None,
         };
         let value = serde_json::to_value(&msg).expect("serialize");
         assert_eq!(value["type"], "compacted");

@@ -20,6 +20,45 @@ pub const SESSION_METADATA_REFRESH_EVERY_MESSAGES: usize = 6;
 // Session entries — JSONL format
 // =============================================================================
 
+/// Why a compaction rung ran. Distinct from `agent::CompactionReason`
+/// (Auto/Manual), which only decides whether the turn continues afterward —
+/// this is the richer, persisted, three-way reason from the redesign
+/// (design point 6, 2026-09-28: "umbral, desbordamiento o manual").
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionTrigger {
+    /// Crossed one of the ladder's own thresholds (Auto/Micro/Emergency).
+    Threshold,
+    /// The provider said the request did not fit — the window was already
+    /// effectively full when this ran.
+    Overflow,
+    /// The user ran `/compact`.
+    Manual,
+}
+
+/// Before/after report for one compaction rung — design point 6: "mensajes y
+/// tokens antes y después, qué se quitó ... y si el resumen falló y por qué".
+/// Emitted via `tracing` (target `blazer::compaction`) and stored here so it
+/// survives a reload, instead of living only in a log line nobody kept.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CompactionReport {
+    pub rung: crate::context_metrics::CompactionLevel,
+    pub trigger: CompactionTrigger,
+    pub messages_before: usize,
+    pub messages_after: usize,
+    pub tokens_before: usize,
+    pub tokens_after: usize,
+    /// Free-form: what was dropped — how many messages (Emergency), which
+    /// tool results were trimmed and how many chars (Micro), or a note that
+    /// the summary replaced everything (Auto).
+    pub dropped: String,
+    /// Set when the rung was attempted and failed (Auto's summary call or
+    /// parse). The rung then produced no change — `messages_after` /
+    /// `tokens_after` equal the "before" values.
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
 /// A single entry in the session JSONL file.
 /// Tagged union serialized as `{"type": "user", ...}`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -144,6 +183,26 @@ pub enum SessionEntry {
         summary: String,
         part: u32,
         ts: String,
+        /// Which rung of the ladder produced this entry. `None` on every
+        /// entry written before this field existed — those are all Auto,
+        /// the only rung that used to persist anything at all.
+        #[serde(default)]
+        rung: Option<crate::context_metrics::CompactionLevel>,
+        /// Why the ladder ran: crossed a threshold, the provider said the
+        /// request did not fit, or the user ran `/compact`.
+        #[serde(default)]
+        trigger: Option<CompactionTrigger>,
+        /// Before/after counts and what was dropped — see [`CompactionReport`].
+        #[serde(default)]
+        report: Option<CompactionReport>,
+        /// Micro and Emergency do not produce a natural-language `summary`:
+        /// they mutate the model-facing history directly. This is that exact
+        /// post-rung history, so the loader can reconstruct precisely what
+        /// the model saw instead of replaying the raw messages this rung
+        /// discarded or trimmed. `None` for Auto entries, which are
+        /// reconstructed from `summary` as before.
+        #[serde(default)]
+        replay_history: Option<Vec<blazer_common::llm::ChatMessage>>,
     },
     /// Links this session to a parent session created before compaction.
     /// Used to load the full conversation chain across compaction boundaries.
@@ -1697,6 +1756,10 @@ mod token_usage_tests {
                 summary: "summary".into(),
                 part: 1,
                 ts: "2026-05-13T00:01:00Z".into(),
+                rung: None,
+                trigger: None,
+                report: None,
+                replay_history: None,
             },
             SessionEntry::Assistant {
                 content: "latest".into(),
@@ -3135,11 +3198,13 @@ mod parent_session_id_tests {
                 model: None, provider: None, kind: None },
         ];
         let parent = vec![
-            SessionEntry::Compaction { summary: "summary1".into(), part: 1, ts: "t3".into() },
+            SessionEntry::Compaction { summary: "summary1".into(), part: 1, ts: "t3".into(),
+                rung: None, trigger: None, report: None, replay_history: None },
             SessionEntry::User { content: "p1".into(), ts: "t4".into(), kind: None },
         ];
         let child = vec![
-            SessionEntry::Compaction { summary: "summary2".into(), part: 2, ts: "t5".into() },
+            SessionEntry::Compaction { summary: "summary2".into(), part: 2, ts: "t5".into(),
+                rung: None, trigger: None, report: None, replay_history: None },
             SessionEntry::User { content: "c1".into(), ts: "t6".into(), kind: None },
         ];
 

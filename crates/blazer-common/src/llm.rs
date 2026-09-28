@@ -200,7 +200,13 @@ pub enum ReasoningTrace {
 }
 
 /// A single turn in the conversation (text + optional image attachments).
-#[derive(Clone, Debug)]
+///
+/// `Serialize`/`Deserialize` added so a compacted rung's exact post-rung
+/// history can be persisted verbatim in `SessionEntry::Compaction::replay_history`
+/// (blazer-core `session.rs`) — otherwise reloading a session after a Micro
+/// or Emergency compaction has no way to reconstruct exactly what the model
+/// saw, and the overflow it just escaped repeats on every resume.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ChatMessage {
     /// "user" | "assistant" | "tool"
     pub role: String,

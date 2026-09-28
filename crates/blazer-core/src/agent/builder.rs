@@ -640,11 +640,30 @@ impl AgentBuilder {
                         format!("[Tool: {}]\n{}\n\n", name, result),
                     ));
                 }
-                SessionEntry::Compaction { summary, .. } => {
-                    history.push(ChatMessage::text(
-                        "user",
-                        format!("[Session summary]\n{}", summary),
-                    ));
+                SessionEntry::Compaction {
+                    summary,
+                    replay_history,
+                    ..
+                } => {
+                    // Micro/Emergency do not produce prose to replace history
+                    // with — they mutated `self.history` directly when they
+                    // ran, and `replay_history` is that exact post-rung
+                    // history, persisted verbatim (design point 5). Installing
+                    // it lets a reload see precisely what the model saw
+                    // instead of replaying the raw messages the rung had just
+                    // trimmed or discarded, which would bring the overflow
+                    // right back.
+                    match replay_history {
+                        Some(persisted) => {
+                            history = persisted.clone();
+                        }
+                        None => {
+                            history.push(ChatMessage::text(
+                                "user",
+                                format!("[Session summary]\n{}", summary),
+                            ));
+                        }
+                    }
                 }
                 SessionEntry::Artifact { .. }
                 | SessionEntry::SessionStart { .. }
@@ -994,6 +1013,10 @@ impl AgentBuilder {
             user_generation: user_generation.clone().unwrap_or_default(),
             provider_catalog,
             cached_context_token_estimate: current_tokens,
+            // No real provider call has happened yet in this Agent instance —
+            // the decision falls back to the full estimate until the first
+            // one reports usage.
+            real_input_token_baseline: None,
             recent_toolcall_signatures: std::collections::VecDeque::with_capacity(3),
             active_goal: None,
             recent_goal_diffs: std::collections::VecDeque::with_capacity(super::goal::STAGNATION_WINDOW),
@@ -1627,6 +1650,109 @@ mod tests {
             assistant.thinking.as_deref(),
             Some("check the build graph first"),
             "the reasoning was written to disk and must come back with the turn"
+        );
+    }
+
+    /// Design point 5 (2026-09-28): before this, only Auto persisted anything
+    /// — Micro and Emergency only mutated the in-memory `self.history`, so a
+    /// reload saw everything again, overflowed, and emergency ran a second
+    /// time on resume (the 2026-09-16 loop). A persisted Emergency entry now
+    /// carries `replay_history`, the EXACT post-rung history, and the loader
+    /// must install it verbatim instead of replaying the raw turns it
+    /// discarded.
+    #[test]
+    fn resuming_after_an_emergency_compaction_replays_exactly_what_the_model_saw() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let session_id = "resume-after-emergency";
+        let mut store = crate::session::SessionStore::new_in_dir(dir.path(), session_id).unwrap();
+
+        // Ten turns BEFORE the emergency ran — irrelevant to the model once
+        // `replay_history` exists; only the persisted rung matters.
+        for i in 0..5 {
+            store
+                .append(&SessionEntry::User {
+                    content: format!("pregunta {i}"),
+                    ts: format!("t{i}a"),
+                    kind: None,
+                })
+                .unwrap();
+            store
+                .append(&SessionEntry::Assistant {
+                    content: format!("respuesta {i}"),
+                    thinking: None,
+                    ts: format!("t{i}b"),
+                    input_tokens: None,
+                    output_tokens: None,
+                    model: None,
+                    provider: None,
+                    kind: None,
+                })
+                .unwrap();
+        }
+
+        // Exactly what `emergency_compact_history` produced when it ran: a
+        // header plus the last two messages.
+        let post_emergency_history = vec![
+            blazer_common::llm::ChatMessage::text(
+                "user",
+                "[emergency compaction: 8 messages discarded, keeping the 2 most recent. \
+                 Full history is preserved on disk in the session JSONL file.]",
+            ),
+            blazer_common::llm::ChatMessage::text("user", "pregunta 4"),
+            blazer_common::llm::ChatMessage::text("assistant", "respuesta 4"),
+        ];
+        store
+            .append(&SessionEntry::Compaction {
+                summary: String::new(),
+                part: 1,
+                ts: "t-emergency".into(),
+                rung: Some(crate::context_metrics::CompactionLevel::Emergency),
+                trigger: Some(crate::session::CompactionTrigger::Threshold),
+                report: Some(crate::session::CompactionReport {
+                    rung: crate::context_metrics::CompactionLevel::Emergency,
+                    trigger: crate::session::CompactionTrigger::Threshold,
+                    messages_before: 10,
+                    messages_after: 3,
+                    tokens_before: 500_000,
+                    tokens_after: 40,
+                    dropped: "8 mensajes descartados, quedan los 2 más recientes".into(),
+                    error: None,
+                }),
+                replay_history: Some(post_emergency_history.clone()),
+            })
+            .unwrap();
+
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let agent = AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id(session_id.to_string())
+            .workspace_dir(dir.path().to_path_buf())
+            .build(event_tx)
+            .expect("agent rebuilds from the stored session");
+
+        assert_eq!(
+            agent.history.len(),
+            post_emergency_history.len(),
+            "the ten pre-emergency turns must NOT be replayed"
+        );
+        for (got, want) in agent.history.iter().zip(post_emergency_history.iter()) {
+            assert_eq!(got.role, want.role);
+            assert_eq!(got.content, want.content);
+        }
+
+        let tokens = crate::estimate_conversation_tokens(
+            &agent
+                .history
+                .iter()
+                .map(|m| (m.role.clone(), m.content.clone()))
+                .collect::<Vec<_>>(),
+        );
+        assert!(
+            tokens < agent.compaction_config.max_context_tokens,
+            "reloaded history must not be over the window: {tokens} tokens"
         );
     }
 }
