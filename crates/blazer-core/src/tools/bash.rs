@@ -134,6 +134,21 @@ async fn run_git_with_timeout(
     // on Git's "too many arguments" usage text.
     normalize_git_args(subcommand, &mut args_vec);
 
+    // Anything that can lose work saves a recovery point first; if it cannot
+    // be saved, the command does not run (see `git_backup`).
+    let backup_cwd = args
+        .get("cwd")
+        .and_then(|v| v.as_str())
+        .map(std::path::PathBuf::from);
+    let backup_note =
+        crate::tools::git_backup::backup_before(subcommand, &args_vec, backup_cwd.as_deref())
+            .await
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "No se ha ejecutado `git {subcommand}`: no se pudo guardar el respaldo previo ({e})."
+                )
+            })?;
+
     let configured = args.get("timeout_ms").and_then(|v| v.as_u64()).is_some();
 
     let mut cmd = Command::new("git");
@@ -164,9 +179,17 @@ async fn run_git_with_timeout(
                 .await
                 .unwrap_or_default();
             if status.map(|s| s.success()).unwrap_or(false) {
-                return truncate_if_long(raw).await;
+                let output = truncate_if_long(raw).await?;
+                return Ok(match backup_note {
+                    Some(note) => format!("{output}\n\n{note}"),
+                    None => output,
+                });
             }
-            Err(anyhow::anyhow!("Git command failed: {}", raw))
+            // The backup was saved even though git failed; say so, it may matter.
+            match backup_note {
+                Some(note) => Err(anyhow::anyhow!("Git command failed: {raw}\n\n{note}")),
+                None => Err(anyhow::anyhow!("Git command failed: {}", raw)),
+            }
         }
         Err(_) => {
             if configured {

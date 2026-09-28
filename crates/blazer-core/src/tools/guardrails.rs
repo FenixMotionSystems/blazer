@@ -623,6 +623,70 @@ fn command_block(command: &str, ctx: &GuardContext, cwd: Option<&Path>) -> Optio
     None
 }
 
+/// A git operation that can lose work, run through a shell instead of the
+/// `git` tool (which saves a recovery point first). Returns the subcommand.
+/// Used in YOLO, where nobody would notice the missing backup.
+pub fn destructive_git_in_shell(command: &str) -> Option<String> {
+    for (words, _) in simple_commands(command) {
+        let words = strip_prefixes(&words);
+        let Some((first, rest)) = words.split_first() else {
+            continue;
+        };
+        let prog = program_name(first);
+        if matches!(prog, "bash" | "sh" | "zsh" | "dash" | "fish") {
+            if let Some(pos) = rest.iter().position(|a| a == "-c" || a == "-lc") {
+                if let Some(found) = rest.get(pos + 1).and_then(|p| destructive_git_in_shell(p)) {
+                    return Some(found);
+                }
+            }
+            continue;
+        }
+        if prog == "eval" {
+            if let Some(found) = destructive_git_in_shell(&rest.join(" ")) {
+                return Some(found);
+            }
+            continue;
+        }
+        if prog != "git" {
+            continue;
+        }
+        // Skip git's global options (`-C dir`, `-c k=v`, `--no-pager`…).
+        let mut i = 0;
+        while i < rest.len() && rest[i].starts_with('-') {
+            if matches!(rest[i].as_str(), "-C" | "-c" | "--git-dir" | "--work-tree") {
+                i += 1;
+            }
+            i += 1;
+        }
+        let Some(sub) = rest.get(i) else { continue };
+        if crate::tools::git_backup::destructive_kind(sub, &rest[i + 1..]).is_some() {
+            return Some(sub.clone());
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod git_in_shell_tests {
+    use super::destructive_git_in_shell as d;
+
+    #[test]
+    fn finds_destructive_git_behind_wrappers_and_options() {
+        assert_eq!(d("git reset --hard HEAD~2").as_deref(), Some("reset"));
+        assert_eq!(d("cd repo && git -C . push --force origin main").as_deref(), Some("push"));
+        assert_eq!(d("bash -c 'git clean -fdx'").as_deref(), Some("clean"));
+        assert_eq!(d("git -c user.name=x commit --amend -m y").as_deref(), Some("commit"));
+        assert_eq!(d("git branch -D old").as_deref(), Some("branch"));
+    }
+
+    #[test]
+    fn ordinary_git_is_left_alone() {
+        for cmd in ["git status", "git commit -m x", "git push origin main", "git checkout -b f", "git log | head"] {
+            assert!(d(cmd).is_none(), "{cmd}");
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

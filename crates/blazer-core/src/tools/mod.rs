@@ -66,6 +66,7 @@ pub mod supershell;
 pub use supershell::{global_shell_registry, SuperShellEvent};
 pub mod bash_classifier;
 pub mod guardrails;
+pub(crate) mod git_backup;
 pub mod browser;
 pub mod computer_use;
 pub mod file;
