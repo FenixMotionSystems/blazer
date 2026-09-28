@@ -435,6 +435,22 @@ pub async fn read(args: &Value, manifest: Option<&str>) -> Result<String> {
     ))
 }
 
+/// The file `artifact_publish` should publish, read from the tool args.
+///
+/// The schema advertises `source_path` and stays that way, but `path` is what
+/// models write first (session `551fc2a6` lost a call to «Missing 'source_path'
+/// argument» on an otherwise correct call). Both are read, and the documented
+/// name wins when both arrive. Shared with the server, which resolves the very
+/// same argument for runner-backed sessions.
+pub fn source_path_arg(args: &Value) -> Option<String> {
+    args.get("source_path")
+        .or_else(|| args.get("path"))
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
 pub async fn publish(args: &Value, manifest: Option<&str>) -> Result<String> {
     if let Some(runner) = parse_runner(manifest) {
         let session_id = runner_session_id(manifest)?;
@@ -442,14 +458,12 @@ pub async fn publish(args: &Value, manifest: Option<&str>) -> Result<String> {
             .get("move_source")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let source_path = args
-            .get("source_path")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|v| !v.is_empty());
+        let source_path = source_path_arg(args);
         let mut extra = Vec::new();
-        if let Some(v) = args.get("source_path").cloned() {
-            extra.push(("source_path", v));
+        // Always forward under the advertised name: the server reads
+        // `source_path` (or `path`), never an alias we invented here.
+        if let Some(v) = source_path.clone() {
+            extra.push(("source_path", Value::String(v)));
         }
         if let Some(v) = args.get("label").cloned() {
             extra.push(("label", v));
@@ -461,7 +475,7 @@ pub async fn publish(args: &Value, manifest: Option<&str>) -> Result<String> {
         // Best-effort: delete the source file in the runner after a successful move.
         if result.is_ok() && move_source {
             if let Some(src) = source_path {
-                runner_delete_file(&runner, src).await;
+                runner_delete_file(&runner, &src).await;
             }
         }
         return result;
@@ -470,12 +484,8 @@ pub async fn publish(args: &Value, manifest: Option<&str>) -> Result<String> {
     let manifest = parse_workspace_manifest(manifest)?;
     fs::create_dir_all(&manifest.artifacts_dir).await?;
 
-    let source_path = args
-        .get("source_path")
-        .and_then(|value| value.as_str())
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| anyhow::anyhow!("Missing 'source_path' argument"))?;
+    let source_path =
+        source_path_arg(args).ok_or_else(|| anyhow::anyhow!("Missing 'source_path' argument"))?;
     let label = args
         .get("label")
         .and_then(|value| value.as_str())
@@ -944,6 +954,82 @@ mod tests {
         ))
         .is_none());
         assert!(parse_runner(None).is_none());
+    }
+
+    #[test]
+    fn source_path_arg_reads_both_names_and_prefers_the_advertised_one() {
+        // Session 551fc2a6: the model wrote {"path": "scratch/solicitud.pdf"} and
+        // was told "Missing 'source_path' argument", then burned a second call on
+        // the same file. `path` is the name nearly every model reaches for first,
+        // so both are read.
+        let alias_only = serde_json::json!({ "path": "scratch/solicitud.pdf" });
+        assert_eq!(
+            source_path_arg(&alias_only).as_deref(),
+            Some("scratch/solicitud.pdf")
+        );
+        let advertised = serde_json::json!({ "source_path": " scratch/informe.pdf " });
+        assert_eq!(
+            source_path_arg(&advertised).as_deref(),
+            Some("scratch/informe.pdf"),
+            "surrounding whitespace must not become part of the filename"
+        );
+        // With both, the schema name wins: a model that corrects itself mid-call
+        // gets the file it named last under the documented name.
+        let both =
+            serde_json::json!({ "path": "scratch/uno.pdf", "source_path": "scratch/dos.pdf" });
+        assert_eq!(source_path_arg(&both).as_deref(), Some("scratch/dos.pdf"));
+        // An empty or non-string value is not a path, whatever its name.
+        for args in [
+            serde_json::json!({}),
+            serde_json::json!({ "path": "   " }),
+            serde_json::json!({ "source_path": "" }),
+            serde_json::json!({ "path": 3 }),
+        ] {
+            assert_eq!(source_path_arg(&args), None, "{args}");
+        }
+    }
+
+    #[tokio::test]
+    async fn publish_accepts_path_as_an_alias_of_source_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("scratch")).unwrap();
+        std::fs::write(root.join("scratch/solicitud.pdf"), b"%PDF-1.7").unwrap();
+        let manifest = serde_json::json!({
+            "workspace": { "root": root, "artifactsDir": root.join("artifacts") }
+        })
+        .to_string();
+
+        let out = publish(
+            &serde_json::json!({ "path": "scratch/solicitud.pdf" }),
+            Some(&manifest),
+        )
+        .await
+        .expect("`path` must publish like `source_path`");
+        assert!(out.contains("solicitud.pdf"), "{out}");
+        assert!(
+            root.join("artifacts/solicitud.pdf").exists(),
+            "the alias must resolve to the same published file: {out}"
+        );
+
+        // Both names at once: `source_path` is the one the schema advertises.
+        let out = publish(
+            &serde_json::json!({
+                "path": "scratch/no-existe.pdf",
+                "source_path": "scratch/solicitud.pdf",
+            }),
+            Some(&manifest),
+        )
+        .await
+        .expect("`source_path` must win over the `path` alias");
+        assert!(out.contains("solicitud.pdf"), "{out}");
+
+        // And the error message still names the advertised argument, so a model
+        // that sends neither is pointed at the documented spelling.
+        let err = publish(&serde_json::json!({ "label": "x" }), Some(&manifest))
+            .await
+            .expect_err("no path at all must fail");
+        assert!(err.to_string().contains("source_path"), "{err}");
     }
 
     #[test]

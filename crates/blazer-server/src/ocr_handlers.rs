@@ -813,12 +813,7 @@ pub(crate) async fn handle_runner_artifact_tool(
                     "artifact_publish (runner) needs runner_base_url and runner_workspace_id"
                 ))
             } else {
-                let source_path = args
-                    .get("source_path")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
+                let source_path = blazer_core::tools::artifact::source_path_arg(args);
                 let label = args
                     .get("label")
                     .and_then(|v| v.as_str())
