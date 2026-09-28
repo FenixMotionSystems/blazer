@@ -3781,19 +3781,17 @@ async fn handle_client_message(
                             tokens_before,
                             tokens_after,
                             part,
-                            new_session_id,
+                            session_id: _,
                             summary,
-                            // The web-facing report is deferred to a later
-                            // task (design order: server/web/coder last).
-                            report: _,
+                            report,
                         } => Some(ServerMessage::Compacted {
                             messages_compacted,
                             tokens_before,
                             tokens_after,
                             part,
                             session_id: sid,
-                            new_session_id,
                             summary,
+                            report: report.and_then(|r| serde_json::to_value(r).ok()),
                         }),
                         _ => None,
                     };
@@ -4142,6 +4140,26 @@ fn coder_agent_messages_from_session(
                 } else {
                     messages.push(format!("[tool:{name}] {args_str}"));
                 }
+            }
+            // Reload counterpart of the live `[compacted:...]` the drain
+            // loop in coder.rs sends while a job runs (design point E) — a
+            // finished job's log, re-read from disk, must show the same
+            // marker instead of silently dropping it as this arm used to.
+            // Legacy entries with no report have no rung to name, so they
+            // are skipped rather than guessed at.
+            blazer_core::SessionEntry::Compaction {
+                report: Some(report),
+                ..
+            } => {
+                let rung = match report.rung {
+                    blazer_core::CompactionLevel::Auto => "auto",
+                    blazer_core::CompactionLevel::Micro => "micro",
+                    blazer_core::CompactionLevel::Emergency => "emergency",
+                };
+                messages.push(format!(
+                    "[compacted:{}:{}:{}]",
+                    rung, report.tokens_before, report.tokens_after
+                ));
             }
             _ => {}
         }
