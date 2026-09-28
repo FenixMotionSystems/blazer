@@ -44,6 +44,11 @@ export interface ConnectionConfig {
   directBaseUrl?: string;
   apiKey?:       string;
   model?:        string;
+  /** Direct mode: seconds to wait for the first byte of a stream. Unset = the
+   *  default for the provider's source (see `$lib/streamGuard`). */
+  firstByteTimeoutSecs?: number;
+  /** Direct mode: longest silence, in seconds, between two chunks. */
+  silenceTimeoutSecs?: number;
 }
 
 export type ProviderSource = 'local' | 'lan' | 'cloud';

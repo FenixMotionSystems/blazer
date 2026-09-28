@@ -16,7 +16,8 @@ import {
   syncResearchCanvas,
   openResearchCanvas,
 } from './app.svelte';
-import { conn, directBaseUrl, isServerMode as isServerConnectionMode, openAiCompatUrl, serverFetch, serverWebSocketUrl, effectiveServerUrl } from './connection.svelte';
+import { guardedChatStream, settleStreamingMessage } from '$lib/streamGuard';
+import { conn, directBaseUrl, directStreamLimits, isServerMode as isServerConnectionMode, openAiCompatUrl, serverFetch, serverWebSocketUrl, effectiveServerUrl } from './connection.svelte';
 import { buildPromptProfile } from '$lib/promptProfiles';
 import { splitThinkingChunk } from '$lib/thinkStream';
 import { projectSlugFromWorkspace } from '$lib/projectBinding';
@@ -1483,63 +1484,34 @@ async function sendDirectChatMessage(content: string, attachments: Attachment[])
       headers.authorization = `Bearer ${apiKey}`;
     }
 
-    const response = await fetch(openAiCompatUrl(baseUrl, '/chat/completions'), {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        model,
-        stream: true,
-        messages: [{ role: 'system', content: systemPrompt }, ...historyWindow],
+    // No total timeout — a slow local model may legitimately stream for a long
+    // time — but a first-byte and a silence deadline, so a provider that stalls
+    // ends the turn with a message instead of hanging it. Reasoning deltas count
+    // as activity, and a stream that ends with no answer says why.
+    await guardedChatStream({
+      limits: directStreamLimits(),
+      fetch: (signal) => fetch(openAiCompatUrl(baseUrl, '/chat/completions'), {
+        method: 'POST',
+        headers,
+        signal,
+        body: JSON.stringify({
+          model,
+          stream: true,
+          messages: [{ role: 'system', content: systemPrompt }, ...historyWindow],
+        }),
       }),
-    });
-
-    if (!response.ok) {
-      const body = await response.text();
-      throw new Error(body || `HTTP ${response.status}`);
-    }
-
-    const reader = response.body?.getReader();
-    if (!reader) throw new Error('Streaming no disponible en esta respuesta');
-
-    const decoder = new TextDecoder();
-    let buffer = '';
-
-    while (true) {
-      const { value, done } = await reader.read();
-      buffer += decoder.decode(value ?? new Uint8Array(), { stream: !done });
-
-      let newlineIndex = buffer.indexOf('\n');
-      while (newlineIndex !== -1) {
-        const line = buffer.slice(0, newlineIndex).trim();
-        buffer = buffer.slice(newlineIndex + 1);
-
-        if (line.startsWith('data:')) {
-          const payload = line.slice(5).trim();
-          if (payload === '[DONE]') {
-            buffer = '';
-            break;
-          }
-          if (payload) {
-            try {
-              const parsed = JSON.parse(payload) as {
-                choices?: Array<{
-                  delta?: { content?: string };
-                  message?: { content?: string };
-                }>;
-              };
-              const chunk = parsed.choices?.[0]?.delta?.content ?? parsed.choices?.[0]?.message?.content ?? '';
-              if (chunk) assistant.content += chunk;
-            } catch {
-              // Ignore keep-alive lines or provider-specific envelopes.
-            }
-          }
+      onReasoning: (chunk) => {
+        assistant.thinkingContent = (assistant.thinkingContent ?? '') + chunk;
+        assistant.isThinking = true;
+      },
+      onText: (chunk) => {
+        if (assistant.isThinking) {
+          assistant.isThinking = false;
+          assistant.isThinkingDone = true;
         }
-
-        newlineIndex = buffer.indexOf('\n');
-      }
-
-      if (done) break;
-    }
+        assistant.content += chunk;
+      },
+    });
 
     assistant.done = true;
   } catch (error) {
@@ -1547,7 +1519,8 @@ async function sendDirectChatMessage(content: string, attachments: Attachment[])
     assistant.content = assistant.content
       ? `${assistant.content}\n\n[Direct mode error] ${message}`
       : `[Direct mode error] ${message}`;
-    assistant.done = true;
+    // No stuck "thinking" state when the turn ends on an error.
+    settleStreamingMessage(assistant);
   } finally {
     app.isGenerating = false;
     finalizeConversationSession();
@@ -2089,6 +2062,7 @@ function handleMessage(msg: Record<string, unknown>): void {
           last.errorText = errText;
           last.done = true;
         } else {
+          settleStreamingMessage(last);
           ws.builderMessages.push({
             id: crypto.randomUUID(),
             role: 'assistant',
@@ -2108,6 +2082,9 @@ function handleMessage(msg: Record<string, unknown>): void {
           last.errorText = errText;
           last.done = true;
         } else {
+          // A turn that only reasoned leaves a bubble with thinking text and no
+          // answer: close it so it does not stay "thinking" forever.
+          settleStreamingMessage(last);
           app.messages.push({
             id: crypto.randomUUID(),
             role: 'assistant',

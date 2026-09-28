@@ -1,6 +1,7 @@
 import type { BackendState, ServerCapabilities, ConnectionConfig } from '$lib/types';
 import { SUPPORTS_DIRECT_PROVIDER } from '$lib/runtime';
 import { migrateLegacyServerUrl, pickServerUrl } from '$lib/serverUrl';
+import { streamLimitsFor, type StreamLimits } from '$lib/streamGuard';
 
 export type ConnStatus = 'idle' | 'connecting' | 'connected' | 'error';
 
@@ -287,6 +288,16 @@ export async function refreshProviderCatalog(baseUrl = serverBaseUrl()): Promise
   if (next.length === 0) return;
 
   DIRECT_PROVIDER_PRESETS.splice(0, DIRECT_PROVIDER_PRESETS.length, ...next);
+}
+
+/** The first-byte and silence deadlines for the direct provider in `config`. */
+export function directStreamLimits(config: ConnectionConfig = conn.config): StreamLimits {
+  return streamLimitsFor({
+    source: directPresetById(config.providerKind)?.source,
+    baseUrl: directBaseUrl(config),
+    firstByteTimeoutSecs: config.firstByteTimeoutSecs,
+    silenceTimeoutSecs: config.silenceTimeoutSecs,
+  });
 }
 
 export function directBaseUrl(config: ConnectionConfig = conn.config): string {
