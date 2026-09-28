@@ -831,7 +831,9 @@
 .s-panel :global(.select-wrap) {
   position: relative;
 }
-.s-panel :global(.select-wrap::after) {
+/* The arrow is for a bare native <select> only: <Dropdown> draws its own
+   chevron, and wrapping one in .select-wrap used to show two arrows. */
+.s-panel :global(.select-wrap:has(> select)::after) {
   content: '▾';
   position: absolute;
   right: 12px;
