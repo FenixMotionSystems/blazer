@@ -585,6 +585,40 @@ async fn run_coder_job_pipeline(
             blazer_core::AgentMessage::Error { message } => {
                 anyhow::bail!("Agent error: {}", message);
             }
+            // Design point 7 (2026-09-28): the coder used to drop these into
+            // `_ => {}` entirely — a job that hit the compaction ladder just
+            // went quiet for however long the summary/prune took, with
+            // nothing in the job log to say why. Forward both into the same
+            // bracket-tagged progress feed `[tool:...]`/`[ask:...]` already
+            // use, so `CoderView` can show a live "compactando…" line and,
+            // once it finishes, a marker with the rung and the before/after
+            // token counts.
+            blazer_core::AgentMessage::Compacting => {
+                flush_think(&mut think_buf, &progress_tx);
+                flush_text(&mut text_buf, &progress_tx);
+                let _ = progress_tx.send("[compacting]".to_string());
+            }
+            blazer_core::AgentMessage::Compacted {
+                tokens_before,
+                tokens_after,
+                report,
+                ..
+            } => {
+                flush_think(&mut think_buf, &progress_tx);
+                flush_text(&mut text_buf, &progress_tx);
+                let rung = report
+                    .as_ref()
+                    .map(|r| match r.rung {
+                        blazer_core::CompactionLevel::Auto => "auto",
+                        blazer_core::CompactionLevel::Micro => "micro",
+                        blazer_core::CompactionLevel::Emergency => "emergency",
+                    })
+                    .unwrap_or("auto");
+                let _ = progress_tx.send(format!(
+                    "[compacted:{}:{}:{}]",
+                    rung, tokens_before, tokens_after
+                ));
+            }
             _ => {}
         }
     }
