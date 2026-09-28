@@ -172,25 +172,33 @@ pub enum AgentMessage {
         status: AgentLifecycleStatus,
     },
 
-    /// Automatic in-session compaction has STARTED. Surfaces show a transient
-    /// "compacting…" affordance so the user knows the agent isn't stuck (it is
-    /// folding old turns into a summary to keep the conversation going).
+    /// A compaction rung has STARTED — Auto (LLM summary), Micro (tool-result
+    /// pruning) or Emergency (hard discard); every rung sends this, not just
+    /// Auto (design point 7, 2026-09-28 redesign). Surfaces show a transient
+    /// "compacting…" affordance so the user knows the agent isn't stuck.
     Compacting,
 
-    /// Automatic compaction FINISHED: `messages_compacted` old turns were folded
-    /// into a summary. Surfaces show a distinct "session compacted" marker.
+    /// A compaction rung FINISHED — same three rungs as `Compacting` above.
+    /// `messages_compacted` old turns were folded into a summary (Auto) or
+    /// pruned/discarded (Micro/Emergency). Surfaces show a distinct "session
+    /// compacted" marker naming the rung.
     Compacted {
         messages_compacted: usize,
         tokens_before: usize,
         tokens_after: usize,
         part: u32,
-        /// The new child session id created by compaction.
-        new_session_id: String,
+        /// The session this compaction ran in. Compaction never creates a
+        /// child session — it stays in the same one — so this used to be
+        /// called `new_session_id`, which claimed otherwise; kept as a wire
+        /// alias for older clients/replays.
+        #[serde(alias = "new_session_id")]
+        session_id: String,
         /// Full summary text for display (collapsible marker).
         summary: String,
-        /// Before/after report (design point 6) — additive: `None` for the
-        /// prune rungs' own events today (they do not emit `Compacted`, only
-        /// Auto does) and for any construction site that predates this field.
+        /// Before/after report (design point 6): rung, trigger, messages and
+        /// tokens before/after, what was dropped, and the error if a summary
+        /// call failed. Populated for every rung; `None` only for a
+        /// construction site that predates this field.
         #[serde(default)]
         report: Option<crate::session::CompactionReport>,
     },
@@ -360,23 +368,45 @@ mod tests {
     }
 
     #[test]
-    fn compacted_roundtrip_includes_new_session_id() {
+    fn compacted_roundtrip_includes_session_id() {
         let msg = AgentMessage::Compacted {
             messages_compacted: 10,
             tokens_before: 5000,
             tokens_after: 200,
             part: 1,
-            new_session_id: "child-abc".to_string(),
+            session_id: "sess-abc".to_string(),
             summary: "session summary".to_string(),
             report: None,
         };
         let value = serde_json::to_value(&msg).expect("serialize");
         assert_eq!(value["type"], "compacted");
-        assert_eq!(value["new_session_id"], "child-abc");
+        assert_eq!(value["session_id"], "sess-abc");
         let back: AgentMessage = serde_json::from_value(value).expect("deserialize");
         match back {
-            AgentMessage::Compacted { new_session_id, .. } => {
-                assert_eq!(new_session_id, "child-abc");
+            AgentMessage::Compacted { session_id, .. } => {
+                assert_eq!(session_id, "sess-abc");
+            }
+            other => panic!("unexpected variant: {:?}", other),
+        }
+    }
+
+    /// Wire compatibility: an older sender (or a replayed log) still uses
+    /// `new_session_id` — the field must deserialize under either key.
+    #[test]
+    fn compacted_deserializes_legacy_new_session_id_key() {
+        let value = serde_json::json!({
+            "type": "compacted",
+            "messages_compacted": 3,
+            "tokens_before": 100,
+            "tokens_after": 10,
+            "part": 1,
+            "new_session_id": "legacy-sess",
+            "summary": "",
+        });
+        let msg: AgentMessage = serde_json::from_value(value).expect("deserialize legacy key");
+        match msg {
+            AgentMessage::Compacted { session_id, .. } => {
+                assert_eq!(session_id, "legacy-sess");
             }
             other => panic!("unexpected variant: {:?}", other),
         }

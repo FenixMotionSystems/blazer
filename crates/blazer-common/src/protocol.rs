@@ -356,22 +356,32 @@ pub enum ServerMessage {
         session_id: String,
     },
 
-    // Auto-compaction started — { "type": "compacting", "session_id": "..." }.
-    // The web shows a transient "compacting to keep chatting…" affordance.
+    // A compaction rung started (Auto/Micro/Emergency, every one of them,
+    // not just Auto — design point 7) — { "type": "compacting",
+    // "session_id": "..." }. The web shows a transient "compacting…"
+    // affordance.
     Compacting {
         session_id: String,
     },
 
-    // Auto-compaction finished — the web shows a distinct "session compacted"
-    // marker (overlaid on the background, not a chat bubble).
+    // A compaction rung finished (summary/prune/emergency) — the web shows a
+    // distinct, expandable "session compacted" marker (overlaid on the
+    // background, not a chat bubble).
     Compacted {
         messages_compacted: usize,
         tokens_before: usize,
         tokens_after: usize,
         part: u32,
         session_id: String,
-        new_session_id: String,
         summary: String,
+        /// Before/after report (design point 6): rung, trigger, messages and
+        /// tokens before/after, what was dropped, and the error if the
+        /// summary call failed. Opaque JSON here — `CompactionReport` lives
+        /// in `blazer-core`, which depends on this crate, not the reverse.
+        /// The web's `CompactionReport` type in
+        /// `src/lib/chat/compactionMarker.ts` mirrors its shape.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        report: Option<serde_json::Value>,
     },
 
     // Mode changed
