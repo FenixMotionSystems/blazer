@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crate::tui::theme::Theme;
 use crate::tui::App;
 use blazer_common::{ToolExecution, ToolStatus, ToolType};
@@ -6,11 +8,153 @@ use ratatui::{
     Frame,
 };
 
+/// The gutter the transcript draws before every line of a message. Longest
+/// first: `▌ ⚙ ` also starts with `▌ `, and stripping the short one would leave
+/// the ⚙ behind as if it were content.
+const MARGIN_PREFIXES: &[&str] = &[
+    "▌ ⚙ ",
+    "▌ 🔍 ",
+    "  │ ",
+    "▌ ",
+    "▌",
+    "▶ ",
+    "▼ ",
+    "• ",
+    "✓ ",
+    "✗ ",
+    "✕ ",
+    "⏳ ",
+    "🛑 ",
+];
+
+/// A gutter glyph with no exact prefix above, for a margin added later.
+fn is_gutter_glyph(c: char) -> bool {
+    matches!(
+        c,
+        '▌' | '│'
+            | '┃'
+            | '▶'
+            | '▼'
+            | '●'
+            | '◐'
+            | '▲'
+            | '○'
+            | '◆'
+            | '⊙'
+            | '⚙'
+            | '⚡'
+            | '✂'
+            | '✏'
+            | '✱'
+            | '🔍'
+            | '🔀'
+            | '🔎'
+            | '📄'
+            | '📂'
+            | '📋'
+            | '🗂'
+            | '🧰'
+            | '🧪'
+            | '⏳'
+            | '🛑'
+            | 'ℹ'
+            | '⚠'
+            | '🚀'
+            | '🐍'
+            | '🔧'
+    )
+}
+
+/// A character that draws the frame around content: the gutter, the cell
+/// separators of a table, the code fence. Never part of what the agent said, so
+/// it never reaches the clipboard.
+fn is_frame_char(c: char) -> bool {
+    matches!(
+        c,
+        '▌' | '│'
+            | '┃'
+            | '║'
+            | '┆'
+            | '┊'
+            | '╎'
+            | '╏'
+            | '▕'
+            | '▏'
+            | '─'
+            | '━'
+            | '═'
+            | '╍'
+            | '╴'
+            | '╶'
+            | '╸'
+            | '╺'
+            | '┌'
+            | '┐'
+            | '└'
+            | '┘'
+            | '├'
+            | '┤'
+            | '┬'
+            | '┴'
+            | '┼'
+            | '╭'
+            | '╮'
+            | '╯'
+            | '╰'
+    )
+}
+
+/// Drop the gutter a line was drawn with, so the rest is the content.
+///
+/// Only the margin goes, never the indentation after it: a code line is drawn as
+/// `▌ ` plus the line verbatim, and its leading spaces are the difference between
+/// a command that runs and one that does not.
+fn strip_margin(line: &str) -> Cow<'_, str> {
+    for margin in MARGIN_PREFIXES {
+        if let Some(rest) = line.strip_prefix(*margin) {
+            return Cow::Borrowed(rest);
+        }
+    }
+    // No known margin: strip a run of gutter glyphs plus the single space every
+    // margin in the renderer puts after its last glyph.
+    let run = line.chars().take_while(|c| is_gutter_glyph(*c)).count();
+    if run == 0 {
+        return Cow::Borrowed(line);
+    }
+    let mut rest: String = line.chars().skip(run).collect();
+    if rest.starts_with(' ') {
+        rest.remove(0);
+    }
+    Cow::Owned(rest)
+}
+
+/// True for a line that is nothing but frame: a horizontal rule, a table border,
+/// a bare gutter, or the `── sh ─────` fence that opens a code block. The
+/// clipboard gets the code, not the frame drawn around it.
+fn is_drawing_only(line: &str) -> bool {
+    if line.chars().all(|c| c == ' ' || is_frame_char(c)) {
+        return true;
+    }
+    // A fence is frame around one short label. Anything longer is a sentence that
+    // happens to contain a rule character, and stays.
+    line.contains('─')
+        && line
+            .chars()
+            .filter(|c| !is_frame_char(*c) && *c != ' ')
+            .count()
+            <= 16
+}
+
 /// Strip terminal decorative characters from selected text before clipboard copy.
 /// Removes line-drawing chars, border prefixes, emoji icons, TUI metadata lines
 /// (timestamps, Thinking... indicators, tool activity lines) so the clipboard
 /// receives clean readable content instead of raw screen capture.
-fn clean_terminal_text(text: &str) -> String {
+///
+/// What the user selected on screen is the drawing of the message, not the
+/// message: a gutter, a code fence, a table frame. A `curl` copied with those on
+/// it no longer runs once pasted, which is why the frame goes and the content —
+/// indentation included — is what is left.
+pub(crate) fn clean_terminal_text(text: &str) -> String {
     // Patterns for lines that are purely TUI metadata and should be dropped.
     // We use simple string matching to avoid a regex dependency here.
 
@@ -90,66 +234,27 @@ fn clean_terminal_text(text: &str) -> String {
     let cleaned: Vec<String> = text
         .lines()
         .filter_map(|line| {
-            if is_metadata_line(line) {
+            let line = strip_margin(line.trim_end());
+            // Checked on both spellings: some of these markers are drawn behind
+            // the gutter ("◆ Blazer 22:54"), others in front of it.
+            if is_metadata_line(&line) || is_metadata_line(line.as_ref()) {
                 return None;
             }
-            let trimmed = line.trim_end();
-            let content_start = trimmed
-                .find(|c: char| !c.is_whitespace())
-                .unwrap_or(trimmed.len());
-            if content_start >= trimmed.len() {
+            if line.is_empty() {
                 return Some(String::new()); // preserve blank lines temporarily
             }
-            let text_portion = &trimmed[content_start..];
-            let stripped = text_portion
-                .trim_start_matches(|c: char| {
-                    matches!(
-                        c,
-                        '▌' | '│'
-                            | '◆'
-                            | '▶'
-                            | '▼'
-                            | '●'
-                            | '◐'
-                            | '▲'
-                            | '┃'
-                            | '○'
-                            | '✗'
-                            | '✓'
-                            | '✕'
-                            | '?'
-                            | '─'
-                            | '·'
-                            | '⊙'
-                            | '⚡'
-                            | '🔍'
-                            | '🔀'
-                            | '📄'
-                            | '✏'
-                            | '📝'
-                            | '📂'
-                            | '📋'
-                            | '🗂'
-                            | '🧰'
-                            | '⏳'
-                            | '🛑'
-                            | '🧪'
-                            | '⚙'
-                            | 'ℹ'
-                            | '⚠'
-                            | '🚀'
-                            | '🔎'
-                            | '🐍'
-                            | '🔧'
-                    )
-                })
-                .trim_start();
-            let final_str = stripped.trim().to_string();
-            if final_str.is_empty() || final_str == " " {
-                Some(String::new())
-            } else {
-                Some(final_str)
+            if is_drawing_only(&line) {
+                return None;
             }
+            // The separators between table cells are frame, not data. The
+            // indentation after the margin is content and stays untouched.
+            let content: String = line
+                .chars()
+                .filter(|c| !is_frame_char(*c))
+                .collect::<String>()
+                .trim_end()
+                .to_string();
+            Some(content)
         })
         .collect();
 
@@ -407,6 +512,90 @@ pub fn format_tool_args_summary(args: &serde_json::Value) -> String {
         title.to_string()
     } else {
         String::new()
+    }
+}
+
+#[cfg(test)]
+mod copy_cleaning_tests {
+    use super::clean_terminal_text;
+
+    /// The rows the transcript really puts on screen, decoration included: the
+    /// `▌ ` gutter on every line, the `── sh ────` fence around a code block and
+    /// the box drawing of a table. Copying these verbatim put a `curl` command
+    /// in the clipboard that failed the moment it was pasted.
+    const CODE_BLOCK: &str = "\
+▌ Hola, así se ve:
+
+▌ ── sh ─────────────────────
+▌ curl -sS https://api.example.com/v1/x \\
+▌   -H 'Accept: application/json' \\
+▌   | jq '.items | length'
+▌ ──────────────────────────────";
+
+    const TABLE: &str = "\
+▌ ┌────────┬─────────┐
+▌ │ col    │ valor   │
+▌ ├────────┼─────────┤
+▌ │ a      │ 1       │
+▌ └────────┴─────────┘";
+
+    #[test]
+    fn a_copied_code_block_keeps_its_indentation_and_loses_its_frame() {
+        let copied = clean_terminal_text(CODE_BLOCK);
+        assert!(!copied.contains('▌'), "the gutter is drawing: {copied:?}");
+        assert!(!copied.contains('─'), "the fence is drawing: {copied:?}");
+        // The continuation lines keep the two spaces that make the command work
+        // when pasted — the part a `trim()` used to eat.
+        assert!(
+            copied.contains("  -H 'Accept: application/json' \\"),
+            "indentation lost: {copied:?}"
+        );
+        assert!(
+            copied.contains("  | jq '.items | length'"),
+            "indentation lost: {copied:?}"
+        );
+        // …and the command itself is intact, backslashes included.
+        assert!(
+            copied.contains("curl -sS https://api.example.com/v1/x \\"),
+            "{copied:?}"
+        );
+    }
+
+    #[test]
+    fn a_copied_table_arrives_without_its_borders() {
+        let copied = clean_terminal_text(TABLE);
+        let frames = ['▌', '│', '┌', '┐', '└', '┘', '├', '┤', '┬', '┴', '┼', '─'];
+        for frame in frames {
+            assert!(
+                !copied.contains(frame),
+                "{frame:?} is part of the table frame, not of the data: {copied:?}"
+            );
+        }
+        for cell in ["col", "valor", "a", "1"] {
+            assert!(copied.contains(cell), "{cell} missing: {copied:?}");
+        }
+    }
+
+    #[test]
+    fn ordinary_prose_is_copied_verbatim_without_the_gutter() {
+        let copied = clean_terminal_text("▌ Hola, esto es una respuesta normal.\n▌ Segunda línea");
+        assert_eq!(
+            copied, "Hola, esto es una respuesta normal.\nSegunda línea",
+            "a plain sentence must survive the copy untouched"
+        );
+    }
+
+    #[test]
+    fn a_bare_gutter_and_a_rule_are_not_content() {
+        let copied = clean_terminal_text("▌ \n▌ ──────────────────────────\n▌ texto");
+        assert_eq!(copied, "texto");
+    }
+
+    #[test]
+    fn a_selection_that_starts_mid_line_keeps_what_it_covers() {
+        // The first row of a selection has no gutter: the drag started past it.
+        let copied = clean_terminal_text("kubectl get pods \\");
+        assert_eq!(copied, "kubectl get pods \\");
     }
 }
 

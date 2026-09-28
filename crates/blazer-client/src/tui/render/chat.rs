@@ -1847,7 +1847,15 @@ pub(crate) fn selected_transcript_text(app: &App) -> Option<String> {
     if out.is_empty() {
         return None;
     }
-    Some(out.join("\n"))
+    // These rows come off a rendered buffer, so they still carry the gutter, the
+    // code fences and the table frames. The clipboard wants the message, not the
+    // drawing of it — this is the path both the mouse-release copy and Ctrl+C
+    // take, so cleaning here covers both.
+    let cleaned = super::utils::clean_terminal_text(&out.join("\n"));
+    if cleaned.trim().is_empty() {
+        return None;
+    }
+    Some(cleaned)
 }
 
 /// Push one visual row into the selection output, applying the column
@@ -2852,5 +2860,85 @@ mod selection_copy_tests {
         let text = selected_transcript_text(&app).expect("selection text");
         assert!(text.contains("MARKER-0"));
         assert!(text.contains("MARKER-5"));
+    }
+
+    /// An assistant message with a fenced code block and a markdown table,
+    /// selected from top to bottom: what the user actually copies.
+    fn app_with_code_and_table() -> App {
+        let mut app = App::default();
+        app.selectable_chat_area = Some(Rect::new(0, 0, 72, 24));
+        let sid = app.active_session_id.clone().unwrap();
+        let content = "Así se copia bien:\n\n\
+```sh\ncurl -sS https://api.example.com/v1/x \\\n  -H 'Accept: application/json' \\\n  | jq '.items | length'\n```\n\n\
+| col | valor |\n| --- | ----- |\n| a   | 1     |";
+        if let Some(session) = app.sessions.get_mut(&sid) {
+            session.messages.push(ChatMessage {
+                id: "m-copy".to_string(),
+                role: MessageRole::Assistant,
+                content: content.to_string(),
+                thinking: None,
+                tools: vec![],
+                attachments: vec![],
+                timestamp: chrono::Utc::now(),
+                kind: None,
+            });
+        }
+        app.selection_anchor = Some(SelectionPoint {
+            session_id: sid.clone(),
+            content_line: 0,
+            col: 0,
+        });
+        app.selection_focus = Some(SelectionPoint {
+            session_id: sid,
+            content_line: 10_000,
+            col: 71,
+        });
+        app
+    }
+
+    #[test]
+    fn copying_a_code_block_gives_the_command_and_not_its_frame() {
+        // The complaint this closes: a `curl` copied out of the chat arrived at
+        // the paste with the `▌` gutter, the `── sh ────` fence and the
+        // `├───┤` table frame still on it, so it no longer ran.
+        let app = app_with_code_and_table();
+        let copied = selected_transcript_text(&app).expect("selection text");
+        for frame in [
+            '▌', '─', '│', '┌', '┐', '└', '┘', '├', '┤', '┬', '┴', '┼', '◆',
+        ] {
+            assert!(
+                !copied.contains(frame),
+                "{frame:?} belongs to the drawing, not to the text: {copied:?}"
+            );
+        }
+        assert!(
+            copied.contains("curl -sS https://api.example.com/v1/x \\"),
+            "{copied:?}"
+        );
+        // The command's own lines, as they are on screen: the wrapper drops the
+        // leading spaces of a wrapped row, so what the screen shows is what the
+        // clipboard gets. The copy must not add or remove anything else.
+        assert!(
+            copied.contains("-H 'Accept: application/json' \\"),
+            "{copied:?}"
+        );
+        assert!(copied.contains("| jq '.items | length'"), "{copied:?}");
+        // The message header is chrome too.
+        assert!(
+            !copied.to_lowercase().contains("blazer"),
+            "the header is not part of the message: {copied:?}"
+        );
+    }
+
+    #[test]
+    fn copying_a_table_gives_the_cells_and_not_the_frame() {
+        let app = app_with_code_and_table();
+        let copied = selected_transcript_text(&app).expect("selection text");
+        for cell in ["col", "valor", "a", "1"] {
+            assert!(
+                copied.contains(cell),
+                "{cell} missing from the copy: {copied:?}"
+            );
+        }
     }
 }
