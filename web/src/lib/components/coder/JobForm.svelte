@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatModelLabel } from '$lib/modelLabel';
   import { app, fetchGithubAccounts, fetchGithubBranches, fetchGithubRepos } from '$lib/stores/app.svelte';
   import { conn, serverFetch, effectiveServerUrl } from '$lib/stores/connection.svelte';
   import { sendSocketMessage } from '$lib/stores/ws.svelte';
@@ -9,17 +10,6 @@
 
   const copy = $derived(copyFor(app.locale));
 
-  function formatModelLabel(modelName: string): string {
-    if (!modelName) return '';
-    const parts = modelName.split('/');
-    if (parts.length === 2) {
-      const [namespace, name] = parts;
-      if (/^[a-zA-Z0-9-]+$/.test(namespace)) {
-        return name;
-      }
-    }
-    return modelName;
-  }
 
   let repo       = $state(app.githubRepos[0] ?? '');
   let branch     = $state('main');

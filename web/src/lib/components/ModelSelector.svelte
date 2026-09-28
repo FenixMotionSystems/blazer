@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { formatModelLabel } from '$lib/modelLabel';
   import { copyFor } from '$lib/i18n';
   import { app } from '$lib/stores/app.svelte';
   import { conn, directBaseUrl, isServerMode as isServerConnectionMode, persistConfig, probeServer, refreshBackendModels, refreshDirectModels, selectBackend, effectiveServerUrl, updateModelReasoningEffort, fetchValidEfforts } from '$lib/stores/connection.svelte';
@@ -65,17 +66,6 @@
     return provider.id || provider.label || copy.serverMode;
   }
 
-  function formatModelLabel(modelName: string): string {
-    if (!modelName) return '';
-    const parts = modelName.split('/');
-    if (parts.length === 2) {
-      const [namespace, name] = parts;
-      if (/^[a-zA-Z0-9-]+$/.test(namespace)) {
-        return name;
-      }
-    }
-    return modelName;
-  }
 
   const currentModel = $derived.by(() => {
     if (isServerMode) {

@@ -4,6 +4,7 @@
 import { app, loadChatSession, startNewChat, setPendingAgentSlug, toggleLocale, removeChatSession, fetchProjects, enterProject, leaveProject, confirmModal }  from '$lib/stores/app.svelte';
 import { isProjectGenerating } from '$lib/projectGenerating';
 import { shouldPromptForAgent } from '$lib/agentPicker';
+import { formatModelLabel } from '$lib/modelLabel';
 import { conn, isServerMode as isServerConnectionMode, effectiveServerUrl, serverFetch } from '$lib/stores/connection.svelte';
 import { requestLoadSession, requestDeleteSession } from '$lib/stores/ws.svelte';
 import MarqueeText from './ui/MarqueeText.svelte';
@@ -46,7 +47,7 @@ import MarqueeText from './ui/MarqueeText.svelte';
   // Connection status label for footer
   const connLabel = $derived(() => {
     if (!isServerConnectionMode(conn.config))  return conn.config.providerKind?.trim() || 'Direct API';
-    if (conn.status === 'connected')    return conn.caps.agentModel !== '—' ? conn.caps.agentModel : 'Connected';
+    if (conn.status === 'connected')    return conn.caps.agentModel !== '—' ? formatModelLabel(conn.caps.agentModel) : 'Connected';
     if (conn.status === 'error')        return 'Connection error';
     if (conn.status === 'connecting')   return 'Connecting…';
     return effectiveServerUrl().replace('http://', '').replace('https://', '');
@@ -969,7 +970,7 @@ import MarqueeText from './ui/MarqueeText.svelte';
 .user-ava:hover { transform: scale(1.08); }
 .user-info { flex: 1; min-width: 0; }
 .user-name { font-size: 12.5px; font-weight: 500; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-.user-sub  { font-size: 10.5px; color: var(--text-3); }
+.user-sub  { font-size: 10.5px; color: var(--text-3); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .gear-btn {
   background: transparent; border: none; color: var(--text-3);
   cursor: pointer; padding: 4px; border-radius: 5px;
