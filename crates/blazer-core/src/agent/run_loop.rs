@@ -5072,13 +5072,6 @@ mod native_loop_tests {
             events.push(msg);
         }
         assert!(
-            !events
-                .iter()
-                .any(|msg| matches!(msg, AgentMessage::Compacting)),
-            "no summariser call may be attempted when the transcript cannot fit in \
-             the very window it would be summarised into"
-        );
-        assert!(
             agent
                 .history
                 .iter()
@@ -5090,6 +5083,23 @@ mod native_loop_tests {
                 .map(|m| m.content.chars().take(60).collect::<String>())
                 .collect::<Vec<_>>()
         );
+        // Design point 7 (2026-09-28): Emergency now notifies the surface too,
+        // same as Auto always did — before this it persisted silently and the
+        // live "compactando…" animation/marker never appeared for it.
+        assert!(
+            events
+                .iter()
+                .any(|msg| matches!(msg, AgentMessage::Compacting)),
+            "the Emergency rung must signal Compacting so the surface can show \
+             its live affordance, same as Auto — no doomed summariser call is \
+             made here, only the notification"
+        );
+        let compacted_report = events.iter().find_map(|msg| match msg {
+            AgentMessage::Compacted { report, .. } => report.as_ref(),
+            _ => None,
+        });
+        let report = compacted_report.expect("Emergency must emit Compacted with a report");
+        assert_eq!(report.rung, crate::context_metrics::CompactionLevel::Emergency);
     }
 
     /// The FIRST rung, in the band where it is both authorised and possible.
@@ -5316,6 +5326,29 @@ mod native_loop_tests {
                 .iter()
                 .map(|m| m.content.chars().take(50).collect::<String>())
                 .collect::<Vec<_>>()
+        );
+        // Design point 7: Micro now notifies too, same as Auto — two
+        // Compacted events this climb, Auto's (report.rung == Auto) and
+        // Micro's (report.rung == Micro) right behind it.
+        let compacted_rungs: Vec<_> = events
+            .iter()
+            .filter_map(|msg| match msg {
+                AgentMessage::Compacted {
+                    report: Some(report),
+                    ..
+                } => Some(report.rung),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            compacted_rungs.contains(&crate::context_metrics::CompactionLevel::Auto),
+            "got {:?}",
+            compacted_rungs
+        );
+        assert!(
+            compacted_rungs.contains(&crate::context_metrics::CompactionLevel::Micro),
+            "the Micro rung that pruned must also have notified the surface: {:?}",
+            compacted_rungs
         );
     }
 

@@ -2426,7 +2426,13 @@ impl Agent {
                 }
                 // The prune rungs drop material; neither writes a summary, and
                 // saying otherwise here would hide exactly what was lost.
+                //
+                // Both rungs emit `Compacting`/`Compacted` too (design point
+                // 7): before the redesign only Auto notified the surface, so
+                // the live "compactando…" animation and the marker never
+                // appeared for Micro/Emergency — they persisted silently.
                 crate::context_metrics::CompactionLevel::Micro => {
+                    let _ = self.event_tx.send(AgentMessage::Compacting).await;
                     let before = self.history.clone();
                     self.history =
                         crate::compaction::micro_compact_history(&self.history, &thresholds);
@@ -2444,10 +2450,12 @@ impl Agent {
                         tokens_after,
                         dropped,
                         None,
-                    );
+                    )
+                    .await;
                     false
                 }
                 crate::context_metrics::CompactionLevel::Emergency => {
+                    let _ = self.event_tx.send(AgentMessage::Compacting).await;
                     let discarded = self.history.len().saturating_sub(
                         thresholds.emergency_keep_messages.min(self.history.len()),
                     );
@@ -2469,7 +2477,8 @@ impl Agent {
                         tokens_after,
                         dropped,
                         None,
-                    );
+                    )
+                    .await;
                     false
                 }
             };
@@ -2497,7 +2506,7 @@ impl Agent {
     /// since neither rung produces natural-language prose the way Auto's
     /// `summary` does.
     #[allow(clippy::too_many_arguments)]
-    fn persist_compaction_rung(
+    async fn persist_compaction_rung(
         &mut self,
         rung: crate::context_metrics::CompactionLevel,
         trigger: crate::session::CompactionTrigger,
@@ -2535,7 +2544,7 @@ impl Agent {
             ts: now_ts(),
             rung: Some(rung),
             trigger: Some(trigger),
-            report: Some(report),
+            report: Some(report.clone()),
             replay_history: Some(self.history.clone()),
         }) {
             tracing::warn!(
@@ -2545,6 +2554,26 @@ impl Agent {
                 "failed to persist compaction rung"
             );
         }
+
+        // Notify the surface (design point 7): Micro and Emergency used to
+        // persist silently, so the live marker/animation only ever appeared
+        // for the Auto (summary) rung. `summary` is empty here — these rungs
+        // mutate history directly and have no prose to show — the marker
+        // renders the before/after report instead (see
+        // `compaction_marker_content`).
+        let session_id = self.session.session_id().to_string();
+        let _ = self
+            .event_tx
+            .send(AgentMessage::Compacted {
+                messages_compacted: messages_before.saturating_sub(messages_after),
+                tokens_before,
+                tokens_after,
+                part,
+                session_id,
+                summary: String::new(),
+                report: Some(report),
+            })
+            .await;
     }
 
     /// Compact now. Returns Ok(true) if it actually compacted (there was
@@ -2759,7 +2788,7 @@ impl Agent {
                 tokens_before: original_tokens,
                 tokens_after: summary.summary_tokens,
                 part,
-                new_session_id: session_id,
+                session_id,
                 summary: summary_text,
                 report: Some(report),
             })
