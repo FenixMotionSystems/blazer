@@ -760,7 +760,7 @@ fn render_pdf_pages_output(original_name: &str, produced: &[(u32, String)]) -> S
     }
     output.push_str(
         "\nTo read the figures/diagrams/scans on these pages, view each PNG with \
-         image_analysis(image_path=<path>, prompt=\"…what you want to know…\"). \
+         image_analysis(path=<path>, prompt=\"…what you want to know…\"). \
          If this chat model has native vision, the pages are also delivered directly on the next turn.",
     );
     output

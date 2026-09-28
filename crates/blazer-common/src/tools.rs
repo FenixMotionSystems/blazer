@@ -617,7 +617,10 @@ impl ToolType {
             Self::WebFetch => "Fetch content from a URL. Uses Exa for clean extraction when available, falls back to direct HTTP. Returns page text.",
             Self::WebSearch => "Search the web using Exa. Returns titles, URLs, and relevant highlights.",
             Self::ImageAnalysis => {
-                "Analyze an image using a vision model with a descriptive prompt"
+                "Analyze an image with a vision model and a descriptive prompt: an attachment the \
+                 user uploaded (`file_id`) or an image you generated yourself in the workspace \
+                 (`path` — render a PDF page, a chart or a screenshot to PNG and look at your own \
+                 work before handing it over)"
             }
             Self::SubAgent => "DELEGATION — spawn ONE worker for a focused task, to keep it out of your own context. It works alone and reports only to you; it has no teammates. Several independent tasks means several sub_agent calls, one each. Use swarm_spawn instead only when the workers must talk to each other while they work",
             Self::SubAgentInject => "DELEGATION — send a message to a sub-agent YOU spawned (use swarm_message for a member of your swarm)",
@@ -1416,11 +1419,15 @@ impl ToolType {
                 "properties": {
                     "file_id": {
                         "type": "string",
-                        "description": "Optional attachment file id for an uploaded image in the current session"
+                        "description": "Attachment file id for an image the user uploaded in the current session"
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Path to an image to analyze, relative to the workspace root (e.g. `scratch/page-01.png`). Use it to LOOK AT your own output: render a PDF, a chart, a page or a screenshot to PNG first (e.g. `pdftoppm -png -r 150 doc.pdf scratch/page`), then pass the PNG here. png, jpg/jpeg, webp and gif."
                     },
                     "image_path": {
                         "type": "string",
-                        "description": "Optional path to the image file to analyze. Relative paths resolve inside the current session workspace."
+                        "description": "Older spelling of `path`; still accepted."
                     },
                     "prompt": {
                         "type": "string",
@@ -3116,7 +3123,7 @@ impl ToolType {
             Self::ArtifactPublish => "source_path: str, label?: str",
             Self::WebFetch => "url?: str, urls?: str[], format?: str, max_chars?: int, goal?: str",
             Self::WebSearch => "query?: str, queries?: str[], max_results?: int, goal?: str",
-            Self::ImageAnalysis => "prompt: str, file_id?: str",
+            Self::ImageAnalysis => "prompt: str, file_id?: str, path?: str (your own image, in the workspace)",
            Self::SubAgent => "type: str, task: str, mode: str, profile?: str, context?: str",
             Self::SubAgentInject => "session_id: str, message: str, method?: message|reminder|steer, wake?: auto|never|if_idle|always",
             Self::SubAgentResume => "session_id: str, task: str, description?: str, attach?: existing|current_swarm|new_swarm|standalone, swarm_id?: str, takeover?: bool, re_resolve?: bool",
@@ -3219,7 +3226,7 @@ impl ToolType {
             Self::ArtifactPublish => "source_path: str, label?: str, move_source?: bool",
               Self::WebFetch => "url?: str, urls?: str[], max_chars?: int, goal?: str",
             Self::WebSearch => "query?: str, queries?: str[], max_results?: int, goal?: str",
-            Self::ImageAnalysis => "prompt: str, file_id?: str, image_path?: str",
+            Self::ImageAnalysis => "prompt: str, file_id?: str, path?: str, image_path?: str",
           Self::SubAgent => "type: plan|investigate|explore|review|execute, task: str, mode: blocking|async, profile?: str, context?: str",
             Self::SubAgentInject => "session_id: str, message: str, method?: message|reminder|steer (steer interrupts the in-flight generation), wake?: auto|never|if_idle|always",
             Self::SubAgentResume => "session_id: str (closed session, see swarm_list), task: str, description?: str, attach?: existing|current_swarm|new_swarm|standalone, swarm_id?: str, takeover?: bool, re_resolve?: bool",
