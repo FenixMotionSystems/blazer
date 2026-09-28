@@ -1,6 +1,6 @@
 use crate::tr;
 use crate::tui::animation;
-use crate::tui::messages::wrap_char_ranges;
+use crate::tui::messages::wrap_char_ranges_with_cursor;
 use crate::tui::models::*;
 use crate::tui::theme::{lerp_rgb, Theme};
 use crate::tui::utils::COMMANDS;
@@ -222,12 +222,9 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
 
     let mut wrapped: Vec<Line> = Vec::new();
     let display_chars: Vec<char> = styled_chars.iter().map(|(ch, _)| *ch).collect();
-    let ranges = wrap_char_ranges(&display_chars, available);
     let cursor_char_index = before.chars().count();
-    let cursor_line = ranges
-        .iter()
-        .position(|&(start, end)| cursor_char_index >= start && cursor_char_index < end)
-        .unwrap_or_else(|| ranges.len().saturating_sub(1));
+    let (ranges, cursor_line) =
+        wrap_char_ranges_with_cursor(&display_chars, available, cursor_char_index);
     let mut first = true;
     for (start, end) in ranges {
         let mut spans = vec![Span::styled(
@@ -676,5 +673,73 @@ mod input_render_tests {
         assert!(!bottom.contains("first"));
         assert!(bottom.contains("third"));
         assert!(bottom.contains("sixth"));
+    }
+
+    /// Render `input` with the caret at `cursor` in a box of the given size, so a
+    /// test can choose the wrap width (the inner width, minus 2 for the borders).
+    fn render_input_in(input: &str, cursor: usize, area: Rect) -> ratatui::buffer::Buffer {
+        let mut app = App::default();
+        app.cursor_blink_on = true;
+        app.terminal_focused = true;
+        let session = app.active_session_mut().expect("default session");
+        session.input = input.to_string();
+        session.input_cursor = cursor;
+
+        let theme = Theme::default();
+        let backend = TestBackend::new(area.width, area.height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| render_input_area(f, area, &mut app, &theme))
+            .unwrap();
+        terminal.backend().buffer().clone()
+    }
+
+    #[test]
+    fn a_cursor_on_a_dropped_space_is_drawn_at_the_end_of_its_line() {
+        // Width 3: the wrap trims the space at index 2, so the caret stood on a
+        // character no line contained — it was drawn nowhere at all, and the
+        // viewport followed the last line instead.
+        let area = Rect::new(0, 0, 7, 6);
+        let theme = Theme::default();
+        let buf = render_input_in("ab cd ef", 2, area);
+
+        // Inner row 0 holds "> ab" plus the caret block on the space: the first
+        // cell of the inner area is the '>', 'a' and 'b' follow, and the caret
+        // is the fourth.
+        let (x, y) = (area.x + 4, area.y + 1);
+        assert_eq!(buf.cell((x, y)).unwrap().symbol(), "b", "line 0 is 'ab'");
+        let caret = buf.cell((x + 1, y)).unwrap();
+        assert_eq!(
+            caret.bg, theme.cursor,
+            "the caret must be drawn on the space it stands on, at the end of the line"
+        );
+        // Nothing on the following lines wears the caret colour.
+        for row in 2..4 {
+            for col in area.x + 1..area.x + 5 {
+                assert_ne!(
+                    buf.cell((col, row)).unwrap().bg,
+                    theme.cursor,
+                    "only one cell may show the caret"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_input_viewport_follows_a_cursor_sitting_on_a_dropped_space() {
+        // Two inner rows, four wrapped lines: with the caret on the space that
+        // closes the first line, the view must show the first lines. It used to
+        // think the caret was on the last one and scrolled to the end.
+        let area = Rect::new(0, 0, 7, 4);
+        let buf = render_input_in("ab cd ef gh", 2, area);
+        let text: String = buf
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect::<String>();
+        assert!(text.contains("ab"), "{text}");
+        assert!(text.contains("cd"), "{text}");
+        assert!(!text.contains("ef"), "the viewport scrolled away: {text}");
+        assert!(!text.contains("gh"), "the viewport scrolled away: {text}");
     }
 }

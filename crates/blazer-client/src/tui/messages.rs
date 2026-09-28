@@ -55,6 +55,53 @@ pub fn visual_height_of(line: &Line, width: usize) -> u16 {
     }
 }
 
+/// Which visual line a caret at `cursor_char_idx` belongs to.
+///
+/// `wrap_char_ranges` trims the whitespace it breaks on, so the space is in no
+/// range at all: `ab cd ef` at width 3 gives (0,2), (3,5), (6,8), and a caret at
+/// index 2 belongs to none of them. Callers used to answer "the last line",
+/// which sent ↑/↓ — and the viewport — somewhere else entirely.
+///
+/// The caret belongs to the line that ENDS at or after it: index 2 sits right
+/// after `ab` in the unwrapped text, and a trailing space is never drawn at the
+/// end of a wrapped line, so the caret was already there. Handing it to the
+/// *next* line instead would put it under `cd`, a visible jump for no gain.
+pub fn line_for_cursor(ranges: &[(usize, usize)], cursor_char_idx: usize) -> usize {
+    if let Some(line) = ranges
+        .iter()
+        .position(|&(start, end)| cursor_char_idx >= start && cursor_char_idx < end)
+    {
+        return line;
+    }
+    ranges
+        .iter()
+        .position(|&(start, _)| start > cursor_char_idx)
+        .unwrap_or(ranges.len())
+        .saturating_sub(1)
+}
+
+/// The wrapped lines plus the caret's line, with the line repaired when the
+/// caret stands on a space the wrap dropped.
+///
+/// Navigation only needs [`line_for_cursor`]: the column it wants is clamped to
+/// the line's end anyway. The renderer needs this one, because a dropped space
+/// that belongs to no line is a caret it cannot draw at all. A run of several
+/// dropped spaces grows that line one column past the wrap width; the caret
+/// staying put is worth more than the wrap staying exact.
+pub fn wrap_char_ranges_with_cursor(
+    chars: &[char],
+    width: usize,
+    cursor_char_idx: usize,
+) -> (Vec<(usize, usize)>, usize) {
+    let mut ranges = wrap_char_ranges(chars, width);
+    let line = line_for_cursor(&ranges, cursor_char_idx);
+    let (start, end) = ranges[line];
+    if cursor_char_idx < start || cursor_char_idx >= end {
+        ranges[line].1 = end.max(cursor_char_idx + 1);
+    }
+    (ranges, line)
+}
+
 pub fn wrap_char_ranges(chars: &[char], width: usize) -> Vec<(usize, usize)> {
     if chars.is_empty() {
         return vec![(0, 0)];
@@ -1246,5 +1293,38 @@ mod tests {
             .find(|span| span.content.as_ref().contains("Server"))
             .expect("missing bold table cell");
         assert!(bold_span.style.add_modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn a_caret_on_a_dropped_space_keeps_the_line_that_ends_there() {
+        // The gap this exists for: the space at index 2 is trimmed away by the
+        // wrap, so it is in no range and both callers used to fall back to the
+        // last line — ↑/↓ teleported and the viewport scrolled off the caret.
+        let chars: Vec<char> = "ab cd ef".chars().collect();
+        assert_eq!(
+            wrap_char_ranges(&chars, 3),
+            vec![(0, 2), (3, 5), (6, 8)],
+            "the wrap itself still drops the space"
+        );
+
+        let (ranges, line) = wrap_char_ranges_with_cursor(&chars, 3, 2);
+        assert_eq!(line, 0, "the caret belongs to the line ending at its index");
+        assert_eq!(ranges, vec![(0, 3), (3, 5), (6, 8)]);
+        // The repaired line is contiguous with the next one and still ascending.
+        assert!(ranges.windows(2).all(|pair| pair[0].1 <= pair[1].0));
+
+        // A caret that is on a line is untouched.
+        let (ranges, line) = wrap_char_ranges_with_cursor(&chars, 3, 4);
+        assert_eq!((ranges, line), (vec![(0, 2), (3, 5), (6, 8)], 1));
+        let (ranges, line) = wrap_char_ranges_with_cursor(&chars, 3, 0);
+        assert_eq!((ranges, line), (vec![(0, 2), (3, 5), (6, 8)], 0));
+
+        // A run of dropped spaces: the caret in the middle of it goes to the
+        // same line, and the line grows just enough to draw the caret.
+        let chars: Vec<char> = "ab   cd".chars().collect();
+        let (ranges, line) = wrap_char_ranges_with_cursor(&chars, 3, 3);
+        assert_eq!(line, 0);
+        assert_eq!(ranges, vec![(0, 4), (5, 7)]);
+        assert!(ranges[0].1 <= ranges[1].0, "{ranges:?}");
     }
 }

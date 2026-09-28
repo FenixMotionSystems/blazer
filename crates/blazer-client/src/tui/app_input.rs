@@ -1,4 +1,5 @@
 use super::*;
+use crate::tui::messages::line_for_cursor;
 
 impl App {
     pub(super) fn clear_selection(&mut self) {
@@ -78,10 +79,7 @@ impl App {
                 layout_chars.push('\u{00a0}');
             }
             let ranges = wrap_char_ranges(&layout_chars, available);
-            let current_line = ranges
-                .iter()
-                .position(|&(start, end)| cursor_char_idx >= start && cursor_char_idx < end)
-                .unwrap_or_else(|| ranges.len().saturating_sub(1));
+            let current_line = line_for_cursor(&ranges, cursor_char_idx);
 
             let target_line = if delta < 0 {
                 current_line.checked_sub(1)
@@ -367,6 +365,32 @@ mod tests {
         let mut app = App::default();
         assert!(app.arrow_up_is_held(crossterm::event::KeyEventKind::Repeat));
         assert!(app.arrow_down_is_held(crossterm::event::KeyEventKind::Repeat));
+    }
+
+    #[test]
+    fn a_cursor_on_the_space_the_wrap_drops_stays_on_its_own_line() {
+        // "ab cd ef" at width 3 wraps to (0,2), (3,5), (6,8): the space at index
+        // 2 is trimmed away and belongs to no line. It was read as "the last
+        // line", so ↑ from there jumped down into "cd" instead of up to the
+        // start, and the view scrolled with it.
+        let mut app = app_with_input("ab cd ef", 2, 3);
+        assert!(app.move_input_cursor_vertical(-1));
+        assert_eq!(
+            app.active_session().unwrap().input_cursor,
+            0,
+            "↑ on the first line goes to the start of the prompt"
+        );
+    }
+
+    #[test]
+    fn a_cursor_on_a_dropped_space_keeps_its_visual_column_both_ways() {
+        // Down from the dropped space keeps column 2, which on "cd" is its end;
+        // up from there lands back on the very same space, not past it.
+        let mut app = app_with_input("ab cd ef", 2, 3);
+        assert!(app.move_input_cursor_vertical(1));
+        assert_eq!(app.active_session().unwrap().input_cursor, 5);
+        assert!(app.move_input_cursor_vertical(-1));
+        assert_eq!(app.active_session().unwrap().input_cursor, 2);
     }
 
     #[test]
