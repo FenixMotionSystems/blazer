@@ -2,7 +2,8 @@
   import { tick } from 'svelte';
   import { slide } from 'svelte/transition';
   import { copyFor } from '$lib/i18n';
-  import { app, ensureCanvasState, requestChatSearchFocus, awaitingUserGate } from '$lib/stores/app.svelte';
+  import { app, ensureCanvasState, requestChatSearchFocus, awaitingUserGate, confirmModal } from '$lib/stores/app.svelte';
+  import { askToSaveTemporaryChat } from '$lib/saveTemporaryChat';
   import { ws, connectWs, disconnectWs, approveTool, rejectTool, sendRuntimeContext, stopGeneration, toggleIncognitoSessionPersistence } from '$lib/stores/ws.svelte';
   import { conn, isServerMode as isServerConnectionMode, probeServer, serverAssetUrl, effectiveServerUrl } from '$lib/stores/connection.svelte';
   import 'katex/dist/katex.min.css';
@@ -374,14 +375,20 @@
           disabled={!incognitoAvailable && !app.incognito}
           onclick={() => {
             if (app.incognito && !incognitoAvailable) {
-              if (app.activeChatId) {
-                app.incognito = false;
-                const activeSession = app.chatSessions.find(s => s.id === app.activeChatId);
-                if (activeSession) {
-                  activeSession.ephemeral = false;
-                }
-                toggleIncognitoSessionPersistence(app.activeChatId);
-              }
+              askToSaveTemporaryChat({
+                id: app.activeChatId,
+                message: copy.saveConversationConfirm,
+                confirmLabel: copy.saveConversationAccept,
+                ask: confirmModal,
+                save: (chatId) => {
+                  app.incognito = false;
+                  const activeSession = app.chatSessions.find(s => s.id === chatId);
+                  if (activeSession) {
+                    activeSession.ephemeral = false;
+                  }
+                  toggleIncognitoSessionPersistence(chatId);
+                },
+              });
             } else {
               app.incognito = !app.incognito;
             }
