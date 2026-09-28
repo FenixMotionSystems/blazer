@@ -40,9 +40,6 @@ pub struct CompactionConfig {
     /// the context window for the response, instead of a proportional %.
     pub max_output_tokens: usize,
 
-    /// Trigger compaction at this percentage of max capacity (default 70%)
-    pub trigger_threshold_pct: f32,
-
     /// Reserve this many tokens for the model's next response
     pub generation_reserve_tokens: usize,
 
@@ -67,10 +64,6 @@ impl Default for CompactionConfig {
             max_context_tokens: 32_768,
             // OpenCode parity: min(20_000, max_output) is reserved for the response.
             max_output_tokens: 4_096,
-            // The agent's own mid-loop compaction is the "sí o sí" one: only fire
-            // when we're genuinely near the window. The idle/TUI path compacts
-            // earlier (78%, see CompactionThresholds).
-            trigger_threshold_pct: 0.90,
             // Headroom for the model's think + the compaction summary it generates.
             generation_reserve_tokens: 4096,
             user_input_reserve_tokens: 512,
@@ -81,15 +74,15 @@ impl Default for CompactionConfig {
 }
 
 impl CompactionConfig {
-    /// The token count at which compaction should trigger. OpenCode parity:
-    /// the usable window is `max_context - min(20_000, max_output)`.
+    /// The token count at which compaction should trigger — the SAME number
+    /// the agent's own decision (`check_and_trigger_compaction`) and the
+    /// header derive from: `crate::context_metrics::AUTO_PCT` of the window.
+    /// Single source (design point 3, 2026-09-28): this used to be a
+    /// separate OpenCode-style `max_context - min(20_000, max_output)`
+    /// formula that disagreed with both the ladder (80/85/95) and the header
+    /// (82%) — three different "compacts at X" numbers for the same session.
     pub fn trigger_threshold(&self) -> usize {
-        // The reserve must never exceed 25% of the window so that large
-        // max_output values (e.g. 128k) don't push the threshold to 0 on
-        // small windows (e.g. 16k).
-        let window_quarter = self.max_context_tokens / 4;
-        let reserved = self.max_output_tokens.min(20_000).min(window_quarter);
-        self.max_context_tokens.saturating_sub(reserved)
+        ((self.max_context_tokens as f32) * crate::context_metrics::AUTO_PCT).round() as usize
     }
 
     /// For 2x Tesla P100 (32GB total) with 31B Q4 model (~17GB)
@@ -98,7 +91,6 @@ impl CompactionConfig {
         Self {
             max_context_tokens: 12288,
             max_output_tokens: 1_024,
-            trigger_threshold_pct: 0.70,
             generation_reserve_tokens: 1024,
             user_input_reserve_tokens: 512,
             keep_recent_messages: 5,
@@ -144,72 +136,6 @@ pub fn reconcile_context_estimate(real_prompt_tokens: usize, current_estimate: u
         real_prompt_tokens
     } else {
         current_estimate
-    }
-}
-
-// =============================================================================
-// Compaction Decision
-// =============================================================================
-
-/// Result of checking whether compaction is needed.
-#[derive(Debug, Clone)]
-pub enum CompactionDecision {
-    /// No compaction needed, everything fits
-    NotNeeded {
-        current_tokens: usize,
-        threshold: usize,
-    },
-    /// Compaction should happen AFTER current generation finishes
-    CompactAfterGeneration {
-        current_tokens: usize,
-        threshold: usize,
-    },
-    /// Compaction is URGENT — should happen BEFORE processing next input
-    CompactNow {
-        current_tokens: usize,
-        threshold: usize,
-        messages_to_compact: usize,
-    },
-}
-
-/// Check if compaction is needed based on current state.
-pub fn check_compaction(
-    messages: &[(String, String)],
-    config: &CompactionConfig,
-    is_generating: bool,
-) -> CompactionDecision {
-    let current_tokens = estimate_conversation_tokens(messages);
-    let threshold = config.trigger_threshold();
-
-    if current_tokens < threshold {
-        return CompactionDecision::NotNeeded {
-            current_tokens,
-            threshold,
-        };
-    }
-
-    // How many messages to compact (keep the most recent ones)
-    let messages_to_compact = messages.len().saturating_sub(config.keep_recent_messages);
-
-    if messages_to_compact == 0 {
-        // Not enough messages to compact — we're at the limit with just recent messages
-        return CompactionDecision::NotNeeded {
-            current_tokens,
-            threshold,
-        };
-    }
-
-    if is_generating {
-        CompactionDecision::CompactAfterGeneration {
-            current_tokens,
-            threshold,
-        }
-    } else {
-        CompactionDecision::CompactNow {
-            current_tokens,
-            threshold,
-            messages_to_compact,
-        }
     }
 }
 
@@ -852,6 +778,52 @@ pub fn micro_compact_history(
         .collect()
 }
 
+/// Describe what `micro_compact_history` just changed, for the compaction
+/// report (design point 6: "qué herramientas se podaron y cuántos caracteres").
+/// Walks both histories section-by-section (same shape, `micro_compact_history`
+/// never adds or removes messages) and sums the per-tool-name char delta.
+pub fn describe_micro_prune(
+    before: &[blazer_common::llm::ChatMessage],
+    after: &[blazer_common::llm::ChatMessage],
+) -> String {
+    let mut by_tool: std::collections::BTreeMap<String, (usize, usize)> =
+        std::collections::BTreeMap::new(); // name -> (sections trimmed, chars removed)
+    for (before_msg, after_msg) in before.iter().zip(after.iter()) {
+        if before_msg.content == after_msg.content {
+            continue;
+        }
+        let before_sections = history_tool_sections(&before_msg.content);
+        let after_sections = history_tool_sections(&after_msg.content);
+        for ((before_header, before_body), (_, after_body)) in
+            before_sections.iter().zip(after_sections.iter())
+        {
+            if before_body == after_body {
+                continue;
+            }
+            let name = history_tool_name(before_header)
+                .unwrap_or("?")
+                .to_string();
+            let removed = before_body.chars().count().saturating_sub(after_body.chars().count());
+            let entry = by_tool.entry(name).or_insert((0, 0));
+            entry.0 += 1;
+            entry.1 += removed;
+        }
+    }
+    if by_tool.is_empty() {
+        return "sin cambios (nada superaba el umbral de poda)".to_string();
+    }
+    let total_chars: usize = by_tool.values().map(|(_, chars)| chars).sum();
+    let total_sections: usize = by_tool.values().map(|(sections, _)| sections).sum();
+    let per_tool = by_tool
+        .iter()
+        .map(|(name, (sections, chars))| format!("{name} ({sections}×, -{chars} caracteres)"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "{total_sections} resultados de herramienta podados, {total_chars} caracteres eliminados: {per_tool}"
+    )
+}
+
 /// Emergency compact the agent's model-facing history: keep only the most
 /// recent N messages behind a header saying what happened.
 ///
@@ -908,43 +880,41 @@ mod trigger_threshold_tests {
     use super::*;
 
     #[test]
-    fn big_output_small_window_triggers_at_75_pct() {
-        // window 16k, max_output 128k: reserve = min(20000, 128000, 4000) = 4000
+    fn small_window_triggers_at_90_pct() {
         let config = CompactionConfig {
             max_context_tokens: 16_000,
             max_output_tokens: 128_000,
             ..Default::default()
         };
-        assert_eq!(config.trigger_threshold(), 12_000);
+        assert_eq!(config.trigger_threshold(), 14_400);
     }
 
     #[test]
-    fn big_output_big_window_triggers_normally() {
-        // window 1M, max_output 128k: reserve = min(20000, 128000, 250000) = 20000
+    fn big_window_triggers_at_90_pct() {
         let config = CompactionConfig {
             max_context_tokens: 1_000_000,
             max_output_tokens: 128_000,
             ..Default::default()
         };
-        assert_eq!(config.trigger_threshold(), 980_000);
-    }
-
-    #[test]
-    fn small_output_small_window_triggers_at_75_pct() {
-        // window 8k, max_output 4096: reserve = min(20000, 4096, 2000) = 2000
-        let config = CompactionConfig {
-            max_context_tokens: 8_000,
-            max_output_tokens: 4_096,
-            ..Default::default()
-        };
-        assert_eq!(config.trigger_threshold(), 6_000);
+        assert_eq!(config.trigger_threshold(), 900_000);
     }
 
     #[test]
     fn default_config_has_sane_trigger() {
-        // window 32768, max_output 4096: reserve = min(20000, 4096, 8192) = 4096
         let config = CompactionConfig::default();
-        assert_eq!(config.trigger_threshold(), 28_672);
+        assert_eq!(config.trigger_threshold(), 29_491); // round(32_768 * 0.90)
+    }
+
+    #[test]
+    fn trigger_threshold_matches_the_single_source_auto_pct() {
+        let config = CompactionConfig {
+            max_context_tokens: 200_000,
+            ..Default::default()
+        };
+        let expected =
+            ((config.max_context_tokens as f32) * crate::context_metrics::AUTO_PCT).round()
+                as usize;
+        assert_eq!(config.trigger_threshold(), expected);
     }
 }
 
@@ -1012,32 +982,23 @@ mod tests {
 
     #[test]
     fn test_trigger_threshold() {
-        // OpenCode parity: threshold = max_context - min(20_000, max_output).
-        // Default: max_context 32_768, max_output 4_096 → reserve 4_096.
+        // Single source (design point 3): threshold = AUTO_PCT (90%) of the
+        // window, the SAME number the agent's own ladder decides on.
         let config = CompactionConfig::default();
-        assert_eq!(config.trigger_threshold(), 32_768 - 4_096);
+        assert_eq!(config.trigger_threshold(), 29_491); // round(32_768 * 0.90)
     }
 
     #[test]
-    fn trigger_threshold_caps_reserve_at_20k_for_large_windows() {
-        // A 262k window with a 32k max-output model reserves only 20k (the cap),
-        // not a proportional slice — so big windows aren't wastefully truncated.
+    fn trigger_threshold_does_not_depend_on_max_output() {
+        // max_output used to change the threshold (OpenCode-style reserve).
+        // It no longer does — only the window and AUTO_PCT matter, so this
+        // number never disagrees with the ladder or the header again.
         let config = CompactionConfig {
             max_context_tokens: 262_144,
             max_output_tokens: 32_768,
             ..CompactionConfig::default()
         };
-        assert_eq!(config.trigger_threshold(), 262_144 - 20_000);
-    }
-
-    #[test]
-    fn test_check_compaction_not_needed() {
-        let config = CompactionConfig::default();
-        let messages: Vec<(String, String)> = vec![("user".into(), "hi".into())];
-        match check_compaction(&messages, &config, false) {
-            CompactionDecision::NotNeeded { .. } => {}
-            other => panic!("Expected NotNeeded, got {:?}", other),
-        }
+        assert_eq!(config.trigger_threshold(), 235_930); // round(262_144 * 0.90)
     }
 
     #[test]
