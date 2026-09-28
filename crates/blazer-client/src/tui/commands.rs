@@ -26,14 +26,11 @@ impl App {
                 );
             }
             "/mode" | "/m" => {
-                let msg = match parts.get(1) {
-                    Some(&"ask") | Some(&"plan") | Some(&"auto") | Some(&"edit")
-                    | Some(&"question") | Some(&"chat") => {
-                        let new_mode = if parts[1] == "question" {
-                            "chat"
-                        } else {
-                            parts[1]
-                        };
+                let msg = match parts
+                    .get(1)
+                    .map(|m| (*m, super::session_mode::canonical_mode(m)))
+                {
+                    Some((_, Some(new_mode))) => {
                         if let Some(s) = self.active_session_mut() {
                             s.mode = new_mode.to_string();
                         }
@@ -42,6 +39,7 @@ impl App {
                             "ask" => crate::tr!(self, "cmd-mode-desc-ask").to_string(),
                             "edit" => crate::tr!(self, "cmd-mode-desc-edit").to_string(),
                             "auto" => crate::tr!(self, "cmd-mode-desc-auto").to_string(),
+                            "yolo" => crate::tr!(self, "cmd-mode-desc-yolo").to_string(),
                             "plan" => crate::tr!(self, "cmd-mode-desc-plan").to_string(),
                             _ => String::new(),
                         };
@@ -49,7 +47,9 @@ impl App {
                         crate::tr!(self, "cmd-mode-activated", mode = mode_name, desc = desc)
                             .to_string()
                     }
-                    Some(other) => crate::tr!(self, "cmd-mode-invalid", mode = other).to_string(),
+                    Some((other, None)) => {
+                        crate::tr!(self, "cmd-mode-invalid", mode = other).to_string()
+                    }
                     None => {
                         self.open_mode_picker();
                         String::new()

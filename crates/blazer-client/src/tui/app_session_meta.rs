@@ -54,7 +54,7 @@ impl App {
             "chat"
         } else if let Some(s) = self.active_session() {
             match s.mode.as_str() {
-                "ask" | "edit" | "auto" | "plan" => s.mode.as_str(),
+                "ask" | "edit" | "auto" | "yolo" | "plan" => s.mode.as_str(),
                 _ => "chat",
             }
         } else {

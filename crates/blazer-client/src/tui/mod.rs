@@ -47,6 +47,7 @@ mod app_revert_picker;
 mod app_scroll;
 mod app_server_backend;
 mod app_session_meta;
+pub(crate) mod session_mode;
 mod app_session_picker;
 mod app_session_state;
 mod app_sync_modal;
@@ -1386,13 +1387,7 @@ impl App {
         let permission_mode = if is_swarm_coordinator {
             PermissionMode::Swarm
         } else {
-            match mode_str.as_str() {
-                "auto" => PermissionMode::BypassPermissions,
-                "plan" => PermissionMode::Plan,
-                "edit" => PermissionMode::AcceptEdits,
-                "ask" => PermissionMode::Ask,
-                _ => PermissionMode::Default,
-            }
+            session_mode::permission_mode_for(mode_str.as_str())
         };
         // Set up memory directories
         let global_memory_dir = dirs::home_dir()
@@ -1599,14 +1594,15 @@ impl App {
         builder = if is_swarm_coordinator {
             builder.permission_mode(PermissionMode::Swarm)
         } else {
-            match builder_mode.as_str() {
-                "auto" => builder.use_builtin_agent("build"),
+            // auto/yolo/plan also pick a built-in agent definition (tools and
+            // prompt); the permission itself always comes from the one mapping,
+            // set after the definition so it wins.
+            let builder = match builder_mode.as_str() {
+                "auto" | "yolo" => builder.use_builtin_agent("build"),
                 "plan" => builder.use_builtin_agent("plan"),
-                "edit" => builder.permission_mode(PermissionMode::AcceptEdits),
-                "ask" => builder.permission_mode(PermissionMode::Ask),
-                "chat" | "question" => builder.permission_mode(PermissionMode::Default),
                 _ => builder,
-            }
+            };
+            builder.permission_mode(session_mode::permission_mode_for(builder_mode.as_str()))
         };
         if let Some((mcp_manager, mcp_entries, mcp_summary)) = mcp_init {
             builder = builder

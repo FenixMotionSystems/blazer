@@ -353,11 +353,14 @@ fn allows_tool_without_host_approval_pure(
         tool_type,
         ToolType::SwitchMode | ToolType::SwarmSpawn | ToolType::SwarmAdd
     ) {
-        return matches!(permission_mode, PermissionMode::BypassPermissions);
+        return matches!(
+            permission_mode,
+            PermissionMode::BypassPermissions | PermissionMode::Yolo
+        );
     }
 
     match permission_mode {
-        PermissionMode::BypassPermissions => true,
+        PermissionMode::BypassPermissions | PermissionMode::Yolo => true,
         PermissionMode::Ask => matches!(tool_type, ToolType::AskUser),
         PermissionMode::AcceptEdits => matches!(
             tool_type,
@@ -1255,6 +1258,13 @@ impl Agent {
                 "ALL tools execute automatically without user approval — you have full agent autonomy.\n",
                 "Work decisively and efficiently. Read, edit, run, and verify without pausing for confirmation.\n",
                 "Still respect security rules (blocked paths, forbidden commands). Always verify before publishing."
+            ),
+            PermissionMode::Yolo => concat!(
+                "## Permission mode: YOLO\n",
+                "Every tool call runs immediately; nobody reviews it. You are fully responsible for what you run.\n",
+                "Hard guardrails still refuse some calls outright (deleting protected roots, touching ~/.ssh, /etc or any .git, formatting disks). If one is refused, do not retry it or look for a way around it: take another route or tell the user.\n",
+                "Tools that spend money or change skills still wait for the user.\n",
+                "Prefer reversible steps, keep changes inside the project, and verify what you did."
             ),
             // Deliberately states the RULE and not a roster. The roster used to
             // be spelled out here, and it was written when this mode meant
@@ -7703,6 +7713,31 @@ mod approval_gating_tests {
             /* is_web_surface */ true,
             /* auto_approve_read_only */ false,
         ));
+    }
+
+    #[test]
+    fn yolo_approves_every_ordinary_tool_but_not_the_always_ask_ones() {
+        for tool in [
+            ToolType::WriteFile,
+            ToolType::Bash,
+            ToolType::Git,
+            ToolType::WebFetch,
+            ToolType::SubAgent,
+            ToolType::SwarmSpawn,
+            ToolType::SwitchMode,
+            ToolType::McpCall,
+        ] {
+            assert!(
+                allows_tool_without_host_approval_pure(&tool, &PermissionMode::Yolo, false, false),
+                "YOLO must not ask for {tool:?}"
+            );
+        }
+        for tool in [ToolType::OracleCall, ToolType::SkillWrite, ToolType::SkillRefine] {
+            assert!(
+                !allows_tool_without_host_approval_pure(&tool, &PermissionMode::Yolo, false, false),
+                "{tool:?} asks even in YOLO"
+            );
+        }
     }
 
     #[test]

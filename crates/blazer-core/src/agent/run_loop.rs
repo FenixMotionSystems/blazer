@@ -4265,6 +4265,67 @@ mod native_loop_tests {
         assert!(!asked, "a guarded call is refused, never offered for approval");
     }
 
+    /// YOLO is the user's call only: the model must not be able to switch
+    /// itself into it (or into bypass) through the switch_mode tool.
+    #[tokio::test]
+    async fn the_model_cannot_switch_itself_into_yolo_or_bypass() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("no-self-yolo".into())
+            .permission_mode(PermissionMode::Default)
+            .build(event_tx)
+            .expect("agent builds");
+        for mode in ["yolo", "bypass_permissions", "bypass"] {
+            let out = agent
+                .handle_switch_mode(&serde_json::json!({ "mode": mode }))
+                .await;
+            assert!(out.contains("unknown mode"), "{mode}: {out}");
+            assert_eq!(agent.permission_mode, PermissionMode::Default);
+        }
+    }
+
+    /// Guardrails hold in YOLO exactly as in bypass: the most permissive mode
+    /// still cannot write inside .git.
+    #[tokio::test]
+    async fn guardrails_hold_in_yolo() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        let target = dir.path().join(".git").join("HEAD");
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "y1".into(),
+                    name: "write_file".into(),
+                    arguments: serde_json::json!({
+                        "path": target.display().to_string(),
+                        "content": "x",
+                    }),
+                }]),
+                done(),
+            ],
+            vec![StreamEvent::Token { content: "ok".into() }, done()],
+        ]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("yolo-guard".into())
+            .workspace_dir(dir.path().to_path_buf())
+            .permission_mode(PermissionMode::Yolo)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("agent builds");
+        agent
+            .run_with_images("go".to_string(), vec![])
+            .await
+            .expect("turn completes");
+        assert!(!target.exists());
+    }
+
     /// Subagents auto-approve what reaches them; the guardrails must stop the
     /// call before that shortcut.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

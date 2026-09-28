@@ -600,14 +600,7 @@ impl App {
     }
 
     pub(super) fn apply_mode_selection(&mut self, idx: usize) {
-        let modes = [
-            ("ask", "✋ Ask before"),
-            ("edit", "✍ Edit auto"),
-            ("auto", "⚡ Auto"),
-            ("plan", "📋 Plan"),
-            ("chat", "💬 Chat"),
-        ];
-        if let Some(&(new_mode, _)) = modes.get(idx) {
+        if let Some(&new_mode) = super::session_mode::PICKER_MODES.get(idx) {
             if let Some(s) = self.active_session_mut() {
                 s.mode = new_mode.to_string();
             }
@@ -618,11 +611,12 @@ impl App {
     }
 
     pub(super) fn open_mode_picker(&mut self) {
-        let modes = ["ask", "edit", "auto", "plan", "chat"];
+        let modes = super::session_mode::PICKER_MODES;
         let selected = modes
             .iter()
             .position(|mode| *mode == self.display_mode_name())
-            .unwrap_or(4);
+            .or_else(|| modes.iter().position(|mode| *mode == "chat"))
+            .unwrap_or(0);
         self.mode_menu_selected = Some(selected);
     }
 }

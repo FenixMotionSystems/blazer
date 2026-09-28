@@ -541,18 +541,11 @@ impl App {
         let cwd = std::env::current_dir().ok();
         let profile = Self::current_prompt_profile(connection_mode.as_str());
         let base_prompt = build_system_prompt_with_workspace(&profile, cwd.as_deref());
-        let permission_mode = match self
-            .active_session()
-            .map_or("chat".to_string(), |s| s.mode.clone())
-            .as_str()
-        {
-            "auto" => PermissionMode::BypassPermissions,
-            "plan" => PermissionMode::Plan,
-            "edit" => PermissionMode::AcceptEdits,
-            "ask" => PermissionMode::Ask,
-            "chat" | "question" => PermissionMode::Default,
-            _ => PermissionMode::Default,
-        };
+        let permission_mode = super::session_mode::permission_mode_for(
+            self.active_session()
+                .map_or("chat".to_string(), |s| s.mode.clone())
+                .as_str(),
+        );
         let prompt_tools = prompt_tools_from_host_manifest(None);
         Some(format!(
             "{}\n\n{}\n\n{}",

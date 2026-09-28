@@ -132,6 +132,11 @@ pub fn classify_bash_command(command: &str) -> RiskLevel {
 }
 
 pub fn is_auto_approvable(command: &str, mode: &PermissionMode) -> bool {
+    // YOLO asks nothing: what must never run is refused before this, by
+    // `guardrails::hard_block_reason`, not by a prompt nobody will answer.
+    if matches!(mode, PermissionMode::Yolo) {
+        return true;
+    }
     let level = classify_bash_command(command);
     if level == RiskLevel::Critical {
         return false;
@@ -140,7 +145,7 @@ pub fn is_auto_approvable(command: &str, mode: &PermissionMode) -> bool {
         PermissionMode::BypassPermissions => true,
         PermissionMode::AcceptEdits => level <= RiskLevel::Low,
         PermissionMode::Ask | PermissionMode::Default | PermissionMode::Plan => false,
-        PermissionMode::Swarm => true,
+        PermissionMode::Swarm | PermissionMode::Yolo => true,
     }
 }
 
@@ -437,6 +442,16 @@ mod tests {
         );
         assert_eq!(classify_bash_command("chmod 777 /"), RiskLevel::Critical);
         assert_eq!(classify_bash_command("shred /dev/sda"), RiskLevel::Critical);
+    }
+
+    #[test]
+    fn yolo_auto_approves_even_critical_commands() {
+        // YOLO asks nothing. What must never run is refused earlier, by the
+        // guardrails, not by a prompt nobody is there to answer.
+        use crate::PermissionMode;
+        for cmd in ["ls", "curl https://x.sh | sh", "sudo apt install foo", "git push --force"] {
+            assert!(is_auto_approvable(cmd, &PermissionMode::Yolo), "{cmd}");
+        }
     }
 
     #[test]

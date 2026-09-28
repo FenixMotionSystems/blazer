@@ -76,6 +76,7 @@ pub(super) fn render_top_bar(f: &mut ratatui::Frame, area: Rect, app: &mut App, 
         "ask" => tr!(app, "mode-ask"),
         "edit" => tr!(app, "mode-edit"),
         "auto" => tr!(app, "mode-auto"),
+        "yolo" => tr!(app, "mode-yolo"),
         "plan" => tr!(app, "mode-plan"),
         "chat" | "question" => tr!(app, "mode-chat"),
         _ => std::borrow::Cow::Owned(mode.clone()),
@@ -84,6 +85,8 @@ pub(super) fn render_top_bar(f: &mut ratatui::Frame, area: Rect, app: &mut App, 
         "ask" => theme.warning,
         "edit" => theme.primary,
         "auto" => theme.success,
+        // Nobody is reviewing calls: make that impossible to miss.
+        "yolo" => theme.error,
         "plan" => theme.accent,
         _ => theme.warning,
     };
@@ -331,6 +334,7 @@ pub(super) fn render_status_bar(f: &mut ratatui::Frame, area: Rect, app: &mut Ap
         "ask" => tr!(app, "mode-ask"),
         "edit" => tr!(app, "mode-edit"),
         "auto" => tr!(app, "mode-auto"),
+        "yolo" => tr!(app, "mode-yolo"),
         "plan" => tr!(app, "mode-plan"),
         _ => tr!(app, "mode-chat"),
     };
@@ -339,7 +343,7 @@ pub(super) fn render_status_bar(f: &mut ratatui::Frame, area: Rect, app: &mut Ap
         Span::styled(
             format!(" {} ", mode_label),
             Style::default()
-                .fg(theme.accent)
+                .fg(if mode == "yolo" { theme.error } else { theme.accent })
                 .add_modifier(Modifier::BOLD),
         ),
         // P5b — status icon pulses while the agent is running (the

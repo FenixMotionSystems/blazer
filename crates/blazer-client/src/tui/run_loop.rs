@@ -2112,7 +2112,8 @@ where
                                         }
                                     } else if app.mode_menu_selected.is_some() {
                                         let cur = app.mode_menu_selected.unwrap_or(0);
-                                        let mode_count = 5;
+                                        let mode_count =
+                                            crate::tui::session_mode::PICKER_MODES.len();
                                         app.mode_menu_selected =
                                             Some(if cur == 0 { mode_count - 1 } else { cur - 1 });
                                     } else if let Some(question) = app
@@ -2204,7 +2205,8 @@ where
                                         }
                                     } else if app.mode_menu_selected.is_some() {
                                         let cur = app.mode_menu_selected.unwrap_or(0);
-                                        let mode_count = 5;
+                                        let mode_count =
+                                            crate::tui::session_mode::PICKER_MODES.len();
                                         app.mode_menu_selected = Some((cur + 1) % mode_count);
                                     } else if let Some(question) = app
                                         .active_session_mut()

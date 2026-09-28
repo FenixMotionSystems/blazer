@@ -11,6 +11,10 @@ pub enum PermissionMode {
     BypassPermissions,
     Plan,
     Swarm,
+    /// Asks nothing. Only the hard guardrails (refused outright) and the
+    /// always-ask tools (money, skills) still stop a call. User-chosen only:
+    /// `switch_mode` cannot enter it.
+    Yolo,
 }
 
 impl PermissionMode {
@@ -22,6 +26,7 @@ impl PermissionMode {
             Self::BypassPermissions => "bypass_permissions",
             Self::Plan => "plan",
             Self::Swarm => "swarm",
+            Self::Yolo => "yolo",
         }
     }
 }
