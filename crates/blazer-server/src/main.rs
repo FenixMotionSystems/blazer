@@ -178,6 +178,123 @@ fn valid_existing_project_slug(state: &AppState, project: Option<&str>) -> Optio
         .map(ToOwned::to_owned)
 }
 
+/// The project a chat turn belongs to.
+///
+/// The client says it on every turn, but a client that forgets (or a chat that
+/// predates the field) must not silently run outside its project: memory,
+/// knowledge and plans would all lose it. When the turn carries nothing, use
+/// the project the session itself records, which is the index entry for a
+/// saved chat and the transcript's own start line for a temporary one.
+fn resolve_turn_project(
+    state: &AppState,
+    dir: &std::path::Path,
+    session_id: Option<&str>,
+    client_project: Option<String>,
+) -> Option<String> {
+    if client_project
+        .as_deref()
+        .is_some_and(|project| !project.trim().is_empty())
+    {
+        return client_project;
+    }
+    let id = session_id.map(str::trim).filter(|id| !id.is_empty())?;
+    if !blazer_core::is_safe_session_id(id) {
+        return None;
+    }
+    let indexed = blazer_core::load_session_index_in_dir(dir)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|entry| entry.id == id)
+        .and_then(|entry| entry.project_dir);
+    if let Some(slug) = valid_existing_project_slug(state, indexed.as_deref()) {
+        return Some(slug);
+    }
+    let (session, _) = load_protocol_session(dir, id).ok()??;
+    valid_existing_project_slug(state, Some(session.workspace.as_str()))
+}
+
+/// Opens the transcript store for a turn.
+///
+/// A chat born in a project records that project on its first line. A
+/// temporary chat is kept out of the session index, so that line is the only
+/// place its project survives until the user saves it.
+fn open_session_store_for_turn(
+    dir: &std::path::Path,
+    session_id: &str,
+    project: Option<&str>,
+) -> Result<SessionStore> {
+    Ok(SessionStore::new_in_dir_with_project(
+        dir,
+        session_id,
+        project.map(std::path::Path::new),
+    )?)
+}
+
+/// Whether the transcript currently marks the chat as temporary.
+fn session_is_ephemeral(dir: &std::path::Path, session_id: &str) -> bool {
+    load_protocol_session(dir, session_id)
+        .ok()
+        .flatten()
+        .is_some_and(|(session, _)| session.ephemeral)
+}
+
+/// What promoting a temporary chat to a saved one left to do.
+struct PromotionOutcome {
+    /// The title is still the provisional one (the first user message), so a
+    /// real one has to be generated now: it was skipped while the chat was
+    /// temporary.
+    needs_title: bool,
+}
+
+/// Turns a temporary chat into a saved one.
+fn promote_ephemeral_session(
+    state: &AppState,
+    dir: &std::path::Path,
+    id: &str,
+) -> Result<Option<PromotionOutcome>> {
+    let mut store = SessionStore::new_in_dir(dir, id)?;
+    store.append_ephemeral_metadata(false)?;
+    let Some((session, messages)) = load_protocol_session_with_index_workspace(dir, id)? else {
+        return Ok(None);
+    };
+    // session.workspace is NOT always a project slug — it's the
+    // "server" sentinel, a real project slug, OR (for a session
+    // never bound to a project) the session's own per-session
+    // scratch/worktree path, an unrelated concept. Only accept
+    // it as project_dir when it validates as a real, existing
+    // project (same check every other project-binding call site
+    // uses) — otherwise this silently clobbers a real project
+    // assignment with garbage on the next metadata update.
+    let project_dir = if session.workspace == "server" {
+        None
+    } else {
+        valid_existing_project_slug(state, Some(session.workspace.as_str()))
+    };
+    let _ = blazer_core::update_session_index_in_dir(
+        dir,
+        id,
+        project_dir.as_deref(),
+        Some(&session.name),
+        session.preview.as_deref(),
+        None,
+    );
+    let first_user = messages
+        .iter()
+        .find(|message| is_human_turn(message))
+        .map(|message| message.content.trim())
+        .filter(|content| !content.is_empty());
+    let has_reply = messages.iter().any(|message| {
+        matches!(message.role, blazer_common::MessageRole::Assistant)
+            && !message.content.trim().is_empty()
+    });
+    let needs_title = !session_has_locked_title(dir, id)
+        && has_reply
+        && first_user.is_some_and(|first_user| {
+            metadata_needs_refresh(&session.name, session.preview.as_deref(), first_user)
+        });
+    Ok(Some(PromotionOutcome { needs_title }))
+}
+
 /// Where a web chat keeps its plans and todo list.
 ///
 /// Every web chat runs in one shared workspace root, so leaving this to the
@@ -1910,30 +2027,31 @@ async fn handle_client_message(
             let mut store = SessionStore::new_in_dir(&dir, &id)?;
 
             if let Some(false) = ephemeral {
-                store.append_ephemeral_metadata(false)?;
                 ephemeral_sessions.remove(&(dir.clone(), id.clone()));
-                if let Some((session, _)) = load_protocol_session_with_index_workspace(&dir, &id)? {
-                    // session.workspace is NOT always a project slug — it's the
-                    // "server" sentinel, a real project slug, OR (for a session
-                    // never bound to a project) the session's own per-session
-                    // scratch/worktree path, an unrelated concept. Only accept
-                    // it as project_dir when it validates as a real, existing
-                    // project (same check every other project-binding call site
-                    // uses) — otherwise this silently clobbers a real project
-                    // assignment with garbage on the next metadata update.
-                    let project_dir = if session.workspace == "server" {
-                        None
-                    } else {
-                        valid_existing_project_slug(state, Some(session.workspace.as_str()))
-                    };
-                    let _ = blazer_core::update_session_index_in_dir(
-                        &dir,
-                        &id,
-                        project_dir.as_deref(),
-                        Some(&session.name),
-                        session.preview.as_deref(),
-                        None,
-                    );
+                let outcome = promote_ephemeral_session(state, &dir, &id)?;
+                // Title generation is skipped while a chat is temporary, so
+                // saving it is the moment to give it a real title. It runs in
+                // the background; the client gets the update when it lands.
+                if outcome.is_some_and(|outcome| outcome.needs_title) {
+                    let inner_state = state.clone();
+                    let inner_id = id.clone();
+                    let inner_dir = dir.clone();
+                    let inner_tx = tx.clone();
+                    let resolved_surface = surface.unwrap_or(state.config.agent.default_surface);
+                    tokio::spawn(async move {
+                        let _ =
+                            ensure_session_metadata(inner_state, inner_id.clone(), resolved_surface)
+                                .await;
+                        if let Ok(Some((session, _))) =
+                            load_protocol_session_with_index_workspace(&inner_dir, &inner_id)
+                        {
+                            let _ = inner_tx.send(WsMessage::Text(
+                                serde_json::to_string(&ServerMessage::SessionUpdated { session })
+                                    .unwrap_or_default()
+                                    .into(),
+                            ));
+                        }
+                    });
                 }
             }
 
@@ -2680,6 +2798,15 @@ async fn handle_client_message(
         } => {
             let resolved_surface = surface.unwrap_or(state.config.agent.default_surface);
             let resolved_workload = workload.unwrap_or(state.config.agent.default_workload);
+            // A turn that carries no project still belongs to the one its
+            // session is recorded under; every project-scoped lookup below
+            // (memory, knowledge, plans) reads this value.
+            let project = resolve_turn_project(
+                state,
+                &sessions_dir_for_surface(&state.config, Some(resolved_surface)),
+                session_id.as_deref(),
+                project,
+            );
             // Deep Research: per-turn methodology toggle (spec §B2). Web chat
             // only — other surfaces ignore the flag. The flag wins over
             // plan/build: a research turn always runs the `research` agent.
@@ -2779,7 +2906,11 @@ async fn handle_client_message(
                 } else {
                     "chat"
                 };
-                let mut store = SessionStore::new_in_dir(&session_store_dir, &generated)?;
+                let mut store = open_session_store_for_turn(
+                    &session_store_dir,
+                    &generated,
+                    valid_existing_project_slug(state, project.as_deref()).as_deref(),
+                )?;
                 let _ = store.append_metadata(None, None, Some(session_mode));
                 // Encapsulate a new non-ephemeral chat under its project so the
                 // sidebar groups it there instead of the global list. Creating the
@@ -2900,7 +3031,11 @@ async fn handle_client_message(
                 }
             }
 
-            let mut store = SessionStore::new_in_dir(&session_store_dir, &session_id)?;
+            let mut store = open_session_store_for_turn(
+                &session_store_dir,
+                &session_id,
+                valid_existing_project_slug(state, project.as_deref()).as_deref(),
+            )?;
             if ephemeral {
                 let _ = store.append_ephemeral_metadata(true);
                 let _ =
@@ -3828,8 +3963,18 @@ async fn handle_client_message(
                     }
 
                     if let Some(m) = server_msg {
-                        let should_refresh_session_metadata =
-                            !ephemeral && matches!(m, ServerMessage::Done { .. });
+                        // A chat started as temporary may have been saved while
+                        // this turn ran, so ask the transcript, not the flag
+                        // the turn began with.
+                        let should_refresh_session_metadata = matches!(m, ServerMessage::Done { .. })
+                            && (!ephemeral
+                                || !session_is_ephemeral(
+                                    &sessions_dir_for_surface(
+                                        &state_c.config,
+                                        Some(resolved_surface),
+                                    ),
+                                    &session_id_c,
+                                ));
                         // NOTE: do NOT break on Done. The post-turn skill reflection is
                         // spawned and may emit a SkillNotice AFTER Done; it keeps a clone
                         // of the agent's event_tx, so agent_rx stays open until it finishes,
@@ -4307,6 +4452,115 @@ mod project_root_tests {
                 "{project:?}"
             );
         }
+    }
+
+    fn seed_chat(dir: &std::path::Path, id: &str, project: Option<&str>) -> blazer_core::SessionStore {
+        let mut store = super::open_session_store_for_turn(dir, id, project).unwrap();
+        store
+            .append(&blazer_core::SessionEntry::User {
+                content: "hola. tienes todo claro?".into(),
+                ts: "2026-09-28T10:00:00Z".into(),
+                kind: None,
+            })
+            .unwrap();
+        store
+            .append(&blazer_core::SessionEntry::Assistant {
+                content: "Si, todo claro.".into(),
+                thinking: None,
+                ts: "2026-09-28T10:00:05Z".into(),
+                input_tokens: None,
+                output_tokens: None,
+                model: None,
+                provider: None,
+                kind: None,
+            })
+            .unwrap();
+        store
+    }
+
+    fn state_with_project(slug: &str) -> (tempfile::TempDir, crate::AppState) {
+        let worktrees = tempfile::tempdir().unwrap();
+        let state = test_state_with_worktrees_dir(worktrees.path());
+        std::fs::create_dir_all(worktrees.path().join("projects").join(slug)).unwrap();
+        (worktrees, state)
+    }
+
+    #[test]
+    fn a_turn_without_project_falls_back_to_the_one_the_session_index_records() {
+        let (_keep, state) = state_with_project("stream-deck");
+        std::fs::create_dir_all(_keep.path().join("projects").join("cocina")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        blazer_core::update_session_index_in_dir(dir.path(), "s1", Some("stream-deck"), None, None, None)
+            .unwrap();
+
+        let resolve = |sid: Option<&str>, client: Option<&str>| {
+            super::resolve_turn_project(&state, dir.path(), sid, client.map(str::to_string))
+        };
+        assert_eq!(resolve(Some("s1"), None).as_deref(), Some("stream-deck"));
+        assert_eq!(resolve(Some("s1"), Some("")).as_deref(), Some("stream-deck"));
+        assert_eq!(resolve(Some("s1"), Some("  ")).as_deref(), Some("stream-deck"));
+        // What the client says wins when it says something.
+        assert_eq!(resolve(Some("s1"), Some("cocina")).as_deref(), Some("cocina"));
+        // Nothing to fall back to.
+        assert_eq!(resolve(Some("otra"), None), None);
+        assert_eq!(resolve(None, None), None);
+    }
+
+    #[test]
+    fn the_fallback_never_returns_a_project_that_no_longer_exists() {
+        let (_keep, state) = state_with_project("stream-deck");
+        let dir = tempfile::tempdir().unwrap();
+        blazer_core::update_session_index_in_dir(dir.path(), "s1", Some("borrado"), None, None, None)
+            .unwrap();
+        assert_eq!(
+            super::resolve_turn_project(&state, dir.path(), Some("s1"), None),
+            None
+        );
+    }
+
+    #[test]
+    fn a_temporary_chat_keeps_its_project_after_being_saved() {
+        let (_keep, state) = state_with_project("stream-deck");
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = seed_chat(dir.path(), "s1", Some("stream-deck"));
+        store.append_ephemeral_metadata(true).unwrap();
+        blazer_core::remove_from_session_index_in_dir(dir.path(), "s1").unwrap();
+
+        // While temporary the session is not in the index, but a turn with no
+        // project must still land in the project.
+        assert_eq!(
+            super::resolve_turn_project(&state, dir.path(), Some("s1"), None).as_deref(),
+            Some("stream-deck")
+        );
+
+        let outcome = super::promote_ephemeral_session(&state, dir.path(), "s1")
+            .unwrap()
+            .unwrap();
+        let index = blazer_core::load_session_index_in_dir(dir.path()).unwrap();
+        let entry = index.iter().find(|e| e.id == "s1").unwrap();
+        assert_eq!(entry.project_dir.as_deref(), Some("stream-deck"));
+        let (session, _) = super::load_protocol_session_with_index_workspace(dir.path(), "s1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.workspace, "stream-deck");
+        assert!(!session.ephemeral);
+        // The title is still the first user message: a real one is due.
+        assert!(outcome.needs_title);
+    }
+
+    #[test]
+    fn saving_a_chat_that_already_has_a_real_title_asks_for_no_new_one() {
+        let (_keep, state) = state_with_project("stream-deck");
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = seed_chat(dir.path(), "s1", None);
+        store
+            .append_metadata(Some("Revision del Stream Deck"), Some("Todo claro, seguimos."), None)
+            .unwrap();
+        store.append_ephemeral_metadata(true).unwrap();
+        let outcome = super::promote_ephemeral_session(&state, dir.path(), "s1")
+            .unwrap()
+            .unwrap();
+        assert!(!outcome.needs_title);
     }
 
     #[test]
