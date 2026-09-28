@@ -1,0 +1,96 @@
+import type { ChatMessage } from '$lib/types';
+
+/** es/en text for a coder-log compaction marker, mirroring the main chat's
+ *  `compact-marker-*` strings (blazer-client's Fluent files) closely enough
+ *  to read as the same feature, without pulling in the full i18n machinery
+ *  here — the coder log has no locale switch of its own yet. */
+const RUNG_LABEL: Record<string, string> = {
+  auto: 'resumen',
+  micro: 'poda de herramientas',
+  emergency: 'emergencia',
+};
+
+function formatTokenCount(value: number): string {
+  if (!Number.isFinite(value)) return '0';
+  if (value < 1000) return String(value);
+  return `${(value / 1000).toFixed(1)}k`;
+}
+
+/** Build the marker text for a finished compaction rung — "Sesión
+ *  compactada · resumen · 182.0k → 41.0k tokens", same shape as the main
+ *  chat's collapsed marker (see `compact-marker-*` in blazer-client). */
+export function compactedMarkerText(rung: string, tokensBefore: number, tokensAfter: number): string {
+  const label = RUNG_LABEL[rung] ?? rung;
+  return `Sesión compactada · ${label} · ${formatTokenCount(tokensBefore)} → ${formatTokenCount(tokensAfter)} tokens`;
+}
+
+/** True while the job's LAST compaction event is a start with no matching
+ *  finish yet — i.e. the ladder is mid-rung right now. Mirrors the main
+ *  chat's `app.compactingSessions` affordance (ChatView.svelte /
+ *  MessageList.svelte's `compacting` prop): CoderView drives the same
+ *  spinner line from this instead of rendering a transient message, so a
+ *  job's compaction looks exactly like the main chat's. */
+export function coderIsCompacting(raw: string[]): boolean {
+  const lastCompactingAt = raw.lastIndexOf('[compacting]');
+  if (lastCompactingAt === -1) return false;
+  const lastCompactedAt = raw.reduce(
+    (found, text, i) => (/^\[compacted:[a-z]+:\d+:\d+\]$/.test(text) ? i : found),
+    -1,
+  );
+  return lastCompactingAt > lastCompactedAt;
+}
+
+/** Map a coder job's progress strings into renderable ChatMessages.
+ *  Each raw entry is one whole unit emitted by the server:
+ *    "<think>…</think>" reasoning, "[tool:NAME]" tool marker,
+ *    "[ask:Q]" question, "[stopped] …", "[pr] <url>",
+ *    "[compacting]" / "[compacted:{rung}:{tokensBefore}:{tokensAfter}]"
+ *    (design point E, 2026-09-28: the compaction ladder notifies the coder
+ *    job's progress feed too, same as the TUI/web main chat), or plain
+ *    assistant text.
+ *  `[compacting]` itself renders nothing here — `coderIsCompacting` drives
+ *  CoderView's live spinner line instead, same affordance as the main chat.
+ *  `task` (the job's original instruction, shown elsewhere only in the sidebar
+ *  panel) is prepended as the first user turn so the conversation reads like a
+ *  normal chat — what was asked, then what the agent did — instead of opening
+ *  straight into the agent's own messages with no visible prompt. */
+export function coderMessagesToChat(raw: string[], task?: string): ChatMessage[] {
+  const taskMessage: ChatMessage[] = task?.trim()
+    ? [{ id: 'coder-task', role: 'user', content: task.trim() }]
+    : [];
+  return taskMessage.concat(
+    raw
+      .map((text, i): ChatMessage | null => {
+        const id = `coder-${i}`;
+        // "[tool:NAME]" or "[tool:NAME] {json args}" — the server appends the raw
+        // call args (see coder_agent_messages_from_session in main.rs) so this can
+        // render the same "description — detail" summary as the main chat via
+        // formatToolArgsSummary(tc.args) in MessageList.svelte.
+        const tool = text.match(/^\[tool:([^\]]+)\](?:\s([\s\S]*))?$/);
+        if (tool) return { id, role: 'assistant', content: '', kind: 'tool',
+          toolCalls: [{ id, name: tool[1], args: tool[2] ?? '', status: 'done' } as any] };
+        const ask = text.match(/^\[ask:([\s\S]*)\]$/);
+        if (ask) return { id, role: 'assistant', content: ask[1].trim(), kind: 'ask' };
+        const stopped = text.match(/^\[stopped\]\s*([\s\S]*)$/);
+        if (stopped) return { id, role: 'system', content: stopped[1].trim(), kind: 'stopped' };
+        const pr = text.match(/^\[pr\]\s*(\S+)$/);
+        if (pr) return { id, role: 'system', content: pr[1].trim(), kind: 'pr' };
+        if (text === '[compacting]') return null;
+        const compacted = text.match(/^\[compacted:([a-z]+):(\d+):(\d+)\]$/);
+        if (compacted) {
+          const [, rung, before, after] = compacted;
+          return {
+            id,
+            role: 'system',
+            content: compactedMarkerText(rung, Number(before), Number(after)),
+            kind: 'compaction',
+          };
+        }
+        const think = text.match(/^<think>([\s\S]*)<\/think>$/);
+        if (think) return { id, role: 'assistant', content: '', isThinking: true,
+          thinkingContent: think[1].trim() };
+        return { id, role: 'assistant', content: text, kind: 'normal' };
+      })
+      .filter((message): message is ChatMessage => message !== null),
+  );
+}

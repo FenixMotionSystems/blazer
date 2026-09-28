@@ -6,6 +6,7 @@
   import Pipeline   from './Pipeline.svelte';
   import ChatPane   from '$lib/components/chat/ChatPane.svelte';
   import { createCoderJobController } from '$lib/chat/coderController.svelte';
+  import { coderIsCompacting } from '$lib/chat/coderMessages';
   import GithubModal from './GithubModal.svelte';
 
   const activeJob = $derived(
@@ -13,6 +14,14 @@
   );
 
   const coderController = $derived(activeJob ? createCoderJobController(activeJob) : null);
+
+  // Design point E (2026-09-28): the compaction ladder now notifies the
+  // coder job's progress feed (`[compacting]` / `[compacted:...]`, coder.rs),
+  // same as the TUI/web main chat — drive the same spinner line ChatPane
+  // already shows for the main chat's compaction affordance.
+  const coderCompacting = $derived(
+    activeJob ? coderIsCompacting(activeJob.agentMessages) : false
+  );
 
   // The job pipeline panel (second, coder-local sidebar) can be closed by the
   // user independently of the main app sidebar. Re-open it whenever a
@@ -74,7 +83,7 @@
         <Pipeline job={activeJob} onclose={() => pipelineOpen = false} />
       {/if}
       {#if coderController}
-        <ChatPane controller={coderController} showAttachments={false} />
+        <ChatPane controller={coderController} showAttachments={false} compacting={coderCompacting} />
       {/if}
     </div>
   {/if}
