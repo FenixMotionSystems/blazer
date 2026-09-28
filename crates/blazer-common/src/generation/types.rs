@@ -1,0 +1,283 @@
+use serde::{Deserialize, Serialize};
+
+/// Kind of media to generate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GenerationKind {
+    Image,
+    Video,
+}
+
+impl GenerationKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Image => "image",
+            Self::Video => "video",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Image => "Imagen",
+            Self::Video => "Vídeo",
+        }
+    }
+
+    pub fn default_extension(&self) -> &'static str {
+        match self {
+            Self::Image => ".png",
+            Self::Video => ".mp4",
+        }
+    }
+
+    pub fn format_label(&self) -> &'static str {
+        match self {
+            Self::Image => "Formato",
+            Self::Video => "Duración",
+        }
+    }
+}
+
+/// Operation to perform within a media kind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GenerationOperation {
+    // Image operations
+    #[serde(alias = "t2i", alias = "create", alias = "text_to_image")]
+    CreateImage,
+    #[serde(alias = "edit", alias = "edit_image")]
+    EditImage,
+
+    // Video operations
+    #[serde(alias = "t2v", alias = "text_to_video")]
+    TextToVideo,
+    #[serde(alias = "i2v", alias = "image_to_video")]
+    ImageToVideo,
+    #[serde(alias = "ref", alias = "reference_to_video", alias = "reference")]
+    ReferenceToVideo,
+    #[serde(alias = "v2v", alias = "edit_video", alias = "video_to_video")]
+    EditVideo,
+}
+
+impl GenerationOperation {
+    pub fn kind(&self) -> GenerationKind {
+        match self {
+            Self::CreateImage | Self::EditImage => GenerationKind::Image,
+            Self::TextToVideo
+            | Self::ImageToVideo
+            | Self::ReferenceToVideo
+            | Self::EditVideo => GenerationKind::Video,
+        }
+    }
+
+    pub fn id_str(&self) -> &'static str {
+        match self {
+            Self::CreateImage => "t2i",
+            Self::EditImage => "edit",
+            Self::TextToVideo => "t2v",
+            Self::ImageToVideo => "i2v",
+            Self::ReferenceToVideo => "ref",
+            Self::EditVideo => "v2v",
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::CreateImage => "Crear",
+            Self::EditImage => "Editar imagen",
+            Self::TextToVideo => "Texto a vídeo",
+            Self::ImageToVideo => "Imagen a vídeo",
+            Self::ReferenceToVideo => "Con referencias",
+            Self::EditVideo => "Editar vídeo",
+        }
+    }
+
+    pub fn all_for_kind(kind: GenerationKind) -> &'static [Self] {
+        match kind {
+            GenerationKind::Image => &[Self::CreateImage, Self::EditImage],
+            GenerationKind::Video => &[
+                Self::TextToVideo,
+                Self::ImageToVideo,
+                Self::ReferenceToVideo,
+                Self::EditVideo,
+            ],
+        }
+    }
+}
+
+/// The common input slots across media generation models.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GenerationSlot {
+    #[serde(alias = "start", alias = "first_frame", alias = "first_frame_url")]
+    Start,
+    #[serde(alias = "end", alias = "last_frame", alias = "last_frame_url")]
+    End,
+    #[serde(alias = "src", alias = "image_to_edit", alias = "source_image")]
+    Src,
+    #[serde(alias = "refimg", alias = "ref_images", alias = "reference_images")]
+    RefImg,
+    #[serde(alias = "refvid", alias = "ref_videos", alias = "reference_videos")]
+    RefVid,
+    #[serde(alias = "refaud", alias = "ref_audios", alias = "reference_audios")]
+    RefAud,
+    #[serde(alias = "lipsync", alias = "lip_sync", alias = "target_audio")]
+    Lipsync,
+    #[serde(alias = "elements", alias = "characters")]
+    Elements,
+    #[serde(alias = "video", alias = "video_to_edit", alias = "source_video")]
+    Video,
+}
+
+impl GenerationSlot {
+    pub fn id_str(&self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::End => "end",
+            Self::Src => "src",
+            Self::RefImg => "refimg",
+            Self::RefVid => "refvid",
+            Self::RefAud => "refaud",
+            Self::Lipsync => "lipsync",
+            Self::Elements => "elements",
+            Self::Video => "video",
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Start => "Primer fotograma",
+            Self::End => "Último fotograma",
+            Self::Src => "Imagen a editar",
+            Self::RefImg => "Referencias",
+            Self::RefVid => "Vídeos de referencia",
+            Self::RefAud => "Audio de referencia",
+            Self::Lipsync => "Audio para los labios",
+            Self::Elements => "Elementos (@Element1…)",
+            Self::Video => "Vídeo a editar",
+        }
+    }
+
+    pub fn what(&self) -> &'static str {
+        match self {
+            Self::Start => "imagen",
+            Self::End => "imagen, opcional",
+            Self::Src => "imagen",
+            Self::RefImg => "imágenes",
+            Self::RefVid => "vídeo",
+            Self::RefAud => "audio",
+            Self::Lipsync => "audio, opcional",
+            Self::Elements => "personaje u objeto",
+            Self::Video => "vídeo",
+        }
+    }
+
+    pub fn is_multiple(&self) -> bool {
+        matches!(
+            self,
+            Self::RefImg | Self::RefVid | Self::RefAud | Self::Elements
+        )
+    }
+
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::Start,
+            Self::End,
+            Self::Src,
+            Self::RefImg,
+            Self::RefVid,
+            Self::RefAud,
+            Self::Lipsync,
+            Self::Elements,
+            Self::Video,
+        ]
+    }
+}
+
+/// The common options across media generation models.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GenerationOptionKey {
+    #[serde(alias = "duration")]
+    Duration,
+    #[serde(alias = "resolution")]
+    Resolution,
+    #[serde(alias = "format", alias = "aspect_ratio", alias = "image_size")]
+    Format,
+    #[serde(alias = "native_audio", alias = "audio", alias = "generate_audio")]
+    NativeAudio,
+    #[serde(alias = "negative_prompt")]
+    NegativePrompt,
+    #[serde(alias = "seed")]
+    Seed,
+    #[serde(alias = "effort", alias = "quality", alias = "num_inference_steps")]
+    Effort,
+}
+
+impl GenerationOptionKey {
+    pub fn id_str(&self) -> &'static str {
+        match self {
+            Self::Duration => "duration",
+            Self::Resolution => "resolution",
+            Self::Format => "format",
+            Self::NativeAudio => "native_audio",
+            Self::NegativePrompt => "negative_prompt",
+            Self::Seed => "seed",
+            Self::Effort => "effort",
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Duration => "Duración",
+            Self::Resolution => "Resolución",
+            Self::Format => "Formato",
+            Self::NativeAudio => "Audio nativo",
+            Self::NegativePrompt => "Prompt negativo",
+            Self::Seed => "Semilla",
+            Self::Effort => "Esfuerzo",
+        }
+    }
+
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::Duration,
+            Self::Resolution,
+            Self::Format,
+            Self::NativeAudio,
+            Self::NegativePrompt,
+            Self::Seed,
+            Self::Effort,
+        ]
+    }
+}
+
+/// Provider of media generation services. Open to fal, local models, or custom providers.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GenerationProvider {
+    Fal,
+    Local,
+    #[serde(untagged)]
+    Custom(String),
+}
+
+impl GenerationProvider {
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Fal => "fal",
+            Self::Local => "local",
+            Self::Custom(s) => s.as_str(),
+        }
+    }
+
+    pub fn is_local(&self) -> bool {
+        matches!(self, Self::Local)
+    }
+}
+
+impl std::fmt::Display for GenerationProvider {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.as_str())
+    }
+}

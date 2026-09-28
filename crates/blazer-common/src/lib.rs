@@ -25,10 +25,12 @@ pub mod tools;
 pub mod types;
 pub mod wire_log;
 pub mod workload;
+pub mod generation;
 
 pub use agentsmd::*;
 pub use auth::*;
 pub use env::*;
+pub use generation::*;
 pub use prompting::*;
 pub use protocol::*;
 pub use provider_error::{

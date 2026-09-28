@@ -1,0 +1,394 @@
+use anyhow::{anyhow, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+/// Information about a single property in a fal endpoint input schema.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FalPropertyInfo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub type_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enum_values: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_value: Option<serde_json::Value>,
+    #[serde(default)]
+    pub required: bool,
+}
+
+/// Extracted metadata and supported input options from a fal OpenAPI schema.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ExtractedFalSchema {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub durations: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resolutions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aspect_ratios: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub efforts: Vec<String>,
+    #[serde(default)]
+    pub properties: BTreeMap<String, FalPropertyInfo>,
+}
+
+impl ExtractedFalSchema {
+    /// Enrich or update an existing EndpointSpec with the extracted schema values.
+    pub fn enrich_endpoint_spec(&self, spec: &mut super::catalog::EndpointSpec) {
+        if !self.durations.is_empty() {
+            spec.valid_durations = self.durations.clone();
+        }
+        if !self.resolutions.is_empty() {
+            spec.valid_resolutions = self.resolutions.clone();
+        }
+        if !self.aspect_ratios.is_empty() {
+            spec.valid_aspect_ratios = self.aspect_ratios.clone();
+        }
+        if !self.efforts.is_empty() {
+            spec.valid_efforts = self.efforts.clone();
+        }
+    }
+}
+
+/// Reader for fal.ai OpenAPI schemas with disk cache support.
+#[derive(Debug, Clone)]
+pub struct FalSchemaReader {
+    cache_dir: PathBuf,
+    cache_ttl: Duration,
+    offline_only: bool,
+    http_client: Option<reqwest::Client>,
+}
+
+impl FalSchemaReader {
+    pub const DEFAULT_TTL_SECS: u64 = 7 * 24 * 3600; // 7 days
+
+    /// Create a new reader with custom cache directory.
+    pub fn new(cache_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            cache_dir: cache_dir.into(),
+            cache_ttl: Duration::from_secs(Self::DEFAULT_TTL_SECS),
+            offline_only: false,
+            http_client: Some(reqwest::Client::builder().timeout(Duration::from_secs(15)).build().unwrap_or_default()),
+        }
+    }
+
+    /// Create an offline-only reader for tests or air-gapped environments.
+    pub fn new_offline(cache_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            cache_dir: cache_dir.into(),
+            cache_ttl: Duration::from_secs(u64::MAX / 2),
+            offline_only: true,
+            http_client: None,
+        }
+    }
+
+    pub fn with_ttl(mut self, ttl: Duration) -> Self {
+        self.cache_ttl = ttl;
+        self
+    }
+
+    pub fn cache_dir(&self) -> &Path {
+        &self.cache_dir
+    }
+
+    /// Default system cache directory for fal schemas (~/.blazer/cache/fal_schemas).
+    pub fn default_cache_dir() -> PathBuf {
+        let home = crate::llm::home_dir().unwrap_or_else(|| PathBuf::from("."));
+        home.join(".blazer").join("cache").join("fal_schemas")
+    }
+
+    /// Helper to convert endpoint ID to a safe filename (e.g. "minimax/h3-max" -> "minimax__h3-max.json").
+    pub fn cache_file_path(&self, endpoint_id: &str) -> PathBuf {
+        let safe_name = endpoint_id.replace('/', "__").replace(':', "_");
+        self.cache_dir.join(format!("{}.json", safe_name))
+    }
+
+    /// Parse OpenAPI JSON string directly into ExtractedFalSchema.
+    pub fn parse_schema_str(json_str: &str) -> Result<ExtractedFalSchema> {
+        let root: serde_json::Value = serde_json::from_str(json_str)
+            .context("failed to parse schema JSON")?;
+
+        let mut endpoint_id = None;
+        let mut title = None;
+        let mut description = None;
+        let mut category = None;
+
+        if let Some(info) = root.get("info") {
+            title = info.get("title").and_then(|v| v.as_str()).map(|s| s.to_string());
+            description = info.get("description").and_then(|v| v.as_str()).map(|s| s.to_string());
+
+            if let Some(meta) = info.get("x-fal-metadata") {
+                endpoint_id = meta.get("endpointId").and_then(|v| v.as_str()).map(|s| s.to_string());
+                category = meta.get("category").and_then(|v| v.as_str()).map(|s| s.to_string());
+            }
+        }
+
+        // Find the input schema.
+        // Option A: Look in paths -> post -> requestBody -> content -> application/json -> schema -> $ref
+        let mut input_schema_ref = None;
+        if let Some(paths) = root.get("paths").and_then(|p| p.as_object()) {
+            for (_path_str, path_val) in paths {
+                if let Some(post) = path_val.get("post") {
+                    if let Some(rb) = post.get("requestBody") {
+                        if let Some(content) = rb.get("content") {
+                            if let Some(app_json) = content.get("application/json") {
+                                if let Some(schema) = app_json.get("schema") {
+                                    if let Some(r) = schema.get("$ref").and_then(|v| v.as_str()) {
+                                        input_schema_ref = Some(r.to_string());
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Option B: Look in components.schemas
+        let schemas = root
+            .get("components")
+            .and_then(|c| c.get("schemas"))
+            .and_then(|s| s.as_object());
+
+        let input_schema_obj = if let Some(ref_str) = input_schema_ref {
+            let schema_name = ref_str.trim_start_matches("#/components/schemas/");
+            schemas.and_then(|s| s.get(schema_name))
+        } else {
+            // Find a schema that ends with "Input" or "Request"
+            schemas.and_then(|s| {
+                s.iter()
+                    .find(|(k, _)| k.ends_with("Input") || k.ends_with("Request"))
+                    .map(|(_, v)| v)
+            })
+        };
+
+        let mut durations = Vec::new();
+        let mut resolutions = Vec::new();
+        let mut aspect_ratios = Vec::new();
+        let mut efforts = Vec::new();
+        let mut properties = BTreeMap::new();
+
+        if let Some(input_obj) = input_schema_obj {
+            let required_list: Vec<String> = input_obj
+                .get("required")
+                .and_then(|r| r.as_array())
+                .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+                .unwrap_or_default();
+
+            if let Some(props) = input_obj.get("properties").and_then(|p| p.as_object()) {
+                for (prop_name, prop_val) in props {
+                    let prop_title = prop_val.get("title").and_then(|v| v.as_str()).map(|s| s.to_string());
+                    let prop_desc = prop_val.get("description").and_then(|v| v.as_str()).map(|s| s.to_string());
+                    let prop_type = prop_val.get("type").and_then(|v| v.as_str()).map(|s| s.to_string());
+                    let default_val = prop_val.get("default").cloned();
+                    let is_req = required_list.iter().any(|r| r == prop_name);
+
+                    let enum_vals = Self::extract_enum_values(prop_val);
+
+                    match prop_name.as_str() {
+                        "duration" => {
+                            for e in &enum_vals {
+                                if !durations.contains(e) {
+                                    durations.push(e.clone());
+                                }
+                            }
+                        }
+                        "resolution" => {
+                            for e in &enum_vals {
+                                if !resolutions.contains(e) {
+                                    resolutions.push(e.clone());
+                                }
+                            }
+                        }
+                        "aspect_ratio" | "image_size" | "format" => {
+                            for e in &enum_vals {
+                                if !aspect_ratios.contains(e) {
+                                    aspect_ratios.push(e.clone());
+                                }
+                            }
+                        }
+                        "quality" | "effort" | "num_inference_steps" => {
+                            for e in &enum_vals {
+                                if !efforts.contains(e) {
+                                    efforts.push(e.clone());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+
+                    properties.insert(
+                        prop_name.clone(),
+                        FalPropertyInfo {
+                            title: prop_title,
+                            description: prop_desc,
+                            type_name: prop_type,
+                            enum_values: enum_vals,
+                            default_value: default_val,
+                            required: is_req,
+                        },
+                    );
+                }
+            }
+        }
+
+        Ok(ExtractedFalSchema {
+            endpoint_id,
+            title,
+            description,
+            category,
+            durations,
+            resolutions,
+            aspect_ratios,
+            efforts,
+            properties,
+        })
+    }
+
+    /// Extract enum string options from a JSON schema node (supports direct enum or anyOf/oneOf enums).
+    fn extract_enum_values(node: &serde_json::Value) -> Vec<String> {
+        let mut results = Vec::new();
+
+        if let Some(arr) = node.get("enum").and_then(|v| v.as_array()) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    results.push(s.to_string());
+                } else if item.is_number() {
+                    results.push(item.to_string());
+                }
+            }
+        }
+
+        if let Some(any_of) = node.get("anyOf").and_then(|v| v.as_array()) {
+            for sub in any_of {
+                for e in Self::extract_enum_values(sub) {
+                    if !results.contains(&e) {
+                        results.push(e);
+                    }
+                }
+            }
+        }
+
+        if let Some(one_of) = node.get("oneOf").and_then(|v| v.as_array()) {
+            for sub in one_of {
+                for e in Self::extract_enum_values(sub) {
+                    if !results.contains(&e) {
+                        results.push(e);
+                    }
+                }
+            }
+        }
+
+        results
+    }
+
+    /// Read schema for an endpoint from disk cache, or download and cache it if absent/expired.
+    pub async fn get_schema(&self, endpoint_id: &str) -> Result<ExtractedFalSchema> {
+        let cache_file = self.cache_file_path(endpoint_id);
+
+        if cache_file.exists() {
+            let is_fresh = match fs::metadata(&cache_file).and_then(|m| m.modified()) {
+                Ok(mod_time) => {
+                    SystemTime::now()
+                        .duration_since(mod_time)
+                        .map(|elapsed| elapsed <= self.cache_ttl)
+                        .unwrap_or(false)
+                }
+                Err(_) => false,
+            };
+
+            if is_fresh || self.offline_only {
+                if let Ok(content) = fs::read_to_string(&cache_file) {
+                    if let Ok(extracted) = Self::parse_schema_str(&content) {
+                        return Ok(extracted);
+                    }
+                }
+            }
+        }
+
+        if self.offline_only {
+            // If offline and file is present (even if stale), try reading it anyway
+            if cache_file.exists() {
+                let content = fs::read_to_string(&cache_file)?;
+                return Self::parse_schema_str(&content);
+            }
+            return Err(anyhow!(
+                "schema for '{}' not cached and offline mode is enabled",
+                endpoint_id
+            ));
+        }
+
+        // Fetch schema from fal API
+        let url = format!(
+            "https://fal.ai/api/openapi/queue/openapi.json?endpoint_id={}",
+            urlencoding::encode(endpoint_id)
+        );
+
+        let client = self
+            .http_client
+            .as_ref()
+            .ok_or_else(|| anyhow!("no HTTP client available"))?;
+
+        let res = client.get(&url).send().await;
+
+        match res {
+            Ok(resp) if resp.status().is_success() => {
+                let body = resp.text().await?;
+                // Save to cache atomically
+                let _ = self.save_to_cache(endpoint_id, &body);
+                Self::parse_schema_str(&body)
+            }
+            Err(e) => {
+                // If network fetch fails, fall back to cached schema if present
+                if cache_file.exists() {
+                    if let Ok(content) = fs::read_to_string(&cache_file) {
+                        if let Ok(extracted) = Self::parse_schema_str(&content) {
+                            return Ok(extracted);
+                        }
+                    }
+                }
+                Err(anyhow!("failed to fetch fal schema for '{}': {}", endpoint_id, e))
+            }
+            Ok(resp) => {
+                if cache_file.exists() {
+                    if let Ok(content) = fs::read_to_string(&cache_file) {
+                        if let Ok(extracted) = Self::parse_schema_str(&content) {
+                            return Ok(extracted);
+                        }
+                    }
+                }
+                Err(anyhow!(
+                    "fal schema API returned HTTP {} for '{}'",
+                    resp.status(),
+                    endpoint_id
+                ))
+            }
+        }
+    }
+
+    /// Save raw schema text to disk cache.
+    pub fn save_to_cache(&self, endpoint_id: &str, content: &str) -> Result<()> {
+        if !self.cache_dir.exists() {
+            fs::create_dir_all(&self.cache_dir)?;
+        }
+        let target_path = self.cache_file_path(endpoint_id);
+        let tmp_path = target_path.with_extension("tmp");
+        fs::write(&tmp_path, content)?;
+        fs::rename(tmp_path, target_path)?;
+        Ok(())
+    }
+}
