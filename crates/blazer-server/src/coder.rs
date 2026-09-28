@@ -465,6 +465,8 @@ async fn run_coder_job_pipeline(
         .context_window_tokens(backend_routes.agent.config.context_size_for_active_model() as usize)
         .session_store_dir(session_store_dir.clone())
         .workspace_dir(repo_dir.clone())
+        // A coder job's plans belong to the job, never to a shared pile.
+        .plans_scope(blazer_core::PlansScope::Session)
         .tool_runtime_hint(host_capabilities_prompt_hint)
         .host_capabilities_manifest(host_manifest_str)
         .system_prompt(system_prompt)

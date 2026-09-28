@@ -27,7 +27,27 @@ use super::helpers::build_profile_listing;
 use super::types::*;
 use super::{Agent, BackgroundAgentEvent};
 
+/// Where an agent's plans and todo list live.
+///
+/// This is deliberately separate from `workspace_root`: the file tools and the
+/// runner still need the shared workspace root, while plans and todos must not
+/// be shared by every chat that happens to run in it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum PlansScope {
+    /// Plans and todos live in the workspace root (the local TUI: one repo, one
+    /// pile). Falls back to the session when there is no workspace root.
+    #[default]
+    Workspace,
+    /// Plans and todos belong to this session alone (a web chat outside any
+    /// project).
+    Session,
+    /// Plans and todos live under this directory (`plans/`, `todos.json`),
+    /// shared by everything that belongs to it (a web project).
+    Dir(PathBuf),
+}
+
 pub struct AgentBuilder {
+    plans_scope: PlansScope,
     config: AgentConfig,
     main_provider: Option<Arc<dyn LlmProvider>>,
     oracle_provider: Option<Arc<dyn LlmProvider>>,
@@ -83,6 +103,7 @@ impl AgentBuilder {
             session_store_dir: None,
             durable_event_root: None,
             workspace_root: None,
+            plans_scope: PlansScope::default(),
             compaction_config: CompactionConfig::default(),
             hooks: Vec::new(),
             mcp_executor: None,
@@ -231,6 +252,13 @@ impl AgentBuilder {
 
     pub fn workspace_root(mut self, root: impl Into<PathBuf>) -> Self {
         self.workspace_root = Some(root.into());
+        self
+    }
+
+    /// Where plans and todos live. Unset, they follow the workspace root, as
+    /// they always did locally. A server sets this per project or per session.
+    pub fn plans_scope(mut self, scope: PlansScope) -> Self {
+        self.plans_scope = scope;
         self
     }
 
@@ -464,6 +492,7 @@ impl AgentBuilder {
             session_store_dir,
             durable_event_root,
             workspace_root,
+            plans_scope,
             compaction_config,
             hooks,
             mcp_executor,
@@ -517,16 +546,28 @@ impl AgentBuilder {
         let research_plans_are_private = agent_definition
             .as_ref()
             .is_some_and(|definition| definition.name == "research");
-        let (todo_path, plans_dir) = match workspace_root {
-            Some(ref ws_root) if !research_plans_are_private => (
+        //
+        // An explicit scope (set by a server) wins over the workspace root, so
+        // neither plans nor todos leak between the chats sharing that root.
+        let (todo_path, plans_dir) = match (&plans_scope, workspace_root) {
+            (PlansScope::Session, _) => (
+                super::session_todos_path(&base_dir, &sid),
+                super::session_plans_dir(&base_dir, &sid),
+            ),
+            (PlansScope::Dir(dir), _) if research_plans_are_private => (
+                dir.join("todos.json"),
+                super::session_plans_dir(&base_dir, &sid),
+            ),
+            (PlansScope::Dir(dir), _) => (dir.join("todos.json"), dir.join("plans")),
+            (PlansScope::Workspace, Some(ref ws_root)) if !research_plans_are_private => (
                 super::workspace_todos_path(ws_root),
                 super::workspace_plans_dir(ws_root),
             ),
-            Some(ref ws_root) => (
+            (PlansScope::Workspace, Some(ref ws_root)) => (
                 super::workspace_todos_path(ws_root),
                 super::session_plans_dir(&base_dir, &sid),
             ),
-            None => (
+            (PlansScope::Workspace, None) => (
                 super::session_todos_path(&base_dir, &sid),
                 super::session_plans_dir(&base_dir, &sid),
             ),
@@ -1480,6 +1521,174 @@ mod tests {
             "it belongs to the session: {:?}",
             agent.plans_dir
         );
+    }
+
+    /// One web chat as a server builds it: a shared workspace root for the file
+    /// tools, and an explicit scope for where plans and todos live.
+    fn web_agent(
+        store: &std::path::Path,
+        shared_workspace: &std::path::Path,
+        session_id: &str,
+        scope: PlansScope,
+        agent_name: &str,
+    ) -> Agent {
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let definition = AgentDefinition {
+            name: agent_name.into(),
+            description: "under test".into(),
+            system_prompt: "You are under test.".into(),
+            permission_mode: PermissionMode::Plan,
+            max_iterations: Some(10),
+            generation: GenerationConfig::default(),
+            recommended_model: None,
+            tools_blocked: vec![],
+            conversation_starters: vec![],
+            knowledge: vec![],
+            mcp: vec![],
+        };
+        AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .session_store_dir(store.to_path_buf())
+            .session_id(session_id.to_string())
+            .workspace_root(shared_workspace.to_path_buf())
+            .plans_scope(scope)
+            .agent_definition(definition)
+            .build(event_tx)
+            .expect("agent builds")
+    }
+
+    fn everything_the_model_reads(agent: &Agent) -> String {
+        let mut seen = agent.system_prompt.clone();
+        for message in &agent.history {
+            seen.push('\n');
+            seen.push_str(&message.content);
+        }
+        seen
+    }
+
+    /// The bug of 2026-09-28: every web chat shared one workspace root, so a
+    /// plan written for one project was offered to another. A plan belongs to
+    /// the project; the other project neither lists it, reads it, nor is told
+    /// about it in its prompt.
+    #[test]
+    fn a_project_plan_is_not_visible_to_another_project() {
+        let store = tempfile::TempDir::new().unwrap();
+        let shared = tempfile::TempDir::new().unwrap();
+        let projects = tempfile::TempDir::new().unwrap();
+        let stream_deck = projects.path().join("stream-deck");
+        let cooking = projects.path().join("cooking");
+
+        let writer = web_agent(
+            store.path(),
+            shared.path(),
+            "chat-a",
+            PlansScope::Dir(stream_deck.clone()),
+            "build",
+        );
+        writer
+            .execute_plan_tool(
+                ToolType::PlanWrite,
+                &serde_json::json!({"title": "Plan del stream deck", "content": "# Plan del stream deck\n"}),
+            )
+            .unwrap();
+
+        // Same project, another chat: sees it.
+        let sibling = web_agent(
+            store.path(),
+            shared.path(),
+            "chat-b",
+            PlansScope::Dir(stream_deck),
+            "build",
+        );
+        assert!(everything_the_model_reads(&sibling).contains("plan-del-stream-deck"));
+
+        // Another project: sees nothing.
+        let other = web_agent(
+            store.path(),
+            shared.path(),
+            "chat-c",
+            PlansScope::Dir(cooking),
+            "build",
+        );
+        let seen = everything_the_model_reads(&other);
+        assert!(!seen.contains("stream-deck"), "leaked into the prompt: {seen}");
+        assert!(!seen.contains("stream deck"), "leaked into the prompt: {seen}");
+        let listed = other
+            .execute_plan_tool(ToolType::PlanList, &serde_json::json!({}))
+            .unwrap();
+        assert!(!listed.contains("stream"), "plan_list leaked: {listed}");
+        assert!(other
+            .execute_plan_tool(
+                ToolType::PlanRead,
+                &serde_json::json!({"filename": "plan-del-stream-deck"}),
+            )
+            .is_err());
+        // The shared workspace root is untouched: nothing landed there.
+        assert!(!shared.path().join("plans").exists());
+        assert!(!shared.path().join("todos.json").exists());
+        assert!(other.todo_path.starts_with(projects.path()));
+        assert!(!sibling.todo_path.starts_with(shared.path()));
+    }
+
+    /// A chat outside any project gets a plans dir of its own, and its todos.
+    #[test]
+    fn a_chat_without_a_project_keeps_its_plans_to_itself() {
+        let store = tempfile::TempDir::new().unwrap();
+        let shared = tempfile::TempDir::new().unwrap();
+        let first = web_agent(store.path(), shared.path(), "loose-1", PlansScope::Session, "build");
+        let second = web_agent(store.path(), shared.path(), "loose-2", PlansScope::Session, "build");
+        assert_ne!(first.plans_dir, second.plans_dir);
+        assert_ne!(first.todo_path, second.todo_path);
+        assert!(first.plans_dir.starts_with(store.path()));
+        assert!(first.todo_path.starts_with(store.path()));
+        first
+            .execute_plan_tool(
+                ToolType::PlanWrite,
+                &serde_json::json!({"title": "Solo mio", "content": "# Solo mio\n"}),
+            )
+            .unwrap();
+        let listed = second
+            .execute_plan_tool(ToolType::PlanList, &serde_json::json!({}))
+            .unwrap();
+        assert!(!listed.contains("solo-mio"), "{listed}");
+    }
+
+    /// Research stays private to its run whatever scope the host asks for.
+    #[test]
+    fn research_stays_per_session_under_a_project_scope() {
+        let store = tempfile::TempDir::new().unwrap();
+        let shared = tempfile::TempDir::new().unwrap();
+        let project = tempfile::TempDir::new().unwrap();
+        let agent = web_agent(
+            store.path(),
+            shared.path(),
+            "research-1",
+            PlansScope::Dir(project.path().to_path_buf()),
+            "research",
+        );
+        assert!(agent.plans_dir.starts_with(store.path()), "{:?}", agent.plans_dir);
+        assert!(!agent.plans_dir.starts_with(project.path()));
+    }
+
+    /// Without the option nothing changes: the local workspace keeps its plans.
+    #[test]
+    fn the_default_scope_is_still_the_local_workspace() {
+        let store = tempfile::TempDir::new().unwrap();
+        let workspace = tempfile::TempDir::new().unwrap();
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let agent = AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .session_store_dir(store.path().to_path_buf())
+            .session_id("tui".into())
+            .workspace_root(workspace.path().to_path_buf())
+            .build(event_tx)
+            .expect("agent builds");
+        assert!(agent.plans_dir.starts_with(workspace.path()));
+        assert!(agent.todo_path.starts_with(workspace.path()));
     }
 
     /// A research run must write its own plan, so it is never shown the plans

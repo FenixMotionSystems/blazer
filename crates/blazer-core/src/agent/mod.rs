@@ -27,7 +27,7 @@ use helpers::{
 mod builder;
 mod run_loop;
 mod skill_reflection;
-pub use builder::AgentBuilder;
+pub use builder::{AgentBuilder, PlansScope};
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;

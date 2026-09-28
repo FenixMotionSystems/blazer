@@ -178,6 +178,24 @@ fn valid_existing_project_slug(state: &AppState, project: Option<&str>) -> Optio
         .map(ToOwned::to_owned)
 }
 
+/// Where a web chat keeps its plans and todo list.
+///
+/// Every web chat runs in one shared workspace root, so leaving this to the
+/// workspace made a plan written in one project show up in another (seen live
+/// 2026-09-28). A chat in a real project shares the project's own directory; a
+/// chat outside any project keeps its plans to itself.
+pub(crate) fn plans_scope_for_project(
+    state: &AppState,
+    project: Option<&str>,
+) -> blazer_core::PlansScope {
+    match valid_existing_project_slug(state, project) {
+        Some(slug) => {
+            blazer_core::PlansScope::Dir(agentes::project_dir(state, &slug).join("agent-state"))
+        }
+        None => blazer_core::PlansScope::Session,
+    }
+}
+
 /// Old workspace-scoped path (pre-stable-sessions migration). Only used for migration.
 pub(crate) fn legacy_sessions_dir(config: &Config) -> PathBuf {
     workspace_sessions_dir(&PathBuf::from(&config.storage.worktrees_dir))
@@ -3174,6 +3192,8 @@ async fn handle_client_message(
                 )
                 .session_store_dir(session_store_dir.clone())
                 .workspace_root(crate::files::workspace_root_dir(&worktrees_root))
+                // The file tools keep the shared root; plans and todos do not.
+                .plans_scope(plans_scope_for_project(state, project.as_deref()))
                 .tool_runtime_hint(host_capabilities_prompt_hint)
                 .host_capabilities_manifest(host_manifest_str)
                 .system_prompt(system_prompt)
@@ -4258,6 +4278,34 @@ mod project_root_tests {
                 crate::config::ToolsWebConfig::default(),
             )),
             skills_enabled: std::sync::Arc::new(tokio::sync::RwLock::new(true)),
+        }
+    }
+
+    #[test]
+    fn plans_scope_follows_the_project_or_the_session() {
+        let worktrees = tempfile::tempdir().unwrap();
+        let state = test_state_with_worktrees_dir(worktrees.path());
+        let projects_root = worktrees.path().join("projects");
+        std::fs::create_dir_all(projects_root.join("stream-deck")).unwrap();
+        std::fs::create_dir_all(projects_root.join("cocina")).unwrap();
+
+        let deck = super::plans_scope_for_project(&state, Some("stream-deck"));
+        let cocina = super::plans_scope_for_project(&state, Some("cocina"));
+        match (&deck, &cocina) {
+            (blazer_core::PlansScope::Dir(a), blazer_core::PlansScope::Dir(b)) => {
+                assert!(a.starts_with(projects_root.join("stream-deck")));
+                assert!(b.starts_with(projects_root.join("cocina")));
+                assert_ne!(a, b);
+            }
+            other => panic!("projects must get a directory each: {other:?}"),
+        }
+        // No project, an unknown one, or a path pretending to be one: the session.
+        for project in [None, Some("no-existe"), Some("../etc"), Some("")] {
+            assert_eq!(
+                super::plans_scope_for_project(&state, project),
+                blazer_core::PlansScope::Session,
+                "{project:?}"
+            );
         }
     }
 
