@@ -22,6 +22,7 @@ import { buildPromptProfile } from '$lib/promptProfiles';
 import { splitThinkingChunk } from '$lib/thinkStream';
 import { projectSlugFromWorkspace } from '$lib/projectBinding';
 import { copyFor } from '$lib/i18n';
+import { isPlaceholderSessionTitle } from '$lib/sessionTitle';
 import type { ResearchCardData } from '$lib/types';
 import {
   compactionMarkerFromReport,
@@ -793,8 +794,7 @@ async function maybeGenerateSessionMetadata(sessionId: string | null): Promise<v
 
   const rawFallbackTitle = truncate(firstUser.content, 60);
   const shouldRetitle = !session
-    || !session.title
-    || session.title === defaultSessionTitle()
+    || isPlaceholderSessionTitle(session.title)
     || session.title === rawFallbackTitle;
   const cleanFirstAssistant = firstAssistant.content.replace(/:::(?:canvas|canvasedit)[^\n]*\n[\s\S]*?(?::::end|$)/g, '').trim();
   const shouldResummarize = !session?.preview || session.preview === truncate(cleanFirstAssistant, 120);

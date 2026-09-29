@@ -3,6 +3,7 @@ import { createEmptyCanvas } from '$lib/types';
 import { APP_HOST } from '$lib/runtime';
 import { serverFetch } from '$lib/stores/connection.svelte';
 import { copyFor } from '$lib/i18n';
+import { isPlaceholderSessionTitle } from '$lib/sessionTitle';
 import { markSessionDeleted, isSessionDeleted } from '$lib/sessionTombstones';
 import { mergeInFlightAssistant } from '$lib/streamResume';
 
@@ -545,7 +546,7 @@ function buildSessionSummary(id: string, messages: ChatMessage[], existing?: Cha
 
   const rawFallbackTitle = firstUser ? (firstUser.content ?? '').trim().slice(0, 60) : '';
   const defaultTitle = copyFor(app.locale).newConversation;
-  const title = (existing?.title && existing.title !== defaultTitle && existing.title !== rawFallbackTitle)
+  const title = (existing?.title && !isPlaceholderSessionTitle(existing.title) && existing.title !== rawFallbackTitle)
     ? existing.title
     : (rawFallbackTitle || defaultTitle);
 

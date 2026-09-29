@@ -2,6 +2,7 @@
   import { tick } from 'svelte';
   import { slide } from 'svelte/transition';
   import { copyFor } from '$lib/i18n';
+  import { isPlaceholderSessionTitle } from '$lib/sessionTitle';
   import { app, ensureCanvasState, requestChatSearchFocus, awaitingUserGate, confirmModal } from '$lib/stores/app.svelte';
   import { askToSaveTemporaryChat } from '$lib/saveTemporaryChat';
   import { ws, connectWs, disconnectWs, approveTool, rejectTool, sendRuntimeContext, stopGeneration, toggleIncognitoSessionPersistence } from '$lib/stores/ws.svelte';
@@ -125,11 +126,12 @@
     return `${copy.activeServerCaps} ${capabilities.join(', ')}.`;
   });
 
-  const activeSessionTitle = $derived(
-    app.incognito
-      ? copy.temporaryConversation
-      : (app.chatSessions.find(s => s.id === app.activeChatId)?.title || copy.newConversation)
-  );
+  const activeSessionTitle = $derived.by((): string => {
+    if (app.incognito) return copy.temporaryConversation;
+    const title = app.chatSessions.find(s => s.id === app.activeChatId)?.title;
+    // The server's placeholder is English; show the one in the user's language.
+    return title && !isPlaceholderSessionTitle(title) ? title : copy.newConversation;
+  });
 
   // Active project (agentes)
   const activeProject = $derived(

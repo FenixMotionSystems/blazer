@@ -2481,18 +2481,12 @@ fn protocol_session_from_entries(
         }
     }
 
-    if !pending_attachments.is_empty() {
-        messages.push(ProtocolChatMessage {
-            id: uuid::Uuid::new_v4().to_string(),
-            role: MessageRole::User,
-            content: String::new(),
-            thinking: None,
-            tools: Vec::new(),
-            attachments: pending_attachments,
-            kind: None,
-            timestamp: updated_at,
-        });
-    }
+    // Attachments still pending here were uploaded but not sent yet (every
+    // writer puts them right before the user entry they belong to). They are
+    // not a message: shown as one, the web re-read them on a reconnect as an
+    // empty bubble that also named the chat, and the real message then came
+    // as a second bubble. The file itself stays in the session's assets.
+    drop(pending_attachments);
 
     let derived_title = title.unwrap_or_else(|| {
         messages
@@ -2837,6 +2831,49 @@ mod artifact_attachment_tests {
             .find_map(|m| m.attachments.first())
             .expect("artifact attachment present");
         assert_eq!(attachment.name, "salida.txt");
+    }
+
+    fn uploaded_image(ts: &str) -> SessionEntry {
+        SessionEntry::Attachment {
+            file_id: "f1".into(),
+            original_name: "image.png".into(),
+            stored_path: "workspaces/w/assets/f1-image.png".into(),
+            mime_type: "image/png".into(),
+            kind: "image".into(),
+            size_bytes: 10,
+            preview: None,
+            ts: ts.into(),
+        }
+    }
+
+    // Live bug (2026-09-29, web): pasting an image uploads it at once, and
+    // the upload lands in the transcript before any message. A reload in
+    // that window (the web reloads the open chat on every reconnect) showed
+    // the upload as an empty message of its own, named the chat "New
+    // conversation", and the real message then arrived as a second bubble.
+    #[test]
+    fn an_upload_not_yet_sent_is_not_a_message() {
+        let (_, messages) =
+            protocol_session_from_entries("s1", vec![uploaded_image("2026-09-29T00:08:18Z")]);
+        assert!(messages.is_empty(), "{messages:?}");
+    }
+
+    #[test]
+    fn a_sent_upload_rides_on_its_message_and_names_the_chat() {
+        let (session, messages) = protocol_session_from_entries(
+            "s1",
+            vec![
+                uploaded_image("2026-09-29T00:08:18Z"),
+                SessionEntry::User {
+                    content: "investiga subtítulos".into(),
+                    ts: "2026-09-29T00:08:27Z".into(),
+                    kind: None,
+                },
+            ],
+        );
+        assert_eq!(messages.len(), 1, "{messages:?}");
+        assert_eq!(messages[0].attachments.len(), 1);
+        assert_eq!(session.name, "investiga subtítulos");
     }
 }
 
