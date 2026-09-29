@@ -1006,16 +1006,17 @@ impl LlmProvider for OpenAiResponsesClient {
                 && !emitted_text
                 && !calls.values().any(|call| !call.name.is_empty())
             {
-                let message = crate::stream_guard::diagnose_empty_stream(
-                    &crate::stream_guard::EmptyStream {
-                        reasoning_chars,
-                        reasoning_hidden: reasoning_chars == 0 && !encrypted_items.is_empty(),
-                        finish_reason: finish_reason.as_deref(),
-                        detail: None,
-                    },
-                );
-                let _ = tx.send(StreamEvent::Error { message }).await;
-                return;
+                let empty = crate::stream_guard::EmptyStream {
+                    reasoning_chars,
+                    reasoning_hidden: reasoning_chars == 0 && !encrypted_items.is_empty(),
+                    finish_reason: finish_reason.as_deref(),
+                    detail: None,
+                };
+                if crate::stream_guard::is_empty_stream_failure(&empty) {
+                    let message = crate::stream_guard::diagnose_empty_stream(&empty);
+                    let _ = tx.send(StreamEvent::Error { message }).await;
+                    return;
+                }
             }
 
             // The reasoning items lead the replay: the agent stores them on the

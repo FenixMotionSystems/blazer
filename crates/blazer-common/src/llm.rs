@@ -3244,9 +3244,9 @@ impl LlmProvider for OpenAiCompatClient {
                     let _ = tx.send(StreamEvent::ToolCalls(calls)).await;
                 }
                 // No text and no tool calls: say WHY rather than hand back an
-                // empty answer. Reasoning-only used to pass here as a success
-                // because reasoning counted as a "visible delta"; the user got
-                // an empty reply with nothing said about it.
+                // empty answer — unless it is reasoning that ended on a natural
+                // stop, which the agent nudges to continue (see
+                // `is_empty_stream_failure`).
                 if !cancel.is_cancelled() && !emitted_text && !had_tool_calls {
                     let trailing = buf.trim();
                     if !trailing.is_empty() {
@@ -3260,14 +3260,15 @@ impl LlmProvider for OpenAiCompatClient {
                     {
                         return Err(crate::stream_guard::stream_error_message(&detail));
                     }
-                    return Err(crate::stream_guard::diagnose_empty_stream(
-                        &crate::stream_guard::EmptyStream {
-                            reasoning_chars,
-                            reasoning_hidden: false,
-                            finish_reason: finish_reason.as_deref(),
-                            detail: last_stream_detail.as_deref(),
-                        },
-                    ));
+                    let empty = crate::stream_guard::EmptyStream {
+                        reasoning_chars,
+                        reasoning_hidden: false,
+                        finish_reason: finish_reason.as_deref(),
+                        detail: last_stream_detail.as_deref(),
+                    };
+                    if crate::stream_guard::is_empty_stream_failure(&empty) {
+                        return Err(crate::stream_guard::diagnose_empty_stream(&empty));
+                    }
                 }
                 Ok(finish_reason)
             }
@@ -4450,14 +4451,15 @@ impl LlmProvider for AnthropicCompatClient {
                 // No text and no tool call: say why instead of returning an
                 // empty answer.
                 if !cancel.is_cancelled() && !emitted_text && tool_calls.is_empty() {
-                    return Err(crate::stream_guard::diagnose_empty_stream(
-                        &crate::stream_guard::EmptyStream {
-                            reasoning_chars: thinking_chars,
-                            reasoning_hidden: redacted_thinking,
-                            finish_reason: stop_reason.as_deref(),
-                            detail: None,
-                        },
-                    ));
+                    let empty = crate::stream_guard::EmptyStream {
+                        reasoning_chars: thinking_chars,
+                        reasoning_hidden: redacted_thinking,
+                        finish_reason: stop_reason.as_deref(),
+                        detail: None,
+                    };
+                    if crate::stream_guard::is_empty_stream_failure(&empty) {
+                        return Err(crate::stream_guard::diagnose_empty_stream(&empty));
+                    }
                 }
 
                 let dur = start.elapsed().as_millis() as u64;
@@ -7210,6 +7212,28 @@ mod stream_limit_tests {
         assert!(message.contains("only produced reasoning"), "{message}");
         assert!(message.contains("10 characters"), "{message}");
         assert!(message.contains("length"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn chat_reasoning_only_with_a_natural_stop_goes_back_to_the_agent() {
+        // MiMo sometimes thinks, stops with `stop` and says nothing. The agent
+        // nudges that turn to continue; an error here would kill it instead.
+        let url = spawn(vec![
+            CHAT_HEAD,
+            Step::Write("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"let me search\"}}]}\n\n"),
+            Step::Write("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"),
+        ])
+        .await;
+        let events = run(chat_client(url).stream_completion(input(), CancellationToken::new())).await;
+        assert!(
+            !events.iter().any(|event| matches!(event, StreamEvent::Error { .. })),
+            "{events:?}"
+        );
+        assert!(matches!(events.last(), Some(StreamEvent::Done { .. })), "{events:?}");
+        assert!(
+            events.iter().any(|event| matches!(event, StreamEvent::Reasoning(_))),
+            "the reasoning still reaches the agent: {events:?}"
+        );
     }
 
     #[tokio::test]

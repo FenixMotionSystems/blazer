@@ -280,6 +280,22 @@ pub struct EmptyStream<'a> {
     pub detail: Option<&'a str>,
 }
 
+/// Whether a stream with no text and no tool calls is a failure.
+///
+/// Visible reasoning that ended on a natural stop is not: the agent sees the
+/// thinking, nudges the model to continue and the turn goes on (MiMo does
+/// this between tool rounds). Everything else could not have answered — cut
+/// by the output limit, no ending at all, hidden reasoning, or nothing.
+pub fn is_empty_stream_failure(stream: &EmptyStream<'_>) -> bool {
+    let natural_stop = stream
+        .finish_reason
+        .map(str::trim)
+        .is_some_and(|reason| {
+            !reason.is_empty() && !matches!(reason, "length" | "max_tokens" | "max_output_tokens")
+        });
+    !(stream.reasoning_chars > 0 && natural_stop)
+}
+
 /// Say WHY a stream produced no answer, instead of handing back an empty one.
 ///
 /// Error frames are diagnosed where they are found (see
@@ -589,6 +605,39 @@ mod tests {
         });
         assert!(nothing.contains("closed with nothing"), "{nothing}");
         assert!(nothing.contains("keep-alive"), "{nothing}");
+    }
+
+    #[test]
+    fn reasoning_that_ended_naturally_is_left_to_the_agent() {
+        // The agent nudges a thinking-only turn to continue; only a stream
+        // that could not have answered (cut by the limit, or with no ending
+        // at all) is a failure.
+        for reason in ["stop", "end_turn", "completed"] {
+            let stream = EmptyStream {
+                reasoning_chars: 10,
+                finish_reason: Some(reason),
+                ..Default::default()
+            };
+            assert!(!is_empty_stream_failure(&stream), "{reason}");
+        }
+        for reason in [Some("length"), Some("max_tokens"), Some("max_output_tokens"), None] {
+            let stream = EmptyStream {
+                reasoning_chars: 10,
+                finish_reason: reason,
+                ..Default::default()
+            };
+            assert!(is_empty_stream_failure(&stream), "{reason:?}");
+        }
+        // Nothing at all, or reasoning the agent cannot see, stays a failure.
+        assert!(is_empty_stream_failure(&EmptyStream {
+            finish_reason: Some("stop"),
+            ..Default::default()
+        }));
+        assert!(is_empty_stream_failure(&EmptyStream {
+            reasoning_hidden: true,
+            finish_reason: Some("stop"),
+            ..Default::default()
+        }));
     }
 
     #[test]
