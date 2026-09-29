@@ -284,10 +284,15 @@ li.report-source .src-url:hover{color:${c.link};text-decoration:underline}
       </div>
     </div>
   {:else}
+    <!-- allow-popups: every link in the preview (a report's citations, its
+         sources) opens with target="_blank", and without it the browser
+         dropped the click in silence. -to-escape-sandbox so the cited page
+         opens as a normal page. Neither grants allow-same-origin: the frame
+         still cannot reach this page, and the links carry noopener. -->
     <iframe
       bind:this={iframeEl}
       class="canvas-iframe"
-      sandbox="allow-scripts allow-modals"
+      sandbox="allow-scripts allow-modals allow-popups allow-popups-to-escape-sandbox"
       title={copy.canvasPreviewFrame}
       onload={onIframeLoad}
     ></iframe>
