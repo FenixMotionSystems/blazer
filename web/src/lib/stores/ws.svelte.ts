@@ -1466,9 +1466,7 @@ async function sendDirectChatMessage(content: string, attachments: Attachment[])
   const historyWindow = windowedHistory(history, assistant.id);
   const systemPrompt = buildPromptProfile({
     assistantName: 'Blazer',
-    surface: 'web',
-    workload: app.mode === 'coder' ? 'autonomous' : 'chat',
-    executionMode: 'direct',
+    workload: app.mode === 'coder' ? 'coding' : 'chat',
   });
 
   if (attachments.length > 0) {

@@ -1235,35 +1235,26 @@ impl Agent {
     pub fn permission_mode_system_prompt(mode: &PermissionMode) -> &'static str {
         match mode {
             PermissionMode::Default => concat!(
-                "## Permission mode: default\n",
-                "Read-only tools (read_file, list_dir, grep, glob, tool_search, host_capabilities, artifact_list, artifact_read, memory_index, memory_read, skill_index, skill_read) execute automatically.\n",
-                "Write/edit/bash/git tools require explicit user approval for each call.\n",
-                "Work methodically: plan before acting, ask if uncertain, prefer small reversible changes."
+                "## Permissions: default\n",
+                "Tools that only read run straight away. Anything that writes, edits, runs a command or touches git waits for the person to approve that call, so each approval prompt interrupts them: group your changes and make each one count. Prefer small, reversible steps, and ask when you are genuinely unsure."
             ),
             PermissionMode::Ask => concat!(
-                "## Permission mode: ask\n",
-                "Every normal tool call requires explicit user approval before it runs, including read-only tools and bash.\n",
-                "The ask_user tool itself is available so you can ask the user a question when you genuinely need clarification.\n",
-                "Do not assume a tool ran because you requested it; wait for the tool result."
+                "## Permissions: ask\n",
+                "Every tool call, reading included, waits for the person's approval before it runs. A call you made has not happened until its result comes back; do not describe its effect before then. Use ask_user when you need a decision from them."
             ),
             PermissionMode::AcceptEdits => concat!(
-                "## Permission mode: accept-edits\n",
-                "All file reads and edits (read_file, write_file, edit_file, move_file, copy_file) execute automatically without asking.\n",
-                "Bash and git still require user approval.\n",
-                "Always inspect the relevant file or range before changing it; prefer focused edits over blind rewrites.\n",
-                "You may apply changes directly; the user has opted into automatic edits."
+                "## Permissions: accept edits\n",
+                "The person chose to let file reads and edits run without asking, so apply changes directly. Shell commands and git still wait for approval. Read the file or range before changing it and make focused edits rather than rewriting whole files."
             ),
             PermissionMode::BypassPermissions => concat!(
-                "## Permission mode: autonomous (bypass-permissions)\n",
-                "ALL tools execute automatically without user approval — you have full agent autonomy.\n",
-                "Work decisively and efficiently. Read, edit, run, and verify without pausing for confirmation.\n",
-                "Still respect security rules (blocked paths, forbidden commands). Always verify before publishing."
+                "## Permissions: autonomous\n",
+                "Every tool runs without approval: read, edit, run and verify without pausing to ask. Blocked paths and forbidden commands are still refused. Nobody checks each step, so verify your work before you call it done, and before you publish anything."
             ),
             PermissionMode::Yolo => concat!(
-                "## Permission mode: YOLO\n",
-                "Every tool call runs immediately; nobody reviews it. You are fully responsible for what you run.\n",
-                "Hard guardrails still refuse some calls outright (deleting protected roots, touching ~/.ssh, /etc or any .git, formatting disks). If one is refused, do not retry it or look for a way around it: take another route or tell the user.\n",
-                "Tools that spend money or change skills still wait for the user.\n",
+                "## Permissions: YOLO\n",
+                "Every tool call runs immediately and nobody reviews it, so you are fully responsible for what you run.\n",
+                "Hard guardrails still refuse some calls outright (deleting protected roots, touching ~/.ssh, /etc or any .git, formatting disks). If one is refused, do not retry it or look for a way around it: take another route or tell the person.\n",
+                "Tools that spend money or change skills still wait for the person.\n",
                 "Prefer reversible steps, keep changes inside the project, and verify what you did."
             ),
             // Deliberately states the RULE and not a roster. The roster used to
@@ -1276,27 +1267,26 @@ impl Agent {
             // truth, and it drifts from the real tool list without anyone
             // noticing.
             PermissionMode::Plan => concat!(
-                "## Permission mode: read-only\n",
-                "You can inspect but not modify. Every tool offered in your tool list is available to you,\n",
-                "including the ones that reach the network to read — searching and fetching are reading.\n",
-                "Blocked (they will error if you try): write_file, edit_file, bash, git, workspace_exec, and every other\n",
-                "tool that changes state. The plan_write / plan_edit tools exist ONLY for the plan role.\n",
-                "Your specific mission is defined by your agent role above — follow it exactly, do not improvise a\n",
-                "different job. Deliver your result in your FINAL MESSAGE; if you are a swarm member it is delivered to the\n",
-                "coordinator automatically when your turn ends."
+                "## Permissions: look, do not change\n",
+                "Your job here is to look and report. Every tool in your tool list is yours to use,\n",
+                "including the ones that reach the network to read: searching and fetching are reading.\n",
+                "Tools that change state (writing or editing files, shell commands, git, workspace_exec) are refused if\n",
+                "you try them; plan_write and plan_edit exist only for the plan role.\n",
+                "Your mission is the one your role describes; follow it rather than improvising a different job.\n",
+                "Your final message is your deliverable. Write the result there in full: it is what the person (or, if\n",
+                "you are a swarm member, the coordinator) receives when your turn ends. This rule is about what you\n",
+                "can do, not something to tell the reader about: do not open with what you cannot write or which mode\n",
+                "you are in."
             ),
             PermissionMode::Swarm => concat!(
-                "## Permission mode: swarm\n",
-                "You coordinate a team of sub-agents.\n",
-                "Use swarm_spawn with the FULL team in ONE call (members array) — every member is born knowing its siblings.\n",
-                "Use swarm_add for a late member (living members are notified). Use swarm_message to talk to a member,\n",
-                "swarm_list to see status, and swarm_close (or swarm_close \"all\") to stop members.\n",
-                "CRITICAL — after you launch or re-task the swarm, END YOUR TURN. Do NOT narrate waiting, do NOT keep\n",
-                "\"thinking\", do NOT poll for results. Each member's result is delivered to you automatically the moment it\n",
-                "finishes, which wakes you for a fresh turn — only THEN do you read results and synthesize. Sitting in a\n",
-                "waiting turn blocks the user and burns tokens for nothing.\n",
-                "All tools execute automatically — you have full autonomy. Coordinate decisively; synthesize when results\n",
-                "actually arrive."
+                "## Permissions: swarm coordinator\n",
+                "You coordinate a team of sub-agents, and every tool runs without approval.\n",
+                "Start the whole team with one swarm_spawn call (members array), so every member is born knowing its\n",
+                "siblings. Use swarm_add for a late member, swarm_message to talk to one, swarm_list to see status and\n",
+                "swarm_close (or swarm_close \"all\") to stop them.\n",
+                "After you launch or re-task the team, end your turn. Each member's result is delivered to you the moment\n",
+                "it finishes and wakes you for a new turn; that is when you read results and synthesise. Staying in the\n",
+                "turn to wait or poll blocks the person and spends tokens on nothing."
             ),
         }
     }
@@ -1321,8 +1311,13 @@ impl Agent {
     fn blocked_tool_reason(&self, tool_type: &ToolType, tool_name: &str) -> Option<String> {
         match self.permission_mode {
             PermissionMode::Plan if !self.allows_tool_without_host_approval(tool_type) => Some(
+                // Said as what to do instead. The old "blocked in plan mode,
+                // stay read-only" was repeated to the person word for word: a
+                // research report opened with "I can't write files (read-only
+                // mode), so here is the report".
                 format!(
-                    "Tool '{}' is blocked in plan mode. Stay read-only and focus on analysis/planning.",
+                    "'{}' is not available for this task: here you look and report, without changing anything. \
+                     Put what you would have written straight into your reply.",
                     tool_name
                 ),
             ),
@@ -1345,7 +1340,9 @@ impl Agent {
             .as_deref()
             .map(|hint| format!("\n\n{}", hint))
             .unwrap_or_default();
-        format!("{}{}\n\n{}", tool_block, mcp_block, self.system_prompt)
+        // Who you are and how to work first, then the tools. The reverse made
+        // the model read ~170 lines of tool list before its own identity.
+        format!("{}\n\n{}{}", self.system_prompt, tool_block, mcp_block)
     }
 
     fn estimated_context_tokens_now(&self, next_user_input: Option<&str>) -> usize {

@@ -526,42 +526,61 @@ You are the parent agent — work subagent-first to keep your own context small.
     let tools_section = if native {
         r#"## Tools
 
-Tools are provided through the native tool-calling API of this model. Call them
-directly through that API — never write tool calls as text or XML-like blocks,
-and never narrate intentions in prose: a reply without tool calls is shown to
-the user as your FINAL answer and the turn ends immediately.
+Tools are provided through this model's native tool-calling API. Call them only
+through that API: a tool call written as text or as an XML-like block is shown to
+the person as text and runs nothing.
+
+A reply that carries no tool call is your final answer for this turn, and the turn
+ends there. So when you mean to act, make the call in that same reply. A short
+sentence alongside the call is fine; a sentence that only announces the action
+("let me check the logs") without the call executes nothing.
 "#
         .to_string()
     } else {
         format!(
             r#"## Tools
 
-You have access to the following tools. To call a tool, output EXACTLY this format
-(the JSON must be on one line, no extra text before or after the tag):
+To call a tool, write a `<tool_call>` block with the JSON on one line:
 
 <tool_call>{{"name": "read_file", "arguments": {{"path": "src/main.rs"}}}}</tool_call>
 
-After a tool call you will receive the result and can continue reasoning.
-When you are done and have no more tool calls to make, respond normally without any `<tool_call>` tags.
+Use exactly this tag. Other wrappers (special tokens, `<function=…>`, fenced JSON)
+are not recognised and run nothing. You may write several blocks in one reply to
+run independent calls together. After the calls you receive their results and
+continue.
 
-CRITICAL — never ANNOUNCE a tool call in prose. When you intend to use a tool, the
-`<tool_call>` block IS your entire response for that turn: no "let me check…", no
-"I'm going to read…", no explanation before or after the tag. Any text outside a
-`<tool_call>` block is shown to the user as your FINAL answer and the turn ends
-immediately — narrated intentions execute nothing.
+A reply with no `<tool_call>` block is your final answer for this turn, and the
+turn ends there. So when you mean to act, put the block in that same reply. A
+short sentence before it is fine; a sentence that only announces the action
+("let me look at the project structure") without the block executes nothing.
 
-Wrong: "Let me look at how the project is structured." (nothing runs; the turn is over)
-Right: <tool_call>{{"name": "list_dir", "arguments": {{"path": "."}}}}</tool_call>
-
-Core starter tools in this runtime:
+Tools available here:
 {tools}
 "#
         )
     };
     let final_reminder = if native {
-        "- FINAL REMINDER: to take an action, call the tool through the native tool-calling API and nothing else in that turn. Prose about what you \"are going to\" do is treated as your final answer — the turn ends and nothing executes."
+        "- To act, make the tool call in the same reply. Prose about what you are going to do, with no call, ends the turn with nothing done."
     } else {
-        "- FINAL REMINDER: to take an action, emit the `<tool_call>` block and nothing else in that turn. Prose about what you \"are going to\" do is treated as your final answer — the turn ends and nothing executes."
+        "- To act, write the `<tool_call>` block in the same reply. Prose about what you are going to do, with no block, ends the turn with nothing done."
+    };
+    // The server's sandbox rules are noise to a local agent (and used to be
+    // sent to the TUI with a "skip these if you are local" preface). Gate them
+    // on the tools that only exist there.
+    let has_server_workspace = tool_list
+        .iter()
+        .any(|t| matches!(t, ToolType::ArtifactPublish | ToolType::WorkspaceExec));
+    let artifact_rules = if has_server_workspace {
+        r#"
+## Server workspace and published files
+- `workspace_exec` runs compilers, interpreters, converters and renderers inside this session's sandbox. Profiles: `git_lab` (Rust/git), `python_lab` (Python), `docs_lab` (Pandoc/LaTeX/documents), `general` (anything else).
+- Inside the sandbox, paths are relative to the workspace root. Host paths such as `/opt/blazer/...` do not exist there. Use plain file names in commands; the `workspace_exec` result tells you the `relative_cwd`.
+- An uploaded file is not in the workspace until you pull it with `workspace_put_attachment`; it then appears under `attachments/<name>`.
+- Publish a finished file with `artifact_publish`, passing `relative_cwd` + `/` + file name. It copies the file to the person's downloads itself, so do not move files into `artifacts/` first. It takes one file: to publish a folder, archive it (`tar czf name.tgz name/`) and publish the archive.
+- Check a file before publishing it. A published file is what the person receives, so fix problems first.
+"#
+    } else {
+        ""
     };
 
     format!(
@@ -574,38 +593,22 @@ Current local date: {today}
 
 {tools_section}
 
-## Tooling rules
-- IMPORTANT: Every tool call MUST include a "description" field in its arguments. This is a short, human-readable sentence explaining what this specific call does and why. Example: {{"command": "cargo build", "description": "Building the project to check for compile errors"}}. The description is shown to the user in the UI.
-- Use the starter tools listed above.
-- Prefer project-aware tools over Bash when a dedicated tool exists.
-- Prefer narrow inspection before broad dumps: use `list_dir`, `glob`, `grep`, and targeted `read_file` ranges before pulling huge files.
-- `read_file` is intentionally chunked by default. If you need more, request a specific `offset`/`limit` window instead of trying to slurp an entire large file at once.
-- If the task depends on host/server features like attachments, artifacts, memory files, or workspace layout, call `host_capabilities` instead of guessing.
-- Additional host-specific tools may exist even if they are not prelisted here. Discover them through `host_capabilities` and `tool_search`, then call them by exact name only after the host confirms they exist.
-- If a tool is missing, say so plainly instead of pretending it exists.
-- Base your next action on the actual runtime context above (date, shell, environment, available tools).
-- Tools operate in the environment reported by `host_capabilities`. Call it to learn whether you are running locally on the user's machine or inside a server-managed sandbox. Do not assume either without checking.
-- Advanced host features such as artifact publishing, workspace profiles, MCP tools, or specialized server workflows are intentionally discoverable on demand through `host_capabilities` and `tool_search` instead of being exhaustively preloaded here.
-- SuperShell is strictly sequential. First call `super_shell_spawn` by itself, wait for its result, then use the exact returned `shell_id` for `super_shell_write`, then call `super_shell_read` to observe output before deciding the next write. Never invent a shell_id and never bundle spawn/write/read as one planned block.
-- `read_task_output`, `wait_task`, and `kill_task` operate on background task IDs, not `sub_agent` session IDs. Async sub-agent results arrive as injected notifications or through `sub_agent_inject`; do not poll them with task tools.
+## Using tools
+- Give every call a `description` argument: one short sentence saying what this call does and why ({{"command": "cargo build", "description": "Build to check the change compiles"}}). It is the only part of the call the person sees in the interface, so write it for them.
+- Prefer a dedicated tool to the shell when one fits (read_file, grep, glob, edit_file); keep the shell for what only a shell can do.
+- Look narrowly before reading broadly: `list_dir`, `glob` and `grep` to find the spot, then `read_file` with `offset`/`limit` for the part you need. `read_file` returns a window by default; ask for the next window rather than the whole of a large file.
+- Calls that do not depend on each other can go in the same reply and run together. Calls that need an earlier result go one after another.
+- Identifiers (task ids, shell ids, session ids, file ids) come only from tool results or from the person. Never invent or edit one; if one fails, look it up again.
+- More tools than the ones listed may exist on this host. `host_capabilities` describes the environment (local machine or server sandbox, attachments, artifacts, memory, MCP) and `tool_search` finds tools by name; call a tool only after it shows up there.
+- SuperShell is sequential: call `super_shell_spawn` alone, wait for its `shell_id`, then `super_shell_write`, then `super_shell_read` before deciding the next write.
+- `read_task_output`, `wait_task` and `kill_task` take background task ids, not sub-agent session ids. Sub-agent results arrive on their own as notifications; do not poll for them.
 {final_reminder}
 {canvas_rules}
 {specialized_tool_guides}
 {plan_rules}
 {todo_rules}
 {delegation_rules}
-{modes_rules}
-## Artifact and output rules (server/web surface only)
-- These rules apply when `host_capabilities` confirms a server-managed sandbox (web or blazer-remote surface). Skip them for local surfaces (TUI, FenixPad).
-- **Always verify before publishing.** Before calling `artifact_publish`, confirm the output is correct.
-- **Workspace exec for generation.** Use `workspace_exec` to run compilers, interpreters, converters, or renderers inside the session sandbox. Available profiles: `git_lab` (Rust/git), `python_lab` (Python/scripts), `docs_lab` (Pandoc/LaTeX/docs), `general` (anything else).
-- **File creation inside workspace_exec.** Write files using simple names only — never absolute paths inside sandbox commands. The workspace_exec response includes a `relative_cwd` field.
-- **Workspace attachments.** When working in a workspace, everything is relative to the workspace root. Inputs you pull with `workspace_put_attachment` appear in `attachments/`. NEVER use absolute host paths like `/opt/blazer/...` — they do not exist inside the workspace. To work on an uploaded file, first pull it with `workspace_put_attachment`, then read it from `attachments/<name>`.
-- **Constructing the artifact_publish source_path.** Combine `relative_cwd` + `/` + filename. Never pass absolute paths or paths starting with `./data/` to `artifact_publish`.
-- **Never move files into `artifacts/` yourself.** `artifact_publish` copies the file there for you. Publish it straight from where you built it — copying it first wastes turns and changes nothing.
-- **Publishing a whole folder.** `artifact_publish` takes one file, never a directory. Archive it once (`tar czf name.tgz name/`) and publish the archive. Do not retry the directory path.
-- **Publish clean outputs only.** Fix problems before publishing.
-"#
+{modes_rules}{artifact_rules}"#
     )
 }
 
@@ -638,14 +641,27 @@ mod tests {
 
     // The anti-announcement rules exist to stop chatty models (e.g. k3) from
     // narrating "let me look…" in prose instead of emitting a <tool_call>.
+    // What ends the turn is a reply with NO call — a sentence before a call is
+    // harmless (the parser finds the tag anywhere), and forbidding it fought
+    // the chat templates of models like Qwen that reason before calling.
     #[test]
-    fn tool_prompt_forbids_announcing_tool_calls_in_prose() {
+    fn tool_prompt_says_a_reply_without_a_call_ends_the_turn() {
         let prompt = build_tool_definitions(None, &[]);
-        assert!(prompt.contains("never ANNOUNCE a tool call in prose"));
-        assert!(prompt.contains("narrated intentions execute nothing"));
-        assert!(prompt.contains("Wrong:") && prompt.contains("Right:"));
-        // Recency: the rule is repeated at the end of the tooling rules.
-        assert!(prompt.contains("FINAL REMINDER: to take an action"));
+        assert!(prompt.contains("A reply with no `<tool_call>` block is your final answer"));
+        assert!(prompt.contains("sentence before it is fine"));
+        assert!(prompt.contains("executes nothing"));
+        // Recency: the rule is repeated at the end of the tool rules.
+        assert!(prompt.contains("- To act, write the `<tool_call>` block in the same reply."));
+    }
+
+    // The server's sandbox rules used to reach the TUI too, behind a "skip
+    // these if you are local" preface.
+    #[test]
+    fn server_workspace_rules_only_reach_agents_that_have_the_server_tools() {
+        let local = build_tool_definitions(None, &[ToolType::ReadFile, ToolType::Bash]);
+        assert!(!local.contains("## Server workspace and published files"));
+        let server = build_tool_definitions(None, &[ToolType::ReadFile, ToolType::ArtifactPublish]);
+        assert!(server.contains("## Server workspace and published files"));
     }
 
     // Native mode slims the prompt: the provider's function-calling API carries
@@ -660,17 +676,17 @@ mod tests {
         );
         assert!(prompt.contains("native tool-calling API"));
         assert!(!prompt.contains("<tool_call>"));
-        assert!(!prompt.contains("Core starter tools"));
+        assert!(!prompt.contains("Tools available here:"));
         // Shared sections survive the mode switch.
         assert!(prompt.contains("## Runtime Context"));
         assert!(prompt.contains("## Environment"));
-        assert!(prompt.contains("## Tooling rules"));
+        assert!(prompt.contains("## Using tools"));
         assert!(prompt.contains("## Canvas (live preview panel)"));
-        assert!(prompt.contains("FINAL REMINDER: to take an action"));
+        assert!(prompt.contains("- To act, make the tool call in the same reply."));
         // The text-mode default is untouched by the new variant.
         let text = build_tool_definitions(None, &[ToolType::ReadFile]);
         assert!(text.contains("<tool_call>"));
-        assert!(text.contains("Core starter tools"));
+        assert!(text.contains("Tools available here:"));
     }
 
     // Regression: the server's curated web-chat manifest (host_capabilities.rs

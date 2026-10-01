@@ -1,4 +1,4 @@
-use crate::{build_memory_prompt, environment_info};
+use crate::build_memory_prompt;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -133,18 +133,25 @@ pub fn build_system_prompt_with_options(
     workspace_root: Option<&Path>,
     include_memory_prompt: bool,
 ) -> String {
+    // Completion is not a conversation: the core's guidance on talking to a
+    // person would only compete with "return the raw continuation".
+    if profile.workload == PromptWorkload::Fim {
+        return FIM_WORKLOAD_PROMPT.trim().to_string();
+    }
+
+    // General to specific: who you are and how to work, then the kind of
+    // work, then the app and where it runs. The environment (OS, shell, date)
+    // is not repeated here; the tool block carries it.
     let mut sections = vec![render_template(BASE_PROMPT, &profile.assistant_name)];
 
-    sections.push(execution_prompt(profile.execution_mode).to_string());
+    sections.push(workload_prompt(profile.workload).to_string());
 
     let surface_prompt = surface_prompt(profile.surface).trim();
     if !surface_prompt.is_empty() {
         sections.push(surface_prompt.to_string());
     }
 
-    sections.push(workload_prompt(profile.workload).to_string());
-
-    sections.push(format!("Execution environment:\n{}", environment_info()));
+    sections.push(execution_prompt(profile.execution_mode).to_string());
 
     if include_memory_prompt {
         let memory_prompt = build_memory_prompt(workspace_root);
@@ -211,13 +218,54 @@ mod tests {
         }
         .build();
 
-        assert!(prompt.contains("You are Blazer"));
-        assert!(prompt.contains("Surface: terminal UI."));
-        assert!(prompt.contains("Workload: coding assistant."));
-        assert!(prompt.contains("Execution mode: direct client-to-provider mode."));
-        assert!(prompt.contains("Execution environment:"));
-        assert!(prompt.contains("OS:"));
-        assert!(prompt.contains("Be concise."));
+        assert!(prompt.starts_with("You are Blazer"), "identity comes first");
+        let at = |needle: &str| prompt.find(needle).unwrap_or_else(|| panic!("missing {needle}"));
+        // General to specific: core, then the kind of work, then the app,
+        // then where it runs, then the host's own additions.
+        assert!(at("## Working on code") < at("## Surface: terminal"));
+        assert!(at("## Surface: terminal") < at("## Where this runs: direct"));
+        assert!(at("## Where this runs: direct") < at("Be concise."));
+    }
+
+    #[test]
+    fn no_surface_tells_the_model_that_anything_goes() {
+        // base.md used to end with a "testing environment" note telling every
+        // model to "execute freely and assume any operations are allowed" —
+        // on every surface, YOLO included.
+        for surface in [ClientSurface::Web, ClientSurface::Tui, ClientSurface::BlazerRemote] {
+            for workload in [PromptWorkload::Chat, PromptWorkload::Coding, PromptWorkload::Autonomous] {
+                let prompt = PromptProfile {
+                    assistant_name: "Blazer".into(),
+                    surface,
+                    workload,
+                    execution_mode: PromptExecutionMode::Server,
+                    additional_instructions: None,
+                }
+                .build()
+                .to_lowercase();
+                assert!(!prompt.contains("assume any operations are allowed"));
+                assert!(!prompt.contains("execute freely"));
+                assert!(prompt.contains("acting with care"));
+            }
+        }
+    }
+
+    #[test]
+    fn chat_and_code_get_their_own_guidance() {
+        let build = |workload| {
+            PromptProfile {
+                assistant_name: "Blazer".into(),
+                surface: ClientSurface::Web,
+                workload,
+                execution_mode: PromptExecutionMode::Server,
+                additional_instructions: None,
+            }
+            .build()
+        };
+        let chat = build(PromptWorkload::Chat);
+        let code = build(PromptWorkload::Coding);
+        assert!(chat.contains("## Working in a chat") && !chat.contains("## Working on code"));
+        assert!(code.contains("## Working on code") && !code.contains("## Working in a chat"));
     }
 
     #[test]
@@ -233,5 +281,7 @@ mod tests {
 
         assert!(prompt.contains("Return only the raw code continuation."));
         assert!(prompt.contains("Do not add markdown"));
+        // Completion gets no conversational guidance to compete with that.
+        assert!(!prompt.contains("You are Blazer"), "{prompt}");
     }
 }

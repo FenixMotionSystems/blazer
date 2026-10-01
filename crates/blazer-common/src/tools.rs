@@ -655,7 +655,7 @@ impl ToolType {
             Self::ProposePlan => "Put the research plan you just wrote in front of the user for approval, and wait for their verdict",
             Self::MemoryIndex => "Build a JSON index of memory files with section headers and line ranges for a scope",
             Self::MemoryRead => "Read a memory file, optionally scoped to a specific section by header text",
-            Self::MemorySave => "Write or update a markdown file in a memory scope (workspace / platform / global)",
+            Self::MemorySave => "Write or update a markdown file in a memory scope. Choose the scope by who the fact is for: user (this person, every project), project (this repository, committed), local (this project on this machine, not committed), workspace (this project on this host), platform (this Blazer install), global (every surface and project). Save durable facts, decisions and preferences — not transient state or anything re-derivable from the code. Run memory_index first and update an existing file rather than writing a near-duplicate",
             Self::SkillIndex => "Build an index of available skills in a given scope",
             Self::SkillRead => "Read the full contents of a skill by name",
             Self::SkillWrite => "Write or overwrite a skill procedural markdown file",

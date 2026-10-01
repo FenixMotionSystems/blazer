@@ -721,16 +721,20 @@ impl AgentBuilder {
             .map(|definition| definition.permission_mode.clone())
             .unwrap_or_else(|| config.permission_mode.clone());
         let mode_block = Agent::permission_mode_system_prompt(&permission_mode);
+        // General to specific: who you are and how to work, then the role this
+        // agent plays, then what it may do. The tool block goes after all of it
+        // (below). It used to be the reverse — the model met ~170 lines of tools
+        // before learning who it was.
         let system_prompt = match &agent_definition {
             Some(definition) if !definition.system_prompt.trim().is_empty() => {
                 format!(
-                    "{}\n\n{}\n\n{}",
+                    "{}\n\n## Your role\n{}\n\n{}",
+                    system_prompt.trim(),
                     definition.system_prompt.trim(),
-                    mode_block,
-                    system_prompt
+                    mode_block
                 )
             }
-            _ => format!("{}\n\n{}", mode_block, system_prompt),
+            _ => format!("{}\n\n{}", system_prompt.trim(), mode_block),
         };
 
         // Inject profile listing into coordinator system prompt (not for sub-agents)
@@ -909,8 +913,8 @@ impl AgentBuilder {
 
         let full_system_prompt = format!(
             "{}\n\n{}",
-            build_tool_definitions_for_mode(tool_runtime_hint.as_deref(), &prompt_tools, tool_mode),
-            system_prompt
+            system_prompt,
+            build_tool_definitions_for_mode(tool_runtime_hint.as_deref(), &prompt_tools, tool_mode)
         );
         // Runtime context rides the tail of the turn, never the prompt: it is
         // re-derived per build and never persisted, so it cannot drift and it
