@@ -1243,11 +1243,20 @@ impl App {
         match next {
             QueuedCommand::SlashCommand(cmd) => self.handle_command_async(&cmd).await,
             QueuedCommand::UserMessage(message) => {
-                if let Some(s) = self.active_session_mut() {
-                    s.input = message;
+                // Like `UserTurn` below: send the queued text and give back
+                // whatever the person was composing. Rejecting a tool with a
+                // reason queues one of these, and the half-written message
+                // used to be overwritten by it and lost (2026-10-02).
+                let composing = self.active_session_mut().map(|s| {
+                    let input = std::mem::replace(&mut s.input, message);
                     s.input_cursor = s.input.len();
-                }
+                    input
+                });
                 self.handle_submit().await;
+                if let (Some(input), Some(s)) = (composing, self.active_session_mut()) {
+                    s.input_cursor = input.len();
+                    s.input = input;
+                }
             }
             QueuedCommand::UserTurn { text, images } => {
                 // Submit the queued turn with ITS images, and give back
@@ -1347,6 +1356,27 @@ mod tool_rejection_queue_drain_tests {
             "the queued message never reached handle_submit (pushed as a chat turn) \
              — the agent would stay parked exactly as the user reported"
         );
+    }
+
+    // Live 2026-10-02: rejecting a tool with a reason wiped the message the
+    // person was halfway through writing.
+    #[tokio::test]
+    async fn a_queued_message_leaves_the_draft_being_written_alone() {
+        let mut app = App::default();
+        app.status = crate::tui::AppStatus::Ready;
+        if let Some(s) = app.active_session_mut() {
+            s.input = "estaba escribiendo esto".into();
+            s.input_cursor = s.input.len();
+        }
+        app.command_queue.push(
+            QueuedCommand::UserMessage("No uses esa herramienta. motivo".into()),
+            CommandPriority::High,
+        );
+        app.process_next_queued_command().await;
+        let s = app.active_session().unwrap();
+        assert!(s.messages.iter().any(|m| m.content.contains("motivo")), "the reason was sent");
+        assert_eq!(s.input, "estaba escribiendo esto", "the draft is back");
+        assert_eq!(s.input_cursor, s.input.len());
     }
 }
 

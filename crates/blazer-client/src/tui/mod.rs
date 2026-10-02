@@ -399,6 +399,13 @@ pub struct App {
 
     // Exit confirmation: set on first Ctrl+C, exit on second within 2 s
     exit_prompt_until: Option<Instant>,
+    /// When the current approval / ask_user prompt appeared (None: none).
+    prompt_shown_at: Option<Instant>,
+    /// When the previous key was pressed, to tell typing from a decision.
+    last_key_at: Option<Instant>,
+    /// Whether the key being handled may act on a pending prompt — see
+    /// `prompt_takes_key`.
+    prompt_armed: bool,
 
     // Shared command queue for deferred user messages and slash commands.
     command_queue: CommandQueue,
@@ -637,6 +644,9 @@ impl Default for App {
             file_index_root: None,
             server_ws_tx: None,
             exit_prompt_until: None,
+            prompt_shown_at: None,
+            last_key_at: None,
+            prompt_armed: false,
             command_queue: CommandQueue::new(),
             last_response_tokens_used: 0,
             last_input_tokens: 0,

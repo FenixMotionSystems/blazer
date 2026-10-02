@@ -29,6 +29,44 @@ fn is_modifier_only(key: &KeyEvent) -> bool {
     matches!(key.code, KeyCode::Modifier(_))
 }
 
+/// The pause that tells a decision from typing.
+const PROMPT_QUIET: Duration = Duration::from_millis(500);
+
+/// Whether a key may act on a pending approval or ask_user prompt.
+///
+/// The prompt can pop up while the person is typing a message, and their
+/// next keys then landed on it: Enter approved (the default option), "1"/"2"
+/// approved, a letter went into a free-form answer (2026-10-02). A key counts
+/// only once the prompt has been on screen for half a second AND the person
+/// paused half a second before it. Until then their keys keep going to the
+/// message they were writing.
+fn prompt_takes_key(now: Instant, shown_at: Option<Instant>, previous_key: Option<Instant>) -> bool {
+    let Some(shown_at) = shown_at else { return false };
+    now.saturating_duration_since(shown_at) >= PROMPT_QUIET
+        && previous_key.is_none_or(|p| now.saturating_duration_since(p) >= PROMPT_QUIET)
+}
+
+#[cfg(test)]
+mod prompt_guard_tests {
+    use super::*;
+
+    #[test]
+    fn a_key_counts_only_after_the_prompt_settles_and_the_typing_stops() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        // No prompt: nothing to arm.
+        assert!(!prompt_takes_key(ms(900), None, None));
+        // Prompt appears at 0 while typing (last key at 950): keys at 1000
+        // are typing, not a decision.
+        assert!(!prompt_takes_key(ms(1000), Some(ms(0)), Some(ms(950))));
+        // Prompt just appeared: even after a long pause, wait half a second.
+        assert!(!prompt_takes_key(ms(200), Some(ms(0)), None));
+        // Settled and a real pause before the key: it counts.
+        assert!(prompt_takes_key(ms(1600), Some(ms(0)), Some(ms(1000))));
+        assert!(prompt_takes_key(ms(600), Some(ms(0)), None));
+    }
+}
+
 /// Whether a key held down keeps acting. With the kitty keyboard protocol
 /// (REPORT_EVENT_TYPES) a held key arrives as `Repeat`, and only ↑/↓ were let
 /// through: holding Backspace, Delete, ←/→ or a letter did nothing after the
@@ -361,6 +399,17 @@ where
             for (session_id, msg) in tagged {
                 app.handle_session_agent_message(&session_id, msg);
             }
+        }
+
+        // When an approval or ask_user prompt appears (and clears), for
+        // `prompt_takes_key`.
+        let prompt_pending = app
+            .active_session()
+            .is_some_and(|s| !s.pending_approvals.is_empty() || s.pending_user_question.is_some());
+        match (prompt_pending, app.prompt_shown_at) {
+            (true, None) => app.prompt_shown_at = Some(Instant::now()),
+            (false, Some(_)) => app.prompt_shown_at = None,
+            _ => {}
         }
 
         // Process approval option clicked via mouse
@@ -823,6 +872,12 @@ where
                                 state = ?key.state,
                                 "key pressed"
                             );
+                            {
+                                let now = Instant::now();
+                                app.prompt_armed =
+                                    prompt_takes_key(now, app.prompt_shown_at, app.last_key_at);
+                                app.last_key_at = Some(now);
+                            }
                             let is_copy_shortcut = is_ctrl_c_key(&key);
                             if !is_copy_shortcut && app.selection_anchor.is_some() {
                                 app.clear_selection();
@@ -1299,6 +1354,15 @@ where
                                             app.command_menu_selected = None;
                                         } else if let Some(selected) = app.mode_menu_selected {
                                             app.apply_mode_selection(selected);
+                                        } else if !app.prompt_armed
+                                            && app.active_session().is_some_and(|s| {
+                                                s.pending_user_question.is_some()
+                                                    || !s.pending_approvals.is_empty()
+                                            })
+                                        {
+                                            // A prompt just appeared, or the person is mid-typing:
+                                            // this Enter was meant for their message, not a
+                                            // decision. It approves nothing and sends nothing.
                                         } else if app
                                             .active_session()
                                             .map_or(false, |s| s.pending_user_question.is_some())
@@ -1531,6 +1595,20 @@ where
                                             if let Some(ref mut di) = app.deny_input {
                                                 di.insert(app.deny_input_cursor, c);
                                                 app.deny_input_cursor += c.len_utf8();
+                                            }
+                                            continue;
+                                        }
+                                        // Mid-typing when a prompt appears: the character
+                                        // belongs to the message being written, not to the
+                                        // prompt (no option jump, no free-form answer, no
+                                        // 1/2/3 approval).
+                                        let prompt_waiting = app.active_session().is_some_and(|s| {
+                                            s.pending_user_question.is_some() || !s.pending_approvals.is_empty()
+                                        });
+                                        if prompt_waiting && !app.prompt_armed && app.deny_input.is_none() {
+                                            if let Some(s) = app.active_session_mut() {
+                                                s.input.insert(s.input_cursor, c);
+                                                s.input_cursor += c.len_utf8();
                                             }
                                             continue;
                                         }
