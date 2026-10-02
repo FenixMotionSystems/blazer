@@ -37,4 +37,4 @@ Use this guide before any `browser_*` call.
 - If no browser is open, call `browser_open`; do not retry dependent tools.
 - If an element is not found, inspect with `browser_snapshot` or wait for it with `browser_wait_for`.
 - If navigation or async UI is uncertain, wait and verify instead of issuing more clicks.
-- Do not automate captchas, login approval, payment confirmation, or destructive account actions without explicit user confirmation.
+- Never solve a captcha or answer a login or payment challenge for the person; hand it to them. Which actions need their yes first is set out in "Acting on the person's behalf" above.

@@ -25,15 +25,29 @@ static KNOWLEDGE_AVAILABLE: std::sync::atomic::AtomicBool =
 /// True once a knowledge backend has been injected. Used by prompt assembly to
 /// decide whether the knowledge tools are worth offering.
 pub fn is_knowledge_search_available() -> bool {
+    #[cfg(test)]
+    if let Some(forced) = KNOWLEDGE_AVAILABLE_IN_THIS_TEST.with(|cell| cell.get()) {
+        return forced;
+    }
     KNOWLEDGE_AVAILABLE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Force the flag, returning the previous value so a test can restore it.
-/// Only tests need this: production sets it once, on injection, and never
-/// clears it.
+// Per test thread. The flag used to be forced process-wide, so a test that
+// switched it off raced every other test reading it, and a test that needed
+// it on only passed if some unrelated test had injected a backend first.
+#[cfg(test)]
+thread_local! {
+    static KNOWLEDGE_AVAILABLE_IN_THIS_TEST: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Force the flag for the calling test only, returning what it read before.
+/// Production sets the real flag once, on injection, and never clears it.
 #[cfg(test)]
 pub(crate) fn set_knowledge_available_for_test(value: bool) -> bool {
-    KNOWLEDGE_AVAILABLE.swap(value, std::sync::atomic::Ordering::Relaxed)
+    let previous = is_knowledge_search_available();
+    KNOWLEDGE_AVAILABLE_IN_THIS_TEST.with(|cell| cell.set(Some(value)));
+    previous
 }
 
 /// Server-side semantic knowledge retrieval (RAG). Implemented by blazer-server

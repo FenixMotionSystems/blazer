@@ -22,7 +22,7 @@ Use this guide before any `screenshot`, `mouse_move`, `mouse_click`, `key_press`
 - Prefer `type_text` only when the correct field is already focused.
 - Use `mouse_click` directly when the target coordinate is known; it moves before clicking.
 - Avoid `mouse_move` unless hover state matters.
-- For sensitive fields, destructive actions, payments, account changes, or sending messages, ask for confirmation first.
+- On the person's own screen every click is real. Sensitive fields, deletions, payments, account changes and sending anything follow "Acting on the person's behalf" above: some need their yes first, some they must do themselves.
 
 ## Backend Expectations
 
