@@ -1,0 +1,611 @@
+//! `/status` — the session's portrait: who am I, how much context is left,
+//! until when it compacts, what the windows and the cache say.
+//!
+//! Spec: design-notes/diseno/2026-09-28-rediseno-compactacion.md,
+//! §"El modal de /status". The modal presents what the header and
+//! `context_metrics` already measure; it measures nothing of its own.
+
+use super::modals::hints;
+use super::modals::{centered_rect, shrink_to_content, AppModal};
+use super::theme::Theme;
+use super::App;
+use crate::tui::text_utils::compact_token_count;
+use ratatui::{
+    style::{Modifier, Style},
+    text::{Line, Span},
+    widgets::{Clear, Paragraph, Wrap},
+    Frame,
+};
+
+/// One immutable snapshot of everything `/status` shows. Built when the
+/// modal opens: the picture answers "what is true right now", not "what
+/// changed while you read".
+#[derive(Clone, Debug, PartialEq)]
+pub struct StatusReport {
+    // Identity
+    pub provider: String,
+    pub model: String,
+    pub mode: String,
+    pub workspace: String,
+    pub session_id: String,
+    // Context
+    pub used: u64,
+    pub max: u64,
+    pub pct: usize,
+    /// true = the provider's own count; false = estimated before the first
+    /// response. Rendered as the row's provenance, never blended silently.
+    pub real: bool,
+    pub in_tokens: u64,
+    pub out_tokens: u64,
+    // Category breakdown (always estimated — the API only reports the total)
+    pub system_tokens: u64,
+    pub tool_tokens: u64,
+    pub conversation_tokens: u64,
+    // Compaction
+    /// Exactly what the core last reported (`compaction_trigger_tokens`),
+    /// never recomputed here — same rule the header used to follow.
+    pub trigger_tokens: Option<u64>,
+    pub free_tokens: u64,
+    // Subscription windows (already formatted — the SAME formatter /usage
+    // uses, so both surfaces can never disagree about a figure)
+    pub windows: Vec<String>,
+    // Cache of this sitting; `None` = unknown, `*_complete` = every counted
+    // turn reported its split (the field docs on App explain why a partial
+    // total is dropped to None instead of billed as exact).
+    pub cache_read: Option<u64>,
+    pub cache_read_complete: bool,
+    pub cache_write: Option<u64>,
+    pub cache_write_complete: bool,
+}
+
+#[derive(Clone)]
+pub struct StatusModal {
+    pub report: StatusReport,
+}
+
+impl App {
+    pub(super) fn open_status_modal(&mut self) {
+        let report = self.build_status_report();
+        self.modal = Some(AppModal::Status(StatusModal { report }));
+        self.modal_scroll = 0;
+    }
+
+    /// The body of `/status`. Mirrors `usage_report`'s snapshot discipline:
+    /// name THIS process's provider/model, not whatever a sibling TUI wrote
+    /// to `client.toml`.
+    pub(super) fn build_status_report(&self) -> StatusReport {
+        let provider = self
+            .current_client_direct_provider_id_snapshot()
+            .unwrap_or_else(|| self.resolved_connection_mode_snapshot());
+        let model = self
+            .connection_snapshot
+            .model_name
+            .clone()
+            .or_else(|| self.connection_snapshot.model.clone())
+            .map(|model| model.trim().to_string())
+            .filter(|model| !model.is_empty())
+            .unwrap_or_else(|| "—".to_string());
+        let max = self.resolved_max_context_tokens();
+        let (input, output, response_used) = self.displayed_token_counts();
+
+        let entries = self.session_entries_for_current_context();
+        let system_prompt = self.current_system_prompt_for_metrics();
+        let metrics = blazer_core::compute_context_window_metrics(
+            &entries,
+            max,
+            None,
+            system_prompt.as_deref(),
+            blazer_core::DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
+            Some(response_used),
+        );
+
+        let real = input > 0;
+        let used = if real {
+            input
+        } else {
+            metrics.estimated_context_tokens as u64
+        };
+        let pct = if real {
+            pct_of(input, max as u64)
+        } else {
+            metrics.percent_of_max.min(999)
+        };
+        let system = metrics.estimated_system_prompt_tokens as u64;
+        let tools = metrics.estimated_tool_tokens as u64;
+        let conversation = used.saturating_sub(system + tools);
+
+        let now = chrono::Utc::now().timestamp();
+        let mut window_refs: Vec<&blazer_common::usage::UsageWindow> =
+            self.usage_windows.iter().collect();
+        window_refs.sort_by_key(|window| window.window_minutes);
+        let windows = window_refs
+            .into_iter()
+            .map(|window| super::app_usage::format_window(window, now))
+            .collect();
+
+        StatusReport {
+            provider,
+            model,
+            mode: self.resolved_connection_mode_snapshot(),
+            workspace: super::effective_workspace_dir().display().to_string(),
+            session_id: self
+                .active_session_id
+                .as_deref()
+                .map(|id| id.chars().take(8).collect())
+                .unwrap_or_else(|| "—".to_string()),
+            used,
+            max: max as u64,
+            pct,
+            real,
+            in_tokens: input,
+            out_tokens: output,
+            system_tokens: system,
+            tool_tokens: tools,
+            conversation_tokens: conversation,
+            trigger_tokens: self.compaction_trigger_tokens.map(|t| t as u64),
+            free_tokens: (max as u64).saturating_sub(used),
+            windows,
+            cache_read: self.spent_tokens.cached_input,
+            cache_read_complete: self.spent_cache_read_complete,
+            cache_write: self.spent_tokens.cache_write_input,
+            cache_write_complete: self.spent_cache_write_complete,
+        }
+    }
+}
+
+/// A cache figure the provider never gave is "desconocida" — but the reason
+/// differs, and the difference is the whole point of the completeness flags.
+fn cache_word(value: Option<u64>, complete: bool) -> String {
+    match value {
+        Some(v) => format!("{} tok", compact_token_count(v)),
+        None if complete => "desconocida — nadie la ha reportado aún".to_string(),
+        None => "desconocida — algún turno no la reportó".to_string(),
+    }
+}
+
+/// `73500 / 200000` → `37`. Same denominator as the header: percent of the
+/// FULL max, never of the compaction threshold (live finding 2026-07-06).
+pub(super) fn pct_of(value: u64, max: u64) -> usize {
+    if max == 0 {
+        return 0;
+    }
+    (((value as f64 / max as f64) * 100.0).round() as usize).min(999)
+}
+
+/// Floor each segment, then hand the leftover cells one at a time to the
+/// largest fractions. Sum of the result is always exactly `width`.
+fn bar_cells(values: &[u64], width: usize) -> Vec<usize> {
+    let total: u128 = values.iter().map(|v| *v as u128).sum::<u128>().max(1);
+    let mut cells = Vec::with_capacity(values.len());
+    let mut fracs = Vec::with_capacity(values.len());
+    let mut used = 0usize;
+    for v in values {
+        let exact = *v as u128 * width as u128;
+        let floor = (exact / total) as usize;
+        cells.push(floor);
+        used += floor;
+        fracs.push(exact % total);
+    }
+    let mut order: Vec<usize> = (0..values.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(fracs[i]));
+    let mut left = width.saturating_sub(used);
+    let mut k = 0usize;
+    while left > 0 && !order.is_empty() {
+        cells[order[k % order.len()]] += 1;
+        left -= 1;
+        k += 1;
+    }
+    cells
+}
+
+fn bar_line(report: &StatusReport, inner_width: u16, theme: &Theme) -> Line<'static> {
+    let values = [
+        report.system_tokens,
+        report.tool_tokens,
+        report.conversation_tokens,
+        report.free_tokens,
+    ];
+    let colors = [theme.primary, theme.accent, theme.success, theme.bg_darker];
+    Line::from(
+        bar_cells(&values, inner_width as usize)
+            .into_iter()
+            .zip(colors)
+            .map(|(n, color)| Span::styled(" ".repeat(n), Style::default().bg(color)))
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn build_status_lines(
+    report: &StatusReport,
+    inner_width: u16,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let dim = Style::default().fg(theme.fg_dim);
+    let key = |s: &str| Span::styled(format!("{s:<11}"), dim);
+    let mut lines = Vec::new();
+
+    // Identity
+    lines.push(Line::from(vec![
+        key("Modelo"),
+        Span::styled(
+            report.model.clone(),
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
+    ]));
+    lines.push(Line::from(vec![
+        key("Proveedor"),
+        Span::raw(report.provider.clone()),
+    ]));
+    lines.push(Line::from(vec![key("Modo"), Span::raw(report.mode.clone())]));
+    lines.push(Line::from(vec![
+        key("Carpeta"),
+        Span::raw(report.workspace.clone()),
+    ]));
+    lines.push(Line::from(vec![
+        key("Sesión"),
+        Span::raw(report.session_id.clone()),
+    ]));
+    lines.push(Line::default());
+
+    // Context: the API's own count when there is one, an estimate labeled
+    // as such when there is not. The two are never blended silently.
+    let origen = if report.real {
+        "real (API)"
+    } else {
+        "estimada"
+    };
+    lines.push(Line::from(vec![
+        key("Contexto"),
+        Span::raw(format!(
+            "{} / {} ({}%) · medida {}",
+            compact_token_count(report.used),
+            compact_token_count(report.max),
+            report.pct,
+            origen
+        )),
+    ]));
+    lines.push(bar_line(report, inner_width, theme));
+    for (label, tokens) in [
+        ("sistema (est.)", report.system_tokens),
+        ("herramientas (est.)", report.tool_tokens),
+        ("conversación", report.conversation_tokens),
+        ("libre", report.free_tokens),
+    ] {
+        lines.push(Line::from(vec![
+            Span::raw(format!("  {label:<16}")),
+            Span::raw(format!("{:>10}", compact_token_count(tokens))),
+            Span::raw(format!("  {:>3}%", pct_of(tokens, report.max))),
+        ]));
+    }
+    if let Some(trigger) = report.trigger_tokens {
+        lines.push(Line::from(vec![
+            Span::styled(
+                "  hasta la compactación: ",
+                Style::default().fg(theme.warning),
+            ),
+            Span::raw(format!(
+                "{} (compacta a {})",
+                compact_token_count(trigger.saturating_sub(report.used)),
+                compact_token_count(trigger)
+            )),
+        ]));
+    }
+    lines.push(Line::default());
+
+    // Subscription windows: the same formatted lines /usage prints, so the
+    // two surfaces can never disagree about a figure.
+    if report.windows.is_empty() {
+        lines.push(Line::from(vec![
+            key("Ventanas"),
+            Span::styled("este proveedor no publica consumo", dim),
+        ]));
+    } else {
+        lines.push(Line::from(vec![key("Ventanas")]));
+        for window in &report.windows {
+            lines.push(Line::from(format!("  {window}")));
+        }
+    }
+    lines.push(Line::default());
+
+    // Cache of this sitting — where the PrimaLabs overcharge showed up
+    // (diseno/2026-09-27-control-de-gasto.md): if a turn lost the split,
+    // the total says so instead of billing guesses as exact.
+    lines.push(Line::from(vec![
+        key("Caché"),
+        Span::raw(format!(
+            "lectura {}",
+            cache_word(report.cache_read, report.cache_read_complete)
+        )),
+    ]));
+    lines.push(Line::from(vec![Span::raw(format!(
+        "{:<11}escritura {}",
+        "",
+        cache_word(report.cache_write, report.cache_write_complete)
+    ))]));
+    lines
+}
+
+pub fn render_status_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
+    let modal = match app.modal.as_ref() {
+        Some(AppModal::Status(m)) => m.clone(),
+        _ => return,
+    };
+    let outer = centered_rect(80, 85, f.area());
+    let inner_width = outer.width.saturating_sub(2); // the two borders
+    let lines = build_status_lines(&modal.report, inner_width, theme);
+    let area = shrink_to_content(outer, lines.len() as u16);
+    app.modal_rendered_area = Some(area);
+    f.render_widget(Clear, area);
+    let block = hints::picker_block(
+        "/status — detalle de la sesión",
+        &[("Esc", "cerrar")],
+        area.width,
+        theme,
+    );
+    let paragraph = Paragraph::new(lines)
+        .block(block)
+        .wrap(Wrap { trim: false });
+    f.render_widget(paragraph, area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blazer_common::usage::UsageWindow;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    fn render_status(app: &mut App, w: u16, h: u16) -> (String, ratatui::layout::Rect) {
+        let theme = Theme::default();
+        let backend = TestBackend::new(w, h);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| render_status_modal(f, app, &theme))
+            .unwrap();
+        let area = app.modal_rendered_area.expect("modal area recorded");
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        (screen, area)
+    }
+
+    #[test]
+    fn the_status_command_opens_the_modal() {
+        let mut app = App::default();
+        app.handle_command("/status");
+        assert!(
+            matches!(app.modal, Some(AppModal::Status(_))),
+            "/status must open the status modal"
+        );
+    }
+
+    #[test]
+    fn the_st_alias_opens_it_too() {
+        let mut app = App::default();
+        app.handle_command("/st");
+        assert!(matches!(app.modal, Some(AppModal::Status(_))));
+    }
+
+    #[test]
+    fn the_modal_draws_a_frame_with_its_legend() {
+        let mut app = App::default();
+        app.open_status_modal();
+        let (screen, area) = render_status(&mut app, 100, 30);
+        assert!(screen.contains("/status"), "title missing: {screen:?}");
+        assert!(screen.contains("Esc"), "legend missing: {screen:?}");
+        assert!(area.height >= 3, "a modal must keep a frame");
+    }
+
+    #[test]
+    fn the_report_tells_the_real_story_when_the_api_reported_one() {
+        let mut app = App::default();
+        app.connection_snapshot.model = Some("mimo-v2.6-pro".into());
+        app.last_input_tokens = 100_000;
+        app.last_output_tokens = 2_000;
+        app.compaction_trigger_tokens = Some(184_000);
+
+        let r = app.build_status_report();
+
+        assert!(r.real, "a nonzero input count is a real API figure");
+        assert_eq!(r.used, 100_000);
+        assert_eq!(r.in_tokens, 100_000);
+        assert_eq!(r.out_tokens, 2_000);
+        assert_eq!(r.max, app.resolved_max_context_tokens() as u64);
+        assert_eq!(r.trigger_tokens, Some(184_000));
+        assert_eq!(r.model, "mimo-v2.6-pro");
+        assert_eq!(r.free_tokens, r.max.saturating_sub(r.used));
+        assert!(!r.workspace.is_empty());
+        assert!(!r.mode.is_empty());
+    }
+
+    #[test]
+    fn the_report_estimates_before_the_first_response() {
+        let app = App::default();
+
+        let r = app.build_status_report();
+
+        assert!(!r.real, "no API figure yet — the number is an estimate");
+        assert_eq!(
+            r.used,
+            r.system_tokens + r.tool_tokens + r.conversation_tokens,
+            "the estimate must be the sum of its own parts"
+        );
+        assert!(r.conversation_tokens <= r.used);
+        assert!(
+            r.trigger_tokens.is_none(),
+            "nothing reported, nothing promised"
+        );
+        assert_eq!(r.free_tokens, r.max.saturating_sub(r.used));
+    }
+
+    #[test]
+    fn opening_the_modal_snapshots_the_report() {
+        let mut app = App::default();
+        app.last_input_tokens = 50_000;
+        app.open_status_modal();
+        match &app.modal {
+            Some(AppModal::Status(m)) => {
+                assert_eq!(m.report.used, 50_000);
+                assert!(m.report.real);
+            }
+            _ => panic!("expected the status modal"),
+        }
+    }
+
+    #[test]
+    fn the_stacked_bar_cells_add_up_to_the_width() {
+        // Floor-then-distribute: the bar may never grow a cell past the
+        // frame nor leave one blank, whatever the proportions — and every
+        // segment stays within one cell of its exact share (the leftover
+        // can hand each segment at most one extra cell).
+        for values in [
+            [1_000u64, 2_000, 3_000, 94_000],
+            [0, 0, 0, 100],
+            [100, 0, 0, 0],
+            [100, 0, 0, 99_900],
+            [50_000, 50_000, 0, 0],
+        ] {
+            let width = 40usize;
+            let cells = bar_cells(&values, width);
+            assert_eq!(cells.iter().sum::<usize>(), width, "values: {values:?}");
+            let total: u128 = values.iter().map(|v| *v as u128).sum::<u128>().max(1);
+            for (v, cells) in values.iter().zip(&cells) {
+                let exact = *v as u128 * width as u128;
+                let floor = (exact / total) as usize;
+                assert!(
+                    *cells == floor || *cells == floor + 1,
+                    "{v} of {values:?} got {cells}, exact share is {floor} (+1 max)"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_modal_tells_the_whole_story_on_screen() {
+        let mut app = App::default();
+        app.connection_snapshot.model = Some("mimo-v2.6-pro".into());
+        app.last_input_tokens = 100_000;
+        app.last_output_tokens = 2_000;
+        app.compaction_trigger_tokens = Some(184_000);
+        app.open_status_modal();
+
+        let (screen, _area) = render_status(&mut app, 120, 40);
+
+        assert!(screen.contains("mimo-v2.6-pro"), "model: {screen:?}");
+        assert!(screen.contains("Contexto"), "context row: {screen:?}");
+        assert!(screen.contains("sistema"), "breakdown row: {screen:?}");
+        assert!(screen.contains("herramientas"), "breakdown row: {screen:?}");
+        assert!(screen.contains("conversación"), "breakdown row: {screen:?}");
+        assert!(screen.contains("libre"), "breakdown row: {screen:?}");
+        assert!(
+            screen.contains("compacta a 184.0k") || screen.contains("compacta a 184k"),
+            "the core's trigger figure verbatim: {screen:?}"
+        );
+        assert!(
+            screen.contains("hasta la compactación"),
+            "distance line: {screen:?}"
+        );
+        assert!(
+            screen.contains("medida real"),
+            "a real API figure must say so: {screen:?}"
+        );
+        assert!(screen.contains("Esc"), "legend: {screen:?}");
+    }
+
+    #[test]
+    fn an_unmeasured_session_says_estimado_not_zero() {
+        let mut app = App::default();
+        app.open_status_modal();
+
+        let (screen, _area) = render_status(&mut app, 120, 40);
+
+        assert!(screen.contains("medida estimada"), "provenance: {screen:?}");
+        assert!(
+            !screen.contains("compacta a"),
+            "no trigger figure before the core reports one: {screen:?}"
+        );
+    }
+
+    #[test]
+    fn the_report_carries_the_windows_and_the_cache_state() {
+        let mut app = App::default();
+        app.usage_windows.push(UsageWindow {
+            label: "5 h".into(),
+            used_percent: 40.0,
+            window_minutes: 300,
+            resets_at_unix: None,
+        });
+        app.spent_tokens.cached_input = Some(12_345);
+        app.spent_tokens.cache_write_input = None;
+        app.spent_cache_read_complete = true;
+        app.spent_cache_write_complete = false;
+
+        let r = app.build_status_report();
+
+        assert_eq!(r.windows.len(), 1);
+        assert!(
+            r.windows[0].contains("queda") && r.windows[0].contains("5 h"),
+            "window line: {:?}",
+            r.windows[0]
+        );
+        assert_eq!(r.cache_read, Some(12_345));
+        assert_eq!(r.cache_write, None);
+        assert!(r.cache_read_complete);
+        assert!(!r.cache_write_complete);
+    }
+
+    #[test]
+    fn the_cache_words_distinguish_yet_unsaid_from_lost_along_the_way() {
+        assert_eq!(cache_word(Some(88_000), true), "88.0k tok");
+        // Nobody has reported a split yet (the fresh-session state).
+        assert!(
+            cache_word(None, true).contains("nadie la ha reportado"),
+            "{}",
+            cache_word(None, true)
+        );
+        // One turn stayed silent, poisoning the total: say so.
+        assert!(
+            cache_word(None, false).contains("algún turno no la reportó"),
+            "{}",
+            cache_word(None, false)
+        );
+    }
+
+    #[test]
+    fn the_modal_shows_windows_and_cache_on_screen() {
+        let mut app = App::default();
+        app.usage_windows.push(UsageWindow {
+            label: "5 h".into(),
+            used_percent: 40.0,
+            window_minutes: 300,
+            resets_at_unix: None,
+        });
+        app.spent_tokens.cached_input = Some(50_000);
+        app.spent_cache_read_complete = true;
+        app.open_status_modal();
+
+        let (screen, _area) = render_status(&mut app, 120, 40);
+
+        assert!(screen.contains("Ventanas"), "windows section: {screen:?}");
+        assert!(screen.contains("queda"), "window line: {screen:?}");
+        assert!(screen.contains("Caché"), "cache section: {screen:?}");
+        assert!(screen.contains("lectura"), "cache read row: {screen:?}");
+    }
+
+    #[test]
+    fn a_provider_that_says_nothing_gets_no_empty_section() {
+        let mut app = App::default();
+        app.usage_windows.clear();
+        app.open_status_modal();
+
+        let (screen, _area) = render_status(&mut app, 120, 40);
+
+        assert!(
+            screen.contains("no publica consumo"),
+            "no windows must say why, not show a blank: {screen:?}"
+        );
+    }
+}

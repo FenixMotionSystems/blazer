@@ -81,6 +81,10 @@ pub(super) fn slash_command_is_ui_only(command: &str) -> bool {
             // stops being useful.
             | "/usage"
             | "/uso"
+            // The session portrait: a read-only modal over counters already
+            // in memory, same class as /usage.
+            | "/status"
+            | "/st"
             // Repaint-only: theme and language touch rendering, never the turn.
             | "/theme"
             | "/th"
@@ -1529,6 +1533,18 @@ mod routing_tests {
             // Its arm lives in the SYNC handler — flagging it async would send
             // it to a dispatcher with no arm for it, the "cites the command but
             // does nothing" bug.
+            assert!(!command_needs_async(cmd), "{cmd} must not route to async");
+        }
+    }
+
+    #[test]
+    fn status_command_is_ui_only_and_reaches_the_sync_handler() {
+        // The session portrait only reads counters already held in memory —
+        // same class as /usage: asking mid-run must not sit "En cola".
+        for cmd in ["/status", "/st"] {
+            assert!(slash_command_is_ui_only(cmd), "{cmd} must be UI-only");
+            // Its arm lives in the SYNC handler; flagging it async would route
+            // it to a dispatcher with no arm for it.
             assert!(!command_needs_async(cmd), "{cmd} must not route to async");
         }
     }

@@ -54,6 +54,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("exa", "exa", "cmddesc-exa"),
     ("context", "ctx", "cmddesc-context"),
     ("usage", "uso", "cmddesc-usage"),
+    ("status", "st", "cmddesc-status"),
     ("maxoutput", "mo", "cmddesc-maxoutput"),
     ("skills", "sk", "cmddesc-skills"),
     ("theme", "th", "cmddesc-theme"),

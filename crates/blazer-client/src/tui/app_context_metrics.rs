@@ -139,24 +139,16 @@ impl App {
         if input_tokens > 0 {
             let pct = ((input_tokens as f64 / max_ctx as f64) * 100.0).round() as usize;
             let pct = pct.min(999);
-            // The trigger figure is never recomputed here — it is exactly
-            // what the core reported on the last `ResponseComplete`
-            // (`CompactionConfig::trigger_threshold()`), so the header and
-            // the core's own compaction decision can never disagree
-            // (compaction redesign point 3, 2026-09-28).
-            let trigger_suffix = self
-                .compaction_trigger_tokens
-                .map(|t| format!(" · compacta a {}", compact_token_count(t as u64)))
-                .unwrap_or_default();
+            // The trigger figure ("compacta a X") lives in the /status modal
+            // since 2026-10-02 — the header carries only counts.
             return (
                 format!(
-                    "{}/{} · {}% · in {} out {}{}",
+                    "{}/{} · {}% · in {} out {}",
                     compact_token_count(input_tokens),
                     compact_token_count(max_ctx as u64),
                     pct,
                     compact_token_count(input_tokens),
                     compact_token_count(output_tokens),
-                    trigger_suffix,
                 ),
                 pct,
             );
@@ -829,11 +821,11 @@ mod context_resolution_tests {
 mod compaction_trigger_header_tests {
     use super::App;
 
-    // Point 3 of the compaction redesign (2026-09-28): the header's
-    // "compacta a X" figure must be exactly what the core reported, never a
-    // value the TUI computed itself.
+    // 2026-10-02 (Javiju): the header has no room for every figure that must
+    // live in the top bar (model, windows, meter, context) — «compacta a X»
+    // moved to the /status modal. The header must NOT carry it anymore.
     #[test]
-    fn header_shows_the_cores_own_trigger_figure_when_known() {
+    fn header_no_longer_carries_the_trigger_figure() {
         let mut app = App::default();
         app.last_input_tokens = 100_000;
         app.last_output_tokens = 2_000;
@@ -842,24 +834,42 @@ mod compaction_trigger_header_tests {
         let (text, _pct) = app.compute_context_usage_text_inner(0);
 
         assert!(
-            text.contains("compacta a 184.0k") || text.contains("compacta a 184k"),
-            "header must show the core-reported trigger figure verbatim: {text:?}"
+            !text.contains("compacta a"),
+            "the trigger figure belongs to /status, not the header: {text:?}"
+        );
+        assert!(
+            text.contains("100.0k") || text.contains("100k"),
+            "the counts themselves must stay: {text:?}"
         );
     }
 
     #[test]
-    fn header_omits_the_trigger_figure_when_not_yet_known() {
+    fn the_trigger_figure_now_lives_in_the_status_report() {
         let mut app = App::default();
         app.last_input_tokens = 100_000;
         app.last_output_tokens = 2_000;
-        // No ResponseComplete has arrived yet in this session.
+        app.compaction_trigger_tokens = Some(184_000);
+
+        let r = app.build_status_report();
+
+        assert_eq!(r.trigger_tokens, Some(184_000));
+        assert!(
+            r.trigger_tokens
+                .map(|t| t == 184_000)
+                .unwrap_or(false),
+            "the core's own figure, verbatim"
+        );
+    }
+
+    #[test]
+    fn neither_header_nor_report_promise_a_figure_that_was_never_reported() {
+        let mut app = App::default();
+        app.last_input_tokens = 100_000;
+        app.last_output_tokens = 2_000;
         app.compaction_trigger_tokens = None;
 
         let (text, _pct) = app.compute_context_usage_text_inner(0);
-
-        assert!(
-            !text.contains("compacta a"),
-            "must not show a figure the core has never actually reported: {text:?}"
-        );
+        assert!(!text.contains("compacta a"), "{text:?}");
+        assert!(app.build_status_report().trigger_tokens.is_none());
     }
 }

@@ -460,6 +460,9 @@ fn render_modals(f: &mut Frame, app: &mut App, theme: &crate::tui::theme::Theme)
         Some(AppModal::Help(_)) => {
             render_help_modal(f, app, &theme);
         }
+        Some(AppModal::Status(_)) => {
+            crate::tui::app_status_modal::render_status_modal(f, app, &theme);
+        }
         Some(AppModal::ThemePicker(_)) => {
             render_theme_picker_modal(f, app, &theme);
         }

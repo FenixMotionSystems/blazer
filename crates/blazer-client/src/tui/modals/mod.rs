@@ -40,6 +40,7 @@ pub enum AppModal {
     Sync(crate::tui::app_sync_modal::SyncModal),
     ChatGpt(crate::tui::app_chatgpt_modal::ChatGptModal),
     Help(HelpModal),
+    Status(crate::tui::app_status_modal::StatusModal),
     ThemePicker(ThemePickerModal),
     TaskModels(TaskModelsModal),
     GenerationTiers(crate::tui::app_generation_tiers_modal::GenerationTiersModal),
@@ -1076,6 +1077,16 @@ pub fn help_entries() -> Vec<HelpEntry> {
         HelpEntry { category: HelpCategory::Comando, title_key: "help-cmd-rename-title", summary_key: "help-cmd-rename-summary", detail_key: "help-cmd-rename-detail" },
         HelpEntry { category: HelpCategory::Comando, title_key: "help-cmd-exa-title", summary_key: "help-cmd-exa-summary", detail_key: "help-cmd-exa-detail" },
         HelpEntry { category: HelpCategory::Comando, title_key: "help-cmd-skills-title", summary_key: "help-cmd-skills-summary", detail_key: "help-cmd-skills-detail" },
+        HelpEntry { category: HelpCategory::Comando, title_key: "help-cmd-status-title", summary_key: "help-cmd-status-summary", detail_key: "help-cmd-status-detail" },
+        HelpEntry { category: HelpCategory::Comando, title_key: "help-cmd-usage-title", summary_key: "help-cmd-usage-summary", detail_key: "help-cmd-usage-detail" },
+        HelpEntry { category: HelpCategory::Comando, title_key: "help-cmd-context-title", summary_key: "help-cmd-context-summary", detail_key: "help-cmd-context-detail" },
+        HelpEntry { category: HelpCategory::Comando, title_key: "help-cmd-maxoutput-title", summary_key: "help-cmd-maxoutput-summary", detail_key: "help-cmd-maxoutput-detail" },
+        HelpEntry { category: HelpCategory::Comando, title_key: "help-cmd-models-title", summary_key: "help-cmd-models-summary", detail_key: "help-cmd-models-detail" },
+        HelpEntry { category: HelpCategory::Comando, title_key: "help-cmd-agents-title", summary_key: "help-cmd-agents-summary", detail_key: "help-cmd-agents-detail" },
+        HelpEntry { category: HelpCategory::Comando, title_key: "help-cmd-workspace-title", summary_key: "help-cmd-workspace-summary", detail_key: "help-cmd-workspace-detail" },
+        HelpEntry { category: HelpCategory::Comando, title_key: "help-cmd-theme-title", summary_key: "help-cmd-theme-summary", detail_key: "help-cmd-theme-detail" },
+        HelpEntry { category: HelpCategory::Comando, title_key: "help-cmd-apiformat-title", summary_key: "help-cmd-apiformat-summary", detail_key: "help-cmd-apiformat-detail" },
+        HelpEntry { category: HelpCategory::Comando, title_key: "help-cmd-matrix-title", summary_key: "help-cmd-matrix-summary", detail_key: "help-cmd-matrix-detail" },
         // Modes
         HelpEntry { category: HelpCategory::Modo, title_key: "help-mode-chat-title", summary_key: "help-mode-chat-summary", detail_key: "help-mode-chat-detail" },
         HelpEntry { category: HelpCategory::Modo, title_key: "help-mode-ask-title", summary_key: "help-mode-ask-summary", detail_key: "help-mode-ask-detail" },
@@ -4322,6 +4333,45 @@ mod help_tests {
         let before = titles.len();
         titles.dedup();
         assert_eq!(before, titles.len(), "duplicate title_key in help table");
+    }
+
+    /// Every command the menu offers must be findable in the help by its
+    /// own name. The 2026-10-02 inventory found nine missing (models,
+    /// usage, context, maxoutput, agents, theme, workspace, apiformat,
+    /// matrix) plus the new /status: typing "/models" worked, but the help
+    /// modal — the place you go when you don't know the name — was silent.
+    #[test]
+    fn every_menu_command_is_explained_in_the_help() {
+        let lang: unic_langid::LanguageIdentifier = "es".parse().expect("es is valid");
+        let titles: Vec<String> = help_entries()
+            .iter()
+            .map(|e| crate::tui::i18n::t_simple(&lang, e.title_key).to_string())
+            .collect();
+        let missing: Vec<&str> = crate::tui::utils::COMMANDS
+            .iter()
+            .map(|(name, _, _)| *name)
+            .filter(|name| !titles.iter().any(|t| t.contains(&format!("/{name}"))))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "these commands have no help entry, so the help cannot launch or explain them: {missing:?}"
+        );
+    }
+
+    #[test]
+    fn every_help_key_resolves_in_both_languages() {
+        for lang_tag in ["es", "en"] {
+            let lang: unic_langid::LanguageIdentifier = lang_tag.parse().expect("valid tag");
+            for entry in help_entries() {
+                for key in [entry.title_key, entry.summary_key, entry.detail_key] {
+                    let msg = crate::tui::i18n::t_simple(&lang, key);
+                    assert!(
+                        !msg.starts_with("{missing"),
+                        "{key} missing for {lang_tag}: {msg}"
+                    );
+                }
+            }
+        }
     }
 }
 

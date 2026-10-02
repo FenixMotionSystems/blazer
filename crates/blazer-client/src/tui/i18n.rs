@@ -189,6 +189,19 @@ mod tests {
         }
     }
 
+    // `/status` opens the session-detail modal: a missing description would
+    // leave the command menu showing a raw key instead of what it does.
+    #[test]
+    fn status_command_keys_resolve_in_both_languages() {
+        for lang in [lang_es(), lang_en()] {
+            let msg = t_simple(&lang, "cmddesc-status");
+            assert!(
+                !msg.starts_with("{missing"),
+                "cmddesc-status missing for {lang:?}: {msg}"
+            );
+        }
+    }
+
     // `/skills` is the switch that blinds the agent to its own skills; a
     // missing key would leave the user staring at `{missing: ...}` at exactly
     // the moment they need to be told what just happened.

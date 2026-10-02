@@ -50,6 +50,7 @@ mod app_session_meta;
 pub(crate) mod session_mode;
 mod app_session_picker;
 mod app_session_state;
+mod app_status_modal;
 mod app_sync_modal;
 mod app_task_models_modal;
 mod app_generation_tiers_modal;
@@ -281,6 +282,17 @@ pub struct App {
     /// sitting cost me", which is the question people actually ask, and a
     /// swarm member spends the same account as the pane in front of you.
     pub(crate) spent_tokens: blazer_common::cost::TokenUsage,
+    /// Whether every counted turn so far said how much of its input came from
+    /// cache. One turn that says nothing flips this, and then
+    /// `spent_tokens.cached_input` is dropped to `None` instead of being left
+    /// as a sum of the turns that did answer — `cost.rs` bills a `Some` as
+    /// exact, so a total built from only the chatty turns would be billed as
+    /// exact too, and cheaper than reality.
+    pub(crate) spent_cache_read_complete: bool,
+    /// The same question for tokens written into the cache. Separate because
+    /// most providers (OpenAI, llama.cpp) report reads and never writes: the
+    /// read side can be exact while the write side stays unknown.
+    pub(crate) spent_cache_write_complete: bool,
 
     // Theme
     theme: Theme,
@@ -608,6 +620,9 @@ impl Default for App {
             last_arrow_down: None,
             usage_windows: Vec::new(),
             spent_tokens: Default::default(),
+            // Nothing has failed to report yet, so the totals start whole.
+            spent_cache_read_complete: true,
+            spent_cache_write_complete: true,
             theme,
             available_themes,
             active_theme_name,

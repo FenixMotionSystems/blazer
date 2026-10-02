@@ -102,7 +102,8 @@ fn thousands(value: u64) -> String {
 }
 
 /// One line per window: cuánto queda, y cuándo vuelve.
-fn format_window(window: &UsageWindow, now_unix: i64) -> String {
+/// `pub(super)` so `/status` shows the exact same wording as `/usage`.
+pub(super) fn format_window(window: &UsageWindow, now_unix: i64) -> String {
     let mark = match pressure_of(window.used_percent) {
         UsagePressure::Critical => "!!",
         UsagePressure::Warn => "! ",

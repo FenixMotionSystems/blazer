@@ -727,6 +727,7 @@ cmddesc-browser = Toggle browser tools (headed Chromium automation)
 cmddesc-exa = Configure the Exa API key (web search)
 cmddesc-context = View/declare the active model's context (tokens)
 cmddesc-usage = Subscription usage and context for the active provider
+cmddesc-status = Session detail: context, windows and cache
 cmddesc-maxoutput = View/declare the active model's max output (tokens)
 cmddesc-skills = Turn the agent's skills on/off (no args: current state)
 cmddesc-theme = List/switch color theme (no args: picker modal)
@@ -916,6 +917,46 @@ help-cmd-skills-detail = /skills on injects the skills index back into the syste
 help-cmd-exa-title = /exa
 help-cmd-exa-summary = Manage Exa API key (set, clear, status).
 help-cmd-exa-detail = Subcommands: set <key> (saves key), clear (deletes key), status (shows masked key). Exa is used for web search and retrieval.
+
+help-cmd-status-title = /status, /st
+help-cmd-status-summary = Session detail: context, windows and cache.
+help-cmd-status-detail = Opens a modal with the current session's portrait: model and provider, folder and id, how much context is in use (the API's real figure or an estimate) plus its category breakdown, how far until compaction, the subscription windows with what is left in each, and the state of this sitting's cache. Unlike /usage, it says nothing about money.
+
+help-cmd-usage-title = /usage, /uso
+help-cmd-usage-summary = This sitting's spend and the subscription windows.
+help-cmd-usage-detail = Prints into the chat what this sitting has cost: input and output tokens priced from the catalogue when there is one (and says so when there is not), plus what is left of the provider's subscription windows. A local or unpriced model shows no money figure rather than an invented $0.00.
+
+help-cmd-context-title = /context, /ctx
+help-cmd-context-summary = View/declare the model's context window.
+help-cmd-context-detail = With no arguments it prints the window declared for the active model and whether it is declared. `/context <tokens>` sets it for this model (e.g. `/context 262144`), `/context clear` removes it to fall back to the catalogue. It declares the window's size, not its usage: the breakdown lives in /status.
+
+help-cmd-maxoutput-title = /maxoutput, /mo
+help-cmd-maxoutput-summary = View/declare the model's max output.
+help-cmd-maxoutput-detail = With no arguments it shows the output cap declared for the active model. `/maxoutput <tokens>` sets it: how much the model can write at once, not how much context fits.
+
+help-cmd-models-title = /models, /mods
+help-cmd-models-summary = Pick a model per workload (main agent, subagents, titles…).
+help-cmd-models-detail = Opens the per-workload model modal: which model the main agent, subagents, title generation, web filter and vision each use. Works in server and direct mode, with its own configuration block for each. The session title is the example: it used to exist only in server mode, now every workload can have its own.
+
+help-cmd-agents-title = /agents, /ag
+help-cmd-agents-summary = Agent profiles: list, create, edit and delete.
+help-cmd-agents-detail = With no arguments it opens the profile list. `/agents new` creates one (name, prompt, model), `/agents delete <name>` removes it. Profiles are stored on disk and survive restarts; the active agent is switched from the list.
+
+help-cmd-workspace-title = /workspace, /ws
+help-cmd-workspace-summary = Declare the agent's working folder.
+help-cmd-workspace-detail = Sets the folder the agent works from, where it reads and writes files. With no arguments it shows the current one. The setting is stored in the configuration and applies to the following turns.
+
+help-cmd-theme-title = /theme, /th
+help-cmd-theme-summary = List/switch color theme (no args: picker).
+help-cmd-theme-detail = With no arguments it opens the picker with live preview: the preview changes as you move, Enter persists and Esc restores the previous theme. `/theme <name>` switches straight to it. It only repaints: it never touches the running turn.
+
+help-cmd-apiformat-title = /apiformat, /af
+help-cmd-apiformat-summary = Pick the API format: openai or anthropic.
+help-cmd-apiformat-detail = How the TUI talks to the provider: `openai` (default) or `anthropic`. It changes the request format, not the model.
+
+help-cmd-matrix-title = /matrix, /mx
+help-cmd-matrix-summary = Replay the Matrix rain (2s).
+help-cmd-matrix-detail = Replays the startup screen's character rain for two seconds. Pure decoration: it touches neither the session nor the turn.
 
 # Modes
 help-mode-chat-title = chat
