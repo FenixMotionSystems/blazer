@@ -752,6 +752,23 @@ impl App {
                         Ok(())
                     }
                 });
+            // What the form just said wins over anything the connection still
+            // carries — including from an earlier definition of this same id,
+            // which `/provider` (same provider → keep) would leave in place.
+            // 2026-10-02: PrimaLabs re-saved as OpenAI-compatible kept
+            // api_format=responses and OPENCODE_API_KEY and answered 400.
+            let saved = saved.and_then(|()| {
+                let env = (auth == ProviderCustomAuth::Env).then(|| api_key_env.clone());
+                let model = model.clone();
+                self.update_client_connection(|connection| {
+                    connection.api_format = None;
+                    connection.api_key = None;
+                    connection.api_key_env = env;
+                    connection.model = Some(model);
+                    connection.model_name = None;
+                })
+                .map(|_| ())
+            });
             match saved {
                 Ok(()) => {
                     self.close_modal();
