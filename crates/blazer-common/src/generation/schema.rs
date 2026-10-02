@@ -45,24 +45,6 @@ pub struct ExtractedFalSchema {
     pub properties: BTreeMap<String, FalPropertyInfo>,
 }
 
-impl ExtractedFalSchema {
-    /// Enrich or update an existing EndpointSpec with the extracted schema values.
-    pub fn enrich_endpoint_spec(&self, spec: &mut super::catalog::EndpointSpec) {
-        if !self.durations.is_empty() {
-            spec.valid_durations = self.durations.clone();
-        }
-        if !self.resolutions.is_empty() {
-            spec.valid_resolutions = self.resolutions.clone();
-        }
-        if !self.aspect_ratios.is_empty() {
-            spec.valid_aspect_ratios = self.aspect_ratios.clone();
-        }
-        if !self.efforts.is_empty() {
-            spec.valid_efforts = self.efforts.clone();
-        }
-    }
-}
-
 /// Reader for fal.ai OpenAPI schemas with disk cache support.
 #[derive(Debug, Clone)]
 pub struct FalSchemaReader {
@@ -193,7 +175,21 @@ impl FalSchemaReader {
                 for (prop_name, prop_val) in props {
                     let prop_title = prop_val.get("title").and_then(|v| v.as_str()).map(|s| s.to_string());
                     let prop_desc = prop_val.get("description").and_then(|v| v.as_str()).map(|s| s.to_string());
-                    let prop_type = prop_val.get("type").and_then(|v| v.as_str()).map(|s| s.to_string());
+                    // `anyOf: [{type: integer}, {type: null}]` is how fal says
+                    // "optional integer"; without this its type read as none
+                    // and a duration could not tell a number from a string.
+                    let prop_type = prop_val
+                        .get("type")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| {
+                            prop_val
+                                .get("anyOf")
+                                .and_then(|v| v.as_array())?
+                                .iter()
+                                .filter_map(|alt| alt.get("type").and_then(|t| t.as_str()))
+                                .find(|t| *t != "null")
+                        })
+                        .map(|s| s.to_string());
                     let default_val = prop_val.get("default").cloned();
                     let is_req = required_list.iter().any(|r| r == prop_name);
 

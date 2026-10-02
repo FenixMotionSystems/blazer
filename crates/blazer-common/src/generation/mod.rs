@@ -1,9 +1,17 @@
 pub mod catalog;
+pub mod client;
+pub mod fal_input;
+pub mod openrouter_input;
+pub mod request;
 pub mod schema;
 pub mod tiers;
 pub mod types;
 
 pub use catalog::*;
+pub use client::*;
+pub use fal_input::*;
+pub use openrouter_input::*;
+pub use request::*;
 pub use schema::*;
 pub use tiers::*;
 pub use types::*;
@@ -102,164 +110,37 @@ mod tests {
         assert_eq!(tiers.image.len(), 3);
         assert_eq!(tiers.video.len(), 3);
 
-        // Check image slots
-        assert_eq!(tiers.image[0].id, GenerationTierId::Cost);
-        assert_eq!(tiers.image[0].nickname, "Spark");
-        assert_eq!(tiers.image[0].axis, "coste");
-        assert_eq!(tiers.image[0].model, "meta/muse-image/text-to-image");
-
-        assert_eq!(tiers.image[1].id, GenerationTierId::Speed);
-        assert_eq!(tiers.image[1].nickname, "Flame");
+        let names: Vec<_> = tiers.image.iter().map(|t| (t.nickname.as_str(), t.model.as_str())).collect();
+        assert_eq!(names, [("Ember", "muse"), ("Bolt", "flare"), ("Blaze", "sunburst")]);
         assert_eq!(tiers.image[1].axis, "velocidad");
-        assert_eq!(tiers.image[1].model, "openai/gpt-image-2.5/flare/text-to-image");
-        assert_eq!(tiers.image[1].default_effort, Some("medium".to_string()));
+        assert_eq!(tiers.image[1].display_label(), "Bolt · velocidad");
+        let video: Vec<_> = tiers.video.iter().map(|t| t.model.as_str()).collect();
+        assert_eq!(video, ["wan", "seedance", "h3"]);
 
-        assert_eq!(tiers.image[2].id, GenerationTierId::Quality);
-        assert_eq!(tiers.image[2].nickname, "Blaze");
-        assert_eq!(tiers.image[2].axis, "calidad");
-        assert_eq!(tiers.image[2].model, "openai/gpt-image-2.5/sunburst/text-to-image");
+        // Every default resolves in the catalog for some operation of its kind.
+        let catalog = GenerationCatalog::baked();
+        for tier in tiers.image.iter().chain(&tiers.video) {
+            let family = catalog.find(&tier.model).unwrap_or_else(|| panic!("{} not in catalog", tier.model));
+            assert!(!family.endpoints.is_empty());
+        }
 
-        // Check video slots
-        assert_eq!(tiers.video[0].id, GenerationTierId::Cost);
-        assert_eq!(tiers.video[0].nickname, "Spark");
-        assert_eq!(tiers.video[0].model, "alibaba/wan-3.0/reference-to-video");
-
-        assert_eq!(tiers.video[1].id, GenerationTierId::Speed);
-        assert_eq!(tiers.video[1].nickname, "Flame");
-        assert_eq!(tiers.video[1].model, "bytedance/seedance-2.0/reference-to-video");
-
-        assert_eq!(tiers.video[2].id, GenerationTierId::Quality);
-        assert_eq!(tiers.video[2].nickname, "Blaze");
-        assert_eq!(tiers.video[2].model, "minimax/h3-max/image-to-video");
-
-        // Lookup helpers
-        let spark = tiers.find_by_nick_or_id(GenerationKind::Image, "spark").unwrap();
-        assert_eq!(spark.id, GenerationTierId::Cost);
-        let flame = tiers.find_by_nick_or_id(GenerationKind::Video, "Flame").unwrap();
-        assert_eq!(flame.id, GenerationTierId::Speed);
-        let blaze = tiers.find_tier(GenerationKind::Image, GenerationTierId::Quality).unwrap();
-        assert_eq!(blaze.nickname, "Blaze");
+        // Lookups by id, nickname, and the old nicknames old configs carry.
+        assert_eq!(tiers.find_by_nick_or_id(GenerationKind::Image, "ember").unwrap().id, GenerationTierId::Cost);
+        assert_eq!(tiers.find_by_nick_or_id(GenerationKind::Video, "Bolt").unwrap().id, GenerationTierId::Speed);
+        assert_eq!(tiers.find_by_nick_or_id(GenerationKind::Image, "quality").unwrap().nickname, "Blaze");
+        let old: GenerationTierId = serde_json::from_str("\"spark\"").unwrap();
+        assert_eq!(old, GenerationTierId::Cost);
     }
 
     #[test]
-    fn test_baked_catalog_endpoints() {
+    fn test_catalog_finds_families_by_name_alias_or_endpoint() {
         let catalog = GenerationCatalog::baked();
-
-        // 12 registered models
-        assert!(catalog.endpoints.len() >= 12);
-
-        // Check lookups by endpoint_id
-        assert!(catalog.find("minimax/h3-max/image-to-video").is_some());
-        assert!(catalog.find("minimax/h3/reference-to-video").is_some());
-        assert!(catalog.find("alibaba/wan-3.0/reference-to-video").is_some());
-        assert!(catalog.find("bytedance/seedance-2.0/reference-to-video").is_some());
-        assert!(catalog.find("fal-ai/kling-video/v3/pro/image-to-video").is_some());
-        assert!(catalog.find("fal-ai/veo3.1/first-last-frame-to-video").is_some());
-        assert!(catalog.find("google/gemini-omni-flash/edit").is_some());
-        assert!(catalog.find("openai/gpt-image-2.5/flare/text-to-image").is_some());
-        assert!(catalog.find("openai/gpt-image-2.5/sunburst/text-to-image").is_some());
-        assert!(catalog.find("meta/muse-image/text-to-image").is_some());
-        assert!(catalog.find("local/flux").is_some());
-        assert!(catalog.find("local/qwen-image").is_some());
-
-        // Check lookups by aliases
         assert_eq!(catalog.find("h3max").unwrap().display_name, "MiniMax H3 Max");
         assert_eq!(catalog.find("h3").unwrap().display_name, "MiniMax H3");
         assert_eq!(catalog.find("wan").unwrap().display_name, "Wan 3.0");
-        assert_eq!(catalog.find("seedance").unwrap().display_name, "Seedance 2.0");
-        assert_eq!(catalog.find("kling").unwrap().display_name, "Kling 3.0 Pro");
-        assert_eq!(catalog.find("veo").unwrap().display_name, "Veo 3.1");
+        assert_eq!(catalog.find("Seedance 2.0").unwrap().id, "seedance");
+        assert_eq!(catalog.find("meta/muse-image/edit").unwrap().id, "muse");
         assert_eq!(catalog.find("omni").unwrap().display_name, "Gemini Omni Flash");
-        assert_eq!(catalog.find("flare").unwrap().display_name, "GPT Image 2.5 Flare");
-        assert_eq!(catalog.find("sunburst").unwrap().display_name, "GPT Image 2.5 Sunburst");
-        assert_eq!(catalog.find("muse").unwrap().display_name, "Muse Image");
-        assert_eq!(catalog.find("flux").unwrap().display_name, "Flux (local, aura)");
-    }
-
-    #[test]
-    fn test_endpoint_slot_and_option_mappings() {
-        let catalog = GenerationCatalog::baked();
-
-        // MiniMax H3 Max mappings
-        assert_eq!(
-            catalog.translate_slot("h3max", GenerationOperation::ImageToVideo, GenerationSlot::Start),
-            Some("image_url")
-        );
-        assert_eq!(
-            catalog.translate_slot("h3max", GenerationOperation::ImageToVideo, GenerationSlot::End),
-            Some("end_image_url")
-        );
-        assert_eq!(
-            catalog.translate_slot("h3max", GenerationOperation::ImageToVideo, GenerationSlot::Lipsync),
-            Some("target_audio_url")
-        );
-
-        // Kling mappings
-        assert_eq!(
-            catalog.translate_slot("kling", GenerationOperation::ImageToVideo, GenerationSlot::Start),
-            Some("start_image_url")
-        );
-        assert_eq!(
-            catalog.translate_slot("kling", GenerationOperation::ImageToVideo, GenerationSlot::End),
-            Some("end_image_url")
-        );
-        assert_eq!(
-            catalog.translate_slot("kling", GenerationOperation::ImageToVideo, GenerationSlot::Elements),
-            Some("elements")
-        );
-        assert_eq!(
-            catalog.translate_option("kling", GenerationOptionKey::NegativePrompt),
-            Some("negative_prompt")
-        );
-        assert_eq!(
-            catalog.translate_option("kling", GenerationOptionKey::NativeAudio),
-            Some("audio")
-        );
-
-        // Veo 3.1 mappings
-        assert_eq!(
-            catalog.translate_slot("veo", GenerationOperation::ImageToVideo, GenerationSlot::Start),
-            Some("first_frame_url")
-        );
-        assert_eq!(
-            catalog.translate_slot("veo", GenerationOperation::ImageToVideo, GenerationSlot::End),
-            Some("last_frame_url")
-        );
-
-        // Omni mappings
-        assert_eq!(
-            catalog.translate_slot("omni", GenerationOperation::EditVideo, GenerationSlot::Video),
-            Some("video_url")
-        );
-    }
-
-    #[test]
-    fn test_filter_compatible_slots_when_switching_models() {
-        let catalog = GenerationCatalog::baked();
-
-        // Model A (h3max) accepts Start, End, Lipsync.
-        // If we switch to Model B (veo) which accepts Start, End, RefImg:
-        let current_filled = vec![GenerationSlot::Start, GenerationSlot::End, GenerationSlot::Lipsync];
-        let (compatible, dropped) = catalog.filter_compatible_slots(
-            "veo",
-            GenerationOperation::ImageToVideo,
-            &current_filled,
-        );
-
-        assert_eq!(compatible, vec![GenerationSlot::Start, GenerationSlot::End]);
-        assert_eq!(dropped, vec![GenerationSlot::Lipsync]);
-    }
-
-    #[test]
-    fn test_catalog_propose_closest_endpoint() {
-        let catalog = GenerationCatalog::baked();
-
-        // Muse only does CreateImage (t2i).
-        // If requested to EditImage (edit), it should propose Flare or Sunburst or Flux.
-        let proposed = catalog.propose_closest_endpoint("muse", GenerationOperation::EditImage);
-        assert!(proposed.is_some());
-        let spec = proposed.unwrap();
-        assert!(spec.can_perform(GenerationOperation::EditImage));
     }
 
     #[test]
@@ -365,24 +246,11 @@ mod tests {
     }
 
     #[test]
-    fn test_catalog_pricing_estimation() {
-        let catalog = GenerationCatalog::baked();
-
-        // Local is free
-        assert_eq!(catalog.estimate_cost("flux", None, None), 0.0);
-
-        // Muse is fixed 0.01
-        assert_eq!(catalog.estimate_cost("muse", None, None), 0.01);
-
-        // Flare base 0.04 with effort
-        assert!((catalog.estimate_cost("flare", Some("medium"), None) - 0.04).abs() < 1e-4);
-        assert!((catalog.estimate_cost("flare", Some("low"), None) - 0.024).abs() < 1e-4);
-        assert!((catalog.estimate_cost("flare", Some("high"), None) - 0.064).abs() < 1e-4);
-        assert!((catalog.estimate_cost("flare", Some("max"), None) - 0.096).abs() < 1e-4);
-
-        // H3 Max video base 0.90 with duration index
-        assert!((catalog.estimate_cost("h3max", None, Some(0)) - 0.90).abs() < 1e-4);
-        assert!((catalog.estimate_cost("h3max", None, Some(1)) - 1.44).abs() < 1e-4);
-        assert!((catalog.estimate_cost("h3max", None, Some(2)) - 1.80).abs() < 1e-4);
+    fn test_cost_estimate_only_when_the_price_is_known() {
+        // No invented prices: unknown stays unknown, and the card says so.
+        assert_eq!(estimate_cost(None, 1, None), None);
+        assert_eq!(estimate_cost(Some(&PriceHint::PerImage(0.04)), 2, None), Some(0.08));
+        assert_eq!(estimate_cost(Some(&PriceHint::PerVideoSecond(0.1)), 1, Some(5)), Some(0.5));
+        assert_eq!(estimate_cost(Some(&PriceHint::PerVideoSecond(0.1)), 1, None), None);
     }
 }

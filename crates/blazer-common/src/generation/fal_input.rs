@@ -1,0 +1,566 @@
+//! Translate a [`GenerationRequest`] into the input of one fal endpoint,
+//! guided by that endpoint's own schema.
+//!
+//! fal publishes an OpenAPI schema per endpoint, and no two agree: the first
+//! frame is `start_image_url`, `first_frame_url` or `image_url`; a duration is
+//! `5`, `"5"` or `"8s"`; a resolution is `720p` or `768P`; a shape is `16:9` or
+//! `landscape_16_9`. A hand-written table per model went stale the day it was
+//! written (and sent labels like "Cuadrado 1:1" as values). Reading the schema
+//! works for every endpoint, including ones that do not exist yet.
+
+use super::request::{GenerationRequest, TranslationNotes};
+use super::schema::ExtractedFalSchema;
+use super::types::GenerationSlot;
+use serde_json::{json, Map, Value};
+
+/// The input body for the endpoint, and what could not be carried over.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FalInput {
+    pub body: Value,
+    pub notes: TranslationNotes,
+}
+
+/// Where each slot can live, most specific name first. The first one the
+/// endpoint has wins.
+fn slot_fields(slot: GenerationSlot) -> &'static [&'static str] {
+    match slot {
+        GenerationSlot::Start => &["start_image_url", "first_frame_url", "image_url"],
+        GenerationSlot::End => &["end_image_url", "last_frame_url"],
+        GenerationSlot::Src => &["image_urls", "image_url"],
+        GenerationSlot::RefImg => &["reference_image_urls", "image_urls"],
+        GenerationSlot::RefVid => &["reference_video_urls", "video_urls"],
+        GenerationSlot::RefAud => &["reference_audio_urls", "audio_urls"],
+        GenerationSlot::Lipsync => &["target_audio_url"],
+        GenerationSlot::Video => &["video_url"],
+        // fal's `elements` are structured objects (frontal image, references,
+        // per-element prompts), not a list of URLs. Filling them from a URL
+        // would be a guess, so they are not filled at all.
+        GenerationSlot::Elements => &[],
+    }
+}
+
+fn slot_for_field(field: &str) -> Option<GenerationSlot> {
+    GenerationSlot::all()
+        .iter()
+        .copied()
+        .find(|slot| slot_fields(*slot).contains(&field))
+}
+
+/// fal's named sizes, by the ratio people ask for.
+fn image_size_for_ratio(ratio: &str) -> Option<&'static str> {
+    match ratio.trim() {
+        "1:1" => Some("square_hd"),
+        "4:3" => Some("landscape_4_3"),
+        "3:4" => Some("portrait_4_3"),
+        "16:9" => Some("landscape_16_9"),
+        "9:16" => Some("portrait_16_9"),
+        _ => None,
+    }
+}
+
+/// Pixel height a resolution label stands for, to pick the nearest one.
+pub(super) fn resolution_height(label: &str) -> Option<u32> {
+    let lower = label.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "2k" => return Some(1440),
+        "4k" => return Some(2160),
+        _ => {}
+    }
+    lower.trim_end_matches('p').parse().ok()
+}
+
+fn seconds_of(label: &str) -> Option<u32> {
+    label.trim().trim_end_matches('s').parse().ok()
+}
+
+/// The endpoint's value closest to `wanted`, by `measure`. Ties go to the
+/// larger value: a little more video or resolution than asked beats less.
+pub(super) fn nearest<'a>(options: &'a [String], wanted: u32, measure: impl Fn(&str) -> Option<u32>) -> Option<&'a String> {
+    options
+        .iter()
+        .filter_map(|option| measure(option).map(|value| (option, value)))
+        .min_by_key(|(_, value)| (value.abs_diff(wanted), std::cmp::Reverse(*value)))
+        .map(|(option, _)| option)
+}
+
+struct Builder<'a> {
+    schema: &'a ExtractedFalSchema,
+    body: Map<String, Value>,
+    notes: TranslationNotes,
+}
+
+impl Builder<'_> {
+    fn has(&self, field: &str) -> bool {
+        self.schema.properties.contains_key(field)
+    }
+
+    fn type_of(&self, field: &str) -> Option<&str> {
+        self.schema.properties.get(field)?.type_name.as_deref()
+    }
+
+    fn enum_of(&self, field: &str) -> &[String] {
+        self.schema
+            .properties
+            .get(field)
+            .map(|p| p.enum_values.as_slice())
+            .unwrap_or(&[])
+    }
+
+    fn first_field<'f>(&self, candidates: &[&'f str]) -> Option<&'f str> {
+        candidates.iter().copied().find(|field| self.has(field))
+    }
+
+    /// Put a value from a closed list, matching case-insensitively.
+    fn set_from_list(&mut self, field: &str, wanted: &str, what: &str) {
+        let options = self.enum_of(field);
+        if options.is_empty() {
+            self.body.insert(field.into(), json!(wanted));
+            return;
+        }
+        match options.iter().find(|o| o.eq_ignore_ascii_case(wanted.trim())) {
+            Some(exact) => {
+                self.body.insert(field.into(), json!(exact));
+            }
+            None => self.notes.dropped.push(format!(
+                "{what} «{wanted}» (este modelo acepta: {})",
+                options.join(", ")
+            )),
+        }
+    }
+
+    fn add_slot(&mut self, slot: GenerationSlot, urls: &[String]) {
+        if urls.is_empty() {
+            return;
+        }
+        let Some(field) = self.first_field(slot_fields(slot)) else {
+            self.notes
+                .dropped
+                .push(format!("{} ({}): este modelo no lo usa", slot.name(), urls.len()));
+            return;
+        };
+        if self.type_of(field) == Some("array") {
+            let list = self
+                .body
+                .entry(field.to_string())
+                .or_insert_with(|| json!([]));
+            if let Some(items) = list.as_array_mut() {
+                items.extend(urls.iter().map(|u| json!(u)));
+            }
+        } else {
+            self.body.insert(field.into(), json!(urls[0]));
+            if urls.len() > 1 {
+                self.notes.dropped.push(format!(
+                    "{}: solo admite uno, se usa el primero de {}",
+                    slot.name(),
+                    urls.len()
+                ));
+            }
+        }
+    }
+
+    fn add_duration(&mut self, secs: u32) {
+        if !self.has("duration") {
+            self.notes.dropped.push(format!("duración {secs} s: este modelo no la fija"));
+            return;
+        }
+        let options = self.enum_of("duration").to_vec();
+        if options.is_empty() {
+            let value = if self.type_of("duration") == Some("string") {
+                json!(secs.to_string())
+            } else {
+                json!(secs)
+            };
+            self.body.insert("duration".into(), value);
+            return;
+        }
+        match nearest(&options, secs, seconds_of) {
+            Some(choice) => {
+                if seconds_of(choice) != Some(secs) {
+                    self.notes
+                        .adjusted
+                        .push(format!("duración {secs} s → {choice} (la más cercana que admite)"));
+                }
+                self.body.insert("duration".into(), json!(choice));
+            }
+            None => self.notes.dropped.push(format!("duración {secs} s")),
+        }
+    }
+
+    fn add_resolution(&mut self, wanted: &str) {
+        if !self.has("resolution") {
+            self.notes.dropped.push(format!("resolución {wanted}: este modelo no la fija"));
+            return;
+        }
+        let options = self.enum_of("resolution").to_vec();
+        if let Some(exact) = options.iter().find(|o| o.eq_ignore_ascii_case(wanted.trim())) {
+            self.body.insert("resolution".into(), json!(exact));
+            return;
+        }
+        if options.is_empty() {
+            self.body.insert("resolution".into(), json!(wanted));
+            return;
+        }
+        match resolution_height(wanted).and_then(|h| nearest(&options, h, resolution_height)) {
+            Some(choice) => {
+                self.notes
+                    .adjusted
+                    .push(format!("resolución {wanted} → {choice} (la más cercana que admite)"));
+                self.body.insert("resolution".into(), json!(choice));
+            }
+            None => self.notes.dropped.push(format!(
+                "resolución {wanted} (este modelo acepta: {})",
+                options.join(", ")
+            )),
+        }
+    }
+
+    fn add_aspect_ratio(&mut self, ratio: &str) {
+        if self.has("aspect_ratio") {
+            self.set_from_list("aspect_ratio", ratio, "proporción");
+        } else if self.has("image_size") {
+            match image_size_for_ratio(ratio) {
+                Some(named) if self.enum_of("image_size").iter().any(|o| o == named) => {
+                    self.body.insert("image_size".into(), json!(named));
+                }
+                _ => self.notes.dropped.push(format!("proporción {ratio}")),
+            }
+        } else {
+            self.notes.dropped.push(format!("proporción {ratio}: este modelo no la fija"));
+        }
+    }
+
+    fn add_plain(&mut self, fields: &[&str], value: Value, what: &str) {
+        match self.first_field(fields) {
+            Some(field) => {
+                self.body.insert(field.into(), value);
+            }
+            None => self.notes.dropped.push(format!("{what}: este modelo no lo usa")),
+        }
+    }
+}
+
+pub fn build_fal_input(
+    schema: &ExtractedFalSchema,
+    request: &GenerationRequest,
+) -> Result<FalInput, String> {
+    let mut b = Builder { schema, body: Map::new(), notes: TranslationNotes::default() };
+
+    if b.has("prompt") {
+        b.body.insert("prompt".into(), json!(request.prompt));
+    }
+
+    // Slots in their declared order, so the image to edit lands ahead of
+    // references that share its list.
+    for slot in GenerationSlot::all() {
+        let urls = request.input(*slot).to_vec();
+        b.add_slot(*slot, &urls);
+    }
+
+    let o = &request.options;
+    if let Some(secs) = o.duration_secs {
+        b.add_duration(secs);
+    }
+    if let Some(resolution) = &o.resolution {
+        b.add_resolution(resolution);
+    }
+    if let Some(ratio) = &o.aspect_ratio {
+        b.add_aspect_ratio(ratio);
+    }
+    if let Some(quality) = &o.quality {
+        if b.has("quality") {
+            b.set_from_list("quality", quality, "calidad");
+        } else {
+            b.notes.dropped.push(format!("calidad {quality}: este modelo no la fija"));
+        }
+    }
+    if let Some(audio) = o.audio {
+        b.add_plain(&["generate_audio", "audio"], json!(audio), "audio");
+    }
+    if let Some(negative) = &o.negative_prompt {
+        b.add_plain(&["negative_prompt"], json!(negative), "prompt negativo");
+    }
+    if let Some(seed) = o.seed {
+        b.add_plain(&["seed"], json!(seed), "semilla");
+    }
+    if let Some(count) = o.count {
+        b.add_plain(&["num_images"], json!(count), "número de imágenes");
+    }
+    if let Some(format) = &o.output_format {
+        if b.has("output_format") {
+            b.set_from_list("output_format", format, "formato de archivo");
+        }
+    }
+    if let Some(background) = &o.background {
+        if b.has("background") {
+            b.set_from_list("background", background, "fondo");
+        } else {
+            b.notes.dropped.push(format!("fondo {background}: este modelo no lo fija"));
+        }
+    }
+
+    // A required field with no value and no default would be refused by fal
+    // after the request is queued; refuse it here, before anything is spent.
+    let missing: Vec<String> = schema
+        .properties
+        .iter()
+        .filter(|(field, info)| {
+            info.required && info.default_value.is_none() && !b.body.contains_key(field.as_str())
+        })
+        .map(|(field, _)| match slot_for_field(field) {
+            Some(slot) => slot.name().to_string(),
+            None => field.clone(),
+        })
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!("falta para este modelo: {}", missing.join(", ")));
+    }
+
+    Ok(FalInput { body: Value::Object(b.body), notes: b.notes })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::generation::request::GenerationOptions;
+    use crate::generation::schema::FalSchemaReader;
+    use crate::generation::types::GenerationOperation;
+    use std::collections::BTreeMap;
+
+    fn schema(endpoint: &str) -> ExtractedFalSchema {
+        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("fixtures/fal_schemas")
+            .join(format!("{}.json", endpoint.replace('/', "__")));
+        let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+        FalSchemaReader::parse_schema_str(&text).expect("schema parses")
+    }
+
+    fn request(
+        operation: GenerationOperation,
+        inputs: &[(GenerationSlot, &[&str])],
+        options: GenerationOptions,
+    ) -> GenerationRequest {
+        let mut map = BTreeMap::new();
+        for (slot, urls) in inputs {
+            map.insert(*slot, urls.iter().map(|u| u.to_string()).collect());
+        }
+        GenerationRequest {
+            operation,
+            prompt: "a fox in the snow".into(),
+            inputs: map,
+            options,
+        }
+    }
+
+    #[test]
+    fn muse_edit_takes_the_image_as_a_list() {
+        let input = build_fal_input(
+            &schema("meta/muse-image/edit"),
+            &request(
+                GenerationOperation::EditImage,
+                &[(GenerationSlot::Src, &["https://x/a.png"])],
+                GenerationOptions { aspect_ratio: Some("16:9".into()), ..Default::default() },
+            ),
+        )
+        .unwrap();
+        assert_eq!(input.body["prompt"], "a fox in the snow");
+        assert_eq!(input.body["image_urls"], json!(["https://x/a.png"]));
+        assert_eq!(input.body["aspect_ratio"], "16:9");
+        assert!(input.notes.is_empty(), "{:?}", input.notes);
+    }
+
+    #[test]
+    fn an_edit_without_the_image_to_edit_says_what_is_missing() {
+        let error = build_fal_input(
+            &schema("meta/muse-image/edit"),
+            &request(GenerationOperation::EditImage, &[], GenerationOptions::default()),
+        )
+        .unwrap_err();
+        assert!(error.contains("Imagen a editar"), "{error}");
+    }
+
+    #[test]
+    fn flare_turns_a_ratio_into_its_named_size() {
+        let input = build_fal_input(
+            &schema("openai/gpt-image-2.5/flare/text-to-image"),
+            &request(
+                GenerationOperation::CreateImage,
+                &[],
+                GenerationOptions {
+                    aspect_ratio: Some("16:9".into()),
+                    quality: Some("low".into()),
+                    count: Some(2),
+                    ..Default::default()
+                },
+            ),
+        )
+        .unwrap();
+        assert_eq!(input.body["image_size"], "landscape_16_9");
+        assert_eq!(input.body["quality"], "low");
+        assert_eq!(input.body["num_images"], 2);
+    }
+
+    #[test]
+    fn an_edit_with_references_sends_the_image_first_then_the_references() {
+        let input = build_fal_input(
+            &schema("openai/gpt-image-2.5/sunburst/edit"),
+            &request(
+                GenerationOperation::EditImage,
+                &[
+                    (GenerationSlot::Src, &["https://x/src.png"]),
+                    (GenerationSlot::RefImg, &["https://x/r1.png", "https://x/r2.png"]),
+                ],
+                GenerationOptions::default(),
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            input.body["image_urls"],
+            json!(["https://x/src.png", "https://x/r1.png", "https://x/r2.png"])
+        );
+    }
+
+    #[test]
+    fn seedance_takes_a_text_duration_and_lowercase_resolution() {
+        let input = build_fal_input(
+            &schema("bytedance/seedance-2.0/image-to-video"),
+            &request(
+                GenerationOperation::ImageToVideo,
+                &[
+                    (GenerationSlot::Start, &["https://x/first.png"]),
+                    (GenerationSlot::End, &["https://x/last.png"]),
+                ],
+                GenerationOptions {
+                    duration_secs: Some(8),
+                    resolution: Some("1080P".into()),
+                    audio: Some(false),
+                    ..Default::default()
+                },
+            ),
+        )
+        .unwrap();
+        assert_eq!(input.body["image_url"], "https://x/first.png");
+        assert_eq!(input.body["end_image_url"], "https://x/last.png");
+        assert_eq!(input.body["duration"], "8");
+        assert_eq!(input.body["resolution"], "1080p");
+        assert_eq!(input.body["generate_audio"], false);
+        assert!(input.notes.is_empty(), "{:?}", input.notes);
+    }
+
+    #[test]
+    fn veo_rounds_a_duration_it_does_not_offer_and_says_so() {
+        let input = build_fal_input(
+            &schema("fal-ai/veo3.1/first-last-frame-to-video"),
+            &request(
+                GenerationOperation::ImageToVideo,
+                &[
+                    (GenerationSlot::Start, &["https://x/a.png"]),
+                    (GenerationSlot::End, &["https://x/b.png"]),
+                ],
+                GenerationOptions { duration_secs: Some(7), ..Default::default() },
+            ),
+        )
+        .unwrap();
+        assert_eq!(input.body["first_frame_url"], "https://x/a.png");
+        assert_eq!(input.body["last_frame_url"], "https://x/b.png");
+        assert_eq!(input.body["duration"], "8s");
+        assert_eq!(input.notes.adjusted.len(), 1, "{:?}", input.notes);
+    }
+
+    #[test]
+    fn veo_without_a_last_frame_is_refused_before_spending() {
+        let error = build_fal_input(
+            &schema("fal-ai/veo3.1/first-last-frame-to-video"),
+            &request(
+                GenerationOperation::ImageToVideo,
+                &[(GenerationSlot::Start, &["https://x/a.png"])],
+                GenerationOptions::default(),
+            ),
+        )
+        .unwrap_err();
+        assert!(error.contains("Último fotograma"), "{error}");
+    }
+
+    #[test]
+    fn minimax_takes_a_number_and_its_own_resolutions_and_the_lip_sync_audio() {
+        let input = build_fal_input(
+            &schema("minimax/h3-max/image-to-video"),
+            &request(
+                GenerationOperation::ImageToVideo,
+                &[
+                    (GenerationSlot::Start, &["https://x/a.png"]),
+                    (GenerationSlot::Lipsync, &["https://x/voice.mp3"]),
+                ],
+                GenerationOptions {
+                    duration_secs: Some(6),
+                    resolution: Some("720p".into()),
+                    ..Default::default()
+                },
+            ),
+        )
+        .unwrap();
+        assert_eq!(input.body["duration"], 6);
+        assert_eq!(input.body["resolution"], "768P");
+        assert_eq!(input.body["target_audio_url"], "https://x/voice.mp3");
+        assert_eq!(input.notes.adjusted.len(), 1, "{:?}", input.notes);
+    }
+
+    #[test]
+    fn what_an_endpoint_does_not_take_is_dropped_and_named() {
+        let input = build_fal_input(
+            &schema("google/gemini-omni-flash/edit"),
+            &request(
+                GenerationOperation::EditVideo,
+                &[
+                    (GenerationSlot::Video, &["https://x/clip.mp4"]),
+                    (GenerationSlot::RefImg, &["https://x/look.png"]),
+                ],
+                GenerationOptions { duration_secs: Some(5), ..Default::default() },
+            ),
+        )
+        .unwrap();
+        assert_eq!(input.body["video_url"], "https://x/clip.mp4");
+        assert!(input.body.get("duration").is_none());
+        assert_eq!(input.notes.dropped.len(), 2, "{:?}", input.notes);
+    }
+
+    #[test]
+    fn reference_video_goes_to_the_reference_lists() {
+        let input = build_fal_input(
+            &schema("alibaba/wan-3.0/reference-to-video"),
+            &request(
+                GenerationOperation::ReferenceToVideo,
+                &[
+                    (GenerationSlot::RefImg, &["https://x/a.png"]),
+                    (GenerationSlot::RefVid, &["https://x/m.mp4"]),
+                    (GenerationSlot::RefAud, &["https://x/s.mp3"]),
+                ],
+                GenerationOptions { aspect_ratio: Some("9:16".into()), ..Default::default() },
+            ),
+        )
+        .unwrap();
+        assert_eq!(input.body["reference_image_urls"], json!(["https://x/a.png"]));
+        assert_eq!(input.body["reference_video_urls"], json!(["https://x/m.mp4"]));
+        assert_eq!(input.body["reference_audio_urls"], json!(["https://x/s.mp3"]));
+        assert_eq!(input.body["aspect_ratio"], "9:16");
+    }
+
+    #[test]
+    fn kling_elements_are_not_guessed() {
+        let input = build_fal_input(
+            &schema("fal-ai/kling-video/v3/pro/image-to-video"),
+            &request(
+                GenerationOperation::ImageToVideo,
+                &[
+                    (GenerationSlot::Start, &["https://x/a.png"]),
+                    (GenerationSlot::Elements, &["https://x/char.png"]),
+                ],
+                GenerationOptions { negative_prompt: Some("blur".into()), ..Default::default() },
+            ),
+        )
+        .unwrap();
+        assert_eq!(input.body["start_image_url"], "https://x/a.png");
+        assert_eq!(input.body["negative_prompt"], "blur");
+        assert!(input.body.get("elements").is_none());
+        assert_eq!(input.notes.dropped.len(), 1, "{:?}", input.notes);
+    }
+}

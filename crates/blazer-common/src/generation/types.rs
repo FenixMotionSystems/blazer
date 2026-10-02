@@ -257,6 +257,8 @@ impl GenerationOptionKey {
 #[serde(rename_all = "snake_case")]
 pub enum GenerationProvider {
     Fal,
+    #[serde(rename = "openrouter")]
+    OpenRouter,
     Local,
     #[serde(untagged)]
     Custom(String),
@@ -266,6 +268,7 @@ impl GenerationProvider {
     pub fn as_str(&self) -> &str {
         match self {
             Self::Fal => "fal",
+            Self::OpenRouter => "openrouter",
             Self::Local => "local",
             Self::Custom(s) => s.as_str(),
         }
