@@ -42,6 +42,7 @@ pub enum AppModal {
     Help(HelpModal),
     ThemePicker(ThemePickerModal),
     TaskModels(TaskModelsModal),
+    GenerationTiers(crate::tui::app_generation_tiers_modal::GenerationTiersModal),
 }
 
 /// P13 — theme picker with live preview. Themes themselves live in
@@ -1032,6 +1033,7 @@ pub fn help_entries() -> Vec<HelpEntry> {
         HelpEntry { category: HelpCategory::Comando, title_key: "help-cmd-mode-title", summary_key: "help-cmd-mode-summary", detail_key: "help-cmd-mode-detail" },
         HelpEntry { category: HelpCategory::Comando, title_key: "help-cmd-model-title", summary_key: "help-cmd-model-summary", detail_key: "help-cmd-model-detail" },
         HelpEntry { category: HelpCategory::Comando, title_key: "help-cmd-effort-title", summary_key: "help-cmd-effort-summary", detail_key: "help-cmd-effort-detail" },
+        HelpEntry { category: HelpCategory::Comando, title_key: "help-cmd-generation-title", summary_key: "help-cmd-generation-summary", detail_key: "help-cmd-generation-detail" },
         HelpEntry { category: HelpCategory::Comando, title_key: "help-cmd-search-title", summary_key: "help-cmd-search-summary", detail_key: "help-cmd-search-detail" },
         HelpEntry { category: HelpCategory::Comando, title_key: "help-cmd-provider-title", summary_key: "help-cmd-provider-summary", detail_key: "help-cmd-provider-detail" },
         HelpEntry { category: HelpCategory::Comando, title_key: "help-cmd-server-title", summary_key: "help-cmd-server-summary", detail_key: "help-cmd-server-detail" },

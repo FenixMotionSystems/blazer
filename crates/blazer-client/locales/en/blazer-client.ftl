@@ -705,6 +705,7 @@ cmddesc-mcp = View and manage the server's MCPs
 cmddesc-mode = Change mode (chat / ask / edit / auto / plan)
 cmddesc-model = Change the LLM model on the fly
 cmddesc-models = Pick a model per workload (main agent, subagents, titles…)
+cmddesc-generation = Image and video generation tiers: model and effort for Ember, Bolt and Blaze
 cmddesc-effort = Change the model's thinking effort
 cmddesc-provider = Open the providers picker and configuration
 cmddesc-search = Set the server's web-search provider and tier (server mode only)
@@ -833,6 +834,10 @@ help-cmd-model-detail = Opens a filterable model picker to switch the active LLM
 help-cmd-effort-title = /effort
 help-cmd-effort-summary = View/change thinking effort level.
 help-cmd-effort-detail = Controls reasoning depth: auto, minimal, low, medium, high, max. Higher effort uses more tokens but produces better reasoning.
+
+help-cmd-generation-title = /generacion, /gen
+help-cmd-generation-summary = Image and video generation tiers (Ember, Bolt, Blaze).
+help-cmd-generation-detail = Pick the model and default effort for each tier: cost (Ember), speed (Bolt) and quality (Blaze), separately for image and video. The effort is quality for images and resolution for video, and only what the model accepts is offered (Muse has none). For a model not listed, type a fal endpoint or "openrouter:<model>". The key comes from FAL_KEY / OPENROUTER_API_KEY or the credential store. Esc saves to ~/.blazer/generation.json; an open conversation gets a note about the change on its next turn.
 
 help-cmd-search-title = /search
 help-cmd-search-summary = List the web search providers and choose their tier.

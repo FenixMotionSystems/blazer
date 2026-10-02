@@ -33,6 +33,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("mode", "m", "cmddesc-mode"),
     ("model", "lm", "cmddesc-model"),
     ("models", "mods", "cmddesc-models"),
+    ("generacion", "gen", "cmddesc-generation"),
     ("effort", "e", "cmddesc-effort"),
     ("provider", "p", "cmddesc-provider"),
     ("search", "s", "cmddesc-search"),

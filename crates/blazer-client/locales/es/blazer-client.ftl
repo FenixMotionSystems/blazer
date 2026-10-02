@@ -705,6 +705,7 @@ cmddesc-mcp = Ver y gestionar MCP del server
 cmddesc-mode = Cambiar modo (chat / ask / edit / auto / plan)
 cmddesc-model = Cambiar modelo LLM en caliente
 cmddesc-models = Elegir modelo por tarea (agente principal, subagentes, títulos…)
+cmddesc-generation = Niveles de generación de imagen y vídeo: modelo y esfuerzo de Ember, Bolt y Blaze
 cmddesc-effort = Cambiar thinking effort del modelo
 cmddesc-provider = Abrir selector de providers y configuración
 cmddesc-search = Fijar buscador web y nivel en el server (solo modo servidor)
@@ -833,6 +834,10 @@ help-cmd-model-detail = Abre un selector filtrable de modelos para cambiar el mo
 help-cmd-effort-title = /effort
 help-cmd-effort-summary = Ver/cambiar nivel de esfuerzo de razonamiento.
 help-cmd-effort-detail = Controla la profundidad del razonamiento: auto, minimal, low, medium, high, max. Mayor esfuerzo usa más tokens pero produce mejor razonamiento.
+
+help-cmd-generation-title = /generacion, /gen
+help-cmd-generation-summary = Niveles de generación de imagen y vídeo (Ember, Bolt, Blaze).
+help-cmd-generation-detail = Elige el modelo y el esfuerzo por defecto de cada nivel: coste (Ember), velocidad (Bolt) y calidad (Blaze), por separado para imagen y vídeo. El esfuerzo es la calidad en imagen y la resolución en vídeo, y solo se ofrece lo que admite cada modelo (Muse no tiene). Para uno que no está en la lista, escribe un endpoint de fal o «openrouter:<modelo>». La clave va en FAL_KEY / OPENROUTER_API_KEY o en el almacén de credenciales. Esc guarda en ~/.blazer/generation.json; una conversación abierta recibe un aviso del cambio en su siguiente turno.
 
 help-cmd-search-title = /search
 help-cmd-search-summary = Ver los proveedores de búsqueda web y elegir su nivel.

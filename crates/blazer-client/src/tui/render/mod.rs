@@ -466,6 +466,9 @@ fn render_modals(f: &mut Frame, app: &mut App, theme: &crate::tui::theme::Theme)
         Some(AppModal::TaskModels(_)) => {
             render_task_models_modal(f, app, &theme);
         }
+        Some(AppModal::GenerationTiers(_)) => {
+            crate::tui::app_generation_tiers_modal::render_generation_tiers_modal(f, app, &theme);
+        }
         None => {}
     }
 }

@@ -1441,6 +1441,10 @@ where
                                             app.task_models_type_char(c);
                                             continue;
                                         }
+                                        if matches!(app.modal.as_ref(), Some(AppModal::GenerationTiers(_))) {
+                                            app.generation_tiers_type_char(c);
+                                            continue;
+                                        }
                                         // Sync modal: P/p = Push, U/u = Pull, Space = toggle
                                         // session selection on the Sessions screen. Any other
                                         // printable char types into the "nuevo" slug name field

@@ -1013,6 +1013,9 @@ impl App {
             "/models" | "/mods" => {
                 self.open_task_models_modal();
             }
+            "/generacion" | "/gen" => {
+                self.open_generation_tiers_modal();
+            }
             "/agents" | "/ag" => match (parts.get(1).copied(), parts.get(2).copied()) {
                 (Some("new"), _) => {
                     self.open_agents_list();

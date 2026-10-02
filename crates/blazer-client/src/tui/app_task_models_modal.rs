@@ -104,6 +104,11 @@ impl App {
     /// Key handling while the modal is open. Returns true when the key was
     /// consumed, so the run loop can short-circuit.
     pub(super) fn handle_task_models_key(&mut self, key: crossterm::event::KeyEvent) -> bool {
+        // The generation tiers modal takes the same keys and is routed from
+        // the same places in the run loop.
+        if matches!(self.modal, Some(AppModal::GenerationTiers(_))) {
+            return self.handle_generation_tiers_key(key);
+        }
         let Some(AppModal::TaskModels(modal)) = self.modal.as_mut() else {
             return false;
         };

@@ -52,6 +52,7 @@ mod app_session_picker;
 mod app_session_state;
 mod app_sync_modal;
 mod app_task_models_modal;
+mod app_generation_tiers_modal;
 mod app_theme;
 mod app_tool_approval;
 mod app_undo_redo;

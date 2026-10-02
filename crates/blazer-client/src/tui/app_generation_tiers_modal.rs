@@ -1,0 +1,400 @@
+//! `/generacion`: the TUI's generation tiers (Ember, Bolt, Blaze for image
+//! and for video), each a model and a default effort.
+//!
+//! The efforts offered are the ones the chosen model accepts (read from its
+//! bundled fal schema): Flare offers quality levels, Muse offers none, a
+//! video model offers its resolutions. Saving writes `~/.blazer/generation.json`;
+//! a conversation already running hears about the change as a note on its
+//! next turn (see `Agent::note_generation_tier_changes`).
+
+use super::modals::hints;
+use super::modals::{centered_rect, AppModal};
+use super::theme::Theme;
+use super::App;
+use blazer_common::generation::{
+    tier_options, GenerationCatalog, GenerationKind, GenerationProvider, GenerationTierConfig,
+    GenerationTiersConfig,
+};
+use ratatui::{
+    layout::{Constraint, Direction, Layout},
+    style::{Modifier, Style},
+    widgets::{Clear, Paragraph},
+    Frame,
+};
+
+const NO_EFFORT: &str = "(ninguno)";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TierColumn {
+    Model,
+    Effort,
+}
+
+#[derive(Clone, Debug)]
+pub struct GenerationTiersModal {
+    pub tiers: GenerationTiersConfig,
+    /// 0..3 image tiers, 3..6 video tiers.
+    pub selected: usize,
+    pub column: TierColumn,
+    /// Free text being typed as the model (a fal endpoint or
+    /// `openrouter:<model>`), committed on Enter or when leaving the row.
+    pub typing: Option<String>,
+    pub error: Option<String>,
+}
+
+fn kind_of(row: usize) -> GenerationKind {
+    if row < 3 { GenerationKind::Image } else { GenerationKind::Video }
+}
+
+fn family_ids(kind: GenerationKind) -> Vec<String> {
+    GenerationCatalog::baked().families_for(kind).map(|f| f.id.clone()).collect()
+}
+
+impl GenerationTiersModal {
+    pub fn new(tiers: GenerationTiersConfig) -> Self {
+        Self { tiers, selected: 0, column: TierColumn::Model, typing: None, error: None }
+    }
+
+    pub fn rows(&self) -> usize {
+        self.tiers.image.len() + self.tiers.video.len()
+    }
+
+    pub fn tier(&self, row: usize) -> Option<&GenerationTierConfig> {
+        if row < self.tiers.image.len() {
+            self.tiers.image.get(row)
+        } else {
+            self.tiers.video.get(row - self.tiers.image.len())
+        }
+    }
+
+    fn tier_mut(&mut self, row: usize) -> Option<&mut GenerationTierConfig> {
+        let images = self.tiers.image.len();
+        if row < images {
+            self.tiers.image.get_mut(row)
+        } else {
+            self.tiers.video.get_mut(row - images)
+        }
+    }
+
+    /// The efforts the row's model accepts, with "(ninguno)" first.
+    pub fn effort_options(&self, row: usize) -> Vec<String> {
+        let Some(tier) = self.tier(row) else { return vec![] };
+        let mut options = vec![NO_EFFORT.to_string()];
+        options.extend(tier_options(tier, kind_of(row)).efforts);
+        options
+    }
+
+    pub fn move_row(&mut self, delta: i32) {
+        self.commit_typing();
+        let n = self.rows() as i32;
+        if n > 0 {
+            self.selected = (self.selected as i32 + delta).rem_euclid(n) as usize;
+        }
+    }
+
+    pub fn toggle_column(&mut self) {
+        self.commit_typing();
+        self.column = match self.column {
+            TierColumn::Model => TierColumn::Effort,
+            TierColumn::Effort => TierColumn::Model,
+        };
+    }
+
+    /// ←/→ on the focused cell.
+    pub fn cycle(&mut self, delta: i32) {
+        self.commit_typing();
+        let row = self.selected;
+        match self.column {
+            TierColumn::Model => {
+                let options = family_ids(kind_of(row));
+                if options.is_empty() {
+                    return;
+                }
+                let Some(current) = self.tier(row).map(|t| t.model.clone()) else { return };
+                let at = options.iter().position(|o| *o == current);
+                let n = options.len() as i32;
+                let next = match at {
+                    Some(i) => (i as i32 + delta).rem_euclid(n) as usize,
+                    None => 0,
+                };
+                self.set_model(row, options[next].clone());
+            }
+            TierColumn::Effort => {
+                let options = self.effort_options(row);
+                let current = self
+                    .tier(row)
+                    .and_then(|t| t.default_effort.clone())
+                    .unwrap_or_else(|| NO_EFFORT.to_string());
+                let at = options.iter().position(|o| *o == current).unwrap_or(0) as i32;
+                let next = &options[(at + delta).rem_euclid(options.len() as i32) as usize];
+                if let Some(tier) = self.tier_mut(row) {
+                    tier.default_effort = (next != NO_EFFORT).then(|| next.clone());
+                }
+            }
+        }
+    }
+
+    /// A new model keeps the default effort only if the new model accepts it:
+    /// Flare's "medium" means nothing to Muse.
+    fn set_model(&mut self, row: usize, model: String) {
+        let provider = if model.starts_with("openrouter:") {
+            GenerationProvider::OpenRouter
+        } else {
+            GenerationCatalog::baked()
+                .find(&model)
+                .map(|f| f.provider.clone())
+                .unwrap_or(GenerationProvider::Fal)
+        };
+        if let Some(tier) = self.tier_mut(row) {
+            tier.model = model;
+            tier.provider = provider;
+        }
+        let accepted = self.effort_options(row);
+        if let Some(tier) = self.tier_mut(row) {
+            if tier.default_effort.as_ref().is_some_and(|e| !accepted.contains(e)) {
+                tier.default_effort = None;
+            }
+        }
+    }
+
+    pub fn type_char(&mut self, c: char) {
+        self.column = TierColumn::Model;
+        self.typing.get_or_insert_with(String::new).push(c);
+    }
+
+    /// Backspace: delete a typed character, or put the row back to its
+    /// default when nothing is being typed.
+    pub fn backspace(&mut self) {
+        if let Some(text) = self.typing.as_mut() {
+            text.pop();
+            if text.is_empty() {
+                self.typing = None;
+            }
+            return;
+        }
+        let row = self.selected;
+        let defaults = GenerationTiersConfig::default();
+        let default = if row < 3 { defaults.image.get(row) } else { defaults.video.get(row - 3) };
+        if let (Some(default), Some(tier)) = (default.cloned(), self.tier_mut(row)) {
+            *tier = default;
+        }
+    }
+
+    pub fn commit_typing(&mut self) {
+        if let Some(text) = self.typing.take() {
+            let text = text.trim().to_string();
+            if !text.is_empty() {
+                self.set_model(self.selected, text);
+            }
+        }
+    }
+}
+
+impl App {
+    pub(super) fn open_generation_tiers_modal(&mut self) {
+        self.modal = Some(AppModal::GenerationTiers(GenerationTiersModal::new(GenerationTiersConfig::load())));
+    }
+
+    /// Keys while the modal is open; true when consumed.
+    pub(super) fn handle_generation_tiers_key(&mut self, key: crossterm::event::KeyEvent) -> bool {
+        use crossterm::event::KeyCode;
+        let Some(AppModal::GenerationTiers(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        match key.code {
+            KeyCode::Up => modal.move_row(-1),
+            KeyCode::Down => modal.move_row(1),
+            KeyCode::Left => modal.cycle(-1),
+            KeyCode::Right => modal.cycle(1),
+            KeyCode::Enter | KeyCode::Tab => modal.toggle_column(),
+            KeyCode::Backspace => modal.backspace(),
+            KeyCode::Esc => return self.close_and_save_generation_tiers(),
+            _ => return false,
+        }
+        true
+    }
+
+    pub(super) fn generation_tiers_type_char(&mut self, c: char) {
+        if let Some(AppModal::GenerationTiers(modal)) = self.modal.as_mut() {
+            modal.type_char(c);
+        }
+    }
+
+    /// Esc saves and closes, like `/models`: every change is reversible with
+    /// Backspace, and a modal that dropped your choices would be worse.
+    fn close_and_save_generation_tiers(&mut self) -> bool {
+        let Some(AppModal::GenerationTiers(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        modal.commit_typing();
+        let tiers = modal.tiers.clone();
+        let saved = GenerationTiersConfig::home_path()
+            .ok_or_else(|| "no se encuentra ~/.blazer".to_string())
+            .and_then(|path| tiers.save_to(&path).map(|()| path).map_err(|e| e.to_string()));
+        match saved {
+            Ok(path) => {
+                self.modal = None;
+                self.push_system_message(format!(
+                    "Niveles de generación guardados en {}. Las conversaciones abiertas reciben un aviso del cambio en su siguiente turno.",
+                    path.display()
+                ));
+            }
+            Err(error) => {
+                if let Some(AppModal::GenerationTiers(modal)) = self.modal.as_mut() {
+                    modal.error = Some(error);
+                }
+            }
+        }
+        true
+    }
+}
+
+pub fn render_generation_tiers_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
+    let area = centered_rect(76, 62, f.area());
+    app.modal_rendered_area = Some(area);
+    let Some(AppModal::GenerationTiers(modal)) = app.modal.as_ref() else {
+        return;
+    };
+    f.render_widget(Clear, area);
+    let block = hints::picker_block(
+        "Generación · niveles",
+        &[
+            ("↑↓", "nivel"),
+            ("←→", "cambiar"),
+            ("Enter", "modelo/esfuerzo"),
+            ("escribir", "otro modelo"),
+            ("⌫", "por defecto"),
+            ("Esc", "guardar"),
+        ],
+        area.width,
+        theme,
+    );
+    f.render_widget(block, area);
+    let inner = area.inner(ratatui::layout::Margin { vertical: 1, horizontal: 2 });
+
+    let mut constraints = vec![Constraint::Length(1), Constraint::Length(1)];
+    for _ in 0..modal.rows() {
+        constraints.push(Constraint::Length(2));
+    }
+    constraints.extend([Constraint::Length(1), Constraint::Length(2), Constraint::Min(0)]);
+    let chunks = Layout::default().direction(Direction::Vertical).constraints(constraints).split(inner);
+
+    f.render_widget(
+        Paragraph::new("Lo que usa el agente al generar desde esta TUI · el esfuerzo es calidad (imagen) o resolución (vídeo)")
+            .style(Style::default().fg(theme.fg_dim)),
+        chunks[0],
+    );
+
+    for row in 0..modal.rows() {
+        let Some(tier) = modal.tier(row) else { continue };
+        let kind = kind_of(row);
+        let options = tier_options(tier, kind);
+        let selected = row == modal.selected;
+        let kind_label = if kind == GenerationKind::Image { "Imagen" } else { "Vídeo " };
+        let model_cell = match (&modal.typing, selected) {
+            (Some(text), true) => format!("{text}▏"),
+            _ => options.display_name.clone(),
+        };
+        let effort_cell = tier.default_effort.clone().unwrap_or_else(|| NO_EFFORT.to_string());
+        let focus = |column: TierColumn, text: String| {
+            if selected && modal.column == column { format!("[{text}]") } else { text }
+        };
+        let line = format!(
+            "{}{} · {:<16} {:<34} esfuerzo {}",
+            if selected { "> " } else { "  " },
+            kind_label,
+            tier.display_label(),
+            focus(TierColumn::Model, model_cell),
+            focus(TierColumn::Effort, effort_cell),
+        );
+        let style = if selected {
+            Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.fg)
+        };
+        let detail = if options.known {
+            let efforts = if options.efforts.is_empty() {
+                "sin ajuste de esfuerzo".to_string()
+            } else {
+                format!("admite {}", options.efforts.join(" · "))
+            };
+            format!("    {} · {}", options.provider, efforts)
+        } else {
+            format!("    {} · opciones las comprueba el proveedor al llamar", options.provider)
+        };
+        let text = ratatui::text::Text::from(vec![
+            ratatui::text::Line::styled(line, style),
+            ratatui::text::Line::styled(detail, Style::default().fg(theme.fg_dim)),
+        ]);
+        f.render_widget(Paragraph::new(text), chunks[2 + row]);
+    }
+
+    let foot = 2 + modal.rows();
+    f.render_widget(
+        Paragraph::new("Escribe un endpoint de fal (con «/») u «openrouter:<modelo>» para usar uno que no está en la lista.")
+            .style(Style::default().fg(theme.fg_dim)),
+        chunks[foot],
+    );
+    if let Some(error) = modal.error.clone() {
+        f.render_widget(Paragraph::new(error).style(Style::default().fg(theme.error)), chunks[foot + 1]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn modal() -> GenerationTiersModal {
+        GenerationTiersModal::new(GenerationTiersConfig::default())
+    }
+
+    #[test]
+    fn muse_offers_no_effort_and_flare_offers_its_qualities() {
+        let m = modal();
+        assert_eq!(m.effort_options(0), vec![NO_EFFORT.to_string()], "Ember is Muse");
+        assert!(m.effort_options(1).contains(&"medium".to_string()), "Bolt is Flare");
+        assert!(m.effort_options(3).contains(&"1080p".to_string()), "video efforts are resolutions");
+    }
+
+    #[test]
+    fn changing_the_model_drops_an_effort_the_new_one_does_not_take() {
+        let mut m = modal();
+        m.selected = 1; // Bolt: Flare, medium
+        m.column = TierColumn::Model;
+        // Cycle until Muse.
+        for _ in 0..family_ids(GenerationKind::Image).len() {
+            if m.tier(1).unwrap().model == "muse" {
+                break;
+            }
+            m.cycle(1);
+        }
+        assert_eq!(m.tier(1).unwrap().model, "muse");
+        assert_eq!(m.tier(1).unwrap().default_effort, None, "Muse has no medium");
+    }
+
+    #[test]
+    fn effort_cycles_within_what_the_model_accepts() {
+        let mut m = modal();
+        m.selected = 2; // Blaze: Sunburst, high
+        m.column = TierColumn::Effort;
+        m.cycle(1);
+        assert_eq!(m.tier(2).unwrap().default_effort.as_deref(), Some("xhigh"));
+        m.cycle(-2);
+        assert_eq!(m.tier(2).unwrap().default_effort.as_deref(), Some("medium"));
+    }
+
+    #[test]
+    fn a_typed_openrouter_model_sets_its_provider_and_backspace_restores_the_default() {
+        let mut m = modal();
+        m.selected = 3;
+        for c in "openrouter:google/veo-3.1".chars() {
+            m.type_char(c);
+        }
+        m.commit_typing();
+        let tier = m.tier(3).unwrap();
+        assert_eq!(tier.model, "openrouter:google/veo-3.1");
+        assert_eq!(tier.provider, GenerationProvider::OpenRouter);
+        m.backspace();
+        assert_eq!(m.tier(3).unwrap(), &GenerationTiersConfig::default().video[0]);
+    }
+}
