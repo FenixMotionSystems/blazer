@@ -160,6 +160,10 @@ pub struct Agent {
     // Hooks
     hooks: Vec<Arc<dyn AgentHook>>,
     pending_system_reminders: Vec<String>,
+    /// The generation tiers the prompt described, when this agent can
+    /// generate. Compared each turn so a change made mid-session reaches the
+    /// model as a note instead of a rebuilt (cache-breaking) prompt.
+    generation_tiers_seen: Option<blazer_common::generation::GenerationTiersConfig>,
     pending_user_reminders: Vec<PendingUserReminder>,
     steer_pending: Option<String>,
 
@@ -1993,10 +1997,33 @@ impl Agent {
         });
     }
 
+    /// If the generation tiers changed since the prompt described them, queue
+    /// one note saying what changed, and remember the new ones. The prompt is
+    /// never rebuilt for this: a new prefix would throw away the cache.
+    fn note_generation_tier_changes(&mut self) {
+        self.note_generation_tier_changes_against(
+            blazer_common::generation::GenerationTiersConfig::load(),
+        );
+    }
+
+    fn note_generation_tier_changes_against(
+        &mut self,
+        now: blazer_common::generation::GenerationTiersConfig,
+    ) {
+        let Some(seen) = self.generation_tiers_seen.as_ref() else {
+            return;
+        };
+        if let Some(note) = blazer_common::generation::describe_tier_changes(seen, &now) {
+            self.pending_system_reminders.push(note);
+            self.generation_tiers_seen = Some(now);
+        }
+    }
+
     /// Drain non-interrupting messages from host_rx. Call at the top of each agent loop iteration.
     /// Handles: HostMessage::Reminder/RuntimeContext → pending reminders,
     /// HostMessage::Steer → steer_pending.
     pub(crate) fn drain_host_reminders(&mut self) {
+        self.note_generation_tier_changes();
         let messages = {
             let Some(receiver) = self.host_rx.as_mut() else {
                 tracing::debug!(target: "blazer::reminders", "drain_host_reminders: host_rx is None, nothing to drain");
@@ -6925,6 +6952,48 @@ mod host_reminder_tests {
     use super::*;
     use crate::agent::goal_judge_test_support::FakeLlmProvider;
     use crate::protocol::HostMessage;
+
+    // Decided 2026-10-02: a session starts with the tiers in its prompt; a
+    // change made while it runs arrives as one note and the prompt (and so
+    // the cache) is left alone.
+    #[tokio::test]
+    async fn a_generation_tier_change_mid_session_is_one_note_not_a_new_prompt() {
+        use blazer_common::generation::GenerationTiersConfig;
+        let dir = tempfile::TempDir::new().unwrap();
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let mut agent = AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider { response: "ok".into() }))
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("tier-change-test".into())
+            .build(event_tx)
+            .expect("agent builds");
+        let prompt_before = agent.combined_system_prompt();
+
+        // As if the session had started with the defaults.
+        agent.generation_tiers_seen = Some(GenerationTiersConfig::default());
+        agent.pending_system_reminders.clear();
+
+        agent.note_generation_tier_changes_against(GenerationTiersConfig::default());
+        assert!(agent.pending_system_reminders.is_empty(), "no change, no note");
+
+        let mut changed = GenerationTiersConfig::default();
+        changed.image[0].model = "flare".into();
+        agent.note_generation_tier_changes_against(changed.clone());
+        assert_eq!(agent.pending_system_reminders.len(), 1);
+        assert!(agent.pending_system_reminders[0].contains("Muse Image → GPT Image 2.5 Flare"));
+
+        // Seen now: the same config again says nothing more.
+        agent.note_generation_tier_changes_against(changed);
+        assert_eq!(agent.pending_system_reminders.len(), 1);
+        assert_eq!(agent.combined_system_prompt(), prompt_before, "the prompt is never rebuilt");
+
+        // An agent that cannot generate never looks.
+        agent.generation_tiers_seen = None;
+        let mut other = GenerationTiersConfig::default();
+        other.video[0].model = "seedance".into();
+        agent.note_generation_tier_changes_against(other);
+        assert_eq!(agent.pending_system_reminders.len(), 1);
+    }
 
     // Locks the drain contract: human Reminder messages keep their text and
     // images in pending_user_reminders, RuntimeContext remains runtime-only,

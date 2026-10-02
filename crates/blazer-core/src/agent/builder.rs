@@ -916,6 +916,11 @@ impl AgentBuilder {
             system_prompt,
             build_tool_definitions_for_mode(tool_runtime_hint.as_deref(), &prompt_tools, tool_mode)
         );
+        // What the prompt just described, to notice a mid-session change.
+        let generation_tiers_seen = prompt_tools
+            .iter()
+            .any(|t| matches!(t, ToolType::GenerateImage | ToolType::GenerateVideo))
+            .then(blazer_common::generation::GenerationTiersConfig::load);
         // Runtime context rides the tail of the turn, never the prompt: it is
         // re-derived per build and never persisted, so it cannot drift and it
         // costs its own tokens once instead of invalidating everything cached
@@ -1020,6 +1025,7 @@ impl AgentBuilder {
             current_tokens,
             hooks,
             pending_system_reminders: Vec::new(),
+            generation_tiers_seen,
             pending_user_reminders: Vec::new(),
             steer_pending: None,
             pending_approval_payload: None,

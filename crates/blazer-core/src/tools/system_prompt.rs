@@ -634,6 +634,19 @@ fn specialized_tool_guides(tool_list: &[ToolType]) -> String {
     if tool_list.iter().any(is_web_tool) {
         guides.push(WEB_LINKS_SKILL.trim());
     }
+    // The tiers as they are when the session starts. A change later arrives
+    // as a note (Agent::note_generation_tier_changes), not as a new prompt.
+    let generation = tool_list
+        .iter()
+        .any(|t| matches!(t, ToolType::GenerateImage | ToolType::GenerateVideo))
+        .then(|| {
+            blazer_common::generation::describe_tiers_for_prompt(
+                &blazer_common::generation::GenerationTiersConfig::load(),
+            )
+        });
+    if let Some(text) = generation.as_deref() {
+        guides.push(text.trim());
+    }
 
     if guides.is_empty() {
         String::new()

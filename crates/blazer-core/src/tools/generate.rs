@@ -213,14 +213,15 @@ fn api_key(provider: &GenerationProvider) -> Result<String> {
     })
 }
 
-fn load_tiers() -> GenerationTiersConfig {
-    std::env::var_os("HOME")
-        .filter(|home| !home.is_empty())
-        .map(|home| PathBuf::from(home).join(".blazer").join("generation.json"))
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|value| serde_json::from_value(value.get("tiers").cloned().unwrap_or(value)).ok())
-        .unwrap_or_default()
+/// The tier's default effort, unless the call set its own. A model that
+/// takes no effort (Muse) simply has none set on its tier; if one is set
+/// anyway, the translator reports it as not used rather than failing.
+fn apply_default_effort(kind: GenerationKind, options: &mut GenerationOptions, effort: String) {
+    match kind {
+        GenerationKind::Image if options.quality.is_none() => options.quality = Some(effort),
+        GenerationKind::Video if options.resolution.is_none() => options.resolution = Some(effort),
+        _ => {}
+    }
 }
 
 fn describe_notes(notes: &TranslationNotes) -> String {
@@ -264,15 +265,17 @@ pub(crate) async fn prepare(kind: GenerationKind, args: &Value, base: &Path) -> 
 
 pub async fn generate(kind: GenerationKind, args: &Value) -> Result<String> {
     let base = std::env::current_dir().unwrap_or_default();
-    let (request, model, output) = prepare(kind, args, &base).await?;
+    let (mut request, model, output) = prepare(kind, args, &base).await?;
 
     // A tier name points at a family (or an id); the family picks the
-    // endpoint for this operation.
-    let tiers = load_tiers();
-    let model = tiers
-        .find_by_nick_or_id(kind, &model)
-        .map(|tier| tier.model.clone())
-        .unwrap_or(model);
+    // endpoint for this operation. The tier's default effort applies when the
+    // call did not set one (quality for images, resolution for video).
+    let tiers = GenerationTiersConfig::load();
+    let tier = tiers.find_by_nick_or_id(kind, &model).cloned();
+    if let Some(effort) = tier.as_ref().and_then(|t| t.default_effort.clone()) {
+        apply_default_effort(kind, &mut request.options, effort);
+    }
+    let model = tier.map(|tier| tier.model).unwrap_or(model);
     let resolved = GenerationCatalog::baked()
         .resolve(&model, request.operation)
         .map_err(|e| anyhow!(e))?;
@@ -281,10 +284,14 @@ pub async fn generate(kind: GenerationKind, args: &Value) -> Result<String> {
 
     let (outcome, notes, download_auth) = match &resolved.provider {
         GenerationProvider::Fal => {
-            let schema = FalSchemaReader::new(FalSchemaReader::default_cache_dir())
-                .get_schema(&resolved.target)
-                .await
-                .with_context(|| format!("could not read the schema of fal endpoint {}", resolved.target))?;
+            // Known endpoints ship their schema; others are fetched and cached.
+            let schema = match blazer_common::generation::bundled_parsed(&resolved.target) {
+                Some(schema) => schema,
+                None => FalSchemaReader::new(FalSchemaReader::default_cache_dir())
+                    .get_schema(&resolved.target)
+                    .await
+                    .with_context(|| format!("could not read the schema of fal endpoint {}", resolved.target))?,
+            };
             let input = build_fal_input(&schema, &request).map_err(|e| anyhow!(e))?;
             let mut client = FalClient::new(key);
             if let Ok(base) = std::env::var("BLAZER_FAL_QUEUE_BASE") {
@@ -433,6 +440,20 @@ mod tests {
         assert_eq!(destination(out, 0, 1, Some("image/webp")), Path::new("/p/hero.png"));
         assert_eq!(destination(out, 1, 2, None), Path::new("/p/hero-2.png"));
         assert_eq!(destination(Path::new("/p/clip"), 0, 1, Some("video/mp4")), Path::new("/p/clip.mp4"));
+    }
+
+    #[test]
+    fn the_tier_default_effort_fills_in_only_what_the_call_left_out() {
+        let mut image = GenerationOptions::default();
+        apply_default_effort(GenerationKind::Image, &mut image, "medium".into());
+        assert_eq!(image.quality.as_deref(), Some("medium"));
+        let mut asked = GenerationOptions { quality: Some("low".into()), ..Default::default() };
+        apply_default_effort(GenerationKind::Image, &mut asked, "high".into());
+        assert_eq!(asked.quality.as_deref(), Some("low"), "the call's own effort wins");
+        let mut video = GenerationOptions::default();
+        apply_default_effort(GenerationKind::Video, &mut video, "720p".into());
+        assert_eq!(video.resolution.as_deref(), Some("720p"));
+        assert_eq!(video.quality, None);
     }
 
     #[test]

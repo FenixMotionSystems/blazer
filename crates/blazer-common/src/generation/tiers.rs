@@ -85,29 +85,77 @@ impl GenerationTierConfig {
 }
 
 /// Configuration holding the three slots for Image and the three slots for Video.
+///
+/// Each list falls back to its default on its own, so a file that only
+/// changes the image tiers still loads (it used to fall back entirely, and
+/// silently).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GenerationTiersConfig {
+    #[serde(default = "default_image_tiers")]
     pub image: Vec<GenerationTierConfig>,
+    #[serde(default = "default_video_tiers")]
     pub video: Vec<GenerationTierConfig>,
 }
 
+/// Javiju's picks (2026-09-28): Muse for cost, Flare for speed, Sunburst for
+/// quality. Muse has no effort setting; Flare and Sunburst take `quality`.
+fn default_image_tiers() -> Vec<GenerationTierConfig> {
+    use GenerationTierId::*;
+    vec![
+        GenerationTierConfig::new(Cost, GenerationProvider::Fal, "muse", None),
+        GenerationTierConfig::new(Speed, GenerationProvider::Fal, "flare", Some("medium")),
+        GenerationTierConfig::new(Quality, GenerationProvider::Fal, "sunburst", Some("high")),
+    ]
+}
+
+/// Video candidates Javiju named: Wan, Seedance and MiniMax H3. For video the
+/// effort is the resolution.
+fn default_video_tiers() -> Vec<GenerationTierConfig> {
+    use GenerationTierId::*;
+    vec![
+        GenerationTierConfig::new(Cost, GenerationProvider::Fal, "wan", Some("720p")),
+        GenerationTierConfig::new(Speed, GenerationProvider::Fal, "seedance", Some("720p")),
+        GenerationTierConfig::new(Quality, GenerationProvider::Fal, "h3", Some("1080p")),
+    ]
+}
+
 impl Default for GenerationTiersConfig {
-    /// Javiju's picks (2026-09-28): Muse for cost, Flare for speed, Sunburst
-    /// for quality; video candidates Wan, Seedance and MiniMax H3.
     fn default() -> Self {
-        use GenerationTierId::*;
-        Self {
-            image: vec![
-                GenerationTierConfig::new(Cost, GenerationProvider::Fal, "muse", None),
-                GenerationTierConfig::new(Speed, GenerationProvider::Fal, "flare", Some("medium")),
-                GenerationTierConfig::new(Quality, GenerationProvider::Fal, "sunburst", Some("high")),
-            ],
-            video: vec![
-                GenerationTierConfig::new(Cost, GenerationProvider::Fal, "wan", Some("720p")),
-                GenerationTierConfig::new(Speed, GenerationProvider::Fal, "seedance", Some("720p")),
-                GenerationTierConfig::new(Quality, GenerationProvider::Fal, "h3", Some("1080p")),
-            ],
+        Self { image: default_image_tiers(), video: default_video_tiers() }
+    }
+}
+
+impl GenerationTiersConfig {
+    /// `~/.blazer/generation.json`: the TUI's own tiers (the server keeps its
+    /// own; they are never synced).
+    pub fn home_path() -> Option<std::path::PathBuf> {
+        std::env::var_os("HOME")
+            .filter(|home| !home.is_empty())
+            .map(|home| std::path::PathBuf::from(home).join(".blazer").join("generation.json"))
+    }
+
+    /// The tiers in `path`, or the defaults when there is no file or it does
+    /// not parse. Accepts the tiers at the top level or under `"tiers"`.
+    pub fn load_from(path: &std::path::Path) -> Self {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|value| serde_json::from_value(value.get("tiers").cloned().unwrap_or(value)).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn load() -> Self {
+        Self::home_path().map(|p| Self::load_from(&p)).unwrap_or_default()
+    }
+
+    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
         }
+        let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+        let partial = path.with_extension("json.part");
+        std::fs::write(&partial, text)?;
+        std::fs::rename(&partial, path)
     }
 }
 

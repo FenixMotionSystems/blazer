@@ -1,5 +1,7 @@
+pub mod bundled;
 pub mod catalog;
 pub mod client;
+pub mod describe;
 pub mod fal_input;
 pub mod openrouter_input;
 pub mod request;
@@ -7,8 +9,10 @@ pub mod schema;
 pub mod tiers;
 pub mod types;
 
+pub use bundled::*;
 pub use catalog::*;
 pub use client::*;
+pub use describe::*;
 pub use fal_input::*;
 pub use openrouter_input::*;
 pub use request::*;
