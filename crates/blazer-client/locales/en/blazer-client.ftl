@@ -840,7 +840,7 @@ help-cmd-search-detail = With no arguments it shows the chain in the order it ge
 
 help-cmd-provider-title = /provider
 help-cmd-provider-summary = Open the provider selector.
-help-cmd-provider-detail = Manages LLM providers. Subcommands: models (list), api-key (set/clear), disconnect, oracle. Opens the provider picker without arguments.
+help-cmd-provider-detail = Manages LLM providers. Subcommands: models (list), api-key (set/clear), disconnect, oracle. Opens the provider picker without arguments. For one that is not listed (PrimaLabs, a local llama.cpp, any OpenAI-compatible endpoint), pick "Custom provider…" at the end of the picker and fill in id, base URL (e.g. https://api.primalabs.ai/v1), model and key. In direct mode it is saved to ~/.blazer/providers.json with the key kept apart in the credential store; in server mode it is added to the server.
 
 help-filter-hint = type to filter (regex)
 

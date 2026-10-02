@@ -194,7 +194,7 @@ help-exit = Salir
 # ==============================================================================
 # Provider picker
 # ==============================================================================
-provider-custom = Custom provider…
+provider-custom = Proveedor personalizado…
 provider-picker-title = Provider
 provider-model-picker-title = Modelo
 provider-api-key-step = API Key
@@ -264,7 +264,7 @@ provider-custom-validation-base-url-format = Endpoint debe empezar por http:// o
 provider-custom-validation-model-required = Modelo inicial es obligatorio.
 provider-custom-validation-inline-key-required = El modo clave inline necesita una API key.
 provider-custom-validation-env-required = El modo env necesita una variable de entorno.
-provider-custom-added-activated = Provider custom '{ $id }' añadido y activado: { $url } ({ $model })
+provider-custom-added-activated = Proveedor '{ $id }' añadido y activado: { $url } ({ $model })
 provider-custom-save-error = No se pudo guardar: { $error }
 provider-no-model = sin modelo
 provider-custom-description = Configurar endpoint, modelo y autenticacion
@@ -840,7 +840,7 @@ help-cmd-search-detail = Sin argumentos muestra la cadena en el orden en que se 
 
 help-cmd-provider-title = /provider
 help-cmd-provider-summary = Abrir el selector de providers.
-help-cmd-provider-detail = Gestiona providers LLM. Subcomandos: models (listar), api-key (establecer/limpiar), disconnect, oracle. Sin argumentos abre el selector de providers.
+help-cmd-provider-detail = Gestiona providers LLM. Subcomandos: models (listar), api-key (establecer/limpiar), disconnect, oracle. Sin argumentos abre el selector de providers. Para uno que no está en la lista (PrimaLabs, un llama.cpp local, cualquier endpoint compatible con OpenAI), elige «Proveedor personalizado…» al final del selector y rellena id, URL base (p. ej. https://api.primalabs.ai/v1), modelo y clave. En modo directo se guarda en ~/.blazer/providers.json y la clave aparte, en el almacén de credenciales; en modo server se añade al server.
 
 help-filter-hint = escribe para filtrar (regex)
 

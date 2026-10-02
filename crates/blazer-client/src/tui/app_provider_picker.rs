@@ -656,6 +656,12 @@ impl App {
     }
 
     pub(super) fn provider_custom_save(&mut self) -> bool {
+        let direct = self.resolved_connection_mode_snapshot() != "server";
+        let auth_namespace = self
+            .connection_snapshot
+            .auth_namespace
+            .clone()
+            .unwrap_or_else(|| "tui".into());
         let Some(AppModal::ProviderCustom(modal)) = self.modal.as_mut() else {
             return false;
         };
@@ -715,6 +721,52 @@ impl App {
             modal.error = Some(
                 i18n::t_simple(&self.lang, "provider-custom-validation-env-required").to_string(),
             );
+            return true;
+        }
+
+        // Direct mode: no server to send it to. The provider goes to the local
+        // providers.json, its key to the credential store, and it becomes the
+        // active provider — the same three things picking a catalogue entry
+        // and typing its key does.
+        if direct {
+            let entry = direct_custom_provider_entry(
+                &provider_id,
+                &label,
+                &base_url,
+                &model,
+                &provider_kind,
+                (auth == ProviderCustomAuth::Env).then_some(api_key_env.as_str()),
+            );
+            let saved = blazer_common::llm::writable_providers_path()
+                .ok_or_else(|| "no se encuentra ~/.blazer".to_string())
+                .and_then(|path| {
+                    blazer_common::providers_store::upsert_at(&path, entry).map_err(|e| e.to_string())
+                })
+                .and_then(|()| {
+                    if auth == ProviderCustomAuth::Inline {
+                        store_provider_api_key(&auth_namespace, &provider_id, &api_key)
+                            .map(|_| ())
+                            .map_err(|e| e.to_string())
+                    } else {
+                        Ok(())
+                    }
+                });
+            match saved {
+                Ok(()) => {
+                    self.close_modal();
+                    self.handle_command(&format!("/provider {provider_id}"));
+                    self.push_system_message(i18n::t(
+                        &self.lang,
+                        "provider-custom-added-activated",
+                        &[("id", &provider_id), ("url", &base_url), ("model", &model)],
+                    ));
+                }
+                Err(error) => {
+                    if let Some(AppModal::ProviderCustom(modal)) = self.modal.as_mut() {
+                        modal.error = Some(error);
+                    }
+                }
+            }
             return true;
         }
 
@@ -1112,6 +1164,22 @@ impl App {
                             }
                         }),
                 );
+                // A provider that is not in the catalogue (PrimaLabs, a local
+                // llama.cpp, any OpenAI-compatible endpoint). Until 2026-10-02
+                // this only existed in server mode.
+                entries.push(ProviderPickerEntry {
+                    label: i18n::t_simple(&self.lang, "provider-custom").to_string(),
+                    detail: i18n::t_simple(&self.lang, "provider-custom-description").to_string(),
+                    provider_id: "custom".into(),
+                    current: false,
+                    source: ProviderPickerSource::Custom,
+                    api_key_configured: true,
+                    api_key_env: None,
+                    provider_kind: None,
+                    base_url: None,
+                    model_name: None,
+                    configured: false,
+                });
                 self.open_provider_picker_modal(
                     i18n::t_simple(&self.lang, "provider-picker-title"),
                     "Modo directo",
@@ -1123,6 +1191,37 @@ impl App {
 
     pub(super) fn update_provider_picker_filter_word(&mut self, _backspace: bool) -> bool {
         matches!(self.modal, Some(AppModal::ProviderPicker(_)))
+    }
+}
+
+/// The local entry a custom provider becomes in direct mode. The key never
+/// goes in here: `providers.json` is plain config, the key goes to the
+/// credential store (or stays in the named env var).
+pub(super) fn direct_custom_provider_entry(
+    id: &str,
+    label: &str,
+    base_url: &str,
+    model: &str,
+    provider_kind: &str,
+    api_key_env: Option<&str>,
+) -> blazer_common::llm::DirectProviderCatalogEntry {
+    blazer_common::llm::DirectProviderCatalogEntry {
+        id: id.to_string(),
+        label: (!label.is_empty()).then(|| label.to_string()),
+        base_url: base_url.to_string(),
+        default_model: Some(model.to_string()),
+        models: vec![model.to_string()],
+        api_key_env: api_key_env.map(str::to_string),
+        provider: Some(provider_kind.to_string()),
+        source: Some(
+            if base_url.contains("localhost") || base_url.contains("127.0.0.1") {
+                "local"
+            } else {
+                "cloud"
+            }
+            .to_string(),
+        ),
+        ..Default::default()
     }
 }
 
@@ -1158,6 +1257,34 @@ mod tests {
             "contextSize": null,
         }))
         .expect("the fixture matches the wire shape")
+    }
+
+    /// Direct mode had no way to add a provider of your own: the custom
+    /// modal only existed in the server branch and only knew how to POST to
+    /// the server (2026-10-02, adding PrimaLabs). The entry it writes locally
+    /// carries no key — that goes to the credential store.
+    #[test]
+    fn a_custom_provider_in_direct_mode_is_a_local_entry_without_its_key() {
+        let entry = direct_custom_provider_entry(
+            "primalabs",
+            "PrimaLabs",
+            "https://api.primalabs.ai/v1",
+            "primalabs-ai/MiMo-V2.6-Pro-RL",
+            "openai_compat",
+            None,
+        );
+        assert_eq!(entry.id, "primalabs");
+        assert_eq!(entry.label.as_deref(), Some("PrimaLabs"));
+        assert_eq!(entry.default_model.as_deref(), Some("primalabs-ai/MiMo-V2.6-Pro-RL"));
+        assert_eq!(entry.models, vec!["primalabs-ai/MiMo-V2.6-Pro-RL".to_string()]);
+        assert_eq!(entry.provider.as_deref(), Some("openai_compat"));
+        assert_eq!(entry.source.as_deref(), Some("cloud"));
+        assert!(entry.api_key.is_none(), "the key never lands in providers.json");
+
+        let local = direct_custom_provider_entry("llama", "", "http://localhost:8080/v1", "q", "openai_compat", Some("LLAMA_KEY"));
+        assert_eq!(local.source.as_deref(), Some("local"));
+        assert_eq!(local.label, None);
+        assert_eq!(local.api_key_env.as_deref(), Some("LLAMA_KEY"));
     }
 
     fn chatgpt_entry() -> ProviderPickerEntry {
