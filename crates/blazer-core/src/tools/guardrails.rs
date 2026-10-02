@@ -77,6 +77,10 @@ pub fn hard_block_reason(
         ToolType::CopyFile => {
             str_arg("to").and_then(|p| write_block(&resolve(p, ctx, cwd.as_deref()), ctx))
         }
+        // A generated file is a write like any other: approving the spend
+        // does not make ~/.ssh or a .git a place to put it.
+        ToolType::GenerateImage | ToolType::GenerateVideo => str_arg("output_path")
+            .and_then(|p| write_block(&resolve(p, ctx, cwd.as_deref()), ctx)),
         ToolType::Bash | ToolType::WorkspaceExec => {
             str_arg("command").and_then(|c| command_block(c, ctx, cwd.as_deref()))
         }
@@ -827,6 +831,10 @@ mod tests {
         assert!(block(ToolType::MoveFile, json!({ "from": "a.txt", "to": "b.txt" })).is_none());
         assert!(block(ToolType::CopyFile, json!({ "from": "a", "to": "/usr/bin/a" })).is_some());
         assert!(block(ToolType::ReadFile, json!({ "path": "~/.ssh/id_ed25519" })).is_none());
+        // A generated file lands where output_path says: same rules.
+        assert!(block(ToolType::GenerateImage, json!({ "prompt": "x", "output_path": "~/.ssh/a.png" })).is_some());
+        assert!(block(ToolType::GenerateVideo, json!({ "prompt": "x", "output_path": ".git/v.mp4" })).is_some());
+        assert!(block(ToolType::GenerateImage, json!({ "prompt": "x", "output_path": "assets/hero.png" })).is_none());
     }
 
     #[test]

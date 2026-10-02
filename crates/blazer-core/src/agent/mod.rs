@@ -330,7 +330,11 @@ impl ResolvedMcpCall {
 pub(crate) fn always_requires_approval(tool_type: &ToolType) -> bool {
     matches!(
         tool_type,
-        ToolType::OracleCall | ToolType::SkillWrite | ToolType::SkillRefine
+        ToolType::OracleCall
+            | ToolType::SkillWrite
+            | ToolType::SkillRefine
+            | ToolType::GenerateImage
+            | ToolType::GenerateVideo
     )
 }
 
@@ -7734,6 +7738,29 @@ mod approval_gating_tests {
                 !allows_tool_without_host_approval_pure(&tool, &PermissionMode::Yolo, false, false),
                 "{tool:?} asks even in YOLO"
             );
+        }
+    }
+
+    #[test]
+    fn generating_media_spends_money_so_it_always_asks() {
+        // Decided 2026-09-28: generation asks in every mode, YOLO included,
+        // and on the web's blanket-allow; the card is where the person can
+        // still change prompt, model and options before paying.
+        for tool in [ToolType::GenerateImage, ToolType::GenerateVideo] {
+            assert!(always_requires_approval(&tool), "{tool:?}");
+            for mode in [
+                PermissionMode::Default,
+                PermissionMode::AcceptEdits,
+                PermissionMode::BypassPermissions,
+                PermissionMode::Yolo,
+            ] {
+                for web in [false, true] {
+                    assert!(
+                        !allows_tool_without_host_approval_pure(&tool, &mode, web, true),
+                        "{tool:?} must ask in {mode:?} (web: {web})"
+                    );
+                }
+            }
         }
     }
 

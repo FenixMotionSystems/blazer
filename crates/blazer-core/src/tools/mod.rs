@@ -84,6 +84,7 @@ pub(crate) mod git_backup;
 pub mod browser;
 pub mod computer_use;
 pub mod file;
+pub mod generate;
 pub mod image;
 pub mod memory;
 pub mod parser;
@@ -1101,6 +1102,12 @@ impl ToolExecutor {
                 }
             }
 
+            ToolType::GenerateImage => {
+                generate::generate(blazer_common::generation::GenerationKind::Image, &args).await
+            }
+            ToolType::GenerateVideo => {
+                generate::generate(blazer_common::generation::GenerationKind::Video, &args).await
+            }
             ToolType::ImageAnalysis => {
                 image::analyze(
                     &args,

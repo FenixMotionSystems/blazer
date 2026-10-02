@@ -161,6 +161,14 @@ pub enum ToolType {
     /// Analogy: the local model is the student, the oracle is the teacher.
     OracleCall,
 
+    // --- Media generation ---
+    /// Create or edit an image with a paid provider (fal, OpenRouter).
+    /// ALWAYS requires user approval — it spends money.
+    GenerateImage,
+    /// Create a video from text, frames or references, or edit one.
+    /// ALWAYS requires user approval — it spends money.
+    GenerateVideo,
+
     // --- Planning & State (CRUD Todo) ---
     /// Add new items to the todo list.
     TodoCreate,
@@ -392,6 +400,8 @@ impl ToolType {
             Self::Lsp => "lsp",
             Self::AskUser => "ask_user",
             Self::OracleCall => "oracle_call",
+            Self::GenerateImage => "generate_image",
+            Self::GenerateVideo => "generate_video",
             Self::TodoCreate => "todo_create",
             Self::TodoEdit => "todo_edit",
             Self::TodoDelete => "todo_delete",
@@ -506,6 +516,8 @@ impl ToolType {
             "lsp" | "Lsp" => Some(Self::Lsp),
             "ask_user" | "AskUser" | "question" => Some(Self::AskUser),
             "oracle_call" | "OracleCall" | "oracle" | "consult_oracle" => Some(Self::OracleCall),
+            "generate_image" | "GenerateImage" | "image_generate" | "create_image" => Some(Self::GenerateImage),
+            "generate_video" | "GenerateVideo" | "video_generate" | "create_video" => Some(Self::GenerateVideo),
             "todo_create" | "TodoCreate" => Some(Self::TodoCreate),
             "todo_edit" | "TodoEdit" => Some(Self::TodoEdit),
             "todo_delete" | "TodoDelete" => Some(Self::TodoDelete),
@@ -642,6 +654,8 @@ impl ToolType {
             Self::Search => "Search file contents (legacy alias for grep)",
             Self::AskUser => "Ask the user a question and get their response",
             Self::OracleCall => "Consult a powerful cloud oracle model when stuck on a problem the local agent cannot resolve on its own",
+            Self::GenerateImage => "Create an image from a prompt, or edit one (pass `image`), with a paid model. Every call costs money and waits for the person's approval, where they can adjust prompt, model and options. Write the prompt in English and in detail: subject, composition, style, light, text to render. `model` is a tier (ember = cheapest, bolt = fastest, blaze = best), a named model (muse, flare, sunburst), a fal endpoint id or `openrouter:<model>`; leave it out to use bolt. Inputs (`image`, `references`) are file paths or https URLs — look at an image before referencing it so the prompt matches what it shows. The result is saved to `output_path`",
+            Self::GenerateVideo => "Create a video with a paid model: from text, from a first (and optionally last) frame, from reference images/videos/audio, or by editing a video. Every call costs money and waits for the person's approval. Write the prompt in English, describing motion and camera, not only the scene. `model` is a tier (ember, bolt, blaze), a named model (seedance, wan, h3, h3-max, kling, veo, omni), a fal endpoint id or `openrouter:<model>`; leave it out to use bolt. The operation follows from the inputs you give. Not every model takes every input or duration: what does not fit is reported back, not silently changed. The result is saved to `output_path`",
             Self::TodoCreate => "Add new items to the todo list",
             Self::TodoEdit => "Modify text, priority, or status of an existing todo item",
             Self::TodoDelete => "Remove specific items from the todo list by ID",
@@ -747,6 +761,8 @@ impl ToolType {
             Self::Lsp => "💡",
             Self::AskUser => "💬",
             Self::OracleCall => "🔮",
+            Self::GenerateImage => "🖼",
+            Self::GenerateVideo => "🎬",
             Self::TodoCreate => "✅",
             Self::TodoEdit => "✅",
             Self::TodoDelete => "✅",
@@ -896,6 +912,8 @@ impl ToolType {
                 | Self::SuperShellSpawn
                 | Self::SuperShellWrite
                 | Self::SuperShellKill
+                | Self::GenerateImage // spends money and writes a file
+                | Self::GenerateVideo
         )
     }
 
@@ -906,7 +924,14 @@ impl ToolType {
 
     /// Tools that require network access.
     pub fn is_network(&self) -> bool {
-        matches!(self, Self::WebFetch | Self::WebSearch | Self::ImageAnalysis)
+        matches!(
+            self,
+            Self::WebFetch
+                | Self::WebSearch
+                | Self::ImageAnalysis
+                | Self::GenerateImage
+                | Self::GenerateVideo
+        )
     }
 
     /// Tools that are internal (not directly callable by user, used by agent).
@@ -979,6 +1004,8 @@ impl ToolType {
             Self::Lsp,
             Self::AskUser,
             Self::OracleCall,
+            Self::GenerateImage,
+            Self::GenerateVideo,
             Self::TodoCreate,
             Self::TodoEdit,
             Self::TodoDelete,
@@ -1850,6 +1877,74 @@ impl ToolType {
                     }
                 },
                 "required": ["stuck_on", "question"]
+            }),
+
+            Self::GenerateImage => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "prompt": {
+                        "type": "string",
+                        "description": "What to create or what to change, in English and in detail: subject, composition, style, light, any text to render. For an edit, say what changes and what must stay."
+                    },
+                    "output_path": {
+                        "type": "string",
+                        "description": "Where to save the result, relative to the project (e.g. \"assets/hero.png\"). With count > 1, files get -1, -2… before the extension."
+                    },
+                    "model": {
+                        "type": "string",
+                        "description": "A tier (ember = cheapest, bolt = fastest, blaze = best quality), a named model (muse, flare, sunburst), a fal endpoint id, or openrouter:<model>. Default: bolt."
+                    },
+                    "image": {
+                        "type": "string",
+                        "description": "The image to edit: a file path or an https URL. Giving it makes this an edit."
+                    },
+                    "references": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Reference images (paths or URLs) for style, subject or layout."
+                    },
+                    "aspect_ratio": { "type": "string", "description": "\"1:1\", \"16:9\", \"9:16\", \"4:3\", \"3:4\"." },
+                    "quality": { "type": "string", "description": "\"low\", \"medium\", \"high\" — where the model offers it; higher costs more." },
+                    "count": { "type": "integer", "description": "How many images (default 1). Each one costs." },
+                    "output_format": { "type": "string", "description": "\"png\", \"jpeg\" or \"webp\"." },
+                    "background": { "type": "string", "description": "\"transparent\", \"opaque\" or \"auto\", where supported." },
+                    "seed": { "type": "integer" },
+                    "description": { "type": "string", "description": "One sentence for the person: what this image is for." }
+                },
+                "required": ["prompt", "output_path"]
+            }),
+
+            Self::GenerateVideo => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "prompt": {
+                        "type": "string",
+                        "description": "In English: the scene, what moves and how, the camera (pan, dolly, static), pace and mood. For an edit, what changes."
+                    },
+                    "output_path": {
+                        "type": "string",
+                        "description": "Where to save the video, relative to the project (e.g. \"media/intro.mp4\")."
+                    },
+                    "model": {
+                        "type": "string",
+                        "description": "A tier (ember, bolt, blaze), a named model (seedance, wan, h3, h3-max, kling, veo, omni), a fal endpoint id, or openrouter:<model>. Default: bolt."
+                    },
+                    "first_frame": { "type": "string", "description": "Image to start from (path or URL). Makes this image-to-video." },
+                    "last_frame": { "type": "string", "description": "Image to end on (path or URL); needs first_frame." },
+                    "reference_images": { "type": "array", "items": { "type": "string" }, "description": "Images that guide look, characters or objects." },
+                    "reference_videos": { "type": "array", "items": { "type": "string" }, "description": "Videos that guide motion or style." },
+                    "reference_audios": { "type": "array", "items": { "type": "string" }, "description": "Audio to follow (music, ambience)." },
+                    "lipsync_audio": { "type": "string", "description": "Speech the character's lips should follow." },
+                    "video": { "type": "string", "description": "A video to edit (path or URL). Makes this a video edit." },
+                    "duration": { "type": "integer", "description": "Length in seconds. Longer costs more; the nearest length the model offers is used and reported." },
+                    "resolution": { "type": "string", "description": "\"480p\", \"720p\", \"1080p\", \"4k\"." },
+                    "aspect_ratio": { "type": "string", "description": "\"16:9\", \"9:16\", \"1:1\"…" },
+                    "audio": { "type": "boolean", "description": "Generate a soundtrack, where the model can." },
+                    "negative_prompt": { "type": "string", "description": "What to avoid, where supported." },
+                    "seed": { "type": "integer" },
+                    "description": { "type": "string", "description": "One sentence for the person: what this video is for." }
+                },
+                "required": ["prompt", "output_path"]
             }),
 
             Self::TodoCreate => serde_json::json!({
@@ -3131,6 +3226,8 @@ impl ToolType {
             Self::AskUser => "question: str, options?: [str] (use ['none'] for freeform-only)",
             Self::ProposePlan => "summary: str, plan_file?: str",
             Self::OracleCall => "stuck_on: str, question: str",
+            Self::GenerateImage => "prompt: str, output_path: str, model?: str, image?: str",
+            Self::GenerateVideo => "prompt: str, output_path: str, model?: str, first_frame?: str",
             Self::TodoCreate => "items: [{title: str}]",
             Self::TodoEdit => "item_id: int, title?: str, status?: str",
             Self::TodoDelete => "item_ids: [int]",
@@ -3235,6 +3332,12 @@ impl ToolType {
             Self::ProposePlan => "summary: str (one line naming what the plan investigates), plan_file?: str",
             Self::OracleCall => {
                 "stuck_on: str, question: str, context_summary?: str, relevant_files?: [str]"
+            }
+            Self::GenerateImage => {
+                "prompt: str, output_path: str, model?: str, image?: str (to edit), references?: [str], aspect_ratio?: str, quality?: str, count?: int, output_format?: str, background?: str, seed?: int, description?: str"
+            }
+            Self::GenerateVideo => {
+                "prompt: str, output_path: str, model?: str, first_frame?: str, last_frame?: str, reference_images?: [str], reference_videos?: [str], reference_audios?: [str], lipsync_audio?: str, video?: str (to edit), duration?: int (s), resolution?: str, aspect_ratio?: str, audio?: bool, negative_prompt?: str, seed?: int, description?: str"
             }
             Self::TodoCreate => "items: [{title: str, priority?: str}]",
             Self::TodoEdit => "item_id: int, title?: str, priority?: str, status?: str",
@@ -4368,6 +4471,8 @@ impl AppToolConfig {
         Self {
             app_id: "tui".into(),
             enabled_tools: vec![
+                ToolType::GenerateImage,
+                ToolType::GenerateVideo,
                 ToolType::ReadFile,
                 ToolType::WriteFile,
                 ToolType::EditFile,
