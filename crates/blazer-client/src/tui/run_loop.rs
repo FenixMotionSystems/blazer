@@ -29,6 +29,58 @@ fn is_modifier_only(key: &KeyEvent) -> bool {
     matches!(key.code, KeyCode::Modifier(_))
 }
 
+/// Whether a key held down keeps acting. With the kitty keyboard protocol
+/// (REPORT_EVENT_TYPES) a held key arrives as `Repeat`, and only ↑/↓ were let
+/// through: holding Backspace, Delete, ←/→ or a letter did nothing after the
+/// first press, in every input and modal (2026-10-02). Enter, Esc and Tab stay
+/// single: repeating them would send, close or jump on their own. Ctrl/Alt
+/// letter chords stay single too; Ctrl+Backspace/Delete repeat (word by word).
+fn repeat_keeps_acting(key: &KeyEvent) -> bool {
+    match key.code {
+        KeyCode::Backspace
+        | KeyCode::Delete
+        | KeyCode::Left
+        | KeyCode::Right
+        | KeyCode::Up
+        | KeyCode::Down
+        | KeyCode::PageUp
+        | KeyCode::PageDown => true,
+        KeyCode::Char(_) => !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod key_repeat_tests {
+    use super::repeat_keeps_acting;
+    use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+
+    fn held(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        let mut key = KeyEvent::new(code, modifiers);
+        key.kind = KeyEventKind::Repeat;
+        key
+    }
+
+    #[test]
+    fn editing_keys_repeat_when_held() {
+        for code in [KeyCode::Backspace, KeyCode::Delete, KeyCode::Left, KeyCode::Right, KeyCode::Up, KeyCode::Down] {
+            assert!(repeat_keeps_acting(&held(code, KeyModifiers::NONE)), "{code:?}");
+        }
+        assert!(repeat_keeps_acting(&held(KeyCode::Backspace, KeyModifiers::CONTROL)));
+        assert!(repeat_keeps_acting(&held(KeyCode::Char('a'), KeyModifiers::NONE)));
+        assert!(repeat_keeps_acting(&held(KeyCode::Char('A'), KeyModifiers::SHIFT)));
+    }
+
+    #[test]
+    fn keys_that_send_close_or_chord_do_not_repeat() {
+        for code in [KeyCode::Enter, KeyCode::Esc, KeyCode::Tab] {
+            assert!(!repeat_keeps_acting(&held(code, KeyModifiers::NONE)), "{code:?}");
+        }
+        assert!(!repeat_keeps_acting(&held(KeyCode::Char('c'), KeyModifiers::CONTROL)));
+        assert!(!repeat_keeps_acting(&held(KeyCode::Char('x'), KeyModifiers::ALT)));
+    }
+}
+
 #[cfg(test)]
 mod ctrl_c_event_tests {
     use super::*;
@@ -750,8 +802,7 @@ where
                         Event::Key(key) if is_modifier_only(&key) => {}
                         Event::Key(key)
                             if key.kind == KeyEventKind::Press
-                                || (key.kind == KeyEventKind::Repeat
-                                    && matches!(key.code, KeyCode::Up | KeyCode::Down)) =>
+                                || (key.kind == KeyEventKind::Repeat && repeat_keeps_acting(&key)) =>
                         {
                             // What the terminal actually sent, before any arm
                             // of the match below decides to swallow it.

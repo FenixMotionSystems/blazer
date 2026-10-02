@@ -1701,8 +1701,48 @@ fn word_delete_left(app: &mut App) {
     if app.update_provider_picker_filter_word(true) {
         return;
     }
-    if app.modal.is_some() {
-        return;
+    // Text fields in modals: the last word of the focused field. Until
+    // 2026-10-02 any open modal made Ctrl+Backspace do nothing here.
+    match app.modal.as_mut() {
+        Some(AppModal::ProviderCustom(modal)) => {
+            modal.delete_word();
+            modal.error = None;
+            return;
+        }
+        Some(AppModal::AgentNew(modal)) => {
+            modal.delete_word();
+            return;
+        }
+        Some(AppModal::Sync(modal)) => {
+            for _ in 0..text_utils::last_word_char_count(&modal.new_slug_name) {
+                modal.backspace();
+            }
+            return;
+        }
+        Some(AppModal::TaskModels(modal)) => {
+            let row = modal.selected;
+            if let Some(text) = modal.model_text.get_mut(row) {
+                let n = text_utils::last_word_char_count(text);
+                for _ in 0..n {
+                    text.pop();
+                }
+            }
+            return;
+        }
+        Some(AppModal::GenerationTiers(modal)) => {
+            if let Some(text) = modal.typing.as_mut() {
+                let n = text_utils::last_word_char_count(text);
+                for _ in 0..n {
+                    text.pop();
+                }
+                if text.is_empty() {
+                    modal.typing = None;
+                }
+            }
+            return;
+        }
+        Some(_) => return,
+        None => {}
     }
     if app.deny_input.is_some() {
         if let Some(ref mut di) = app.deny_input {

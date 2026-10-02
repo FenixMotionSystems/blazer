@@ -65,6 +65,28 @@ fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '_'
 }
 
+/// How many characters Ctrl+Backspace removes from the end of `s`: the last
+/// word and the spaces after it, by the same rule as the main input. Modals
+/// that only know how to pop one character call their backspace this often.
+pub fn last_word_char_count(s: &str) -> usize {
+    let start = previous_word_boundary(s, s.len());
+    s[start..].chars().count()
+}
+
+#[cfg(test)]
+mod last_word_tests {
+    use super::last_word_char_count;
+
+    #[test]
+    fn counts_the_last_word_and_its_trailing_spaces() {
+        assert_eq!(last_word_char_count("hola mundo"), 5);
+        assert_eq!(last_word_char_count("hola mundo  "), 7);
+        assert_eq!(last_word_char_count("https://api.primalabs.ai/v1"), 2);
+        assert_eq!(last_word_char_count("año"), 3);
+        assert_eq!(last_word_char_count(""), 0);
+    }
+}
+
 pub fn previous_word_boundary(s: &str, cursor: usize) -> usize {
     if cursor == 0 {
         return 0;

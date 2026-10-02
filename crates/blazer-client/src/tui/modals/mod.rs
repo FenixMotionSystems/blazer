@@ -114,8 +114,11 @@ impl ProviderCustomAuth {
         }
     }
 
-    pub fn cycle(self, delta: isize) -> Self {
-        let options = [Self::None, Self::Inline, Self::Env];
+    /// `allow_env` is false in server mode: the variable would be read on the
+    /// server, not here — the same reason the web dropped it (2026-07-20).
+    pub fn cycle(self, delta: isize, allow_env: bool) -> Self {
+        let options: &[Self] =
+            if allow_env { &[Self::None, Self::Inline, Self::Env] } else { &[Self::None, Self::Inline] };
         let idx = options.iter().position(|v| *v == self).unwrap_or(0);
         let n = options.len() as isize;
         options[(idx as isize + delta).rem_euclid(n) as usize]
@@ -125,13 +128,17 @@ impl ProviderCustomAuth {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProviderCustomFormat {
     OpenAiCompat,
+    /// OpenAI's `/responses` wire format. The core has had its own client for
+    /// it all along; the form just never offered it.
+    OpenAiResponses,
     AnthropicCompat,
 }
 
 impl ProviderCustomFormat {
     pub fn label(self) -> &'static str {
         match self {
-            Self::OpenAiCompat => "OpenAI-compatible",
+            Self::OpenAiCompat => "OpenAI-compatible (Chat Completions)",
+            Self::OpenAiResponses => "OpenAI Responses",
             Self::AnthropicCompat => "Anthropic SDK",
         }
     }
@@ -139,12 +146,13 @@ impl ProviderCustomFormat {
     pub fn provider_kind(self) -> &'static str {
         match self {
             Self::OpenAiCompat => "openai_compat",
+            Self::OpenAiResponses => "openai_responses",
             Self::AnthropicCompat => "anthropic_compat",
         }
     }
 
     pub fn cycle(self, delta: isize) -> Self {
-        let options = [Self::OpenAiCompat, Self::AnthropicCompat];
+        let options = [Self::OpenAiCompat, Self::OpenAiResponses, Self::AnthropicCompat];
         let idx = options.iter().position(|v| *v == self).unwrap_or(0);
         let n = options.len() as isize;
         options[(idx as isize + delta).rem_euclid(n) as usize]
@@ -405,6 +413,22 @@ impl AgentNewModal {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Ctrl+Backspace: the last word of the focused text field.
+    pub fn delete_word(&mut self) {
+        let text = match self.focused_field {
+            AgentFormField::Name if self.editing.is_none() => self.name.as_str(),
+            AgentFormField::Model if !self.model_is_dropdown_mode() => self.model_text.as_str(),
+            AgentFormField::Description => self.description.as_str(),
+            AgentFormField::SystemPrompt => self.system_prompt.as_str(),
+            AgentFormField::ReasoningEffort => self.reasoning_effort.as_str(),
+            AgentFormField::MaxIterations => self.max_iterations.as_str(),
+            _ => return,
+        };
+        for _ in 0..crate::tui::text_utils::last_word_char_count(text) {
+            self.backspace();
         }
     }
 
@@ -1279,10 +1303,16 @@ pub struct ProviderCustomModal {
     pub api_key_env: String,
     pub show_key: bool,
     pub error: Option<String>,
+    /// Direct mode only: there the variable is read in this terminal.
+    pub allow_env: bool,
 }
 
 impl ProviderCustomModal {
     pub fn new() -> Self {
+        Self::with_env(true)
+    }
+
+    pub fn with_env(allow_env: bool) -> Self {
         Self {
             focused_field: ProviderCustomField::Id,
             id: String::new(),
@@ -1295,15 +1325,36 @@ impl ProviderCustomModal {
             api_key_env: String::new(),
             show_key: false,
             error: None,
+            allow_env,
+        }
+    }
+
+    /// A field shown greyed out (the key when there is no key or it comes
+    /// from a variable, the variable when it does not) is skipped by Tab.
+    pub fn field_is_active(&self, field: ProviderCustomField) -> bool {
+        match field {
+            ProviderCustomField::ApiKey => self.auth == ProviderCustomAuth::Inline,
+            ProviderCustomField::ApiKeyEnv => self.auth == ProviderCustomAuth::Env,
+            _ => true,
         }
     }
 
     pub fn focus_next(&mut self) {
-        self.focused_field = self.focused_field.next();
+        for _ in 0..ProviderCustomField::ALL.len() {
+            self.focused_field = self.focused_field.next();
+            if self.field_is_active(self.focused_field) {
+                return;
+            }
+        }
     }
 
     pub fn focus_prev(&mut self) {
-        self.focused_field = self.focused_field.prev();
+        for _ in 0..ProviderCustomField::ALL.len() {
+            self.focused_field = self.focused_field.prev();
+            if self.field_is_active(self.focused_field) {
+                return;
+            }
+        }
     }
 
     pub fn cycle_option(&mut self, delta: isize) -> bool {
@@ -1313,10 +1364,31 @@ impl ProviderCustomModal {
                 true
             }
             ProviderCustomField::Auth => {
-                self.auth = self.auth.cycle(delta);
+                self.auth = self.auth.cycle(delta, self.allow_env);
                 true
             }
             _ => false,
+        }
+    }
+
+    /// The text of the focused field, for word deletion.
+    pub fn focused_text(&self) -> Option<&str> {
+        Some(match self.focused_field {
+            ProviderCustomField::Id => &self.id,
+            ProviderCustomField::Label => &self.label,
+            ProviderCustomField::BaseUrl => &self.base_url,
+            ProviderCustomField::Model => &self.model,
+            ProviderCustomField::ApiKey => &self.api_key,
+            ProviderCustomField::ApiKeyEnv => &self.api_key_env,
+            ProviderCustomField::Format | ProviderCustomField::Auth => return None,
+        })
+    }
+
+    /// Ctrl+Backspace: the last word of the focused field.
+    pub fn delete_word(&mut self) {
+        let n = self.focused_text().map(crate::tui::text_utils::last_word_char_count).unwrap_or(0);
+        for _ in 0..n {
+            self.backspace();
         }
     }
 

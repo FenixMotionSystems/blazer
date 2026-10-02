@@ -605,7 +605,8 @@ impl App {
     }
 
     pub(super) fn open_provider_custom_modal(&mut self) {
-        self.modal = Some(AppModal::ProviderCustom(ProviderCustomModal::new()));
+        let direct = self.resolved_connection_mode_snapshot() != "server";
+        self.modal = Some(AppModal::ProviderCustom(ProviderCustomModal::with_env(direct)));
         self.modal_scroll = 0;
     }
 
@@ -1189,8 +1190,18 @@ impl App {
         }
     }
 
+    /// Ctrl+Backspace in the provider picker. It used to only claim the key
+    /// (returning true) and delete nothing, so the API-key field ignored it.
     pub(super) fn update_provider_picker_filter_word(&mut self, _backspace: bool) -> bool {
-        matches!(self.modal, Some(AppModal::ProviderPicker(_)))
+        let Some(AppModal::ProviderPicker(modal)) = self.modal.as_mut() else {
+            return false;
+        };
+        if let Some(step) = modal.api_key_step.as_mut() {
+            let start = super::text_utils::previous_word_boundary(&step.input, step.cursor);
+            step.input.replace_range(start..step.cursor, "");
+            step.cursor = start;
+        }
+        true
     }
 }
 

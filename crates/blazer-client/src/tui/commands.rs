@@ -765,6 +765,7 @@ impl App {
                         // backend on a Kimi environment variable.
                         let is_chatgpt = provider_trimmed == "chatgpt";
                         match self.update_client_connection(|connection| {
+                            let previous_provider = connection.provider.clone();
                             connection.mode = Some("direct".into());
                             connection.provider = Some(provider_trimmed.clone());
                             if is_chatgpt {
@@ -790,32 +791,11 @@ impl App {
                                     connection.model_name = None;
                                 }
                             } else if let Some(entry) = catalog {
-                                connection.base_url = Some(entry.base_url);
-                                if connection
-                                    .api_key
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .filter(|value| !value.is_empty())
-                                    .is_none()
-                                    && connection
-                                        .api_key_env
-                                        .as_deref()
-                                        .map(str::trim)
-                                        .filter(|value| !value.is_empty())
-                                        .is_none()
-                                {
-                                    connection.api_key_env = entry.api_key_env;
-                                }
-                                if connection
-                                    .model
-                                    .as_deref()
-                                    .map(str::trim)
-                                    .filter(|value| !value.is_empty())
-                                    .is_none()
-                                {
-                                    connection.model = entry.default_model;
-                                    connection.model_name = None;
-                                }
+                                switch_connection_to_catalog_provider(
+                                    connection,
+                                    previous_provider.as_deref(),
+                                    entry,
+                                );
                             }
                         }) {
                             Ok(path) => {
@@ -1285,5 +1265,90 @@ impl App {
             }
         }
         self.save_history();
+    }
+}
+
+/// Point the connection at a catalogue provider.
+///
+/// Changing provider takes the new one's settings and drops the old one's:
+/// its inline key, its key variable, its wire format and a model it does not
+/// serve. Keeping them was the bug the ChatGPT arm above already warns about,
+/// and it bit again on 2026-10-02: after OpenCode, PrimaLabs inherited
+/// `api_key_env = "OPENCODE_API_KEY"` and `api_format = "responses"`.
+/// Re-selecting the same provider keeps what is there.
+pub(super) fn switch_connection_to_catalog_provider(
+    connection: &mut super::models::BlazerClientTomlConnection,
+    previous_provider: Option<&str>,
+    entry: blazer_common::llm::DirectProviderCatalogEntry,
+) {
+    let changed = previous_provider.map(str::trim) != Some(entry.id.trim());
+    let blank = |value: &Option<String>| value.as_deref().map(str::trim).filter(|v| !v.is_empty()).is_none();
+    connection.base_url = Some(entry.base_url.clone());
+    if changed {
+        connection.api_key = None;
+        connection.api_key_env = entry.api_key_env.clone();
+        connection.api_format = None;
+        let served = connection
+            .model
+            .as_deref()
+            .is_some_and(|model| entry.models.iter().any(|m| m == model) || entry.default_model.as_deref() == Some(model));
+        if !served {
+            connection.model = entry.default_model.clone();
+            connection.model_name = None;
+        }
+        return;
+    }
+    if blank(&connection.api_key) && blank(&connection.api_key_env) {
+        connection.api_key_env = entry.api_key_env.clone();
+    }
+    if blank(&connection.model) {
+        connection.model = entry.default_model.clone();
+        connection.model_name = None;
+    }
+}
+
+#[cfg(test)]
+mod provider_switch_tests {
+    use super::switch_connection_to_catalog_provider;
+    use crate::tui::models::BlazerClientTomlConnection;
+    use blazer_common::llm::DirectProviderCatalogEntry;
+
+    fn primalabs() -> DirectProviderCatalogEntry {
+        DirectProviderCatalogEntry {
+            id: "primalabs".into(),
+            base_url: "https://api.primalabs.ai/v1".into(),
+            default_model: Some("primalabs-ai/MiMo-V2.6-Pro".into()),
+            models: vec!["primalabs-ai/MiMo-V2.6-Pro".into()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn switching_provider_drops_the_old_ones_key_format_and_model() {
+        let mut connection = BlazerClientTomlConnection {
+            provider: Some("opencode-go".into()),
+            api_key_env: Some("OPENCODE_API_KEY".into()),
+            api_format: Some("responses".into()),
+            model: Some("glm-5.3".into()),
+            ..Default::default()
+        };
+        switch_connection_to_catalog_provider(&mut connection, Some("opencode-go"), primalabs());
+        assert_eq!(connection.base_url.as_deref(), Some("https://api.primalabs.ai/v1"));
+        assert_eq!(connection.api_key_env, None);
+        assert_eq!(connection.api_format, None);
+        assert_eq!(connection.model.as_deref(), Some("primalabs-ai/MiMo-V2.6-Pro"));
+    }
+
+    #[test]
+    fn reselecting_the_same_provider_keeps_what_is_there() {
+        let mut connection = BlazerClientTomlConnection {
+            provider: Some("primalabs".into()),
+            api_format: Some("responses".into()),
+            model: Some("primalabs-ai/DeepSeek-V4-Flash-0731".into()),
+            ..Default::default()
+        };
+        switch_connection_to_catalog_provider(&mut connection, Some("primalabs"), primalabs());
+        assert_eq!(connection.api_format.as_deref(), Some("responses"));
+        assert_eq!(connection.model.as_deref(), Some("primalabs-ai/DeepSeek-V4-Flash-0731"));
     }
 }

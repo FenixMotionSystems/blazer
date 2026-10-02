@@ -261,8 +261,17 @@ impl App {
         true
     }
 
+    /// Ctrl+Backspace in the model picker's filter. It used to claim the key
+    /// and delete nothing.
     pub(super) fn update_model_picker_filter_word(&mut self, _backspace: bool) -> bool {
-        matches!(self.modal, Some(AppModal::ModelPicker(_)))
+        let n = match self.modal.as_ref() {
+            Some(AppModal::ModelPicker(modal)) => super::text_utils::last_word_char_count(&modal.filter),
+            _ => return false,
+        };
+        for _ in 0..n {
+            self.update_model_picker_filter(None, true);
+        }
+        true
     }
 
     pub(super) async fn confirm_model_picker(&mut self) -> bool {

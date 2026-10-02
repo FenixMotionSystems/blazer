@@ -260,11 +260,29 @@ impl App {
     fn catalog_model_context_tokens(provider_id: &str, model: Option<&str>) -> Option<usize> {
         let model = model.map(str::trim).filter(|m| !m.is_empty())?;
         let cwd = std::env::current_dir().ok();
-        let entry = load_direct_provider_catalog(cwd.as_deref())
-            .into_iter()
-            .find(|entry| {
-                entry.id == blazer_common::models_dev::normalize_provider_id(provider_id)
-            })?;
+        let catalog = load_direct_provider_catalog(cwd.as_deref());
+        model_context_from_catalog(&catalog, provider_id, model)
+    }
+}
+
+/// The context window of `model` served by `provider_id`, from the catalog:
+/// the provider's own per-model size, then (for a model it does not list,
+/// or lists without a size) the size its origin lab publishes, then the
+/// provider's flat window.
+///
+/// The origin step is what a provider outside models.dev needs for every
+/// model, not only the ones in its list: PrimaLabs added by hand listed only
+/// MiMo, so picking `primalabs-ai/DeepSeek-V4-Flash-0731` afterwards fell to
+/// the 8k floor (2026-10-02) although DeepSeek publishes 1M for it.
+pub(super) fn model_context_from_catalog(
+    catalog: &[blazer_common::llm::DirectProviderCatalogEntry],
+    provider_id: &str,
+    model: &str,
+) -> Option<usize> {
+    {
+        let entry = catalog.iter().find(|entry| {
+            entry.id == blazer_common::models_dev::normalize_provider_id(provider_id)
+        })?;
         if let Some(size) = entry
             .model_context_sizes
             .get(model)
@@ -288,6 +306,22 @@ impl App {
         if by_suffix.is_some() {
             return by_suffix;
         }
+        // Not in the provider's own table: where does this model come from?
+        // `find_model_origin` strips the org prefix and known suffixes
+        // (-rl, dates) and prefers the lab that publishes the bare id. The
+        // provider itself is left out, or its own listing would match.
+        let others: Vec<_> = catalog.iter().filter(|other| other.id != entry.id).cloned().collect();
+        if let Some(origin) = blazer_common::models_dev::find_model_origin(model, &others) {
+            let size = others
+                .iter()
+                .find(|other| other.id == origin.provider_id)
+                .and_then(|other| other.model_context_sizes.get(&origin.model_key))
+                .copied()
+                .filter(|value| *value > 0);
+            if let Some(size) = size {
+                return Some(size as usize);
+            }
+        }
         // The endpoint serves models the catalog has not caught up with — Kimi
         // For Coding answers to `kimi-for-coding` and `kimi-k2.7-code` for what
         // the catalog still calls `k2p7`. Falling to the 8k floor there told the
@@ -301,7 +335,9 @@ impl App {
             .filter(|value| *value > 0)
             .map(|v| v as usize)
     }
+}
 
+impl App {
     fn resolved_max_context_tokens_uncached(&self) -> usize {
         // 1. Env escape-hatch.
         if let Ok(value) = std::env::var("CODEX_MAX_CONTEXT_TOKENS") {
@@ -581,6 +617,55 @@ pub(crate) fn resolve_context_from_map(
                 .unwrap_or(false);
         (matches && *size > 0).then_some(*size as usize)
     })
+}
+
+#[cfg(test)]
+mod origin_context_tests {
+    use super::model_context_from_catalog;
+    use blazer_common::llm::DirectProviderCatalogEntry;
+
+    fn entry(id: &str, models: &[&str], sizes: &[(&str, u32)]) -> DirectProviderCatalogEntry {
+        DirectProviderCatalogEntry {
+            id: id.into(),
+            base_url: format!("https://{id}.example/v1"),
+            models: models.iter().map(|m| m.to_string()).collect(),
+            model_context_sizes: sizes.iter().map(|(m, s)| (m.to_string(), *s)).collect(),
+            ..Default::default()
+        }
+    }
+
+    // Live 2026-10-02: PrimaLabs added by hand listing only MiMo; picking
+    // DeepSeek V4 Flash afterwards showed "6.9k/8.2k ctx" for a 1M model.
+    #[test]
+    fn a_model_the_provider_does_not_list_takes_its_origin_labs_window() {
+        let catalog = vec![
+            entry("primalabs", &["primalabs-ai/MiMo-V2.6-Pro"], &[]),
+            entry("deepseek", &["deepseek-v4-flash"], &[("deepseek-v4-flash", 1_000_000)]),
+            entry("xiaomi", &["mimo-v2.6-pro"], &[("mimo-v2.6-pro", 1_048_576)]),
+        ];
+        assert_eq!(
+            model_context_from_catalog(&catalog, "primalabs", "primalabs-ai/DeepSeek-V4-Flash-0731"),
+            Some(1_000_000)
+        );
+        assert_eq!(
+            model_context_from_catalog(&catalog, "primalabs", "primalabs-ai/MiMo-V2.6-Pro"),
+            Some(1_048_576)
+        );
+        // Nothing known anywhere: no number invented.
+        assert_eq!(model_context_from_catalog(&catalog, "primalabs", "primalabs-ai/Unknown-1"), None);
+    }
+
+    #[test]
+    fn the_providers_own_size_still_wins() {
+        let catalog = vec![
+            entry("primalabs", &["primalabs-ai/DeepSeek-V4-Flash-0731"], &[("primalabs-ai/DeepSeek-V4-Flash-0731", 500_000)]),
+            entry("deepseek", &["deepseek-v4-flash"], &[("deepseek-v4-flash", 1_000_000)]),
+        ];
+        assert_eq!(
+            model_context_from_catalog(&catalog, "primalabs", "primalabs-ai/DeepSeek-V4-Flash-0731"),
+            Some(500_000)
+        );
+    }
 }
 
 #[cfg(test)]
