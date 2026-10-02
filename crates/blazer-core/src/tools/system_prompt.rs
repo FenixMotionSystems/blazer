@@ -252,6 +252,10 @@ fn should_expose_in_prompt(
             | ToolType::UpdateAgentDraft
             | ToolType::ActivateGoal
             | ToolType::RenderPdfPages
+            // Paid generation: always asks first (agent/mod.rs
+            // always_requires_approval), so offering it is safe.
+            | ToolType::GenerateImage
+            | ToolType::GenerateVideo
     ) && workload != Some(PromptWorkload::Autonomous)
         && !(surface == Some("web")
             && matches!(
@@ -672,6 +676,31 @@ mod tests {
         assert!(prompt.contains("executes nothing"));
         // Recency: the rule is repeated at the end of the tool rules.
         assert!(prompt.contains("- To act, write the `<tool_call>` block in the same reply."));
+    }
+
+    // Live 2026-10-02: the TUI advertised generate_image/generate_video but
+    // the core's allowlist for non-web surfaces did not have them, so they
+    // never reached the prompt (nor the parser) and the agent said it had no
+    // way to generate. The tool and the tier section were each tested; the
+    // path from the TUI's manifest to the prompt was not.
+    #[test]
+    fn the_tui_hands_the_generation_tools_and_their_tiers_to_the_agent() {
+        let available: Vec<_> = ToolType::all()
+            .iter()
+            .filter(|t| !matches!(t, ToolType::Canvas | ToolType::CanvasEdit))
+            .map(|t| serde_json::json!({ "id": t.name() }))
+            .collect();
+        let manifest = serde_json::json!({
+            "runtime": { "surface": "tui", "workload": "coding" },
+            "tools": { "available": available },
+        })
+        .to_string();
+        let tools = prompt_tools_from_host_manifest(Some(&manifest));
+        assert!(tools.contains(&ToolType::GenerateImage), "{tools:?}");
+        assert!(tools.contains(&ToolType::GenerateVideo), "{tools:?}");
+        let prompt = build_tool_definitions(None, &tools);
+        assert!(prompt.contains("generate_image("), "listed with the tools");
+        assert!(prompt.contains("## Generating images and video"), "tiers described");
     }
 
     // A browser or a screen means acting in the person's name: planted
