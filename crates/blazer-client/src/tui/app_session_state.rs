@@ -30,7 +30,10 @@ pub(super) fn command_needs_async(command: &str) -> bool {
 /// neither touches the active turn, so there's no reason to block them behind
 /// it. Pure — unit-tested.
 pub(super) fn command_bypasses_ready_gate(command: &str) -> bool {
-    matches!(command, "/login" | "/context" | "/ctx" | "/maxoutput" | "/mo")
+    matches!(
+        command,
+        "/login" | "/context" | "/ctx" | "/maxoutput" | "/mo"
+    )
 }
 
 /// Pure-UI slash commands: they open pickers/modals or touch only local UI
@@ -66,7 +69,7 @@ pub(super) fn slash_command_is_ui_only(command: &str) -> bool {
             | "/ag"
             | "/models"
             | "/mods"
-            | "/generacion"
+            | "/generation"
             | "/gen"
             | "/matrix"
             | "/mx"
@@ -316,21 +319,14 @@ impl App {
                                         let success = crate::tui::i18n::t(
                                             &lang,
                                             "login-success",
-                                            &[
-                                                ("user", &user),
-                                                ("kind", &kind),
-                                                ("mask", &mask),
-                                            ],
+                                            &[("user", &user), ("kind", &kind), ("mask", &mask)],
                                         )
                                         .to_string();
                                         self.push_system_message(success.clone());
                                         self.toasts.push(
                                             crate::tui::toast::ToastKind::Success,
-                                            crate::tui::i18n::t_simple(
-                                                &lang,
-                                                "server-toast-title",
-                                            )
-                                            .to_string(),
+                                            crate::tui::i18n::t_simple(&lang, "server-toast-title")
+                                                .to_string(),
                                             success,
                                         );
                                         let _ = self.refresh_server_backend_state();
@@ -345,23 +341,17 @@ impl App {
                                         self.push_system_message(message.clone());
                                         self.toasts.push(
                                             crate::tui::toast::ToastKind::Error,
-                                            crate::tui::i18n::t_simple(
-                                                &lang,
-                                                "server-toast-title",
-                                            )
-                                            .to_string(),
+                                            crate::tui::i18n::t_simple(&lang, "server-toast-title")
+                                                .to_string(),
                                             message,
                                         );
                                     }
                                 }
                             }
                             Err(e) => {
-                                let message = crate::tui::i18n::t(
-                                    &lang,
-                                    "login-failed",
-                                    &[("error", &e)],
-                                )
-                                .to_string();
+                                let message =
+                                    crate::tui::i18n::t(&lang, "login-failed", &[("error", &e)])
+                                        .to_string();
                                 self.push_system_message(message.clone());
                                 self.toasts.push(
                                     crate::tui::toast::ToastKind::Error,
@@ -1090,7 +1080,10 @@ impl App {
                     }
                 }
                 SessionEntry::Compaction {
-                    summary, ts, report, ..
+                    summary,
+                    ts,
+                    report,
+                    ..
                 } => {
                     let timestamp = chrono::DateTime::parse_from_rfc3339(&ts)
                         .map(|dt| dt.with_timezone(&chrono::Utc))
@@ -1098,11 +1091,7 @@ impl App {
                     messages.push(ChatMessage {
                         id: uuid::Uuid::new_v4().to_string(),
                         role: MessageRole::System,
-                        content: Self::compaction_marker_content(
-                            lang,
-                            summary,
-                            report.as_ref(),
-                        ),
+                        content: Self::compaction_marker_content(lang, summary, report.as_ref()),
                         thinking: None,
                         tools: vec![],
                         attachments: vec![],
@@ -1378,7 +1367,10 @@ mod tool_rejection_queue_drain_tests {
         );
         app.process_next_queued_command().await;
         let s = app.active_session().unwrap();
-        assert!(s.messages.iter().any(|m| m.content.contains("motivo")), "the reason was sent");
+        assert!(
+            s.messages.iter().any(|m| m.content.contains("motivo")),
+            "the reason was sent"
+        );
         assert_eq!(s.input, "estaba escribiendo esto", "the draft is back");
         assert_eq!(s.input_cursor, s.input.len());
     }
@@ -1445,7 +1437,11 @@ mod queued_image_tests {
 
         let session = app.active_session().unwrap();
         assert!(session.input.contains("mira esto [Image 1]"));
-        assert_eq!(session.pending_images.len(), 1, "the image did not come back");
+        assert_eq!(
+            session.pending_images.len(),
+            1,
+            "the image did not come back"
+        );
         assert_eq!(session.pending_images[0].path, "/tmp/queued.png");
     }
 }
@@ -1493,9 +1489,26 @@ mod routing_tests {
         // `/provider` sat "En cola" instead of opening its picker. Pure-UI
         // commands must execute immediately while the agent works.
         for cmd in [
-            "/provider", "/p", "/model", "/lm", "/agents", "/ag", "/models", "/mods",
-            "/help", "/h", "/mode", "/m", "/effort", "/e", "/clear", "/c", "/sessions", "/ls",
-            "/search", "/s",
+            "/provider",
+            "/p",
+            "/model",
+            "/lm",
+            "/agents",
+            "/ag",
+            "/models",
+            "/mods",
+            "/help",
+            "/h",
+            "/mode",
+            "/m",
+            "/effort",
+            "/e",
+            "/clear",
+            "/c",
+            "/sessions",
+            "/ls",
+            "/search",
+            "/s",
         ] {
             assert!(slash_command_is_ui_only(cmd), "{cmd} must be UI-only");
         }
@@ -1518,7 +1531,9 @@ mod routing_tests {
     fn state_mutating_commands_still_queue_while_busy() {
         // /compact folds the running session and /sync moves session data —
         // those genuinely have to wait for the turn.
-        for cmd in ["/compact", "/cmp", "/sync", "/login", "/goal", "/revert", "/server"] {
+        for cmd in [
+            "/compact", "/cmp", "/sync", "/login", "/goal", "/revert", "/server",
+        ] {
             assert!(!slash_command_is_ui_only(cmd), "{cmd} must NOT be UI-only");
         }
     }

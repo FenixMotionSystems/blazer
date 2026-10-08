@@ -50,7 +50,9 @@ impl App {
                 mime_type: Some(image.mime_type.clone()),
                 kind: Some("image".to_string()),
                 relative_path: Some(image.path.clone()),
-                size_bytes: std::fs::metadata(&image.path).map(|metadata| metadata.len()).ok(),
+                size_bytes: std::fs::metadata(&image.path)
+                    .map(|metadata| metadata.len())
+                    .ok(),
             });
         }
         if let Some(session) = self.active_session_mut() {

@@ -26,21 +26,30 @@ pub fn lang_en() -> LanguageIdentifier {
     "en".parse().expect("valid lang id")
 }
 
-static LOCALE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/locales");
+/// The translations travel inside the binary: they used to be read at run time
+/// from the source tree's absolute path, so a `blazer` built on one machine
+/// died on start-up on any other ("Failed to read locale file").
+const EN_FTL: &str = include_str!("../../locales/en/blazer-client.ftl");
+const ES_FTL: &str = include_str!("../../locales/es/blazer-client.ftl");
 
-/// Load the FTL file content for the given locale directory name.
+/// The FTL text for the given locale directory name.
 fn load_ftl(dir: &str) -> String {
-    let path = std::path::Path::new(LOCALE_DIR)
-        .join(dir)
-        .join("blazer-client.ftl");
-    std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| panic!("Failed to read locale file {:?}: {}", path, e))
+    match dir {
+        "en" => EN_FTL,
+        _ => ES_FTL,
+    }
+    .to_string()
 }
 
 /// Build a FluentBundle from an FTL string.
 fn build_bundle(lang_id: LanguageIdentifier, ftl: String) -> FluentBundle<FluentResource> {
     let res = FluentResource::try_new(ftl).expect("Failed to parse FTL resource");
     let mut bundle = FluentBundle::new(vec![lang_id]);
+    // Fluent wraps every substituted value in invisible Unicode isolation marks
+    // so right-to-left text cannot scramble its neighbours. We ship no RTL
+    // language, and the marks travel with copy-paste: a path or a figure copied
+    // out of a message arrived with invisible characters inside it.
+    bundle.set_use_isolating(false);
     bundle
         .add_resource(res)
         .expect("Failed to add FTL resource to bundle");
@@ -114,43 +123,54 @@ pub fn lang_from_cli_args() -> Option<LanguageIdentifier> {
     None
 }
 
+thread_local! {
+    /// One parsed bundle per language and thread. Parsing a ~1,500-line
+    /// translation file costs far more than looking a string up in it, and a
+    /// frame asks for dozens.
+    static BUNDLES: std::cell::RefCell<
+        std::collections::HashMap<&'static str, FluentBundle<FluentResource>>,
+    > = std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
 /// Translate a key with optional args.
-///
-/// Builds the bundle on each call (cheap enough for a TUI — bundle creation is
-/// ~100 µs, and we only translate a handful of strings per frame).
 pub fn t<'a>(
     lang: &LanguageIdentifier,
     key: &str,
     args: &[(&str, &dyn std::fmt::Display)],
 ) -> Cow<'a, str> {
-    let (ftl, lang_id) = if *lang == lang_en() {
-        (load_ftl("en"), lang_en())
+    let (dir, lang_id) = if *lang == lang_en() {
+        ("en", lang_en())
     } else {
-        (load_ftl("es"), lang_es())
+        ("es", lang_es())
     };
 
-    let bundle = build_bundle(lang_id, ftl);
+    BUNDLES.with(|cell| {
+        let mut bundles = cell.borrow_mut();
+        let bundle = bundles
+            .entry(dir)
+            .or_insert_with(|| build_bundle(lang_id, load_ftl(dir)));
 
-    let message = match bundle.get_message(key) {
-        Some(m) => m,
-        None => return Cow::Owned(format!("{{missing: {}}}", key)),
-    };
+        let message = match bundle.get_message(key) {
+            Some(m) => m,
+            None => return Cow::Owned(format!("{{missing: {}}}", key)),
+        };
 
-    let pattern = match message.value() {
-        Some(p) => p,
-        None => return Cow::Owned(format!("{{missing-value: {}}}", key)),
-    };
+        let pattern = match message.value() {
+            Some(p) => p,
+            None => return Cow::Owned(format!("{{missing-value: {}}}", key)),
+        };
 
-    let mut fluent_args = fluent_bundle::FluentArgs::new();
-    for (name, value) in args {
-        fluent_args.set(*name, value.to_string());
-    }
+        let mut fluent_args = fluent_bundle::FluentArgs::new();
+        for (name, value) in args {
+            fluent_args.set(*name, value.to_string());
+        }
 
-    let mut errors = vec![];
-    let result = bundle.format_pattern(pattern, Some(&fluent_args), &mut errors);
-    // Fluent FTL treats `\n` as literal text, not a newline escape.
-    // Normalize to real newlines so multi-line locale strings render correctly.
-    Cow::Owned(result.into_owned().replace("\\n", "\n"))
+        let mut errors = vec![];
+        let result = bundle.format_pattern(pattern, Some(&fluent_args), &mut errors);
+        // Fluent FTL treats `\n` as literal text, not a newline escape.
+        // Normalize to real newlines so multi-line locale strings render correctly.
+        Cow::Owned(result.into_owned().replace("\\n", "\n"))
+    })
 }
 
 /// Translate without args.
@@ -185,7 +205,10 @@ mod tests {
                 !msg.starts_with("{missing"),
                 "server-http-status fell through to the missing-key fallback for {lang:?}: {msg}"
             );
-            assert!(msg.contains("404"), "expected the status code in the message: {msg}");
+            assert!(
+                msg.contains("404"),
+                "expected the status code in the message: {msg}"
+            );
         }
     }
 
@@ -265,13 +288,35 @@ mod tests {
         for lang in [lang_es(), lang_en()] {
             for key in simple {
                 let msg = t_simple(&lang, key);
-                assert!(!msg.starts_with("{missing"), "{key} missing for {lang:?}: {msg}");
+                assert!(
+                    !msg.starts_with("{missing"),
+                    "{key} missing for {lang:?}: {msg}"
+                );
             }
             for (key, arg) in with_arg {
                 let msg = t(&lang, key, &[(arg, &"XYZ123")]);
-                assert!(!msg.starts_with("{missing"), "{key} missing for {lang:?}: {msg}");
-                assert!(msg.contains("XYZ123"), "{key} must interpolate ${arg} for {lang:?}: {msg}");
+                assert!(
+                    !msg.starts_with("{missing"),
+                    "{key} missing for {lang:?}: {msg}"
+                );
+                assert!(
+                    msg.contains("XYZ123"),
+                    "{key} must interpolate ${arg} for {lang:?}: {msg}"
+                );
             }
         }
+    }
+
+    /// A substituted value must reach the screen (and the clipboard) as typed,
+    /// with no invisible isolation marks around it.
+    #[test]
+    fn substituted_values_carry_no_invisible_marks() {
+        let text = t(
+            &lang_es(),
+            "probe-title",
+            &[("provider", &"prima"), ("model", &"mimo")],
+        );
+        assert_eq!(text, "Sondeo de prima · mimo");
+        assert!(!text.contains(['\u{2068}', '\u{2069}']), "{text:?}");
     }
 }

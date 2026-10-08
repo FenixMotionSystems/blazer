@@ -14,7 +14,7 @@ impl App {
         }
     }
 
-    fn execute_or_forward_server_tool(
+    pub(super) fn execute_or_forward_server_tool(
         &self,
         ws_tx: tokio::sync::mpsc::UnboundedSender<WsMessage>,
         tool_type: ToolType,

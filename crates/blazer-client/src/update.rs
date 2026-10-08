@@ -255,10 +255,7 @@ pub async fn run_cli(check_only: bool) -> Result<()> {
             // expected answer until the first release, and a non-zero status
             // would make every wrapper script think the update broke.
             println!("{} {}", paint.warn("·"), reason);
-            println!(
-                "  {}",
-                paint.dim(&format!("Estás en la {current}."))
-            );
+            println!("  {}", paint.dim(&format!("Estás en la {current}.")));
             Ok(())
         }
         UpdateStatus::Available(release) => {
@@ -272,15 +269,14 @@ pub async fn run_cli(check_only: bool) -> Result<()> {
                 println!("  {}", paint.dim(&release.notes_url));
             }
             if check_only {
-                println!("  {}", paint.dim("Ejecuta «blazer update» para instalarla."));
+                println!(
+                    "  {}",
+                    paint.dim("Ejecuta «blazer update» para instalarla.")
+                );
                 return Ok(());
             }
             let path = install(&release).await?;
-            println!(
-                "{} instalada en {}.",
-                paint.good("✓"),
-                path.display()
-            );
+            println!("{} instalada en {}.", paint.good("✓"), path.display());
             println!(
                 "  {}",
                 paint.dim("Si tenías Blazer abierto, ciérralo y vuelve a abrirlo.")

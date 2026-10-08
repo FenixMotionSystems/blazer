@@ -91,7 +91,10 @@ fn credential_summary(path: &Path) -> Check {
         return Check::plain("credenciales", "ninguna guardada todavía");
     }
     let Ok(raw) = std::fs::read_to_string(path) else {
-        return Check::warn("credenciales", format!("{} no se puede leer", path.display()));
+        return Check::warn(
+            "credenciales",
+            format!("{} no se puede leer", path.display()),
+        );
     };
     let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) else {
         return Check::warn("credenciales", "el fichero existe pero no es JSON válido");
@@ -175,7 +178,10 @@ pub async fn run() -> Result<()> {
             "carpeta",
             format!("{} — se creará al primer arranque", dir.display()),
         )),
-        None => checks.push(Check::warn("carpeta", "no encuentro tu directorio personal")),
+        None => checks.push(Check::warn(
+            "carpeta",
+            "no encuentro tu directorio personal",
+        )),
     }
 
     checks.push(Check::plain("terminal", terminal_description()));
@@ -201,7 +207,12 @@ pub async fn run() -> Result<()> {
             );
         }
         crate::update::UpdateStatus::Unknown { reason } => {
-            println!("  {} {:<14} {}", paint.dim("·"), paint.dim("versión"), reason);
+            println!(
+                "  {} {:<14} {}",
+                paint.dim("·"),
+                paint.dim("versión"),
+                reason
+            );
         }
     }
     println!();

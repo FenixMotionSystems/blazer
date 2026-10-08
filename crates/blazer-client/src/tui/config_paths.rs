@@ -93,7 +93,9 @@ mod default_config_tests {
             .find("let default_config = r#\"")
             .expect("the default config literal moved");
         let body = &source[start + "let default_config = r#\"".len()..];
-        let end = body.find("\"#;").expect("unterminated default config literal");
+        let end = body
+            .find("\"#;")
+            .expect("unterminated default config literal");
         let toml_text = &body[..end];
 
         let table: toml::Table =

@@ -17,10 +17,15 @@ use super::*;
 #[derive(Clone, Debug, PartialEq)]
 pub enum ChatGptLink {
     None,
-    Pending { user_code: String, verification_uri: String },
+    Pending {
+        user_code: String,
+        verification_uri: String,
+    },
     Linked,
     Expired,
-    Error { message: String },
+    Error {
+        message: String,
+    },
 }
 
 #[derive(Clone, Debug)]

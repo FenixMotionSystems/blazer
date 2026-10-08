@@ -77,7 +77,11 @@ impl App {
             .map(|e| (e.id.clone(), e.models.clone()))
             .collect();
         let provider_options = configured_provider_options(is_server, &server_ids, &direct);
-        let models_by_provider = if is_server { server_models } else { direct_models };
+        let models_by_provider = if is_server {
+            server_models
+        } else {
+            direct_models
+        };
         (base_options, provider_options, models_by_provider)
     }
 
@@ -201,8 +205,7 @@ impl App {
                 // Reload the list to reflect the deletion.
                 let profiles = load_profiles_from_path(&path).unwrap_or_default();
                 let mut list = AgentsListModal::new(profiles);
-                let message =
-                    i18n::t(&self.lang, "agent-deleted", &[("name", &name)]).to_string();
+                let message = i18n::t(&self.lang, "agent-deleted", &[("name", &name)]).to_string();
                 list.status = Some(message.clone());
                 // Preserve selection if possible.
                 if list.profiles.is_empty() {
@@ -211,11 +214,8 @@ impl App {
                     list.selected = return_to.selected.min(list.profiles.len() - 1);
                 }
                 self.modal = Some(AppModal::AgentsList(list));
-                self.toasts.push(
-                    crate::tui::toast::ToastKind::Success,
-                    "Blazer",
-                    message,
-                );
+                self.toasts
+                    .push(crate::tui::toast::ToastKind::Success, "Blazer", message);
             }
             Err(e) => {
                 let mut list = return_to;
@@ -227,11 +227,8 @@ impl App {
                 .to_string();
                 list.status = Some(message.clone());
                 self.modal = Some(AppModal::AgentsList(list));
-                self.toasts.push(
-                    crate::tui::toast::ToastKind::Error,
-                    "Blazer",
-                    message,
-                );
+                self.toasts
+                    .push(crate::tui::toast::ToastKind::Error, "Blazer", message);
             }
         }
         true
@@ -376,11 +373,8 @@ impl App {
                 .to_string();
                 list.status = Some(message.clone());
                 self.modal = Some(AppModal::AgentsList(list));
-                self.toasts.push(
-                    crate::tui::toast::ToastKind::Success,
-                    "Blazer",
-                    message,
-                );
+                self.toasts
+                    .push(crate::tui::toast::ToastKind::Success, "Blazer", message);
                 true
             }
             Err(AgentsConfigError::Validation(msg)) => {
@@ -399,11 +393,8 @@ impl App {
                 if let Some(AppModal::AgentNew(modal)) = self.modal.as_mut() {
                     modal.error = Some(message.clone());
                 }
-                self.toasts.push(
-                    crate::tui::toast::ToastKind::Error,
-                    "Blazer",
-                    message,
-                );
+                self.toasts
+                    .push(crate::tui::toast::ToastKind::Error, "Blazer", message);
                 true
             }
         }
@@ -568,7 +559,10 @@ mod tests {
     #[test]
     fn model_dropdown_follows_selected_provider() {
         let models = vec![
-            ("openai".to_string(), vec!["gpt-4o".to_string(), "gpt-4o-mini".to_string()]),
+            (
+                "openai".to_string(),
+                vec!["gpt-4o".to_string(), "gpt-4o-mini".to_string()],
+            ),
             ("anthropic".to_string(), vec!["claude-haiku".to_string()]),
         ];
         let mut m = AgentNewModal::new(

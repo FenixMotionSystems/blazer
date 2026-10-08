@@ -1,3 +1,4 @@
+use super::list_filter::{edit_filter, show_first_match, FilterEdit};
 use super::*;
 
 use regex::RegexBuilder;
@@ -165,21 +166,21 @@ impl App {
     pub(super) fn update_mcp_picker_filter(&mut self, push: Option<char>, backspace: bool) -> bool {
         match self.modal.as_mut() {
             Some(AppModal::McpActionPicker(modal)) => {
-                if let Some(ch) = push {
-                    modal.filter.push(ch);
-                } else if backspace {
-                    modal.filter.pop();
+                if let Some(edit) = FilterEdit::from_keys(push, backspace) {
+                    if edit_filter(&mut modal.filter, edit) {
+                        Self::refilter_mcp_action_picker(modal);
+                        show_first_match(&mut modal.selected, &mut modal.scroll);
+                    }
                 }
-                Self::refilter_mcp_action_picker(modal);
                 true
             }
             Some(AppModal::McpRegistryPicker(modal)) => {
-                if let Some(ch) = push {
-                    modal.filter.push(ch);
-                } else if backspace {
-                    modal.filter.pop();
+                if let Some(edit) = FilterEdit::from_keys(push, backspace) {
+                    if edit_filter(&mut modal.filter, edit) {
+                        Self::refilter_mcp_registry_picker(modal);
+                        show_first_match(&mut modal.selected, &mut modal.scroll);
+                    }
                 }
-                Self::refilter_mcp_registry_picker(modal);
                 true
             }
             _ => false,

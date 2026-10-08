@@ -1,11 +1,22 @@
-use super::*;
+use super::app_recap::RecapRoute;
 use super::task_models::TaskSlot;
+use super::*;
 
 impl App {
     pub(super) fn normalize_mode_value(mode: &str) -> String {
         match mode.trim().to_lowercase().as_str() {
             "question" => "chat".to_string(),
-            "chat" | "ask" | "edit" | "auto" | "plan" => mode.trim().to_lowercase(),
+            // Every picker mode has to be listed here. This used to be
+            // `chat | ask | edit | auto | plan`, which left "yolo" to fall
+            // into the catch-all below and come back as "chat" — so a YOLO
+            // session was decided as a chat session, and a chat session runs
+            // `permissions.should_approve()` against `tool_permissions.json`
+            // instead of honouring what the agent already decided. That is why
+            // `bash` kept asking for approval with YOLO on: the mode string
+            // that says "ask about nothing" was never seen as itself.
+            //
+            // The picker list is `PICKER_MODES`; this must not fall behind it.
+            m if crate::tui::session_mode::PICKER_MODES.contains(&m) => m.to_string(),
             _ => "chat".to_string(),
         }
     }
@@ -294,14 +305,45 @@ impl App {
         // detached task, and a sibling TUI process could rewrite it while
         // this metadata call is in flight.
         let connection = self.connection_snapshot.clone();
+        // Server mode only. In direct mode the Title binding may live on a
+        // different provider than the one `backend_complete` dials, so its
+        // model name would be applied to the wrong endpoint (direct mode names
+        // the title through `backend_title`, which resolves the binding whole).
         let requested_model = Self::task_binding(&connection, TaskSlot::Title)
+            .filter(|_| Self::resolved_connection_mode_for(&connection) == "server")
             .map(|binding| binding.model().to_string());
+        // Naming a session is background work: it must not quietly run on the
+        // person's main model, least of all an expensive one. With no Title slot
+        // set, direct mode uses the cheapest paid model of a single-vendor
+        // provider, or the active one when nothing better is known, or — on an
+        // aggregator such as OpenRouter, where "cheapest" may be a free or
+        // uneven model — makes no call and names the session from its first
+        // message.
+        let background = (Self::resolved_connection_mode_for(&connection) != "server"
+            && Self::task_binding(&connection, TaskSlot::Title).is_none())
+        .then(|| self.background_route(&connection, TaskSlot::Title));
+        let skip_llm = matches!(background, Some(RecapRoute::NeedsModel { .. }));
+        let cheap_model = match background {
+            Some(RecapRoute::Cheapest(model)) => Some(model),
+            _ => None,
+        };
+        let requested_model = requested_model.or_else(|| cheap_model.clone());
 
         tokio::spawn(async move {
             let meta_session = Some(session_id.clone());
-            let backend_result =
-                Self::backend_complete(&connection, system, prompt, 512, requested_model, meta_session)
-                    .await;
+            let backend_result = if skip_llm {
+                Err("no background model configured".to_string())
+            } else {
+                Self::backend_complete(
+                    &connection,
+                    system,
+                    prompt,
+                    512,
+                    requested_model,
+                    meta_session,
+                )
+                .await
+            };
             match &backend_result {
                 Ok(value) => {
                     tracing::warn!(target: "blazer::naming", session_id = %session_id, len = value.len(), "backend_complete OK")
@@ -314,9 +356,18 @@ impl App {
             // Prefer the dedicated title route (separate provider → runs in
             // parallel with the main turn); fall back to the <META> parse.
             let title_session = Some(session_id.clone());
-            let title = match Self::backend_title(&connection, representative_user.clone(), title_session)
+            let title_result = if skip_llm {
+                Err("no background model configured".to_string())
+            } else {
+                Self::backend_title(
+                    &connection,
+                    representative_user.clone(),
+                    title_session,
+                    cheap_model,
+                )
                 .await
-            {
+            };
+            let title = match title_result {
                 Ok(t) if !t.trim().is_empty() => t,
                 _ => metadata_xml
                     .as_deref()
@@ -499,5 +550,31 @@ mod tests {
             .expect("session entry");
         assert_eq!(entry.title.as_deref(), Some("Generated Title"));
         assert_eq!(entry.preview.as_deref(), Some("a preview"));
+    }
+
+    /// Every mode the picker offers must survive normalisation as itself.
+    ///
+    /// `yolo` did not: it fell through to "chat", and the tool-approval gate
+    /// reads this string. A "chat" session consults `tool_permissions.json`
+    /// for `bash`, so YOLO kept asking about every `grep` — the agent had
+    /// already said no approval was needed and the client overruled it.
+    ///
+    /// Deriving the list from `PICKER_MODES` means adding a mode to the picker
+    /// can no longer silently produce this again.
+    #[test]
+    fn every_picker_mode_survives_normalisation() {
+        for mode in crate::tui::session_mode::PICKER_MODES {
+            assert_eq!(
+                App::normalize_mode_value(mode),
+                *mode,
+                "{mode} is offered by the picker but does not survive normalisation"
+            );
+        }
+        // "question" is the alias for chat and keeps folding into it.
+        assert_eq!(App::normalize_mode_value("question"), "chat");
+        // Case and padding still tolerated.
+        assert_eq!(App::normalize_mode_value("  YOLO "), "yolo");
+        // A typo is still chat rather than an unknown mode nobody handles.
+        assert_eq!(App::normalize_mode_value("yol"), "chat");
     }
 }

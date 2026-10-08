@@ -56,6 +56,10 @@ pub struct StatusReport {
     pub cache_read_complete: bool,
     pub cache_write: Option<u64>,
     pub cache_write_complete: bool,
+    // The last calls of this session from the spending ledger, one printable
+    // line each (a dropped cache gets a second line saying why). Empty when
+    // no ledger is running or nothing has been recorded yet.
+    pub calls: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -149,6 +153,7 @@ impl App {
             cache_read_complete: self.spent_cache_read_complete,
             cache_write: self.spent_tokens.cache_write_input,
             cache_write_complete: self.spent_cache_write_complete,
+            calls: self.recent_call_lines(6),
         }
     }
 }
@@ -236,7 +241,10 @@ fn build_status_lines(
         key("Proveedor"),
         Span::raw(report.provider.clone()),
     ]));
-    lines.push(Line::from(vec![key("Modo"), Span::raw(report.mode.clone())]));
+    lines.push(Line::from(vec![
+        key("Modo"),
+        Span::raw(report.mode.clone()),
+    ]));
     lines.push(Line::from(vec![
         key("Carpeta"),
         Span::raw(report.workspace.clone()),
@@ -322,6 +330,16 @@ fn build_status_lines(
         "",
         cache_word(report.cache_write, report.cache_write_complete)
     ))]));
+
+    // The calls behind those numbers, newest last — and the reason whenever a
+    // call lost its cache.
+    if !report.calls.is_empty() {
+        lines.push(Line::default());
+        lines.push(Line::from(vec![key("Llamadas")]));
+        for call in &report.calls {
+            lines.push(Line::from(format!("  {call}")));
+        }
+    }
     lines
 }
 
@@ -606,6 +624,53 @@ mod tests {
         assert!(
             screen.contains("no publica consumo"),
             "no windows must say why, not show a blank: {screen:?}"
+        );
+    }
+
+    #[test]
+    fn the_report_carries_the_sessions_recent_calls_from_the_ledger() {
+        use blazer_common::ledger::{self, CostSource, Ledger, LedgerEntry};
+        let _switch = super::super::app_spend::LEDGER_SWITCH
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = App::default();
+        let sid = app.active_session_id.clone().unwrap();
+        let month = chrono::Utc::now().format("%Y-%m").to_string();
+        let call = |id: &str, secs: u32| LedgerEntry {
+            id: id.into(),
+            ts: format!("{month}-03T10:00:{secs:02}Z"),
+            surface: "tui".into(),
+            session_id: sid.clone(),
+            subagent: false,
+            provider: "prima".into(),
+            model: "mimo".into(),
+            modality: blazer_common::ledger::Modality::Llm,
+            units: None,
+            unit: None,
+            endpoint: None,
+            input_tokens: 1000,
+            cached_input_tokens: Some(900),
+            cache_write_tokens: None,
+            output_tokens: 10,
+            latency_ms: Some(1000),
+            cost_usd: Some(0.001),
+            cost_source: CostSource::Computed,
+            cache: None,
+        };
+        let ledger_dir = Ledger::new(dir.path());
+        ledger_dir.append(&call("a", 1)).unwrap();
+        ledger_dir.append(&call("b", 2)).unwrap();
+        ledger::activate(dir.path());
+        let report = app.build_status_report();
+        ledger::deactivate();
+        app.modal = None;
+
+        assert_eq!(report.calls.len(), 2, "{:?}", report.calls);
+        assert!(
+            report.calls[0].contains("mimo") && report.calls[0].contains("90%"),
+            "{:?}",
+            report.calls
         );
     }
 }

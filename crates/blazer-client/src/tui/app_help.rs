@@ -1,8 +1,34 @@
 use super::*;
-use crate::tui::modals::HelpModal;
-#[cfg(test)]
-use crate::tui::modals::{HelpCategory, HelpEntry};
+use crate::tui::modals::{HelpCategory, HelpEntry, HelpModal};
 use regex::RegexBuilder;
+
+/// The command a help entry launches, or `None` if it only explains.
+///
+/// Only Comando and Modo entries are executable (diseno doc: shortcuts and
+/// concepts describe, they cannot run). The command is derived from what the
+/// entry IS, never from a translated string: `/mode` from the title key
+/// (`help-mode-plan-title` → `plan`, validated against `canonical_mode`),
+/// and the slash from the command's own title, which is an identifier in
+/// every locale.
+pub(super) fn help_entry_command(
+    entry: &HelpEntry,
+    resolve: impl Fn(&str) -> String,
+) -> Option<String> {
+    match entry.category {
+        HelpCategory::Comando => resolve(entry.title_key)
+            .split_whitespace()
+            .find(|token| token.starts_with('/'))
+            .map(|token| token.trim_end_matches(',').to_string()),
+        HelpCategory::Modo => {
+            let name = entry
+                .title_key
+                .strip_prefix("help-mode-")?
+                .strip_suffix("-title")?;
+            crate::tui::session_mode::canonical_mode(name).map(|m| format!("/mode {m}"))
+        }
+        _ => None,
+    }
+}
 
 impl App {
     pub(super) fn refilter_help(modal: &mut HelpModal, resolve: impl Fn(&str) -> String) {
@@ -97,6 +123,33 @@ impl App {
         false
     }
 
+    /// Run the highlighted help entry as if it had been typed: same
+    /// `execute_or_queue_command` path, so ui-only commands still answer
+    /// while the agent is busy and the rest queue up behind it.
+    ///
+    /// The help modal closes FIRST — a queued command refuses to drain while
+    /// any modal is open. `false` = the entry only explains (the caller, Enter
+    /// or a click, opens its detail instead).
+    pub(super) fn launch_selected_help_entry(&mut self) -> bool {
+        let command = match &self.modal {
+            Some(crate::tui::modals::AppModal::Help(m)) => m
+                .filtered_indices
+                .get(m.selected)
+                .and_then(|&idx| m.all.get(idx))
+                .and_then(|entry| {
+                    let lang = self.lang.clone();
+                    help_entry_command(entry, |k| crate::tui::i18n::t_simple(&lang, k).to_string())
+                }),
+            _ => None,
+        };
+        let Some(command) = command else {
+            return false;
+        };
+        self.modal = None;
+        self.execute_or_queue_command(command);
+        true
+    }
+
     pub(super) fn move_help_selection(&mut self, delta: isize) -> bool {
         if let Some(crate::tui::modals::AppModal::Help(m)) = self.modal.as_mut() {
             if m.detail_open || m.filtered_indices.is_empty() {
@@ -123,9 +176,7 @@ impl App {
             } else {
                 return false;
             }
-            Self::refilter_help(m, |k| {
-                crate::tui::i18n::t_simple(&lang, k).to_string()
-            });
+            Self::refilter_help(m, |k| crate::tui::i18n::t_simple(&lang, k).to_string());
             return true;
         }
         false
@@ -302,5 +353,144 @@ mod tests {
         });
         assert!(m.regex_error.is_some());
         assert!(m.filtered_indices.is_empty());
+    }
+
+    // The help as a launcher (diseno/2026-10-02-help-como-lanzador.md):
+    // Enter on a highlighted entry doesn't just describe it — it RUNS it,
+    // through the exact same path a typed slash takes.
+
+    /// Open the help with `title_key`'s row selected (empty filter ⇒ the
+    /// filtered indices are the identity, so the position IS the selection).
+    fn open_help_on(app: &mut App, title_key: &'static str) {
+        app.open_help_modal();
+        let Some(crate::tui::modals::AppModal::Help(m)) = app.modal.as_mut() else {
+            panic!("expected the help modal");
+        };
+        m.selected = m
+            .all
+            .iter()
+            .position(|e| e.title_key == title_key)
+            .unwrap_or_else(|| panic!("no help entry titled {title_key}"));
+    }
+
+    #[test]
+    fn enter_on_a_command_row_launches_the_command() {
+        let mut app = App::default();
+        open_help_on(&mut app, "help-cmd-status-title");
+
+        assert!(app.launch_selected_help_entry());
+        assert!(
+            matches!(app.modal, Some(crate::tui::modals::AppModal::Status(_))),
+            "launching /status must land in the status modal, same as typing it"
+        );
+    }
+
+    #[test]
+    fn a_concept_row_refuses_to_launch_and_falls_back_to_the_detail() {
+        let mut app = App::default();
+        app.open_help_modal();
+        let Some(crate::tui::modals::AppModal::Help(m)) = app.modal.as_mut() else {
+            panic!("expected the help modal");
+        };
+        m.selected = m
+            .all
+            .iter()
+            .position(|e| matches!(e.category, HelpCategory::Concepto))
+            .expect("the help has concept entries");
+
+        // Enter's wiring: launch first, and only when it refuses open the
+        // detail — exactly what run_loop does with the boolean.
+        assert!(!app.launch_selected_help_entry());
+        assert!(app.open_help_detail());
+        assert!(app.help_detail_open());
+    }
+
+    #[test]
+    fn a_mode_row_switches_the_session_mode() {
+        let mut app = App::default();
+        open_help_on(&mut app, "help-mode-plan-title");
+
+        assert!(app.launch_selected_help_entry());
+        assert_eq!(app.active_session().expect("default session").mode, "plan");
+    }
+
+    #[test]
+    fn the_detail_of_a_command_can_launch_it_too() {
+        // You pressed Tab to read what /status does — Enter runs it from
+        // there, no going back to the list first.
+        let mut app = App::default();
+        open_help_on(&mut app, "help-cmd-status-title");
+        assert!(app.open_help_detail());
+
+        assert!(app.launch_selected_help_entry());
+        assert!(matches!(
+            app.modal,
+            Some(crate::tui::modals::AppModal::Status(_))
+        ));
+    }
+
+    #[test]
+    fn clicking_a_command_row_launches_it() {
+        use ratatui::layout::Rect;
+
+        let mut app = App::default();
+        open_help_on(&mut app, "help-cmd-status-title");
+        let Some(crate::tui::modals::AppModal::Help(m)) = app.modal.as_ref() else {
+            panic!("expected the help modal");
+        };
+        let status_row = m.selected as u16;
+        // Rows start one cell under the top border; the box is recorded the
+        // way the renderer records it (shrink_to_content output).
+        app.modal_rendered_area = Some(Rect::new(0, 0, 80, 300));
+
+        app.handle_click(3, 1 + status_row);
+
+        assert!(matches!(
+            app.modal,
+            Some(crate::tui::modals::AppModal::Status(_))
+        ));
+    }
+
+    #[test]
+    fn a_click_below_the_fold_reads_the_offset_the_renderer_used() {
+        use ratatui::layout::Rect;
+
+        let mut app = App::default();
+        open_help_on(&mut app, "help-cmd-status-title");
+        let Some(crate::tui::modals::AppModal::Help(m)) = app.modal.as_mut() else {
+            panic!("expected the help modal");
+        };
+        let status_row = m.selected;
+        // Simulate a list scrolled so that /status sits on the first screen row.
+        m.scroll = status_row;
+        app.modal_rendered_area = Some(Rect::new(0, 0, 80, 300));
+
+        app.handle_click(3, 1);
+
+        assert!(matches!(
+            app.modal,
+            Some(crate::tui::modals::AppModal::Status(_))
+        ));
+    }
+
+    #[test]
+    fn clicking_a_concept_row_opens_its_detail() {
+        use ratatui::layout::Rect;
+
+        let mut app = App::default();
+        app.open_help_modal();
+        let Some(crate::tui::modals::AppModal::Help(m)) = app.modal.as_mut() else {
+            panic!("expected the help modal");
+        };
+        let concept_row = m
+            .all
+            .iter()
+            .position(|e| matches!(e.category, HelpCategory::Concepto))
+            .expect("the help has concept entries") as u16;
+        app.modal_rendered_area = Some(Rect::new(0, 0, 80, 300));
+
+        app.handle_click(3, 1 + concept_row);
+
+        assert!(app.help_detail_open(), "click answers the same as Enter");
     }
 }

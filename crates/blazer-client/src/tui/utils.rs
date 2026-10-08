@@ -33,7 +33,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("mode", "m", "cmddesc-mode"),
     ("model", "lm", "cmddesc-model"),
     ("models", "mods", "cmddesc-models"),
-    ("generacion", "gen", "cmddesc-generation"),
+    ("generation", "gen", "cmddesc-generation"),
     ("effort", "e", "cmddesc-effort"),
     ("provider", "p", "cmddesc-provider"),
     ("search", "s", "cmddesc-search"),
@@ -55,6 +55,10 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("context", "ctx", "cmddesc-context"),
     ("usage", "uso", "cmddesc-usage"),
     ("status", "st", "cmddesc-status"),
+    ("recap", "rc", "cmddesc-recap"),
+    ("cost", "spend", "cmddesc-cost"),
+    ("probe", "pb", "cmddesc-probe"),
+    ("key", "k", "cmddesc-key"),
     ("maxoutput", "mo", "cmddesc-maxoutput"),
     ("skills", "sk", "cmddesc-skills"),
     ("theme", "th", "cmddesc-theme"),
@@ -929,11 +933,15 @@ mod redact_url_token_tests {
     // repository.
     #[test]
     fn the_token_is_masked_and_the_rest_survives() {
-        let masked =
-            redact_url_token("ws://example.invalid:8181/ws/chat?token=blazer_notARealTokenOnlyForTests_TAIL");
+        let masked = redact_url_token(
+            "ws://example.invalid:8181/ws/chat?token=blazer_notARealTokenOnlyForTests_TAIL",
+        );
         assert!(masked.starts_with("ws://example.invalid:8181/ws/chat?token="));
         assert!(!masked.contains("notARealTokenOnlyForTests"));
-        assert!(masked.ends_with("TAIL"), "the tail stays, to tell tokens apart: {masked}");
+        assert!(
+            masked.ends_with("TAIL"),
+            "the tail stays, to tell tokens apart: {masked}"
+        );
     }
 
     #[test]

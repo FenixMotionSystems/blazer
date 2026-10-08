@@ -101,16 +101,23 @@ impl App {
         if let Some(s) = self.active_session_mut() {
             // Each attachment keeps its own kind ("[Video 3]" becomes
             // "[Video 2]"); only the number moves.
-            let mimes: Vec<String> = s.pending_images.iter().map(|a| a.mime_type.clone()).collect();
+            let mimes: Vec<String> = s
+                .pending_images
+                .iter()
+                .map(|a| a.mime_type.clone())
+                .collect();
             s.pending_images.remove(index);
-            s.input = s.input.replace(&attachment_marker_for(removed, &mimes[index]), "");
+            s.input = s
+                .input
+                .replace(&attachment_marker_for(removed, &mimes[index]), "");
             // Ascending order is safe: the number being written has just been
             // freed by the step before it.
             for n in removed + 1..=total {
                 let mime = &mimes[n - 1];
-                s.input = s
-                    .input
-                    .replace(&attachment_marker_for(n, mime), &attachment_marker_for(n - 1, mime));
+                s.input = s.input.replace(
+                    &attachment_marker_for(n, mime),
+                    &attachment_marker_for(n - 1, mime),
+                );
             }
             s.input_cursor = s.input_cursor.min(s.input.len());
         }
@@ -179,7 +186,11 @@ mod attachment_marker_tests {
         let first = session.input.find(&attachment_marker(1));
         let second = session.input.find(&attachment_marker(2));
         assert!(first.is_some() && second.is_some(), "{}", session.input);
-        assert!(first < second, "numbering follows paste order: {}", session.input);
+        assert!(
+            first < second,
+            "numbering follows paste order: {}",
+            session.input
+        );
         assert_eq!(session.pending_images.len(), 2);
     }
 
@@ -243,7 +254,10 @@ mod attachment_marker_tests {
 
         let input = &app.active_session().expect("session").input;
         assert!(input.contains("[Video 1]"), "{input}");
-        assert!(!input.contains("[Video 2]") && !input.contains("[Image"), "{input}");
+        assert!(
+            !input.contains("[Video 2]") && !input.contains("[Image"),
+            "{input}"
+        );
     }
 
     /// The number is the whole point: it is what ties "[…1]" in the sentence to

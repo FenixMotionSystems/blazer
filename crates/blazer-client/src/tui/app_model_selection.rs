@@ -1,3 +1,4 @@
+use super::list_filter::{edit_filter, show_first_match, FilterEdit};
 use super::*;
 
 impl App {
@@ -60,13 +61,12 @@ impl App {
             return false;
         };
 
-        if let Some(ch) = push {
-            modal.filter.push(ch);
-        } else if backspace {
-            modal.filter.pop();
+        if let Some(edit) = FilterEdit::from_keys(push, backspace) {
+            if edit_filter(&mut modal.filter, edit) {
+                Self::refilter_model_picker(modal);
+                show_first_match(&mut modal.selected, &mut modal.scroll);
+            }
         }
-
-        Self::refilter_model_picker(modal);
         true
     }
 
@@ -139,11 +139,19 @@ impl App {
         if self.resolved_connection_mode_snapshot() == "server" {
             self.server_backend_state
                 .as_ref()
-                .map(|s| (s.active_provider_id.clone(), s.active_model.clone().unwrap_or_default()))
+                .map(|s| {
+                    (
+                        s.active_provider_id.clone(),
+                        s.active_model.clone().unwrap_or_default(),
+                    )
+                })
                 .unwrap_or_default()
         } else {
             (
-                self.connection_snapshot.provider.clone().unwrap_or_default(),
+                self.connection_snapshot
+                    .provider
+                    .clone()
+                    .unwrap_or_default(),
                 self.connection_snapshot.model.clone().unwrap_or_default(),
             )
         }
@@ -209,8 +217,9 @@ impl App {
                     .server_backend_state
                     .clone()
                     .or_else(|| self.refresh_server_backend_state().ok());
-                let active_provider_id =
-                    state_for_lookup.as_ref().map(|state| state.active_provider_id.clone());
+                let active_provider_id = state_for_lookup
+                    .as_ref()
+                    .map(|state| state.active_provider_id.clone());
                 let active_model = state_for_lookup.as_ref().and_then(|state| {
                     state
                         .providers
@@ -250,7 +259,9 @@ impl App {
                             }
                         }
                     }
-                    (Some(_), _) => "No hay un modelo activo en el server para este provider.".into(),
+                    (Some(_), _) => {
+                        "No hay un modelo activo en el server para este provider.".into()
+                    }
                     (None, _) => "No se pudo resolver el provider activo del server.".into(),
                 }
             }
@@ -529,10 +540,11 @@ impl App {
             return false;
         };
 
-        if let Some(ch) = push {
-            modal.filter.push(ch);
-        } else if backspace {
-            modal.filter.pop();
+        if let Some(edit) = FilterEdit::from_keys(push, backspace) {
+            if edit_filter(&mut modal.filter, edit) {
+                // This list has no scroll offset of its own, only a highlight.
+                modal.selected = 0;
+            }
         }
 
         let fragments: Vec<String> = modal
@@ -666,7 +678,11 @@ mod effort_picker_filter_tests {
         let all = App::all_effort_picker_options();
 
         // abliteration-ai's entry lists the full ladder; every rung survives.
-        let full = App::filter_effort_options_for_provider(all.clone(), "abliteration-ai", "abliterated-model");
+        let full = App::filter_effort_options_for_provider(
+            all.clone(),
+            "abliteration-ai",
+            "abliterated-model",
+        );
         let full_values: Vec<Option<String>> = full.iter().map(|o| o.value.clone()).collect();
         assert_eq!(
             full_values,
@@ -684,12 +700,18 @@ mod effort_picker_filter_tests {
 
         // deepseek-v4-flash accepts only {none, high, max}: the rungs drop out
         // but none stays above high, high above max.
-        let deepseek = App::filter_effort_options_for_provider(all, "opencode-go", "deepseek-v4-flash");
+        let deepseek =
+            App::filter_effort_options_for_provider(all, "opencode-go", "deepseek-v4-flash");
         let deepseek_values: Vec<Option<String>> =
             deepseek.iter().map(|o| o.value.clone()).collect();
         assert_eq!(
             deepseek_values,
-            vec![None, Some("none".into()), Some("high".into()), Some("max".into())]
+            vec![
+                None,
+                Some("none".into()),
+                Some("high".into()),
+                Some("max".into())
+            ]
         );
     }
 
@@ -712,7 +734,12 @@ mod effort_picker_filter_tests {
         // table's: none above high, high above max.
         assert_eq!(
             deepseek_values,
-            vec![None, Some("none".into()), Some("high".into()), Some("max".into())]
+            vec![
+                None,
+                Some("none".into()),
+                Some("high".into()),
+                Some("max".into())
+            ]
         );
 
         // Anthropic's table entry doesn't list "minimal" (an OpenAI-only

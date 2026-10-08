@@ -29,7 +29,9 @@ pub fn hint_line<'a>(hints: &[Hint<'a>], theme: &Theme) -> Line<'a> {
         if index > 0 {
             spans.push(Span::styled(
                 " · ",
-                Style::default().fg(theme.fg_dim).add_modifier(Modifier::DIM),
+                Style::default()
+                    .fg(theme.fg_dim)
+                    .add_modifier(Modifier::DIM),
             ));
         }
         spans.push(Span::styled(
@@ -107,7 +109,8 @@ pub fn picker_block<'a>(
 /// Shared so the common three are worded identically everywhere: a legend that
 /// says "mover" in one modal and "navegar" in the next teaches the reader that
 /// the difference means something, when it does not.
-pub const LIST_HINTS: [Hint<'static>; 3] = [("↑↓", "mover"), ("Enter", "elegir"), ("Esc", "cerrar")];
+pub const LIST_HINTS: [Hint<'static>; 3] =
+    [("↑↓", "mover"), ("Enter", "elegir"), ("Esc", "cerrar")];
 
 #[cfg(test)]
 mod tests {
@@ -119,7 +122,10 @@ mod tests {
         assert_eq!(hint_width(&[("Esc", "cerrar")]), 12);
         // Two entries add " · " plus "↑↓ mover" — 8 chars, counted in chars and
         // not bytes, which is the whole reason the arrows are in this test.
-        assert_eq!(hint_width(&[("Esc", "cerrar"), ("↑↓", "mover")]), 12 + 3 + 8);
+        assert_eq!(
+            hint_width(&[("Esc", "cerrar"), ("↑↓", "mover")]),
+            12 + 3 + 8
+        );
     }
 
     #[test]
@@ -159,7 +165,11 @@ mod tests {
     fn the_line_puts_the_key_before_its_label() {
         let theme = Theme::default();
         let line = hint_line(&[("Esc", "cerrar")], &theme);
-        let rendered: String = line.spans.iter().map(|span| span.content.as_ref()).collect();
+        let rendered: String = line
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
 
         assert_eq!(rendered, " Esc cerrar ");
     }
@@ -168,7 +178,11 @@ mod tests {
     fn separators_appear_between_pairs_and_not_at_the_edges() {
         let theme = Theme::default();
         let line = hint_line(&[("a", "uno"), ("b", "dos")], &theme);
-        let rendered: String = line.spans.iter().map(|span| span.content.as_ref()).collect();
+        let rendered: String = line
+            .spans
+            .iter()
+            .map(|span| span.content.as_ref())
+            .collect();
 
         assert_eq!(rendered, " a uno · b dos ");
     }

@@ -4,8 +4,8 @@ use super::text_utils::compact_token_count;
 use blazer_common::build_system_prompt_with_workspace;
 use blazer_common::llm::load_direct_provider_catalog;
 use blazer_core::{
-    build_tool_definitions, compute_context_window_metrics, prompt_tools_from_host_manifest,
-    Agent, PermissionMode, DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
+    build_tool_definitions, compute_context_window_metrics, prompt_tools_from_host_manifest, Agent,
+    PermissionMode, DEFAULT_AUTO_COMPACT_THRESHOLD_PCT,
 };
 
 /// Rendering floor used only while the active model's context is undeclared; the
@@ -44,10 +44,51 @@ pub(crate) fn declared_context_for_with_default(
     catalog_fallback
 }
 
+/// How long the top bar's model label is reused before it is resolved again.
+///
+/// The name of the active model is a header string. What produced it is not:
+/// `llm_from_env_snapshot` — despite the name — re-resolves the configuration
+/// from disk on every call, walking the CWD to its ancestors looking for a
+/// client TOML, and then a second and third time for the TUI and server TOMLs.
+/// `render_top_bar` asks for the label twice a frame, so the header was doing
+/// up to six directory walks and TOML parses per frame to paint seven
+/// characters, and that is where the frame went: measured 266 ms of a 250 ms
+/// frame, while the chat area — the part that actually wraps text — took half
+/// a millisecond.
+///
+/// A TTL rather than an invalidation hook on purpose. The value cannot change
+/// faster than the person switches provider, and every caller of this is a
+/// display string, so a stale second is invisible — whereas an invalidation
+/// that missed a code path would be a header stuck on the wrong model, which
+/// looks like a lie. Being wrong in the harmless direction is the better trade.
+const MODEL_LABEL_TTL: std::time::Duration = std::time::Duration::from_secs(1);
+
 impl App {
     // Snapshot-backed — the header must name THIS process's model, not
     // whatever a sibling TUI most recently wrote to `client.toml`.
+    ///
+    /// The name of the active model is a header string. What produced it is not:
+    /// `llm_from_env_snapshot` — despite the name — re-resolves the configuration
+    /// from disk on every call, walking the CWD to its ancestors looking for a
+    /// client TOML, and then a second and third time for the TUI and server TOMLs.
+    /// `render_top_bar` asks for the label twice a frame, so the header was doing
+    /// up to six directory walks and TOML parses per frame to paint seven
+    /// characters, and that is where the frame went: measured 266 ms of a 250 ms
+    /// frame, while the chat area — the part that actually wraps text — took half
+    /// a millisecond.
+    ///
     pub(super) fn active_model_provider_label(&self) -> String {
+        if let Some((at, label)) = self.cached_model_label.borrow().as_ref() {
+            if at.elapsed() < MODEL_LABEL_TTL {
+                return label.clone();
+            }
+        }
+        let label = self.resolve_model_provider_label();
+        *self.cached_model_label.borrow_mut() = Some((std::time::Instant::now(), label.clone()));
+        label
+    }
+
+    fn resolve_model_provider_label(&self) -> String {
         match self.resolved_connection_mode_snapshot().as_str() {
             "server" => {
                 if let Some(state) = &self.server_backend_state {
@@ -180,14 +221,21 @@ impl App {
         )
     }
 
-    pub(super) fn context_meter_text(&self) -> String {
-        let model = self.active_model_provider_label();
-        let ctx = self.context_usage_text();
-        format!("{model} · {ctx}")
+    /// The header's right-hand text for exactly `budget` columns. See
+    /// [`fit_header_context`].
+    pub(super) fn header_context_text(&self, budget: usize, with_model: bool) -> String {
+        let model = if with_model {
+            self.active_model_provider_label()
+        } else {
+            String::new()
+        };
+        fit_header_context(&model, &self.context_usage_text(), budget)
     }
 
     /// Pre-compute and cache context metrics. Call once per frame before rendering.
     pub(super) fn update_context_caches(&mut self) {
+        use super::render::{timed, SECTION_CTX_ENTRIES, SECTION_CTX_PROMPT, SECTION_CTX_SPEND, SECTION_CTX_TEXT};
+        timed(SECTION_CTX_SPEND, || self.refresh_session_spend());
         let max_ctx = self.resolved_max_context_tokens();
         self.cached_max_context_tokens = Some(max_ctx);
 
@@ -201,14 +249,17 @@ impl App {
         // frame, twenty-five times a second while anything is animating, to
         // arrive at exactly the bytes already held.
         let msg_count = self.active_session().map_or(0, |s| s.messages.len());
-        if self.cached_session_entries.is_none() || msg_count != self.cached_session_entries_msg_count
+        if self.cached_session_entries.is_none()
+            || msg_count != self.cached_session_entries_msg_count
         {
-            self.cached_session_entries = Some(self.session_entries_for_current_context_uncached());
+            self.cached_session_entries = Some(timed(SECTION_CTX_ENTRIES, || {
+                self.session_entries_for_current_context_uncached()
+            }));
             self.cached_session_entries_msg_count = msg_count;
         }
 
         // Cache system prompt (avoids rebuilding tool defs + permission prompt per frame).
-        if let Some(prompt) = self.current_system_prompt_for_metrics() {
+        if let Some(prompt) = timed(SECTION_CTX_PROMPT, || self.current_system_prompt_for_metrics()) {
             let conn_mode = self.resolved_connection_mode_snapshot();
             let session_mode = self
                 .active_session()
@@ -225,7 +276,7 @@ impl App {
             .wrapping_add(self.last_output_tokens)
             .wrapping_add(self.last_response_tokens_used as u64);
         self.cached_context_usage_hash = hash;
-        let (text, pct) = self.compute_context_usage_text_inner(hash);
+        let (text, pct) = timed(SECTION_CTX_TEXT, || self.compute_context_usage_text_inner(hash));
         self.cached_context_usage_text = Some(text);
         self.cached_context_usage_pct = pct;
     }
@@ -302,7 +353,11 @@ pub(super) fn model_context_from_catalog(
         // `find_model_origin` strips the org prefix and known suffixes
         // (-rl, dates) and prefers the lab that publishes the bare id. The
         // provider itself is left out, or its own listing would match.
-        let others: Vec<_> = catalog.iter().filter(|other| other.id != entry.id).cloned().collect();
+        let others: Vec<_> = catalog
+            .iter()
+            .filter(|other| other.id != entry.id)
+            .cloned()
+            .collect();
         if let Some(origin) = blazer_common::models_dev::find_model_origin(model, &others) {
             let size = others
                 .iter()
@@ -393,19 +448,18 @@ impl App {
             return ToolMode::Text;
         };
         let cwd = std::env::current_dir().ok();
-        let entry = load_direct_provider_catalog(cwd.as_deref()).into_iter().find(|entry| {
-            entry.id == blazer_common::models_dev::normalize_provider_id(&pid)
-        });
-        let Some(entry) = entry else {
+        let catalog = blazer_common::llm::load_direct_provider_catalog_shared(cwd.as_deref());
+        let wanted = blazer_common::models_dev::normalize_provider_id(&pid);
+        let Some(entry) = catalog.iter().find(|entry| entry.id == wanted) else {
             return match self.resolved_api_format_snapshot().as_str() {
                 "responses" => ToolMode::Native,
                 _ => ToolMode::Text,
             };
         };
         blazer_common::llm::resolve_tool_mode(
-            Some(&entry),
+            Some(entry),
             Some(ToolMode::Auto),
-            entry.model_tool_call.get(model).copied(),
+            blazer_common::llm::model_tool_call_flag(entry, model, &catalog),
             model,
         )
     }
@@ -433,23 +487,24 @@ impl App {
     ) -> Option<u32> {
         let user_override =
             resolve_context_from_map(&connection.model_output_tokens, model).map(|v| v as u32);
-        let (catalog_output, provider_max) = Self::current_client_direct_provider_id_for(connection)
-            .and_then(|pid| {
-                let cwd = std::env::current_dir().ok()?;
-                load_direct_provider_catalog(Some(cwd.as_path()))
-                    .into_iter()
-                    .find(|entry| {
-                        entry.id == blazer_common::models_dev::normalize_provider_id(&pid)
-                    })
-            })
-            .map(|entry| {
-                (
-                    resolve_context_from_map(&entry.model_output_tokens, model)
-                        .map(|v| v as u32),
-                    entry.max_tokens,
-                )
-            })
-            .unwrap_or((None, None));
+        let (catalog_output, provider_max) =
+            Self::current_client_direct_provider_id_for(connection)
+                .and_then(|pid| {
+                    let cwd = std::env::current_dir().ok()?;
+                    load_direct_provider_catalog(Some(cwd.as_path()))
+                        .into_iter()
+                        .find(|entry| {
+                            entry.id == blazer_common::models_dev::normalize_provider_id(&pid)
+                        })
+                })
+                .map(|entry| {
+                    (
+                        resolve_context_from_map(&entry.model_output_tokens, model)
+                            .map(|v| v as u32),
+                        entry.max_tokens,
+                    )
+                })
+                .unwrap_or((None, None));
         blazer_common::llm::resolve_max_output_tokens(user_override, catalog_output, provider_max)
     }
 
@@ -611,6 +666,90 @@ pub(crate) fn resolve_context_from_map(
     })
 }
 
+/// `primalabs-ai/MiMo-V2.6-Pro` → `MiMo-V2.6-Pro`, for display only. The prefix
+/// names the lab that published the model, which the provider already implies;
+/// the full id is still what gets sent and what `/status` shows.
+fn display_model(model: &str) -> &str {
+    model.rsplit('/').next().unwrap_or(model)
+}
+
+fn cut_with_ellipsis(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        return text.to_string();
+    }
+    if width == 0 {
+        return String::new();
+    }
+    let head: String = text.chars().take(width - 1).collect();
+    format!("{head}…")
+}
+
+/// Fit the model name and the context figures into `budget` columns.
+///
+/// The figures are what the header is FOR, and a number cut in half reads as a
+/// different number (`98.3k/1…`), so they are never cut. What gives way, in
+/// order: the redundant `in … out …` tail, then the model name (first without
+/// its lab prefix, then with an ellipsis, then not at all), and only if even
+/// the figures do not fit, the usage count goes and the percentage stays.
+///
+/// `ctx` is the usual `"98.3k/1.0M · 9% · in 98.3k out 253"`; an empty `model`
+/// leaves it out.
+pub(super) fn fit_header_context(model: &str, ctx: &str, budget: usize) -> String {
+    let parts: Vec<&str> = ctx.split(" · ").collect();
+    let counts = parts.first().copied().unwrap_or_default();
+    let pct = parts.get(1).copied().filter(|p| p.ends_with('%'));
+    let detail = parts
+        .get(2..)
+        .map(|rest| rest.join(" · "))
+        .unwrap_or_default();
+    let model = display_model(model);
+    let width = |s: &str| s.chars().count();
+    let essential = match pct {
+        Some(pct) => format!("{counts} · {pct}"),
+        None => counts.to_string(),
+    };
+
+    // 1. Everything.
+    let mut full = String::new();
+    if !model.is_empty() {
+        full.push_str(model);
+        full.push_str(" · ");
+    }
+    full.push_str(&essential);
+    if !detail.is_empty() {
+        full.push_str(" · ");
+        full.push_str(&detail);
+    }
+    if width(&full) <= budget {
+        return full;
+    }
+    // 2. Without the in/out tail.
+    let with_model = if model.is_empty() {
+        essential.clone()
+    } else {
+        format!("{model} · {essential}")
+    };
+    if width(&with_model) <= budget {
+        return with_model;
+    }
+    // 3. The model shortened to whatever room is left (never to a stub).
+    const MIN_MODEL: usize = 8;
+    let room = budget.saturating_sub(width(&essential) + 3);
+    if !model.is_empty() && room >= MIN_MODEL {
+        return format!("{} · {essential}", cut_with_ellipsis(model, room));
+    }
+    // 4. Figures only.
+    if width(&essential) <= budget {
+        return essential;
+    }
+    if width(counts) <= budget {
+        return counts.to_string();
+    }
+    pct.filter(|p| width(p) <= budget)
+        .map(str::to_string)
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod origin_context_tests {
     use super::model_context_from_catalog;
@@ -632,11 +771,23 @@ mod origin_context_tests {
     fn a_model_the_provider_does_not_list_takes_its_origin_labs_window() {
         let catalog = vec![
             entry("primalabs", &["primalabs-ai/MiMo-V2.6-Pro"], &[]),
-            entry("deepseek", &["deepseek-v4-flash"], &[("deepseek-v4-flash", 1_000_000)]),
-            entry("xiaomi", &["mimo-v2.6-pro"], &[("mimo-v2.6-pro", 1_048_576)]),
+            entry(
+                "deepseek",
+                &["deepseek-v4-flash"],
+                &[("deepseek-v4-flash", 1_000_000)],
+            ),
+            entry(
+                "xiaomi",
+                &["mimo-v2.6-pro"],
+                &[("mimo-v2.6-pro", 1_048_576)],
+            ),
         ];
         assert_eq!(
-            model_context_from_catalog(&catalog, "primalabs", "primalabs-ai/DeepSeek-V4-Flash-0731"),
+            model_context_from_catalog(
+                &catalog,
+                "primalabs",
+                "primalabs-ai/DeepSeek-V4-Flash-0731"
+            ),
             Some(1_000_000)
         );
         assert_eq!(
@@ -644,17 +795,32 @@ mod origin_context_tests {
             Some(1_048_576)
         );
         // Nothing known anywhere: no number invented.
-        assert_eq!(model_context_from_catalog(&catalog, "primalabs", "primalabs-ai/Unknown-1"), None);
+        assert_eq!(
+            model_context_from_catalog(&catalog, "primalabs", "primalabs-ai/Unknown-1"),
+            None
+        );
     }
 
     #[test]
     fn the_providers_own_size_still_wins() {
         let catalog = vec![
-            entry("primalabs", &["primalabs-ai/DeepSeek-V4-Flash-0731"], &[("primalabs-ai/DeepSeek-V4-Flash-0731", 500_000)]),
-            entry("deepseek", &["deepseek-v4-flash"], &[("deepseek-v4-flash", 1_000_000)]),
+            entry(
+                "primalabs",
+                &["primalabs-ai/DeepSeek-V4-Flash-0731"],
+                &[("primalabs-ai/DeepSeek-V4-Flash-0731", 500_000)],
+            ),
+            entry(
+                "deepseek",
+                &["deepseek-v4-flash"],
+                &[("deepseek-v4-flash", 1_000_000)],
+            ),
         ];
         assert_eq!(
-            model_context_from_catalog(&catalog, "primalabs", "primalabs-ai/DeepSeek-V4-Flash-0731"),
+            model_context_from_catalog(
+                &catalog,
+                "primalabs",
+                "primalabs-ai/DeepSeek-V4-Flash-0731"
+            ),
             Some(500_000)
         );
     }
@@ -854,9 +1020,7 @@ mod compaction_trigger_header_tests {
 
         assert_eq!(r.trigger_tokens, Some(184_000));
         assert!(
-            r.trigger_tokens
-                .map(|t| t == 184_000)
-                .unwrap_or(false),
+            r.trigger_tokens.map(|t| t == 184_000).unwrap_or(false),
             "the core's own figure, verbatim"
         );
     }
@@ -871,5 +1035,77 @@ mod compaction_trigger_header_tests {
         let (text, _pct) = app.compute_context_usage_text_inner(0);
         assert!(!text.contains("compacta a"), "{text:?}");
         assert!(app.build_status_report().trigger_tokens.is_none());
+    }
+}
+
+#[cfg(test)]
+mod header_fit_tests {
+    use super::fit_header_context;
+
+    // ---- the header's right-hand text at every width ---------------------
+
+    const CTX: &str = "98.3k/1.0M · 9% · in 98.3k out 253";
+    const MODEL: &str = "primalabs-ai/MiMo-V2.6-Pro";
+
+    #[test]
+    fn with_room_to_spare_everything_shows_and_the_lab_prefix_does_not() {
+        let text = fit_header_context(MODEL, CTX, 80);
+        assert_eq!(text, "MiMo-V2.6-Pro · 98.3k/1.0M · 9% · in 98.3k out 253");
+    }
+
+    #[test]
+    fn the_in_out_tail_is_the_first_thing_to_go() {
+        let text = fit_header_context(MODEL, CTX, 40);
+        assert_eq!(text, "MiMo-V2.6-Pro · 98.3k/1.0M · 9%");
+    }
+
+    #[test]
+    fn then_the_model_name_shrinks_and_the_figures_stay_whole() {
+        // Javiju, 2026-10-03: the long model name hid the exact token count.
+        let text = fit_header_context("a-very-long-model-name-from-somewhere", CTX, 34);
+        assert!(text.contains("98.3k/1.0M · 9%"), "{text}");
+        assert!(text.contains('…'), "{text}");
+        assert!(text.chars().count() <= 34, "{text}");
+    }
+
+    #[test]
+    fn when_the_model_would_be_a_stub_it_leaves_entirely() {
+        let text = fit_header_context(MODEL, CTX, 22);
+        assert_eq!(text, "98.3k/1.0M · 9%");
+    }
+
+    #[test]
+    fn at_every_width_the_figures_are_never_cut_in_half() {
+        for budget in 0..90 {
+            let text = fit_header_context(MODEL, CTX, budget);
+            assert!(text.chars().count() <= budget, "{budget}: {text}");
+            if text.contains("98.3k") {
+                assert!(
+                    text.contains("98.3k/1.0M"),
+                    "{budget}: a figure was cut: {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn without_room_for_both_figures_the_percentage_alone_survives() {
+        assert_eq!(fit_header_context(MODEL, CTX, 9), "9%");
+        assert_eq!(fit_header_context(MODEL, CTX, 3), "9%");
+        assert_eq!(fit_header_context(MODEL, CTX, 1), "");
+    }
+
+    #[test]
+    fn the_estimate_form_before_the_first_response_fits_the_same_way() {
+        let text = fit_header_context("m", "169k/1M ctx est · 17%", 40);
+        assert_eq!(text, "m · 169k/1M ctx est · 17%");
+    }
+
+    #[test]
+    fn with_no_model_to_show_only_the_figures_appear() {
+        assert_eq!(
+            fit_header_context("", CTX, 80),
+            "98.3k/1.0M · 9% · in 98.3k out 253"
+        );
     }
 }

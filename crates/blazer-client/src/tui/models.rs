@@ -602,6 +602,10 @@ pub enum ClickAction {
     SelectProviderEntry(usize),
     SelectModelEntry(usize),
     SelectSessionEntry(usize),
+    /// A click on a `/help` row (visual index into the filtered list).
+    /// Answers exactly like Enter: launch the entry, or open its detail
+    /// when the entry only explains (diseno/2026-10-02-help-como-lanzador.md).
+    LaunchHelpEntry(usize),
     // Sync modal (Target screen: pick a target row; Sessions screen: toggle
     // a diff row's checkbox; both screens also expose Push/Pull/Confirm as
     // real buttons per spec).
@@ -643,16 +647,25 @@ mod tests {
             "providers": []
         });
         let state: super::ServerBackendStateView = serde_json::from_value(payload).unwrap();
-        assert_eq!(state.configured_title_provider_id.as_deref(), Some("gemma-title"));
+        assert_eq!(
+            state.configured_title_provider_id.as_deref(),
+            Some("gemma-title")
+        );
         assert_eq!(state.configured_vision_model.as_deref(), Some("gemma4-e4b"));
-        assert_eq!(state.configured_title_model.as_deref(), Some("gemma-title-270m"));
+        assert_eq!(
+            state.configured_title_model.as_deref(),
+            Some("gemma-title-270m")
+        );
         let routes = state.routes.expect("routes must not be discarded");
         assert_eq!(routes.title.as_ref().unwrap().provider_id, "gemma-title");
         assert_eq!(
             routes.embeddings.as_ref().unwrap().provider_id,
             "granite-embed"
         );
-        assert_eq!(routes.agent.as_ref().unwrap().model.as_deref(), Some("ornith-1.0-35b"));
+        assert_eq!(
+            routes.agent.as_ref().unwrap().model.as_deref(),
+            Some("ornith-1.0-35b")
+        );
     }
 
     // Older servers without these fields must keep deserializing.
@@ -677,7 +690,8 @@ mode = "server"
 [workspace]
 max_context_tokens = 262144
 "#;
-        let parsed: super::BlazerClientToml = toml::from_str(toml).expect("legacy config must load");
+        let parsed: super::BlazerClientToml =
+            toml::from_str(toml).expect("legacy config must load");
         assert!(parsed.connection.is_some());
     }
 
@@ -705,7 +719,10 @@ model = "qwen3-vl"
             Some("qwen3.6-4b".to_string())
         );
         assert_eq!(
-            workloads.direct.get("vision").and_then(|p| p.provider.clone()),
+            workloads
+                .direct
+                .get("vision")
+                .and_then(|p| p.provider.clone()),
             Some("lmstudio".to_string())
         );
         // Server mode must not see the direct entry, and vice versa.
@@ -714,14 +731,25 @@ model = "qwen3-vl"
 
         let rendered = toml::to_string_pretty(&parsed).unwrap();
         let reparsed: super::BlazerClientToml = toml::from_str(&rendered).unwrap();
-        assert_eq!(reparsed.workloads.unwrap().server.get("title").unwrap().model.as_deref(), Some("qwen3.6-4b"));
+        assert_eq!(
+            reparsed
+                .workloads
+                .unwrap()
+                .server
+                .get("title")
+                .unwrap()
+                .model
+                .as_deref(),
+            Some("qwen3.6-4b")
+        );
     }
 
     #[test]
     fn a_config_with_no_workloads_table_still_parses() {
         // Every existing install is this case. Absent means "unset", which means
         // today's behaviour — not an error and not a default to argue with.
-        let parsed: super::BlazerClientToml = toml::from_str("[connection]\nmode = \"direct\"\n").unwrap();
+        let parsed: super::BlazerClientToml =
+            toml::from_str("[connection]\nmode = \"direct\"\n").unwrap();
         assert!(parsed.workloads.is_none());
     }
 
@@ -729,7 +757,8 @@ model = "qwen3-vl"
     fn an_empty_workloads_table_is_not_written_back_out() {
         // Saving must not litter every user's config with empty scaffolding the
         // first time they open an unrelated setting.
-        let parsed: super::BlazerClientToml = toml::from_str("[connection]\nmode = \"direct\"\n").unwrap();
+        let parsed: super::BlazerClientToml =
+            toml::from_str("[connection]\nmode = \"direct\"\n").unwrap();
         let rendered = toml::to_string_pretty(&parsed).unwrap();
         assert!(!rendered.contains("workloads"), "rendered:\n{rendered}");
     }
@@ -748,7 +777,10 @@ model = "nope"
 "#;
         let parsed: super::BlazerClientToml = toml::from_str(toml_text).unwrap();
         let workloads = parsed.workloads.expect("workloads table");
-        assert_eq!(workloads.server.get("title").unwrap().model.as_deref(), Some("qwen3.6-4b"));
+        assert_eq!(
+            workloads.server.get("title").unwrap().model.as_deref(),
+            Some("qwen3.6-4b")
+        );
         assert!(workloads.server.contains_key("telepathy"));
     }
 
@@ -779,10 +811,8 @@ model = "nope"
     fn ui_claude_code_skills_enabled_parses_and_defaults_to_none() {
         // Explicit false parses into the named field, unknown keys still land
         // in `extra` (re-saving must not drop them).
-        let parsed: super::BlazerClientToml = toml::from_str(
-            "[ui]\nclaude_code_skills_enabled = false\nmouse = true\n",
-        )
-        .unwrap();
+        let parsed: super::BlazerClientToml =
+            toml::from_str("[ui]\nclaude_code_skills_enabled = false\nmouse = true\n").unwrap();
         let ui = parsed.ui.unwrap();
         assert_eq!(ui.claude_code_skills_enabled, Some(false));
         assert!(ui.extra.contains_key("mouse"));

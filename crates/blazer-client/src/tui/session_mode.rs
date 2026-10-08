@@ -53,7 +53,10 @@ mod tests {
 
     #[test]
     fn existing_modes_keep_their_meaning() {
-        assert_eq!(permission_mode_for("auto"), PermissionMode::BypassPermissions);
+        assert_eq!(
+            permission_mode_for("auto"),
+            PermissionMode::BypassPermissions
+        );
         assert_eq!(permission_mode_for("plan"), PermissionMode::Plan);
         assert_eq!(permission_mode_for("edit"), PermissionMode::AcceptEdits);
         assert_eq!(permission_mode_for("ask"), PermissionMode::Ask);

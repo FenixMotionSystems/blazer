@@ -126,7 +126,12 @@ const MAX_VISIBLE: usize = 3;
 
 impl Toasts {
     /// Push a toast with the kind's default lifetime.
-    pub fn push(&mut self, kind: ToastKind, title: impl Into<String>, body: impl Into<String>) -> u64 {
+    pub fn push(
+        &mut self,
+        kind: ToastKind,
+        title: impl Into<String>,
+        body: impl Into<String>,
+    ) -> u64 {
         self.push_with_ttl(kind, title, body, kind.default_ttl())
     }
 
@@ -262,7 +267,10 @@ mod tests {
         assert!((toast.remaining_fraction(born + Duration::from_secs(5)) - 0.5).abs() < 0.05);
         // Clamped: a frame can land after the expiry sweep that would have
         // removed it, and a negative width panics the renderer.
-        assert_eq!(toast.remaining_fraction(born + Duration::from_secs(99)), 0.0);
+        assert_eq!(
+            toast.remaining_fraction(born + Duration::from_secs(99)),
+            0.0
+        );
     }
 
     #[test]

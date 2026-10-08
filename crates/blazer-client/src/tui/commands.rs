@@ -89,7 +89,8 @@ impl App {
                 self.push_system_message(msg);
             }
             "/search" | "/s" => {
-                let msg = self.search_providers_command(parts.get(1).copied(), parts.get(2).copied());
+                let msg =
+                    self.search_providers_command(parts.get(1).copied(), parts.get(2).copied());
                 self.push_system_message(msg);
             }
             "/provider" | "/p" => {
@@ -133,8 +134,12 @@ impl App {
                                         .join("\n");
                                     let suffix = if provider.models.len() > 30 {
                                         let count = provider.models.len() - 30;
-                                        crate::tr!(self, "provider-models-more-suffix", count = count)
-                                            .to_string()
+                                        crate::tr!(
+                                            self,
+                                            "provider-models-more-suffix",
+                                            count = count
+                                        )
+                                        .to_string()
                                     } else {
                                         String::new()
                                     };
@@ -165,34 +170,36 @@ impl App {
                                 self.update_server_backend_cache(state.clone());
                                 match state.routes {
                                     Some(routes) => {
-                                        let fmt = |name: &str,
-                                                   route: &Option<ServerBackendRouteView>|
-                                         -> String {
-                                            match route {
-                                                Some(r) => {
-                                                    let model = r
-                                                        .model
-                                                        .as_deref()
-                                                        .filter(|m| !m.trim().is_empty())
-                                                        .map(|m| format!(" ({m})"))
-                                                        .unwrap_or_default();
-                                                    let pinned = if r.configured_provider_id.is_some()
-                                                    {
-                                                        ""
-                                                    } else {
-                                                        " · fallback=agent"
-                                                    };
-                                                    format!(
-                                                        "  {name:<11} → {}{model}{pinned}",
-                                                        r.provider_id
-                                                    )
+                                        let fmt =
+                                            |name: &str,
+                                             route: &Option<ServerBackendRouteView>|
+                                             -> String {
+                                                match route {
+                                                    Some(r) => {
+                                                        let model = r
+                                                            .model
+                                                            .as_deref()
+                                                            .filter(|m| !m.trim().is_empty())
+                                                            .map(|m| format!(" ({m})"))
+                                                            .unwrap_or_default();
+                                                        let pinned =
+                                                            if r.configured_provider_id.is_some() {
+                                                                ""
+                                                            } else {
+                                                                " · fallback=agent"
+                                                            };
+                                                        format!(
+                                                            "  {name:<11} → {}{model}{pinned}",
+                                                            r.provider_id
+                                                        )
+                                                    }
+                                                    None => {
+                                                        let none =
+                                                            tr!(self, "route-not-configured");
+                                                        format!("  {name:<11} → {none}")
+                                                    }
                                                 }
-                                                None => {
-                                                    let none = tr!(self, "route-not-configured");
-                                                    format!("  {name:<11} → {none}")
-                                                }
-                                            }
-                                        };
+                                            };
                                         let header = tr!(self, "server-routes-header").into_owned();
                                         [
                                             header,
@@ -507,8 +514,12 @@ impl App {
                                         .join("\n");
                                     let suffix = if models.len() > 20 {
                                         let count = models.len() - 20;
-                                        crate::tr!(self, "provider-models-more-suffix", count = count)
-                                            .to_string()
+                                        crate::tr!(
+                                            self,
+                                            "provider-models-more-suffix",
+                                            count = count
+                                        )
+                                        .to_string()
                                     } else {
                                         String::new()
                                     };
@@ -970,6 +981,28 @@ impl App {
             "/status" | "/st" => {
                 self.open_status_modal();
             }
+            "/recap" | "/rc" => {
+                self.start_recap();
+            }
+            "/key" | "/k" => {
+                self.start_key_entry(&parts[1..]);
+            }
+            "/probe" | "/pb" => {
+                self.start_probe(&parts[1..]);
+            }
+            "/cost" | "/spend" => match parts.get(1).copied() {
+                // The export stays a one-line answer; everything else is the
+                // screen.
+                Some("csv") => {
+                    let message = self.spend_command(&parts[1..]);
+                    self.push_system_message(message);
+                }
+                Some("session") | Some("conversation") => {
+                    self.open_cost_modal(super::app_cost_modal::CostView::Conversation)
+                }
+                Some("accounts") => self.open_cost_modal(super::app_cost_modal::CostView::Accounts),
+                _ => self.open_cost_modal(super::app_cost_modal::CostView::Models),
+            },
             "/thinking" | "/t" => {
                 if let Some(s) = self.active_session_mut() {
                     s.show_thinking = !s.show_thinking;
@@ -996,9 +1029,15 @@ impl App {
             "/models" | "/mods" => {
                 self.open_task_models_modal();
             }
-            "/generacion" | "/gen" => {
-                self.open_generation_tiers_modal();
-            }
+            "/generation" | "/gen" => match parts.get(1).copied() {
+                // `/gen key` files the fal key (the one generation needs);
+                // `/gen key openrouter` another service's.
+                Some("key") => {
+                    let service = parts.get(2).copied().unwrap_or("fal");
+                    self.start_key_entry(&[service]);
+                }
+                _ => self.open_generation_tiers_modal(),
+            },
             "/agents" | "/ag" => match (parts.get(1).copied(), parts.get(2).copied()) {
                 (Some("new"), _) => {
                     self.open_agents_list();
@@ -1048,7 +1087,7 @@ impl App {
                         .push(QueuedCommand::UserMessage(message), priority);
                 }
                 Err(error) => self.push_system_message(error),
-            }
+            },
             "/computer-use" | "/cu" => {
                 if blazer_core::tools::computer_use::is_computer_use_enabled() {
                     blazer_core::tools::computer_use::disable_computer_use();
@@ -1285,16 +1324,21 @@ pub(super) fn switch_connection_to_catalog_provider(
     entry: blazer_common::llm::DirectProviderCatalogEntry,
 ) {
     let changed = previous_provider.map(str::trim) != Some(entry.id.trim());
-    let blank = |value: &Option<String>| value.as_deref().map(str::trim).filter(|v| !v.is_empty()).is_none();
+    let blank = |value: &Option<String>| {
+        value
+            .as_deref()
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .is_none()
+    };
     connection.base_url = Some(entry.base_url.clone());
     if changed {
         connection.api_key = None;
         connection.api_key_env = entry.api_key_env.clone();
         connection.api_format = None;
-        let served = connection
-            .model
-            .as_deref()
-            .is_some_and(|model| entry.models.iter().any(|m| m == model) || entry.default_model.as_deref() == Some(model));
+        let served = connection.model.as_deref().is_some_and(|model| {
+            entry.models.iter().any(|m| m == model) || entry.default_model.as_deref() == Some(model)
+        });
         if !served {
             connection.model = entry.default_model.clone();
             connection.model_name = None;
@@ -1336,10 +1380,16 @@ mod provider_switch_tests {
             ..Default::default()
         };
         switch_connection_to_catalog_provider(&mut connection, Some("opencode-go"), primalabs());
-        assert_eq!(connection.base_url.as_deref(), Some("https://api.primalabs.ai/v1"));
+        assert_eq!(
+            connection.base_url.as_deref(),
+            Some("https://api.primalabs.ai/v1")
+        );
         assert_eq!(connection.api_key_env, None);
         assert_eq!(connection.api_format, None);
-        assert_eq!(connection.model.as_deref(), Some("primalabs-ai/MiMo-V2.6-Pro"));
+        assert_eq!(
+            connection.model.as_deref(),
+            Some("primalabs-ai/MiMo-V2.6-Pro")
+        );
     }
 
     #[test]
@@ -1352,6 +1402,9 @@ mod provider_switch_tests {
         };
         switch_connection_to_catalog_provider(&mut connection, Some("primalabs"), primalabs());
         assert_eq!(connection.api_format.as_deref(), Some("responses"));
-        assert_eq!(connection.model.as_deref(), Some("primalabs-ai/DeepSeek-V4-Flash-0731"));
+        assert_eq!(
+            connection.model.as_deref(),
+            Some("primalabs-ai/DeepSeek-V4-Flash-0731")
+        );
     }
 }

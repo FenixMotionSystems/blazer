@@ -18,16 +18,25 @@ pub enum TaskSlot {
     Title,
     WebFilter,
     Vision,
+    /// "Where you left off" cards. A background task: runs on the model the
+    /// person picked here, or on a safe default, or not at all.
+    Recap,
 }
 
 impl TaskSlot {
-    pub const ALL: [TaskSlot; 3] = [TaskSlot::Title, TaskSlot::WebFilter, TaskSlot::Vision];
+    pub const ALL: [TaskSlot; 4] = [
+        TaskSlot::Title,
+        TaskSlot::WebFilter,
+        TaskSlot::Vision,
+        TaskSlot::Recap,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
             TaskSlot::Title => "title",
             TaskSlot::WebFilter => "web_filter",
             TaskSlot::Vision => "vision",
+            TaskSlot::Recap => "recap",
         }
     }
 
@@ -37,7 +46,9 @@ impl TaskSlot {
     #[allow(dead_code)]
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(value: &str) -> Option<TaskSlot> {
-        TaskSlot::ALL.into_iter().find(|slot| slot.as_str() == value)
+        TaskSlot::ALL
+            .into_iter()
+            .find(|slot| slot.as_str() == value)
     }
 }
 
@@ -67,7 +78,11 @@ pub fn resolve_task_binding(
 
     // Half an entry is not an entry. A provider with no model would otherwise
     // silently ask for the provider's default, which is not what was chosen.
-    let model = pref.model.as_deref().map(str::trim).filter(|m| !m.is_empty())?;
+    let model = pref
+        .model
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())?;
 
     if is_server {
         return Some(WorkloadBinding::Server {
@@ -80,9 +95,17 @@ pub fn resolve_task_binding(
     // Direct mode needs somewhere to dial. A provider that has left the
     // catalog resolves to nothing, so the caller falls back to the main model
     // rather than posting at a dead endpoint on every single title.
-    let provider = pref.provider.as_deref().map(str::trim).filter(|p| !p.is_empty())?;
+    let provider = pref
+        .provider
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())?;
     let (endpoint, auth) = direct_lookup(provider)?;
-    Some(WorkloadBinding::Direct { endpoint, auth, model: model.to_string() })
+    Some(WorkloadBinding::Direct {
+        endpoint,
+        auth,
+        model: model.to_string(),
+    })
 }
 
 /// The JSON body for `POST /api/backend/title`. The `model` key is omitted
@@ -131,10 +154,7 @@ pub fn task_model_options(
             // row — but only when it HAS a cached model list; an empty list just
             // means "never refreshed", which falls back to free text, not to
             // invisibility.
-            if slot == TaskSlot::Vision
-                && vision_capable_models.is_empty()
-                && !models.is_empty()
-            {
+            if slot == TaskSlot::Vision && vision_capable_models.is_empty() && !models.is_empty() {
                 continue;
             }
             let list = if slot == TaskSlot::Vision {
@@ -381,8 +401,12 @@ mod tests {
             "http://server:8181",
             Some("tok"),
             |id| {
-                (id == "lmstudio")
-                    .then(|| ("http://localhost:1234/v1".to_string(), Some("sk-local".to_string())))
+                (id == "lmstudio").then(|| {
+                    (
+                        "http://localhost:1234/v1".to_string(),
+                        Some("sk-local".to_string()),
+                    )
+                })
             },
         )
         .expect("a configured task resolves");
@@ -433,7 +457,10 @@ mod tests {
         let mut entries = BTreeMap::new();
         entries.insert(
             "title".to_string(),
-            TaskModelPref { provider: Some("local".into()), model: None },
+            TaskModelPref {
+                provider: Some("local".into()),
+                model: None,
+            },
         );
         let mut w = BlazerClientTomlWorkloads::default();
         w.server = entries;
@@ -574,11 +601,13 @@ mod tests {
 
     #[test]
     fn server_mode_offers_the_servers_providers_and_direct_mode_the_local_catalog() {
-        let (server_side, _) = task_model_options(TaskSlot::Title, true, &server_fixture(), &direct_fixture());
+        let (server_side, _) =
+            task_model_options(TaskSlot::Title, true, &server_fixture(), &direct_fixture());
         assert!(server_side.contains(&"local".to_string()));
         assert!(!server_side.contains(&"lmstudio".to_string()));
 
-        let (direct_side, _) = task_model_options(TaskSlot::Title, false, &server_fixture(), &direct_fixture());
+        let (direct_side, _) =
+            task_model_options(TaskSlot::Title, false, &server_fixture(), &direct_fixture());
         assert!(direct_side.contains(&"lmstudio".to_string()));
         assert!(!direct_side.contains(&"local".to_string()));
     }
@@ -596,7 +625,10 @@ mod tests {
         // Per MODEL, not per provider: a provider with twenty models of which two
         // have vision must show those two.
         let (_, models) = task_model_options(TaskSlot::Vision, false, &[], &direct_fixture());
-        let lmstudio = models.iter().find(|(id, _)| id == "lmstudio").expect("lmstudio offered");
+        let lmstudio = models
+            .iter()
+            .find(|(id, _)| id == "lmstudio")
+            .expect("lmstudio offered");
         assert_eq!(lmstudio.1, vec!["qwen3-vl".to_string()]);
     }
 
@@ -605,7 +637,8 @@ mod tests {
         let (providers, _) = task_model_options(TaskSlot::Vision, false, &[], &direct_fixture());
         assert!(!providers.contains(&"text-only".to_string()));
         // …but it is still a fine choice for titles.
-        let (title_providers, _) = task_model_options(TaskSlot::Title, false, &[], &direct_fixture());
+        let (title_providers, _) =
+            task_model_options(TaskSlot::Title, false, &[], &direct_fixture());
         assert!(title_providers.contains(&"text-only".to_string()));
     }
 
@@ -640,8 +673,7 @@ mod tests {
         .unwrap();
 
         let catalog = blazer_common::llm::load_direct_provider_catalog(Some(&dir));
-        let (_, models_by_provider) =
-            task_model_options(TaskSlot::Vision, false, &[], &catalog);
+        let (_, models_by_provider) = task_model_options(TaskSlot::Vision, false, &[], &catalog);
         let primalabs = models_by_provider
             .iter()
             .find(|(id, _)| id == "primalabs")
@@ -669,7 +701,10 @@ mod tests {
         // Mirrors llm.rs's precedence — the model-level map wins, the provider flag is
         // the fallback for entries that have no per-model data.
         let (_, models) = task_model_options(TaskSlot::Vision, false, &[], &direct_fixture());
-        let mixed = models.iter().find(|(id, _)| id == "mixed").expect("mixed offered");
+        let mixed = models
+            .iter()
+            .find(|(id, _)| id == "mixed")
+            .expect("mixed offered");
         assert_eq!(mixed.1, vec!["sees".to_string()]);
     }
 

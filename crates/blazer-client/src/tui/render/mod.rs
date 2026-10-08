@@ -43,6 +43,94 @@ fn input_visual_lines(input: &str, cursor: usize, available_width: usize) -> usi
     wrap_char_ranges(&chars, available_width).len().max(1)
 }
 
+// ── Per-section frame timing ────────────────────────────────────────────────
+// Opt-in, same env var as the frame aggregate. The aggregate said 71 ms with
+// five messages in the transcript and nothing else to go on; this says which
+// part of the frame it went in. Off by default so an untraced run pays one
+// relaxed atomic load per section.
+//
+// Records elapsed nanoseconds only. No chat text, no tool output, no input.
+const SECTION_LABELS: &[&str] = &[
+    "top_bar",
+    "chat_area",
+    "todo_strip",
+    "subagent_cards",
+    "input_area",
+    "status_bar",
+    "selection",
+    "popups",
+    "modals",
+    "toasts",
+    // Outside `ui`: the per-frame cache refresh and the terminal write. Left
+    // out, they were the part of a 51 ms frame nobody could see (2026-10-08).
+    "ctx_spend",
+    "ctx_prompt",
+    "ctx_entries",
+    "ctx_text",
+    "terminal_draw",
+    "terminal_title",
+    "chat_window_build",
+    "chat_paragraph",
+];
+
+pub(crate) const SECTION_CTX_SPEND: usize = 10;
+pub(crate) const SECTION_CTX_PROMPT: usize = 11;
+pub(crate) const SECTION_CTX_ENTRIES: usize = 12;
+pub(crate) const SECTION_CTX_TEXT: usize = 13;
+pub(crate) const SECTION_TERMINAL_DRAW: usize = 14;
+pub(crate) const SECTION_TERMINAL_TITLE: usize = 15;
+pub(crate) const SECTION_CHAT_WINDOW_BUILD: usize = 16;
+pub(crate) const SECTION_CHAT_PARAGRAPH: usize = 17;
+
+static SECTION_TRACE_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static SECTION_NS: [std::sync::atomic::AtomicU64; 18] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 18];
+
+/// Transcript height-cache outcomes since the last report: hits, misses and
+/// messages that cannot be cached (a tool still marked as running).
+pub(crate) static CHAT_CACHE_COUNTS: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+pub(crate) fn count_chat_cache(slot: usize) {
+    if SECTION_TRACE_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        CHAT_CACHE_COUNTS[slot].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn take_chat_cache_counts() -> (u64, u64, u64) {
+    let take = |i: usize| CHAT_CACHE_COUNTS[i].swap(0, std::sync::atomic::Ordering::Relaxed);
+    (take(0), take(1), take(2))
+}
+
+pub(crate) fn enable_section_timing() {
+    SECTION_TRACE_ON.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub(crate) fn section_timings() -> Vec<(&'static str, f64)> {
+    SECTION_LABELS
+        .iter()
+        .enumerate()
+        .map(|(i, label)| {
+            let ns = SECTION_NS[i].swap(0, std::sync::atomic::Ordering::Relaxed);
+            (*label, ns as f64 / 1_000_000.0)
+        })
+        .collect()
+}
+
+/// Run one section of the frame, timing it when the trace is on.
+pub(crate) fn timed<T>(idx: usize, body: impl FnOnce() -> T) -> T {
+    if !SECTION_TRACE_ON.load(std::sync::atomic::Ordering::Relaxed) {
+        return body();
+    }
+    let t = std::time::Instant::now();
+    let out = body();
+    SECTION_NS[idx].fetch_add(
+        t.elapsed().as_nanos() as u64,
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    out
+}
+
 pub fn ui(f: &mut Frame, app: &mut App) {
     let theme = app.theme.clone();
 
@@ -117,7 +205,7 @@ pub fn ui(f: &mut Frame, app: &mut App) {
         }
         SubAgentView::Coordinator => {}
     }
-    render_top_bar(f, layout[0], app, &theme);
+    timed(0, || render_top_bar(f, layout[0], app, &theme));
     app.active_session_id = original_active;
 
     let _ = tab_height; // strip removed; slot kept 0-height to preserve indices
@@ -143,8 +231,8 @@ pub fn ui(f: &mut Frame, app: &mut App) {
                 layout[2].height.saturating_add(layout[3].height),
             );
             render_subagents_grid(f, grid_area, app, &theme);
-            render_status_bar(f, layout[4], app, &theme);
-            render_modals(f, app, &theme);
+            timed(5, || render_status_bar(f, layout[4], app, &theme));
+            timed(8, || render_modals(f, app, &theme));
             return;
         }
         SubAgentView::SubAgentFull(sid) => {
@@ -153,7 +241,7 @@ pub fn ui(f: &mut Frame, app: &mut App) {
             let prev_active = app.active_session_id.clone();
             app.active_session_id = Some(sid.clone());
             render_subagent_full(f, layout[2], app, &sid, &theme);
-            render_input_area(f, layout[3], app, &theme);
+            timed(4, || render_input_area(f, layout[3], app, &theme));
             render_status_bar(f, layout[4], app, &theme);
             app.active_session_id = prev_active;
             render_modals(f, app, &theme);
@@ -185,24 +273,28 @@ pub fn ui(f: &mut Frame, app: &mut App) {
         .constraints(chat_constraints)
         .split(layout[2]);
 
-    render_chat_area(f, chat_split[0], app, &theme);
+    timed(1, || render_chat_area(f, chat_split[0], app, &theme));
     let mut slot = 1;
     if todo_height > 0 {
-        todos::render_todo_strip(f, chat_split[slot], app, &theme);
+        timed(2, || {
+            todos::render_todo_strip(f, chat_split[slot], app, &theme)
+        });
         slot += 1;
     }
     if card_area_height > 0 {
-        chat::render_subagent_cards(f, chat_split[slot], app, &theme);
+        timed(3, || {
+            chat::render_subagent_cards(f, chat_split[slot], app, &theme)
+        });
     }
     render_input_area(f, layout[3], app, &theme);
     render_status_bar(f, layout[4], app, &theme);
 
     if app.modal.is_none() {
-        apply_selection_highlight(f, app, &theme);
+        timed(6, || apply_selection_highlight(f, app, &theme));
     }
 
     // Popups (above input, below modal)
-    render_image_chips_modal(f, layout[3], app, &theme);
+    timed(7, || render_image_chips_modal(f, layout[3], app, &theme));
     render_command_menu(f, layout[3], app, &theme);
     render_mention_popup(f, layout[3], app, &theme);
     render_mode_popup(f, layout[3], app, &theme);
@@ -212,7 +304,7 @@ pub fn ui(f: &mut Frame, app: &mut App) {
     // Last, so it lands on top of everything including modals. That is the
     // requirement, not an accident of ordering: the warning a modal raises has
     // to be readable while that modal is still open.
-    app.toasts.expire(std::time::Instant::now());
+    timed(9, || app.toasts.expire(std::time::Instant::now()));
     toasts::render_toasts(f, app, &theme);
 }
 
@@ -407,6 +499,8 @@ fn render_swarm_spawn_approval_modal(
 }
 
 fn render_modals(f: &mut Frame, app: &mut App, theme: &crate::tui::theme::Theme) {
+    // Only a list drawn THIS frame may be hit-tested.
+    app.modal_list = None;
     match app.modal.as_ref() {
         Some(AppModal::Tool(tool_modal)) => {
             let tm = tool_modal.clone();
@@ -471,6 +565,15 @@ fn render_modals(f: &mut Frame, app: &mut App, theme: &crate::tui::theme::Theme)
         }
         Some(AppModal::GenerationTiers(_)) => {
             crate::tui::app_generation_tiers_modal::render_generation_tiers_modal(f, app, &theme);
+        }
+        Some(AppModal::KeyEntry(_)) => {
+            crate::tui::app_key_entry::render_key_entry_modal(f, app, &theme);
+        }
+        Some(AppModal::Cost(_)) => {
+            crate::tui::app_cost_modal::render_cost_modal(f, app, &theme);
+        }
+        Some(AppModal::GenerationApproval(_)) => {
+            crate::tui::app_generation_approval::render_generation_approval_modal(f, app, &theme);
         }
         None => {}
     }

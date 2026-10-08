@@ -241,16 +241,14 @@ impl App {
             if current == "--env" {
                 let Some(next) = parts.get(idx + 1) else {
                     return Err(
-                        crate::tui::i18n::t_simple(lang, "mcp-env-missing-value").into_owned(),
+                        crate::tui::i18n::t_simple(lang, "mcp-env-missing-value").into_owned()
                     );
                 };
                 let (key, value) = next.split_once('=').ok_or_else(|| {
                     crate::tui::i18n::t_simple(lang, "mcp-env-invalid-format").into_owned()
                 })?;
                 if key.trim().is_empty() {
-                    return Err(
-                        crate::tui::i18n::t_simple(lang, "mcp-env-empty-key").into_owned()
-                    );
+                    return Err(crate::tui::i18n::t_simple(lang, "mcp-env-empty-key").into_owned());
                 }
                 env.insert(key.trim().to_string(), value.to_string());
                 idx += 2;
@@ -261,9 +259,7 @@ impl App {
                     crate::tui::i18n::t_simple(lang, "mcp-env-invalid-format").into_owned()
                 })?;
                 if key.trim().is_empty() {
-                    return Err(
-                        crate::tui::i18n::t_simple(lang, "mcp-env-empty-key").into_owned()
-                    );
+                    return Err(crate::tui::i18n::t_simple(lang, "mcp-env-empty-key").into_owned());
                 }
                 env.insert(key.trim().to_string(), value.to_string());
                 idx += 1;
@@ -509,26 +505,25 @@ impl App {
                 }
             },
             Some("help") => crate::tui::i18n::t_simple(&lang, "mcp-help-text").into_owned(),
-            Some("file") | Some("config") => match Self::fetch_server_mcp_config_path(&server_url).await
-            {
-                Ok(view) => crate::tui::i18n::t(
-                    &lang,
-                    "mcp-config-path-info",
-                    &[("path", &view.config_path)],
-                )
-                .into_owned(),
-                Err(error) => {
-                    crate::tui::i18n::t(&lang, "mcp-config-path-error", &[("error", &error)])
-                        .into_owned()
+            Some("file") | Some("config") => {
+                match Self::fetch_server_mcp_config_path(&server_url).await {
+                    Ok(view) => crate::tui::i18n::t(
+                        &lang,
+                        "mcp-config-path-info",
+                        &[("path", &view.config_path)],
+                    )
+                    .into_owned(),
+                    Err(error) => {
+                        crate::tui::i18n::t(&lang, "mcp-config-path-error", &[("error", &error)])
+                            .into_owned()
+                    }
                 }
-            },
+            }
             Some("registry") => self.open_mcp_registry_picker().await,
             Some("reload") => match Self::reload_server_mcp_overview(&server_url).await {
                 Ok(overview) => Self::format_mcp_overview(&lang, overview),
-                Err(error) => {
-                    crate::tui::i18n::t(&lang, "mcp-reload-error", &[("error", &error)])
-                        .into_owned()
-                }
+                Err(error) => crate::tui::i18n::t(&lang, "mcp-reload-error", &[("error", &error)])
+                    .into_owned(),
             },
             Some("add") if parts.get(2).is_none() => self.open_mcp_action_picker(true),
             Some("add") => match parts.get(2).copied() {
@@ -548,11 +543,9 @@ impl App {
                                 });
                                 match Self::upsert_server_mcp_config(&server_url, payload).await {
                                     Ok(response) => {
-                                        let saved = crate::tui::i18n::t_simple(
-                                            &lang,
-                                            "mcp-action-saved",
-                                        )
-                                        .into_owned();
+                                        let saved =
+                                            crate::tui::i18n::t_simple(&lang, "mcp-action-saved")
+                                                .into_owned();
                                         Self::format_mcp_action(&lang, &saved, response)
                                     }
                                     Err(error) => crate::tui::i18n::t(
@@ -636,21 +629,18 @@ impl App {
                 _ => crate::tui::i18n::t_simple(&lang, "mcp-usage-connect").into_owned(),
             },
             Some("disconnect") => match parts.get(2).copied() {
-                Some(server_name) if !server_name.trim().is_empty() => match Self::post_server_mcp_action(
-                    &server_url,
-                    "disconnect",
-                    server_name,
-                )
-                .await
-                {
-                    Ok(response) => Self::format_mcp_action(&lang, "disconnect", response),
-                    Err(error) => crate::tui::i18n::t(
-                        &lang,
-                        "mcp-disconnect-error",
-                        &[("name", &server_name), ("error", &error)],
-                    )
-                    .into_owned(),
-                },
+                Some(server_name) if !server_name.trim().is_empty() => {
+                    match Self::post_server_mcp_action(&server_url, "disconnect", server_name).await
+                    {
+                        Ok(response) => Self::format_mcp_action(&lang, "disconnect", response),
+                        Err(error) => crate::tui::i18n::t(
+                            &lang,
+                            "mcp-disconnect-error",
+                            &[("name", &server_name), ("error", &error)],
+                        )
+                        .into_owned(),
+                    }
+                }
                 _ => crate::tui::i18n::t_simple(&lang, "mcp-usage-disconnect").into_owned(),
             },
             Some("restart") => match parts.get(2).copied() {
@@ -687,7 +677,8 @@ impl App {
                     }
                 }
             }
-            Some(other) => crate::tui::i18n::t(&lang, "mcp-subcommand-invalid", &[("sub", &other)]).into_owned(),
+            Some(other) => crate::tui::i18n::t(&lang, "mcp-subcommand-invalid", &[("sub", &other)])
+                .into_owned(),
         }
     }
 }

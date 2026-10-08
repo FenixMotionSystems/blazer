@@ -130,9 +130,7 @@ These extras are additive. Prefer local tools for all file and workspace operati
                     sync_slug: None,
                     model_context_sizes: BTreeMap::new(),
                     model_output_tokens: BTreeMap::new(),
-                    preserve_reasoning: current
-                        .as_ref()
-                        .and_then(|cfg| cfg.preserve_reasoning),
+                    preserve_reasoning: current.as_ref().and_then(|cfg| cfg.preserve_reasoning),
                 }),
                 workspace: None,
                 ui: None,
@@ -433,7 +431,9 @@ mod omen_alpha_tests {
     /// the omen-alpha scenario. B's switch must not reach A.
     #[test]
     fn a_sibling_processs_mode_switch_does_not_reach_this_processs_next_send() {
-        let _guard = env_llm_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = env_llm_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("blazer-client.toml");
         write_connection_toml(
@@ -476,7 +476,10 @@ mod omen_alpha_tests {
             app_a.connection_snapshot.server_model.as_deref(),
             Some("omen alpha")
         );
-        assert_ne!(app_a.connection_snapshot.provider.as_deref(), Some("openai"));
+        assert_ne!(
+            app_a.connection_snapshot.provider.as_deref(),
+            Some("openai")
+        );
     }
 
     /// A change made IN A, through the same picker code path, must be
@@ -484,7 +487,9 @@ mod omen_alpha_tests {
     /// restart) — and still land on disk for a TUI opened later.
     #[test]
     fn a_change_made_in_this_process_is_immediate_and_still_persists() {
-        let _guard = env_llm_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = env_llm_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("blazer-client.toml");
         write_connection_toml(&path, "mode = \"server\"\n");
@@ -527,7 +532,10 @@ mod omen_alpha_tests {
 
         let snapshot = App::connection_snapshot_at(&path);
         assert_eq!(snapshot.mode.as_deref(), Some("server"));
-        assert_eq!(snapshot.server_url.as_deref(), Some("http://server:8181"));
+        assert_eq!(
+            snapshot.server_url.as_deref(),
+            Some("http://server:8181")
+        );
         assert_eq!(snapshot.server_model.as_deref(), Some("mimo-v2.5"));
     }
 
@@ -546,7 +554,7 @@ mod omen_alpha_tests {
     }
 
     /// The display half of the omen-alpha fix: `active_model_provider_label`
-    /// is exactly what `context_meter_text` (the status bar / header) shows.
+    /// is exactly what `header_context_text` (the status bar / header) shows.
     /// If it read the file live, A's header would say "gpt-5" the instant B
     /// switched providers even though A still sends to its own llama3 — the
     /// UI would lie about where messages actually go. It must keep showing
@@ -568,7 +576,9 @@ mod omen_alpha_tests {
 
     #[test]
     fn the_status_bars_displayed_model_is_this_processs_own_after_a_sibling_rewrites_the_file() {
-        let _guard = env_llm_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = env_llm_test_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         clear_env_llm_overrides();
         let dir = tempfile::TempDir::new().unwrap();
         let path = dir.path().join("blazer-client.toml");

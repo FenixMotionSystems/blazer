@@ -153,7 +153,7 @@ impl App {
 
         let previous_focus = self.active_session_id.clone();
         self.active_session_id = Some(session_key.clone());
-        self.handle_submit_kind(true).await;
+        self.handle_submit_kind(super::SubmitKind::InternalMailbox).await;
         self.active_session_id = previous_focus;
     }
 

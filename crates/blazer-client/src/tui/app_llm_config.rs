@@ -84,7 +84,34 @@ impl App {
             &mut config,
         );
         config.stream_limits = Self::stream_limits_for(connection, &llm.endpoint);
+        Self::apply_declared_media(connection, &llm.model, &mut config);
         config
+    }
+
+    /// What the catalogue says the model accepts as input. `direct_provider_config`
+    /// builds from `ProviderConfig::default()`, whose vision is "yes": every model
+    /// was sent images (a generated picture, a screenshot) until the provider
+    /// refused. Where the catalogue declares it, believe it; where it does not,
+    /// keep the default and let the first refusal switch images off.
+    fn apply_declared_media(
+        connection: &BlazerClientTomlConnection,
+        model: &str,
+        config: &mut ProviderConfig,
+    ) {
+        let Some(id) = Self::current_client_direct_provider_id_for(connection) else {
+            return;
+        };
+        let cwd = std::env::current_dir().ok();
+        let wanted = blazer_common::models_dev::normalize_provider_id(&id);
+        let Some(entry) = blazer_common::llm::load_direct_provider_catalog(cwd.as_deref())
+            .into_iter()
+            .find(|entry| entry.id == wanted)
+        else {
+            return;
+        };
+        if let Some(vision) = blazer_common::llm::declared_vision(&entry, Some(model)) {
+            config.vision_supported = vision;
+        }
     }
 
     /// The stream deadlines for the provider this connection points at: its
@@ -246,9 +273,10 @@ impl App {
         if endpoint.is_empty() || model.is_empty() {
             return None;
         }
-        let reasoning_effort = crate::tui::models::lookup_model_value(&llm.model_reasoning_efforts, &model)
-            .map(|value| expand_env_placeholders(&value))
-            .filter(|value| !value.trim().is_empty());
+        let reasoning_effort =
+            crate::tui::models::lookup_model_value(&llm.model_reasoning_efforts, &model)
+                .map(|value| expand_env_placeholders(&value))
+                .filter(|value| !value.trim().is_empty());
 
         Some(ResolvedLlmConfig {
             endpoint,
@@ -738,7 +766,9 @@ impl App {
         let cwd = std::env::current_dir().ok();
         blazer_common::llm::load_direct_provider_catalog(cwd.as_deref())
             .into_iter()
-            .find(|entry| entry.id == blazer_common::models_dev::normalize_provider_id(&provider_id))?
+            .find(|entry| {
+                entry.id == blazer_common::models_dev::normalize_provider_id(&provider_id)
+            })?
             .model_api_formats
             .get(&model)
             .cloned()
@@ -767,7 +797,9 @@ impl App {
     }
 
     /// Against an explicit `[connection]` snapshot — see `resolved_api_format_for`.
-    pub(super) fn resolved_provider_kind_for(connection: &BlazerClientTomlConnection) -> ProviderKind {
+    pub(super) fn resolved_provider_kind_for(
+        connection: &BlazerClientTomlConnection,
+    ) -> ProviderKind {
         provider_kind_for_api_format(&Self::resolved_api_format_for(connection))
     }
 

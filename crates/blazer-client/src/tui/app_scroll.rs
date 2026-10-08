@@ -150,20 +150,15 @@ impl App {
         if now < next {
             return false;
         }
-        let repeats = (1
-            + now
-                .saturating_duration_since(next)
-                .as_millis()
-                .checked_div(SCROLLBAR_REPEAT_INTERVAL.as_millis())
-                .unwrap_or(0))
+        let repeats = (1 + now
+            .saturating_duration_since(next)
+            .as_millis()
+            .checked_div(SCROLLBAR_REPEAT_INTERVAL.as_millis())
+            .unwrap_or(0))
         .min(3) as usize;
-        self.scrollbar_arrow_repeat_next = Some(
-            next + SCROLLBAR_REPEAT_INTERVAL * u32::try_from(repeats).unwrap_or(3),
-        );
-        self.scrollbar_arrow_step(
-            direction,
-            SCROLLBAR_ARROW_LINES.saturating_mul(repeats),
-        )
+        self.scrollbar_arrow_repeat_next =
+            Some(next + SCROLLBAR_REPEAT_INTERVAL * u32::try_from(repeats).unwrap_or(3));
+        self.scrollbar_arrow_step(direction, SCROLLBAR_ARROW_LINES.saturating_mul(repeats))
     }
 
     pub(crate) fn scrollbar_arrow_step(
@@ -393,6 +388,27 @@ impl App {
     ///   (d) anywhere else — drop the event.
     /// `delta` is the line count (+down, -up) and is a small fixed
     /// step (typically ±3) for wheel ticks.
+    /// The wheel over a list modal scrolls its window and nothing else: the
+    /// highlight stays on its row (the arrows and the pointer move that). `false`
+    /// for a modal that is not a list, which the caller then scrolls as text.
+    pub(crate) fn wheel_modal_list(&mut self, delta: isize) -> bool {
+        use crate::tui::list_view::wheel;
+        use crate::tui::modals::AppModal;
+        // A notch is three one-line rows or two two-line items: about the same
+        // distance on screen either way.
+        let two_line = delta.signum() * 2;
+        match self.modal.as_mut() {
+            Some(AppModal::ModelPicker(m)) => wheel(&mut m.scroll, delta),
+            Some(AppModal::SessionPicker(m)) => wheel(&mut m.scroll, two_line),
+            Some(AppModal::Help(m)) if !m.detail_open => wheel(&mut m.scroll, delta),
+            Some(AppModal::ProviderPicker(m)) if m.api_key_step.is_none() => {
+                wheel(&mut m.scroll, two_line)
+            }
+            _ => return false,
+        }
+        true
+    }
+
     pub(crate) fn wheel_scroll_under_cursor(&mut self, col: u16, row: u16, delta: isize) {
         if self.modal.is_some() {
             // Whatever the modal is, the wheel scrolls IT — the same route the
@@ -473,10 +489,7 @@ impl App {
         let Some((scrollbar_x, thumb_top, thumb_height)) = self.scrollbar_thumb_geometry() else {
             return false;
         };
-        if col != scrollbar_x
-            || row < thumb_top
-            || row >= thumb_top.saturating_add(thumb_height)
-        {
+        if col != scrollbar_x || row < thumb_top || row >= thumb_top.saturating_add(thumb_height) {
             return false;
         }
         self.cancel_smooth_scroll();
@@ -491,10 +504,9 @@ impl App {
         if track_height == 0 || area.max_scroll == 0 {
             return None;
         }
-        let thumb_height = ((track_height * area.visible_height.max(1))
-            / area.total_lines.max(1))
-        .max(1)
-        .min(track_height);
+        let thumb_height = ((track_height * area.visible_height.max(1)) / area.total_lines.max(1))
+            .max(1)
+            .min(track_height);
         let usable = track_height.saturating_sub(thumb_height);
         let scroll = self.resolved_scroll_offset().min(area.max_scroll);
         let thumb_pos = usable * scroll / area.max_scroll;
@@ -525,8 +537,7 @@ impl App {
         }
         // Inverse of: thumb_pos = (track - thumb) * scroll / max_scroll
         // scroll = thumb_pos * max_scroll / (track - thumb)
-        let thumb_height =
-            ((track_height * visible_height) / area.total_lines.max(1)).max(1);
+        let thumb_height = ((track_height * visible_height) / area.total_lines.max(1)).max(1);
         let usable = track_height.saturating_sub(thumb_height);
         if usable == 0 {
             return;
@@ -534,8 +545,8 @@ impl App {
         // row is the absolute screen row; the track starts at
         // area.area.y + 1 (below the ▲ button).
         let grab_offset = self.scrollbar_drag.unwrap_or(0);
-        let rel = (row as isize - area.area.y as isize - 1 - grab_offset)
-            .clamp(0, usable as isize) as usize;
+        let rel = (row as isize - area.area.y as isize - 1 - grab_offset).clamp(0, usable as isize)
+            as usize;
         let new_scroll = (rel * max_scroll) / usable;
         if let Some(s) = self.active_session_mut() {
             s.scroll_offset = new_scroll.min(max_scroll);
@@ -561,10 +572,7 @@ mod wheel_under_cursor_tests {
         let mut app = App::default();
         app.scroll_area = Some(make_scroll_area());
         // Pretend there's a swarm panel covering rows 5-15, cols 40-80
-        app.swarm_panel_rects = vec![(
-            "child-1".into(),
-            Rect::new(40, 5, 40, 10),
-        )];
+        app.swarm_panel_rects = vec![("child-1".into(), Rect::new(40, 5, 40, 10))];
         if let Some(s) = app.active_session_mut() {
             s.scroll_offset = usize::MAX;
         }
@@ -841,15 +849,24 @@ mod reading_position_tests {
     #[test]
     fn at_bottom_detection() {
         let mut app = scrolled_up_app();
-        assert!(!app.is_scrolled_to_bottom(), "offset 100 of 476 is not bottom");
+        assert!(
+            !app.is_scrolled_to_bottom(),
+            "offset 100 of 476 is not bottom"
+        );
         if let Some(s) = app.active_session_mut() {
             s.scroll_offset = 476;
         }
-        assert!(app.is_scrolled_to_bottom(), "offset == max_scroll is bottom");
+        assert!(
+            app.is_scrolled_to_bottom(),
+            "offset == max_scroll is bottom"
+        );
         if let Some(s) = app.active_session_mut() {
             s.last_max_scroll = 0;
         }
-        assert!(app.is_scrolled_to_bottom(), "no rendered frame counts as bottom");
+        assert!(
+            app.is_scrolled_to_bottom(),
+            "no rendered frame counts as bottom"
+        );
     }
 
     // Reported live 2026-09-12: with the swarm grid open, the coordinator

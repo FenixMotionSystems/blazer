@@ -236,14 +236,32 @@ impl Theme {
 pub(crate) const EMBEDDED_THEMES: &[(&str, &str)] = &[
     ("default", include_str!("../../../../themes/default.toml")),
     ("latte", include_str!("../../../../themes/latte.toml")),
-    ("tokyo-night", include_str!("../../../../themes/tokyo-night.toml")),
-    ("gruvbox-dark", include_str!("../../../../themes/gruvbox-dark.toml")),
+    (
+        "tokyo-night",
+        include_str!("../../../../themes/tokyo-night.toml"),
+    ),
+    (
+        "gruvbox-dark",
+        include_str!("../../../../themes/gruvbox-dark.toml"),
+    ),
     ("dracula", include_str!("../../../../themes/dracula.toml")),
     ("nord", include_str!("../../../../themes/nord.toml")),
-    ("catppuccin-frappe", include_str!("../../../../themes/catppuccin-frappe.toml")),
-    ("catppuccin-macchiato", include_str!("../../../../themes/catppuccin-macchiato.toml")),
-    ("rose-pine", include_str!("../../../../themes/rose-pine.toml")),
-    ("rose-pine-dawn", include_str!("../../../../themes/rose-pine-dawn.toml")),
+    (
+        "catppuccin-frappe",
+        include_str!("../../../../themes/catppuccin-frappe.toml"),
+    ),
+    (
+        "catppuccin-macchiato",
+        include_str!("../../../../themes/catppuccin-macchiato.toml"),
+    ),
+    (
+        "rose-pine",
+        include_str!("../../../../themes/rose-pine.toml"),
+    ),
+    (
+        "rose-pine-dawn",
+        include_str!("../../../../themes/rose-pine-dawn.toml"),
+    ),
     ("kanagawa", include_str!("../../../../themes/kanagawa.toml")),
 ];
 
@@ -366,7 +384,10 @@ mod theme_toml_tests {
             "every embedded theme must parse"
         );
         assert!(catalog.iter().any(|(n, _)| n == "default"));
-        assert!(catalog.windows(2).all(|w| w[0].0 < w[1].0), "sorted by name");
+        assert!(
+            catalog.windows(2).all(|w| w[0].0 < w[1].0),
+            "sorted by name"
+        );
     }
 
     #[test]

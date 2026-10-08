@@ -141,6 +141,12 @@ async fn main() -> Result<()> {
             .init();
     }
 
+    // The spending ledger: one line per model call in ~/.blazer/ledger. Off in
+    // tests and library use; the TUI always keeps it (`/cost` reads it).
+    if let Some(dir) = blazer_common::ledger::default_dir() {
+        blazer_common::ledger::activate(dir);
+    }
+
     // Sweep stale tool scratch files (~/.blazer/tmp: bash spills, browser +
     // computer-use screenshots, background-task logs) older than 7 days. The
     // server does this at startup; the client — where browser/computer-use
@@ -206,6 +212,10 @@ async fn main() -> Result<()> {
     // this — `!steer`/`!reminder` text prefixes are the reliable fallback
     // there, unrelated to this flag. See `keyboard_enhancement_flags`'s doc
     // comment for why REPORT_ALTERNATE_KEYS has to ride along with it.
+    // Ask the terminal which picture protocol it speaks (Kitty, Sixel, iTerm2) and
+    // how big a cell is. Must happen now: raw mode is on, and nothing else is
+    // reading the keyboard yet.
+    tui::detect_image_picker();
     let keyboard_enhancement_supported = supports_keyboard_enhancement().unwrap_or(false);
     if keyboard_enhancement_supported {
         execute!(

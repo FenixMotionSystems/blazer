@@ -119,7 +119,10 @@ impl App {
                         s.input_cursor = at_pos;
                     }
                 }
-                let root = self.file_index_root.clone().unwrap_or_else(|| ".".to_string());
+                let root = self
+                    .file_index_root
+                    .clone()
+                    .unwrap_or_else(|| ".".to_string());
                 self.attach_image_at_cursor(mention_absolute_path(&root, &file_path));
             } else {
                 if let Some(s) = self.active_session_mut() {

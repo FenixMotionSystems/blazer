@@ -1,3 +1,4 @@
+use super::list_filter::{edit_filter, show_first_match, FilterEdit};
 use super::*;
 
 use blazer_common::llm::{fetch_openai_compat_models_with_context, load_direct_provider_catalog};
@@ -264,12 +265,12 @@ impl App {
     /// Ctrl+Backspace in the model picker's filter. It used to claim the key
     /// and delete nothing.
     pub(super) fn update_model_picker_filter_word(&mut self, _backspace: bool) -> bool {
-        let n = match self.modal.as_ref() {
-            Some(AppModal::ModelPicker(modal)) => super::text_utils::last_word_char_count(&modal.filter),
-            _ => return false,
+        let Some(AppModal::ModelPicker(modal)) = self.modal.as_mut() else {
+            return false;
         };
-        for _ in 0..n {
-            self.update_model_picker_filter(None, true);
+        if edit_filter(&mut modal.filter, FilterEdit::DeleteWord) {
+            Self::refilter_model_picker(modal);
+            show_first_match(&mut modal.selected, &mut modal.scroll);
         }
         true
     }

@@ -1,6 +1,5 @@
-use super::*;
 use super::task_models::{title_request_body, TaskSlot};
-
+use super::*;
 
 /// Title-generation prompt for direct mode — the server-side route has its own
 /// full prompt (OPENCODE_TITLE_PROMPT), but the direct branch dials the chosen
@@ -56,6 +55,32 @@ impl App {
         requested_model: Option<String>,
         session_id: Option<String>,
     ) -> std::result::Result<String, String> {
+        Self::backend_complete_for(
+            connection,
+            None,
+            system,
+            prompt,
+            max_tokens,
+            requested_model,
+            session_id,
+        )
+        .await
+    }
+
+    /// [`Self::backend_complete`] for a background task that has its own model
+    /// slot (`/models`). In direct mode a configured `slot` supplies the whole
+    /// provider config — provider, key AND model, which can live on a different
+    /// provider than the active one; with none configured, the active provider
+    /// answers as before.
+    pub(super) async fn backend_complete_for(
+        connection: &BlazerClientTomlConnection,
+        slot: Option<TaskSlot>,
+        system: String,
+        prompt: String,
+        max_tokens: u32,
+        requested_model: Option<String>,
+        session_id: Option<String>,
+    ) -> std::result::Result<String, String> {
         match Self::resolved_connection_mode_for(connection).as_str() {
             "server" => {
                 let base = Self::server_http_base_url(&Self::resolved_server_url_for(connection));
@@ -98,10 +123,20 @@ impl App {
                 Ok(payload.content)
             }
             _ => {
-                let mut config = Self::active_provider_config_for(connection)?;
+                let mut config = match slot.and_then(|s| Self::task_provider_config(connection, s))
+                {
+                    Some(config) => config,
+                    None => Self::active_provider_config_for(connection)?,
+                };
                 config.temperature = Some(0.2);
                 // Explicit per-call cap (title/summary) — a declared value.
                 config.max_tokens = Some(max_tokens);
+
+                // The server branch already honors the requested model; direct
+                // mode used to ignore it and always dial the active one.
+                if let Some(model) = requested_model {
+                    config.model_name = Some(model);
+                }
                 let provider = create_provider(config);
                 let input = ChatInput {
                     system,
@@ -122,7 +157,9 @@ impl App {
                         // One-shot helper: no next turn to replay reasoning
                         // into, and the bar takes its windows from the main
                         // turn rather than from a compaction.
-                        StreamEvent::Reasoning(_) | StreamEvent::Usage(_) => {}
+                        StreamEvent::Reasoning(_)
+                        | StreamEvent::Usage(_)
+                        | StreamEvent::CacheUsage { .. } => {}
                     }
                 }
                 Ok(content)
@@ -135,6 +172,7 @@ impl App {
         connection: &BlazerClientTomlConnection,
         message: String,
         session_id: Option<String>,
+        model_override: Option<String>,
     ) -> std::result::Result<String, String> {
         let binding = Self::task_binding(connection, TaskSlot::Title);
         match Self::resolved_connection_mode_for(connection).as_str() {
@@ -190,16 +228,18 @@ impl App {
                         // thinking and return an empty string. Room to think
                         // costs nothing when the model answers in six words.
                         config.max_tokens = Some(DIRECT_TITLE_MAX_TOKENS);
+                        // A cheap model picked for background work, when no
+                        // Title slot was set.
+                        if let Some(model) = model_override {
+                            config.model_name = Some(model);
+                        }
                         config
                     }
                 };
                 let provider = create_provider(config);
                 let input = ChatInput {
                     system: DIRECT_TITLE_PROMPT.to_string(),
-                    messages: vec![LlmChatMessage::text(
-                        "user",
-                        truncate_inline(&message, 500),
-                    )],
+                    messages: vec![LlmChatMessage::text("user", truncate_inline(&message, 500))],
                     session_id,
                     ..Default::default()
                 };
@@ -215,8 +255,11 @@ impl App {
                         StreamEvent::ToolCalls(_) => {}
                         // One-shot helper: no next turn to replay reasoning
                         // into, and the bar takes its windows from the main
-                        // turn rather than from a compaction.
-                        StreamEvent::Reasoning(_) | StreamEvent::Usage(_) => {}
+                        // turn rather than from a compaction. The cache split
+                        // belongs to the turn's bill for the same reason.
+                        StreamEvent::Reasoning(_)
+                        | StreamEvent::Usage(_)
+                        | StreamEvent::CacheUsage { .. } => {}
                     }
                 }
                 title_from_completion(&content)
@@ -257,108 +300,10 @@ impl App {
             return;
         }
 
-        let llm = match if connection_mode == "server" {
-            self.llm_for_server_relay()
-        } else {
-            self.llm_from_env_snapshot()
-        } {
-            Ok(cfg) => cfg,
-            Err(error) => {
-                self.push_system_message(
-                    i18n::t(&self.lang, "llm-not-configured-short", &[("error", &error)])
-                        .to_string(),
-                );
-                return;
-            }
-        };
-
-        let config = if connection_mode == "server" {
-            match server_relay_provider_config(&llm.endpoint, llm.model.clone()) {
-                Ok(mut config) => {
-                    config.api_key = llm.api_key.clone();
-                    config
-                }
-                Err(error) => {
-                    self.push_system_message(
-                        i18n::t(
-                            &self.lang,
-                            "llm-not-configured-short",
-                            &[("error", &error.to_string())],
-                        )
-                        .to_string(),
-                    );
-                    return;
-                }
-            }
-        } else {
-            // Same constructor as the main turn: `/compact` is a real turn on a
-            // different prompt, not a different provider. `_snapshot` for the
-            // same reason `connection_mode` above is: see omen-alpha.
-            self.resolved_direct_provider_config_snapshot(&llm)
-        };
-        let provider = create_provider(config);
-
-        let session_id = self.ensure_session().id.clone();
-        let workspace_dir = Self::current_workspace_dir();
-        let session_store_dir = Self::sessions_dir_for_workspace(&workspace_dir);
-        let workspace_root = session_store_dir
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| session_store_dir.clone());
-        let context_window_tokens = self.resolved_max_context_tokens();
-
-        let (host_tx, host_rx) = tokio::sync::mpsc::unbounded_channel::<HostMessage>();
-        let (tx, mut rx) = tokio::sync::mpsc::channel::<AgentMessage>(64);
-
-        let builder = AgentBuilder::new()
-            .main_provider(provider)
-            .context_window_tokens(context_window_tokens)
-            .session_id(session_id.clone())
-            .session_store_dir(session_store_dir)
-            .workspace_root(workspace_root)
-            .workspace_dir(workspace_dir)
-            .host_message_receiver(host_rx);
-
-        match builder.build(tx) {
-            Ok(mut agent) => {
-                let run_active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-                if let Some(s) = self.active_session_mut() {
-                    s.agent_host_tx = Some(host_tx.clone());
-                    s.agent_run_active = Some(run_active.clone());
-                    s.is_agent_running = true;
-                }
-                self.status = AppStatus::Generating;
-
-                tokio::spawn(async move {
-                    let _ = agent.run_manual_compaction().await;
-                });
-
-                let events_tx = self.session_events_tx.clone();
-                let sid = session_id;
-                tokio::spawn(async move {
-                    while let Some(msg) = rx.recv().await {
-                        if !run_active.load(std::sync::atomic::Ordering::Relaxed) {
-                            break;
-                        }
-                        if events_tx.send((sid.clone(), msg)).is_err() {
-                            break;
-                        }
-                    }
-                });
-
-                // Trigger the compaction-only run — mirrors how HostMessage::Cancel
-                // reaches an in-flight turn via the same `agent_host_tx` channel.
-                let _ = host_tx.send(HostMessage::Compact);
-            }
-            Err(error) => {
-                self.push_system_message(
-                    i18n::t(&self.lang, "compact-failed", &[("error", &error.to_string())])
-                        .to_string(),
-                );
-            }
-        }
+        // Built by the same path as a turn, so the summary request carries the
+        // same system prompt, tools and mode and reuses the cached prefix.
+        self.handle_submit_kind(super::SubmitKind::Compact).await;
     }
-
 }
 
 /// Total attempts (initial + retries) for backend HTTP calls before giving up.
@@ -398,14 +343,16 @@ async fn backend_post_with_retry(
                     return Ok(response);
                 }
                 if is_retryable_http_status(status.as_u16()) && attempt < BACKEND_MAX_ATTEMPTS {
-                    tokio::time::sleep(std::time::Duration::from_millis(400 * attempt as u64)).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(400 * attempt as u64))
+                        .await;
                     continue;
                 }
                 return Err(format!("HTTP {}", status));
             }
             Err(error) => {
                 if attempt < BACKEND_MAX_ATTEMPTS {
-                    tokio::time::sleep(std::time::Duration::from_millis(400 * attempt as u64)).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(400 * attempt as u64))
+                        .await;
                     continue;
                 }
                 return Err(error.to_string());

@@ -152,6 +152,9 @@ mod tests {
         let todos: Vec<TodoItem> = (0..50)
             .map(|n| item(&format!("t{n}"), TodoStatus::Pending))
             .collect();
-        assert!(strip_height(&todos, 40) <= 8, "the strip must not take over");
+        assert!(
+            strip_height(&todos, 40) <= 8,
+            "the strip must not take over"
+        );
     }
 }

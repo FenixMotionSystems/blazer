@@ -179,7 +179,9 @@ impl App {
                     return format!("El proveedor rechazó el código (HTTP {status}): {body}");
                 }
                 let tokens = match response.json::<oauth::TokenResponse>().await {
-                    Ok(parsed) => oauth::StoredTokens::from_response(parsed, chrono::Utc::now().timestamp()),
+                    Ok(parsed) => {
+                        oauth::StoredTokens::from_response(parsed, chrono::Utc::now().timestamp())
+                    }
                     Err(error) => return format!("Respuesta de token ilegible: {error}"),
                 };
 
@@ -205,7 +207,8 @@ mod tests {
 
     #[test]
     fn the_query_comes_out_of_the_request_line() {
-        let request = "GET /auth/callback?code=abc&state=xyz HTTP/1.1\r\nHost: localhost:1455\r\n\r\n";
+        let request =
+            "GET /auth/callback?code=abc&state=xyz HTTP/1.1\r\nHost: localhost:1455\r\n\r\n";
         assert_eq!(query_from_request_line(request), Some("code=abc&state=xyz"));
     }
 
@@ -213,8 +216,14 @@ mod tests {
     fn a_request_without_a_query_is_not_a_callback() {
         // Browsers ask for /favicon.ico on their own. Treating that as an empty
         // code would report a failed login for a request that was never one.
-        assert_eq!(query_from_request_line("GET /favicon.ico HTTP/1.1\r\n"), None);
-        assert_eq!(query_from_request_line("GET /auth/callback? HTTP/1.1\r\n"), None);
+        assert_eq!(
+            query_from_request_line("GET /favicon.ico HTTP/1.1\r\n"),
+            None
+        );
+        assert_eq!(
+            query_from_request_line("GET /auth/callback? HTTP/1.1\r\n"),
+            None
+        );
         assert_eq!(query_from_request_line(""), None);
         assert_eq!(query_from_request_line("garbage"), None);
     }

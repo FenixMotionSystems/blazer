@@ -1,3 +1,4 @@
+use super::list_filter::{edit_filter, show_first_match, FilterEdit};
 use super::*;
 
 use super::text_utils::prev_char_boundary;
@@ -206,13 +207,12 @@ impl App {
             return true;
         }
 
-        if let Some(ch) = push {
-            modal.filter.push(ch);
-        } else if backspace {
-            modal.filter.pop();
+        if let Some(edit) = FilterEdit::from_keys(push, backspace) {
+            if edit_filter(&mut modal.filter, edit) {
+                Self::refilter_provider_picker(modal);
+                show_first_match(&mut modal.selected, &mut modal.scroll);
+            }
         }
-
-        Self::refilter_provider_picker(modal);
         true
     }
 
@@ -399,10 +399,7 @@ impl App {
                             // whether the picker must also clear the active
                             // provider — must be THIS process's own current
                             // provider, not whatever the file says now.
-                            let is_current = self
-                                .connection_snapshot
-                                .provider
-                                .as_deref()
+                            let is_current = self.connection_snapshot.provider.as_deref()
                                 == Some(provider_id.as_str());
                             if is_current {
                                 let _ = self.update_client_connection(|connection| {
@@ -606,7 +603,9 @@ impl App {
 
     pub(super) fn open_provider_custom_modal(&mut self) {
         let direct = self.resolved_connection_mode_snapshot() != "server";
-        self.modal = Some(AppModal::ProviderCustom(ProviderCustomModal::with_env(direct)));
+        self.modal = Some(AppModal::ProviderCustom(ProviderCustomModal::with_env(
+            direct,
+        )));
         self.modal_scroll = 0;
     }
 
@@ -741,7 +740,8 @@ impl App {
             let saved = blazer_common::llm::writable_providers_path()
                 .ok_or_else(|| "no se encuentra ~/.blazer".to_string())
                 .and_then(|path| {
-                    blazer_common::providers_store::upsert_at(&path, entry).map_err(|e| e.to_string())
+                    blazer_common::providers_store::upsert_at(&path, entry)
+                        .map_err(|e| e.to_string())
                 })
                 .and_then(|()| {
                     if auth == ProviderCustomAuth::Inline {
@@ -1217,6 +1217,12 @@ impl App {
             let start = super::text_utils::previous_word_boundary(&step.input, step.cursor);
             step.input.replace_range(start..step.cursor, "");
             step.cursor = start;
+            return true;
+        }
+        // The search box: this used to do nothing here.
+        if edit_filter(&mut modal.filter, FilterEdit::DeleteWord) {
+            Self::refilter_provider_picker(modal);
+            show_first_match(&mut modal.selected, &mut modal.scroll);
         }
         true
     }
@@ -1303,13 +1309,29 @@ mod tests {
         );
         assert_eq!(entry.id, "primalabs");
         assert_eq!(entry.label.as_deref(), Some("PrimaLabs"));
-        assert_eq!(entry.default_model.as_deref(), Some("primalabs-ai/MiMo-V2.6-Pro-RL"));
-        assert_eq!(entry.models, vec!["primalabs-ai/MiMo-V2.6-Pro-RL".to_string()]);
+        assert_eq!(
+            entry.default_model.as_deref(),
+            Some("primalabs-ai/MiMo-V2.6-Pro-RL")
+        );
+        assert_eq!(
+            entry.models,
+            vec!["primalabs-ai/MiMo-V2.6-Pro-RL".to_string()]
+        );
         assert_eq!(entry.provider.as_deref(), Some("openai_compat"));
         assert_eq!(entry.source.as_deref(), Some("cloud"));
-        assert!(entry.api_key.is_none(), "the key never lands in providers.json");
+        assert!(
+            entry.api_key.is_none(),
+            "the key never lands in providers.json"
+        );
 
-        let local = direct_custom_provider_entry("llama", "", "http://localhost:8080/v1", "q", "openai_compat", Some("LLAMA_KEY"));
+        let local = direct_custom_provider_entry(
+            "llama",
+            "",
+            "http://localhost:8080/v1",
+            "q",
+            "openai_compat",
+            Some("LLAMA_KEY"),
+        );
         assert_eq!(local.source.as_deref(), Some("local"));
         assert_eq!(local.label, None);
         assert_eq!(local.api_key_env.as_deref(), Some("LLAMA_KEY"));
@@ -1367,6 +1389,145 @@ mod tests {
         };
         App::refilter_provider_picker(&mut modal);
         modal
+    }
+
+    /// Javiju, 2026-10-03: finding his MiMo Token Plan (Amsterdam) meant going
+    /// through several places, because searching "xiaomi" or "mimo" did not show
+    /// it. Runs the real search over the real catalogue.
+    #[test]
+    fn the_real_catalogue_finds_the_xiaomi_token_plan_by_brand_and_by_model() {
+        let catalog = blazer_common::llm::load_direct_provider_catalog(None);
+        let entries: Vec<ProviderPickerEntry> = catalog
+            .into_iter()
+            .map(|entry| ProviderPickerEntry {
+                label: entry.label.clone().unwrap_or_else(|| entry.id.clone()),
+                detail: format!(
+                    "{} · {}",
+                    entry.base_url,
+                    entry.default_model.clone().unwrap_or_default()
+                ),
+                current: false,
+                api_key_env: entry.api_key_env.clone(),
+                provider_kind: entry.provider.clone(),
+                base_url: Some(entry.base_url.clone()),
+                model_name: entry.default_model.clone(),
+                provider_id: entry.id,
+                source: ProviderPickerSource::Direct,
+                api_key_configured: false,
+                configured: false,
+            })
+            .collect();
+        assert!(
+            entries
+                .iter()
+                .any(|e| e.provider_id == "xiaomi-token-plan-ams"),
+            "the catalogue itself has to list the provider: {:?}",
+            entries
+                .iter()
+                .map(|e| e.provider_id.as_str())
+                .filter(|id| id.contains("xiaomi"))
+                .collect::<Vec<_>>()
+        );
+        for query in ["xiaomi", "mimo", "token plan", "ams", "token"] {
+            let modal = refilter_entries(entries.clone(), query);
+            let ids: Vec<&str> = modal
+                .filtered_indices
+                .iter()
+                .map(|&i| modal.entries[i].provider_id.as_str())
+                .collect();
+            assert!(
+                ids.contains(&"xiaomi-token-plan-ams"),
+                "'{query}' did not find it among {ids:?}"
+            );
+        }
+    }
+
+    fn deep_picker(filter: &str) -> App {
+        let mut entries: Vec<ProviderPickerEntry> = (0..60)
+            .map(|i| ProviderPickerEntry {
+                label: format!("Filler {i}"),
+                detail: "x".into(),
+                provider_id: format!("filler-{i}"),
+                current: false,
+                source: ProviderPickerSource::Direct,
+                api_key_configured: true,
+                api_key_env: None,
+                provider_kind: None,
+                base_url: None,
+                model_name: None,
+                configured: false,
+            })
+            .collect();
+        for region in ["ams", "cn", "sgp"] {
+            entries.push(ProviderPickerEntry {
+                label: format!("Xiaomi Token Plan ({region})"),
+                detail: "mimo-v2-pro".into(),
+                provider_id: format!("xiaomi-token-plan-{region}"),
+                current: region == "ams",
+                source: ProviderPickerSource::Direct,
+                api_key_configured: false,
+                api_key_env: None,
+                provider_kind: None,
+                base_url: Some(format!("https://token-plan-{region}.xiaomimimo.com/v1")),
+                model_name: Some("mimo-v2-pro".into()),
+                configured: false,
+            });
+        }
+        let mut app = App::default();
+        // The user opened the picker on the active provider, near the bottom of a
+        // long list, and had scrolled down to it.
+        app.modal = Some(AppModal::ProviderPicker(ProviderPickerModal {
+            title: String::new(),
+            subtitle: String::new(),
+            filtered_indices: (0..entries.len()).collect(),
+            entries,
+            filter: filter.into(),
+            regex_error: None,
+            selected: 62,
+            scroll: 55,
+            api_key_step: None,
+        }));
+        app
+    }
+
+    fn picker(app: &App) -> &ProviderPickerModal {
+        match app.modal.as_ref() {
+            Some(AppModal::ProviderPicker(modal)) => modal,
+            _ => panic!("no provider picker open"),
+        }
+    }
+
+    /// Javiju, 2026-10-03: typing "xiaomi" showed only Singapore; "mimo" showed
+    /// China and Singapore but not Europe. The filter found all three — the list
+    /// kept the scroll offset of the long list it came from and started partway
+    /// down the short one.
+    #[test]
+    fn typing_a_filter_shows_every_match_from_the_top() {
+        let mut app = deep_picker("");
+        for ch in "xiaomi".chars() {
+            app.update_provider_picker_filter(Some(ch), false);
+        }
+        let modal = picker(&app);
+        assert_eq!(modal.filtered_indices.len(), 3);
+        assert_eq!(
+            (modal.selected, modal.scroll),
+            (0, 0),
+            "first match highlighted, list at the top"
+        );
+    }
+
+    #[test]
+    fn the_search_box_deletes_a_word_with_ctrl_backspace() {
+        let mut app = deep_picker("xiaomi ams");
+        app.update_provider_picker_filter_word(true);
+        let modal = picker(&app);
+        assert_eq!(modal.filter, "xiaomi ");
+        assert_eq!(
+            modal.filtered_indices.len(),
+            3,
+            "the wider search is applied at once"
+        );
+        assert_eq!((modal.selected, modal.scroll), (0, 0));
     }
 
     /// The accent fold used to be a hand-written table of accented vowels, so

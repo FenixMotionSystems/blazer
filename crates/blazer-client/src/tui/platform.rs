@@ -69,7 +69,10 @@ mod tests {
 
     #[test]
     fn terminal_titles_cannot_inject_escape_sequences() {
-        assert_eq!(clean_terminal_title("Build\u{1b}]0;owned\u{7}"), "Build]0;owned");
+        assert_eq!(
+            clean_terminal_title("Build\u{1b}]0;owned\u{7}"),
+            "Build]0;owned"
+        );
         assert_eq!(clean_terminal_title("\r\n\t"), "Blazer");
     }
 }

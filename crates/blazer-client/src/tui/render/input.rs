@@ -514,21 +514,20 @@ pub fn render_mode_popup(f: &mut Frame, _input_area: Rect, app: &mut App, theme:
         return;
     }
 
-    let modes: Vec<(&str, std::borrow::Cow<'static, str>)> =
-        crate::tui::session_mode::PICKER_MODES
-            .iter()
-            .map(|&m| {
-                let label = match m {
-                    "ask" => tr!(app, "ask-desc"),
-                    "edit" => tr!(app, "edit-desc"),
-                    "auto" => tr!(app, "auto-desc"),
-                    "yolo" => tr!(app, "yolo-desc"),
-                    "plan" => tr!(app, "plan-desc"),
-                    _ => tr!(app, "chat-desc"),
-                };
-                (m, label)
-            })
-            .collect();
+    let modes: Vec<(&str, std::borrow::Cow<'static, str>)> = crate::tui::session_mode::PICKER_MODES
+        .iter()
+        .map(|&m| {
+            let label = match m {
+                "ask" => tr!(app, "ask-desc"),
+                "edit" => tr!(app, "edit-desc"),
+                "auto" => tr!(app, "auto-desc"),
+                "yolo" => tr!(app, "yolo-desc"),
+                "plan" => tr!(app, "plan-desc"),
+                _ => tr!(app, "chat-desc"),
+            };
+            (m, label)
+        })
+        .collect();
 
     let menu_height = (modes.len() + 2) as u16;
     let menu_width = 52u16.min(f.area().width);

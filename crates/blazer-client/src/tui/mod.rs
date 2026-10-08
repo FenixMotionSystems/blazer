@@ -30,30 +30,59 @@ mod session_handler;
 mod swarm_supervisor;
 
 pub use run_loop::run_app;
+
+static IMAGE_PICKER: std::sync::OnceLock<Option<ratatui_image::picker::Picker>> =
+    std::sync::OnceLock::new();
+
+/// Ask the terminal what it can draw. Called once at start-up, with raw mode on
+/// and before the event reader exists (the answer arrives on stdin).
+///
+/// This replaced a guess from `$TERM`: `xterm-256color`, which nearly every
+/// terminal sets, counted as "kitty", so a terminal that cannot draw pictures
+/// got a blank window where the picture should be.
+pub fn detect_image_picker() {
+    let picker = ratatui_image::picker::Picker::from_query_stdio().ok();
+    let _ = IMAGE_PICKER.set(picker);
+}
+
+/// The detected picker, or character blocks (which any colour terminal can show).
+pub(crate) fn image_picker() -> ratatui_image::picker::Picker {
+    IMAGE_PICKER
+        .get()
+        .cloned()
+        .flatten()
+        .unwrap_or_else(ratatui_image::picker::Picker::halfblocks)
+}
 mod app_compaction;
 mod app_compaction_helpers;
 mod app_context_metrics;
+mod app_cost_modal;
+mod app_generation_approval;
+mod app_generation_tiers_modal;
 mod app_help;
 mod app_history;
 mod app_input;
+mod app_key_entry;
 mod app_llm_config;
 mod app_mcp_client;
 mod app_mcp_picker;
 mod app_message_state;
 mod app_model_picker;
 mod app_model_selection;
+mod app_probe;
 mod app_provider_picker;
+mod app_recap;
 mod app_revert_picker;
 mod app_scroll;
 mod app_server_backend;
 mod app_session_meta;
-pub(crate) mod session_mode;
 mod app_session_picker;
+mod app_session_spend;
 mod app_session_state;
+mod app_spend;
 mod app_status_modal;
 mod app_sync_modal;
 mod app_task_models_modal;
-mod app_generation_tiers_modal;
 mod app_theme;
 mod app_tool_approval;
 mod app_undo_redo;
@@ -62,8 +91,11 @@ pub mod chrome;
 mod clipboard;
 mod config_paths;
 mod image_utils;
+mod list_filter;
+mod list_view;
 pub mod messages;
 mod platform;
+pub(crate) mod session_mode;
 mod session_sync;
 mod task_models;
 mod text_utils;
@@ -77,8 +109,8 @@ use crate::tui::tools_ui::{DiffLine, DiffType, ToolModal};
 use anyhow::Result;
 use blazer_common::llm::{
     create_provider, fetch_openai_compat_models, resolve_direct_provider, server_relay_base_url,
-    server_relay_provider_config, valid_efforts_for_provider, ChatInput, ImageAttachment,
-    ChatMessage as LlmChatMessage, ProviderConfig, ProviderKind, StreamEvent,
+    server_relay_provider_config, valid_efforts_for_provider, ChatInput,
+    ChatMessage as LlmChatMessage, ImageAttachment, ProviderConfig, ProviderKind, StreamEvent,
 };
 use blazer_common::ClientSurface;
 use blazer_common::{
@@ -228,6 +260,20 @@ pub(crate) enum SubAgentView {
 }
 
 /// Application state
+/// What started an agent run from the TUI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SubmitKind {
+    /// The person sent what is in the input box.
+    Typed,
+    /// A swarm member woke up on its durable mailbox.
+    InternalMailbox,
+    /// `/compact`. Built exactly like a turn — same prompt, tools, mode — so
+    /// the summary request shares the conversation's cached prefix. A
+    /// separately configured agent sent a different system prompt and no
+    /// tools: 178k tokens at 0% cache on 2026-10-08.
+    Compact,
+}
+
 pub struct App {
     // Connection state
     status: AppStatus,
@@ -282,6 +328,8 @@ pub struct App {
     /// sitting cost me", which is the question people actually ask, and a
     /// swarm member spends the same account as the pane in front of you.
     pub(crate) spent_tokens: blazer_common::cost::TokenUsage,
+    /// What this conversation has cost, for the header; see `app_session_spend`.
+    spend_cache: app_session_spend::SpendCache,
     /// Whether every counted turn so far said how much of its input came from
     /// cache. One turn that says nothing flips this, and then
     /// `spent_tokens.cached_input` is dropped to `None` instead of being left
@@ -418,6 +466,11 @@ pub struct App {
     /// Whether the key being handled may act on a pending prompt — see
     /// `prompt_takes_key`.
     prompt_armed: bool,
+    /// Memoised active-model label for the header, with the instant it was
+    /// resolved. See `MODEL_LABEL_TTL` in app_context_metrics: resolving it
+    /// re-reads the configuration from disk, and the top bar asked for it
+    /// twice per frame.
+    cached_model_label: std::cell::RefCell<Option<(std::time::Instant, String)>>,
 
     // Shared command queue for deferred user messages and slash commands.
     command_queue: CommandQueue,
@@ -455,6 +508,13 @@ pub struct App {
     // Approval option clicked via mouse; processed async in main loop
     pending_approval_click: Option<usize>,
     pending_modal_click: Option<ClickAction>,
+    /// Where the open modal's list was drawn, and what it was drawn for; see
+    /// `list_view`.
+    modal_list: Option<list_view::ListGeometry>,
+    modal_list_seen: Option<(usize, usize)>,
+    /// The pointer, not the keyboard, last steered the open modal. Only then
+    /// does hovering move the highlight.
+    modal_pointer: bool,
 
     // Mouse text selection / copy
     // P10a — endpoints are stored in content-space (the chat's
@@ -501,6 +561,17 @@ pub struct App {
     pub(crate) session_events_rx:
         tokio::sync::mpsc::UnboundedReceiver<(String, blazer_core::protocol::AgentMessage)>,
     pub(crate) session_metadata_inflight: std::collections::HashSet<String>,
+
+    /// `/recap` (see `app_recap`).
+    /// Sessions with a recap call in flight.
+    recap_inflight: std::collections::HashSet<String>,
+    /// Where the background call leaves its result for the loop.
+    recap_inbox: std::sync::Arc<std::sync::Mutex<Vec<app_recap::RecapOutcome>>>,
+    /// The "no recap model configured" notice is shown once per run.
+    recap_model_notice_shown: bool,
+    /// `/probe`: a probe is running / where it leaves its findings.
+    probe_busy: bool,
+    probe_inbox: std::sync::Arc<std::sync::Mutex<Vec<app_probe::ProbeOutcome>>>,
 
     /// Durable swarm runtime used by the TUI host. The mailbox owns delivery;
     /// this handle and queue only schedule the exact addressed session.
@@ -552,6 +623,7 @@ pub struct App {
 
     // --- Windowed transcript render cache ---
     pub(crate) transcript_height_cache: crate::tui::render::height_cache::TranscriptHeightCache,
+    pub(crate) transcript_line_cache: crate::tui::render::chat::TranscriptLineCache,
 }
 
 /// Resolve the project root for the current working directory and render it as
@@ -620,6 +692,7 @@ impl Default for App {
             last_arrow_down: None,
             usage_windows: Vec::new(),
             spent_tokens: Default::default(),
+            spend_cache: Default::default(),
             // Nothing has failed to report yet, so the totals start whole.
             spent_cache_read_complete: true,
             spent_cache_write_complete: true,
@@ -662,6 +735,7 @@ impl Default for App {
             prompt_shown_at: None,
             last_key_at: None,
             prompt_armed: false,
+            cached_model_label: std::cell::RefCell::new(None),
             command_queue: CommandQueue::new(),
             last_response_tokens_used: 0,
             last_input_tokens: 0,
@@ -675,6 +749,9 @@ impl Default for App {
             deny_input_cursor: 0,
             pending_approval_click: None,
             pending_modal_click: None,
+            modal_list: None,
+            modal_list_seen: None,
+            modal_pointer: false,
             selection_anchor: None,
             selection_focus: None,
             selection_text: String::new(),
@@ -692,6 +769,11 @@ impl Default for App {
             session_events_tx,
             session_events_rx,
             session_metadata_inflight: std::collections::HashSet::new(),
+            recap_inflight: std::collections::HashSet::new(),
+            recap_inbox: std::sync::Arc::default(),
+            recap_model_notice_shown: false,
+            probe_busy: false,
+            probe_inbox: std::sync::Arc::default(),
             mailbox_hub: None,
             targeted_wakes: swarm_supervisor::TargetedWakeQueue::default(),
             supershell_event_rx: blazer_core::tools::global_shell_registry().subscribe(),
@@ -714,6 +796,7 @@ impl Default for App {
             refreshing_backend: false,
             transcript_height_cache:
                 crate::tui::render::height_cache::TranscriptHeightCache::default(),
+            transcript_line_cache: Default::default(),
         }
     }
 }
@@ -1127,10 +1210,12 @@ impl App {
     }
 
     async fn handle_submit(&mut self) {
-        self.handle_submit_kind(false).await;
+        self.handle_submit_kind(SubmitKind::Typed).await;
     }
 
-    async fn handle_submit_kind(&mut self, internal_mailbox_turn: bool) {
+    async fn handle_submit_kind(&mut self, kind: SubmitKind) {
+        // Anything but a typed message carries no input of its own.
+        let internal_mailbox_turn = kind != SubmitKind::Typed;
         // A message typed into a sub-agent / swarm-member panel is a note to that
         // child — routed through its durable mailbox and audited to its parent —
         // not a new turn on a top-level
@@ -1335,8 +1420,10 @@ impl App {
         let session_id = self.ensure_session().id.clone();
 
         self.status = AppStatus::Generating;
-        if let Some(s) = self.active_session_mut() {
-            s.streaming_response = Some(StreamingResponse::new());
+        if kind != SubmitKind::Compact {
+            if let Some(s) = self.active_session_mut() {
+                s.streaming_response = Some(StreamingResponse::new());
+            }
         }
 
         // Create event channel shared by real agent or mock forwarder
@@ -1643,6 +1730,7 @@ impl App {
                 // instant it is cancelled (see agent_run_active doc on the session).
                 let run_active = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
                 // Store host_tx in the session state
+                let compact_trigger = host_tx.clone();
                 if let Some(s) = self.active_session_mut() {
                     s.agent_host_tx = Some(host_tx);
                     s.agent_run_active = Some(run_active.clone());
@@ -1651,12 +1739,23 @@ impl App {
                 let input = user_input.clone();
                 let images = pending_images.clone();
                 tokio::spawn(async move {
-                    if internal_mailbox_turn {
-                        let _ = agent.run_internal_mailbox_turn().await;
-                    } else {
-                        let _ = agent.run_with_images(input, images).await;
+                    match kind {
+                        SubmitKind::InternalMailbox => {
+                            let _ = agent.run_internal_mailbox_turn().await;
+                        }
+                        SubmitKind::Compact => {
+                            let _ = agent.run_manual_compaction().await;
+                        }
+                        SubmitKind::Typed => {
+                            let _ = agent.run_with_images(input, images).await;
+                        }
                     }
                 });
+                if kind == SubmitKind::Compact {
+                    // Same trigger the dedicated compaction agent used: the run
+                    // waits for it on the host channel.
+                    let _ = compact_trigger.send(HostMessage::Compact);
+                }
                 // Spawn forwarder: agent_rx -> session_events_tx tagged with session_id
                 let events_tx = self.session_events_tx.clone();
                 let sid = self.active_session_id.clone().unwrap_or_default();
@@ -2923,7 +3022,14 @@ mod attach_type_tests {
     #[test]
     fn attach_takes_audio_and_video() {
         let dir = tempfile::TempDir::new().unwrap();
-        for name in ["nota.mp3", "voz.WAV", "grabacion.m4a", "clip.mp4", "pantalla.webm", "mov.mov"] {
+        for name in [
+            "nota.mp3",
+            "voz.WAV",
+            "grabacion.m4a",
+            "clip.mp4",
+            "pantalla.webm",
+            "mov.mov",
+        ] {
             let path = dir.path().join(name);
             std::fs::write(&path, b"bytes").unwrap();
             let accepted = attach_image(Some(path.to_str().unwrap()));
@@ -2940,8 +3046,7 @@ mod attach_type_tests {
         let file = std::fs::File::create(&path).unwrap();
         file.set_len(MAX_ATTACHMENT_BYTES + 1).unwrap();
 
-        let error = attach_image(Some(path.to_str().unwrap()))
-            .expect_err("too big to send");
+        let error = attach_image(Some(path.to_str().unwrap())).expect_err("too big to send");
         assert!(error.contains("pelicula.mp4"), "{error}");
     }
 

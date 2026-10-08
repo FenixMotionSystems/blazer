@@ -7,16 +7,35 @@ use ratatui::{
     widgets::Paragraph,
 };
 
-use super::{animation, truncate_inline, App, AppStatus};
+use super::{animation, App, AppStatus};
 use crate::tr;
 use crate::tui::i18n;
 use crate::tui::messages::display_width;
 use crate::tui::theme::{lerp_rgb, Theme};
 
-/// Cells of the context meter rendered filled for `pct` (may exceed 100 — the
-/// bar pins full), out of `cells` total. Rounds to the nearest cell. Pure — unit-tested.
-fn meter_filled_cells(pct: usize, cells: usize) -> usize {
-    (pct.min(100) * cells + 50) / 100
+/// The meter drawn at eighth-of-a-cell precision: `cells` cells where the last
+/// filled one may be partly filled with `▏▎▍▌▋▊▉`. Returns the filled part
+/// (full blocks plus the partial one) and the empty rest, which are painted in
+/// different colours. Ten cells give 80 steps instead of ten, in the same
+/// space — and any use above zero shows at least a sliver, so a 16k
+/// conversation in a 1M window does not read as an empty meter.
+fn meter_glyphs(pct: usize, cells: usize) -> (String, String) {
+    const PARTIAL: [&str; 7] = ["▏", "▎", "▍", "▌", "▋", "▊", "▉"];
+    let pct = pct.min(100);
+    let mut eighths = (pct * cells * 8 + 50) / 100;
+    if pct > 0 {
+        eighths = eighths.max(1);
+    }
+    let eighths = eighths.min(cells * 8);
+    let full = eighths / 8;
+    let rest = eighths % 8;
+    let mut filled = "█".repeat(full);
+    let mut used = full;
+    if rest > 0 {
+        filled.push_str(PARTIAL[rest - 1]);
+        used += 1;
+    }
+    (filled, "░".repeat(cells - used))
 }
 
 /// Fill color for the context meter: theme green → yellow (~50%) → red (100%+),
@@ -91,14 +110,33 @@ pub(super) fn render_top_bar(f: &mut ratatui::Frame, area: Rect, app: &mut App, 
         _ => theme.warning,
     };
 
-    let right_text = if area.width >= 110 {
-        app.context_meter_text()
-    } else {
-        app.context_usage_text()
+    // Wide enough to name the model next to the figures? (How much of the name
+    // survives is decided against the real room left, below.)
+    let show_model = area.width >= 110;
+    // The right-hand side (what this conversation has cost, the allowance
+    // windows, the context meter and its figures) is worth more than the title
+    // and the folder on the left: give it the room it needs first and let the
+    // left shrink. A fixed 55/45 split used to drop the spend on a narrow
+    // terminal while the title kept its fifty characters.
+    let right_needed = {
+        let spend = app
+            .session_spend()
+            .header_text()
+            .map_or(0, |text| display_width(&text) + 3);
+        let windows: usize = blazer_common::usage::windows_for_status_bar(&app.usage_windows)
+            .iter()
+            .map(|w| display_width(&format!("{} {:.0}%", w.label, w.remaining_percent())) + 3)
+            .sum();
+        let context = display_width(&app.header_context_text(60, show_model));
+        // meter (10 cells + a space) + the figures + one column of margin
+        11 + spend + windows + context + 1
     };
+    let min_right = (area.width as usize * 30 / 100).max(1);
+    let max_right = (area.width as usize * 70 / 100).max(min_right);
+    let right_len = right_needed.clamp(min_right, max_right) as u16;
     let sections = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+        .constraints([Constraint::Min(8), Constraint::Length(right_len)])
         .split(area);
 
     let title_block = format!(" {} ", tr!(app, "app-title"));
@@ -217,7 +255,11 @@ pub(super) fn render_top_bar(f: &mut ratatui::Frame, area: Rect, app: &mut App, 
     for x in 0..area.width {
         let cell = &mut buf[(area.x + x, rule_y)];
         cell.set_symbol("─");
-        cell.set_fg(lerp_rgb(theme.primary, theme.secondary, x as f32 / rule_last));
+        cell.set_fg(lerp_rgb(
+            theme.primary,
+            theme.secondary,
+            x as f32 / rule_last,
+        ));
     }
 
     // Graphical context meter before the textual detail. The bar costs
@@ -229,15 +271,12 @@ pub(super) fn render_top_bar(f: &mut ratatui::Frame, area: Rect, app: &mut App, 
     let pct = app.context_usage_pct();
     let mut right_spans: Vec<Span> = Vec::new();
     let text_budget = if right_width >= METER_CELLS + 1 + METER_MIN_TEXT {
-        let filled = meter_filled_cells(pct, METER_CELLS);
+        let (filled, empty) = meter_glyphs(pct, METER_CELLS);
         right_spans.push(Span::styled(
-            "█".repeat(filled),
+            filled,
             Style::default().fg(meter_fill_color(pct, theme)),
         ));
-        right_spans.push(Span::styled(
-            "░".repeat(METER_CELLS - filled),
-            Style::default().fg(theme.fg_dim),
-        ));
+        right_spans.push(Span::styled(empty, Style::default().fg(theme.fg_dim)));
         right_spans.push(Span::raw(" "));
         right_width - METER_CELLS - 1
     } else {
@@ -260,20 +299,38 @@ pub(super) fn render_top_bar(f: &mut ratatui::Frame, area: Rect, app: &mut App, 
         ));
         usage_spans.push(Span::styled(" · ", Style::default().fg(theme.fg_dim)));
     }
-    let usage_width: usize = usage_spans
-        .iter()
-        .map(|span| span.content.chars().count())
-        .sum();
-    // Only when they fit beside the meter. A truncated percentage is a number
-    // that reads as a different number.
-    let text_budget = if usage_width > 0 && text_budget > usage_width + METER_MIN_TEXT {
-        right_spans.splice(0..0, usage_spans);
-        text_budget - usage_width
-    } else {
-        text_budget
-    };
+    let spend_spans: Vec<Span> = app
+        .session_spend()
+        .header_text()
+        .map(|spent| {
+            vec![
+                Span::styled(
+                    spent,
+                    Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(" · ", Style::default().fg(theme.fg_dim)),
+            ]
+        })
+        .unwrap_or_default();
+    let width_of =
+        |spans: &[Span]| -> usize { spans.iter().map(|span| span.content.chars().count()).sum() };
+    // What this conversation has cost (language calls, images and video
+    // together) leads the group and is what stays on show: only some people have
+    // a subscription window, everyone spends money. Each piece goes in only when
+    // it fits beside the meter; a truncated figure reads as a different figure.
+    let mut shown: Vec<Span> = Vec::new();
+    let mut room = text_budget;
+    for group in [spend_spans, usage_spans] {
+        let width = width_of(&group);
+        if width > 0 && room >= width + METER_MIN_TEXT {
+            room -= width;
+            shown.extend(group);
+        }
+    }
+    let text_budget = room;
+    right_spans.splice(0..0, shown);
     right_spans.push(Span::styled(
-        truncate_inline(&right_text, text_budget),
+        app.header_context_text(text_budget, show_model),
         Style::default().fg(theme.fg_dim),
     ));
 
@@ -323,9 +380,7 @@ pub(super) fn render_status_bar(f: &mut ratatui::Frame, area: Rect, app: &mut Ap
     // is actively running (streaming or a tool is in flight) the
     // heartbeat reads as "alive" even if no specific streaming
     // signal is set.
-    let is_running = app
-        .active_session()
-        .is_some_and(|s| s.is_agent_running);
+    let is_running = app.active_session().is_some_and(|s| s.is_agent_running);
 
     let mode = app
         .active_session()
@@ -343,7 +398,11 @@ pub(super) fn render_status_bar(f: &mut ratatui::Frame, area: Rect, app: &mut Ap
         Span::styled(
             format!(" {} ", mode_label),
             Style::default()
-                .fg(if mode == "yolo" { theme.error } else { theme.accent })
+                .fg(if mode == "yolo" {
+                    theme.error
+                } else {
+                    theme.accent
+                })
                 .add_modifier(Modifier::BOLD),
         ),
         // P5b — status icon pulses while the agent is running (the
@@ -384,10 +443,11 @@ pub(super) fn render_status_bar(f: &mut ratatui::Frame, area: Rect, app: &mut Ap
     // doesn't wipe it. Stored in app.brand_badge_rect by render_top_bar.
     if let Some(rect) = app.brand_badge_rect {
         if rect.width > 0 && rect.height > 0 {
-            app.clickable_regions.push(crate::tui::models::ClickableRegion {
-                rect,
-                action: crate::tui::models::ClickAction::BrandBadge,
-            });
+            app.clickable_regions
+                .push(crate::tui::models::ClickableRegion {
+                    rect,
+                    action: crate::tui::models::ClickAction::BrandBadge,
+                });
         }
     }
 }
@@ -420,7 +480,9 @@ fn chip_spans(text: &str, theme: &Theme) -> Vec<Span<'static>> {
         if group_index > 0 {
             out.push(Span::styled(
                 " · ",
-                Style::default().fg(theme.fg_dim).add_modifier(Modifier::DIM),
+                Style::default()
+                    .fg(theme.fg_dim)
+                    .add_modifier(Modifier::DIM),
             ));
         }
         for (token_index, token) in group.split_whitespace().enumerate() {
@@ -481,7 +543,11 @@ fn status_summary(app: &App, theme: &Theme) -> (&'static str, String, ratatui::s
     if let Some(sid) = inspected_member {
         if let Some(member) = app.sessions.get(&sid) {
             if member.agent_errored {
-                return ("✗", tr!(app, "status-subagent-failed").to_string(), theme.error);
+                return (
+                    "✗",
+                    tr!(app, "status-subagent-failed").to_string(),
+                    theme.error,
+                );
             }
             if !member.pending_approvals.is_empty() {
                 return ("⚠", tr!(app, "pending").to_string(), theme.warning);
@@ -517,12 +583,7 @@ fn status_summary(app: &App, theme: &Theme) -> (&'static str, String, ratatui::s
                 // block can take seconds to stream in full).
                 if let Some(tool_name) = stream.partial_tool.as_deref() {
                     let name: &dyn std::fmt::Display = &tool_name;
-                    i18n::t(
-                        &app.lang,
-                        "tool-preparing",
-                        &[("tool", name)],
-                    )
-                    .into_owned()
+                    i18n::t(&app.lang, "tool-preparing", &[("tool", name)]).into_owned()
                 } else if let Some(last_tool) = stream.tool_results.last() {
                     tool_status_label(&last_tool.tool_name, app)
                 } else if !stream.thinking.is_empty() {
@@ -633,17 +694,33 @@ fn shortcut_text(app: &App, _width: u16) -> String {
 
 #[cfg(test)]
 mod meter_tests {
-    use super::{meter_fill_color, meter_filled_cells};
+    use super::{meter_fill_color, meter_glyphs};
     use crate::tui::theme::Theme;
 
     #[test]
-    fn filled_cells_scale_round_and_clamp() {
-        assert_eq!(meter_filled_cells(0, 10), 0);
-        assert_eq!(meter_filled_cells(22, 10), 2);
-        assert_eq!(meter_filled_cells(50, 10), 5);
-        assert_eq!(meter_filled_cells(100, 10), 10);
-        // Over-100% usage pins the bar full instead of overflowing.
-        assert_eq!(meter_filled_cells(250, 10), 10);
+    fn the_meter_fills_in_eighths_of_a_cell() {
+        let width =
+            |(filled, empty): (String, String)| filled.chars().count() + empty.chars().count();
+        assert_eq!(
+            meter_glyphs(0, 10),
+            (String::new(), "░".repeat(10)),
+            "no use, no fill"
+        );
+        assert_eq!(meter_glyphs(100, 10), ("█".repeat(10), String::new()));
+        // 50% of 10 cells = 5 whole cells; 55% = 5 cells and a half.
+        assert_eq!(meter_glyphs(50, 10), ("█████".to_string(), "░".repeat(5)));
+        assert_eq!(meter_glyphs(55, 10), ("█████▌".to_string(), "░".repeat(4)));
+        // 2% is 1.6 eighths: a sliver, where the old meter showed nothing.
+        assert_eq!(meter_glyphs(2, 10), ("▎".to_string(), "░".repeat(9)));
+        // Any use at all shows at least the thinnest sliver.
+        assert_eq!(meter_glyphs(1, 10).0, "▏");
+        for pct in 0..=250 {
+            assert_eq!(
+                width(meter_glyphs(pct, 10)),
+                10,
+                "{pct}% keeps the meter ten cells wide"
+            );
+        }
     }
 
     #[test]
@@ -769,6 +846,57 @@ mod compacting_status_tests {
         assert!(
             !text.contains("compactando"),
             "must not show the compacting line when nothing is compacting: {text:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod narrow_header_tests {
+    use super::*;
+    use crate::tui::app_session_spend::SessionSpend;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    fn header(width: u16) -> String {
+        let mut app = App::default();
+        app.set_session_spend_for_tests(SessionSpend {
+            usd: 0.0086,
+            calls: 2,
+            ..Default::default()
+        });
+        // A long folder name is what competes with the money for the room.
+        app.project_label =
+            "~/proyectos/a-rather-long-folder-name/with/more/levels/blazer".to_string();
+        let theme = Theme::default();
+        let mut terminal = Terminal::new(TestBackend::new(width, 2)).unwrap();
+        terminal
+            .draw(|f| render_top_bar(f, f.area(), &mut app, &theme))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
+
+    // The screenshot case: a narrow terminal. The money used to be the first
+    // thing dropped; now the left side (title, folder) gives way.
+    #[test]
+    fn a_narrow_header_keeps_the_spend_and_shortens_the_left_side() {
+        for width in [60u16, 77, 90] {
+            let screen = header(width);
+            assert!(screen.contains("$0.0086"), "{width} columns: {screen}");
+            assert!(screen.contains("BLAZER"), "{width} columns: {screen}");
+        }
+    }
+
+    #[test]
+    fn a_wide_header_keeps_both() {
+        let screen = header(140);
+        assert!(
+            screen.contains("$0.0086") && screen.contains("blazer"),
+            "{screen}"
         );
     }
 }

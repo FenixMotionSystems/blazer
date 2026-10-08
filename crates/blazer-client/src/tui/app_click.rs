@@ -8,7 +8,18 @@ impl App {
                 x >= area.x && x < area.x + area.width && y >= area.y && y < area.y + area.height
             });
             if !inside {
-                self.close_modal();
+                // These two say «Esc guarda»; a click outside is the other way
+                // out, and losing the typed endpoint there is how «escribí el
+                // modelo y no se guardó» happens.
+                match self.modal {
+                    Some(AppModal::GenerationTiers(_)) => {
+                        self.close_and_save_generation_tiers();
+                    }
+                    Some(AppModal::TaskModels(_)) => {
+                        self.close_and_save_task_models();
+                    }
+                    _ => self.close_modal(),
+                }
                 return;
             }
 
@@ -66,6 +77,20 @@ impl App {
                             modal.selected =
                                 idx.min(modal.filtered_indices.len().saturating_sub(1));
                         }
+                    }
+                    ClickAction::LaunchHelpEntry(idx) => {
+                        // The row under the cursor becomes the selection, then
+                        // the click answers exactly like Enter would: launch,
+                        // or open the detail when the entry only explains.
+                        if let Some(AppModal::Help(modal)) = self.modal.as_mut() {
+                            if idx < modal.filtered_indices.len() {
+                                modal.selected = idx;
+                            }
+                        }
+                        if !self.launch_selected_help_entry() {
+                            self.open_help_detail();
+                        }
+                        return;
                     }
                     ClickAction::SyncSelectTarget(idx) => {
                         if let Some(AppModal::Sync(modal)) = self.modal.as_mut() {
@@ -289,8 +314,9 @@ impl App {
                         // recent click timestamps.
                         self.badge_party_started = Some(Instant::now());
                         let now = Instant::now();
-                        self.brand_badge_clicks
-                            .retain(|t| now.duration_since(*t) < crate::tui::animation::BRAND_BADGE_COMBO_WINDOW);
+                        self.brand_badge_clicks.retain(|t| {
+                            now.duration_since(*t) < crate::tui::animation::BRAND_BADGE_COMBO_WINDOW
+                        });
                         self.brand_badge_clicks.push(now);
                         if self.brand_badge_clicks.len() >= 5 {
                             self.matrix_started = Some(Instant::now());
@@ -373,6 +399,7 @@ impl App {
                     | ClickAction::SelectProviderEntry(_)
                     | ClickAction::SelectModelEntry(_)
                     | ClickAction::SelectSessionEntry(_)
+                    | ClickAction::LaunchHelpEntry(_)
                     | ClickAction::SyncSelectTarget(_)
                     | ClickAction::SyncToggleSession(_)
                     | ClickAction::SyncToggleMemory(_)
@@ -424,6 +451,14 @@ impl App {
                     }
                 }
             }
+            ClickAction::LaunchHelpEntry(idx) => {
+                if let Some(AppModal::Help(modal)) = self.modal.as_mut() {
+                    if idx < modal.filtered_indices.len() && modal.selected != idx {
+                        modal.selected = idx;
+                        return true;
+                    }
+                }
+            }
             _ => {}
         }
 
@@ -444,6 +479,21 @@ impl App {
             return self.sync_modal_click_action(area, modal, x, y);
         }
 
+        // The help list wears no inner header: picker_block puts the title on
+        // the top border, so row 0 sits at `area.y + 1`. The renderer stores
+        // the offset it actually drew (HelpModal::scroll) after every frame —
+        // a click maps to screen row + that offset, or the rows below the
+        // fold would launch whatever happens to sit at the top of the list.
+        if let Some(AppModal::Help(modal)) = self.modal.as_ref() {
+            if modal.detail_open {
+                // The detail is a wall of text, not a list: nothing to hit.
+                return None;
+            }
+            let visual_idx = modal.scroll + y.saturating_sub(area.y + 1) as usize;
+            return (visual_idx < modal.filtered_indices.len())
+                .then_some(ClickAction::LaunchHelpEntry(visual_idx));
+        }
+
         let inner = area.inner(ratatui::layout::Margin {
             vertical: 1,
             horizontal: 1,
@@ -454,16 +504,16 @@ impl App {
         }
 
         match self.modal.as_ref()? {
-            AppModal::ModelPicker(modal) => {
-                let visual_idx = y.saturating_sub(list_y) as usize;
-                (visual_idx < modal.filtered_indices.len())
-                    .then_some(ClickAction::SelectModelEntry(visual_idx))
-            }
-            AppModal::SessionPicker(modal) => {
-                let visual_idx = (y.saturating_sub(list_y) / 2) as usize;
-                (visual_idx < modal.filtered_indices.len())
-                    .then_some(ClickAction::SelectSessionEntry(visual_idx))
-            }
+            // Hit-tested against the list as it was DRAWN (offset included), so
+            // the row under the pointer is the row that answers.
+            AppModal::ModelPicker(_) => self
+                .modal_list
+                .and_then(|geometry| geometry.index_at(y))
+                .map(ClickAction::SelectModelEntry),
+            AppModal::SessionPicker(_) => self
+                .modal_list
+                .and_then(|geometry| geometry.index_at(y))
+                .map(ClickAction::SelectSessionEntry),
             AppModal::ProviderPicker(modal) => {
                 if modal.api_key_step.is_some() {
                     return None;
@@ -761,7 +811,10 @@ mod panel_focus_click_tests {
         assert_eq!(session.messages.len(), 1, "one system message expected");
         let content = &session.messages[0].content;
         assert!(content.contains('🎵'), "the message carries the audio icon");
-        assert!(content.contains(path.to_str().unwrap()), "the path is shown");
+        assert!(
+            content.contains(path.to_str().unwrap()),
+            "the path is shown"
+        );
         assert!(content.contains("2.0 KB"), "the size is shown");
         std::fs::remove_file(&path).ok();
     }
@@ -842,5 +895,119 @@ mod panel_focus_click_tests {
             app.brand_badge_clicks.is_empty(),
             "the click ring is cleared after a successful combo"
         );
+    }
+}
+
+#[cfg(test)]
+mod list_pointer_tests {
+    use super::*;
+    use crate::tui::theme::Theme;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    fn app_with_models(count: usize, selected: usize) -> App {
+        let mut app = App::default();
+        let models: Vec<String> = (0..count).map(|i| format!("vendor/model-{i:02}")).collect();
+        app.modal = Some(AppModal::ModelPicker(ModelPickerModal {
+            title: "Models".into(),
+            subtitle: "pick one".into(),
+            model_labels: vec![None; models.len()],
+            filtered_indices: (0..models.len()).collect(),
+            all_models: models,
+            filter: String::new(),
+            regex_error: None,
+            selected,
+            scroll: 0,
+        }));
+        app
+    }
+
+    fn draw(app: &mut App) -> Vec<String> {
+        let theme = Theme::default();
+        let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+        terminal
+            .draw(|f| crate::tui::modals::render_model_picker_modal(f, app, &theme))
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    fn selected(app: &App) -> usize {
+        match app.modal.as_ref() {
+            Some(AppModal::ModelPicker(m)) => m.selected,
+            _ => panic!("no model picker"),
+        }
+    }
+
+    #[test]
+    fn the_row_under_the_pointer_is_the_row_that_answers_even_deep_in_a_long_list() {
+        let mut app = app_with_models(60, 45);
+        let rows = draw(&mut app);
+        let geometry = app.modal_list.expect("the list reports where it was drawn");
+        assert!(
+            geometry.offset > 0,
+            "row 45 is below the first window, so the list is scrolled"
+        );
+        // Point at the third drawn row.
+        let y = geometry.top + 2;
+        let x = app.modal_rendered_area.unwrap().x + 5;
+        let wanted = geometry.offset + 2;
+        assert!(
+            rows[y as usize].contains(&format!("model-{wanted:02}")),
+            "row {y}: {}",
+            rows[y as usize]
+        );
+        assert!(
+            app.handle_modal_hover(x, y),
+            "the highlight follows the pointer"
+        );
+        assert_eq!(
+            selected(&app),
+            wanted,
+            "and lands on the model drawn under it, not on row {}",
+            2
+        );
+        app.handle_click(x, y);
+        assert!(
+            matches!(app.pending_modal_click, Some(ClickAction::SelectModelEntry(i)) if i == wanted)
+        );
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_list_and_leaves_the_highlight_on_its_row() {
+        let mut app = app_with_models(60, 3);
+        draw(&mut app);
+        let before = app.modal_list.unwrap().offset;
+        assert!(app.wheel_modal_list(3));
+        assert!(app.wheel_modal_list(3));
+        draw(&mut app);
+        let after = app.modal_list.unwrap().offset;
+        assert_eq!(after, before + 6, "the window moved");
+        assert_eq!(selected(&app), 3, "the highlight did not");
+        // And the arrows bring the list back to the highlight.
+        if let Some(AppModal::ModelPicker(m)) = app.modal.as_mut() {
+            m.selected = 4;
+        }
+        draw(&mut app);
+        let geometry = app.modal_list.unwrap();
+        assert!(
+            geometry.offset <= 4 && 4 < geometry.offset + geometry.visible,
+            "{geometry:?}"
+        );
+    }
+
+    #[test]
+    fn a_row_below_the_last_item_of_a_short_list_does_nothing() {
+        let mut app = app_with_models(3, 0);
+        draw(&mut app);
+        let geometry = app.modal_list.unwrap();
+        let x = app.modal_rendered_area.unwrap().x + 5;
+        assert!(!app.handle_modal_hover(x, geometry.top + 10));
+        assert_eq!(selected(&app), 0);
     }
 }

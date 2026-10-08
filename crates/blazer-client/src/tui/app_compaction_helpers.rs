@@ -142,9 +142,7 @@ impl App {
         let (tag, collapsed_key) = match report.rung {
             blazer_core::CompactionLevel::Auto => ("auto", "compact-marker-auto"),
             blazer_core::CompactionLevel::Micro => ("micro", "compact-marker-micro"),
-            blazer_core::CompactionLevel::Emergency => {
-                ("emergency", "compact-marker-emergency")
-            }
+            blazer_core::CompactionLevel::Emergency => ("emergency", "compact-marker-emergency"),
         };
         let before = compact_token_count(report.tokens_before as u64);
         let after = compact_token_count(report.tokens_after as u64);

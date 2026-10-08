@@ -8,9 +8,7 @@ use super::App;
 /// The stored form of what the modal currently shows, for the modal's mode
 /// only. Rows that inherit (provider index 0) or carry no model are absent —
 /// an untouched row must not be stamped into the file.
-fn workloads_from_modal(
-    modal: &TaskModelsModal,
-) -> super::models::BlazerClientTomlWorkloads {
+fn workloads_from_modal(modal: &TaskModelsModal) -> super::models::BlazerClientTomlWorkloads {
     let mut out = super::models::BlazerClientTomlWorkloads::default();
     for (i, slot) in modal.rows.iter().enumerate() {
         if modal.provider_index[i] == 0 {
@@ -52,7 +50,11 @@ impl App {
                         // model, so the vision-capable list is the whole model
                         // list when the provider can see at all, empty when it
                         // cannot.
-                        let vision = if p.vision_capable { p.models.clone() } else { vec![] };
+                        let vision = if p.vision_capable {
+                            p.models.clone()
+                        } else {
+                            vec![]
+                        };
                         (p.id.clone(), p.models.clone(), vision)
                     })
                     .collect()
@@ -72,7 +74,11 @@ impl App {
         let mut modal = TaskModelsModal::new(is_server, header, options);
         if let Ok((_, config)) = Self::load_client_toml_for_write() {
             if let Some(workloads) = config.workloads.as_ref() {
-                let entries = if is_server { &workloads.server } else { &workloads.direct };
+                let entries = if is_server {
+                    &workloads.server
+                } else {
+                    &workloads.direct
+                };
                 for (i, slot) in modal.rows.iter().enumerate() {
                     let Some(pref) = entries.get(slot.as_str()) else {
                         continue;
@@ -136,7 +142,7 @@ impl App {
     /// your choices would be worse than one that saved a change you then undo.
     /// A failed write keeps the modal open with the error rather than closing over
     /// edits it did not persist.
-    fn close_and_save_task_models(&mut self) -> bool {
+    pub(super) fn close_and_save_task_models(&mut self) -> bool {
         match self.save_task_models() {
             Ok(path) => {
                 self.modal = None;
@@ -179,7 +185,6 @@ impl App {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,8 +210,14 @@ mod tests {
 
         let workloads = workloads_from_modal(&modal);
         assert_eq!(workloads.server.len(), 1);
-        assert_eq!(workloads.server["title"].model.as_deref(), Some("qwen3.6-4b"));
-        assert!(workloads.direct.is_empty(), "the other mode must be untouched");
+        assert_eq!(
+            workloads.server["title"].model.as_deref(),
+            Some("qwen3.6-4b")
+        );
+        assert!(
+            workloads.direct.is_empty(),
+            "the other mode must be untouched"
+        );
     }
 
     #[test]
@@ -222,11 +233,18 @@ mod tests {
 
     #[test]
     fn a_direct_modal_saves_into_the_direct_block() {
-        let mut modal = TaskModelsModal::new(false, "configuración local de esta TUI".into(), fixture_options());
+        let mut modal = TaskModelsModal::new(
+            false,
+            "configuración local de esta TUI".into(),
+            fixture_options(),
+        );
         modal.provider_index[1] = 1;
         modal.model_text[1] = "small-chat".into();
         let workloads = workloads_from_modal(&modal);
         assert!(workloads.server.is_empty());
-        assert_eq!(workloads.direct["web_filter"].model.as_deref(), Some("small-chat"));
+        assert_eq!(
+            workloads.direct["web_filter"].model.as_deref(),
+            Some("small-chat")
+        );
     }
 }

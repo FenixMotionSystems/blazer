@@ -29,41 +29,169 @@ fn is_modifier_only(key: &KeyEvent) -> bool {
     matches!(key.code, KeyCode::Modifier(_))
 }
 
-/// The pause that tells a decision from typing.
-const PROMPT_QUIET: Duration = Duration::from_millis(500);
+/// How long the hands must be off the keys before a prompt that appeared
+/// mid-sentence takes the keyboard.
+///
+/// Was 500 ms and is not enough. A person typing a message does not pause for
+/// half a second at a keystroke often enough for the prompt to catch them
+/// between words, so they kept approving with a keystroke they meant for the
+/// message. Two seconds is past the gap between any two words in a sentence
+/// somebody is actively typing.
+const PROMPT_QUIET: Duration = Duration::from_secs(2);
 
 /// Whether a key may act on a pending approval or ask_user prompt.
 ///
-/// The prompt can pop up while the person is typing a message, and their
-/// next keys then landed on it: Enter approved (the default option), "1"/"2"
-/// approved, a letter went into a free-form answer (2026-10-02). A key counts
-/// only once the prompt has been on screen for half a second AND the person
-/// paused half a second before it. Until then their keys keep going to the
-/// message they were writing.
-fn prompt_takes_key(now: Instant, shown_at: Option<Instant>, previous_key: Option<Instant>) -> bool {
-    let Some(shown_at) = shown_at else { return false };
-    now.saturating_duration_since(shown_at) >= PROMPT_QUIET
-        && previous_key.is_none_or(|p| now.saturating_duration_since(p) >= PROMPT_QUIET)
+/// Three things were wrong with this, all of them visible in daily use.
+///
+/// 1. It also required `now - shown_at >= QUIET`, so EVERY prompt waited —
+///    including one that appeared while nobody was typing, which is the common
+///    case and had no reason to wait at all.
+/// 2. It was only ever evaluated when a key arrived. A prompt that appeared
+///    while somebody was mid-sentence stayed unarmed after they had finished
+///    typing and had sat still for a minute, so the next key was treated as
+///    still-typing and thrown away. That is the "I have to press the same key
+///    several times" report. Arming is now ticked from the frame loop.
+/// 3. It recomputed from scratch on every key, so a prompt that had armed went
+///    back to unarmed on the very next keystroke. Arrows then stopped moving
+///    the selection and the second press moved it twice, which is the "the up
+///    and down arrows break it" half of the same report.
+///
+/// So: a prompt nobody interrupted is live immediately, an interrupted one
+/// waits for the quiet to be measured from the LAST KEY rather than from when
+/// the prompt showed up, and arming is sticky.
+fn prompt_takes_key(
+    now: Instant,
+    shown_at: Option<Instant>,
+    previous_key: Option<Instant>,
+) -> bool {
+    let Some(shown_at) = shown_at else {
+        return false;
+    };
+    // Nobody was typing when it appeared, so there is nothing to wait for.
+    match previous_key {
+        None => true,
+        Some(k) if k < shown_at => true,
+        // Interrupted: the clock runs from the last key, not from `shown_at`.
+        // Waiting from `shown_at` released the prompt WHILE they were still
+        // typing, because a long message outlives the delay easily.
+        Some(k) => now.saturating_duration_since(k) >= PROMPT_QUIET,
+    }
+}
+
+/// The arming decision, with stickiness in one place.
+///
+/// Kept separate from `prompt_takes_key` so both call sites — the frame loop
+/// and the key handler — cannot drift apart, and so the stickiness is testable
+/// on its own rather than only observable by pressing arrows at a TUI.
+fn prompt_arm(
+    armed: bool,
+    now: Instant,
+    shown_at: Option<Instant>,
+    previous_key: Option<Instant>,
+) -> bool {
+    armed || prompt_takes_key(now, shown_at, previous_key)
 }
 
 #[cfg(test)]
 mod prompt_guard_tests {
     use super::*;
 
+    /// The two cases that produced the report: a prompt nobody interrupted is
+    /// live at once, and an interrupted one needs no nudge to release.
     #[test]
-    fn a_key_counts_only_after_the_prompt_settles_and_the_typing_stops() {
+    fn an_uninterrupted_prompt_is_live_immediately() {
         let t0 = Instant::now();
         let ms = |n| t0 + Duration::from_millis(n);
         // No prompt: nothing to arm.
-        assert!(!prompt_takes_key(ms(900), None, None));
-        // Prompt appears at 0 while typing (last key at 950): keys at 1000
-        // are typing, not a decision.
+        assert!(!prompt_takes_key(ms(5), None, None));
+        // Shown, and the person's hands were already off the keys.
+        assert!(
+            prompt_takes_key(ms(5), Some(ms(0)), None),
+            "nobody was typing: no delay to pay"
+        );
+        // Their last key landed BEFORE the prompt appeared.
+        assert!(
+            prompt_takes_key(ms(5), Some(ms(10)), Some(ms(4))),
+            "typing had already stopped when it appeared"
+        );
+    }
+
+    #[test]
+    fn an_interrupted_prompt_waits_for_quiet_measured_from_the_last_key() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        // Appeared at 0 while they were typing; last key at 1950.
+        let shown = Some(ms(0));
+        // Still typing.
+        assert!(!prompt_takes_key(ms(1000), shown, Some(ms(950))));
+        assert!(!prompt_takes_key(ms(1900), shown, Some(ms(1850))));
+        // Quiet for two seconds from the last key — armed, and no key needed.
+        assert!(prompt_takes_key(ms(3900), shown, Some(ms(1900))));
+    }
+
+    /// The clock runs from the last key, not from when the prompt appeared.
+    /// Measuring from the prompt released it in the middle of a long message,
+    /// because a message being typed easily outlives the delay.
+    #[test]
+    fn a_long_message_does_not_release_the_prompt_halfway_through() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        // Prompt at 0. They type for 30 seconds. At 10s the old rule (two
+        // seconds after the prompt appeared) would have released the prompt
+        // mid-word.
+        assert!(
+            !prompt_takes_key(ms(10_000), Some(ms(0)), Some(ms(9_950))),
+            "two seconds after the prompt is not two seconds after the last key"
+        );
+        assert!(prompt_takes_key(ms(12_000), Some(ms(0)), Some(ms(10_000))));
+    }
+
+    /// The old rule recomputed per key, so arming did not survive the next
+    /// keystroke and arrows stopped moving the selection.
+    #[test]
+    fn arming_sticks_once_the_clock_has_been_quiet() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let shown = Some(ms(0));
+        // Still typing: unarmed.
+        assert!(!prompt_arm(false, ms(100), shown, Some(ms(50))));
+        // Quiet for two seconds from the last key (last key at 100, now 2100):
+        // armed, and no key needed — this is the frame-loop tick firing alone.
+        assert!(prompt_arm(false, ms(2100), shown, Some(ms(100))));
+        // A hair short of it, and it is still somebody's turn to type.
+        assert!(!prompt_arm(false, ms(2099), shown, Some(ms(100))));
+        // The next keystroke 30 ms later must NOT disarm it. Without this,
+        // one arrow press moved the selection and the second moved it again,
+        // which is the "up and down arrows break it" report.
+        assert!(prompt_arm(true, ms(2130), shown, Some(ms(2100))));
+        // Nor does an unrelated later prompt pending a moment ago.
+        assert!(prompt_arm(true, ms(60_000), shown, Some(ms(59_999))));
+    }
+
+    #[test]
+    fn a_disarmed_prompt_arms_itself_with_no_key_at_all() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let shown = Some(ms(0));
+        // Simulate the frames the loop would have run after the person stopped
+        // typing, with nobody touching the keyboard.
+        let mut armed = false;
+        for ms_elapsed in [500, 1000, 1500, 1999, 2000] {
+            armed = prompt_arm(armed, ms(ms_elapsed), shown, Some(ms(0)));
+        }
+        assert!(
+            armed,
+            "two seconds of quiet must release the prompt with no keypress"
+        );
+    }
+
+    #[test]
+    fn prompt_guard_keeps_the_original_case_fixed() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        // The original bug: a letter typed after the prompt appeared went into
+        // a free-form answer. Still must not.
         assert!(!prompt_takes_key(ms(1000), Some(ms(0)), Some(ms(950))));
-        // Prompt just appeared: even after a long pause, wait half a second.
-        assert!(!prompt_takes_key(ms(200), Some(ms(0)), None));
-        // Settled and a real pause before the key: it counts.
-        assert!(prompt_takes_key(ms(1600), Some(ms(0)), Some(ms(1000))));
-        assert!(prompt_takes_key(ms(600), Some(ms(0)), None));
     }
 }
 
@@ -83,7 +211,9 @@ fn repeat_keeps_acting(key: &KeyEvent) -> bool {
         | KeyCode::Down
         | KeyCode::PageUp
         | KeyCode::PageDown => true,
-        KeyCode::Char(_) => !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT),
+        KeyCode::Char(_) => !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT),
         _ => false,
     }
 }
@@ -101,21 +231,49 @@ mod key_repeat_tests {
 
     #[test]
     fn editing_keys_repeat_when_held() {
-        for code in [KeyCode::Backspace, KeyCode::Delete, KeyCode::Left, KeyCode::Right, KeyCode::Up, KeyCode::Down] {
-            assert!(repeat_keeps_acting(&held(code, KeyModifiers::NONE)), "{code:?}");
+        for code in [
+            KeyCode::Backspace,
+            KeyCode::Delete,
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Up,
+            KeyCode::Down,
+        ] {
+            assert!(
+                repeat_keeps_acting(&held(code, KeyModifiers::NONE)),
+                "{code:?}"
+            );
         }
-        assert!(repeat_keeps_acting(&held(KeyCode::Backspace, KeyModifiers::CONTROL)));
-        assert!(repeat_keeps_acting(&held(KeyCode::Char('a'), KeyModifiers::NONE)));
-        assert!(repeat_keeps_acting(&held(KeyCode::Char('A'), KeyModifiers::SHIFT)));
+        assert!(repeat_keeps_acting(&held(
+            KeyCode::Backspace,
+            KeyModifiers::CONTROL
+        )));
+        assert!(repeat_keeps_acting(&held(
+            KeyCode::Char('a'),
+            KeyModifiers::NONE
+        )));
+        assert!(repeat_keeps_acting(&held(
+            KeyCode::Char('A'),
+            KeyModifiers::SHIFT
+        )));
     }
 
     #[test]
     fn keys_that_send_close_or_chord_do_not_repeat() {
         for code in [KeyCode::Enter, KeyCode::Esc, KeyCode::Tab] {
-            assert!(!repeat_keeps_acting(&held(code, KeyModifiers::NONE)), "{code:?}");
+            assert!(
+                !repeat_keeps_acting(&held(code, KeyModifiers::NONE)),
+                "{code:?}"
+            );
         }
-        assert!(!repeat_keeps_acting(&held(KeyCode::Char('c'), KeyModifiers::CONTROL)));
-        assert!(!repeat_keeps_acting(&held(KeyCode::Char('x'), KeyModifiers::ALT)));
+        assert!(!repeat_keeps_acting(&held(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL
+        )));
+        assert!(!repeat_keeps_acting(&held(
+            KeyCode::Char('x'),
+            KeyModifiers::ALT
+        )));
     }
 }
 
@@ -137,7 +295,10 @@ mod ctrl_c_event_tests {
             assert!(is_modifier_only(&key), "{m:?}");
             assert!(!is_ctrl_c_key(&key));
         }
-        assert!(!is_modifier_only(&KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)));
+        assert!(!is_modifier_only(&KeyEvent::new(
+            KeyCode::Char('c'),
+            KeyModifiers::CONTROL
+        )));
     }
 
     #[test]
@@ -257,19 +418,24 @@ where
         Ok("1" | "true")
     );
     let mut trace_window_started = Instant::now();
+    if trace_render {
+        // The aggregate alone said "71 ms" with nothing to attribute it to.
+        // This says which section of the frame it went in.
+        crate::tui::render::enable_section_timing();
+    }
     let mut trace_frame_ms: Vec<u64> = Vec::new();
     let mut trace_hover_frames = 0usize;
     // Persists across iterations: set by events/state changes, cleared after draw.
     let mut needs_redraw = true; // draw on first frame
-    // Hover moved the highlight and nothing else did.
-    //
-    // Kept apart from `needs_redraw` because the two deserve different
-    // urgency. A keystroke has to appear instantly. A hover highlight only has
-    // to keep up with a hand, and it arrives once per terminal CELL the
-    // pointer crosses — so sweeping the mouse over an 80-column window asked
-    // for eighty full redraws as fast as the events landed. On Windows, where
-    // ConPTY makes every redraw expensive (the reason this loop buffers a whole
-    // frame into one write), that is the "always been slow" complaint.
+                                 // Hover moved the highlight and nothing else did.
+                                 //
+                                 // Kept apart from `needs_redraw` because the two deserve different
+                                 // urgency. A keystroke has to appear instantly. A hover highlight only has
+                                 // to keep up with a hand, and it arrives once per terminal CELL the
+                                 // pointer crosses — so sweeping the mouse over an 80-column window asked
+                                 // for eighty full redraws as fast as the events landed. On Windows, where
+                                 // ConPTY makes every redraw expensive (the reason this loop buffers a whole
+                                 // frame into one write), that is the "always been slow" complaint.
     let mut hover_dirty = false;
     let (backend_refresh_tx, mut backend_refresh_rx) = tokio::sync::mpsc::unbounded_channel::<
         std::result::Result<ServerBackendStateView, String>,
@@ -322,6 +488,16 @@ where
         }
         if is_currently_image_preview {
             last_modal_was_image_preview = true;
+        }
+
+        // These two screens show answers that arrive on their own (fal's price
+        // list, the servers' ledgers, account balances). Nothing else wakes the
+        // loop for them, so without this the figure appears only after a key.
+        if matches!(
+            app.modal.as_ref(),
+            Some(AppModal::GenerationApproval(_)) | Some(AppModal::Cost(_))
+        ) {
+            needs_redraw = true;
         }
 
         // Clear expired exit prompt
@@ -470,6 +646,12 @@ where
         if app.command_queue.len() != queue_len_before {
             needs_redraw = true;
         }
+        if app.poll_recap_inbox() {
+            needs_redraw = true;
+        }
+        if app.poll_probe_inbox() {
+            needs_redraw = true;
+        }
 
         // Periodically retry backend state when disconnected (fixes 16k default context).
         if app.server_backend_state.is_none()
@@ -498,6 +680,27 @@ where
         // time-based: while any source is active we redraw at ~25 fps; with
         // nothing animated we keep the power-saving idle pacing below.
         app.tick_smooth_scroll();
+        // Arm a pending prompt from the clock, not from the next keystroke.
+        //
+        // This is the whole fix for "I have to press the same key several
+        // times". The arm used to be computed only inside the key handler, so
+        // once somebody had stopped typing the prompt was still — invisibly —
+        // waiting for the next key, and that key was then treated as typing and
+        // discarded. Waiting is now time-based and the prompt releases itself
+        // two seconds after the hands stop, whether or not a key ever arrives.
+        //
+        // Cheap: one clock read and a comparison per frame, and only while a
+        // prompt is actually pending.
+        if prompt_arm(
+            app.prompt_armed,
+            Instant::now(),
+            app.prompt_shown_at,
+            app.last_key_at,
+        ) != app.prompt_armed
+        {
+            app.prompt_armed = true;
+            needs_redraw = true;
+        }
         if app.tick_selection_autoscroll() {
             needs_redraw = true;
         }
@@ -552,8 +755,10 @@ where
             if app.take_full_repaint_request() {
                 terminal.clear()?;
             }
-            terminal.draw(|f| render::ui(f, &mut app))?;
-            let terminal_title = app.terminal_title();
+            render::timed(render::SECTION_TERMINAL_DRAW, || {
+                terminal.draw(|f| render::ui(f, &mut app)).map(|_| ())
+            })?;
+            let terminal_title = render::timed(render::SECTION_TERMINAL_TITLE, || app.terminal_title());
             if last_terminal_title.as_deref() != Some(terminal_title.as_str()) {
                 let _ = crate::tui::platform::set_terminal_title(&terminal_title);
                 last_terminal_title = Some(terminal_title);
@@ -568,14 +773,21 @@ where
                     let p95 = trace_frame_ms[(count - 1) * 95 / 100];
                     let max = trace_frame_ms[count - 1];
                     let messages = app.active_session().map_or(0, |s| s.messages.len());
+                    let sections = crate::tui::render::section_timings();
+                    let (chat_hits, chat_misses, chat_uncacheable) =
+                        crate::tui::render::take_chat_cache_counts();
                     tracing::info!(
                         target: "blazer::render",
+                        chat_hits,
+                        chat_misses,
+                        chat_uncacheable,
                         frames = count,
                         hover_frames = trace_hover_frames,
                         messages,
                         p50_ms = p50,
                         p95_ms = p95,
                         max_ms = max,
+                        sections = ?sections,
                         "frame timings over five seconds"
                     );
                     trace_frame_ms.clear();
@@ -718,8 +930,7 @@ where
         #[cfg(windows)]
         {
             timeout_duration = timeout_duration.min(
-                WINDOWS_RAW_MODE_CHECK_INTERVAL
-                    .saturating_sub(last_windows_raw_check.elapsed()),
+                WINDOWS_RAW_MODE_CHECK_INTERVAL.saturating_sub(last_windows_raw_check.elapsed()),
             );
         }
 
@@ -874,9 +1085,41 @@ where
                             );
                             {
                                 let now = Instant::now();
-                                app.prompt_armed =
-                                    prompt_takes_key(now, app.prompt_shown_at, app.last_key_at);
+                                // Sticky: promotes unarmed -> armed, never back.
+                                // Recomputing from scratch here is what made an
+                                // armed prompt disarm on the next keystroke, so
+                                // arrows stopped moving the selection.
+                                app.prompt_armed = prompt_arm(
+                                    app.prompt_armed,
+                                    now,
+                                    app.prompt_shown_at,
+                                    app.last_key_at,
+                                );
                                 app.last_key_at = Some(now);
+                            }
+                            // The keyboard is steering now: the pointer resting over a
+                            // list no longer decides the highlight.
+                            app.modal_pointer = false;
+                            // The generation card owns every key while it is open:
+                            // a key let through would type into the chat behind it.
+                            if matches!(app.modal.as_ref(), Some(AppModal::GenerationApproval(_)))
+                                && app.handle_generation_approval_key(key)
+                            {
+                                continue;
+                            }
+                            // The key field too: what is typed there is a secret and
+                            // must not reach the chat box or its history.
+                            if matches!(app.modal.as_ref(), Some(AppModal::KeyEntry(_)))
+                                && app.handle_key_entry_key(key)
+                            {
+                                continue;
+                            }
+                            // The cost screen likewise: its letters (e, r, q, 1-6)
+                            // are commands, not text for the chat behind it.
+                            if matches!(app.modal.as_ref(), Some(AppModal::Cost(_)))
+                                && app.handle_cost_modal_key(key)
+                            {
+                                continue;
                             }
                             let is_copy_shortcut = is_ctrl_c_key(&key);
                             if !is_copy_shortcut && app.selection_anchor.is_some() {
@@ -1285,7 +1528,14 @@ where
                                             continue;
                                         }
                                         if matches!(app.modal.as_ref(), Some(AppModal::Help(_))) {
-                                            app.open_help_detail();
+                                            // The help as a launcher: Enter
+                                            // runs the highlighted command or
+                                            // mode; anything that only
+                                            // explains falls back to its
+                                            // detail (as before).
+                                            if !app.launch_selected_help_entry() {
+                                                app.open_help_detail();
+                                            }
                                             continue;
                                         }
                                         if app.confirm_effort_picker() {
@@ -1943,6 +2193,11 @@ where
                                     if app.sync_toggle_list_focus() {
                                         continue;
                                     }
+                                    // Tab opens the help detail — Enter was
+                                    // taken by the launcher (2026-10-02).
+                                    if app.open_help_detail() {
+                                        continue;
+                                    }
                                     // Toggle show/hide API key when in api_key_step
                                     if app.toggle_api_key_visibility() {
                                         continue;
@@ -2468,6 +2723,12 @@ where
                         }
                         Event::Paste(text) => {
                             if app.startup_complete {
+                                if app.generation_approval_paste(&text)
+                                    || app.key_entry_paste(&text)
+                                    || app.modal_text_paste(&text)
+                                {
+                                    continue;
+                                }
                                 let in_api_key_step = matches!(
                                     app.modal.as_ref(),
                                     Some(AppModal::ProviderPicker(m)) if m.api_key_step.is_some()
@@ -2499,7 +2760,7 @@ where
                         }
                         Event::Mouse(mouse) => match mouse.kind {
                             MouseEventKind::ScrollUp => {
-                                if !app.move_help_selection(-3) {
+                                if !app.wheel_modal_list(-3) {
                                     // P7d — wheel-under-cursor dispatch.
                                     // Fall back to the active session's
                                     // smooth scroll when the cursor
@@ -2510,7 +2771,7 @@ where
                                 }
                             }
                             MouseEventKind::ScrollDown => {
-                                if !app.move_help_selection(3) {
+                                if !app.wheel_modal_list(3) {
                                     app.wheel_scroll_under_cursor(mouse.column, mouse.row, 3);
                                 }
                             }
@@ -2654,12 +2915,29 @@ where
                                 let prev = app.hover_pos;
                                 app.hover_pos = Some((mouse.column, mouse.row));
                                 let target_changed = prev != app.hover_pos;
-                                if app.modal.is_some()
+                                // The pointer steers a modal's highlight only once
+                                // it has actually MOVED, and until a key is pressed
+                                // again: a list that scrolls or refilters under a
+                                // pointer at rest must not drag the highlight along.
+                                if target_changed && app.modal.is_some() {
+                                    app.modal_pointer = true;
+                                }
+                                if target_changed
+                                    && app.modal.is_some()
+                                    && app.modal_pointer
                                     && app.handle_modal_hover(mouse.column, mouse.row)
                                 {
-                                    hover_dirty = true;
+                                    // The highlight changed: that is the answer to
+                                    // the pointer, so it is drawn at the input rate
+                                    // (60/s) and not at the idle-hover rate (25/s).
+                                    // It fires per ROW crossed, not per cell.
+                                    needs_redraw = true;
                                 }
-                                if target_changed {
+                                // With a modal open nothing behind it reacts to the
+                                // pointer, and its own highlight is handled above:
+                                // a full frame per cell crossed would redraw the
+                                // whole transcript under the modal for nothing.
+                                if target_changed && app.modal.is_none() {
                                     // `hover_dirty`, not `needs_redraw`: this
                                     // fires once per cell the pointer crosses,
                                     // and asking for an immediate full redraw

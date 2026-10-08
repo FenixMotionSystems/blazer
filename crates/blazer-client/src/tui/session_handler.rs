@@ -53,6 +53,10 @@ impl App {
             AgentMessage::LlmCallUsage {
                 input_tokens,
                 output_tokens,
+                // The split rides `ResponseComplete` below: the bill sums turn
+                // totals, and this per-call message only feeds the context
+                // meter while tools are still running.
+                ..
             } => {
                 if let Some(s) = self.sessions.get_mut(session_id) {
                     if input_tokens > 0 {
@@ -241,7 +245,11 @@ impl App {
                 );
                 let tt = ToolType::from_name(&tool_name).unwrap_or(ToolType::Bash);
                 let is_chat_mode = matches!(mode.as_str(), "chat" | "question");
+                // Money is spent by a generation, so it asks in every mode,
+                // "auto" and a remembered "always allow" included.
+                let is_generation = matches!(tt, ToolType::GenerateImage | ToolType::GenerateVideo);
                 let needs_approval = match mode.as_str() {
+                    _ if is_generation => true,
                     _ if matches!(tt, ToolType::Bash) => requires_approval,
                     "ask" => !matches!(tt, ToolType::AskUser),
                     "auto" => false,
@@ -376,6 +384,22 @@ impl App {
                     if needs_approval {
                         if is_active {
                             s.scroll_offset = usize::MAX;
+                        }
+                        if is_generation && self.modal.is_none() {
+                            if let Some(card) =
+                                super::app_generation_approval::GenerationApprovalModal::open(
+                                    tool_id.clone(),
+                                    session_id.to_string(),
+                                    &tool_name,
+                                    &args,
+                                )
+                            {
+                                self.modal = Some(AppModal::GenerationApproval(card));
+                                self.modal_scroll = 0;
+                                return;
+                            }
+                            // The call is not shaped like a generation: the plain
+                            // prompt below still asks, and says what it will do.
                         }
                         if tool_name == "swarm_spawn" || tool_name == "swarm_add" {
                             // Batch modal: parse the members array (the shared
@@ -721,6 +745,8 @@ impl App {
                 last_output_tokens,
                 turn_input_tokens,
                 turn_output_tokens,
+                turn_cached_input_tokens,
+                turn_cache_write_input_tokens,
                 finish_reason,
                 compaction_trigger_tokens,
                 ..
@@ -764,6 +790,33 @@ impl App {
                 // ignores the work done in another pane is not the bill.
                 self.spent_tokens.input += turn_input_tokens;
                 self.spent_tokens.output += turn_output_tokens;
+                // Fold this turn's cache split into the session's. A turn that
+                // says nothing about one side does not contribute zero to it:
+                // it makes the total unknown, because `cost.rs` bills a `Some`
+                // as exact — and a sum of only the turns that answered would
+                // be billed as exact too, cheaper than reality.
+                match turn_cached_input_tokens {
+                    Some(read) if self.spent_cache_read_complete => {
+                        self.spent_tokens.cached_input =
+                            Some(self.spent_tokens.cached_input.unwrap_or(0) + read);
+                    }
+                    Some(_) => {}
+                    None => {
+                        self.spent_cache_read_complete = false;
+                        self.spent_tokens.cached_input = None;
+                    }
+                }
+                match turn_cache_write_input_tokens {
+                    Some(written) if self.spent_cache_write_complete => {
+                        self.spent_tokens.cache_write_input =
+                            Some(self.spent_tokens.cache_write_input.unwrap_or(0) + written);
+                    }
+                    Some(_) => {}
+                    None => {
+                        self.spent_cache_write_complete = false;
+                        self.spent_tokens.cache_write_input = None;
+                    }
+                }
                 if let Some(s) = self.sessions.get_mut(session_id) {
                     if let Some(stream) = s.streaming_response.as_mut() {
                         stream.duration_ms = Some(duration_ms);
@@ -856,8 +909,7 @@ impl App {
                 }
             }
             AgentMessage::Error { message } => {
-                let missing_credentials_provider = if Self::resolved_connection_mode() != "server"
-                {
+                let missing_credentials_provider = if Self::resolved_connection_mode() != "server" {
                     let status = http_status_from_provider_error(&message).unwrap_or(200);
                     blazer_common::looks_like_missing_credentials(status, &message)
                         .then(Self::current_client_direct_provider_id)
@@ -909,11 +961,8 @@ impl App {
                         )
                         .to_string();
                         self.push_system_message(hint.clone());
-                        self.toasts.push(
-                            crate::tui::toast::ToastKind::Warning,
-                            provider,
-                            hint,
-                        );
+                        self.toasts
+                            .push(crate::tui::toast::ToastKind::Warning, provider, hint);
                     }
                     self.status = AppStatus::Error(message);
                 } else {
@@ -1107,6 +1156,10 @@ mod llm_call_usage_tests {
             AgentMessage::LlmCallUsage {
                 input_tokens: 485_782,
                 output_tokens: 2_116,
+                // A provider that said nothing about its cache — which is what
+                // every provider said before this field existed.
+                cached_input_tokens: None,
+                cache_write_input_tokens: None,
             },
         );
 
@@ -1117,6 +1170,58 @@ mod llm_call_usage_tests {
         assert_eq!(stream.last_input_tokens, 485_782);
         assert_eq!(app.displayed_token_counts().0, 485_782);
         assert!(!app.context_usage_text().contains("ctx est"));
+    }
+
+    fn complete_turn(
+        turn_input: u64,
+        turn_output: u64,
+        cached: Option<u64>,
+        written: Option<u64>,
+    ) -> AgentMessage {
+        AgentMessage::ResponseComplete {
+            tokens_used: (turn_input + turn_output) as usize,
+            duration_ms: 5,
+            estimated_context_tokens: 100,
+            max_context_tokens: 1_048_576,
+            compaction_trigger_tokens: 943_718,
+            last_input_tokens: turn_input,
+            last_output_tokens: turn_output,
+            turn_input_tokens: turn_input,
+            turn_output_tokens: turn_output,
+            turn_cached_input_tokens: cached,
+            turn_cache_write_input_tokens: written,
+            finish_reason: None,
+        }
+    }
+
+    /// `/usage` prices `spent_tokens`, and a `cached_input` of `None` makes
+    /// `cost.rs` bill the whole prompt at the fresh rate. Measured on
+    /// 2026-10-02 against PrimaLabs: a turn that was 97 % cached came out at
+    /// ~$0,011 when the provider charged $0,00085 — thirteen times over. The
+    /// split has to accumulate here or the bill stays fiction.
+    #[test]
+    fn response_complete_accumulates_the_cache_split_into_the_bill() {
+        let mut app = App::default();
+        let sid = app.active_session_id.clone().expect("default session");
+
+        app.handle_session_agent_message(&sid, complete_turn(27_391, 200, Some(26_816), Some(512)));
+        assert_eq!(app.spent_tokens.input, 27_391);
+        assert_eq!(app.spent_tokens.cached_input, Some(26_816));
+        assert_eq!(app.spent_tokens.cache_write_input, Some(512));
+
+        // A second turn adds to the first one's figures.
+        app.handle_session_agent_message(&sid, complete_turn(3_000, 50, Some(2_000), Some(0)));
+        assert_eq!(app.spent_tokens.input, 30_391);
+        assert_eq!(app.spent_tokens.cached_input, Some(28_816));
+        assert_eq!(app.spent_tokens.cache_write_input, Some(512));
+
+        // A turn that says nothing about its cache does not contribute a zero:
+        // the total becomes unknown, and `cost.rs` then says out loud that the
+        // figure is a maximum rather than the bill.
+        app.handle_session_agent_message(&sid, complete_turn(500, 10, None, None));
+        assert_eq!(app.spent_tokens.input, 30_891);
+        assert_eq!(app.spent_tokens.cached_input, None);
+        assert_eq!(app.spent_tokens.cache_write_input, None);
     }
 }
 
@@ -1336,6 +1441,8 @@ mod swarm_panel_lifecycle_tests {
                 last_output_tokens: 5,
                 turn_input_tokens: 10,
                 turn_output_tokens: 5,
+                turn_cached_input_tokens: None,
+                turn_cache_write_input_tokens: None,
                 finish_reason: None,
             },
         );

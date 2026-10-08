@@ -246,11 +246,21 @@ pub fn load_profile_full(path: &Path, name: &str) -> Result<NewProfile, AgentsCo
         .map_err(|e: toml_edit::TomlError| AgentsConfigError::Parse(e.to_string()))?;
     let agents = match doc.get("agents") {
         Some(Item::Table(t)) => t,
-        _ => return Err(AgentsConfigError::NotFound(format!("profile '{}' not found", name))),
+        _ => {
+            return Err(AgentsConfigError::NotFound(format!(
+                "profile '{}' not found",
+                name
+            )))
+        }
     };
     let table = match agents.get(name) {
         Some(Item::Table(t)) => t,
-        _ => return Err(AgentsConfigError::NotFound(format!("profile '{}' not found", name))),
+        _ => {
+            return Err(AgentsConfigError::NotFound(format!(
+                "profile '{}' not found",
+                name
+            )))
+        }
     };
     let base = table
         .get("base")
@@ -757,15 +767,19 @@ top_p = 0.8
     fn validate_name_allow_existing_permits_same_name() {
         let existing = vec!["oracle_deepseek".to_string(), "swarm_minimax".to_string()];
         // Keeping its own name is fine…
-        assert!(
-            validate_profile_name_allow_existing("oracle_deepseek", &existing, "oracle_deepseek")
-                .is_ok()
-        );
+        assert!(validate_profile_name_allow_existing(
+            "oracle_deepseek",
+            &existing,
+            "oracle_deepseek"
+        )
+        .is_ok());
         // …but colliding with a DIFFERENT existing profile is still rejected.
-        assert!(
-            validate_profile_name_allow_existing("swarm_minimax", &existing, "oracle_deepseek")
-                .is_err()
-        );
+        assert!(validate_profile_name_allow_existing(
+            "swarm_minimax",
+            &existing,
+            "oracle_deepseek"
+        )
+        .is_err());
     }
 
     #[test]

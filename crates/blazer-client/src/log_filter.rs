@@ -57,11 +57,7 @@ mod tests {
         {
             let file = std::fs::File::create(&path).expect("create capture file");
             let subscriber = tracing_subscriber::registry()
-                .with(
-                    fmt::layer()
-                        .with_writer(Mutex::new(file))
-                        .with_ansi(false),
-                )
+                .with(fmt::layer().with_writer(Mutex::new(file)).with_ansi(false))
                 .with(EnvFilter::new(default_directives()));
             tracing::subscriber::with_default(subscriber, emit);
         }
@@ -136,7 +132,10 @@ mod tests {
         let directives = default_directives();
         assert!(directives.starts_with("debug"), "{directives}");
         for measured in ["ignore", "globset", "h2", "hyper_util", "reqwest"] {
-            assert!(directives.contains(&format!("{measured}=warn")), "{directives}");
+            assert!(
+                directives.contains(&format!("{measured}=warn")),
+                "{directives}"
+            );
         }
     }
 }

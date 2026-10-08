@@ -443,6 +443,59 @@ pub fn skill_load_name(tool: &ToolExecution) -> Option<&str> {
         .filter(|name| !name.is_empty())
 }
 
+/// What a tool call will do, in one line, for the tool's row in the chat and
+/// for the approval prompts: the sentence the model wrote for the person (its
+/// `description` argument) first, then the specifics in the dim half. A call
+/// that came without one gets a phrase made from its arguments for the tools
+/// where the bare name says nothing (a paid generation above all).
+pub fn tool_card_summary(tool_name: &str, args: &serde_json::Value) -> String {
+    let specifics = format_tool_args_summary(args);
+    // `bash` already folds its description into the summary.
+    if args.get("command").is_some() {
+        return specifics;
+    }
+    let described = args
+        .get("description")
+        .and_then(|v| v.as_str())
+        .map(|d| d.lines().next().unwrap_or("").trim())
+        .filter(|d| !d.is_empty());
+    let generated = generation_phrase(tool_name, args);
+    match (described, generated) {
+        (Some(d), Some(g)) => format!("{d} · {g}"),
+        (Some(d), None) if specifics.is_empty() || specifics == d => d.to_string(),
+        (Some(d), None) => format!("{d} · {specifics}"),
+        (None, Some(g)) => g,
+        (None, None) => specifics,
+    }
+}
+
+/// "muse → assets/hero.png · «a phoenix logo…»": what a generation call names.
+fn generation_phrase(tool_name: &str, args: &serde_json::Value) -> Option<String> {
+    if !matches!(tool_name, "generate_image" | "generate_video") {
+        return None;
+    }
+    let model = args.get("model").and_then(|v| v.as_str()).unwrap_or("bolt");
+    let path = args
+        .get("output_path")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let prompt: String = args
+        .get("prompt")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .chars()
+        .take(60)
+        .collect();
+    let mut out = format!("{model}");
+    if !path.is_empty() {
+        out.push_str(&format!(" → {path}"));
+    }
+    if !prompt.is_empty() {
+        out.push_str(&format!(" · «{prompt}»"));
+    }
+    Some(out)
+}
+
 pub fn format_tool_args_summary(args: &serde_json::Value) -> String {
     if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
         match args.get("description").and_then(|v| v.as_str()) {
@@ -733,5 +786,61 @@ mod skill_load_note_tests {
             done(),
         );
         assert_eq!(skill_load_name(&tool), Some("blazer-swarm"));
+    }
+}
+
+#[cfg(test)]
+mod tool_card_summary_tests {
+    use super::tool_card_summary;
+    use serde_json::json;
+
+    #[test]
+    fn the_models_own_sentence_comes_first() {
+        let line = tool_card_summary(
+            "grep",
+            &json!({"query": "TODO", "path": "src", "description": "Find leftover TODOs"}),
+        );
+        assert!(line.starts_with("Find leftover TODOs"), "{line}");
+        assert!(line.contains("TODO"), "the specifics follow: {line}");
+    }
+
+    #[test]
+    fn bash_keeps_its_description_dash_command_shape() {
+        let line = tool_card_summary(
+            "bash",
+            &json!({"command": "ls -la", "description": "List files"}),
+        );
+        assert_eq!(line, "List files — ls -la");
+    }
+
+    #[test]
+    fn a_generation_with_no_sentence_still_says_what_it_will_do() {
+        let line = tool_card_summary(
+            "generate_image",
+            &json!({"prompt": "a phoenix logo", "output_path": "assets/hero.png", "model": "muse"}),
+        );
+        assert!(
+            line.contains("muse")
+                && line.contains("assets/hero.png")
+                && line.contains("a phoenix logo"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn a_generation_with_a_sentence_shows_it_and_where_the_file_goes() {
+        let line = tool_card_summary(
+            "generate_image",
+            &json!({"prompt": "p", "output_path": "o.png", "model": "ember", "description": "Logo for Fénix Deck"}),
+        );
+        assert!(
+            line.starts_with("Logo for Fénix Deck · ember → o.png"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn a_call_with_nothing_to_say_stays_empty_rather_than_inventing_words() {
+        assert_eq!(tool_card_summary("todo_read", &json!({})), "");
     }
 }

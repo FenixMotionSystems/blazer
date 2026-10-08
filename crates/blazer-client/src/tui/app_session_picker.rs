@@ -1,6 +1,6 @@
+use super::list_filter::{edit_filter, show_first_match, FilterEdit};
 use super::*;
 
-use super::text_utils::{delete_range, previous_word_boundary};
 use super::toast::ToastKind;
 use blazer_common::Session;
 use blazer_common::{ChatMessage, MessageRole};
@@ -16,7 +16,10 @@ impl App {
         // Cheap when healthy — only default-titled entries read their jsonl.
         if let Ok(repaired) = blazer_core::reconcile_index_titles_from_meta(&sessions_dir) {
             if repaired > 0 {
-                tracing::info!(repaired, "adopted jsonl titles into default-titled index entries");
+                tracing::info!(
+                    repaired,
+                    "adopted jsonl titles into default-titled index entries"
+                );
             }
         }
         match blazer_core::load_session_index_in_dir(&sessions_dir) {
@@ -257,17 +260,17 @@ impl App {
             return false;
         };
 
-        if let Some(ch) = push {
-            modal.filter.push(ch);
-        } else if backspace {
-            modal.filter.pop();
-        }
+        let changed = FilterEdit::from_keys(push, backspace)
+            .is_some_and(|edit| edit_filter(&mut modal.filter, edit));
 
         // Typing is not confirming: changing the filter cancels a pending
         // delete, so the row under the cursor after a search is never one
         // press from being removed.
         modal.pending_delete = None;
         Self::refilter_session_picker(modal);
+        if changed {
+            show_first_match(&mut modal.selected, &mut modal.scroll);
+        }
         true
     }
 
@@ -275,12 +278,12 @@ impl App {
         let Some(AppModal::SessionPicker(modal)) = self.modal.as_mut() else {
             return false;
         };
-        if backspace {
-            let cur = modal.filter.len();
-            let start = previous_word_boundary(&modal.filter, cur);
-            delete_range(&mut modal.filter, start, cur);
-        }
+        let changed = backspace && edit_filter(&mut modal.filter, FilterEdit::DeleteWord);
+        modal.pending_delete = None;
         Self::refilter_session_picker(modal);
+        if changed {
+            show_first_match(&mut modal.selected, &mut modal.scroll);
+        }
         true
     }
 
@@ -400,18 +403,18 @@ impl App {
             });
             state.messages = messages;
             state.scroll_offset = usize::MAX;
-            if let Ok(usage) =
-                blazer_core::load_session_latest_token_usage(sessions_dir, &entry.id)
+            if let Ok(usage) = blazer_core::load_session_latest_token_usage(sessions_dir, &entry.id)
             {
                 state.last_input_tokens = usage.input.unwrap_or(0);
                 state.last_output_tokens = usage.output.unwrap_or(0);
             }
             self.sessions.insert(entry.id.clone(), state);
             self.active_session_id = Some(entry.id.clone());
-            // Option A: resuming a session from disk after being away past the
-            // idle threshold appends a "where you left off" recap to THIS loaded
-            // session. build_away_summary() gates on the hours-idle threshold.
-            self.inject_away_summary_if_needed();
+            // Resuming a session from disk means the TUI had been closed: the
+            // one moment a "where you left off" recap is wanted. The recap
+            // decides between nothing, the stored one, a fresh model call and
+            // (last resort) the mechanical away summary.
+            self.begin_resume_recap();
         }
 
         // Update UI status from the target session.
@@ -445,7 +448,6 @@ impl App {
         let idx = *modal.filtered_indices.get(modal.selected)?;
         modal.entries.get(idx).cloned()
     }
-
 }
 
 #[cfg(test)]

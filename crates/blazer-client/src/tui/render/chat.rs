@@ -8,7 +8,7 @@ use crate::tui::models::*;
 use crate::tui::render::height_cache::{
     collapsed_tools_hash_for_msg, tools_state_hash_for_msg, MessageRenderKey,
 };
-use crate::tui::render::utils::{format_tool_args_summary, skill_load_name};
+use crate::tui::render::utils::{format_tool_args_summary, skill_load_name, tool_card_summary};
 use crate::tui::theme::{lerp_rgb, Theme};
 use crate::tui::utils::*;
 use crate::tui::{animation, App};
@@ -135,9 +135,7 @@ fn tool_status_display(
             // the running state is unmistakable; brightness still pulses
             // with the warning color, now with a deeper swing (0.75) so
             // it actually reads against the chat background.
-            let step = (now
-                .saturating_duration_since(app.anim_epoch)
-                .as_millis()
+            let step = (now.saturating_duration_since(app.anim_epoch).as_millis()
                 / animation::TOOL_SPINNER_STEP_MS as u128) as usize
                 % animation::TOOL_SPINNER.len();
             (
@@ -190,6 +188,75 @@ fn message_render_key(
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// How many messages had their lines built, for the cache tests.
+    static BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// The built lines of settled messages, so a frame where nothing changed draws
+/// from memory instead of re-running markdown and highlighting.
+///
+/// Measured 2026-10-08 on a 638-message session: rebuilding the messages on
+/// screen was 50 ms of every 52 ms frame, twice a second with the screen
+/// still. The key is the height cache's (anything that changes a message's
+/// lines changes it) plus the look: a theme or language switch keeps every
+/// height but repaints every line. Messages with a running tool animate and
+/// never enter. Clickable regions are stored relative to the message's first
+/// row and shifted to wherever the message sits in this frame.
+#[derive(Default)]
+pub(crate) struct TranscriptLineCache {
+    inner: HashMap<String, CachedMessageLines>,
+}
+
+struct CachedMessageLines {
+    key: MessageRenderKey,
+    look: u64,
+    lines: Vec<Line<'static>>,
+    clickables: Vec<PendingClickable>,
+}
+
+impl TranscriptLineCache {
+    fn get(&self, key: &MessageRenderKey, look: u64) -> Option<&CachedMessageLines> {
+        self.inner
+            .get(&key.msg_id)
+            .filter(|cached| cached.look == look && &cached.key == key)
+    }
+
+    fn put(
+        &mut self,
+        key: MessageRenderKey,
+        look: u64,
+        lines: Vec<Line<'static>>,
+        clickables: Vec<PendingClickable>,
+    ) {
+        self.inner.insert(
+            key.msg_id.clone(),
+            CachedMessageLines {
+                key,
+                look,
+                lines,
+                clickables,
+            },
+        );
+    }
+
+    fn retain_ids<'a>(&mut self, live: impl Iterator<Item = &'a str>) {
+        let live: HashSet<&str> = live.collect();
+        self.inner.retain(|id, _| live.contains(id.as_str()));
+    }
+}
+
+/// Fingerprint of everything that colors or words a message without changing
+/// its size: the theme and the interface language.
+fn transcript_look(theme: &Theme, lang: &unic_langid::LanguageIdentifier) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    format!("{theme:?}").hash(&mut hasher);
+    lang.to_string().hash(&mut hasher);
+    hasher.finish()
+}
+
 /// Render one message's lines + clickable regions in isolation. Called
 /// during Pass 1 on a cache miss (to measure the height) and during Pass 2
 /// to materialize the visible window — never for a message whose cached
@@ -211,17 +278,23 @@ fn build_message_lines(
         base_y,
         now,
     } = input;
+    #[cfg(test)]
+    BUILDS.with(|b| b.set(b.get() + 1));
     let mut current_y: u16 = 0;
 
     {
         let is_user = matches!(msg.role, MessageRole::User);
         let is_assistant = matches!(msg.role, MessageRole::Assistant);
         let is_reminder = is_user && msg.kind.as_deref() == Some("reminder");
+        // `/recap` card: a System message (so the model never reads it) with
+        // its own header so it does not look like a system notice.
+        let is_recap = matches!(msg.role, MessageRole::System)
+            && matches!(msg.kind.as_deref(), Some("recap" | "recap-pending"));
         // Task 14: emergency compaction notes are stored as User entries but
         // must render as system markers, never as "You" messages.
         let is_compaction_note = is_user && msg.content.starts_with("[emergency compaction:");
-        let is_compaction_marker = matches!(msg.role, MessageRole::System)
-            && msg.content.starts_with("[Compactado");
+        let is_compaction_marker =
+            matches!(msg.role, MessageRole::System) && msg.content.starts_with("[Compactado");
 
         let timestamp = chrono::DateTime::<chrono::Local>::from(msg.timestamp)
             .format("%H:%M")
@@ -232,7 +305,9 @@ fn build_message_lines(
             // Task 14: emergency compaction notes render as system dividers
             MessageRole::User if is_compaction_note => Line::from(vec![Span::styled(
                 "--- compactación de emergencia ---",
-                Style::default().fg(theme.fg_dim).add_modifier(Modifier::ITALIC),
+                Style::default()
+                    .fg(theme.fg_dim)
+                    .add_modifier(Modifier::ITALIC),
             )]),
             MessageRole::User if is_reminder => Line::from(vec![
                 Span::styled("📌 ", Style::default().fg(theme.fg_dim)),
@@ -289,9 +364,24 @@ fn build_message_lines(
                 });
                 Line::from(vec![Span::styled(
                     marker_text,
-                    Style::default().fg(theme.fg_dim).add_modifier(Modifier::ITALIC),
+                    Style::default()
+                        .fg(theme.fg_dim)
+                        .add_modifier(Modifier::ITALIC),
                 )])
             }
+            MessageRole::System if is_recap => Line::from(vec![
+                Span::styled("↺ ", Style::default().fg(theme.accent)),
+                Span::styled(
+                    tr!(app, "recap-label"),
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("  {}", timestamp),
+                    Style::default().fg(theme.fg_dim),
+                ),
+            ]),
             MessageRole::System => Line::from(vec![Span::styled(
                 i18n::t(&app.lang, "system-label", &[("timestamp", &timestamp)]),
                 Style::default().fg(theme.fg_dim),
@@ -359,7 +449,7 @@ fn build_message_lines(
         for tool in &msg.tools {
             let is_collapsed = collapsed_tools.contains(&tool.id);
             let actual_path = tool.args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            let path_or_summary = format_tool_args_summary(&tool.args);
+            let path_or_summary = tool_card_summary(&tool.tool_name, &tool.args);
             let is_read_only = tool.tool_name == "read_file";
             // A skill load is a NOTE, not a call: it says where the agent's
             // instructions just came from. There is no result worth inspecting
@@ -727,7 +817,7 @@ fn build_message_lines(
                 Style::default().fg(theme.fg_dim),
                 theme,
             )
-        } else if is_user {
+        } else if is_user || is_recap {
             render_markdown_prefixed(
                 &msg.content,
                 inner.width as usize,
@@ -820,7 +910,9 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
     let empty_set: HashSet<String> = HashSet::new();
     let collapsed_thinking = session.map(|s| &s.collapsed_thinking).unwrap_or(&empty_set);
     let collapsed_tools = session.map(|s| &s.collapsed_tools).unwrap_or(&empty_set);
-    let collapsed_compaction = session.map(|s| &s.collapsed_compaction).unwrap_or(&empty_set);
+    let collapsed_compaction = session
+        .map(|s| &s.collapsed_compaction)
+        .unwrap_or(&empty_set);
 
     let empty_messages: Vec<ChatMessage> = Vec::new();
     let messages = session.map(|s| &s.messages).unwrap_or(&empty_messages);
@@ -885,8 +977,10 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                 show_thinking,
             );
             if let Some(cached_rows) = app.transcript_height_cache.get(&key) {
+                crate::tui::render::count_chat_cache(0);
                 cached_rows
             } else {
+                crate::tui::render::count_chat_cache(1);
                 let input = MessageRenderInput {
                     app: &*app,
                     theme,
@@ -911,6 +1005,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                 measured
             }
         } else {
+            crate::tui::render::count_chat_cache(2);
             let input = MessageRenderInput {
                 app: &*app,
                 theme,
@@ -946,6 +1041,9 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
     // Prune cache entries for messages that no longer exist
     app.transcript_height_cache
         .retain_ids(messages.iter().map(|m| m.id.as_str()));
+    app.transcript_line_cache
+        .retain_ids(messages.iter().map(|m| m.id.as_str()));
+    let look = transcript_look(theme, &app.lang);
 
     // ── Tail: streaming placeholder / approval prompt / user question ───
     // Always rebuilt fresh every frame — bounded, single-instance content,
@@ -1176,12 +1274,25 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
     // ── Pending approval prompt (estilo Gemini CLI) ──────────────────
     if session.map_or(true, |s| s.pending_approvals.is_empty()) {
     } else {
-        let (tool_name, tool_icon, path) = {
+        let (tool_name, tool_icon, path, what_it_does) = {
             let a = &session.unwrap().pending_approvals[0];
             let icon = ToolType::from_name(&a.tool_name)
                 .map(|t| t.icon().to_string())
                 .unwrap_or_else(|| "⚙".to_string());
-            (a.tool_name.clone(), icon, format_tool_args_summary(&a.args))
+            // The model's own sentence about why it wants this, kept apart from
+            // the specifics so a bare "1 / 2 / 3" always has a reason above it.
+            let reason = a
+                .args
+                .get("description")
+                .and_then(|v| v.as_str())
+                .map(|d| d.lines().next().unwrap_or("").trim().to_string())
+                .filter(|d| !d.is_empty());
+            let specifics = if reason.is_some() && a.args.get("command").is_none() {
+                format_tool_args_summary(&a.args)
+            } else {
+                tool_card_summary(&a.tool_name, &a.args)
+            };
+            (a.tool_name.clone(), icon, specifics, reason)
         };
 
         lines.push(Line::from(""));
@@ -1211,6 +1322,15 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             Span::styled(path, Style::default().fg(theme.fg_dim)),
         ]));
         current_y += 1;
+        if let Some(what) = what_it_does {
+            let room = (inner.width as usize).saturating_sub(6);
+            let shown: String = what.chars().take(room).collect();
+            lines.push(Line::from(vec![Span::styled(
+                format!("    {shown}"),
+                Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
+            )]));
+            current_y += 1;
+        }
 
         // Show risk warning if present
         let risk_warning = session
@@ -1478,24 +1598,61 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                 }
             } else {
                 // Cache hit in Pass 1 (no lines were built) but this message
-                // is on-screen now — build it, just this once, for the window.
-                let input = MessageRenderInput {
-                    app: &*app,
-                    theme,
-                    msg: &messages[i],
-                    show_thinking,
-                    collapsed_thinking,
-                    collapsed_tools,
-                    collapsed_compaction,
-                    inner,
-                    base_y: layouts[i].y_offset,
-                    now,
+                // is on-screen now: draw it from the line cache, or build it
+                // once and keep it there.
+                let msg = &messages[i];
+                let base_y = layouts[i].y_offset;
+                let shift = |click: &PendingClickable| PendingClickable {
+                    y_offset: click.y_offset + base_y,
+                    height: click.height,
+                    action: click.action.clone(),
                 };
-                let mut msg_lines: Vec<Line<'static>> = Vec::new();
-                let mut msg_clicks: Vec<PendingClickable> = Vec::new();
-                build_message_lines(input, &mut msg_lines, &mut msg_clicks);
-                window_lines.extend(msg_lines);
-                pending_clickables.extend(msg_clicks);
+                let line_key = (!msg
+                    .tools
+                    .iter()
+                    .any(|t| matches!(t.status, ToolStatus::Running { .. })))
+                .then(|| {
+                    message_render_key(
+                        msg,
+                        inner.width,
+                        collapsed_thinking,
+                        collapsed_tools,
+                        collapsed_compaction,
+                        show_thinking,
+                    )
+                });
+                let cached = line_key
+                    .as_ref()
+                    .and_then(|key| app.transcript_line_cache.get(key, look));
+                if let Some(cached) = cached {
+                    window_lines.extend(cached.lines.iter().cloned());
+                    pending_clickables.extend(cached.clickables.iter().map(shift));
+                } else {
+                    let input = MessageRenderInput {
+                        app: &*app,
+                        theme,
+                        msg,
+                        show_thinking,
+                        collapsed_thinking,
+                        collapsed_tools,
+                        collapsed_compaction,
+                        inner,
+                        base_y: 0,
+                        now,
+                    };
+                    let mut msg_lines: Vec<Line<'static>> = Vec::new();
+                    let mut msg_clicks: Vec<PendingClickable> = Vec::new();
+                    crate::tui::render::timed(crate::tui::render::SECTION_CHAT_WINDOW_BUILD, || {
+                        build_message_lines(input, &mut msg_lines, &mut msg_clicks)
+                    });
+                    pending_clickables.extend(msg_clicks.iter().map(shift));
+                    if let Some(key) = line_key {
+                        window_lines.extend(msg_lines.iter().cloned());
+                        app.transcript_line_cache.put(key, look, msg_lines, msg_clicks);
+                    } else {
+                        window_lines.extend(msg_lines);
+                    }
+                }
             }
         }
     }
@@ -1511,11 +1668,13 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
     // per-message ones) — the final screen_y filter below gates visibility.
 
     let relative_scroll = final_scroll.saturating_sub(window_start_y);
-    let paragraph = Paragraph::new(window_lines).wrap(Wrap { trim: false });
-    f.render_widget(
-        paragraph.scroll((relative_scroll.min(u16::MAX as usize) as u16, 0)),
-        inner,
-    );
+    crate::tui::render::timed(crate::tui::render::SECTION_CHAT_PARAGRAPH, || {
+        let paragraph = Paragraph::new(window_lines).wrap(Wrap { trim: false });
+        f.render_widget(
+            paragraph.scroll((relative_scroll.min(u16::MAX as usize) as u16, 0)),
+            inner,
+        );
+    });
 
     // Now that window_lines are dropped, we can mutably borrow app to
     // persist the final scroll offset.
@@ -1562,9 +1721,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             // P7c — hover highlight on the thumb: while the cursor is
             // over the scrollbar column, paint the thumb with a
             // brighter gradient stop so it reads as "grabbable".
-            let is_hovered = app
-                .hover_pos
-                .is_some_and(|(x, _)| x == scrollbar_x);
+            let is_hovered = app.hover_pos.is_some_and(|(x, _)| x == scrollbar_x);
 
             // ▲ top button
             f.render_widget(
@@ -1581,7 +1738,10 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                 let is_thumb = i >= thumb_pos && i < thumb_pos + thumb_height;
                 let (sym, col) = if is_thumb {
                     if is_hovered {
-                        ("┃", crate::tui::theme::lerp_rgb(theme.primary, theme.secondary, 0.5))
+                        (
+                            "┃",
+                            crate::tui::theme::lerp_rgb(theme.primary, theme.secondary, 0.5),
+                        )
                     } else {
                         ("┃", theme.primary)
                     }
@@ -1811,10 +1971,7 @@ pub(crate) fn selected_transcript_text(app: &App) -> Option<String> {
             let mut terminal = Terminal::new(backend).ok()?;
             terminal
                 .draw(|f| {
-                    f.render_widget(
-                        Paragraph::new(lines).wrap(Wrap { trim: false }),
-                        f.area(),
-                    );
+                    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), f.area());
                 })
                 .ok()?;
             let buf = terminal.backend().buffer().clone();
@@ -1826,7 +1983,11 @@ pub(crate) fn selected_transcript_text(app: &App) -> Option<String> {
                 let mut row_text = String::new();
                 for col in 0..width {
                     let sym = buf[(col, i as u16)].symbol();
-                    row_text.push_str(if sym.is_empty() || sym == "\0" { " " } else { sym });
+                    row_text.push_str(if sym.is_empty() || sym == "\0" {
+                        " "
+                    } else {
+                        sym
+                    });
                 }
                 push_selection_row(&mut out, row_text.trim_end(), start, end, line_no);
             }
@@ -2067,7 +2228,11 @@ mod scroll_bottom_tests {
                 s.messages.push(ChatMessage {
                     id: format!("eq{i}"),
                     role: MessageRole::Assistant,
-                    content: if i % 3 == 0 { long_word.clone() } else { format!("short message {i}") },
+                    content: if i % 3 == 0 {
+                        long_word.clone()
+                    } else {
+                        format!("short message {i}")
+                    },
                     thinking: None,
                     tools: vec![],
                     attachments: vec![],
@@ -2095,7 +2260,14 @@ mod scroll_bottom_tests {
         let mut cached_count = 0;
         for i in 0..msg_count - 1 {
             let msg = &app.active_session().unwrap().messages[i];
-            let key = message_render_key(msg, inner_width, &empty_set, &empty_set, &empty_set, show_thinking);
+            let key = message_render_key(
+                msg,
+                inner_width,
+                &empty_set,
+                &empty_set,
+                &empty_set,
+                show_thinking,
+            );
             if app.transcript_height_cache.get(&key).is_some() {
                 cached_count += 1;
             }
@@ -2105,6 +2277,74 @@ mod scroll_bottom_tests {
             "at least some messages should be cached, got {cached_count} out of {}",
             msg_count - 1
         );
+    }
+
+    fn line_cache_app(count: usize) -> App {
+        let mut app = App::default();
+        if let Some(s) = app.active_session_mut() {
+            for i in 0..count {
+                s.messages.push(ChatMessage {
+                    id: format!("lc{i}"),
+                    role: MessageRole::Assistant,
+                    content: format!("**message {i}**\n\n```rust\nfn f{i}() {{}}\n```\n- a\n- b"),
+                    thinking: None,
+                    tools: vec![],
+                    attachments: vec![],
+                    timestamp: chrono::Utc::now(),
+                    kind: None,
+                });
+            }
+            s.scroll_offset = usize::MAX;
+        }
+        app
+    }
+
+    fn screen_text(terminal: &Terminal<TestBackend>) -> String {
+        let buffer = terminal.backend().buffer();
+        buffer.content().iter().map(|cell| cell.symbol()).collect()
+    }
+
+    /// Measured 2026-10-08 on a 638-message session: every frame rebuilt the
+    /// lines of the messages on screen (markdown, highlighting) although none
+    /// had changed, 50 ms of a 52 ms frame. Settled messages keep their lines.
+    #[test]
+    fn a_frame_with_nothing_new_builds_no_message_lines() {
+        let mut app = line_cache_app(30);
+        let theme = Theme::default();
+        let mut terminal = Terminal::new(TestBackend::new(64, 18)).unwrap();
+        for _ in 0..2 {
+            terminal
+                .draw(|f| render_chat_area(f, f.area(), &mut app, &theme))
+                .unwrap();
+        }
+        let before = screen_text(&terminal);
+        BUILDS.with(|b| b.set(0));
+        terminal
+            .draw(|f| render_chat_area(f, f.area(), &mut app, &theme))
+            .unwrap();
+        assert_eq!(BUILDS.with(|b| b.get()), 0, "nothing changed, nothing to rebuild");
+        assert_eq!(screen_text(&terminal), before, "the cached lines draw the same screen");
+    }
+
+    /// The look is not part of the height key (a theme does not change how
+    /// many rows a message takes), but it is part of the lines.
+    #[test]
+    fn a_new_theme_rebuilds_the_lines_on_screen() {
+        let mut app = line_cache_app(30);
+        let theme = Theme::default();
+        let mut terminal = Terminal::new(TestBackend::new(64, 18)).unwrap();
+        for _ in 0..2 {
+            terminal
+                .draw(|f| render_chat_area(f, f.area(), &mut app, &theme))
+                .unwrap();
+        }
+        let mut other = Theme::default();
+        other.fg = ratatui::style::Color::Rgb(1, 2, 3);
+        BUILDS.with(|b| b.set(0));
+        terminal
+            .draw(|f| render_chat_area(f, f.area(), &mut app, &other))
+            .unwrap();
+        assert!(BUILDS.with(|b| b.get()) > 0, "a different theme must not reuse old colors");
     }
 
     // Pinned-bottom with many long messages: the final marker must be visible
@@ -2192,7 +2432,11 @@ mod scroll_bottom_tests {
             .unwrap();
 
         // Now scroll down to middle
-        let max_scroll = app.scroll_area.as_ref().map(|sa| sa.max_scroll).unwrap_or(0);
+        let max_scroll = app
+            .scroll_area
+            .as_ref()
+            .map(|sa| sa.max_scroll)
+            .unwrap_or(0);
         if let Some(s) = app.active_session_mut() {
             s.scroll_offset = max_scroll / 2;
         }
@@ -2257,7 +2501,10 @@ mod scroll_bottom_tests {
             .collect();
 
         // Toggle collapse for message 2
-        app.active_session_mut().unwrap().collapsed_thinking.insert("think2".into());
+        app.active_session_mut()
+            .unwrap()
+            .collapsed_thinking
+            .insert("think2".into());
 
         // Draw again — cache should miss due to key change
         terminal
@@ -2272,7 +2519,10 @@ mod scroll_bottom_tests {
             .collect();
 
         // Screens should differ because thinking is now collapsed
-        assert_ne!(screen1, screen2, "toggling collapse should change the rendered output");
+        assert_ne!(
+            screen1, screen2,
+            "toggling collapse should change the rendered output"
+        );
     }
 
     // Defensive mutation check: even the last settled message is cached now,
@@ -2305,7 +2555,12 @@ mod scroll_bottom_tests {
             .unwrap();
 
         // Modify last message content (simulating streaming)
-        app.active_session_mut().unwrap().messages.last_mut().unwrap().content = "STREAMING-NEW-CONTENT".into();
+        app.active_session_mut()
+            .unwrap()
+            .messages
+            .last_mut()
+            .unwrap()
+            .content = "STREAMING-NEW-CONTENT".into();
 
         // Draw again
         terminal
@@ -2327,16 +2582,19 @@ mod scroll_bottom_tests {
     #[test]
     fn settled_last_message_gets_a_height_cache_entry() {
         let mut app = App::default();
-        app.active_session_mut().unwrap().messages.push(ChatMessage {
-            id: "large-final-turn".into(),
-            role: MessageRole::Assistant,
-            content: "final answer ".repeat(500),
-            thinking: None,
-            tools: vec![],
-            attachments: vec![],
-            timestamp: chrono::Utc::now(),
-            kind: None,
-        });
+        app.active_session_mut()
+            .unwrap()
+            .messages
+            .push(ChatMessage {
+                id: "large-final-turn".into(),
+                role: MessageRole::Assistant,
+                content: "final answer ".repeat(500),
+                thinking: None,
+                tools: vec![],
+                attachments: vec![],
+                timestamp: chrono::Utc::now(),
+                kind: None,
+            });
         app.active_session_mut().unwrap().scroll_offset = usize::MAX;
         let theme = Theme::default();
         let backend = TestBackend::new(100, 24);
@@ -2485,8 +2743,9 @@ mod scroll_bottom_tests {
             s.messages.push(ChatMessage {
                 id: "compaction-note".into(),
                 role: MessageRole::User,
-                content: "[emergency compaction: 56 messages discarded, keeping the 10 most recent.]"
-                    .into(),
+                content:
+                    "[emergency compaction: 56 messages discarded, keeping the 10 most recent.]"
+                        .into(),
                 thinking: None,
                 tools: vec![],
                 attachments: vec![],
@@ -2675,7 +2934,10 @@ mod live_tool_result_tests {
             .iter()
             .map(|cell| cell.symbol())
             .collect();
-        assert!(screen.contains("[diff]"), "live result has no affordance: {screen}");
+        assert!(
+            screen.contains("[diff]"),
+            "live result has no affordance: {screen}"
+        );
         assert!(app.clickable_regions.iter().any(|region| matches!(
             region.action,
             ClickAction::OpenToolModal(ref tool) if tool.id == "edit-live"
@@ -2720,23 +2982,28 @@ mod tool_pulse_tests {
         assert!(animation::TOOL_SPINNER.contains(&g2));
         assert!(animation::TOOL_SPINNER.contains(&g3));
         // Adjacent 150ms steps must advance by exactly one frame.
-        let idx = |g: &str| animation::TOOL_SPINNER.iter().position(|s| *s == g).unwrap();
+        let idx = |g: &str| {
+            animation::TOOL_SPINNER
+                .iter()
+                .position(|s| *s == g)
+                .unwrap()
+        };
         let a = idx(g0);
         let b = idx(g1);
-        assert_eq!((b + animation::TOOL_SPINNER.len() - a)
-            % animation::TOOL_SPINNER.len(),
+        assert_eq!(
+            (b + animation::TOOL_SPINNER.len() - a) % animation::TOOL_SPINNER.len(),
             1,
             "first step should advance by one frame: {g0:?} -> {g1:?}",
         );
         let c = idx(g2);
-        assert_eq!((c + animation::TOOL_SPINNER.len() - b)
-            % animation::TOOL_SPINNER.len(),
+        assert_eq!(
+            (c + animation::TOOL_SPINNER.len() - b) % animation::TOOL_SPINNER.len(),
             1,
             "second step should advance by one frame: {g1:?} -> {g2:?}",
         );
         let d = idx(g3);
-        assert_eq!((d + animation::TOOL_SPINNER.len() - c)
-            % animation::TOOL_SPINNER.len(),
+        assert_eq!(
+            (d + animation::TOOL_SPINNER.len() - c) % animation::TOOL_SPINNER.len(),
             1,
             "third step should advance by one frame: {g2:?} -> {g3:?}",
         );
@@ -2762,10 +3029,7 @@ mod tool_pulse_tests {
         let c_s1 = tool_status_display(&app, &theme, "tool", &status, at_s1).1;
         // The peak color is lerped 75% toward the background, the
         // trough color stays at full warning. The two must differ.
-        assert_ne!(
-            c_s0, c_s1,
-            "pulse must move the color between s=0 and s=1"
-        );
+        assert_ne!(c_s0, c_s1, "pulse must move the color between s=0 and s=1");
     }
 }
 

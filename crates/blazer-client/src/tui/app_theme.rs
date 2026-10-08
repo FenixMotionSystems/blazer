@@ -1,3 +1,4 @@
+use super::list_filter::{edit_filter, FilterEdit};
 use super::*;
 
 /// Read the configured theme name from the client config (`[ui] theme`),
@@ -131,10 +132,8 @@ impl App {
         let Some(AppModal::ThemePicker(modal)) = self.modal.as_mut() else {
             return false;
         };
-        if let Some(ch) = push {
-            modal.filter.push(ch);
-        } else if backspace {
-            modal.filter.pop();
+        if let Some(edit) = FilterEdit::from_keys(push, backspace) {
+            edit_filter(&mut modal.filter, edit);
         }
         // Case-insensitive substring match over the theme names (10 items —
         // regex overkill here, unlike the model picker's hundreds).
@@ -261,7 +260,10 @@ mod theme_picker_tests {
         app.move_theme_picker_selection(1);
         assert_eq!(app.active_theme_name, "beta-light");
         assert!(app.cancel_theme_picker());
-        assert_eq!(app.active_theme_name, "alpha-dark", "Esc restores the original");
+        assert_eq!(
+            app.active_theme_name, "alpha-dark",
+            "Esc restores the original"
+        );
         assert!(app.modal.is_none(), "Esc closes the modal");
     }
 
@@ -276,7 +278,10 @@ mod theme_picker_tests {
             panic!("picker still open");
         };
         assert_eq!(m.filtered_indices, vec![2], "only gamma-dark matches");
-        assert_eq!(app.active_theme_name, "gamma-dark", "preview follows the filter");
+        assert_eq!(
+            app.active_theme_name, "gamma-dark",
+            "preview follows the filter"
+        );
         // Backspacing the whole filter restores the full list.
         for _ in 0..5 {
             assert!(app.update_theme_picker_filter(None, true));

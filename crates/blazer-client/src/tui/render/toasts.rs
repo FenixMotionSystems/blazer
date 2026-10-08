@@ -131,7 +131,18 @@ pub fn render_toasts(f: &mut Frame, app: &App, theme: &Theme) {
             // ones above them expire.
             break;
         }
-        render_one(f, Rect { x, y, width, height }, toast, theme, now);
+        render_one(
+            f,
+            Rect {
+                x,
+                y,
+                width,
+                height,
+            },
+            toast,
+            theme,
+            now,
+        );
         y += height + GAP;
     }
 }
@@ -225,7 +236,9 @@ fn render_one(f: &mut Frame, area: Rect, toast: &Toast, theme: &Theme, now: Inst
             Span::styled("━".repeat(filled), Style::default().fg(color)),
             Span::styled(
                 "━".repeat(track.saturating_sub(filled)),
-                Style::default().fg(theme.fg_dim).add_modifier(Modifier::DIM),
+                Style::default()
+                    .fg(theme.fg_dim)
+                    .add_modifier(Modifier::DIM),
             ),
         ])),
         bar_row,
@@ -266,8 +279,11 @@ mod render_tests {
     #[test]
     fn a_toast_draws_its_title_and_body() {
         let screen = screen_with(80, 24, |app| {
-            app.toasts
-                .push(ToastKind::Warning, "Sesiones", "No puedes borrar la abierta");
+            app.toasts.push(
+                ToastKind::Warning,
+                "Sesiones",
+                "No puedes borrar la abierta",
+            );
         });
 
         assert!(screen.contains("Sesiones"), "title missing");

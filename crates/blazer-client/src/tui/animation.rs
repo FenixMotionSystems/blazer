@@ -633,7 +633,8 @@ mod tests {
         );
         assert_eq!(anim.started, original.started, "started is preserved");
         assert_eq!(
-            anim.to, original.to - 12.0,
+            anim.to,
+            original.to - 12.0,
             "the new delta still moves `to`"
         );
     }

@@ -22,7 +22,9 @@ pub enum Cli {
     Version,
     Help,
     /// Look for a newer release; install it unless `check_only`.
-    Update { check_only: bool },
+    Update {
+        check_only: bool,
+    },
     /// Report on the installation so a bug report can carry facts.
     Doctor,
 }
@@ -251,17 +253,23 @@ pub fn help_text() -> String {
         "  blazer                       {}",
         paint.dim("abre la interfaz")
     );
-    let _ = writeln!(
-        out,
-        "  blazer <comando> [opciones]\n"
-    );
+    let _ = writeln!(out, "  blazer <comando> [opciones]\n");
 
     let _ = writeln!(out, "{}", paint.bold("COMANDOS"));
     for (name, description) in [
-        ("version", "La versión instalada, el commit y la plataforma."),
+        (
+            "version",
+            "La versión instalada, el commit y la plataforma.",
+        ),
         ("help", "Esto."),
-        ("update", "Busca una versión nueva y la instala. --check solo mira."),
-        ("doctor", "Revisa instalación, configuración y credenciales."),
+        (
+            "update",
+            "Busca una versión nueva y la instala. --check solo mira.",
+        ),
+        (
+            "doctor",
+            "Revisa instalación, configuración y credenciales.",
+        ),
     ] {
         let _ = writeln!(out, "  {:<12} {}", paint.brand(name), description);
     }
@@ -326,10 +334,7 @@ mod tests {
         assert_eq!(parse(&["version"]), Ok(Cli::Version));
         assert_eq!(parse(&["help"]), Ok(Cli::Help));
         assert_eq!(parse(&["doctor"]), Ok(Cli::Doctor));
-        assert_eq!(
-            parse(&["update"]),
-            Ok(Cli::Update { check_only: false })
-        );
+        assert_eq!(parse(&["update"]), Ok(Cli::Update { check_only: false }));
         assert_eq!(
             parse(&["upgrade"]),
             Ok(Cli::Update { check_only: false }),
@@ -339,7 +344,10 @@ mod tests {
 
     #[test]
     fn update_can_be_asked_to_only_look() {
-        assert_eq!(parse(&["update", "--check"]), Ok(Cli::Update { check_only: true }));
+        assert_eq!(
+            parse(&["update", "--check"]),
+            Ok(Cli::Update { check_only: true })
+        );
     }
 
     #[test]
@@ -396,7 +404,11 @@ mod tests {
 
     #[test]
     fn the_version_line_is_machine_readable() {
-        let first = version_text().lines().next().unwrap_or_default().to_string();
+        let first = version_text()
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_string();
         assert_eq!(first, format!("blazer {}", version_number()));
     }
 
