@@ -121,7 +121,10 @@ fn default_video_tiers() -> Vec<GenerationTierConfig> {
 
 impl Default for GenerationTiersConfig {
     fn default() -> Self {
-        Self { image: default_image_tiers(), video: default_video_tiers() }
+        Self {
+            image: default_image_tiers(),
+            video: default_video_tiers(),
+        }
     }
 }
 
@@ -129,9 +132,17 @@ impl GenerationTiersConfig {
     /// `~/.blazer/generation.json`: the TUI's own tiers (the server keeps its
     /// own; they are never synced).
     pub fn home_path() -> Option<std::path::PathBuf> {
+        // An explicit file wins (tests, and anyone who keeps it elsewhere).
+        if let Some(path) = std::env::var_os("BLAZER_GENERATION_FILE").filter(|p| !p.is_empty()) {
+            return Some(std::path::PathBuf::from(path));
+        }
         std::env::var_os("HOME")
             .filter(|home| !home.is_empty())
-            .map(|home| std::path::PathBuf::from(home).join(".blazer").join("generation.json"))
+            .map(|home| {
+                std::path::PathBuf::from(home)
+                    .join(".blazer")
+                    .join("generation.json")
+            })
     }
 
     /// The tiers in `path`, or the defaults when there is no file or it does
@@ -140,12 +151,16 @@ impl GenerationTiersConfig {
         std::fs::read_to_string(path)
             .ok()
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
-            .and_then(|value| serde_json::from_value(value.get("tiers").cloned().unwrap_or(value)).ok())
+            .and_then(|value| {
+                serde_json::from_value(value.get("tiers").cloned().unwrap_or(value)).ok()
+            })
             .unwrap_or_default()
     }
 
     pub fn load() -> Self {
-        Self::home_path().map(|p| Self::load_from(&p)).unwrap_or_default()
+        Self::home_path()
+            .map(|p| Self::load_from(&p))
+            .unwrap_or_default()
     }
 
     pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
@@ -174,13 +189,21 @@ impl GenerationTiersConfig {
         }
     }
 
-    pub fn find_tier(&self, kind: GenerationKind, id: GenerationTierId) -> Option<&GenerationTierConfig> {
+    pub fn find_tier(
+        &self,
+        kind: GenerationKind,
+        id: GenerationTierId,
+    ) -> Option<&GenerationTierConfig> {
         self.tiers_for_kind(kind).iter().find(|t| t.id == id)
     }
 
     /// A tier by its id ("cost"), its nickname ("Ember", or whatever the
     /// person renamed it to) or its default nickname.
-    pub fn find_by_nick_or_id(&self, kind: GenerationKind, query: &str) -> Option<&GenerationTierConfig> {
+    pub fn find_by_nick_or_id(
+        &self,
+        kind: GenerationKind,
+        query: &str,
+    ) -> Option<&GenerationTierConfig> {
         let q = query.trim();
         self.tiers_for_kind(kind).iter().find(|t| {
             t.id.id_str().eq_ignore_ascii_case(q)

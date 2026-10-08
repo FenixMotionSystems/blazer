@@ -56,7 +56,12 @@ fn read_schema(options: &mut TierOptions, kind: GenerationKind, schema: &Extract
         if field.enum_values.is_empty() {
             merge(&mut options.durations, &["any (seconds)".to_string()]);
         } else {
-            let numeric: Vec<String> = field.enum_values.iter().filter(|d| *d != "auto").cloned().collect();
+            let numeric: Vec<String> = field
+                .enum_values
+                .iter()
+                .filter(|d| *d != "auto")
+                .cloned()
+                .collect();
             merge(&mut options.durations, &numeric);
         }
     }
@@ -74,9 +79,117 @@ fn read_schema(options: &mut TierOptions, kind: GenerationKind, schema: &Extract
     }
 }
 
-pub fn tier_options(tier: &GenerationTierConfig, kind: GenerationKind) -> TierOptions {
+/// One switch particular to a model, as its schema declares it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelOption {
+    /// The field's name in fal's schema (`enable_thinking`).
+    pub name: String,
+    /// The name as a person reads it («Enable thinking»).
+    pub label: String,
+    pub description: Option<String>,
+    /// Yes/no, instead of a list of named choices.
+    pub boolean: bool,
+    /// The named choices (empty for a yes/no).
+    pub choices: Vec<String>,
+    /// What the model does when the switch is left alone.
+    pub default: Option<String>,
+}
+
+/// Fields the tool owns (they have their own arguments and rows on the card) or
+/// that a person should not flip from a card: files, safety, plumbing.
+const NOT_SWITCHES: &[&str] = &[
+    "prompt",
+    "duration",
+    "resolution",
+    "aspect_ratio",
+    "image_size",
+    "quality",
+    "num_images",
+    "num_videos",
+    "seed",
+    "negative_prompt",
+    "output_format",
+    "background",
+    "enable_safety_checker",
+    "safety_tolerance",
+    "sync_mode",
+    "webhook_url",
+];
+
+fn humanize(name: &str) -> String {
+    // «enable_thinking» reads «Thinking»: the card says on or off beside it.
+    let name = name
+        .strip_prefix("enable_")
+        .or_else(|| name.strip_prefix("generate_"))
+        .unwrap_or(name);
+    let spaced = name.replace('_', " ");
+    let mut chars = spaced.chars();
+    match chars.next() {
+        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        None => String::new(),
+    }
+}
+
+/// The yes/no and pick-one switches `model` offers beyond what the card already
+/// has (audio, thinking, prompt expansion…), read from the bundled schema of
+/// its endpoint. Empty when nothing is known about the model.
+pub fn model_extra_options(model: &str, kind: GenerationKind) -> Vec<ModelOption> {
     let catalog = GenerationCatalog::baked();
-    let model = tier.model.trim();
+    let model = model.trim();
+    let bare = model.strip_prefix("fal:").unwrap_or(model);
+    let endpoints: Vec<String> = match catalog.find(bare).filter(|f| f.kind == kind) {
+        Some(family) => family.endpoints.values().cloned().collect(),
+        None if bare.contains('/') => vec![bare.to_string()],
+        None => Vec::new(),
+    };
+    let mut out: Vec<ModelOption> = Vec::new();
+    for endpoint in endpoints {
+        let Some(schema) = bundled_parsed(&endpoint) else {
+            continue;
+        };
+        for (name, info) in &schema.properties {
+            let lower = name.to_ascii_lowercase();
+            if NOT_SWITCHES.contains(&lower.as_str())
+                || lower.ends_with("_url")
+                || lower.ends_with("_urls")
+                || out.iter().any(|o| o.name == *name)
+            {
+                continue;
+            }
+            let boolean = info.type_name.as_deref() == Some("boolean");
+            if !boolean && info.enum_values.is_empty() {
+                continue;
+            }
+            let default = info.default_value.as_ref().map(|v| match v {
+                serde_json::Value::String(text) => text.clone(),
+                other => other.to_string(),
+            });
+            out.push(ModelOption {
+                name: name.clone(),
+                label: humanize(name),
+                description: info.description.clone(),
+                boolean,
+                choices: if boolean {
+                    Vec::new()
+                } else {
+                    info.enum_values.clone()
+                },
+                default,
+            });
+        }
+    }
+    out
+}
+
+pub fn tier_options(tier: &GenerationTierConfig, kind: GenerationKind) -> TierOptions {
+    model_options(&tier.model, kind, tier.provider.as_str())
+}
+
+/// What `model` accepts, by name: a family ("muse"), a fal endpoint id or an
+/// `openrouter:` id. `provider_hint` names the provider when nothing else does.
+pub fn model_options(model: &str, kind: GenerationKind, provider_hint: &str) -> TierOptions {
+    let catalog = GenerationCatalog::baked();
+    let model = model.trim();
     if let Some(family) = catalog.find(model).filter(|f| f.kind == kind) {
         let mut options = TierOptions {
             display_name: family.display_name.clone(),
@@ -104,9 +217,16 @@ pub fn tier_options(tier: &GenerationTierConfig, kind: GenerationKind) -> TierOp
         return options;
     }
     TierOptions {
-        display_name: model.strip_prefix("openrouter:").unwrap_or(model).to_string(),
-        provider: if model.starts_with("openrouter:") { "openrouter" } else { tier.provider.as_str() }
+        display_name: model
+            .strip_prefix("openrouter:")
+            .unwrap_or(model)
             .to_string(),
+        provider: if model.starts_with("openrouter:") {
+            "openrouter"
+        } else {
+            provider_hint
+        }
+        .to_string(),
         ..Default::default()
     }
 }
@@ -129,7 +249,13 @@ fn tier_line(tier: &GenerationTierConfig, kind: GenerationKind) -> String {
         return parts.join(" · ");
     }
     if !o.operations.is_empty() {
-        parts.push(o.operations.iter().map(|op| op_name(*op)).collect::<Vec<_>>().join(", "));
+        parts.push(
+            o.operations
+                .iter()
+                .map(|op| op_name(*op))
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
     }
     if o.efforts.is_empty() {
         parts.push(format!("no {effort_name} setting"));
@@ -157,7 +283,10 @@ pub fn describe_tiers_for_prompt(tiers: &GenerationTiersConfig) -> String {
 Each call costs money and the person approves it first, so pick the cheapest tier that does the job unless they ask otherwise. \
 `model` takes a tier name below (bolt is used when you leave it out), a named model, a fal endpoint id or `openrouter:<model>`. \
 Set the effort per call (`quality` for images, `resolution` for video) only within what the tier's model accepts; \
-leave it out to use the tier's default. If the person changes a tier during this conversation, a note tells you.\n",
+leave it out to use the tier's default. If the person changes a tier during this conversation, a note tells you.\n\
+To change a picture pass its file path as `image`; to borrow style, subject or layout pass paths or https URLs as `references` \
+(video: `reference_images`). A picture attached to a message is listed with its path at the end of that message; one the person \
+names (\"the screenshot called …\") you find with glob. Look at it first so your prompt matches what it shows.\n",
     );
     out.push_str("Image tiers:\n");
     for tier in &tiers.image {
@@ -174,7 +303,10 @@ leave it out to use the tier's default. If the person changes a tier during this
 
 /// The note for a mid-session change, or `None` if nothing the agent uses
 /// changed.
-pub fn describe_tier_changes(before: &GenerationTiersConfig, after: &GenerationTiersConfig) -> Option<String> {
+pub fn describe_tier_changes(
+    before: &GenerationTiersConfig,
+    after: &GenerationTiersConfig,
+) -> Option<String> {
     let mut lines = Vec::new();
     for (kind, label, old, new) in [
         (GenerationKind::Image, "Image", &before.image, &after.image),
@@ -202,9 +334,17 @@ pub fn describe_tier_changes(before: &GenerationTiersConfig, after: &GenerationT
                     if prev.nickname != tier.nickname {
                         what.push(format!("renamed {} → {}", prev.nickname, tier.nickname));
                     }
-                    lines.push(format!("{label} tier {} changed: {}. Now: {}", tier.nickname, what.join("; "), tier_line(tier, kind).trim_start_matches("- ")));
+                    lines.push(format!(
+                        "{label} tier {} changed: {}. Now: {}",
+                        tier.nickname,
+                        what.join("; "),
+                        tier_line(tier, kind).trim_start_matches("- ")
+                    ));
                 }
-                None => lines.push(format!("{label} tier added: {}", tier_line(tier, kind).trim_start_matches("- "))),
+                None => lines.push(format!(
+                    "{label} tier added: {}",
+                    tier_line(tier, kind).trim_start_matches("- ")
+                )),
             }
         }
     }
@@ -221,15 +361,66 @@ pub fn describe_tier_changes(before: &GenerationTiersConfig, after: &GenerationT
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wans_own_switches_are_listed_and_the_ones_the_card_owns_are_not() {
+        let options = model_extra_options("wan", GenerationKind::Video);
+        let names: Vec<&str> = options.iter().map(|o| o.name.as_str()).collect();
+        assert!(names.contains(&"enable_thinking"), "{names:?}");
+        assert!(
+            names.contains(&"enable_prompt_expansion") && names.contains(&"audio"),
+            "{names:?}"
+        );
+        for owned in [
+            "prompt",
+            "resolution",
+            "aspect_ratio",
+            "duration",
+            "seed",
+            "enable_safety_checker",
+        ] {
+            assert!(
+                !names.contains(&owned),
+                "{owned} has its own place: {names:?}"
+            );
+        }
+        let thinking = options
+            .iter()
+            .find(|o| o.name == "enable_thinking")
+            .unwrap();
+        assert!(thinking.boolean && thinking.choices.is_empty());
+        assert_eq!(thinking.default.as_deref(), Some("false"));
+        assert_eq!(thinking.label, "Thinking");
+        assert_eq!(
+            names.iter().filter(|n| **n == "enable_thinking").count(),
+            1,
+            "text and reference share it: listed once"
+        );
+    }
+
+    #[test]
+    fn a_model_nothing_is_known_about_has_no_switches() {
+        assert!(model_extra_options("openrouter:some/model", GenerationKind::Video).is_empty());
+        assert!(model_extra_options("not-a-model", GenerationKind::Image).is_empty());
+    }
     use crate::generation::tiers::GenerationTierId;
 
     #[test]
     fn the_prompt_lists_each_tier_with_what_its_model_takes() {
         let text = describe_tiers_for_prompt(&GenerationTiersConfig::default());
-        assert!(text.contains("- ember (cost) → Muse Image [fal] · create, edit · no quality setting"), "{text}");
-        assert!(text.contains("quality auto|low|medium|high|xhigh|max (default medium)"), "{text}");
+        assert!(
+            text.contains("- ember (cost) → Muse Image [fal] · create, edit · no quality setting"),
+            "{text}"
+        );
+        assert!(
+            text.contains("quality auto|low|medium|high|xhigh|max (default medium)"),
+            "{text}"
+        );
         assert!(text.contains("- ember (cost) → Wan 3.0 [fal]"), "{text}");
-        assert!(text.contains("resolution 480p|720p|1080p (default 720p)"), "{text}");
+        assert!(
+            text.contains("resolution 480p|720p|1080p (default 720p)"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -239,7 +430,10 @@ mod tests {
         after.image[0].model = "flare".into();
         after.image[0].default_effort = Some("low".into());
         let note = describe_tier_changes(&before, &after).unwrap();
-        assert!(note.contains("model Muse Image → GPT Image 2.5 Flare"), "{note}");
+        assert!(
+            note.contains("model Muse Image → GPT Image 2.5 Flare"),
+            "{note}"
+        );
         assert!(note.contains("default effort none → low"), "{note}");
         assert!(describe_tier_changes(&before, &before).is_none());
     }
@@ -270,5 +464,15 @@ mod tests {
         assert_eq!(tiers.image.len(), 1);
         assert_eq!(tiers.image[0].model, "flare");
         assert_eq!(tiers.video, GenerationTiersConfig::default().video);
+    }
+
+    #[test]
+    fn the_guide_says_how_to_hand_a_picture_to_the_tool() {
+        let text = describe_tiers_for_prompt(&GenerationTiersConfig::default());
+        assert!(
+            text.contains("`references`") && text.contains("`image`"),
+            "{text}"
+        );
+        assert!(text.contains("listed with its path"), "{text}");
     }
 }

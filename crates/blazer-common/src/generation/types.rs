@@ -63,10 +63,9 @@ impl GenerationOperation {
     pub fn kind(&self) -> GenerationKind {
         match self {
             Self::CreateImage | Self::EditImage => GenerationKind::Image,
-            Self::TextToVideo
-            | Self::ImageToVideo
-            | Self::ReferenceToVideo
-            | Self::EditVideo => GenerationKind::Video,
+            Self::TextToVideo | Self::ImageToVideo | Self::ReferenceToVideo | Self::EditVideo => {
+                GenerationKind::Video
+            }
         }
     }
 

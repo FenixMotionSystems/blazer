@@ -3,7 +3,10 @@ pub mod catalog;
 pub mod client;
 pub mod describe;
 pub mod fal_input;
+pub mod keys;
 pub mod openrouter_input;
+pub mod pricing;
+pub mod proposal;
 pub mod request;
 pub mod schema;
 pub mod tiers;
@@ -33,11 +36,23 @@ mod tests {
 
     #[test]
     fn test_generation_operations_and_kinds() {
-        assert_eq!(GenerationOperation::CreateImage.kind(), GenerationKind::Image);
+        assert_eq!(
+            GenerationOperation::CreateImage.kind(),
+            GenerationKind::Image
+        );
         assert_eq!(GenerationOperation::EditImage.kind(), GenerationKind::Image);
-        assert_eq!(GenerationOperation::TextToVideo.kind(), GenerationKind::Video);
-        assert_eq!(GenerationOperation::ImageToVideo.kind(), GenerationKind::Video);
-        assert_eq!(GenerationOperation::ReferenceToVideo.kind(), GenerationKind::Video);
+        assert_eq!(
+            GenerationOperation::TextToVideo.kind(),
+            GenerationKind::Video
+        );
+        assert_eq!(
+            GenerationOperation::ImageToVideo.kind(),
+            GenerationKind::Video
+        );
+        assert_eq!(
+            GenerationOperation::ReferenceToVideo.kind(),
+            GenerationKind::Video
+        );
         assert_eq!(GenerationOperation::EditVideo.kind(), GenerationKind::Video);
 
         assert_eq!(GenerationOperation::CreateImage.id_str(), "t2i");
@@ -47,8 +62,14 @@ mod tests {
         assert_eq!(GenerationOperation::ReferenceToVideo.id_str(), "ref");
         assert_eq!(GenerationOperation::EditVideo.id_str(), "v2v");
 
-        assert_eq!(GenerationOperation::all_for_kind(GenerationKind::Image).len(), 2);
-        assert_eq!(GenerationOperation::all_for_kind(GenerationKind::Video).len(), 4);
+        assert_eq!(
+            GenerationOperation::all_for_kind(GenerationKind::Image).len(),
+            2
+        );
+        assert_eq!(
+            GenerationOperation::all_for_kind(GenerationKind::Video).len(),
+            4
+        );
 
         // Serde aliases
         let op_deser: GenerationOperation = serde_json::from_str("\"t2i\"").unwrap();
@@ -99,7 +120,10 @@ mod tests {
         assert_eq!(GenerationOptionKey::Resolution.name(), "Resolución");
         assert_eq!(GenerationOptionKey::Format.name(), "Formato");
         assert_eq!(GenerationOptionKey::NativeAudio.name(), "Audio nativo");
-        assert_eq!(GenerationOptionKey::NegativePrompt.name(), "Prompt negativo");
+        assert_eq!(
+            GenerationOptionKey::NegativePrompt.name(),
+            "Prompt negativo"
+        );
         assert_eq!(GenerationOptionKey::Seed.name(), "Semilla");
         assert_eq!(GenerationOptionKey::Effort.name(), "Esfuerzo");
 
@@ -114,8 +138,15 @@ mod tests {
         assert_eq!(tiers.image.len(), 3);
         assert_eq!(tiers.video.len(), 3);
 
-        let names: Vec<_> = tiers.image.iter().map(|t| (t.nickname.as_str(), t.model.as_str())).collect();
-        assert_eq!(names, [("Ember", "muse"), ("Bolt", "flare"), ("Blaze", "sunburst")]);
+        let names: Vec<_> = tiers
+            .image
+            .iter()
+            .map(|t| (t.nickname.as_str(), t.model.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            [("Ember", "muse"), ("Bolt", "flare"), ("Blaze", "sunburst")]
+        );
         assert_eq!(tiers.image[1].axis, "velocidad");
         assert_eq!(tiers.image[1].display_label(), "Bolt · velocidad");
         let video: Vec<_> = tiers.video.iter().map(|t| t.model.as_str()).collect();
@@ -124,14 +155,34 @@ mod tests {
         // Every default resolves in the catalog for some operation of its kind.
         let catalog = GenerationCatalog::baked();
         for tier in tiers.image.iter().chain(&tiers.video) {
-            let family = catalog.find(&tier.model).unwrap_or_else(|| panic!("{} not in catalog", tier.model));
+            let family = catalog
+                .find(&tier.model)
+                .unwrap_or_else(|| panic!("{} not in catalog", tier.model));
             assert!(!family.endpoints.is_empty());
         }
 
         // Lookups by id, nickname, and the old nicknames old configs carry.
-        assert_eq!(tiers.find_by_nick_or_id(GenerationKind::Image, "ember").unwrap().id, GenerationTierId::Cost);
-        assert_eq!(tiers.find_by_nick_or_id(GenerationKind::Video, "Bolt").unwrap().id, GenerationTierId::Speed);
-        assert_eq!(tiers.find_by_nick_or_id(GenerationKind::Image, "quality").unwrap().nickname, "Blaze");
+        assert_eq!(
+            tiers
+                .find_by_nick_or_id(GenerationKind::Image, "ember")
+                .unwrap()
+                .id,
+            GenerationTierId::Cost
+        );
+        assert_eq!(
+            tiers
+                .find_by_nick_or_id(GenerationKind::Video, "Bolt")
+                .unwrap()
+                .id,
+            GenerationTierId::Speed
+        );
+        assert_eq!(
+            tiers
+                .find_by_nick_or_id(GenerationKind::Image, "quality")
+                .unwrap()
+                .nickname,
+            "Blaze"
+        );
         let old: GenerationTierId = serde_json::from_str("\"spark\"").unwrap();
         assert_eq!(old, GenerationTierId::Cost);
     }
@@ -139,12 +190,18 @@ mod tests {
     #[test]
     fn test_catalog_finds_families_by_name_alias_or_endpoint() {
         let catalog = GenerationCatalog::baked();
-        assert_eq!(catalog.find("h3max").unwrap().display_name, "MiniMax H3 Max");
+        assert_eq!(
+            catalog.find("h3max").unwrap().display_name,
+            "MiniMax H3 Max"
+        );
         assert_eq!(catalog.find("h3").unwrap().display_name, "MiniMax H3");
         assert_eq!(catalog.find("wan").unwrap().display_name, "Wan 3.0");
         assert_eq!(catalog.find("Seedance 2.0").unwrap().id, "seedance");
         assert_eq!(catalog.find("meta/muse-image/edit").unwrap().id, "muse");
-        assert_eq!(catalog.find("omni").unwrap().display_name, "Gemini Omni Flash");
+        assert_eq!(
+            catalog.find("omni").unwrap().display_name,
+            "Gemini Omni Flash"
+        );
     }
 
     #[test]
@@ -166,7 +223,10 @@ mod tests {
         if kling_path.exists() {
             let content = std::fs::read_to_string(&kling_path).unwrap();
             let parsed = FalSchemaReader::parse_schema_str(&content).unwrap();
-            assert_eq!(parsed.endpoint_id.as_deref(), Some("fal-ai/kling-video/v1.5/pro/image-to-video"));
+            assert_eq!(
+                parsed.endpoint_id.as_deref(),
+                Some("fal-ai/kling-video/v1.5/pro/image-to-video")
+            );
             assert!(parsed.durations.contains(&"5".to_string()));
             assert!(parsed.durations.contains(&"10".to_string()));
             assert!(parsed.aspect_ratios.contains(&"16:9".to_string()));
@@ -178,7 +238,10 @@ mod tests {
         if veo_path.exists() {
             let content = std::fs::read_to_string(&veo_path).unwrap();
             let parsed = FalSchemaReader::parse_schema_str(&content).unwrap();
-            assert_eq!(parsed.endpoint_id.as_deref(), Some("fal-ai/veo3.1/first-last-frame-to-video"));
+            assert_eq!(
+                parsed.endpoint_id.as_deref(),
+                Some("fal-ai/veo3.1/first-last-frame-to-video")
+            );
             assert!(parsed.durations.contains(&"4s".to_string()));
             assert!(parsed.durations.contains(&"6s".to_string()));
             assert!(parsed.durations.contains(&"8s".to_string()));
@@ -234,7 +297,9 @@ mod tests {
             }
         }"#;
 
-        reader.save_to_cache("minimax/h3-max/image-to-video", mock_schema).unwrap();
+        reader
+            .save_to_cache("minimax/h3-max/image-to-video", mock_schema)
+            .unwrap();
         assert!(cache_file.exists());
 
         // Now offline reader reads from cache
@@ -243,8 +308,13 @@ mod tests {
             .build()
             .unwrap();
 
-        let extracted = rt.block_on(reader.get_schema("minimax/h3-max/image-to-video")).unwrap();
-        assert_eq!(extracted.endpoint_id.as_deref(), Some("minimax/h3-max/image-to-video"));
+        let extracted = rt
+            .block_on(reader.get_schema("minimax/h3-max/image-to-video"))
+            .unwrap();
+        assert_eq!(
+            extracted.endpoint_id.as_deref(),
+            Some("minimax/h3-max/image-to-video")
+        );
         assert_eq!(extracted.resolutions, vec!["480P", "768P", "1080P"]);
         assert_eq!(extracted.durations, vec!["5", "10"]);
     }
@@ -253,8 +323,17 @@ mod tests {
     fn test_cost_estimate_only_when_the_price_is_known() {
         // No invented prices: unknown stays unknown, and the card says so.
         assert_eq!(estimate_cost(None, 1, None), None);
-        assert_eq!(estimate_cost(Some(&PriceHint::PerImage(0.04)), 2, None), Some(0.08));
-        assert_eq!(estimate_cost(Some(&PriceHint::PerVideoSecond(0.1)), 1, Some(5)), Some(0.5));
-        assert_eq!(estimate_cost(Some(&PriceHint::PerVideoSecond(0.1)), 1, None), None);
+        assert_eq!(
+            estimate_cost(Some(&PriceHint::PerImage(0.04)), 2, None),
+            Some(0.08)
+        );
+        assert_eq!(
+            estimate_cost(Some(&PriceHint::PerVideoSecond(0.1)), 1, Some(5)),
+            Some(0.5)
+        );
+        assert_eq!(
+            estimate_cost(Some(&PriceHint::PerVideoSecond(0.1)), 1, None),
+            None
+        );
     }
 }

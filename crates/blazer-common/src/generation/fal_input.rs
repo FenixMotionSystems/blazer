@@ -75,7 +75,11 @@ fn seconds_of(label: &str) -> Option<u32> {
 
 /// The endpoint's value closest to `wanted`, by `measure`. Ties go to the
 /// larger value: a little more video or resolution than asked beats less.
-pub(super) fn nearest<'a>(options: &'a [String], wanted: u32, measure: impl Fn(&str) -> Option<u32>) -> Option<&'a String> {
+pub(super) fn nearest<'a>(
+    options: &'a [String],
+    wanted: u32,
+    measure: impl Fn(&str) -> Option<u32>,
+) -> Option<&'a String> {
     options
         .iter()
         .filter_map(|option| measure(option).map(|value| (option, value)))
@@ -117,7 +121,10 @@ impl Builder<'_> {
             self.body.insert(field.into(), json!(wanted));
             return;
         }
-        match options.iter().find(|o| o.eq_ignore_ascii_case(wanted.trim())) {
+        match options
+            .iter()
+            .find(|o| o.eq_ignore_ascii_case(wanted.trim()))
+        {
             Some(exact) => {
                 self.body.insert(field.into(), json!(exact));
             }
@@ -133,9 +140,11 @@ impl Builder<'_> {
             return;
         }
         let Some(field) = self.first_field(slot_fields(slot)) else {
-            self.notes
-                .dropped
-                .push(format!("{} ({}): este modelo no lo usa", slot.name(), urls.len()));
+            self.notes.dropped.push(format!(
+                "{} ({}): este modelo no lo usa",
+                slot.name(),
+                urls.len()
+            ));
             return;
         };
         if self.type_of(field) == Some("array") {
@@ -160,7 +169,9 @@ impl Builder<'_> {
 
     fn add_duration(&mut self, secs: u32) {
         if !self.has("duration") {
-            self.notes.dropped.push(format!("duración {secs} s: este modelo no la fija"));
+            self.notes
+                .dropped
+                .push(format!("duración {secs} s: este modelo no la fija"));
             return;
         }
         let options = self.enum_of("duration").to_vec();
@@ -176,9 +187,9 @@ impl Builder<'_> {
         match nearest(&options, secs, seconds_of) {
             Some(choice) => {
                 if seconds_of(choice) != Some(secs) {
-                    self.notes
-                        .adjusted
-                        .push(format!("duración {secs} s → {choice} (la más cercana que admite)"));
+                    self.notes.adjusted.push(format!(
+                        "duración {secs} s → {choice} (la más cercana que admite)"
+                    ));
                 }
                 self.body.insert("duration".into(), json!(choice));
             }
@@ -188,11 +199,16 @@ impl Builder<'_> {
 
     fn add_resolution(&mut self, wanted: &str) {
         if !self.has("resolution") {
-            self.notes.dropped.push(format!("resolución {wanted}: este modelo no la fija"));
+            self.notes
+                .dropped
+                .push(format!("resolución {wanted}: este modelo no la fija"));
             return;
         }
         let options = self.enum_of("resolution").to_vec();
-        if let Some(exact) = options.iter().find(|o| o.eq_ignore_ascii_case(wanted.trim())) {
+        if let Some(exact) = options
+            .iter()
+            .find(|o| o.eq_ignore_ascii_case(wanted.trim()))
+        {
             self.body.insert("resolution".into(), json!(exact));
             return;
         }
@@ -202,9 +218,9 @@ impl Builder<'_> {
         }
         match resolution_height(wanted).and_then(|h| nearest(&options, h, resolution_height)) {
             Some(choice) => {
-                self.notes
-                    .adjusted
-                    .push(format!("resolución {wanted} → {choice} (la más cercana que admite)"));
+                self.notes.adjusted.push(format!(
+                    "resolución {wanted} → {choice} (la más cercana que admite)"
+                ));
                 self.body.insert("resolution".into(), json!(choice));
             }
             None => self.notes.dropped.push(format!(
@@ -225,7 +241,9 @@ impl Builder<'_> {
                 _ => self.notes.dropped.push(format!("proporción {ratio}")),
             }
         } else {
-            self.notes.dropped.push(format!("proporción {ratio}: este modelo no la fija"));
+            self.notes
+                .dropped
+                .push(format!("proporción {ratio}: este modelo no la fija"));
         }
     }
 
@@ -234,7 +252,10 @@ impl Builder<'_> {
             Some(field) => {
                 self.body.insert(field.into(), value);
             }
-            None => self.notes.dropped.push(format!("{what}: este modelo no lo usa")),
+            None => self
+                .notes
+                .dropped
+                .push(format!("{what}: este modelo no lo usa")),
         }
     }
 }
@@ -243,7 +264,11 @@ pub fn build_fal_input(
     schema: &ExtractedFalSchema,
     request: &GenerationRequest,
 ) -> Result<FalInput, String> {
-    let mut b = Builder { schema, body: Map::new(), notes: TranslationNotes::default() };
+    let mut b = Builder {
+        schema,
+        body: Map::new(),
+        notes: TranslationNotes::default(),
+    };
 
     if b.has("prompt") {
         b.body.insert("prompt".into(), json!(request.prompt));
@@ -270,7 +295,9 @@ pub fn build_fal_input(
         if b.has("quality") {
             b.set_from_list("quality", quality, "calidad");
         } else {
-            b.notes.dropped.push(format!("calidad {quality}: este modelo no la fija"));
+            b.notes
+                .dropped
+                .push(format!("calidad {quality}: este modelo no la fija"));
         }
     }
     if let Some(audio) = o.audio {
@@ -294,7 +321,32 @@ pub fn build_fal_input(
         if b.has("background") {
             b.set_from_list("background", background, "fondo");
         } else {
-            b.notes.dropped.push(format!("fondo {background}: este modelo no lo fija"));
+            b.notes
+                .dropped
+                .push(format!("fondo {background}: este modelo no lo fija"));
+        }
+    }
+
+    // The model's own switches (the approval card sets them). Only fields the
+    // schema has; a choice outside an enum is dropped with a note, not sent.
+    for (name, value) in &o.model_options {
+        match schema.properties.get(name) {
+            None => b
+                .notes
+                .dropped
+                .push(format!("opción {name}: este modelo no la usa")),
+            Some(info) if !info.enum_values.is_empty() => match value.as_str() {
+                Some(choice) if info.enum_values.iter().any(|v| v == choice) => {
+                    b.body.insert(name.clone(), value.clone());
+                }
+                _ => b.notes.dropped.push(format!(
+                    "opción {name} = {value} (este modelo acepta: {})",
+                    info.enum_values.join(", ")
+                )),
+            },
+            Some(_) => {
+                b.body.insert(name.clone(), value.clone());
+            }
         }
     }
 
@@ -315,7 +367,10 @@ pub fn build_fal_input(
         return Err(format!("falta para este modelo: {}", missing.join(", ")));
     }
 
-    Ok(FalInput { body: Value::Object(b.body), notes: b.notes })
+    Ok(FalInput {
+        body: Value::Object(b.body),
+        notes: b.notes,
+    })
 }
 
 #[cfg(test)]
@@ -352,13 +407,49 @@ mod tests {
     }
 
     #[test]
+    fn a_models_own_switches_reach_the_request_only_where_the_model_has_them() {
+        let mut model_options = BTreeMap::new();
+        model_options.insert("enable_thinking".to_string(), json!(true));
+        model_options.insert("enable_prompt_expansion".to_string(), json!(false));
+        model_options.insert("does_not_exist".to_string(), json!(true));
+        model_options.insert("resolution".to_string(), json!("8k"));
+        let input = build_fal_input(
+            &schema("alibaba/wan-3.0/text-to-video"),
+            &request(
+                GenerationOperation::TextToVideo,
+                &[],
+                GenerationOptions {
+                    model_options,
+                    ..Default::default()
+                },
+            ),
+        )
+        .unwrap();
+        assert_eq!(input.body["enable_thinking"], true);
+        assert_eq!(input.body["enable_prompt_expansion"], false);
+        assert!(input.body.get("does_not_exist").is_none());
+        assert!(
+            input.body.get("resolution").is_none(),
+            "a value outside the model's list is not sent"
+        );
+        let notes = input.notes.dropped.join(" | ");
+        assert!(
+            notes.contains("does_not_exist") && notes.contains("8k"),
+            "{notes}"
+        );
+    }
+
+    #[test]
     fn muse_edit_takes_the_image_as_a_list() {
         let input = build_fal_input(
             &schema("meta/muse-image/edit"),
             &request(
                 GenerationOperation::EditImage,
                 &[(GenerationSlot::Src, &["https://x/a.png"])],
-                GenerationOptions { aspect_ratio: Some("16:9".into()), ..Default::default() },
+                GenerationOptions {
+                    aspect_ratio: Some("16:9".into()),
+                    ..Default::default()
+                },
             ),
         )
         .unwrap();
@@ -372,7 +463,11 @@ mod tests {
     fn an_edit_without_the_image_to_edit_says_what_is_missing() {
         let error = build_fal_input(
             &schema("meta/muse-image/edit"),
-            &request(GenerationOperation::EditImage, &[], GenerationOptions::default()),
+            &request(
+                GenerationOperation::EditImage,
+                &[],
+                GenerationOptions::default(),
+            ),
         )
         .unwrap_err();
         assert!(error.contains("Imagen a editar"), "{error}");
@@ -407,7 +502,10 @@ mod tests {
                 GenerationOperation::EditImage,
                 &[
                     (GenerationSlot::Src, &["https://x/src.png"]),
-                    (GenerationSlot::RefImg, &["https://x/r1.png", "https://x/r2.png"]),
+                    (
+                        GenerationSlot::RefImg,
+                        &["https://x/r1.png", "https://x/r2.png"],
+                    ),
                 ],
                 GenerationOptions::default(),
             ),
@@ -456,7 +554,10 @@ mod tests {
                     (GenerationSlot::Start, &["https://x/a.png"]),
                     (GenerationSlot::End, &["https://x/b.png"]),
                 ],
-                GenerationOptions { duration_secs: Some(7), ..Default::default() },
+                GenerationOptions {
+                    duration_secs: Some(7),
+                    ..Default::default()
+                },
             ),
         )
         .unwrap();
@@ -514,7 +615,10 @@ mod tests {
                     (GenerationSlot::Video, &["https://x/clip.mp4"]),
                     (GenerationSlot::RefImg, &["https://x/look.png"]),
                 ],
-                GenerationOptions { duration_secs: Some(5), ..Default::default() },
+                GenerationOptions {
+                    duration_secs: Some(5),
+                    ..Default::default()
+                },
             ),
         )
         .unwrap();
@@ -534,13 +638,25 @@ mod tests {
                     (GenerationSlot::RefVid, &["https://x/m.mp4"]),
                     (GenerationSlot::RefAud, &["https://x/s.mp3"]),
                 ],
-                GenerationOptions { aspect_ratio: Some("9:16".into()), ..Default::default() },
+                GenerationOptions {
+                    aspect_ratio: Some("9:16".into()),
+                    ..Default::default()
+                },
             ),
         )
         .unwrap();
-        assert_eq!(input.body["reference_image_urls"], json!(["https://x/a.png"]));
-        assert_eq!(input.body["reference_video_urls"], json!(["https://x/m.mp4"]));
-        assert_eq!(input.body["reference_audio_urls"], json!(["https://x/s.mp3"]));
+        assert_eq!(
+            input.body["reference_image_urls"],
+            json!(["https://x/a.png"])
+        );
+        assert_eq!(
+            input.body["reference_video_urls"],
+            json!(["https://x/m.mp4"])
+        );
+        assert_eq!(
+            input.body["reference_audio_urls"],
+            json!(["https://x/s.mp3"])
+        );
         assert_eq!(input.body["aspect_ratio"], "9:16");
     }
 
@@ -554,7 +670,10 @@ mod tests {
                     (GenerationSlot::Start, &["https://x/a.png"]),
                     (GenerationSlot::Elements, &["https://x/char.png"]),
                 ],
-                GenerationOptions { negative_prompt: Some("blur".into()), ..Default::default() },
+                GenerationOptions {
+                    negative_prompt: Some("blur".into()),
+                    ..Default::default()
+                },
             ),
         )
         .unwrap();

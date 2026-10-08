@@ -63,7 +63,12 @@ impl FalSchemaReader {
             cache_dir: cache_dir.into(),
             cache_ttl: Duration::from_secs(Self::DEFAULT_TTL_SECS),
             offline_only: false,
-            http_client: Some(reqwest::Client::builder().timeout(Duration::from_secs(15)).build().unwrap_or_default()),
+            http_client: Some(
+                reqwest::Client::builder()
+                    .timeout(Duration::from_secs(15))
+                    .build()
+                    .unwrap_or_default(),
+            ),
         }
     }
 
@@ -100,8 +105,8 @@ impl FalSchemaReader {
 
     /// Parse OpenAPI JSON string directly into ExtractedFalSchema.
     pub fn parse_schema_str(json_str: &str) -> Result<ExtractedFalSchema> {
-        let root: serde_json::Value = serde_json::from_str(json_str)
-            .context("failed to parse schema JSON")?;
+        let root: serde_json::Value =
+            serde_json::from_str(json_str).context("failed to parse schema JSON")?;
 
         let mut endpoint_id = None;
         let mut title = None;
@@ -109,12 +114,24 @@ impl FalSchemaReader {
         let mut category = None;
 
         if let Some(info) = root.get("info") {
-            title = info.get("title").and_then(|v| v.as_str()).map(|s| s.to_string());
-            description = info.get("description").and_then(|v| v.as_str()).map(|s| s.to_string());
+            title = info
+                .get("title")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            description = info
+                .get("description")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
 
             if let Some(meta) = info.get("x-fal-metadata") {
-                endpoint_id = meta.get("endpointId").and_then(|v| v.as_str()).map(|s| s.to_string());
-                category = meta.get("category").and_then(|v| v.as_str()).map(|s| s.to_string());
+                endpoint_id = meta
+                    .get("endpointId")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
+                category = meta
+                    .get("category")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.to_string());
             }
         }
 
@@ -168,13 +185,23 @@ impl FalSchemaReader {
             let required_list: Vec<String> = input_obj
                 .get("required")
                 .and_then(|r| r.as_array())
-                .map(|arr| arr.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
                 .unwrap_or_default();
 
             if let Some(props) = input_obj.get("properties").and_then(|p| p.as_object()) {
                 for (prop_name, prop_val) in props {
-                    let prop_title = prop_val.get("title").and_then(|v| v.as_str()).map(|s| s.to_string());
-                    let prop_desc = prop_val.get("description").and_then(|v| v.as_str()).map(|s| s.to_string());
+                    let prop_title = prop_val
+                        .get("title")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
+                    let prop_desc = prop_val
+                        .get("description")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string());
                     // `anyOf: [{type: integer}, {type: null}]` is how fal says
                     // "optional integer"; without this its type read as none
                     // and a duration could not tell a number from a string.
@@ -298,12 +325,10 @@ impl FalSchemaReader {
 
         if cache_file.exists() {
             let is_fresh = match fs::metadata(&cache_file).and_then(|m| m.modified()) {
-                Ok(mod_time) => {
-                    SystemTime::now()
-                        .duration_since(mod_time)
-                        .map(|elapsed| elapsed <= self.cache_ttl)
-                        .unwrap_or(false)
-                }
+                Ok(mod_time) => SystemTime::now()
+                    .duration_since(mod_time)
+                    .map(|elapsed| elapsed <= self.cache_ttl)
+                    .unwrap_or(false),
                 Err(_) => false,
             };
 
@@ -357,7 +382,11 @@ impl FalSchemaReader {
                         }
                     }
                 }
-                Err(anyhow!("failed to fetch fal schema for '{}': {}", endpoint_id, e))
+                Err(anyhow!(
+                    "failed to fetch fal schema for '{}': {}",
+                    endpoint_id,
+                    e
+                ))
             }
             Ok(resp) => {
                 if cache_file.exists() {

@@ -87,7 +87,10 @@ fn fal_family(
         display_name: display_name.into(),
         provider: GenerationProvider::Fal,
         kind,
-        endpoints: endpoints.iter().map(|(op, e)| (*op, e.to_string())).collect(),
+        endpoints: endpoints
+            .iter()
+            .map(|(op, e)| (*op, e.to_string()))
+            .collect(),
         aliases: aliases.iter().map(|a| a.to_string()).collect(),
         price: None,
     }
@@ -105,7 +108,10 @@ impl GenerationCatalog {
                     "muse",
                     "Muse Image",
                     Image,
-                    &[(CreateImage, "meta/muse-image/text-to-image"), (EditImage, "meta/muse-image/edit")],
+                    &[
+                        (CreateImage, "meta/muse-image/text-to-image"),
+                        (EditImage, "meta/muse-image/edit"),
+                    ],
                     &["muse-image"],
                 ),
                 fal_family(
@@ -135,7 +141,10 @@ impl GenerationCatalog {
                     &[
                         (TextToVideo, "bytedance/seedance-2.0/text-to-video"),
                         (ImageToVideo, "bytedance/seedance-2.0/image-to-video"),
-                        (ReferenceToVideo, "bytedance/seedance-2.0/reference-to-video"),
+                        (
+                            ReferenceToVideo,
+                            "bytedance/seedance-2.0/reference-to-video",
+                        ),
                     ],
                     &["seedance-2"],
                 ),
@@ -238,7 +247,12 @@ impl GenerationCatalog {
                     "{} no sabe «{}»; sabe: {}",
                     family.display_name,
                     op.label(),
-                    family.operations().iter().map(|o| o.label()).collect::<Vec<_>>().join(", ")
+                    family
+                        .operations()
+                        .iter()
+                        .map(|o| o.label())
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 )),
             };
         }
@@ -258,7 +272,11 @@ impl GenerationCatalog {
 }
 
 /// Rough cost of a call, when the price is known.
-pub fn estimate_cost(price: Option<&PriceHint>, images: u32, video_secs: Option<u32>) -> Option<f64> {
+pub fn estimate_cost(
+    price: Option<&PriceHint>,
+    images: u32,
+    video_secs: Option<u32>,
+) -> Option<f64> {
     match price? {
         PriceHint::PerImage(each) => Some(each * images.max(1) as f64),
         PriceHint::PerVideoSecond(each) => Some(each * video_secs? as f64),
@@ -289,8 +307,14 @@ mod tests {
     #[test]
     fn a_family_picks_the_endpoint_for_the_operation() {
         let catalog = GenerationCatalog::baked();
-        assert_eq!(catalog.resolve("muse", CreateImage).unwrap().target, "meta/muse-image/text-to-image");
-        assert_eq!(catalog.resolve("Muse", EditImage).unwrap().target, "meta/muse-image/edit");
+        assert_eq!(
+            catalog.resolve("muse", CreateImage).unwrap().target,
+            "meta/muse-image/text-to-image"
+        );
+        assert_eq!(
+            catalog.resolve("Muse", EditImage).unwrap().target,
+            "meta/muse-image/edit"
+        );
         assert_eq!(
             catalog.resolve("seedance", ImageToVideo).unwrap().target,
             "bytedance/seedance-2.0/image-to-video"
@@ -299,19 +323,27 @@ mod tests {
 
     #[test]
     fn an_operation_the_family_lacks_says_what_it_can_do() {
-        let error = GenerationCatalog::baked().resolve("veo", TextToVideo).unwrap_err();
+        let error = GenerationCatalog::baked()
+            .resolve("veo", TextToVideo)
+            .unwrap_err();
         assert!(error.contains("Imagen a vídeo"), "{error}");
-        let error = GenerationCatalog::baked().resolve("muse", TextToVideo).unwrap_err();
+        let error = GenerationCatalog::baked()
+            .resolve("muse", TextToVideo)
+            .unwrap_err();
         assert!(error.contains("imagen"), "{error}");
     }
 
     #[test]
     fn raw_ids_pass_through_to_their_provider() {
         let catalog = GenerationCatalog::baked();
-        let fal = catalog.resolve("fal-ai/some-new/model", CreateImage).unwrap();
+        let fal = catalog
+            .resolve("fal-ai/some-new/model", CreateImage)
+            .unwrap();
         assert_eq!(fal.provider, GenerationProvider::Fal);
         assert_eq!(fal.target, "fal-ai/some-new/model");
-        let or = catalog.resolve("openrouter:google/veo-3.1", ImageToVideo).unwrap();
+        let or = catalog
+            .resolve("openrouter:google/veo-3.1", ImageToVideo)
+            .unwrap();
         assert_eq!(or.provider, GenerationProvider::OpenRouter);
         assert_eq!(or.target, "google/veo-3.1");
         assert!(catalog.resolve("nonsense", CreateImage).is_err());

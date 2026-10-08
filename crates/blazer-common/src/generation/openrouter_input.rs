@@ -67,7 +67,9 @@ pub fn build_openrouter_input(
 ) -> Result<OpenRouterInput, String> {
     let kind = request.kind();
     if request.operation == GenerationOperation::EditVideo {
-        return Err("OpenRouter no ofrece editar un vídeo existente; usa un modelo de fal para eso".into());
+        return Err(
+            "OpenRouter no ofrece editar un vídeo existente; usa un modelo de fal para eso".into(),
+        );
     }
     let mut body = Map::new();
     let mut notes = TranslationNotes::default();
@@ -77,9 +79,11 @@ pub fn build_openrouter_input(
     for slot in unsupported_slots(kind) {
         let urls = request.input(*slot);
         if !urls.is_empty() {
-            notes
-                .dropped
-                .push(format!("{} ({}): OpenRouter no lo admite aquí", slot.name(), urls.len()));
+            notes.dropped.push(format!(
+                "{} ({}): OpenRouter no lo admite aquí",
+                slot.name(),
+                urls.len()
+            ));
         }
     }
 
@@ -131,31 +135,40 @@ pub fn build_openrouter_input(
             if !frames.is_empty() {
                 body.insert("frame_images".into(), Value::Array(frames));
             }
-            let references: Vec<Value> =
-                request.input(GenerationSlot::RefImg).iter().map(|url| image_ref(url)).collect();
+            let references: Vec<Value> = request
+                .input(GenerationSlot::RefImg)
+                .iter()
+                .map(|url| image_ref(url))
+                .collect();
             if !references.is_empty() {
                 body.insert("input_references".into(), Value::Array(references));
             }
 
             if let Some(secs) = o.duration_secs {
-                let offered = video_model.map(|m| m.supported_durations.as_slice()).unwrap_or(&[]);
+                let offered = video_model
+                    .map(|m| m.supported_durations.as_slice())
+                    .unwrap_or(&[]);
                 let chosen = offered
                     .iter()
                     .copied()
                     .min_by_key(|d| (d.abs_diff(secs), std::cmp::Reverse(*d)))
                     .unwrap_or(secs);
                 if chosen != secs {
-                    notes
-                        .adjusted
-                        .push(format!("duración {secs} s → {chosen} s (la más cercana que admite)"));
+                    notes.adjusted.push(format!(
+                        "duración {secs} s → {chosen} s (la más cercana que admite)"
+                    ));
                 }
                 body.insert("duration".into(), json!(chosen));
             }
             if let Some(resolution) = &o.resolution {
-                let offered = video_model.map(|m| m.supported_resolutions.clone()).unwrap_or_default();
+                let offered = video_model
+                    .map(|m| m.supported_resolutions.clone())
+                    .unwrap_or_default();
                 let chosen = if offered.is_empty() {
                     resolution.to_ascii_lowercase()
-                } else if let Some(exact) = offered.iter().find(|r| r.eq_ignore_ascii_case(resolution)) {
+                } else if let Some(exact) =
+                    offered.iter().find(|r| r.eq_ignore_ascii_case(resolution))
+                {
                     exact.clone()
                 } else {
                     let near = super::fal_input::resolution_height(resolution).and_then(|h| {
@@ -174,7 +187,9 @@ pub fn build_openrouter_input(
                 body.insert("resolution".into(), json!(chosen));
             }
             if let Some(ratio) = &o.aspect_ratio {
-                let offered = video_model.map(|m| m.supported_aspect_ratios.as_slice()).unwrap_or(&[]);
+                let offered = video_model
+                    .map(|m| m.supported_aspect_ratios.as_slice())
+                    .unwrap_or(&[]);
                 if offered.is_empty() || offered.iter().any(|r| r == ratio) {
                     body.insert("aspect_ratio".into(), json!(ratio));
                 } else {
@@ -196,10 +211,15 @@ pub fn build_openrouter_input(
         body.insert("seed".into(), json!(seed));
     }
     if o.negative_prompt.is_some() {
-        notes.dropped.push("prompt negativo: OpenRouter no lo admite".into());
+        notes
+            .dropped
+            .push("prompt negativo: OpenRouter no lo admite".into());
     }
 
-    Ok(OpenRouterInput { body: Value::Object(body), notes })
+    Ok(OpenRouterInput {
+        body: Value::Object(body),
+        notes,
+    })
 }
 
 #[cfg(test)]
@@ -217,7 +237,12 @@ mod tests {
         for (slot, urls) in inputs {
             map.insert(*slot, urls.iter().map(|u| u.to_string()).collect());
         }
-        GenerationRequest { operation, prompt: "a lighthouse at dusk".into(), inputs: map, options }
+        GenerationRequest {
+            operation,
+            prompt: "a lighthouse at dusk".into(),
+            inputs: map,
+            options,
+        }
     }
 
     fn veo() -> OpenRouterVideoModel {
@@ -253,7 +278,10 @@ mod tests {
         assert_eq!(input.body["prompt"], "a lighthouse at dusk");
         assert_eq!(
             input.body["input_references"],
-            json!([image_ref("https://x/src.png"), image_ref("https://x/ref.png")])
+            json!([
+                image_ref("https://x/src.png"),
+                image_ref("https://x/ref.png")
+            ])
         );
         assert_eq!(input.body["aspect_ratio"], "16:9");
         assert_eq!(input.body["quality"], "high");
@@ -264,7 +292,11 @@ mod tests {
     fn an_image_edit_without_the_image_is_refused() {
         let error = build_openrouter_input(
             "openai/gpt-image-2",
-            &request(GenerationOperation::EditImage, &[], GenerationOptions::default()),
+            &request(
+                GenerationOperation::EditImage,
+                &[],
+                GenerationOptions::default(),
+            ),
             None,
         )
         .unwrap_err();
@@ -293,7 +325,10 @@ mod tests {
         .unwrap();
         assert_eq!(
             input.body["frame_images"],
-            json!([frame("https://x/a.png", "first_frame"), frame("https://x/b.png", "last_frame")])
+            json!([
+                frame("https://x/a.png", "first_frame"),
+                frame("https://x/b.png", "last_frame")
+            ])
         );
         assert_eq!(input.body["duration"], 6);
         assert_eq!(input.body["resolution"], "1080p");
@@ -308,7 +343,11 @@ mod tests {
             &request(
                 GenerationOperation::TextToVideo,
                 &[],
-                GenerationOptions { duration_secs: Some(5), resolution: Some("4k".into()), ..Default::default() },
+                GenerationOptions {
+                    duration_secs: Some(5),
+                    resolution: Some("4k".into()),
+                    ..Default::default()
+                },
             ),
             Some(&veo()),
         )
@@ -333,7 +372,10 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(input.body["input_references"], json!([image_ref("https://x/style.png")]));
+        assert_eq!(
+            input.body["input_references"],
+            json!([image_ref("https://x/style.png")])
+        );
         assert_eq!(input.notes.dropped.len(), 1, "{:?}", input.notes);
     }
 

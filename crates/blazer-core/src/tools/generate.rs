@@ -12,9 +12,13 @@
 use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine as _;
 use blazer_common::generation::{
-    build_fal_input, build_openrouter_input, download, FalClient, FalSchemaReader, GeneratedFile,
-    GenerationCatalog, GenerationKind, GenerationOperation, GenerationOptions, GenerationProvider,
-    GenerationRequest, GenerationSlot, GenerationTiersConfig, OpenRouterClient, TranslationNotes,
+    build_fal_input, build_openrouter_input, download,
+    pricing::{self, CostBasis, EstimateInput, GenerationCost},
+    proposal::{infer_operation as infer_operation_common, slot_args},
+    FalClient, FalSchemaReader, GeneratedFile, GenerationCatalog, GenerationKind,
+    GenerationOperation, GenerationOptions, GenerationOutcome, GenerationProvider,
+    GenerationRequest, GenerationSlot, GenerationTiersConfig, OpenRouterClient, ResolvedModel,
+    TranslationNotes,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -26,7 +30,10 @@ use tokio_util::sync::CancellationToken;
 const MAX_INLINE_BYTES: u64 = 40 * 1024 * 1024;
 
 fn str_arg<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
-    args.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
 }
 
 fn list_arg(args: &Value, key: &str) -> Vec<String> {
@@ -43,50 +50,20 @@ fn list_arg(args: &Value, key: &str) -> Vec<String> {
     }
 }
 
-/// Which slot each argument fills, per kind.
-fn slot_args(kind: GenerationKind) -> &'static [(&'static str, GenerationSlot)] {
-    match kind {
-        GenerationKind::Image => &[("image", GenerationSlot::Src), ("references", GenerationSlot::RefImg)],
-        GenerationKind::Video => &[
-            ("first_frame", GenerationSlot::Start),
-            ("last_frame", GenerationSlot::End),
-            ("reference_images", GenerationSlot::RefImg),
-            ("reference_videos", GenerationSlot::RefVid),
-            ("reference_audios", GenerationSlot::RefAud),
-            ("lipsync_audio", GenerationSlot::Lipsync),
-            ("video", GenerationSlot::Video),
-        ],
-    }
-}
-
-/// The operation follows from what was given: an image to edit makes an
-/// edit; a video makes a video edit; a first frame, image-to-video;
-/// references alone, reference-to-video.
-fn infer_operation(kind: GenerationKind, given: &BTreeMap<GenerationSlot, Vec<String>>) -> Result<GenerationOperation> {
-    let has = |slot| given.get(&slot).is_some_and(|v: &Vec<String>| !v.is_empty());
-    Ok(match kind {
-        GenerationKind::Image if has(GenerationSlot::Src) => GenerationOperation::EditImage,
-        GenerationKind::Image => GenerationOperation::CreateImage,
-        GenerationKind::Video => {
-            if has(GenerationSlot::End) && !has(GenerationSlot::Start) {
-                bail!("last_frame needs a first_frame too");
-            }
-            if has(GenerationSlot::Video) {
-                GenerationOperation::EditVideo
-            } else if has(GenerationSlot::Start) {
-                GenerationOperation::ImageToVideo
-            } else if has(GenerationSlot::RefImg) || has(GenerationSlot::RefVid) || has(GenerationSlot::RefAud) {
-                GenerationOperation::ReferenceToVideo
-            } else {
-                GenerationOperation::TextToVideo
-            }
-        }
-    })
+/// The operation follows from what was given (see `proposal::infer_operation`).
+fn infer_operation(
+    kind: GenerationKind,
+    given: &BTreeMap<GenerationSlot, Vec<String>>,
+) -> Result<GenerationOperation> {
+    infer_operation_common(kind, given).map_err(|e| anyhow!(e))
 }
 
 fn options_from(args: &Value) -> GenerationOptions {
     GenerationOptions {
-        duration_secs: args.get("duration").and_then(Value::as_u64).map(|d| d as u32),
+        duration_secs: args
+            .get("duration")
+            .and_then(Value::as_u64)
+            .map(|d| d as u32),
         resolution: str_arg(args, "resolution").map(str::to_string),
         aspect_ratio: str_arg(args, "aspect_ratio").map(str::to_string),
         quality: str_arg(args, "quality").map(str::to_string),
@@ -96,6 +73,11 @@ fn options_from(args: &Value) -> GenerationOptions {
         count: args.get("count").and_then(Value::as_u64).map(|c| c as u32),
         output_format: str_arg(args, "output_format").map(str::to_string),
         background: str_arg(args, "background").map(str::to_string),
+        model_options: args
+            .get("model_options")
+            .and_then(Value::as_object)
+            .map(|map| map.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
+            .unwrap_or_default(),
     }
 }
 
@@ -163,10 +145,17 @@ async fn reachable(input: &str, base: &Path) -> Result<String> {
 
 fn expand(raw: &str, base: &Path) -> PathBuf {
     let path = match raw.strip_prefix("~/") {
-        Some(rest) => std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default().join(rest),
+        Some(rest) => std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_default()
+            .join(rest),
         None => PathBuf::from(raw),
     };
-    if path.is_absolute() { path } else { base.join(path) }
+    if path.is_absolute() {
+        path
+    } else {
+        base.join(path)
+    }
 }
 
 /// Where file `index` of `total` goes: the requested path, or with `-1`,
@@ -178,7 +167,10 @@ fn destination(output: &Path, index: usize, total: usize, media_type: Option<&st
         .and_then(|e| e.to_str())
         .map(str::to_string)
         .or_else(|| media_type.and_then(extension_for).map(str::to_string));
-    let stem = output.file_stem().and_then(|s| s.to_str()).unwrap_or("generated");
+    let stem = output
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("generated");
     let name = match (total > 1, ext) {
         (true, Some(ext)) => format!("{stem}-{}.{ext}", index + 1),
         (true, None) => format!("{stem}-{}", index + 1),
@@ -188,29 +180,42 @@ fn destination(output: &Path, index: usize, total: usize, media_type: Option<&st
     output.with_file_name(name)
 }
 
-/// Env first (`FAL_KEY`, `OPENROUTER_API_KEY`), then the credential store,
-/// where an OpenRouter chat provider's key is reused as is.
 fn api_key(provider: &GenerationProvider) -> Result<String> {
-    let (env_names, store_id): (&[&str], &str) = match provider {
-        GenerationProvider::Fal => (&["FAL_KEY", "FAL_API_KEY"], "fal"),
-        GenerationProvider::OpenRouter => (&["OPENROUTER_API_KEY"], "openrouter"),
-        other => bail!("no client for provider «{}»", other.as_str()),
+    blazer_common::generation::keys::provider_key(provider).map_err(|e| anyhow!(e))
+}
+
+/// What the person changed in the approval card, in words for the model — or
+/// `None` when they approved the request as it came. Without this the model
+/// sees a result that disagrees with its own call (it asked for Muse, GPT Image
+/// ran) and concludes that something is broken.
+pub fn describe_edits(original: &Value, edited: &Value) -> Option<String> {
+    let (Some(before), Some(after)) = (original.as_object(), edited.as_object()) else {
+        return None;
     };
-    for name in env_names {
-        if let Ok(value) = std::env::var(name) {
-            if !value.trim().is_empty() {
-                return Ok(value.trim().to_string());
-            }
+    let show = |value: Option<&Value>| match value {
+        None | Some(Value::Null) => "unset".to_string(),
+        Some(Value::String(text)) => text.clone(),
+        Some(other) => other.to_string(),
+    };
+    let mut changes: Vec<String> = Vec::new();
+    let mut keys: Vec<&String> = before.keys().chain(after.keys()).collect();
+    keys.sort();
+    keys.dedup();
+    for key in keys {
+        if key == "description" || before.get(key) == after.get(key) {
+            continue;
+        }
+        if key == "prompt" {
+            changes.push("the prompt was reworded".to_string());
+        } else {
+            changes.push(format!(
+                "{key}: {} → {}",
+                show(before.get(key)),
+                show(after.get(key))
+            ));
         }
     }
-    let namespaces: Vec<String> = ["tui", "server", "shared"].iter().map(|s| s.to_string()).collect();
-    blazer_common::auth::resolve_provider_api_key(&namespaces, store_id).ok_or_else(|| {
-        anyhow!(
-            "no {} key: set {} or save one under the provider id «{store_id}» in ~/.blazer/auth.json",
-            provider.as_str(),
-            env_names[0]
-        )
-    })
+    (!changes.is_empty()).then(|| changes.join("; "))
 }
 
 /// The tier's default effort, unless the call set its own. A model that
@@ -230,7 +235,10 @@ fn describe_notes(notes: &TranslationNotes) -> String {
         out.push_str(&format!("\nAdjusted: {}", notes.adjusted.join("; ")));
     }
     if !notes.dropped.is_empty() {
-        out.push_str(&format!("\nNot used by this model: {}", notes.dropped.join("; ")));
+        out.push_str(&format!(
+            "\nNot used by this model: {}",
+            notes.dropped.join("; ")
+        ));
     }
     out
 }
@@ -238,8 +246,14 @@ fn describe_notes(notes: &TranslationNotes) -> String {
 /// Parse the call into a request and a model choice, without touching the
 /// network. Separate so it can be tested, and so a bad call fails before
 /// anything is spent.
-pub(crate) async fn prepare(kind: GenerationKind, args: &Value, base: &Path) -> Result<(GenerationRequest, String, PathBuf)> {
-    let prompt = str_arg(args, "prompt").ok_or_else(|| anyhow!("missing prompt"))?.to_string();
+pub(crate) async fn prepare(
+    kind: GenerationKind,
+    args: &Value,
+    base: &Path,
+) -> Result<(GenerationRequest, String, PathBuf)> {
+    let prompt = str_arg(args, "prompt")
+        .ok_or_else(|| anyhow!("missing prompt"))?
+        .to_string();
     let output = str_arg(args, "output_path").ok_or_else(|| anyhow!("missing output_path"))?;
     let output = expand(output, base);
 
@@ -260,10 +274,148 @@ pub(crate) async fn prepare(kind: GenerationKind, args: &Value, base: &Path) -> 
         inputs.insert(slot, resolved);
     }
     let model = str_arg(args, "model").unwrap_or("bolt").to_string();
-    Ok((GenerationRequest { operation, prompt, inputs, options: options_from(args) }, model, output))
+    Ok((
+        GenerationRequest {
+            operation,
+            prompt,
+            inputs,
+            options: options_from(args),
+        },
+        model,
+        output,
+    ))
 }
 
-pub async fn generate(kind: GenerationKind, args: &Value) -> Result<String> {
+/// Everything a finished generation leaves behind besides the files: the text
+/// the model reads, and the facts the spending ledger needs.
+#[derive(Debug, Clone)]
+pub struct GenerationReceipt {
+    /// What the tool returns to the model (and what the card shows).
+    pub text: String,
+    pub kind: GenerationKind,
+    pub provider: String,
+    /// The endpoint or model id that ran.
+    pub model: String,
+    pub cost: Option<GenerationCost>,
+    pub units: Option<f64>,
+    pub unit: Option<String>,
+    pub latency_ms: u64,
+    pub files: Vec<PathBuf>,
+    /// The provider's own id for the job (fal's `request_id`). It names the
+    /// ledger entry, so the bill can be matched call by call later.
+    pub job_id: Option<String>,
+}
+
+/// Fail before anything is asked of the person or spent: a prompt-less call,
+/// an unreadable input, a model that cannot do the operation, no key. Those are
+/// the model's to fix, and a approval card for a call that cannot run would
+/// only teach the person to click through them.
+pub async fn preflight(kind: GenerationKind, args: &Value) -> Result<(), String> {
+    let base = std::env::current_dir().unwrap_or_default();
+    let (request, model, _output) = prepare(kind, args, &base)
+        .await
+        .map_err(|e| e.to_string())?;
+    let tiers = GenerationTiersConfig::load();
+    let model = tiers
+        .find_by_nick_or_id(kind, &model)
+        .map(|tier| tier.model.clone())
+        .unwrap_or(model);
+    let resolved = GenerationCatalog::baked().resolve(&model, request.operation)?;
+    api_key(&resolved.provider).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// The cost of a finished job: what the provider reported, else what fal billed
+/// times its published rate, else a forecast from that rate — each labelled for
+/// what it is. Nothing when none of those is available.
+async fn settle_cost(
+    resolved: &ResolvedModel,
+    outcome: &GenerationOutcome,
+    request: &GenerationRequest,
+    produced: usize,
+    key: &str,
+) -> (Option<GenerationCost>, Option<f64>, Option<String>) {
+    if let Some(usd) = outcome.cost_usd {
+        return (Some(pricing::reported(usd)), None, None);
+    }
+    if resolved.provider != GenerationProvider::Fal {
+        return (None, None, None);
+    }
+    let price = match pricing::cached_fal_price(&resolved.target) {
+        Some(price) => Some(price),
+        None => {
+            let base = std::env::var("BLAZER_FAL_PRICING_URL").ok();
+            pricing::fetch_fal_prices(key, &[resolved.target.clone()], base.as_deref())
+                .await
+                .ok()
+                .and_then(|mut prices| prices.remove(&resolved.target))
+        }
+    };
+    let Some(price) = price else {
+        return (None, outcome.billable_units, None);
+    };
+    if let Some(units) = outcome.billable_units {
+        return (
+            Some(pricing::billed(&price, units)),
+            Some(units),
+            Some(price.unit.clone()),
+        );
+    }
+    let count = request.options.count.unwrap_or(produced as u32).max(1);
+    let forecast = pricing::estimate(
+        &price,
+        &EstimateInput {
+            count,
+            duration_secs: request.options.duration_secs,
+        },
+    )
+    // Endpoints listed as «1 unit = $1» (GPT Image 2.5) price by quality.
+    .or_else(|| {
+        pricing::placeholder_rate_estimate(
+            &resolved.target,
+            &price,
+            request.options.quality.as_deref(),
+            count,
+        )
+    })
+    .or_else(|| {
+        pricing::token_priced_estimate(
+            &resolved.target,
+            &price,
+            request.options.resolution.as_deref(),
+            request.options.duration_secs,
+            count,
+        )
+    });
+    (forecast, None, Some(price.unit.clone()))
+}
+
+/// How the cost reads in the tool result.
+fn cost_line(cost: &Option<GenerationCost>, provider: &str) -> String {
+    match cost {
+        Some(cost) => {
+            let amount = if cost.usd >= 0.01 {
+                format!("${:.3}", cost.usd)
+            } else {
+                format!("${:.4}", cost.usd)
+            };
+            match cost.basis {
+                CostBasis::Billed => format!("{amount} ({}, billed by {provider})", cost.how),
+                CostBasis::Reported => format!("{amount} (reported by {provider})"),
+                CostBasis::Estimated => {
+                    format!(
+                        "about {amount} (estimate: {}; {provider} did not report what it billed)",
+                        cost.how
+                    )
+                }
+            }
+        }
+        None => format!("unknown ({provider} reported no cost and no price list was available)"),
+    }
+}
+
+pub async fn generate(kind: GenerationKind, args: &Value) -> Result<GenerationReceipt> {
+    let started = std::time::Instant::now();
     let base = std::env::current_dir().unwrap_or_default();
     let (mut request, model, output) = prepare(kind, args, &base).await?;
 
@@ -290,10 +442,15 @@ pub async fn generate(kind: GenerationKind, args: &Value) -> Result<String> {
                 None => FalSchemaReader::new(FalSchemaReader::default_cache_dir())
                     .get_schema(&resolved.target)
                     .await
-                    .with_context(|| format!("could not read the schema of fal endpoint {}", resolved.target))?,
+                    .with_context(|| {
+                        format!(
+                            "could not read the schema of fal endpoint {}",
+                            resolved.target
+                        )
+                    })?,
             };
             let input = build_fal_input(&schema, &request).map_err(|e| anyhow!(e))?;
-            let mut client = FalClient::new(key);
+            let mut client = FalClient::new(key.clone());
             if let Ok(base) = std::env::var("BLAZER_FAL_QUEUE_BASE") {
                 client = client.with_queue_base(&base);
             }
@@ -304,28 +461,34 @@ pub async fn generate(kind: GenerationKind, args: &Value) -> Result<String> {
             (outcome, input.notes, None)
         }
         GenerationProvider::OpenRouter => {
-            let mut client = OpenRouterClient::new(key);
+            let mut client = OpenRouterClient::new(key.clone());
             if let Ok(base) = std::env::var("BLAZER_OPENROUTER_BASE") {
                 client = client.with_base(&base);
             }
             let auth = client.key_header();
             match kind {
                 GenerationKind::Image => {
-                    let input = build_openrouter_input(&resolved.target, &request, None).map_err(|e| anyhow!(e))?;
-                    let outcome = client.generate_image(&input.body).await.map_err(|e| anyhow!(e))?;
+                    let input = build_openrouter_input(&resolved.target, &request, None)
+                        .map_err(|e| anyhow!(e))?;
+                    let outcome = client
+                        .generate_image(&input.body)
+                        .await
+                        .map_err(|e| anyhow!(e))?;
                     (outcome, input.notes, Some(auth))
                 }
                 GenerationKind::Video => {
                     // Fit the request to what the model lists; without the
                     // listing the provider still validates it.
-                    let caps = client
-                        .video_models()
-                        .await
-                        .ok()
-                        .and_then(|models| models.into_iter().find(|m| m.id == resolved.target));
+                    let caps =
+                        client.video_models().await.ok().and_then(|models| {
+                            models.into_iter().find(|m| m.id == resolved.target)
+                        });
                     let input = build_openrouter_input(&resolved.target, &request, caps.as_ref())
                         .map_err(|e| anyhow!(e))?;
-                    let outcome = client.run_video(&input.body, &cancel, |_| {}).await.map_err(|e| anyhow!(e))?;
+                    let outcome = client
+                        .run_video(&input.body, &cancel, |_| {})
+                        .await
+                        .map_err(|e| anyhow!(e))?;
                     (outcome, input.notes, Some(auth))
                 }
             }
@@ -335,12 +498,24 @@ pub async fn generate(kind: GenerationKind, args: &Value) -> Result<String> {
 
     let total = outcome.files.len();
     let mut saved = Vec::new();
+    let mut paths = Vec::new();
     for (index, file) in outcome.files.iter().enumerate() {
         let (bytes, media_type) = match file {
             GeneratedFile::Bytes { bytes, media_type } => (bytes.clone(), media_type.clone()),
-            GeneratedFile::Url { url, media_type, needs_auth } => {
-                let auth = if *needs_auth { download_auth.as_deref() } else { None };
-                (download(url, auth).await.map_err(|e| anyhow!(e))?, media_type.clone())
+            GeneratedFile::Url {
+                url,
+                media_type,
+                needs_auth,
+            } => {
+                let auth = if *needs_auth {
+                    download_auth.as_deref()
+                } else {
+                    None
+                };
+                (
+                    download(url, auth).await.map_err(|e| anyhow!(e))?,
+                    media_type.clone(),
+                )
             }
         };
         let target = destination(&output, index, total, media_type.as_deref());
@@ -349,26 +524,51 @@ pub async fn generate(kind: GenerationKind, args: &Value) -> Result<String> {
         }
         let partial = target.with_file_name(format!(
             ".{}.part",
-            target.file_name().and_then(|n| n.to_str()).unwrap_or("generated")
+            target
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("generated")
         ));
         tokio::fs::write(&partial, &bytes).await?;
         tokio::fs::rename(&partial, &target).await?;
         saved.push(format!("{} ({} KB)", target.display(), bytes.len() / 1024));
+        paths.push(target);
     }
 
-    let cost = match outcome.cost_usd {
-        Some(cost) => format!("${cost:.3}"),
-        None => "not reported by the provider".to_string(),
-    };
-    Ok(format!(
-        "Generated with {} ({}, {}). Saved: {}. Cost: {}.{}",
+    let (cost, units, unit) = settle_cost(&resolved, &outcome, &request, total, &key).await;
+    let provider = resolved.provider.as_str().to_string();
+    // `path:` lines are what the interface looks for to show the picture and to
+    // open it; the sentence on top is what the model reads.
+    let mut text = format!(
+        "Generated with {} ({}, {}): {} file{}.\nCost: {}\n",
         resolved.display_name,
-        resolved.provider.as_str(),
+        provider,
         request.operation.label(),
+        total,
+        if total == 1 { "" } else { "s" },
+        cost_line(&cost, &provider),
+    );
+    for path in &paths {
+        text.push_str(&format!("path: {}\n", path.display()));
+    }
+    text.push_str(&format!(
+        "Saved: {}\nModel: {}",
         saved.join(", "),
+        resolved.target
+    ));
+    text.push_str(&describe_notes(&notes));
+    Ok(GenerationReceipt {
+        text,
+        kind,
+        provider,
+        model: resolved.target.clone(),
         cost,
-        describe_notes(&notes)
-    ))
+        units,
+        unit,
+        latency_ms: started.elapsed().as_millis() as u64,
+        files: paths,
+        job_id: outcome.job_id.clone(),
+    })
 }
 
 #[cfg(test)]
@@ -398,27 +598,42 @@ mod tests {
     async fn video_operation_follows_the_inputs() {
         let base = Path::new("/tmp");
         let op = |args: Value| async move {
-            prepare(GenerationKind::Video, &args, base).await.map(|(r, ..)| r.operation)
+            prepare(GenerationKind::Video, &args, base)
+                .await
+                .map(|(r, ..)| r.operation)
         };
         let common = |extra: Value| {
             let mut v = json!({"prompt": "p", "output_path": "v.mp4"});
-            v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            v.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
             v
         };
-        assert_eq!(op(common(json!({}))).await.unwrap(), GenerationOperation::TextToVideo);
         assert_eq!(
-            op(common(json!({"first_frame": "https://x/a.png"}))).await.unwrap(),
+            op(common(json!({}))).await.unwrap(),
+            GenerationOperation::TextToVideo
+        );
+        assert_eq!(
+            op(common(json!({"first_frame": "https://x/a.png"})))
+                .await
+                .unwrap(),
             GenerationOperation::ImageToVideo
         );
         assert_eq!(
-            op(common(json!({"reference_images": ["https://x/a.png"]}))).await.unwrap(),
+            op(common(json!({"reference_images": ["https://x/a.png"]})))
+                .await
+                .unwrap(),
             GenerationOperation::ReferenceToVideo
         );
         assert_eq!(
-            op(common(json!({"video": "https://x/v.mp4"}))).await.unwrap(),
+            op(common(json!({"video": "https://x/v.mp4"})))
+                .await
+                .unwrap(),
             GenerationOperation::EditVideo
         );
-        assert!(op(common(json!({"last_frame": "https://x/b.png"}))).await.is_err());
+        assert!(op(common(json!({"last_frame": "https://x/b.png"})))
+            .await
+            .is_err());
     }
 
     #[tokio::test]
@@ -437,9 +652,15 @@ mod tests {
     #[test]
     fn several_results_are_numbered_and_the_extension_follows_the_file() {
         let out = Path::new("/p/hero.png");
-        assert_eq!(destination(out, 0, 1, Some("image/webp")), Path::new("/p/hero.png"));
+        assert_eq!(
+            destination(out, 0, 1, Some("image/webp")),
+            Path::new("/p/hero.png")
+        );
         assert_eq!(destination(out, 1, 2, None), Path::new("/p/hero-2.png"));
-        assert_eq!(destination(Path::new("/p/clip"), 0, 1, Some("video/mp4")), Path::new("/p/clip.mp4"));
+        assert_eq!(
+            destination(Path::new("/p/clip"), 0, 1, Some("video/mp4")),
+            Path::new("/p/clip.mp4")
+        );
     }
 
     #[test]
@@ -447,9 +668,16 @@ mod tests {
         let mut image = GenerationOptions::default();
         apply_default_effort(GenerationKind::Image, &mut image, "medium".into());
         assert_eq!(image.quality.as_deref(), Some("medium"));
-        let mut asked = GenerationOptions { quality: Some("low".into()), ..Default::default() };
+        let mut asked = GenerationOptions {
+            quality: Some("low".into()),
+            ..Default::default()
+        };
         apply_default_effort(GenerationKind::Image, &mut asked, "high".into());
-        assert_eq!(asked.quality.as_deref(), Some("low"), "the call's own effort wins");
+        assert_eq!(
+            asked.quality.as_deref(),
+            Some("low"),
+            "the call's own effort wins"
+        );
         let mut video = GenerationOptions::default();
         apply_default_effort(GenerationKind::Video, &mut video, "720p".into());
         assert_eq!(video.resolution.as_deref(), Some("720p"));
@@ -459,8 +687,208 @@ mod tests {
     #[test]
     fn default_model_is_the_speed_tier_and_resolves_per_operation() {
         let tiers = GenerationTiersConfig::default();
-        let family = tiers.find_by_nick_or_id(GenerationKind::Image, "bolt").unwrap().model.clone();
-        let resolved = GenerationCatalog::baked().resolve(&family, GenerationOperation::EditImage).unwrap();
+        let family = tiers
+            .find_by_nick_or_id(GenerationKind::Image, "bolt")
+            .unwrap()
+            .model
+            .clone();
+        let resolved = GenerationCatalog::baked()
+            .resolve(&family, GenerationOperation::EditImage)
+            .unwrap();
         assert_eq!(resolved.target, "openai/gpt-image-2.5/flare/edit");
+    }
+
+    // ---- a whole generation against a pretend fal -----------------------
+
+    /// Env vars are process-wide; the tests that set them take turns.
+    static ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// A throwaway fal: queue, status, result (with the billed-units header),
+    /// the file itself, and the price list.
+    async fn pretend_fal(billed_units: Option<&'static str>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let root = format!("http://{addr}");
+        let served = root.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let root = served.clone();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16384];
+                    let mut got = 0;
+                    loop {
+                        let n = socket.read(&mut buf[got..]).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        got += n;
+                        let text = String::from_utf8_lossy(&buf[..got]).to_string();
+                        if let Some(split) = text.find("\r\n\r\n") {
+                            let length = text[..split]
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                                })
+                                .unwrap_or(0);
+                            if got >= split + 4 + length {
+                                break;
+                            }
+                        }
+                    }
+                    let request = String::from_utf8_lossy(&buf[..got]).to_string();
+                    let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let (content_type, extra, body): (&str, String, Vec<u8>) = if path
+                        .starts_with("/meta/muse-image")
+                    {
+                        ("application/json", String::new(), format!(r#"{{"request_id":"job1","status_url":"{root}/status","response_url":"{root}/result"}}"#).into_bytes())
+                    } else if path == "/status" {
+                        (
+                            "application/json",
+                            String::new(),
+                            br#"{"status":"COMPLETED"}"#.to_vec(),
+                        )
+                    } else if path == "/result" {
+                        let header = billed_units
+                            .map(|u| format!("x-fal-billable-units: {u}\r\n"))
+                            .unwrap_or_default();
+                        ("application/json", header, format!(r#"{{"images":[{{"url":"{root}/file.png","content_type":"image/png"}}]}}"#).into_bytes())
+                    } else if path == "/file.png" {
+                        (
+                            "image/png",
+                            String::new(),
+                            vec![0x89, b'P', b'N', b'G', 1, 2, 3],
+                        )
+                    } else if path.starts_with("/pricing") {
+                        ("application/json", String::new(), br#"{"prices":[{"endpoint_id":"meta/muse-image/text-to-image","unit_price":0.011,"unit":"image","currency":"USD"}]}"#.to_vec())
+                    } else {
+                        ("text/plain", String::new(), b"not found".to_vec())
+                    };
+                    let head = format!("HTTP/1.1 200 OK\r\ncontent-type: {content_type}\r\n{extra}content-length: {}\r\nconnection: close\r\n\r\n", body.len());
+                    let _ = socket.write_all(head.as_bytes()).await;
+                    let _ = socket.write_all(&body).await;
+                });
+            }
+        });
+        root
+    }
+
+    async fn run_muse(billed_units: Option<&'static str>) -> GenerationReceipt {
+        let _env = ENV.lock().await;
+        let fal = pretend_fal(billed_units).await;
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("FAL_KEY", "test-key-not-real");
+        std::env::set_var("BLAZER_FAL_QUEUE_BASE", &fal);
+        std::env::set_var("BLAZER_FAL_PRICING_URL", format!("{fal}/pricing"));
+        blazer_common::generation::pricing::forget_fal_prices();
+        let output = dir.path().join("aurora.png");
+        let receipt = generate(
+            GenerationKind::Image,
+            &json!({"prompt": "an aurora", "output_path": output, "model": "muse"}),
+        )
+        .await
+        .expect("the generation completes");
+        for var in ["FAL_KEY", "BLAZER_FAL_QUEUE_BASE", "BLAZER_FAL_PRICING_URL"] {
+            std::env::remove_var(var);
+        }
+        assert!(output.exists(), "the file is in place");
+        receipt
+    }
+
+    #[tokio::test]
+    async fn what_fal_billed_becomes_the_cost_in_the_result_and_the_receipt() {
+        let receipt = run_muse(Some("1")).await;
+        let cost = receipt.cost.as_ref().expect("a cost");
+        assert!((cost.usd - 0.011).abs() < 1e-9, "{cost:?}");
+        assert_eq!(cost.basis, CostBasis::Billed);
+        assert_eq!(
+            (receipt.units, receipt.unit.as_deref()),
+            (Some(1.0), Some("image"))
+        );
+        assert!(
+            receipt
+                .text
+                .contains("Cost: $0.011 (1 image × $0.011, billed by fal)"),
+            "{}",
+            receipt.text
+        );
+        assert!(!receipt.text.contains("not reported"), "{}", receipt.text);
+    }
+
+    #[tokio::test]
+    async fn the_result_names_the_file_on_a_path_line_the_interface_can_open() {
+        let receipt = run_muse(Some("1")).await;
+        let path_line = receipt
+            .text
+            .lines()
+            .find(|l| l.starts_with("path: "))
+            .expect("a path: line");
+        assert!(path_line.ends_with("aurora.png"), "{path_line}");
+        assert_eq!(receipt.files.len(), 1);
+    }
+
+    #[test]
+    fn the_models_result_says_what_the_person_changed() {
+        let asked = json!({"prompt": "a robot", "model": "muse", "output_path": "a.png", "description": "test"});
+        let approved = json!({"prompt": "a robot", "model": "flare", "output_path": "a.png", "quality": "low", "description": "test"});
+        let note = describe_edits(&asked, &approved).unwrap();
+        assert!(
+            note.contains("model: muse → flare") && note.contains("quality: unset → low"),
+            "{note}"
+        );
+        assert!(
+            !note.contains("prompt"),
+            "an untouched prompt is not mentioned: {note}"
+        );
+        assert_eq!(describe_edits(&asked, &asked), None, "approved as it came");
+        let reworded = json!({"prompt": "a happy robot", "model": "muse", "output_path": "a.png"});
+        assert!(describe_edits(&asked, &reworded)
+            .unwrap()
+            .contains("reworded"));
+    }
+
+    #[tokio::test]
+    async fn the_receipt_carries_fals_request_id_for_matching_the_bill() {
+        let receipt = run_muse(Some("1")).await;
+        assert_eq!(receipt.job_id.as_deref(), Some("job1"));
+    }
+
+    #[tokio::test]
+    async fn when_fal_does_not_say_what_it_billed_the_cost_is_a_labelled_forecast() {
+        let receipt = run_muse(None).await;
+        let cost = receipt
+            .cost
+            .as_ref()
+            .expect("a forecast from the published rate");
+        assert_eq!(cost.basis, CostBasis::Estimated);
+        assert!(receipt.text.contains("about $0.011"), "{}", receipt.text);
+        assert!(
+            receipt.text.contains("did not report what it billed"),
+            "{}",
+            receipt.text
+        );
+    }
+
+    #[tokio::test]
+    async fn a_call_that_cannot_run_is_refused_before_anything_is_asked() {
+        let _env = ENV.lock().await;
+        std::env::remove_var("FAL_KEY");
+        std::env::remove_var("FAL_API_KEY");
+        let no_prompt = preflight(GenerationKind::Image, &json!({"output_path": "a.png"}))
+            .await
+            .unwrap_err();
+        assert!(no_prompt.contains("prompt"), "{no_prompt}");
+        let wrong_op = preflight(
+            GenerationKind::Video,
+            &json!({"prompt": "p", "output_path": "v.mp4", "model": "muse"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(!wrong_op.is_empty());
     }
 }

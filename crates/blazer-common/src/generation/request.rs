@@ -42,6 +42,11 @@ pub struct GenerationOptions {
     /// "transparent", "opaque", "auto".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub background: Option<String>,
+    /// Switches particular to the chosen model, by the name its schema gives
+    /// them (`enable_thinking`, `enable_prompt_expansion`…). Applied only where
+    /// the model has the field.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_options: BTreeMap<String, serde_json::Value>,
 }
 
 /// One generation call, provider-agnostic.

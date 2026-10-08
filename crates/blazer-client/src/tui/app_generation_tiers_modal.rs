@@ -43,16 +43,29 @@ pub struct GenerationTiersModal {
 }
 
 fn kind_of(row: usize) -> GenerationKind {
-    if row < 3 { GenerationKind::Image } else { GenerationKind::Video }
+    if row < 3 {
+        GenerationKind::Image
+    } else {
+        GenerationKind::Video
+    }
 }
 
 fn family_ids(kind: GenerationKind) -> Vec<String> {
-    GenerationCatalog::baked().families_for(kind).map(|f| f.id.clone()).collect()
+    GenerationCatalog::baked()
+        .families_for(kind)
+        .map(|f| f.id.clone())
+        .collect()
 }
 
 impl GenerationTiersModal {
     pub fn new(tiers: GenerationTiersConfig) -> Self {
-        Self { tiers, selected: 0, column: TierColumn::Model, typing: None, error: None }
+        Self {
+            tiers,
+            selected: 0,
+            column: TierColumn::Model,
+            typing: None,
+            error: None,
+        }
     }
 
     pub fn rows(&self) -> usize {
@@ -78,7 +91,9 @@ impl GenerationTiersModal {
 
     /// The efforts the row's model accepts, with "(ninguno)" first.
     pub fn effort_options(&self, row: usize) -> Vec<String> {
-        let Some(tier) = self.tier(row) else { return vec![] };
+        let Some(tier) = self.tier(row) else {
+            return vec![];
+        };
         let mut options = vec![NO_EFFORT.to_string()];
         options.extend(tier_options(tier, kind_of(row)).efforts);
         options
@@ -110,7 +125,9 @@ impl GenerationTiersModal {
                 if options.is_empty() {
                     return;
                 }
-                let Some(current) = self.tier(row).map(|t| t.model.clone()) else { return };
+                let Some(current) = self.tier(row).map(|t| t.model.clone()) else {
+                    return;
+                };
                 let at = options.iter().position(|o| *o == current);
                 let n = options.len() as i32;
                 let next = match at {
@@ -151,7 +168,11 @@ impl GenerationTiersModal {
         }
         let accepted = self.effort_options(row);
         if let Some(tier) = self.tier_mut(row) {
-            if tier.default_effort.as_ref().is_some_and(|e| !accepted.contains(e)) {
+            if tier
+                .default_effort
+                .as_ref()
+                .is_some_and(|e| !accepted.contains(e))
+            {
                 tier.default_effort = None;
             }
         }
@@ -160,6 +181,17 @@ impl GenerationTiersModal {
     pub fn type_char(&mut self, c: char) {
         self.column = TierColumn::Model;
         self.typing.get_or_insert_with(String::new).push(c);
+    }
+
+    /// Paste into the model cell. An endpoint is one token with no spaces, and a
+    /// paste often drags a newline or a trailing space along.
+    pub fn paste(&mut self, text: &str) {
+        let clean: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+        if clean.is_empty() {
+            return;
+        }
+        self.column = TierColumn::Model;
+        self.typing.get_or_insert_with(String::new).push_str(&clean);
     }
 
     /// Backspace: delete a typed character, or put the row back to its
@@ -174,7 +206,11 @@ impl GenerationTiersModal {
         }
         let row = self.selected;
         let defaults = GenerationTiersConfig::default();
-        let default = if row < 3 { defaults.image.get(row) } else { defaults.video.get(row - 3) };
+        let default = if row < 3 {
+            defaults.image.get(row)
+        } else {
+            defaults.video.get(row - 3)
+        };
         if let (Some(default), Some(tier)) = (default.cloned(), self.tier_mut(row)) {
             *tier = default;
         }
@@ -192,7 +228,9 @@ impl GenerationTiersModal {
 
 impl App {
     pub(super) fn open_generation_tiers_modal(&mut self) {
-        self.modal = Some(AppModal::GenerationTiers(GenerationTiersModal::new(GenerationTiersConfig::load())));
+        self.modal = Some(AppModal::GenerationTiers(GenerationTiersModal::new(
+            GenerationTiersConfig::load(),
+        )));
     }
 
     /// Keys while the modal is open; true when consumed.
@@ -214,6 +252,17 @@ impl App {
         true
     }
 
+    /// Text pasted (Ctrl+V, Ctrl+Shift+V, middle click) while a model cell can be
+    /// typed into: the generation tiers and the per-task models. True when taken.
+    pub(super) fn modal_text_paste(&mut self, text: &str) -> bool {
+        match self.modal.as_mut() {
+            Some(AppModal::GenerationTiers(modal)) => modal.paste(text),
+            Some(AppModal::TaskModels(modal)) => modal.paste(text),
+            _ => return false,
+        }
+        true
+    }
+
     pub(super) fn generation_tiers_type_char(&mut self, c: char) {
         if let Some(AppModal::GenerationTiers(modal)) = self.modal.as_mut() {
             modal.type_char(c);
@@ -222,7 +271,7 @@ impl App {
 
     /// Esc saves and closes, like `/models`: every change is reversible with
     /// Backspace, and a modal that dropped your choices would be worse.
-    fn close_and_save_generation_tiers(&mut self) -> bool {
+    pub(super) fn close_and_save_generation_tiers(&mut self) -> bool {
         let Some(AppModal::GenerationTiers(modal)) = self.modal.as_mut() else {
             return false;
         };
@@ -230,7 +279,12 @@ impl App {
         let tiers = modal.tiers.clone();
         let saved = GenerationTiersConfig::home_path()
             .ok_or_else(|| "no se encuentra ~/.blazer".to_string())
-            .and_then(|path| tiers.save_to(&path).map(|()| path).map_err(|e| e.to_string()));
+            .and_then(|path| {
+                tiers
+                    .save_to(&path)
+                    .map(|()| path)
+                    .map_err(|e| e.to_string())
+            });
         match saved {
             Ok(path) => {
                 self.modal = None;
@@ -270,14 +324,24 @@ pub fn render_generation_tiers_modal(f: &mut Frame, app: &mut App, theme: &Theme
         theme,
     );
     f.render_widget(block, area);
-    let inner = area.inner(ratatui::layout::Margin { vertical: 1, horizontal: 2 });
+    let inner = area.inner(ratatui::layout::Margin {
+        vertical: 1,
+        horizontal: 2,
+    });
 
     let mut constraints = vec![Constraint::Length(1), Constraint::Length(1)];
     for _ in 0..modal.rows() {
         constraints.push(Constraint::Length(2));
     }
-    constraints.extend([Constraint::Length(1), Constraint::Length(2), Constraint::Min(0)]);
-    let chunks = Layout::default().direction(Direction::Vertical).constraints(constraints).split(inner);
+    constraints.extend([
+        Constraint::Length(1),
+        Constraint::Length(2),
+        Constraint::Min(0),
+    ]);
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints(constraints)
+        .split(inner);
 
     f.render_widget(
         Paragraph::new("Lo que usa el agente al generar desde esta TUI · el esfuerzo es calidad (imagen) o resolución (vídeo)")
@@ -286,18 +350,31 @@ pub fn render_generation_tiers_modal(f: &mut Frame, app: &mut App, theme: &Theme
     );
 
     for row in 0..modal.rows() {
-        let Some(tier) = modal.tier(row) else { continue };
+        let Some(tier) = modal.tier(row) else {
+            continue;
+        };
         let kind = kind_of(row);
         let options = tier_options(tier, kind);
         let selected = row == modal.selected;
-        let kind_label = if kind == GenerationKind::Image { "Imagen" } else { "Vídeo " };
+        let kind_label = if kind == GenerationKind::Image {
+            "Imagen"
+        } else {
+            "Vídeo "
+        };
         let model_cell = match (&modal.typing, selected) {
             (Some(text), true) => format!("{text}▏"),
             _ => options.display_name.clone(),
         };
-        let effort_cell = tier.default_effort.clone().unwrap_or_else(|| NO_EFFORT.to_string());
+        let effort_cell = tier
+            .default_effort
+            .clone()
+            .unwrap_or_else(|| NO_EFFORT.to_string());
         let focus = |column: TierColumn, text: String| {
-            if selected && modal.column == column { format!("[{text}]") } else { text }
+            if selected && modal.column == column {
+                format!("[{text}]")
+            } else {
+                text
+            }
         };
         let line = format!(
             "{}{} · {:<16} {:<34} esfuerzo {}",
@@ -308,7 +385,9 @@ pub fn render_generation_tiers_modal(f: &mut Frame, app: &mut App, theme: &Theme
             focus(TierColumn::Effort, effort_cell),
         );
         let style = if selected {
-            Style::default().fg(theme.primary).add_modifier(Modifier::BOLD)
+            Style::default()
+                .fg(theme.primary)
+                .add_modifier(Modifier::BOLD)
         } else {
             Style::default().fg(theme.fg)
         };
@@ -320,7 +399,10 @@ pub fn render_generation_tiers_modal(f: &mut Frame, app: &mut App, theme: &Theme
             };
             format!("    {} · {}", options.provider, efforts)
         } else {
-            format!("    {} · opciones las comprueba el proveedor al llamar", options.provider)
+            format!(
+                "    {} · opciones las comprueba el proveedor al llamar",
+                options.provider
+            )
         };
         let text = ratatui::text::Text::from(vec![
             ratatui::text::Line::styled(line, style),
@@ -336,7 +418,10 @@ pub fn render_generation_tiers_modal(f: &mut Frame, app: &mut App, theme: &Theme
         chunks[foot],
     );
     if let Some(error) = modal.error.clone() {
-        f.render_widget(Paragraph::new(error).style(Style::default().fg(theme.error)), chunks[foot + 1]);
+        f.render_widget(
+            Paragraph::new(error).style(Style::default().fg(theme.error)),
+            chunks[foot + 1],
+        );
     }
 }
 
@@ -351,9 +436,19 @@ mod tests {
     #[test]
     fn muse_offers_no_effort_and_flare_offers_its_qualities() {
         let m = modal();
-        assert_eq!(m.effort_options(0), vec![NO_EFFORT.to_string()], "Ember is Muse");
-        assert!(m.effort_options(1).contains(&"medium".to_string()), "Bolt is Flare");
-        assert!(m.effort_options(3).contains(&"1080p".to_string()), "video efforts are resolutions");
+        assert_eq!(
+            m.effort_options(0),
+            vec![NO_EFFORT.to_string()],
+            "Ember is Muse"
+        );
+        assert!(
+            m.effort_options(1).contains(&"medium".to_string()),
+            "Bolt is Flare"
+        );
+        assert!(
+            m.effort_options(3).contains(&"1080p".to_string()),
+            "video efforts are resolutions"
+        );
     }
 
     #[test]
@@ -369,7 +464,11 @@ mod tests {
             m.cycle(1);
         }
         assert_eq!(m.tier(1).unwrap().model, "muse");
-        assert_eq!(m.tier(1).unwrap().default_effort, None, "Muse has no medium");
+        assert_eq!(
+            m.tier(1).unwrap().default_effort,
+            None,
+            "Muse has no medium"
+        );
     }
 
     #[test]
@@ -395,6 +494,58 @@ mod tests {
         assert_eq!(tier.model, "openrouter:google/veo-3.1");
         assert_eq!(tier.provider, GenerationProvider::OpenRouter);
         m.backspace();
-        assert_eq!(m.tier(3).unwrap(), &GenerationTiersConfig::default().video[0]);
+        assert_eq!(
+            m.tier(3).unwrap(),
+            &GenerationTiersConfig::default().video[0]
+        );
+    }
+
+    #[test]
+    fn a_pasted_endpoint_lands_in_the_model_cell_without_its_trailing_newline() {
+        let mut app = App::default();
+        app.open_generation_tiers_modal();
+        assert!(app.modal_text_paste("fal-ai/ltx-video\n"));
+        let Some(AppModal::GenerationTiers(modal)) = app.modal.as_mut() else {
+            panic!("modal closed")
+        };
+        assert_eq!(modal.typing.as_deref(), Some("fal-ai/ltx-video"));
+        modal.commit_typing();
+        assert_eq!(modal.tiers.image[0].model, "fal-ai/ltx-video");
+    }
+
+    #[test]
+    fn paste_does_nothing_outside_the_modals_with_a_model_cell() {
+        let mut app = App::default();
+        assert!(!app.modal_text_paste("anything"));
+    }
+
+    // The report: «escribí un endpoint en Ember y salía Wan». The whole path, as
+    // the keys take it: select the video Ember row, type, Esc — then load the
+    // file back the way the next generation does and resolve «ember» with it.
+    #[test]
+    fn typing_an_endpoint_on_the_video_ember_row_and_pressing_esc_makes_ember_use_it() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("generation.json");
+        std::env::set_var("BLAZER_GENERATION_FILE", &file);
+        let mut app = App::default();
+        app.open_generation_tiers_modal();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        for _ in 0..3 {
+            assert!(app.handle_task_models_key(key(KeyCode::Down)));
+        }
+        for c in "fal-ai/ltx-video".chars() {
+            app.generation_tiers_type_char(c);
+        }
+        assert!(
+            app.handle_task_models_key(key(KeyCode::Esc)),
+            "Esc is taken by the modal"
+        );
+        let saved = std::fs::read_to_string(&file).expect("Esc wrote the file");
+        let loaded = GenerationTiersConfig::load();
+        std::env::remove_var("BLAZER_GENERATION_FILE");
+        assert!(saved.contains("fal-ai/ltx-video"), "{saved}");
+        assert_eq!(loaded.video[0].model, "fal-ai/ltx-video");
+        assert!(app.modal.is_none(), "the modal closed");
     }
 }

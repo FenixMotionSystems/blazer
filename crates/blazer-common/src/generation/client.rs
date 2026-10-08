@@ -15,9 +15,16 @@ use tokio_util::sync::CancellationToken;
 pub enum GeneratedFile {
     /// Fetch it from here. `needs_auth` when the provider wants its key on the
     /// download too (OpenRouter's video content URL).
-    Url { url: String, media_type: Option<String>, needs_auth: bool },
+    Url {
+        url: String,
+        media_type: Option<String>,
+        needs_auth: bool,
+    },
     /// Already downloaded (OpenRouter returns images inline as base64).
-    Bytes { bytes: Vec<u8>, media_type: Option<String> },
+    Bytes {
+        bytes: Vec<u8>,
+        media_type: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -27,6 +34,9 @@ pub struct GenerationOutcome {
     pub cost_usd: Option<f64>,
     /// The provider's id for the job, for the spend ledger and for support.
     pub job_id: Option<String>,
+    /// How many billing units fal says the job used (`x-fal-billable-units`).
+    /// Times the endpoint's rate this is what was charged.
+    pub billable_units: Option<f64>,
 }
 
 /// Progress while a queued job runs, for the interface's animation.
@@ -65,7 +75,10 @@ fn provider_error(provider: &str, status: reqwest::StatusCode, body: &str) -> St
     let detail = serde_json::from_str::<Value>(body)
         .ok()
         .and_then(|v| {
-            let d = v.get("detail").or_else(|| v.get("error")).or_else(|| v.get("message"))?;
+            let d = v
+                .get("detail")
+                .or_else(|| v.get("error"))
+                .or_else(|| v.get("message"))?;
             Some(match d {
                 Value::String(s) => s.clone(),
                 Value::Array(items) => items
@@ -78,7 +91,11 @@ fn provider_error(provider: &str, status: reqwest::StatusCode, body: &str) -> St
                             .and_then(|loc| loc.last())
                             .and_then(Value::as_str)
                             .unwrap_or("");
-                        if field.is_empty() { msg.to_string() } else { format!("{field}: {msg}") }
+                        if field.is_empty() {
+                            msg.to_string()
+                        } else {
+                            format!("{field}: {msg}")
+                        }
                     })
                     .collect::<Vec<_>>()
                     .join("; "),
@@ -94,9 +111,21 @@ fn provider_error(provider: &str, status: reqwest::StatusCode, body: &str) -> St
     format!("{provider} respondió {}: {detail}", status.as_u16())
 }
 
+/// fal reports what a job billed in a response header.
+fn billable_units(headers: &reqwest::header::HeaderMap) -> Option<f64> {
+    headers
+        .get("x-fal-billable-units")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<f64>().ok())
+        .filter(|units| *units > 0.0)
+}
+
 async fn json_or_error(provider: &str, response: reqwest::Response) -> Result<Value, String> {
     let status = response.status();
-    let body = response.text().await.map_err(|e| format!("{provider}: {e}"))?;
+    let body = response
+        .text()
+        .await
+        .map_err(|e| format!("{provider}: {e}"))?;
     if !status.is_success() {
         return Err(provider_error(provider, status, &body));
     }
@@ -120,7 +149,10 @@ fn fal_files(result: &Value) -> Vec<GeneratedFile> {
         if let Some(url) = item.get("url").and_then(Value::as_str) {
             files.push(GeneratedFile::Url {
                 url: url.to_string(),
-                media_type: item.get("content_type").and_then(Value::as_str).map(str::to_string),
+                media_type: item
+                    .get("content_type")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
                 needs_auth: false,
             });
         }
@@ -172,41 +204,53 @@ impl FalClient {
         mut on_progress: impl FnMut(GenerationProgress),
     ) -> Result<GenerationOutcome, String> {
         let url = format!("{}/{}", self.queue_base, endpoint.trim_matches('/'));
-        let submitted = json_or_error(
-            "fal",
-            self.http
-                .post(&url)
-                .header("Authorization", self.auth())
-                .json(body)
-                .send()
-                .await
-                .map_err(|e| format!("fal: no se pudo enviar: {e}"))?,
-        )
-        .await?;
-        let field = |name: &str| submitted.get(name).and_then(Value::as_str).map(str::to_string);
+        let submit_response = self
+            .http
+            .post(&url)
+            .header("Authorization", self.auth())
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| format!("fal: no se pudo enviar: {e}"))?;
+        // The figure can ride any of the three answers; keep the first seen.
+        let mut units_seen = billable_units(submit_response.headers());
+        let submitted = json_or_error("fal", submit_response).await?;
+        let field = |name: &str| {
+            submitted
+                .get(name)
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        };
         let request_id = field("request_id");
-        let (Some(status_url), Some(response_url)) = (field("status_url"), field("response_url")) else {
-            return Err(format!("fal no devolvió dónde consultar el trabajo: {submitted}"));
+        let (Some(status_url), Some(response_url)) = (field("status_url"), field("response_url"))
+        else {
+            return Err(format!(
+                "fal no devolvió dónde consultar el trabajo: {submitted}"
+            ));
         };
         let cancel_url = field("cancel_url");
 
         loop {
             if cancel.is_cancelled() {
                 if let Some(cancel_url) = &cancel_url {
-                    let _ = self.http.put(cancel_url).header("Authorization", self.auth()).send().await;
+                    let _ = self
+                        .http
+                        .put(cancel_url)
+                        .header("Authorization", self.auth())
+                        .send()
+                        .await;
                 }
                 return Err("cancelado: la generación se ha detenido".into());
             }
-            let status = json_or_error(
-                "fal",
-                self.http
-                    .get(&status_url)
-                    .header("Authorization", self.auth())
-                    .send()
-                    .await
-                    .map_err(|e| format!("fal: no se pudo consultar el estado: {e}"))?,
-            )
-            .await?;
+            let status_response = self
+                .http
+                .get(&status_url)
+                .header("Authorization", self.auth())
+                .send()
+                .await
+                .map_err(|e| format!("fal: no se pudo consultar el estado: {e}"))?;
+            units_seen = billable_units(status_response.headers()).or(units_seen);
+            let status = json_or_error("fal", status_response).await?;
             match status.get("status").and_then(Value::as_str).unwrap_or("") {
                 "COMPLETED" => break,
                 "IN_QUEUE" => on_progress(GenerationProgress::Queued {
@@ -220,21 +264,28 @@ impl FalClient {
             }
         }
 
-        let result = json_or_error(
-            "fal",
-            self.http
-                .get(&response_url)
-                .header("Authorization", self.auth())
-                .send()
-                .await
-                .map_err(|e| format!("fal: no se pudo leer el resultado: {e}"))?,
-        )
-        .await?;
+        let response = self
+            .http
+            .get(&response_url)
+            .header("Authorization", self.auth())
+            .send()
+            .await
+            .map_err(|e| format!("fal: no se pudo leer el resultado: {e}"))?;
+        // Read the header before the body consumes the response.
+        let units = billable_units(response.headers()).or(units_seen);
+        let result = json_or_error("fal", response).await?;
         let files = fal_files(&result);
         if files.is_empty() {
-            return Err(format!("fal terminó sin archivos en el resultado: {result}"));
+            return Err(format!(
+                "fal terminó sin archivos en el resultado: {result}"
+            ));
         }
-        Ok(GenerationOutcome { files, cost_usd: None, job_id: request_id })
+        Ok(GenerationOutcome {
+            files,
+            cost_usd: None,
+            job_id: request_id,
+            billable_units: units,
+        })
     }
 }
 
@@ -263,7 +314,10 @@ impl OpenRouterClient {
     }
 
     fn cost_of(value: &Value) -> Option<f64> {
-        value.get("usage").and_then(|u| u.get("cost")).and_then(Value::as_f64)
+        value
+            .get("usage")
+            .and_then(|u| u.get("cost"))
+            .and_then(Value::as_f64)
     }
 
     /// `POST /images`: synchronous, images come back inline.
@@ -280,21 +334,38 @@ impl OpenRouterClient {
         )
         .await?;
         let mut files = Vec::new();
-        for item in result.get("data").and_then(Value::as_array).into_iter().flatten() {
-            let media_type = item.get("media_type").and_then(Value::as_str).map(str::to_string);
+        for item in result
+            .get("data")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            let media_type = item
+                .get("media_type")
+                .and_then(Value::as_str)
+                .map(str::to_string);
             if let Some(b64) = item.get("b64_json").and_then(Value::as_str) {
                 let bytes = base64::engine::general_purpose::STANDARD
                     .decode(b64)
                     .map_err(|e| format!("OpenRouter devolvió una imagen ilegible: {e}"))?;
                 files.push(GeneratedFile::Bytes { bytes, media_type });
             } else if let Some(url) = item.get("url").and_then(Value::as_str) {
-                files.push(GeneratedFile::Url { url: url.to_string(), media_type, needs_auth: false });
+                files.push(GeneratedFile::Url {
+                    url: url.to_string(),
+                    media_type,
+                    needs_auth: false,
+                });
             }
         }
         if files.is_empty() {
             return Err(format!("OpenRouter terminó sin imágenes: {result}"));
         }
-        Ok(GenerationOutcome { files, cost_usd: Self::cost_of(&result), job_id: None })
+        Ok(GenerationOutcome {
+            files,
+            cost_usd: Self::cost_of(&result),
+            job_id: None,
+            billable_units: None,
+        })
     }
 
     /// `POST /videos`, then poll until done. The content URLs need the key.
@@ -315,7 +386,10 @@ impl OpenRouterClient {
                 .map_err(|e| format!("OpenRouter: no se pudo enviar: {e}"))?,
         )
         .await?;
-        let id = submitted.get("id").and_then(Value::as_str).map(str::to_string);
+        let id = submitted
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_string);
         let polling_url = submitted
             .get("polling_url")
             .and_then(Value::as_str)
@@ -354,16 +428,27 @@ impl OpenRouterClient {
                     if files.is_empty() {
                         return Err(format!("OpenRouter terminó sin vídeo: {status}"));
                     }
-                    return Ok(GenerationOutcome { files, cost_usd: Self::cost_of(&status), job_id: id });
+                    return Ok(GenerationOutcome {
+                        files,
+                        cost_usd: Self::cost_of(&status),
+                        job_id: id,
+                        billable_units: None,
+                    });
                 }
                 "pending" => on_progress(GenerationProgress::Queued { position: None }),
                 "in_progress" => on_progress(GenerationProgress::Running),
                 other => {
                     let why = status
                         .get("error")
-                        .map(|e| e.as_str().map(str::to_string).unwrap_or_else(|| e.to_string()))
+                        .map(|e| {
+                            e.as_str()
+                                .map(str::to_string)
+                                .unwrap_or_else(|| e.to_string())
+                        })
                         .unwrap_or_else(|| other.to_string());
-                    return Err(format!("OpenRouter: el vídeo no se generó ({other}): {why}"));
+                    return Err(format!(
+                        "OpenRouter: el vídeo no se generó ({other}): {why}"
+                    ));
                 }
             }
             let _ = pause(self.poll_every, cancel).await;
@@ -371,7 +456,9 @@ impl OpenRouterClient {
     }
 
     /// `GET /videos/models`: what each video model accepts.
-    pub async fn video_models(&self) -> Result<Vec<super::openrouter_input::OpenRouterVideoModel>, String> {
+    pub async fn video_models(
+        &self,
+    ) -> Result<Vec<super::openrouter_input::OpenRouterVideoModel>, String> {
         let listing = json_or_error(
             "OpenRouter",
             self.http
@@ -383,7 +470,8 @@ impl OpenRouterClient {
         )
         .await?;
         let items = listing.get("data").cloned().unwrap_or(listing);
-        serde_json::from_value(items).map_err(|e| format!("OpenRouter: listado de modelos ilegible: {e}"))
+        serde_json::from_value(items)
+            .map_err(|e| format!("OpenRouter: listado de modelos ilegible: {e}"))
     }
 
     pub fn key_header(&self) -> String {
@@ -398,7 +486,10 @@ pub async fn download(url: &str, auth: Option<&str>) -> Result<Vec<u8>, String> 
     if let Some(auth) = auth {
         request = request.header("Authorization", auth);
     }
-    let response = request.send().await.map_err(|e| format!("no se pudo descargar {url}: {e}"))?;
+    let response = request
+        .send()
+        .await
+        .map_err(|e| format!("no se pudo descargar {url}: {e}"))?;
     let status = response.status();
     if !status.is_success() {
         let body = response.text().await.unwrap_or_default();
@@ -451,7 +542,9 @@ mod tests {
             let mock = self.clone();
             tokio::spawn(async move {
                 loop {
-                    let Ok((mut socket, _)) = listener.accept().await else { break };
+                    let Ok((mut socket, _)) = listener.accept().await else {
+                        break;
+                    };
                     let mock = mock.clone();
                     tokio::spawn(async move {
                         let mut buf = Vec::new();
@@ -490,17 +583,25 @@ mod tests {
                             .lines()
                             .find_map(|l| {
                                 let (k, v) = l.split_once(':')?;
-                                k.eq_ignore_ascii_case("authorization").then(|| v.trim().to_string())
+                                k.eq_ignore_ascii_case("authorization")
+                                    .then(|| v.trim().to_string())
                             })
                             .unwrap_or_default();
-                        mock.seen.lock().unwrap().push((method.clone(), path.clone(), auth, body));
+                        mock.seen
+                            .lock()
+                            .unwrap()
+                            .push((method.clone(), path.clone(), auth, body));
                         let (status, reply) = {
                             let mut routes = mock.routes.lock().unwrap();
                             routes
                                 .iter_mut()
                                 .find(|(m, p, _)| *m == method && *p == path)
                                 .and_then(|(_, _, replies)| {
-                                    if replies.len() > 1 { replies.pop_front() } else { replies.front().cloned() }
+                                    if replies.len() > 1 {
+                                        replies.pop_front()
+                                    } else {
+                                        replies.front().cloned()
+                                    }
                                 })
                                 .unwrap_or((404, "{\"detail\":\"no route\"}".into()))
                         };
@@ -528,9 +629,24 @@ mod tests {
                 r#"{{"request_id":"r1","status_url":"{base}/meta/muse-image/requests/r1/status","response_url":"{base}/meta/muse-image/requests/r1","cancel_url":"{base}/meta/muse-image/requests/r1/cancel"}}"#
             ),
         );
-        mock.on("GET", "/meta/muse-image/requests/r1/status", 200, r#"{"status":"IN_QUEUE","queue_position":2}"#)
-            .on("GET", "/meta/muse-image/requests/r1/status", 200, r#"{"status":"IN_PROGRESS"}"#)
-            .on("GET", "/meta/muse-image/requests/r1/status", 200, r#"{"status":"COMPLETED"}"#);
+        mock.on(
+            "GET",
+            "/meta/muse-image/requests/r1/status",
+            200,
+            r#"{"status":"IN_QUEUE","queue_position":2}"#,
+        )
+        .on(
+            "GET",
+            "/meta/muse-image/requests/r1/status",
+            200,
+            r#"{"status":"IN_PROGRESS"}"#,
+        )
+        .on(
+            "GET",
+            "/meta/muse-image/requests/r1/status",
+            200,
+            r#"{"status":"COMPLETED"}"#,
+        );
         mock.on(
             "GET",
             "/meta/muse-image/requests/r1",
@@ -538,7 +654,9 @@ mod tests {
             r#"{"images":[{"url":"https://cdn.fal/a.webp","content_type":"image/webp"},{"url":"https://cdn.fal/b.webp","content_type":"image/webp"}]}"#,
         );
 
-        let client = FalClient::new("secret").with_queue_base(&base).with_poll_every(Duration::from_millis(5));
+        let client = FalClient::new("secret")
+            .with_queue_base(&base)
+            .with_poll_every(Duration::from_millis(5));
         let mut progress = Vec::new();
         let outcome = client
             .run(
@@ -554,8 +672,16 @@ mod tests {
         assert_eq!(
             outcome.files,
             vec![
-                GeneratedFile::Url { url: "https://cdn.fal/a.webp".into(), media_type: Some("image/webp".into()), needs_auth: false },
-                GeneratedFile::Url { url: "https://cdn.fal/b.webp".into(), media_type: Some("image/webp".into()), needs_auth: false },
+                GeneratedFile::Url {
+                    url: "https://cdn.fal/a.webp".into(),
+                    media_type: Some("image/webp".into()),
+                    needs_auth: false
+                },
+                GeneratedFile::Url {
+                    url: "https://cdn.fal/b.webp".into(),
+                    media_type: Some("image/webp".into()),
+                    needs_auth: false
+                },
             ]
         );
         assert!(progress.contains(&GenerationProgress::Queued { position: Some(2) }));
@@ -573,26 +699,57 @@ mod tests {
             "POST",
             "/bytedance/seedance-2.0/text-to-video",
             200,
-            &format!(r#"{{"request_id":"v1","status_url":"{base}/s/v1","response_url":"{base}/r/v1"}}"#),
+            &format!(
+                r#"{{"request_id":"v1","status_url":"{base}/s/v1","response_url":"{base}/r/v1"}}"#
+            ),
         );
         mock.on("GET", "/s/v1", 200, r#"{"status":"COMPLETED"}"#);
-        mock.on("GET", "/r/v1", 200, r#"{"video":{"url":"https://cdn.fal/v.mp4","content_type":"video/mp4"}}"#);
-        let client = FalClient::new("k").with_queue_base(&base).with_poll_every(Duration::from_millis(5));
+        mock.on(
+            "GET",
+            "/r/v1",
+            200,
+            r#"{"video":{"url":"https://cdn.fal/v.mp4","content_type":"video/mp4"}}"#,
+        );
+        let client = FalClient::new("k")
+            .with_queue_base(&base)
+            .with_poll_every(Duration::from_millis(5));
         let outcome = client
-            .run("bytedance/seedance-2.0/text-to-video", &serde_json::json!({"prompt":"p"}), &CancellationToken::new(), |_| {})
+            .run(
+                "bytedance/seedance-2.0/text-to-video",
+                &serde_json::json!({"prompt":"p"}),
+                &CancellationToken::new(),
+                |_| {},
+            )
             .await
             .unwrap();
         assert_eq!(
             outcome.files,
-            vec![GeneratedFile::Url { url: "https://cdn.fal/v.mp4".into(), media_type: Some("video/mp4".into()), needs_auth: false }]
+            vec![GeneratedFile::Url {
+                url: "https://cdn.fal/v.mp4".into(),
+                media_type: Some("video/mp4".into()),
+                needs_auth: false
+            }]
         );
 
-        mock.on("POST", "/bad/endpoint", 422, r#"{"detail":[{"msg":"field required","loc":["body","image_url"]}]}"#);
+        mock.on(
+            "POST",
+            "/bad/endpoint",
+            422,
+            r#"{"detail":[{"msg":"field required","loc":["body","image_url"]}]}"#,
+        );
         let error = client
-            .run("bad/endpoint", &serde_json::json!({}), &CancellationToken::new(), |_| {})
+            .run(
+                "bad/endpoint",
+                &serde_json::json!({}),
+                &CancellationToken::new(),
+                |_| {},
+            )
             .await
             .unwrap_err();
-        assert!(error.contains("422") && error.contains("field required"), "{error}");
+        assert!(
+            error.contains("422") && error.contains("field required"),
+            "{error}"
+        );
     }
 
     #[tokio::test]
@@ -613,7 +770,10 @@ mod tests {
             .unwrap();
         assert_eq!(
             outcome.files,
-            vec![GeneratedFile::Bytes { bytes: b"\x89PNG fake".to_vec(), media_type: Some("image/png".into()) }]
+            vec![GeneratedFile::Bytes {
+                bytes: b"\x89PNG fake".to_vec(),
+                media_type: Some("image/png".into())
+            }]
         );
         assert_eq!(outcome.cost_usd, Some(0.04));
         assert_eq!(mock.seen()[0].2, "Bearer or-key");
@@ -623,24 +783,39 @@ mod tests {
     async fn openrouter_video_is_submitted_polled_and_fetched_with_the_key() {
         let mock = Mock::default();
         let base = mock.start().await;
-        mock.on("POST", "/videos", 202, &format!(r#"{{"id":"j1","polling_url":"{base}/videos/j1","status":"pending"}}"#));
+        mock.on(
+            "POST",
+            "/videos",
+            202,
+            &format!(r#"{{"id":"j1","polling_url":"{base}/videos/j1","status":"pending"}}"#),
+        );
         mock.on("GET", "/videos/j1", 200, r#"{"id":"j1","status":"in_progress"}"#).on(
             "GET",
             "/videos/j1",
             200,
             &format!(r#"{{"id":"j1","status":"completed","unsigned_urls":["{base}/videos/j1/content?index=0"],"usage":{{"cost":0.25}}}}"#),
         );
-        let client = OpenRouterClient::new("or-key").with_base(&base).with_poll_every(Duration::from_millis(5));
+        let client = OpenRouterClient::new("or-key")
+            .with_base(&base)
+            .with_poll_every(Duration::from_millis(5));
         let mut progress = Vec::new();
         let outcome = client
-            .run_video(&serde_json::json!({"model":"google/veo-3.1","prompt":"p"}), &CancellationToken::new(), |p| progress.push(p))
+            .run_video(
+                &serde_json::json!({"model":"google/veo-3.1","prompt":"p"}),
+                &CancellationToken::new(),
+                |p| progress.push(p),
+            )
             .await
             .unwrap();
         assert_eq!(outcome.cost_usd, Some(0.25));
         assert_eq!(outcome.job_id.as_deref(), Some("j1"));
         assert_eq!(
             outcome.files,
-            vec![GeneratedFile::Url { url: format!("{base}/videos/j1/content?index=0"), media_type: Some("video/mp4".into()), needs_auth: true }]
+            vec![GeneratedFile::Url {
+                url: format!("{base}/videos/j1/content?index=0"),
+                media_type: Some("video/mp4".into()),
+                needs_auth: true
+            }]
         );
         assert!(progress.contains(&GenerationProgress::Running));
 
@@ -648,11 +823,27 @@ mod tests {
         // failing job needs its own.
         let mock = Mock::default();
         let base = mock.start().await;
-        let client = OpenRouterClient::new("or-key").with_base(&base).with_poll_every(Duration::from_millis(5));
-        mock.on("POST", "/videos", 202, &format!(r#"{{"id":"j2","polling_url":"{base}/videos/j2"}}"#));
-        mock.on("GET", "/videos/j2", 200, r#"{"id":"j2","status":"failed","error":"content policy"}"#);
+        let client = OpenRouterClient::new("or-key")
+            .with_base(&base)
+            .with_poll_every(Duration::from_millis(5));
+        mock.on(
+            "POST",
+            "/videos",
+            202,
+            &format!(r#"{{"id":"j2","polling_url":"{base}/videos/j2"}}"#),
+        );
+        mock.on(
+            "GET",
+            "/videos/j2",
+            200,
+            r#"{"id":"j2","status":"failed","error":"content policy"}"#,
+        );
         let error = client
-            .run_video(&serde_json::json!({"model":"m","prompt":"p"}), &CancellationToken::new(), |_| {})
+            .run_video(
+                &serde_json::json!({"model":"m","prompt":"p"}),
+                &CancellationToken::new(),
+                |_| {},
+            )
             .await
             .unwrap_err();
         assert!(error.contains("content policy"), "{error}");
@@ -663,17 +854,32 @@ mod tests {
         let mock = Mock::default();
         let base = mock.start().await;
         mock.on("POST", "/x/y", 200, &format!(r#"{{"request_id":"c1","status_url":"{base}/s/c1","response_url":"{base}/r/c1","cancel_url":"{base}/c/c1"}}"#));
-        mock.on("GET", "/s/c1", 200, r#"{"status":"IN_QUEUE","queue_position":9}"#);
+        mock.on(
+            "GET",
+            "/s/c1",
+            200,
+            r#"{"status":"IN_QUEUE","queue_position":9}"#,
+        );
         mock.on("PUT", "/c/c1", 202, r#"{}"#);
-        let client = FalClient::new("k").with_queue_base(&base).with_poll_every(Duration::from_millis(5));
+        let client = FalClient::new("k")
+            .with_queue_base(&base)
+            .with_poll_every(Duration::from_millis(5));
         let cancel = CancellationToken::new();
         let trigger = cancel.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(40)).await;
             trigger.cancel();
         });
-        let error = client.run("x/y", &serde_json::json!({}), &cancel, |_| {}).await.unwrap_err();
+        let error = client
+            .run("x/y", &serde_json::json!({}), &cancel, |_| {})
+            .await
+            .unwrap_err();
         assert!(error.contains("cancel"), "{error}");
-        assert!(mock.seen().iter().any(|(m, p, ..)| m == "PUT" && p == "/c/c1"), "the queued job is cancelled at fal too");
+        assert!(
+            mock.seen()
+                .iter()
+                .any(|(m, p, ..)| m == "PUT" && p == "/c/c1"),
+            "the queued job is cancelled at fal too"
+        );
     }
 }
