@@ -122,6 +122,9 @@ async fn run_provider(
             StreamEvent::Reasoning(_) => {}
             // Same: subscription windows are neither.
             StreamEvent::Usage(_) => {}
+            // And neither is the cache split — this harness counts turns, not
+            // money.
+            StreamEvent::CacheUsage { .. } => {}
             StreamEvent::Done { .. } => return Ok((text, tool_calls)),
             StreamEvent::Error { message } => return Err(message),
         }

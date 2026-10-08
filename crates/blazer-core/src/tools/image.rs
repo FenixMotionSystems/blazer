@@ -303,7 +303,8 @@ pub async fn analyze(
             StreamEvent::ToolCalls(_) => {}
             // One-shot helper call: the description is the product, and there is
             // no next turn to replay reasoning into.
-            StreamEvent::Reasoning(_) | StreamEvent::Usage(_) => {}
+            // The cache split rides the main turn's bill, not this helper's.
+            StreamEvent::Reasoning(_) | StreamEvent::Usage(_) | StreamEvent::CacheUsage { .. } => {}
         }
     }
 

@@ -327,7 +327,10 @@ pub async fn spawn_supershell_in_dir(
         .await
         .is_ok()
     {
-        let mut writer = handle.stdin_writer.lock().unwrap_or_else(|e| e.into_inner());
+        let mut writer = handle
+            .stdin_writer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         // Row 1, column 1. SuperShell has no visible cursor of its own; ConPTY
         // only needs a syntactically valid CPR to finish initialization.
         let _ = writer.write_all(b"\x1b[1;1R");

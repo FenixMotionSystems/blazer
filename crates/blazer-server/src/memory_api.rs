@@ -28,7 +28,11 @@ pub struct MemoryContent {
 /// Returns an error if the scope is unknown.
 fn scope_dir(state: &crate::AppState, scope: &str) -> Result<PathBuf, StatusCode> {
     let base_dir = PathBuf::from(&state.config.storage.worktrees_dir);
-    scope_dir_in(&base_dir, state.config.agent.default_surface.as_str(), scope)
+    scope_dir_in(
+        &base_dir,
+        state.config.agent.default_surface.as_str(),
+        scope,
+    )
 }
 
 /// The path half of `scope_dir`, free of `AppState` so it can be tested for what

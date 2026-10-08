@@ -38,8 +38,9 @@ fn has(args: &[String], flags: &[&str]) -> bool {
 /// Short flags can be bundled (`-fd`, `-fdx`): true when any bundled short
 /// option contains `letter`.
 fn has_short(args: &[String], letter: char) -> bool {
-    args.iter()
-        .any(|a| a.starts_with('-') && !a.starts_with("--") && a.len() > 1 && a[1..].contains(letter))
+    args.iter().any(|a| {
+        a.starts_with('-') && !a.starts_with("--") && a.len() > 1 && a[1..].contains(letter)
+    })
 }
 
 pub(crate) fn destructive_kind(subcommand: &str, args: &[String]) -> Option<Destructive> {
@@ -70,11 +71,33 @@ pub(crate) fn destructive_kind(subcommand: &str, args: &[String]) -> Option<Dest
             force_delete.then_some(Destructive::ForceDeleteBranch)
         }
         "push" => {
-            let forced = has(args, &["-f", "--force", "--force-with-lease", "--force-if-includes", "--mirror", "--delete", "-d"])
-                || args.iter().any(|a| a.starts_with("--force-with-lease=") || (a.starts_with('+') && a.len() > 1));
+            let forced = has(
+                args,
+                &[
+                    "-f",
+                    "--force",
+                    "--force-with-lease",
+                    "--force-if-includes",
+                    "--mirror",
+                    "--delete",
+                    "-d",
+                ],
+            ) || args.iter().any(|a| {
+                a.starts_with("--force-with-lease=") || (a.starts_with('+') && a.len() > 1)
+            });
             forced.then_some(Destructive::ForcePush)
         }
-        "rebase" if !has(args, &["--continue", "--skip", "--edit-todo", "--show-current-patch"]) => {
+        "rebase"
+            if !has(
+                args,
+                &[
+                    "--continue",
+                    "--skip",
+                    "--edit-todo",
+                    "--show-current-patch",
+                ],
+            ) =>
+        {
             Some(Destructive::RewriteHistory)
         }
         "commit" if has(args, &["--amend"]) => Some(Destructive::RewriteHistory),
@@ -134,7 +157,9 @@ pub(crate) async fn backup_before(
     ) {
         if let Ok(head) = git(cwd, &["rev-parse", "--verify", "HEAD"]).await {
             let r = save_ref(cwd, &format!("{stamp}-head"), &head).await?;
-            saved.push(format!("commit anterior: {r} (recuperar: git reset --hard {r})"));
+            saved.push(format!(
+                "commit anterior: {r} (recuperar: git reset --hard {r})"
+            ));
         }
     }
 
@@ -160,9 +185,21 @@ pub(crate) async fn backup_before(
         }
         Destructive::ForceDeleteBranch => {
             for branch in args.iter().filter(|a| !a.starts_with('-')) {
-                if let Ok(tip) = git(cwd, &["rev-parse", "--verify", &format!("refs/heads/{branch}")]).await {
-                    let r = save_ref(cwd, &format!("{stamp}-rama-{}", branch.replace('/', "_")), &tip).await?;
-                    saved.push(format!("rama {branch}: {r} (recuperar: git branch {branch} {r})"));
+                if let Ok(tip) = git(
+                    cwd,
+                    &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
+                )
+                .await
+                {
+                    let r = save_ref(
+                        cwd,
+                        &format!("{stamp}-rama-{}", branch.replace('/', "_")),
+                        &tip,
+                    )
+                    .await?;
+                    saved.push(format!(
+                        "rama {branch}: {r} (recuperar: git branch {branch} {r})"
+                    ));
                 }
             }
         }
@@ -177,14 +214,21 @@ pub(crate) async fn backup_before(
             }
         }
         Destructive::DropStash => {
-            let listing = git(cwd, &["stash", "list", "--format=%H"]).await.unwrap_or_default();
+            let listing = git(cwd, &["stash", "list", "--format=%H"])
+                .await
+                .unwrap_or_default();
             let wanted: Vec<&str> = if args.first().map(String::as_str) == Some("clear") {
                 listing.lines().collect()
             } else {
                 // `stash drop` without an argument drops stash@{0}.
                 let idx = args
                     .get(1)
-                    .and_then(|s| s.trim_start_matches("stash@{").trim_end_matches('}').parse::<usize>().ok())
+                    .and_then(|s| {
+                        s.trim_start_matches("stash@{")
+                            .trim_end_matches('}')
+                            .parse::<usize>()
+                            .ok()
+                    })
                     .unwrap_or(0);
                 listing.lines().nth(idx).into_iter().collect()
             };
@@ -209,11 +253,21 @@ pub(crate) async fn backup_before(
 }
 
 /// Copy what `clean` is about to delete (non-ignored untracked files only).
-async fn backup_untracked(args: &[String], cwd: Option<&Path>, stamp: &str) -> Result<Option<String>> {
+async fn backup_untracked(
+    args: &[String],
+    cwd: Option<&Path>,
+    stamp: &str,
+) -> Result<Option<String>> {
     // Machine-readable list of untracked, non-ignored files (never parse
     // `clean -n` prose: it is translated). A superset of what `clean` without
     // `-d` removes — backing up a little more is harmless.
-    let mut list: Vec<&str> = vec!["ls-files", "--others", "--exclude-standard", "--full-name", "-z"];
+    let mut list: Vec<&str> = vec![
+        "ls-files",
+        "--others",
+        "--exclude-standard",
+        "--full-name",
+        "-z",
+    ];
     if let Some(i) = args.iter().position(|a| a == "--") {
         list.push("--");
         list.extend(args[i + 1..].iter().map(String::as_str));
@@ -284,34 +338,81 @@ mod tests {
 
     #[test]
     fn classifies_what_can_lose_work_and_leaves_the_rest() {
-        assert_eq!(destructive_kind("reset", &s(&["--hard", "HEAD~1"])), Some(Destructive::ResetHard));
+        assert_eq!(
+            destructive_kind("reset", &s(&["--hard", "HEAD~1"])),
+            Some(Destructive::ResetHard)
+        );
         assert_eq!(destructive_kind("reset", &s(&["--soft", "HEAD~1"])), None);
-        assert_eq!(destructive_kind("checkout", &s(&["--", "src/a.rs"])), Some(Destructive::DiscardChanges));
+        assert_eq!(
+            destructive_kind("checkout", &s(&["--", "src/a.rs"])),
+            Some(Destructive::DiscardChanges)
+        );
         assert_eq!(destructive_kind("checkout", &s(&["main"])), None);
-        assert_eq!(destructive_kind("restore", &s(&["src/a.rs"])), Some(Destructive::DiscardChanges));
-        assert_eq!(destructive_kind("restore", &s(&["--staged", "src/a.rs"])), None);
-        assert_eq!(destructive_kind("clean", &s(&["-fd"])), Some(Destructive::Clean));
+        assert_eq!(
+            destructive_kind("restore", &s(&["src/a.rs"])),
+            Some(Destructive::DiscardChanges)
+        );
+        assert_eq!(
+            destructive_kind("restore", &s(&["--staged", "src/a.rs"])),
+            None
+        );
+        assert_eq!(
+            destructive_kind("clean", &s(&["-fd"])),
+            Some(Destructive::Clean)
+        );
         assert_eq!(destructive_kind("clean", &s(&["-nd"])), None);
-        assert_eq!(destructive_kind("branch", &s(&["-D", "feat"])), Some(Destructive::ForceDeleteBranch));
+        assert_eq!(
+            destructive_kind("branch", &s(&["-D", "feat"])),
+            Some(Destructive::ForceDeleteBranch)
+        );
         assert_eq!(destructive_kind("branch", &s(&["-d", "feat"])), None);
-        assert_eq!(destructive_kind("push", &s(&["--force", "origin", "main"])), Some(Destructive::ForcePush));
-        assert_eq!(destructive_kind("push", &s(&["origin", "+main"])), Some(Destructive::ForcePush));
+        assert_eq!(
+            destructive_kind("push", &s(&["--force", "origin", "main"])),
+            Some(Destructive::ForcePush)
+        );
+        assert_eq!(
+            destructive_kind("push", &s(&["origin", "+main"])),
+            Some(Destructive::ForcePush)
+        );
         assert_eq!(destructive_kind("push", &s(&["origin", "main"])), None);
-        assert_eq!(destructive_kind("rebase", &s(&["-i", "HEAD~3"])), Some(Destructive::RewriteHistory));
+        assert_eq!(
+            destructive_kind("rebase", &s(&["-i", "HEAD~3"])),
+            Some(Destructive::RewriteHistory)
+        );
         assert_eq!(destructive_kind("rebase", &s(&["--continue"])), None);
-        assert_eq!(destructive_kind("commit", &s(&["--amend", "-m", "x"])), Some(Destructive::RewriteHistory));
-        assert_eq!(destructive_kind("stash", &s(&["drop"])), Some(Destructive::DropStash));
+        assert_eq!(
+            destructive_kind("commit", &s(&["--amend", "-m", "x"])),
+            Some(Destructive::RewriteHistory)
+        );
+        assert_eq!(
+            destructive_kind("stash", &s(&["drop"])),
+            Some(Destructive::DropStash)
+        );
         assert_eq!(destructive_kind("stash", &s(&["pop"])), None);
         assert_eq!(destructive_kind("status", &s(&[])), None);
     }
 
     async fn run(repo: &Path, args: &[&str]) {
-        let out = tokio::process::Command::new("git").args(args).current_dir(repo).output().await.unwrap();
-        assert!(out.status.success(), "git {:?}: {}", args, String::from_utf8_lossy(&out.stderr));
+        let out = tokio::process::Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .await
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?}: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 
     async fn repo_with_commit() -> Option<(tempfile::TempDir, PathBuf)> {
-        if std::process::Command::new("git").arg("--version").output().is_err() {
+        if std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
             return None;
         }
         let dir = tempfile::tempdir().unwrap();
@@ -327,47 +428,89 @@ mod tests {
     }
 
     async fn out(repo: &Path, args: &[&str]) -> String {
-        let o = tokio::process::Command::new("git").args(args).current_dir(repo).output().await.unwrap();
+        let o = tokio::process::Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .await
+            .unwrap();
         String::from_utf8_lossy(&o.stdout).trim().to_string()
     }
 
     #[tokio::test]
     async fn reset_hard_keeps_uncommitted_edits_recoverable() {
-        let Some((_d, repo)) = repo_with_commit().await else { return };
+        let Some((_d, repo)) = repo_with_commit().await else {
+            return;
+        };
         std::fs::write(repo.join("a.txt"), "edited but not committed\n").unwrap();
 
-        let note = backup_before("reset", &s(&["--hard"]), Some(&repo)).await.unwrap().unwrap();
+        let note = backup_before("reset", &s(&["--hard"]), Some(&repo))
+            .await
+            .unwrap()
+            .unwrap();
         assert!(note.contains("refs/blazer/respaldo/"), "{note}");
         run(&repo, &["reset", "--hard", "-q"]).await;
         assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "v1\n");
 
-        let refs = out(&repo, &["for-each-ref", "--format=%(refname)", "refs/blazer/respaldo/"]).await;
-        let changes = refs.lines().find(|r| r.ends_with("-cambios")).expect("changes ref saved");
+        let refs = out(
+            &repo,
+            &[
+                "for-each-ref",
+                "--format=%(refname)",
+                "refs/blazer/respaldo/",
+            ],
+        )
+        .await;
+        let changes = refs
+            .lines()
+            .find(|r| r.ends_with("-cambios"))
+            .expect("changes ref saved");
         run(&repo, &["stash", "apply", "-q", changes]).await;
-        assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "edited but not committed\n");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("a.txt")).unwrap(),
+            "edited but not committed\n"
+        );
     }
 
     #[tokio::test]
     async fn clean_copies_untracked_files_before_they_go() {
-        let Some((_d, repo)) = repo_with_commit().await else { return };
+        let Some((_d, repo)) = repo_with_commit().await else {
+            return;
+        };
         std::fs::create_dir_all(repo.join("scratch")).unwrap();
         std::fs::write(repo.join("scratch/notes.md"), "keep me\n").unwrap();
         std::fs::write(repo.join("loose.txt"), "me too\n").unwrap();
 
-        let note = backup_before("clean", &s(&["-fd"]), Some(&repo)).await.unwrap().unwrap();
+        let note = backup_before("clean", &s(&["-fd"]), Some(&repo))
+            .await
+            .unwrap()
+            .unwrap();
         run(&repo, &["clean", "-fdq"]).await;
         assert!(!repo.join("scratch").exists());
 
         let backups = repo.join(".git/blazer/respaldos");
-        let stamp = std::fs::read_dir(&backups).unwrap().next().unwrap().unwrap().path();
-        assert_eq!(std::fs::read_to_string(stamp.join("scratch/notes.md")).unwrap(), "keep me\n");
-        assert_eq!(std::fs::read_to_string(stamp.join("loose.txt")).unwrap(), "me too\n");
+        let stamp = std::fs::read_dir(&backups)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(
+            std::fs::read_to_string(stamp.join("scratch/notes.md")).unwrap(),
+            "keep me\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(stamp.join("loose.txt")).unwrap(),
+            "me too\n"
+        );
         assert!(note.contains("respaldos"), "{note}");
     }
 
     #[tokio::test]
     async fn force_deleting_a_branch_keeps_its_tip() {
-        let Some((_d, repo)) = repo_with_commit().await else { return };
+        let Some((_d, repo)) = repo_with_commit().await else {
+            return;
+        };
         run(&repo, &["checkout", "-q", "-b", "feat"]).await;
         std::fs::write(repo.join("b.txt"), "feature work\n").unwrap();
         run(&repo, &["add", "b.txt"]).await;
@@ -375,18 +518,34 @@ mod tests {
         let tip = out(&repo, &["rev-parse", "HEAD"]).await;
         run(&repo, &["checkout", "-q", "-"]).await;
 
-        backup_before("branch", &s(&["-D", "feat"]), Some(&repo)).await.unwrap().unwrap();
+        backup_before("branch", &s(&["-D", "feat"]), Some(&repo))
+            .await
+            .unwrap()
+            .unwrap();
         run(&repo, &["branch", "-q", "-D", "feat"]).await;
 
-        let saved = out(&repo, &["for-each-ref", "--format=%(objectname)", "refs/blazer/respaldo/"]).await;
-        assert!(saved.lines().any(|l| l == tip), "branch tip {tip} not saved: {saved}");
+        let saved = out(
+            &repo,
+            &[
+                "for-each-ref",
+                "--format=%(objectname)",
+                "refs/blazer/respaldo/",
+            ],
+        )
+        .await;
+        assert!(
+            saved.lines().any(|l| l == tip),
+            "branch tip {tip} not saved: {saved}"
+        );
     }
 
     /// End to end through the tool: the result tells the model where the
     /// recovery point is.
     #[tokio::test]
     async fn the_git_tool_reports_the_backup_it_made() {
-        let Some((_d, repo)) = repo_with_commit().await else { return };
+        let Some((_d, repo)) = repo_with_commit().await else {
+            return;
+        };
         std::fs::write(repo.join("a.txt"), "unsaved\n").unwrap();
         let result = crate::tools::bash::execute_git(
             &serde_json::json!({
@@ -405,7 +564,9 @@ mod tests {
     /// No recovery point, no destructive command.
     #[tokio::test]
     async fn a_failed_backup_stops_the_command() {
-        let Some((_d, repo)) = repo_with_commit().await else { return };
+        let Some((_d, repo)) = repo_with_commit().await else {
+            return;
+        };
         // A stale lock makes update-ref fail, so the backup cannot be written.
         std::fs::create_dir_all(repo.join(".git/refs/blazer/respaldo")).unwrap();
         std::fs::write(repo.join("a.txt"), "unsaved\n").unwrap();
@@ -436,14 +597,25 @@ mod tests {
             std::fs::set_permissions(&refs_dir, p).unwrap();
         }
         assert!(err.is_err(), "the reset must not run without its backup");
-        assert_eq!(std::fs::read_to_string(repo.join("a.txt")).unwrap(), "unsaved\n");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("a.txt")).unwrap(),
+            "unsaved\n"
+        );
     }
 
     #[tokio::test]
     async fn harmless_commands_save_nothing() {
-        let Some((_d, repo)) = repo_with_commit().await else { return };
-        assert!(backup_before("status", &s(&[]), Some(&repo)).await.unwrap().is_none());
-        assert!(backup_before("checkout", &s(&["-b", "x"]), Some(&repo)).await.unwrap().is_none());
+        let Some((_d, repo)) = repo_with_commit().await else {
+            return;
+        };
+        assert!(backup_before("status", &s(&[]), Some(&repo))
+            .await
+            .unwrap()
+            .is_none());
+        assert!(backup_before("checkout", &s(&["-b", "x"]), Some(&repo))
+            .await
+            .unwrap()
+            .is_none());
         let refs = out(&repo, &["for-each-ref", "refs/blazer/"]).await;
         assert!(refs.is_empty());
     }

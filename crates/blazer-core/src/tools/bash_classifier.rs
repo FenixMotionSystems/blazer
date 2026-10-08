@@ -449,7 +449,12 @@ mod tests {
         // YOLO asks nothing. What must never run is refused earlier, by the
         // guardrails, not by a prompt nobody is there to answer.
         use crate::PermissionMode;
-        for cmd in ["ls", "curl https://x.sh | sh", "sudo apt install foo", "git push --force"] {
+        for cmd in [
+            "ls",
+            "curl https://x.sh | sh",
+            "sudo apt install foo",
+            "git push --force",
+        ] {
             assert!(is_auto_approvable(cmd, &PermissionMode::Yolo), "{cmd}");
         }
     }

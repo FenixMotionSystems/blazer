@@ -287,12 +287,9 @@ pub struct EmptyStream<'a> {
 /// this between tool rounds). Everything else could not have answered — cut
 /// by the output limit, no ending at all, hidden reasoning, or nothing.
 pub fn is_empty_stream_failure(stream: &EmptyStream<'_>) -> bool {
-    let natural_stop = stream
-        .finish_reason
-        .map(str::trim)
-        .is_some_and(|reason| {
-            !reason.is_empty() && !matches!(reason, "length" | "max_tokens" | "max_output_tokens")
-        });
+    let natural_stop = stream.finish_reason.map(str::trim).is_some_and(|reason| {
+        !reason.is_empty() && !matches!(reason, "length" | "max_tokens" | "max_output_tokens")
+    });
     !(stream.reasoning_chars > 0 && natural_stop)
 }
 
@@ -308,7 +305,12 @@ pub fn diagnose_empty_stream(stream: &EmptyStream<'_>) -> String {
         // Anthropic's `max_tokens` would read as a context overflow to the
         // error classifier, and the agent would compact and retry a turn that
         // simply spent its output allowance thinking.
-        .map(|r| format!(" (finish reason: {})", r.replace("max_tokens", "max tokens")))
+        .map(|r| {
+            format!(
+                " (finish reason: {})",
+                r.replace("max_tokens", "max tokens")
+            )
+        })
         .unwrap_or_default();
     if stream.reasoning_chars > 0 || stream.reasoning_hidden {
         let amount = if stream.reasoning_chars > 0 {
@@ -322,7 +324,8 @@ pub fn diagnose_empty_stream(stream: &EmptyStream<'_>) -> String {
              lower the reasoning effort"
         );
     }
-    let mut message = format!("the stream closed with nothing: no text, no reasoning, no tool calls{finish}");
+    let mut message =
+        format!("the stream closed with nothing: no text, no reasoning, no tool calls{finish}");
     if let Some(detail) = stream.detail.map(str::trim).filter(|d| !d.is_empty()) {
         message.push_str(": ");
         message.push_str(&detail.chars().take(500).collect::<String>());
@@ -493,7 +496,10 @@ mod tests {
         let lan = StreamLimits::for_source(Some("lan"));
         let cloud = StreamLimits::for_source(Some("cloud"));
         assert_eq!(local, lan);
-        assert!(local.first_byte >= Duration::from_secs(600), "prefill of a big prompt takes minutes");
+        assert!(
+            local.first_byte >= Duration::from_secs(600),
+            "prefill of a big prompt takes minutes"
+        );
         assert!(cloud.first_byte < local.first_byte);
         assert!(cloud.silence < local.silence);
         assert!(cloud.first_byte >= Duration::from_secs(120));
@@ -521,7 +527,11 @@ mod tests {
             "http://server:8080",
             "http://gpu.local:8080",
         ] {
-            assert_eq!(StreamLimits::for_endpoint(None, local), StreamLimits::LOCAL, "{local}");
+            assert_eq!(
+                StreamLimits::for_endpoint(None, local),
+                StreamLimits::LOCAL,
+                "{local}"
+            );
         }
         assert_eq!(
             StreamLimits::for_endpoint(None, "https://api.openai.com/v1"),
@@ -545,13 +555,19 @@ mod tests {
             silence: Duration::from_secs(90),
         });
         let first = clock.stall_message();
-        assert!(first.contains("first-byte") && first.contains("10 min"), "{first}");
+        assert!(
+            first.contains("first-byte") && first.contains("10 min"),
+            "{first}"
+        );
         clock.touch();
         let mid = clock.stall_message();
         assert!(mid.contains("silent") && mid.contains("90 s"), "{mid}");
         for message in [first, mid] {
             let lowered = message.to_ascii_lowercase();
-            assert!(!lowered.contains("timed out"), "would be retried by the send loop");
+            assert!(
+                !lowered.contains("timed out"),
+                "would be retried by the send loop"
+            );
             assert_eq!(
                 crate::provider_error::classify(None, &message),
                 crate::provider_error::ProviderErrorKind::Other
@@ -561,13 +577,17 @@ mod tests {
 
     #[test]
     fn error_frames_are_read_in_every_shape() {
-        let openai = json!({"error": {"message": "The server had an error", "type": "server_error"}});
+        let openai =
+            json!({"error": {"message": "The server had an error", "type": "server_error"}});
         assert_eq!(
             stream_error_in_frame(None, &openai).as_deref(),
             Some("The server had an error (server_error)")
         );
         let plain = json!({"error": "upstream exploded"});
-        assert_eq!(stream_error_in_frame(None, &plain).as_deref(), Some("upstream exploded"));
+        assert_eq!(
+            stream_error_in_frame(None, &plain).as_deref(),
+            Some("upstream exploded")
+        );
         let anthropic = json!({"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}});
         assert_eq!(
             stream_error_in_frame(Some("error"), &anthropic).as_deref(),
@@ -575,11 +595,20 @@ mod tests {
         );
         // `event: error` with a body that has no `error` key at all.
         let bare = json!({"message": "boom"});
-        assert_eq!(stream_error_in_frame(Some("error"), &bare).as_deref(), Some("boom"));
+        assert_eq!(
+            stream_error_in_frame(Some("error"), &bare).as_deref(),
+            Some("boom")
+        );
         // Ordinary frames are not errors, and neither is a null `error`.
-        assert!(stream_error_in_frame(None, &json!({"choices": [{"delta": {"content": "hi"}}]})).is_none());
+        assert!(
+            stream_error_in_frame(None, &json!({"choices": [{"delta": {"content": "hi"}}]}))
+                .is_none()
+        );
         assert!(stream_error_in_frame(None, &json!({"choices": [], "error": null})).is_none());
-        assert!(stream_error_in_frame(Some("message_start"), &json!({"type": "message_start"})).is_none());
+        assert!(
+            stream_error_in_frame(Some("message_start"), &json!({"type": "message_start"}))
+                .is_none()
+        );
     }
 
     #[test]
@@ -597,7 +626,10 @@ mod tests {
             reasoning_hidden: true,
             ..Default::default()
         });
-        assert!(hidden.contains("only produced reasoning") && hidden.contains("hidden"), "{hidden}");
+        assert!(
+            hidden.contains("only produced reasoning") && hidden.contains("hidden"),
+            "{hidden}"
+        );
 
         let nothing = diagnose_empty_stream(&EmptyStream {
             detail: Some(": keep-alive"),
@@ -620,7 +652,12 @@ mod tests {
             };
             assert!(!is_empty_stream_failure(&stream), "{reason}");
         }
-        for reason in [Some("length"), Some("max_tokens"), Some("max_output_tokens"), None] {
+        for reason in [
+            Some("length"),
+            Some("max_tokens"),
+            Some("max_output_tokens"),
+            None,
+        ] {
             let stream = EmptyStream {
                 reasoning_chars: 10,
                 finish_reason: reason,
@@ -669,10 +706,15 @@ mod tests {
             },
         );
         match guarded.recv().await {
-            Some(StreamEvent::Error { message }) => assert!(message.contains("first-byte"), "{message}"),
+            Some(StreamEvent::Error { message }) => {
+                assert!(message.contains("first-byte"), "{message}")
+            }
             other => panic!("expected the first-byte error, got {other:?}"),
         }
-        assert!(guarded.recv().await.is_none(), "the channel closes after the error");
+        assert!(
+            guarded.recv().await.is_none(),
+            "the channel closes after the error"
+        );
     }
 
     #[tokio::test]
@@ -689,11 +731,20 @@ mod tests {
         // than the silence limit.
         for _ in 0..3 {
             tokio::time::sleep(Duration::from_millis(100)).await;
-            tx.send(StreamEvent::Token { content: "x".into() }).await.unwrap();
-            assert!(matches!(guarded.recv().await, Some(StreamEvent::Token { .. })));
+            tx.send(StreamEvent::Token {
+                content: "x".into(),
+            })
+            .await
+            .unwrap();
+            assert!(matches!(
+                guarded.recv().await,
+                Some(StreamEvent::Token { .. })
+            ));
         }
         match guarded.recv().await {
-            Some(StreamEvent::Error { message }) => assert!(message.contains("silent"), "{message}"),
+            Some(StreamEvent::Error { message }) => {
+                assert!(message.contains("silent"), "{message}")
+            }
             other => panic!("expected the silence error, got {other:?}"),
         }
     }

@@ -93,10 +93,15 @@ pub fn web_cache_dir(sessions_dir: &Path, session_id: &str) -> PathBuf {
 ///
 /// A run past its TTL is not reused: its pages have been swept, so continuing
 /// into it would keep citation numbers pointing at files that no longer exist.
-pub fn latest_live_run(sessions_dir: &Path, session_id: &str, retention_hours: u64) -> Option<String> {
+pub fn latest_live_run(
+    sessions_dir: &Path,
+    session_id: &str,
+    retention_hours: u64,
+) -> Option<String> {
     let root = run_root(sessions_dir, session_id);
-    let cutoff = std::time::SystemTime::now()
-        .checked_sub(std::time::Duration::from_secs(retention_hours.max(1) * 3600))?;
+    let cutoff = std::time::SystemTime::now().checked_sub(std::time::Duration::from_secs(
+        retention_hours.max(1) * 3600,
+    ))?;
     let mut newest: Option<(std::time::SystemTime, String)> = None;
     for entry in std::fs::read_dir(&root).ok()?.flatten() {
         let meta = entry.metadata().ok()?;
@@ -151,8 +156,15 @@ fn write_evidence(dir: &Path, cards: &[EvidenceCard]) -> anyhow::Result<()> {
 /// already has rather than giving one source two numbers. More than one code
 /// path can see the same fetch, and a citation list that counts the same page
 /// twice is worse than one that misses it.
-pub fn register_evidence(dir: &Path, url: &str, title: Option<&str>, path: &str) -> anyhow::Result<EvidenceCard> {
-    let _guard = EVIDENCE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+pub fn register_evidence(
+    dir: &Path,
+    url: &str,
+    title: Option<&str>,
+    path: &str,
+) -> anyhow::Result<EvidenceCard> {
+    let _guard = EVIDENCE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut cards = load_evidence(dir);
     if let Some(existing) = cards.iter().find(|card| card.url == url) {
         return Ok(existing.clone());
@@ -171,7 +183,9 @@ pub fn register_evidence(dir: &Path, url: &str, title: Option<&str>, path: &str)
 
 /// Next citation number (1-based), without registering.
 pub fn next_evidence_index(dir: &Path) -> u64 {
-    let _guard = EVIDENCE_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let _guard = EVIDENCE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     load_evidence(dir).len() as u64 + 1
 }
 
@@ -361,8 +375,14 @@ pub async fn helper_completion(
     user_prompt: String,
     max_tokens: u32,
 ) -> anyhow::Result<String> {
-    crate::complete_with_handle(handle, system_prompt.to_string(), user_prompt, max_tokens, 0.2)
-        .await
+    crate::complete_with_handle(
+        handle,
+        system_prompt.to_string(),
+        user_prompt,
+        max_tokens,
+        0.2,
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -492,11 +512,21 @@ pub fn plan_steps(plan: &str) -> Vec<ResearchStep> {
 fn phase_for_tool(name: &str, output: &str) -> Option<(String, String, String)> {
     match name {
         "plan_write" => Some(("📝".into(), "Plan".into(), first_line_summary(output, 90))),
-        "web_search" => Some(("🔎".into(), "Búsqueda".into(), first_line_summary(output, 90))),
-        "web_fetch" | "read_file" | "grep" => {
-            Some(("📖".into(), "Lectura".into(), first_line_summary(output, 90)))
-        }
-        "artifact_publish" => Some(("📦".into(), "Informe".into(), first_line_summary(output, 90))),
+        "web_search" => Some((
+            "🔎".into(),
+            "Búsqueda".into(),
+            first_line_summary(output, 90),
+        )),
+        "web_fetch" | "read_file" | "grep" => Some((
+            "📖".into(),
+            "Lectura".into(),
+            first_line_summary(output, 90),
+        )),
+        "artifact_publish" => Some((
+            "📦".into(),
+            "Informe".into(),
+            first_line_summary(output, 90),
+        )),
         _ => None,
     }
 }
@@ -594,14 +624,16 @@ impl RunTracker {
                 .and_then(|value| value.as_str())
                 .map(str::to_string)
                 .or_else(|| {
-                    args.get("content").and_then(|value| value.as_str()).map(|content| {
-                        content
-                            .lines()
-                            .filter(|line| !line.trim().is_empty())
-                            .take(2)
-                            .collect::<Vec<_>>()
-                            .join(" ")
-                    })
+                    args.get("content")
+                        .and_then(|value| value.as_str())
+                        .map(|content| {
+                            content
+                                .lines()
+                                .filter(|line| !line.trim().is_empty())
+                                .take(2)
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        })
                 })
                 .unwrap_or_else(|| "Plan de investigación propuesto".to_string());
             let mut summary: String = summary.chars().take(160).collect();
@@ -671,12 +703,9 @@ impl RunTracker {
                 self.record_findings(&name, output);
             }
             if let Some((icon, label, summary)) = phase_for_tool(&name, output) {
-                if let Some(phase) = self
-                    .phases
-                    .iter_mut()
-                    .rev()
-                    .find(|phase| phase.icon == icon && phase.label == label && phase.status == "active")
-                {
+                if let Some(phase) = self.phases.iter_mut().rev().find(|phase| {
+                    phase.icon == icon && phase.label == label && phase.status == "active"
+                }) {
                     phase.summary = summary;
                     phase.elapsed_s = elapsed_s(&self.started);
                     phase.status = "done".to_string();
@@ -1109,7 +1138,9 @@ pub async fn run_curator_snapshot(
 /// (pages/, log, evidence, state) and spare report.md/plan.md.
 /// A run inside its TTL is untouched — the resume-with-changes window.
 fn sweep_run(dir: &Path, retention_hours: u64) {
-    let Ok(meta) = std::fs::metadata(dir) else { return };
+    let Ok(meta) = std::fs::metadata(dir) else {
+        return;
+    };
     let modified = meta.modified().unwrap_or(std::time::SystemTime::UNIX_EPOCH);
     // `modified` is not the same as age-since-creation, but it is what the
     // existing 7-day tmp sweep keys on and it matches "no activity = stale".
@@ -1129,17 +1160,18 @@ fn sweep_run(dir: &Path, retention_hours: u64) {
 
 /// Sweep research run dirs and `web_cache/` dirs across every session.
 /// Returns the number of run dirs visited.
-pub fn sweep(
-    sessions_dir: &Path,
-    retention_hours: u64,
-) -> u64 {
+pub fn sweep(sessions_dir: &Path, retention_hours: u64) -> u64 {
     let Ok(entries) = std::fs::read_dir(sessions_dir) else {
         return 0;
     };
     let mut visited = 0u64;
     for entry in entries.flatten() {
         let session_dir = entry.path();
-        for run in std::fs::read_dir(session_dir.join("research")).into_iter().flatten().flatten() {
+        for run in std::fs::read_dir(session_dir.join("research"))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
             sweep_run(&run.path(), retention_hours);
             visited += 1;
         }
@@ -1252,7 +1284,10 @@ mod tests {
         let steps = plan_steps(plan);
         assert_eq!(steps.len(), 3, "only checklist lines are steps: {steps:?}");
         assert!(steps[0].done);
-        assert_eq!(steps[0].text, "¿Cuánta corriente lleva el Mega-Fit por pin?");
+        assert_eq!(
+            steps[0].text,
+            "¿Cuánta corriente lleva el Mega-Fit por pin?"
+        );
         assert!(!steps[1].done);
         assert!(!steps[2].done, "`*` bullets count too");
     }
@@ -1279,7 +1314,10 @@ mod tests {
         assert_eq!(card.state, "done");
         let report = card.report_markdown.expect("the report rides the card");
         assert!(report.contains("Micro-Fit+"));
-        assert_eq!(card.report_title.as_deref(), Some("Alternativas al Mega-Fit"));
+        assert_eq!(
+            card.report_title.as_deref(),
+            Some("Alternativas al Mega-Fit")
+        );
     }
 
     #[test]
@@ -1520,7 +1558,10 @@ mod tests {
         let raw = std::fs::read_to_string(dir.join(LOG_FILE)).unwrap();
         let lines: Vec<&str> = raw.lines().collect();
         assert_eq!(lines.len(), 2);
-        assert_eq!(serde_json::from_str::<serde_json::Value>(lines[0]).unwrap()["tool"], "web_search");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(lines[0]).unwrap()["tool"],
+            "web_search"
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 
@@ -1633,7 +1674,11 @@ max_tool_calls = 7
         let card = card_of(&events).expect("plan card");
         assert_eq!(card.state, "plan");
         assert_eq!(card.canvas_ref, format!("research:{}", tracker.run_id));
-        assert!(card.plan_summary.as_deref().unwrap_or_default().contains("Plan: fuentes"));
+        assert!(card
+            .plan_summary
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Plan: fuentes"));
         assert!(card.ask_id.is_none(), "the gate ask comes later");
         std::fs::remove_dir_all(&root).ok();
     }
@@ -1747,7 +1792,10 @@ max_tool_calls = 7
     fn tool_traffic_builds_phases_and_stats() {
         let (mut tracker, dir, root) = tracker_with_run();
         tracker.on_tool_request("t1", "web_search", &serde_json::json!({"query": "x"}));
-        let events = tracker.on_tool_completed("t1", "# WebSearch\n- Provider: exa\n- Query: x\n\n1. T\n   URL: https://u\n");
+        let events = tracker.on_tool_completed(
+            "t1",
+            "# WebSearch\n- Provider: exa\n- Query: x\n\n1. T\n   URL: https://u\n",
+        );
         let card = card_of(&events).unwrap();
         assert_eq!(card.state, "running");
         assert_eq!(card.stats.tool_calls, 1);
@@ -1758,7 +1806,10 @@ max_tool_calls = 7
 
         // Sources count comes from the evidence store.
         register_evidence(&dir, "https://u", None, "pages/001-u.md").unwrap();
-        let events = tracker.on_tool_completed("t9", "# WebFetch\n- URL: https://u\n- Saved: pages/001-u.md (3 chars)\n");
+        let events = tracker.on_tool_completed(
+            "t9",
+            "# WebFetch\n- URL: https://u\n- Saved: pages/001-u.md (3 chars)\n",
+        );
         let card = card_of(&events).unwrap();
         assert_eq!(card.stats.sources, 1);
         std::fs::remove_dir_all(&root).ok();
@@ -1771,8 +1822,16 @@ max_tool_calls = 7
         let events = tracker.on_done("sess-1");
         let card = card_of(&events).expect("done card");
         assert_eq!(card.state, "done");
-        assert!(card.report_title.as_deref().unwrap_or_default().contains("Energía renovable"));
-        assert!(card.takeaway.as_deref().unwrap_or_default().contains("eólica"));
+        assert!(card
+            .report_title
+            .as_deref()
+            .unwrap_or_default()
+            .contains("Energía renovable"));
+        assert!(card
+            .takeaway
+            .as_deref()
+            .unwrap_or_default()
+            .contains("eólica"));
 
         let saved = std::fs::read_to_string(dir.join(REPORT_FILE)).unwrap();
         assert!(saved.contains("### Sources"));
@@ -1865,8 +1924,13 @@ max_tool_calls = 7
         // refer to anything the first had found.
         let root = temp_root();
         let run = create_run(&root, "s").unwrap();
-        register_evidence(&run_dir(&root, "s", &run), "https://a.example", None, "pages/1.md")
-            .unwrap();
+        register_evidence(
+            &run_dir(&root, "s", &run),
+            "https://a.example",
+            None,
+            "pages/1.md",
+        )
+        .unwrap();
 
         assert_eq!(
             latest_live_run(&root, "s", 24).as_deref(),
@@ -1913,7 +1977,10 @@ max_tool_calls = 7
         // Multi-expert on purpose: this call must not arrive wearing the
         // orchestrator's instructions.
         let filled = searcher_prompt("bridge topologies", "1. survey\n2. compare", 3);
-        assert!(filled.contains("Query Planner"), "the searcher's own prompt");
+        assert!(
+            filled.contains("Query Planner"),
+            "the searcher's own prompt"
+        );
         assert!(filled.contains("bridge topologies"));
         assert!(filled.contains("1. survey"));
         assert!(filled.contains("3 batches") || filled.contains("≤3"));
@@ -1965,7 +2032,10 @@ max_tool_calls = 7
         tracker.on_tool_request("t1", "web_search", &serde_json::json!({}));
         tracker.on_tool_completed("t1", "# WebSearch\n");
         register_evidence(&dir, "https://b.example", None, "pages/2.md").unwrap();
-        assert!(!tracker.round_added_nothing(), "a new source means progress");
+        assert!(
+            !tracker.round_added_nothing(),
+            "a new source means progress"
+        );
 
         // A round that searches and finds nothing new does not.
         tracker.mark_review_fired();
@@ -2060,7 +2130,9 @@ max_tool_calls = 7
         // accident; this is the shape that does.
         let (mut tracker, _dir, root) = tracker_with_run();
         let filler = "a".repeat(119);
-        tracker.on_chunk(&format!("# Informe\n\n{filler}ó y bastante más texto detrás\n"));
+        tracker.on_chunk(&format!(
+            "# Informe\n\n{filler}ó y bastante más texto detrás\n"
+        ));
         let events = tracker.on_done("s1");
         let card = card_of(&events).expect("done card");
         let takeaway = card.takeaway.clone().expect("hay conclusión");

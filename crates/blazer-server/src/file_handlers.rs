@@ -32,12 +32,19 @@ pub(crate) async fn upload_files_handler(
     // Uploads land in — and are listed from — the pile of the project this
     // session belongs to. Resolved fresh here, never taken from the request.
     let project = crate::runner::project_scope_for_session(&state.config, session_id.trim());
-    match crate::files::save_uploads(&worktrees_dir, &session_id, project.as_deref(), multipart).await {
+    match crate::files::save_uploads(&worktrees_dir, &session_id, project.as_deref(), multipart)
+        .await
+    {
         Ok(result) => {
             if let Ok(mut store) =
                 SessionStore::new_in_dir(sessions_dir(&state.config), &session_id)
             {
-                let _ = crate::files::ensure_session_workspace(&worktrees_dir, &session_id, project.as_deref()).await;
+                let _ = crate::files::ensure_session_workspace(
+                    &worktrees_dir,
+                    &session_id,
+                    project.as_deref(),
+                )
+                .await;
                 for file in &result.files {
                     let _ = store.append(&blazer_core::SessionEntry::Attachment {
                         file_id: file.id.clone(),
@@ -68,7 +75,9 @@ pub(crate) async fn list_files_handler(
     // Uploads land in — and are listed from — the pile of the project this
     // session belongs to. Resolved fresh here, never taken from the request.
     let project = crate::runner::project_scope_for_session(&state.config, session_id.trim());
-    match crate::files::list_session_files(&worktrees_dir, session_id.trim(), project.as_deref()).await {
+    match crate::files::list_session_files(&worktrees_dir, session_id.trim(), project.as_deref())
+        .await
+    {
         Ok(files) => (
             StatusCode::OK,
             axum::Json(serde_json::json!({ "files": files })),
@@ -88,7 +97,14 @@ pub(crate) async fn download_file_handler(
     // Uploads land in — and are listed from — the pile of the project this
     // session belongs to. Resolved fresh here, never taken from the request.
     let project = crate::runner::project_scope_for_session(&state.config, session_id.trim());
-    match crate::files::load_session_file(&worktrees_dir, session_id.trim(), project.as_deref(), file_id.trim()).await {
+    match crate::files::load_session_file(
+        &worktrees_dir,
+        session_id.trim(),
+        project.as_deref(),
+        file_id.trim(),
+    )
+    .await
+    {
         Ok(record) => match tokio::fs::read(&record.absolute_path).await {
             Ok(bytes) => {
                 let headers = [
@@ -161,7 +177,12 @@ pub(crate) async fn publish_artifact_handler(
             if let Ok(mut store) =
                 SessionStore::new_in_dir(sessions_dir(&state.config), &session_id)
             {
-                let _ = crate::files::ensure_session_workspace(&worktrees_dir, &session_id, project.as_deref()).await;
+                let _ = crate::files::ensure_session_workspace(
+                    &worktrees_dir,
+                    &session_id,
+                    project.as_deref(),
+                )
+                .await;
                 let _ = store.append(&blazer_core::SessionEntry::Artifact {
                     artifact_id: record.id.clone(),
                     original_name: record.original_name.clone(),

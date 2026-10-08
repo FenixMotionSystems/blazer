@@ -184,7 +184,6 @@ pub fn global_memory_dir(base_dir: &Path) -> PathBuf {
     base_dir.join("memory").join("global")
 }
 
-
 /// The path a client uses to fetch a stored asset, relative to the worktrees
 /// root.
 ///
@@ -204,7 +203,6 @@ fn asset_relative_path(base_dir: &Path, file_path: &Path) -> String {
         .map(|dir| format!("{}/{}", dir.display(), name).replace('\\', "/"))
         .unwrap_or_else(|| format!("workspaces/{}/assets/{}", current_workspace_id(), name))
 }
-
 
 /// How many assets a migration pass moved, and how many it could not.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -259,8 +257,7 @@ pub async fn migrate_shared_assets_into_projects(
                 // the slug check and being counted as a failure: `failed` has to
                 // mean something went wrong, or nobody will look at it when it
                 // does.
-                (!slug.is_empty() && crate::sync::is_safe_slug(&slug))
-                    .then_some((entry.id, slug))
+                (!slug.is_empty() && crate::sync::is_safe_slug(&slug)).then_some((entry.id, slug))
             })
             .collect();
 
@@ -334,7 +331,6 @@ pub async fn migrate_shared_assets_into_projects(
 
     Ok(report)
 }
-
 
 /// What the manager shows for one project without expanding it.
 ///
@@ -455,7 +451,6 @@ pub async fn summarise_projects(
     Ok(summaries)
 }
 
-
 /// The loose pile: uploads from sessions with no project.
 pub async fn collect_shared_assets(base_dir: &Path) -> Result<Vec<SessionFileRecord>> {
     let mut files = Vec::new();
@@ -481,7 +476,6 @@ pub async fn collect_shared_assets(base_dir: &Path) -> Result<Vec<SessionFileRec
     files.sort_by(|a, b| b.created_at.cmp(&a.created_at));
     Ok(files)
 }
-
 
 /// What happened when a reference was dropped.
 #[derive(Debug, Clone, Default, Serialize, PartialEq, Eq)]
@@ -1094,8 +1088,12 @@ pub async fn attachment_context_note(
         } else {
             lines.push(format!(
                 "- [{}] {} ({}, {}, {} bytes) at {}",
-                record.id, record.original_name, record.kind, record.mime_type,
-                record.size_bytes, record.absolute_path
+                record.id,
+                record.original_name,
+                record.kind,
+                record.mime_type,
+                record.size_bytes,
+                record.absolute_path
             ));
         }
 
@@ -1156,7 +1154,9 @@ async fn pdf_ocr_text(record: &SessionFileRecord, bytes: &[u8]) -> Option<String
             return Some(bound_injected_text(&cached));
         }
     }
-    let (staged, url) = crate::ocr_handlers::stage_pdf_for_glmocr(bytes).await.ok()?;
+    let (staged, url) = crate::ocr_handlers::stage_pdf_for_glmocr(bytes)
+        .await
+        .ok()?;
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(25),
         crate::ocr_handlers::glmocr_parse(vec![url]),
@@ -1874,9 +1874,11 @@ mod tests {
         assert!(Path::new(&second.absolute_path).exists());
 
         // And the surviving session can still open it.
-        assert!(load_session_file(base, "session-b", Some("hypercar"), &second.id)
-            .await
-            .is_ok());
+        assert!(
+            load_session_file(base, "session-b", Some("hypercar"), &second.id)
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]
@@ -2013,7 +2015,10 @@ mod tests {
         let sessions = base.join("sessions").join("web");
         std::fs::create_dir_all(base.join("projects").join("empty")).unwrap();
 
-        assert!(summarise_projects(base, &sessions).await.unwrap().is_empty());
+        assert!(summarise_projects(base, &sessions)
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]
@@ -2247,7 +2252,9 @@ mod tests {
         let base = Path::new("/tmp/blazer-test");
         assert_eq!(
             project_assets_dir(base, Some("fenixmixer-surfaces")),
-            base.join("projects").join("fenixmixer-surfaces").join("assets")
+            base.join("projects")
+                .join("fenixmixer-surfaces")
+                .join("assets")
         );
     }
 
@@ -2401,21 +2408,28 @@ mod tests {
     }
 
     async fn write_test_attachment(
-        base: &Path, session: &str, name: &str, mime: &str, body: &str,
+        base: &Path,
+        session: &str,
+        name: &str,
+        mime: &str,
+        body: &str,
     ) -> String {
         write_test_attachment_bytes(base, session, name, mime, body.as_bytes()).await
     }
 
     async fn write_test_attachment_bytes(
-        base: &Path, session: &str, name: &str, mime: &str, body: &[u8],
+        base: &Path,
+        session: &str,
+        name: &str,
+        mime: &str,
+        body: &[u8],
     ) -> String {
         let attach_dir = project_assets_dir(base, None);
         fs::create_dir_all(&attach_dir).await.unwrap();
-        let data_url = format!(
-            "data:{};name={};base64,{}",
-            mime, name, B64.encode(body)
-        );
-        let rec = save_base64_item(base, &attach_dir, session, &data_url).await.unwrap();
+        let data_url = format!("data:{};name={};base64,{}", mime, name, B64.encode(body));
+        let rec = save_base64_item(base, &attach_dir, session, &data_url)
+            .await
+            .unwrap();
         rec.id
     }
 
@@ -2433,10 +2447,18 @@ mod tests {
             .unwrap()
             .expect("note");
 
-        assert!(note.contains("workspace_put_attachment"), "must guide the pull tool: {note}");
-        assert!(!note.contains("available inside the current session workspace"),
-            "must not claim the file is in the workspace: {note}");
-        assert!(!note.contains("/assets/"), "must not leak the host asset path on runner-backed: {note}");
+        assert!(
+            note.contains("workspace_put_attachment"),
+            "must guide the pull tool: {note}"
+        );
+        assert!(
+            !note.contains("available inside the current session workspace"),
+            "must not claim the file is in the workspace: {note}"
+        );
+        assert!(
+            !note.contains("/assets/"),
+            "must not leak the host asset path on runner-backed: {note}"
+        );
     }
 
     #[tokio::test]
@@ -2472,9 +2494,15 @@ mod tests {
             .unwrap()
             .expect("note");
 
-        assert!(note.contains("Extracted text:"), "should inline extracted text: {note}");
+        assert!(
+            note.contains("Extracted text:"),
+            "should inline extracted text: {note}"
+        );
         // "linea-300" sits well past the first 400 chars — proves we didn't stop at the preview.
-        assert!(note.contains("linea-300"), "must inject text beyond the 400-char preview: {note}");
+        assert!(
+            note.contains("linea-300"),
+            "must inject text beyond the 400-char preview: {note}"
+        );
     }
 
     #[tokio::test]
@@ -2490,8 +2518,14 @@ mod tests {
             .unwrap()
             .expect("note");
 
-        assert!(note.contains("truncated"), "over-cap text must carry a truncation marker: {note}");
-        assert!(note.contains("workspace_put_attachment"), "and how to get the rest: {note}");
+        assert!(
+            note.contains("truncated"),
+            "over-cap text must carry a truncation marker: {note}"
+        );
+        assert!(
+            note.contains("workspace_put_attachment"),
+            "and how to get the rest: {note}"
+        );
     }
 
     #[tokio::test]
@@ -2519,14 +2553,24 @@ trailer
 startxref
 109
 %%EOF";
-        let id = write_test_attachment_bytes(base, session, "scan.pdf", "application/pdf", pdf_bytes).await;
+        let id =
+            write_test_attachment_bytes(base, session, "scan.pdf", "application/pdf", pdf_bytes)
+                .await;
 
         // Seed the OCR sidecar at the SAME path the code reads.
         let record = load_session_file(base, session, None, &id).await.unwrap();
         let sidecar = std::path::Path::new(&record.absolute_path).with_extension("ocr.md");
-        tokio::fs::write(&sidecar, "OCR-CACHED-CONTENT").await.unwrap();
+        tokio::fs::write(&sidecar, "OCR-CACHED-CONTENT")
+            .await
+            .unwrap();
 
-        let note = attachment_context_note(base, session, None, &[id], true).await.unwrap().expect("note");
-        assert!(note.contains("OCR-CACHED-CONTENT"), "must use the cached OCR sidecar: {note}");
+        let note = attachment_context_note(base, session, None, &[id], true)
+            .await
+            .unwrap()
+            .expect("note");
+        assert!(
+            note.contains("OCR-CACHED-CONTENT"),
+            "must use the cached OCR sidecar: {note}"
+        );
     }
 }

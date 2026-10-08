@@ -394,7 +394,10 @@ mod compaction_level_tests {
 /// an instruction: climbing always starts at the bottom rung, so a context at
 /// 87% reports `Micro` but still gets `Auto` run on it first. Use
 /// [`CompactionLadder`] to decide what to actually run.
-pub fn compaction_level_for(current_tokens: usize, window_tokens: usize) -> Option<CompactionLevel> {
+pub fn compaction_level_for(
+    current_tokens: usize,
+    window_tokens: usize,
+) -> Option<CompactionLevel> {
     if window_tokens == 0 {
         return None;
     }
@@ -572,27 +575,42 @@ mod compaction_level_for_tests {
 
     #[test]
     fn at_90_pct_returns_auto() {
-        assert_eq!(compaction_level_for(9_000, 10_000), Some(CompactionLevel::Auto));
+        assert_eq!(
+            compaction_level_for(9_000, 10_000),
+            Some(CompactionLevel::Auto)
+        );
     }
 
     #[test]
     fn at_92_9_pct_still_auto() {
-        assert_eq!(compaction_level_for(9_290, 10_000), Some(CompactionLevel::Auto));
+        assert_eq!(
+            compaction_level_for(9_290, 10_000),
+            Some(CompactionLevel::Auto)
+        );
     }
 
     #[test]
     fn at_93_pct_reaches_micro() {
-        assert_eq!(compaction_level_for(9_300, 10_000), Some(CompactionLevel::Micro));
+        assert_eq!(
+            compaction_level_for(9_300, 10_000),
+            Some(CompactionLevel::Micro)
+        );
     }
 
     #[test]
     fn at_96_9_pct_still_micro() {
-        assert_eq!(compaction_level_for(9_690, 10_000), Some(CompactionLevel::Micro));
+        assert_eq!(
+            compaction_level_for(9_690, 10_000),
+            Some(CompactionLevel::Micro)
+        );
     }
 
     #[test]
     fn at_97_pct_returns_emergency() {
-        assert_eq!(compaction_level_for(9_700, 10_000), Some(CompactionLevel::Emergency));
+        assert_eq!(
+            compaction_level_for(9_700, 10_000),
+            Some(CompactionLevel::Emergency)
+        );
     }
 
     #[test]
@@ -670,7 +688,10 @@ mod compaction_ladder_tests {
     #[test]
     fn pruning_only_follows_a_compaction_that_was_not_enough() {
         let mut ladder = ladder();
-        assert_eq!(ladder.next_step(187_000, WINDOW), Some(CompactionLevel::Auto));
+        assert_eq!(
+            ladder.next_step(187_000, WINDOW),
+            Some(CompactionLevel::Auto)
+        );
         // Re-measured and still at 93.5%: the summary did not buy enough room.
         assert_eq!(
             ladder.next_step(187_000, WINDOW),
@@ -681,7 +702,10 @@ mod compaction_ladder_tests {
     #[test]
     fn a_compaction_that_worked_does_not_prune_afterwards() {
         let mut ladder = ladder();
-        assert_eq!(ladder.next_step(182_000, WINDOW), Some(CompactionLevel::Auto));
+        assert_eq!(
+            ladder.next_step(182_000, WINDOW),
+            Some(CompactionLevel::Auto)
+        );
         // Re-measured at 60%: nothing else to do, and NOTHING gets truncated.
         assert_eq!(ladder.next_step(120_000, WINDOW), None);
     }
@@ -689,7 +713,10 @@ mod compaction_ladder_tests {
     #[test]
     fn staying_inside_the_auto_band_never_authorises_pruning() {
         let mut ladder = ladder();
-        assert_eq!(ladder.next_step(182_000, WINDOW), Some(CompactionLevel::Auto));
+        assert_eq!(
+            ladder.next_step(182_000, WINDOW),
+            Some(CompactionLevel::Auto)
+        );
         // Still 91%: over the compaction threshold, under the prune threshold.
         // The old "cheapest first" build would have truncated tool results here.
         assert_eq!(ladder.next_step(182_000, WINDOW), None);
@@ -717,7 +744,10 @@ mod compaction_ladder_tests {
     fn a_failed_rung_is_spent_and_never_retried_in_the_same_attempt() {
         let mut ladder = ladder();
         // Caller ran Auto and it errored; the context is unchanged.
-        assert_eq!(ladder.next_step(187_000, WINDOW), Some(CompactionLevel::Auto));
+        assert_eq!(
+            ladder.next_step(187_000, WINDOW),
+            Some(CompactionLevel::Auto)
+        );
         assert_eq!(
             ladder.next_step(187_000, WINDOW),
             Some(CompactionLevel::Micro),
@@ -738,8 +768,14 @@ mod compaction_ladder_tests {
     #[test]
     fn emergency_still_fires_after_the_lower_rungs_ran() {
         let mut ladder = ladder();
-        assert_eq!(ladder.next_step(187_000, WINDOW), Some(CompactionLevel::Auto));
-        assert_eq!(ladder.next_step(187_000, WINDOW), Some(CompactionLevel::Micro));
+        assert_eq!(
+            ladder.next_step(187_000, WINDOW),
+            Some(CompactionLevel::Auto)
+        );
+        assert_eq!(
+            ladder.next_step(187_000, WINDOW),
+            Some(CompactionLevel::Micro)
+        );
         // Spending the lower rungs must never make the last resort unreachable.
         assert_eq!(
             ladder.next_step(196_000, WINDOW),

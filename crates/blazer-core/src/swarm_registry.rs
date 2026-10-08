@@ -191,7 +191,9 @@ impl MemberHandle {
         cancel: CancellationToken,
         host_tx: Option<UnboundedSender<HostMessage>>,
     ) -> Self {
-        Self::new(session_id, agent_type, objective, inject_tx, cancel, host_tx, true)
+        Self::new(
+            session_id, agent_type, objective, inject_tx, cancel, host_tx, true,
+        )
     }
     pub fn new_subagent(
         session_id: &str,
@@ -201,7 +203,9 @@ impl MemberHandle {
         cancel: CancellationToken,
         host_tx: Option<UnboundedSender<HostMessage>>,
     ) -> Self {
-        Self::new(session_id, agent_type, objective, inject_tx, cancel, host_tx, false)
+        Self::new(
+            session_id, agent_type, objective, inject_tx, cancel, host_tx, false,
+        )
     }
 }
 
@@ -390,7 +394,9 @@ impl SwarmRegistry {
     /// members are reachable but NOT working — callers must not treat them as
     /// in-flight background work.
     pub fn has_running(&self) -> bool {
-        self.lock().values().any(|m| m.status == MemberStatus::Running)
+        self.lock()
+            .values()
+            .any(|m| m.status == MemberStatus::Running)
     }
 
     /// Resolve a member id by exact match or unique prefix.
@@ -420,7 +426,6 @@ impl SwarmRegistry {
             }
         }
     }
-
 }
 
 /// Process-global store of per-session registries. Keyed by the COORDINATOR
@@ -524,7 +529,10 @@ mod tests {
         // Finishing a turn goes Idle (NOT removed) → still reachable (the bug fix)
         reg.mark_idle("s1");
         assert_eq!(reg.status("s1"), Some(MemberStatus::Idle));
-        assert!(reg.is_reachable("s1"), "an idle swarm member must stay reachable");
+        assert!(
+            reg.is_reachable("s1"),
+            "an idle swarm member must stay reachable"
+        );
         // Coordinator closes → gone
         reg.close("s1");
         assert_eq!(reg.status("s1"), None);
@@ -534,11 +542,22 @@ mod tests {
     #[test]
     fn normal_subagent_closes_on_done() {
         let reg = SwarmRegistry::new();
-        reg.insert(MemberHandle::new_subagent("n1", "execute", "task", dummy_tx(), CancellationToken::new(), None));
+        reg.insert(MemberHandle::new_subagent(
+            "n1",
+            "execute",
+            "task",
+            dummy_tx(),
+            CancellationToken::new(),
+            None,
+        ));
         assert!(reg.is_reachable("n1"));
         // A normal (non-swarm) subagent marking idle == closing (not kept alive)
         reg.mark_idle("n1");
-        assert_eq!(reg.status("n1"), None, "a normal subagent must close on done");
+        assert_eq!(
+            reg.status("n1"),
+            None,
+            "a normal subagent must close on done"
+        );
         assert!(!reg.is_reachable("n1"));
     }
 
@@ -591,7 +610,10 @@ mod tests {
 
         // The gesture closes every member: count returned, token cancelled, peek false.
         assert_eq!(close_session_members(coord), 1);
-        assert!(token.is_cancelled(), "closing the session must cancel its members");
+        assert!(
+            token.is_cancelled(),
+            "closing the session must cancel its members"
+        );
         assert!(!session_has_running_members(coord));
     }
 
@@ -600,8 +622,22 @@ mod tests {
         let reg = SwarmRegistry::new();
         let t1 = CancellationToken::new();
         let t2 = CancellationToken::new();
-        reg.insert(MemberHandle::new_swarm("a1", "investigate", "x", dummy_tx(), t1.clone(), None));
-        reg.insert(MemberHandle::new_swarm("a2", "execute", "y", dummy_tx(), t2.clone(), None));
+        reg.insert(MemberHandle::new_swarm(
+            "a1",
+            "investigate",
+            "x",
+            dummy_tx(),
+            t1.clone(),
+            None,
+        ));
+        reg.insert(MemberHandle::new_swarm(
+            "a2",
+            "execute",
+            "y",
+            dummy_tx(),
+            t2.clone(),
+            None,
+        ));
         assert_eq!(reg.close_all(), 2);
         assert!(t1.is_cancelled() && t2.is_cancelled());
         assert!(reg.list().is_empty());
@@ -610,7 +646,14 @@ mod tests {
     #[test]
     fn crashed_member_is_listed_for_relaunch() {
         let reg = SwarmRegistry::new();
-        reg.insert(MemberHandle::new_swarm("s2", "investigate", "look", dummy_tx(), CancellationToken::new(), None));
+        reg.insert(MemberHandle::new_swarm(
+            "s2",
+            "investigate",
+            "look",
+            dummy_tx(),
+            CancellationToken::new(),
+            None,
+        ));
         reg.set_status("s2", MemberStatus::Crashed);
         let crashed: Vec<_> = reg
             .list()
@@ -624,12 +667,26 @@ mod tests {
     #[test]
     fn stale_generation_close_does_not_evict_respawned_member() {
         let reg = SwarmRegistry::new();
-        let old = MemberHandle::new_subagent("r1", "execute", "task", dummy_tx(), CancellationToken::new(), None);
+        let old = MemberHandle::new_subagent(
+            "r1",
+            "execute",
+            "task",
+            dummy_tx(),
+            CancellationToken::new(),
+            None,
+        );
         let old_token = old.spawn_token.clone();
         reg.insert(old);
         // Member closes, then the SAME session id is resumed (new generation).
         reg.close("r1");
-        let fresh = MemberHandle::new_subagent("r1", "execute", "task", dummy_tx(), CancellationToken::new(), None);
+        let fresh = MemberHandle::new_subagent(
+            "r1",
+            "execute",
+            "task",
+            dummy_tx(),
+            CancellationToken::new(),
+            None,
+        );
         let fresh_token = fresh.spawn_token.clone();
         reg.insert(fresh);
         // The dead spawn's monitor finishes draining and cleans up: it must NOT
@@ -645,14 +702,34 @@ mod tests {
     fn has_running_counts_running_not_idle() {
         let reg = SwarmRegistry::new();
         assert!(!reg.has_running());
-        reg.insert(MemberHandle::new_swarm("s1", "execute", "work", dummy_tx(), CancellationToken::new(), None));
+        reg.insert(MemberHandle::new_swarm(
+            "s1",
+            "execute",
+            "work",
+            dummy_tx(),
+            CancellationToken::new(),
+            None,
+        ));
         assert!(reg.has_running(), "a Running member counts");
         reg.mark_idle("s1");
-        assert!(!reg.has_running(), "an Idle member must NOT count as running");
-        reg.insert(MemberHandle::new_subagent("n1", "execute", "work", dummy_tx(), CancellationToken::new(), None));
+        assert!(
+            !reg.has_running(),
+            "an Idle member must NOT count as running"
+        );
+        reg.insert(MemberHandle::new_subagent(
+            "n1",
+            "execute",
+            "work",
+            dummy_tx(),
+            CancellationToken::new(),
+            None,
+        ));
         assert!(reg.has_running());
         reg.mark_idle("n1");
-        assert!(!reg.has_running(), "a finished subagent must NOT count as running");
+        assert!(
+            !reg.has_running(),
+            "a finished subagent must NOT count as running"
+        );
     }
 
     #[test]
@@ -673,10 +750,20 @@ mod tests {
         let ta = CancellationToken::new();
         let tb = CancellationToken::new();
         a.insert(MemberHandle::new_swarm(
-            "ma", "investigate", "x", dummy_tx(), ta.clone(), None,
+            "ma",
+            "investigate",
+            "x",
+            dummy_tx(),
+            ta.clone(),
+            None,
         ));
         b.insert(MemberHandle::new_swarm(
-            "mb", "execute", "y", dummy_tx(), tb.clone(), None,
+            "mb",
+            "execute",
+            "y",
+            dummy_tx(),
+            tb.clone(),
+            None,
         ));
 
         close_all_sessions();
@@ -685,7 +772,10 @@ mod tests {
         assert!(tb.is_cancelled(), "member of registry B must be cancelled");
         assert!(!a.is_reachable("ma") && !b.is_reachable("mb"));
         // Registry entries survive (only their members were closed).
-        assert!(Arc::ptr_eq(&a, &registry_for_session("close-all-sessions-A-unique")));
+        assert!(Arc::ptr_eq(
+            &a,
+            &registry_for_session("close-all-sessions-A-unique")
+        ));
     }
 
     #[test]
@@ -694,7 +784,10 @@ mod tests {
         let b = registry_for_session("test-session-shared-registry");
         assert!(Arc::ptr_eq(&a, &b), "same session → same registry");
         let c = registry_for_session("test-session-other-registry");
-        assert!(!Arc::ptr_eq(&a, &c), "different session → different registry");
+        assert!(
+            !Arc::ptr_eq(&a, &c),
+            "different session → different registry"
+        );
     }
 
     #[test]
@@ -870,7 +963,14 @@ mod tests {
     #[test]
     fn resolve_exact_match() {
         let reg = SwarmRegistry::new();
-        reg.insert(MemberHandle::new_swarm("abc-12345-full", "execute", "work", dummy_tx(), CancellationToken::new(), None));
+        reg.insert(MemberHandle::new_swarm(
+            "abc-12345-full",
+            "execute",
+            "work",
+            dummy_tx(),
+            CancellationToken::new(),
+            None,
+        ));
         let result = reg.resolve_member_id("abc-12345-full");
         assert_eq!(result, Ok("abc-12345-full".into()));
     }
@@ -878,8 +978,22 @@ mod tests {
     #[test]
     fn resolve_unique_prefix() {
         let reg = SwarmRegistry::new();
-        reg.insert(MemberHandle::new_swarm("abc-12345-full", "execute", "work", dummy_tx(), CancellationToken::new(), None));
-        reg.insert(MemberHandle::new_swarm("def-67890-other", "explore", "look", dummy_tx(), CancellationToken::new(), None));
+        reg.insert(MemberHandle::new_swarm(
+            "abc-12345-full",
+            "execute",
+            "work",
+            dummy_tx(),
+            CancellationToken::new(),
+            None,
+        ));
+        reg.insert(MemberHandle::new_swarm(
+            "def-67890-other",
+            "explore",
+            "look",
+            dummy_tx(),
+            CancellationToken::new(),
+            None,
+        ));
         let result = reg.resolve_member_id("abc-1");
         assert_eq!(result, Ok("abc-12345-full".into()));
     }
@@ -887,8 +1001,22 @@ mod tests {
     #[test]
     fn resolve_ambiguous_prefix_lists_candidates() {
         let reg = SwarmRegistry::new();
-        reg.insert(MemberHandle::new_swarm("abc-11111", "execute", "work", dummy_tx(), CancellationToken::new(), None));
-        reg.insert(MemberHandle::new_swarm("abc-22222", "explore", "look", dummy_tx(), CancellationToken::new(), None));
+        reg.insert(MemberHandle::new_swarm(
+            "abc-11111",
+            "execute",
+            "work",
+            dummy_tx(),
+            CancellationToken::new(),
+            None,
+        ));
+        reg.insert(MemberHandle::new_swarm(
+            "abc-22222",
+            "explore",
+            "look",
+            dummy_tx(),
+            CancellationToken::new(),
+            None,
+        ));
         let result = reg.resolve_member_id("abc-");
         assert!(result.is_err(), "ambiguous prefix must error");
         let err = result.unwrap_err();
@@ -899,7 +1027,14 @@ mod tests {
     #[test]
     fn resolve_unknown_id() {
         let reg = SwarmRegistry::new();
-        reg.insert(MemberHandle::new_swarm("abc-12345", "execute", "work", dummy_tx(), CancellationToken::new(), None));
+        reg.insert(MemberHandle::new_swarm(
+            "abc-12345",
+            "execute",
+            "work",
+            dummy_tx(),
+            CancellationToken::new(),
+            None,
+        ));
         let result = reg.resolve_member_id("zzz-99999");
         assert!(result.is_err());
         assert!(result.unwrap_err().contains("no reachable"));

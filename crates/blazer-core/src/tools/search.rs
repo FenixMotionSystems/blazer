@@ -355,7 +355,71 @@ const TOOL_SEARCH_CATALOG: &[ToolSearchEntry] = &[
         tool: ToolType::ToolSearch,
         keywords: &["tool", "search", "schema", "discover", "capabilities"],
     },
+    ToolSearchEntry {
+        tool: ToolType::GenerateImage,
+        keywords: &[
+            "image",
+            "picture",
+            "photo",
+            "draw",
+            "illustration",
+            "art",
+            "generate",
+            "create",
+            "edit",
+            "imagen",
+            "foto",
+            "dibujo",
+            "ilustración",
+            "generar",
+            "muse",
+            "flare",
+            "sunburst",
+            "ember",
+            "bolt",
+            "blaze",
+            "fal",
+            "openrouter",
+        ],
+    },
+    ToolSearchEntry {
+        tool: ToolType::GenerateVideo,
+        keywords: &[
+            "video",
+            "clip",
+            "animate",
+            "animation",
+            "movie",
+            "film",
+            "generate",
+            "frames",
+            "vídeo",
+            "animar",
+            "generar",
+            "seedance",
+            "wan",
+            "kling",
+            "veo",
+            "minimax",
+            "ember",
+            "bolt",
+            "blaze",
+            "fal",
+            "openrouter",
+        ],
+    },
 ];
+
+/// Extra search words for a tool, beyond its name and description. Every
+/// tool is searchable; this only helps the ones people ask for in other
+/// words.
+fn keywords_for(tool: &ToolType) -> &'static [&'static str] {
+    TOOL_SEARCH_CATALOG
+        .iter()
+        .find(|entry| entry.tool == *tool)
+        .map(|entry| entry.keywords)
+        .unwrap_or(&[])
+}
 
 fn render_mcp_tool_line(entry: &McpToolEntry) -> String {
     format!(
@@ -440,13 +504,13 @@ pub async fn tool_search_filtered(
     let Some(query) = query else {
         let mut lines =
             vec!["# Available tools  (use select:<name> to get full schema)\n".to_string()];
-        for entry in TOOL_SEARCH_CATALOG {
+        for tool in ToolType::all() {
             if allowed_names
                 .as_ref()
-                .map(|allowed| allowed.contains(entry.tool.name()))
+                .map(|allowed| allowed.contains(tool.name()))
                 .unwrap_or(true)
             {
-                lines.push(render_tool_line(entry.tool.clone()));
+                lines.push(render_tool_line(tool.clone()));
             }
         }
         if !mcp_tools.is_empty() {
@@ -522,13 +586,20 @@ pub async fn tool_search_filtered(
         .collect();
     mcp_scored.sort_by(|a, b| b.0.cmp(&a.0));
 
-    let mut scored = TOOL_SEARCH_CATALOG
+    // Every tool this runtime offers, not a hand-kept subset: the catalogue
+    // above listed 37 of ~90, and everything else (the generation tools
+    // among them) could never be found, however it was asked for.
+    let mut scored = ToolType::all()
         .iter()
-        .filter(|entry| {
+        .filter(|tool| {
             allowed_names
                 .as_ref()
-                .map(|allowed| allowed.contains(entry.tool.name()))
+                .map(|allowed| allowed.contains(tool.name()))
                 .unwrap_or(true)
+        })
+        .map(|tool| ToolSearchEntry {
+            tool: tool.clone(),
+            keywords: keywords_for(tool),
         })
         .filter_map(|entry| {
             let mut score = 0usize;
@@ -583,4 +654,69 @@ pub async fn tool_search_filtered(
         .map(|(_, line)| line)
         .collect::<Vec<_>>()
         .join("\n"))
+}
+
+#[cfg(test)]
+mod tool_search_tests {
+    use super::tool_search_filtered;
+    use blazer_common::ToolType;
+    use serde_json::json;
+
+    fn manifest_with_everything() -> String {
+        let available: Vec<_> = ToolType::all()
+            .iter()
+            .map(|t| json!({ "id": t.name() }))
+            .collect();
+        json!({ "tools": { "available": available } }).to_string()
+    }
+
+    // Live 2026-10-02: the agent searched "image generation", "muse" and
+    // "generate draw picture art" and found nothing, because the search only
+    // looked through a hand-kept list of 37 tools.
+    #[tokio::test]
+    async fn the_agents_own_searches_find_the_generation_tools() {
+        let manifest = manifest_with_everything();
+        for query in [
+            "image generation",
+            "muse",
+            "generate draw picture art",
+            "imagen",
+        ] {
+            let found = tool_search_filtered(&json!({ "query": query }), Some(&manifest), &[])
+                .await
+                .unwrap();
+            assert!(found.contains("generate_image"), "{query}: {found}");
+        }
+        let video = tool_search_filtered(&json!({ "query": "video" }), Some(&manifest), &[])
+            .await
+            .unwrap();
+        assert!(video.contains("generate_video"), "{video}");
+    }
+
+    #[tokio::test]
+    async fn any_offered_tool_is_findable_and_nothing_else() {
+        // A tool outside the old catalogue, found by its own name.
+        let manifest = manifest_with_everything();
+        let found = tool_search_filtered(
+            &json!({ "query": "browser_snapshot" }),
+            Some(&manifest),
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(found.contains("browser_snapshot"), "{found}");
+        // Not offered here: not listed, however well it matches.
+        let only_read = json!({ "tools": { "available": [{ "id": "read_file" }] } }).to_string();
+        let found = tool_search_filtered(&json!({ "query": "image" }), Some(&only_read), &[])
+            .await
+            .unwrap();
+        assert!(!found.contains("generate_image"), "{found}");
+        let listing = tool_search_filtered(&json!({}), Some(&only_read), &[])
+            .await
+            .unwrap();
+        assert!(
+            listing.contains("read_file") && !listing.contains("bash("),
+            "{listing}"
+        );
+    }
 }

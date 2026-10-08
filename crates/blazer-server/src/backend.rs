@@ -2349,7 +2349,8 @@ pub(crate) mod tests {
         // camelCase payload the web client actually sends (see
         // web/src/lib/stores/connection.svelte.ts `addBackendProvider`), so the
         // wire key is `visionSupported`, not `vision_supported`.
-        let json = r#"{"id":"mylocal","baseUrl":"http://x/v1","modelName":"m","visionSupported":true}"#;
+        let json =
+            r#"{"id":"mylocal","baseUrl":"http://x/v1","modelName":"m","visionSupported":true}"#;
         let req: AddProviderRequest = serde_json::from_str(json).unwrap();
         assert_eq!(req.vision_supported, Some(true));
     }
@@ -2363,7 +2364,11 @@ pub(crate) mod tests {
         let req: AddProviderRequest = serde_json::from_str(json).unwrap();
         assert_eq!(
             req.input_modalities,
-            Some(vec!["text".to_string(), "image".to_string(), "video".to_string()])
+            Some(vec![
+                "text".to_string(),
+                "image".to_string(),
+                "video".to_string()
+            ])
         );
     }
 
@@ -2506,7 +2511,10 @@ pub(crate) mod tests {
             context.is_some_and(|c| c >= 1_000_000),
             "expected MiMo's real ~1M context, got {context:?}"
         );
-        assert_eq!(cfg.context_size_for_active_model() as u64, context.unwrap() as u64);
+        assert_eq!(
+            cfg.context_size_for_active_model() as u64,
+            context.unwrap() as u64
+        );
         assert_eq!(
             cfg.model_metadata_source
                 .get("primalabs-ai/MiMo-V2.6-Pro-RL")
@@ -2740,10 +2748,17 @@ pub(crate) mod tests {
         // live /v1/models answer.
         let merged = merge_fetched_models(
             vec!["ornith-1.0-35b".into()],
-            vec!["ornith-1.0-35b".into(), "qwen3.6".into(), "new-model".into()],
+            vec![
+                "ornith-1.0-35b".into(),
+                "qwen3.6".into(),
+                "new-model".into(),
+            ],
             &["qwen3.6".into()],
         );
-        assert_eq!(merged, vec!["ornith-1.0-35b".to_string(), "new-model".to_string()]);
+        assert_eq!(
+            merged,
+            vec!["ornith-1.0-35b".to_string(), "new-model".to_string()]
+        );
     }
 
     #[test]
@@ -2831,7 +2846,10 @@ pub(crate) mod tests {
 
         let manager = BackendManager::new(&config).unwrap();
 
-        let handle = manager.provider_handle_for_model("mimo-v2-300b").await.unwrap();
+        let handle = manager
+            .provider_handle_for_model("mimo-v2-300b")
+            .await
+            .unwrap();
         assert_eq!(handle.id, "cloud");
         assert_eq!(handle.config.model_name.as_deref(), Some("mimo-v2-300b"));
 
@@ -2840,9 +2858,15 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(handle.id, "cloud");
-        assert_eq!(handle.config.model_name.as_deref(), Some("moonshotai/kimi-k2"));
+        assert_eq!(
+            handle.config.model_name.as_deref(),
+            Some("moonshotai/kimi-k2")
+        );
 
-        let handle = manager.provider_handle_for_model("ornith-1.0-35b").await.unwrap();
+        let handle = manager
+            .provider_handle_for_model("ornith-1.0-35b")
+            .await
+            .unwrap();
         assert_eq!(handle.id, "local");
 
         let _ = std::fs::remove_file(providers_path);
@@ -2872,7 +2896,10 @@ pub(crate) mod tests {
             .insert("zeta".into(), local_provider("Zeta", "shared-model"));
 
         let manager = BackendManager::new(&config).unwrap();
-        let handle = manager.provider_handle_for_model("shared-model").await.unwrap();
+        let handle = manager
+            .provider_handle_for_model("shared-model")
+            .await
+            .unwrap();
         assert_eq!(handle.id, "zeta");
 
         let _ = std::fs::remove_file(providers_path);
@@ -2897,7 +2924,10 @@ pub(crate) mod tests {
             .insert("local".into(), local_provider("Local", "ornith-1.0-35b"));
 
         let manager = BackendManager::new(&config).unwrap();
-        assert!(manager.provider_handle_for_model("no-such-model").await.is_err());
+        assert!(manager
+            .provider_handle_for_model("no-such-model")
+            .await
+            .is_err());
         assert!(manager.provider_handle_for_model("  ").await.is_err());
 
         let _ = std::fs::remove_file(providers_path);

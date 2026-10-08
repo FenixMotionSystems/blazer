@@ -61,10 +61,7 @@ impl SessionManager {
     /// letting a re-registration quietly disturb its own live generation.
     pub async fn insert(&self, handle: AgentHandle) -> Option<Arc<AgentHandle>> {
         let id = handle.session_id.clone();
-        self.sessions
-            .lock()
-            .await
-            .insert(id, Arc::new(handle))
+        self.sessions.lock().await.insert(id, Arc::new(handle))
     }
 
     pub async fn get(&self, session_id: &str) -> Option<Arc<AgentHandle>> {
@@ -182,7 +179,10 @@ mod tests {
         assert!(!token.is_cancelled());
         let found = manager.cancel("sess-a").await;
         assert!(found, "cancel() must report finding the live session");
-        assert!(token.is_cancelled(), "the session's own token must be cancelled");
+        assert!(
+            token.is_cancelled(),
+            "the session's own token must be cancelled"
+        );
     }
 
     #[tokio::test]

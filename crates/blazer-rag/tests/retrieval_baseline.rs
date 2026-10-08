@@ -156,7 +156,11 @@ async fn retrieval_baseline_report() {
         return;
     };
     let queries = read_queries(&cfg.queries);
-    assert!(!queries.is_empty(), "no queries in {}", cfg.queries.display());
+    assert!(
+        !queries.is_empty(),
+        "no queries in {}",
+        cfg.queries.display()
+    );
 
     let tmp = tempfile::tempdir().unwrap();
     let embedder: Arc<dyn Embedder> = Arc::new(HttpEmbedder::new(
@@ -165,11 +169,18 @@ async fn retrieval_baseline_report() {
         "granite-embed".into(),
         768,
     ));
-    let engine = RagEngine::new(VectorStore::open(tmp.path()).await.unwrap(), embedder.clone());
+    let engine = RagEngine::new(
+        VectorStore::open(tmp.path()).await.unwrap(),
+        embedder.clone(),
+    );
     let key = IndexKey::knowledge("retrieval-baseline");
 
     let files = common::markdown_files(&cfg.docs);
-    assert!(!files.is_empty(), "no markdown under {}", cfg.docs.display());
+    assert!(
+        !files.is_empty(),
+        "no markdown under {}",
+        cfg.docs.display()
+    );
     eprintln!("ingesting {} documents…", files.len());
     let started = Instant::now();
     let mut chunks = 0usize;
@@ -212,7 +223,10 @@ async fn retrieval_baseline_report() {
             .into_iter()
             .next()
             .expect("empty embedding response");
-        let vector_hits = vectors_only.query(&key, &embedding, "", TOP_K).await.unwrap();
+        let vector_hits = vectors_only
+            .query(&key, &embedding, "", TOP_K)
+            .await
+            .unwrap();
 
         let same = hybrid_hits
             .iter()
@@ -228,7 +242,12 @@ async fn retrieval_baseline_report() {
         entry.0.add(h);
         entry.1.add(v);
 
-        eprintln!("  híbrido {:>2}  vectores {:>2}  {}", show(h), show(v), query.text);
+        eprintln!(
+            "  híbrido {:>2}  vectores {:>2}  {}",
+            show(h),
+            show(v),
+            query.text
+        );
         let _ = writeln!(
             rows,
             "| {} | {} | `{}` | {} | {} | {:.0} |",
@@ -287,7 +306,14 @@ async fn retrieval_baseline_report() {
         let _ = writeln!(
             report,
             "| {name} | {}/{} | {}/{} | {}/{} | {:.3} | {} |",
-            s.at1, s.n, s.at5, s.n, s.at10, s.n, s.mrr(), s.misses
+            s.at1,
+            s.n,
+            s.at5,
+            s.n,
+            s.at10,
+            s.n,
+            s.mrr(),
+            s.misses
         );
     }
 
@@ -307,7 +333,10 @@ async fn retrieval_baseline_report() {
         report,
         "Puesto del primer trozo del documento esperado; «—» = no aparece en los {TOP_K} primeros.\n"
     );
-    let _ = writeln!(report, "| categoría | consulta | esperado | híbrido | vectores | ms |");
+    let _ = writeln!(
+        report,
+        "| categoría | consulta | esperado | híbrido | vectores | ms |"
+    );
     let _ = writeln!(report, "|---|---|---|---|---|---|");
     report.push_str(&rows);
 

@@ -26,22 +26,33 @@ fn chat_input() -> ChatInput {
 fn responses_is_its_own_provider_kind() {
     // Routed by name so a provider can pick the wire format explicitly rather
     // than it being inferred from the URL.
-    assert_eq!(ProviderKind::from_str("responses"), ProviderKind::OpenAiResponses);
-    assert_eq!(ProviderKind::from_str("codex"), ProviderKind::OpenAiResponses);
+    assert_eq!(
+        ProviderKind::from_str("responses"),
+        ProviderKind::OpenAiResponses
+    );
+    assert_eq!(
+        ProviderKind::from_str("codex"),
+        ProviderKind::OpenAiResponses
+    );
     // Everything unrecognised still lands on Chat Completions.
-    assert_eq!(ProviderKind::from_str("llamacpp"), ProviderKind::OpenAiCompat);
+    assert_eq!(
+        ProviderKind::from_str("llamacpp"),
+        ProviderKind::OpenAiCompat
+    );
 }
 
 #[test]
 fn url_appends_the_endpoint_but_never_doubles_it() {
     let client = OpenAiResponsesClient::new(config("https://api.openai.com/v1"));
-    assert_eq!(client.responses_url(), "https://api.openai.com/v1/responses");
+    assert_eq!(
+        client.responses_url(),
+        "https://api.openai.com/v1/responses"
+    );
 
     // A base already pointing at the endpoint (the ChatGPT backend path is
     // written that way) must survive untouched.
-    let direct = OpenAiResponsesClient::new(config(
-        "https://chatgpt.com/backend-api/codex/responses",
-    ));
+    let direct =
+        OpenAiResponsesClient::new(config("https://chatgpt.com/backend-api/codex/responses"));
     assert_eq!(
         direct.responses_url(),
         "https://chatgpt.com/backend-api/codex/responses"
@@ -186,7 +197,10 @@ fn encrypted_reasoning_items_are_echoed_back_verbatim() {
     // The reasoning item keeps the provider's output order: it precedes the
     // assistant item it produced.
     assert_eq!(items.len(), 3);
-    assert_eq!(items[1], item, "the encrypted item is handed back byte-identical");
+    assert_eq!(
+        items[1], item,
+        "the encrypted item is handed back byte-identical"
+    );
     assert_eq!(items[2]["role"], "assistant");
     assert_eq!(items[2]["content"][0]["type"], "output_text");
 }
@@ -235,7 +249,13 @@ fn reasoning_keeps_its_order_before_a_function_call_and_output() {
         .collect();
     assert_eq!(
         order,
-        ["user", "reasoning", "reasoning", "function_call", "function_call_output"]
+        [
+            "user",
+            "reasoning",
+            "reasoning",
+            "function_call",
+            "function_call_output"
+        ]
     );
     assert_eq!(items[1], reasoning_a);
     assert_eq!(items[2], reasoning_b);
@@ -276,7 +296,9 @@ fn images_go_out_as_input_image_parts() {
     input.messages = vec![ChatMessage::with_images(
         "user",
         "mira esto",
-        vec![ImageAttachment::from_path(path.to_string_lossy().into_owned())],
+        vec![ImageAttachment::from_path(
+            path.to_string_lossy().into_owned(),
+        )],
     )];
 
     let items = OpenAiResponsesClient::build_input(&input, true, true);
@@ -415,6 +437,50 @@ const SSE: &str = concat!(
     "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":11,\"output_tokens\":7}}}\n\n",
 );
 
+const SSE_CACHED: &str = concat!(
+    "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hola\"}\n\n",
+    "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":27391,\"output_tokens\":200,\"input_tokens_details\":{\"cached_tokens\":26816}}}}\n\n",
+);
+
+/// Codex/Responses keeps the split too, under `input_tokens_details` — and,
+/// unlike Anthropic, `input_tokens` already counts the cached part, so the
+/// total stays whole and the slice rides on its own event, exactly like Chat
+/// Completions.
+#[tokio::test]
+async fn a_completed_response_reports_its_cache_split_before_done() {
+    let (base, server) = spawn_sse_server(SSE_CACHED).await;
+    let client = OpenAiResponsesClient::new(config(&base));
+
+    let mut rx = client.stream_completion(chat_input(), CancellationToken::new());
+    let mut events = Vec::new();
+    while let Some(event) = rx.recv().await {
+        events.push(event);
+    }
+    server.abort();
+
+    let done_index = events
+        .iter()
+        .position(|event| matches!(event, StreamEvent::Done { .. }))
+        .unwrap_or_else(|| panic!("a stream must end in Done: {events:?}"));
+    let (read, written) = events[..done_index]
+        .iter()
+        .rev()
+        .find_map(|event| match event {
+            StreamEvent::CacheUsage { read, written } => Some((*read, *written)),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("the response said where the prompt came from: {events:?}"));
+    assert_eq!((read, written), (Some(26816), None));
+
+    let StreamEvent::Done {
+        tokens_evaluated, ..
+    } = events[done_index]
+    else {
+        unreachable!("just matched it");
+    };
+    assert_eq!(tokens_evaluated, 27391);
+}
+
 #[tokio::test]
 async fn streams_text_reasoning_and_tool_calls() {
     let (base, server) = spawn_sse_server(SSE).await;
@@ -440,6 +506,9 @@ async fn streams_text_reasoning_and_tool_calls() {
             // Most providers report no subscription windows; this helper is
             // about text and calls either way.
             StreamEvent::Usage(_) => {}
+            // The cache split is priced elsewhere; this helper only collects
+            // text and calls.
+            StreamEvent::CacheUsage { .. } => {}
             StreamEvent::Error { message } => panic!("unexpected error: {message}"),
         }
     }
@@ -465,10 +534,9 @@ async fn streams_text_reasoning_and_tool_calls() {
 
 #[tokio::test]
 async fn per_turn_effort_overrides_the_model_wide_setting() {
-    let (base, server) = spawn_sse_server(
-        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n",
-    )
-    .await;
+    let (base, server) =
+        spawn_sse_server("data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n")
+            .await;
     let mut cfg = config(&base);
     cfg.reasoning_effort = Some("high".into());
     let client = OpenAiResponsesClient::new(cfg);
@@ -504,10 +572,9 @@ async fn responses_preserves_gpt_5_6_max_effort_on_the_wire() {
 
 #[tokio::test]
 async fn reasoning_effort_replaces_temperature() {
-    let (base, server) = spawn_sse_server(
-        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n",
-    )
-    .await;
+    let (base, server) =
+        spawn_sse_server("data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n")
+            .await;
     let mut cfg = config(&base);
     cfg.reasoning_effort = Some("high".into());
     let client = OpenAiResponsesClient::new(cfg);
@@ -529,10 +596,9 @@ async fn a_reasoning_request_asks_for_the_encrypted_items() {
     // The `include` ask is what makes the reasoning items arrive at all: the
     // API omits them by default, and with `store: false` the items are the only
     // way reasoning survives a turn.
-    let (base, server) = spawn_sse_server(
-        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n",
-    )
-    .await;
+    let (base, server) =
+        spawn_sse_server("data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n")
+            .await;
     let mut input = chat_input();
     input.reasoning_effort = Some("high".into());
     let client = OpenAiResponsesClient::new(config(&base));
@@ -550,10 +616,9 @@ async fn a_reasoning_request_asks_for_the_encrypted_items() {
 
 #[tokio::test]
 async fn a_non_reasoning_request_does_not_ask_for_the_items() {
-    let (base, server) = spawn_sse_server(
-        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n",
-    )
-    .await;
+    let (base, server) =
+        spawn_sse_server("data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n")
+            .await;
     let client = OpenAiResponsesClient::new(config(&base));
 
     let mut rx = client.stream_completion(chat_input(), CancellationToken::new());
@@ -697,10 +762,9 @@ async fn the_chatgpt_subscription_never_receives_a_max_output_tokens() {
     // The odd path is the point — the guard matches "chatgpt.com" anywhere in
     // the URL, so putting it in the path lets a local mock stand in for the
     // real endpoint and still take the production branch.
-    let (base, server) = spawn_sse_server(
-        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n",
-    )
-    .await;
+    let (base, server) =
+        spawn_sse_server("data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n")
+            .await;
     let mut cfg = config(&format!("{base}/chatgpt.com/responses"));
     cfg.max_tokens = Some(4096);
     let client = OpenAiResponsesClient::new(cfg);
@@ -717,10 +781,9 @@ async fn the_chatgpt_subscription_never_receives_a_max_output_tokens() {
 
 #[tokio::test]
 async fn every_other_responses_endpoint_still_gets_its_output_cap() {
-    let (base, server) = spawn_sse_server(
-        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n",
-    )
-    .await;
+    let (base, server) =
+        spawn_sse_server("data: {\"type\":\"response.completed\",\"response\":{\"usage\":{}}}\n\n")
+            .await;
     let mut cfg = config(&base);
     cfg.max_tokens = Some(4096);
     let client = OpenAiResponsesClient::new(cfg);
@@ -866,7 +929,10 @@ async fn a_streamed_summary_after_the_answer_is_dropped_not_printed() {
         !text.contains("Correcting tool call execution"),
         "late reasoning reached the answer: {text:?}"
     );
-    assert_eq!(text, "<think>**Planning**</think>Voy a leer las instrucciones.");
+    assert_eq!(
+        text,
+        "<think>**Planning**</think>Voy a leer las instrucciones."
+    );
 }
 
 #[tokio::test]
@@ -1166,7 +1232,9 @@ mod stream_limits {
         .await;
         let events = run(url).await;
         assert!(
-            events.iter().any(|e| matches!(e, StreamEvent::Token { content } if content == "par")),
+            events
+                .iter()
+                .any(|e| matches!(e, StreamEvent::Token { content } if content == "par")),
             "{events:?}"
         );
         assert!(error_of(&events).contains("silent"));
@@ -1177,7 +1245,9 @@ mod stream_limits {
         let url = spawn(vec![
             Step::Head,
             Step::Sleep(Duration::from_millis(150)),
-            Step::Write("data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"a\"}\n\n"),
+            Step::Write(
+                "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"a\"}\n\n",
+            ),
             Step::Sleep(Duration::from_millis(150)),
             Step::Write(": keep-alive\n\n"),
             Step::Sleep(Duration::from_millis(150)),
@@ -1186,7 +1256,10 @@ mod stream_limits {
         ])
         .await;
         let events = run(url).await;
-        assert!(matches!(events.last(), Some(StreamEvent::Done { .. })), "{events:?}");
+        assert!(
+            matches!(events.last(), Some(StreamEvent::Done { .. })),
+            "{events:?}"
+        );
     }
 
     #[tokio::test]
@@ -1212,7 +1285,10 @@ mod stream_limits {
         ])
         .await;
         let message = error_of(&run(url).await);
-        assert!(message.contains("only produced reasoning") && message.contains("hidden"), "{message}");
+        assert!(
+            message.contains("only produced reasoning") && message.contains("hidden"),
+            "{message}"
+        );
     }
 
     #[tokio::test]

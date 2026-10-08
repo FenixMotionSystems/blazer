@@ -845,7 +845,9 @@ mod tests {
         let json = serde_json::to_value(&msg).unwrap();
         let back: ClientMessage = serde_json::from_value(json).unwrap();
         match back {
-            ClientMessage::MoveSessionToProject { id, project_slug, .. } => {
+            ClientMessage::MoveSessionToProject {
+                id, project_slug, ..
+            } => {
                 assert_eq!(id, "sess-1");
                 assert_eq!(project_slug.as_deref(), Some("hypercar-x"));
             }
@@ -862,7 +864,9 @@ mod tests {
         let json = r#"{"type":"move_session_to_project","id":"sess-1","projectSlug":"hypercar-x","surface":"web"}"#;
         let back: ClientMessage = serde_json::from_str(json).unwrap();
         match back {
-            ClientMessage::MoveSessionToProject { id, project_slug, .. } => {
+            ClientMessage::MoveSessionToProject {
+                id, project_slug, ..
+            } => {
                 assert_eq!(id, "sess-1");
                 assert_eq!(project_slug.as_deref(), Some("hypercar-x"));
             }
@@ -989,7 +993,10 @@ mod tests {
         assert_eq!(value["sources"][0]["n"], 1);
         // The card shows one line of the plan; the canvas needs all of it,
         // because approving what you cannot read is not approving.
-        assert!(value["planMarkdown"].as_str().unwrap().contains("corriente"));
+        assert!(value["planMarkdown"]
+            .as_str()
+            .unwrap()
+            .contains("corriente"));
         assert!(
             value.get("reportMarkdown").is_none(),
             "a running card carries no report: {value}"

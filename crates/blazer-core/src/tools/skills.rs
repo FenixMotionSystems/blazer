@@ -366,14 +366,19 @@ fn skill_files_in(dir: &Path) -> (Vec<String>, usize) {
         std::collections::BTreeMap::new();
     for path in found {
         let parent = path.rsplit_once('/').map(|(dir, _)| dir.to_string());
-        by_dir.entry(parent.unwrap_or_default()).or_default().push(path);
+        by_dir
+            .entry(parent.unwrap_or_default())
+            .or_default()
+            .push(path);
     }
     for paths in by_dir.values_mut() {
         paths.sort();
     }
 
-    let mut queues: Vec<std::vec::IntoIter<String>> =
-        by_dir.into_values().map(|paths| paths.into_iter()).collect();
+    let mut queues: Vec<std::vec::IntoIter<String>> = by_dir
+        .into_values()
+        .map(|paths| paths.into_iter())
+        .collect();
     let mut picked = Vec::new();
     while picked.len() < SKILL_FILE_LIST_MAX {
         let before = picked.len();
@@ -1785,7 +1790,10 @@ mod tests {
             counted("references/")
         );
         assert_eq!(counted("scripts/"), 3, "a tiny directory fits entirely");
-        assert!(counted("assets/") > 0, "the crowded one is not starved either");
+        assert!(
+            counted("assets/") > 0,
+            "the crowded one is not starved either"
+        );
     }
 
     #[tokio::test]
@@ -2027,7 +2035,9 @@ mod tests {
         // disk skills carried none — a proxy for the real claim, not the claim.
         // Now that every read says where it came from, the claim can be made
         // directly.
-        let location = json["location"].as_str().expect("a disk skill says where it lives");
+        let location = json["location"]
+            .as_str()
+            .expect("a disk skill says where it lives");
         assert_ne!(location, BUILTIN_SKILL_LOCATION);
         assert!(location.ends_with("SKILL.md"), "{location}");
     }

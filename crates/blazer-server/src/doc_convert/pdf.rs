@@ -170,6 +170,9 @@ mod classification_tests {
             ConvertOutcome::NeedsOcr
         ));
         assert!(matches!(pdf_to_text(&[]), ConvertOutcome::NeedsOcr));
-        assert!(matches!(pdf_to_text(&[0xff; 4096]), ConvertOutcome::NeedsOcr));
+        assert!(matches!(
+            pdf_to_text(&[0xff; 4096]),
+            ConvertOutcome::NeedsOcr
+        ));
     }
 }

@@ -116,8 +116,7 @@ pub fn load_or_create_install_id(dir: &Path) -> String {
 fn read_install_id(path: &Path) -> Option<String> {
     let raw = std::fs::read_to_string(path).ok()?;
     let id = raw.trim();
-    (id.chars().filter(char::is_ascii_hexdigit).count() >= LABEL_ID_CHARS)
-        .then(|| id.to_string())
+    (id.chars().filter(char::is_ascii_hexdigit).count() >= LABEL_ID_CHARS).then(|| id.to_string())
 }
 
 /// This machine's name, from the most reliable source each platform has.
@@ -141,7 +140,10 @@ fn machine_hostname() -> Option<String> {
         }
     }
     // Windows always sets COMPUTERNAME.
-    if let Some(name) = std::env::var("COMPUTERNAME").ok().filter(|n| !n.trim().is_empty()) {
+    if let Some(name) = std::env::var("COMPUTERNAME")
+        .ok()
+        .filter(|n| !n.trim().is_empty())
+    {
         return Some(name);
     }
     // macOS and the BSDs: no libc dependency there, but `hostname` always is.
@@ -163,15 +165,17 @@ mod tests {
 
     #[test]
     fn the_label_names_the_surface_the_machine_and_the_install() {
-        assert_eq!(compose_key_label("tui", "archlinux", ID), "tui-archlinux-3f9a1c");
+        assert_eq!(
+            compose_key_label("tui", "archlinux", ID),
+            "tui-archlinux-3f9a1c"
+        );
     }
 
     /// The reason the id exists: two Arch laptops both called `archlinux`.
     #[test]
     fn two_machines_with_the_same_default_hostname_still_get_different_labels() {
         let first = compose_key_label("tui", "archlinux", ID);
-        let second =
-            compose_key_label("tui", "archlinux", "a0b1c2d3-0000-4000-8000-000000000000");
+        let second = compose_key_label("tui", "archlinux", "a0b1c2d3-0000-4000-8000-000000000000");
         assert_ne!(first, second);
     }
 
@@ -207,7 +211,10 @@ mod tests {
     fn a_long_hostname_is_cut_so_the_id_stays_in_view() {
         let label = compose_key_label("tui", &"a".repeat(80), ID);
         assert!(label.ends_with("-3f9a1c"), "{label}");
-        assert!(label.len() <= "tui-".len() + LABEL_HOST_CHARS + "-3f9a1c".len(), "{label}");
+        assert!(
+            label.len() <= "tui-".len() + LABEL_HOST_CHARS + "-3f9a1c".len(),
+            "{label}"
+        );
     }
 
     /// No usable hostname: say nothing about it rather than invent one.
@@ -230,7 +237,10 @@ mod tests {
     fn two_installs_get_different_ids() {
         let a = tempfile::tempdir().expect("tempdir");
         let b = tempfile::tempdir().expect("tempdir");
-        assert_ne!(load_or_create_install_id(a.path()), load_or_create_install_id(b.path()));
+        assert_ne!(
+            load_or_create_install_id(a.path()),
+            load_or_create_install_id(b.path())
+        );
     }
 
     /// An emptied or hand-edited file must not produce a label ending in `-`.
@@ -239,7 +249,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::write(dir.path().join(INSTALL_ID_FILE), "   \n").expect("write");
         let id = load_or_create_install_id(dir.path());
-        assert!(id.chars().filter(|c| c.is_ascii_hexdigit()).count() >= LABEL_ID_CHARS, "{id}");
+        assert!(
+            id.chars().filter(|c| c.is_ascii_hexdigit()).count() >= LABEL_ID_CHARS,
+            "{id}"
+        );
         assert_eq!(id, load_or_create_install_id(dir.path()), "and it sticks");
     }
 }

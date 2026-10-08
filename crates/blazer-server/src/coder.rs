@@ -480,7 +480,11 @@ async fn run_coder_job_pipeline(
         .with_ask_user_tool_enabled(true)
         .use_builtin_agent("build")
         .session_id(session_id.clone())
-        .search_keys(state.backend.resolve_search_keys(&state.config.tools, &*state.search_tiers.read().await))
+        .search_keys(
+            state
+                .backend
+                .resolve_search_keys(&state.config.tools, &*state.search_tiers.read().await),
+        )
         .with_hook(Arc::new(WorkspaceChangeHook::new(
             session_store_dir,
             session_id.clone(),

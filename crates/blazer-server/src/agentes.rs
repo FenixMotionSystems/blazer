@@ -412,7 +412,10 @@ pub fn list_project_agents(project_dir: &Path) -> Vec<AgentSummary> {
 
 /// Resolves one agent by slug. `None` or `Some("default")` reads the legacy
 /// `agent.md`; any other slug reads `agents/<slug>.md`.
-pub fn load_project_agent_by_slug(project_dir: &Path, agent_slug: Option<&str>) -> Option<AgentDefinition> {
+pub fn load_project_agent_by_slug(
+    project_dir: &Path,
+    agent_slug: Option<&str>,
+) -> Option<AgentDefinition> {
     match agent_slug {
         None | Some(DEFAULT_AGENT_SLUG) => load_project_agent(project_dir).or_else(|| {
             // Zero-friction single-agent projects: the sidebar's agent picker
@@ -528,7 +531,9 @@ pub async fn put_agent_handler(
     // the Proyecto tab. Knowledge is persisted by the upload endpoint; we must
     // not mint a bare agent.md with no real name/prompt.
     if def.name.trim().is_empty() && def.system_prompt.trim().is_empty() {
-        return Ok(Json(json!({"ok": true, "skipped": "empty agent definition"})));
+        return Ok(Json(
+            json!({"ok": true, "skipped": "empty agent definition"}),
+        ));
     }
     let dir = project_dir(&state, &slug);
     match save_project_agent(&dir, &def) {
@@ -597,7 +602,10 @@ pub async fn delete_project_handler(
 
     let mut deleted_sessions = 0usize;
     for id in &session_ids {
-        if crate::sessions::delete_session_files(&state, id).await.is_ok() {
+        if crate::sessions::delete_session_files(&state, id)
+            .await
+            .is_ok()
+        {
             deleted_sessions += 1;
         }
     }
@@ -627,7 +635,11 @@ pub async fn list_agents_handler(
     AxumPath(slug): AxumPath<String>,
 ) -> Result<Json<Vec<AgentSummary>>, Response> {
     if !is_safe_slug(&slug) {
-        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "invalid slug"}))).into_response());
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid slug"})),
+        )
+            .into_response());
     }
     let dir = project_dir(&state, &slug);
     Ok(Json(list_project_agents(&dir)))
@@ -639,12 +651,20 @@ pub async fn get_agent_by_slug_handler(
     AxumPath(params): AxumPath<AgentSlugParams>,
 ) -> Result<Json<AgentDefinition>, Response> {
     if !is_safe_slug(&params.slug) || !is_safe_slug(&params.agent_slug) {
-        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "invalid slug"}))).into_response());
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid slug"})),
+        )
+            .into_response());
     }
     let dir = project_dir(&state, &params.slug);
     match load_project_agent_by_slug(&dir, Some(&params.agent_slug)) {
         Some(def) => Ok(Json(def)),
-        None => Err((StatusCode::NOT_FOUND, Json(json!({"error": "no agent found"}))).into_response()),
+        None => Err((
+            StatusCode::NOT_FOUND,
+            Json(json!({"error": "no agent found"})),
+        )
+            .into_response()),
     }
 }
 
@@ -655,7 +675,11 @@ pub async fn put_agent_by_slug_handler(
     Json(def): Json<AgentDefinition>,
 ) -> Result<Json<serde_json::Value>, Response> {
     if !is_safe_slug(&params.slug) || !is_safe_slug(&params.agent_slug) {
-        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "invalid slug"}))).into_response());
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid slug"})),
+        )
+            .into_response());
     }
     let dir = project_dir(&state, &params.slug);
     let result = if params.agent_slug == DEFAULT_AGENT_SLUG {
@@ -665,7 +689,11 @@ pub async fn put_agent_by_slug_handler(
     };
     match result {
         Ok(()) => Ok(Json(json!({"ok": true, "name": def.name}))),
-        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response()),
+        Err(e) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response()),
     }
 }
 
@@ -675,7 +703,11 @@ pub async fn delete_agent_by_slug_handler(
     AxumPath(params): AxumPath<AgentSlugParams>,
 ) -> Result<Json<serde_json::Value>, Response> {
     if !is_safe_slug(&params.slug) || !is_safe_slug(&params.agent_slug) {
-        return Err((StatusCode::BAD_REQUEST, Json(json!({"error": "invalid slug"}))).into_response());
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid slug"})),
+        )
+            .into_response());
     }
     let dir = project_dir(&state, &params.slug);
     let result = if params.agent_slug == DEFAULT_AGENT_SLUG {
@@ -685,7 +717,11 @@ pub async fn delete_agent_by_slug_handler(
     };
     match result {
         Ok(deleted) => Ok(Json(json!({"ok": true, "deleted": deleted}))),
-        Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": e.to_string()}))).into_response()),
+        Err(e) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": e.to_string()})),
+        )
+            .into_response()),
     }
 }
 
@@ -961,7 +997,10 @@ pub async fn backfill_knowledge_ingestion(state: &crate::AppState) {
                     }
                     Err(e) => warn!("knowledge backfill: ingest failed for {slug}/{name}: {e}"),
                 },
-                Err(e) => warn!("knowledge backfill: read failed for {}: {e}", path.display()),
+                Err(e) => warn!(
+                    "knowledge backfill: read failed for {}: {e}",
+                    path.display()
+                ),
             }
         }
     }
@@ -1243,53 +1282,58 @@ pub async fn upload_knowledge_handler(
 
             // Convert the uploaded file to readable markdown
             match doc_convert::convert(&data, &safe_name) {
-            doc_convert::ConvertOutcome::Text(md) => {
-                if let Err(e) = std::fs::write(&md_path, &md) {
-                    warn!(
-                        "Failed to write converted markdown for {}: {}",
-                        safe_name, e
-                    );
-                } else {
-                    info!("Converted {} to {}", safe_name, md_path.display());
+                doc_convert::ConvertOutcome::Text(md) => {
+                    if let Err(e) = std::fs::write(&md_path, &md) {
+                        warn!(
+                            "Failed to write converted markdown for {}: {}",
+                            safe_name, e
+                        );
+                    } else {
+                        info!("Converted {} to {}", safe_name, md_path.display());
+                    }
                 }
-            }
-            doc_convert::ConvertOutcome::NeedsOcr => {
-                // Route scanned PDFs to the OCR pipeline
-                match crate::stage_pdf_for_glmocr(&data).await {
-                    Ok((staged_path, glmocr_url)) => {
-                        match crate::glmocr_parse(vec![glmocr_url]).await {
-                            Ok(ocr_result) => {
-                                let md = ocr_result.markdown_result.trim().to_string();
-                                if md.is_empty() {
-                                    let note = "OCR returned empty result for this scanned PDF.";
-                                    let _ = std::fs::write(&md_path, note);
-                                } else {
-                                    let _ = std::fs::write(&md_path, &md);
-                                    info!("OCR-converted {} to {}", safe_name, md_path.display());
+                doc_convert::ConvertOutcome::NeedsOcr => {
+                    // Route scanned PDFs to the OCR pipeline
+                    match crate::stage_pdf_for_glmocr(&data).await {
+                        Ok((staged_path, glmocr_url)) => {
+                            match crate::glmocr_parse(vec![glmocr_url]).await {
+                                Ok(ocr_result) => {
+                                    let md = ocr_result.markdown_result.trim().to_string();
+                                    if md.is_empty() {
+                                        let note =
+                                            "OCR returned empty result for this scanned PDF.";
+                                        let _ = std::fs::write(&md_path, note);
+                                    } else {
+                                        let _ = std::fs::write(&md_path, &md);
+                                        info!(
+                                            "OCR-converted {} to {}",
+                                            safe_name,
+                                            md_path.display()
+                                        );
+                                    }
+                                }
+                                Err(e) => {
+                                    warn!("OCR failed for {}: {}", safe_name, e);
+                                    let _ = std::fs::write(&md_path, format!("OCR failed: {}", e));
                                 }
                             }
-                            Err(e) => {
-                                warn!("OCR failed for {}: {}", safe_name, e);
-                                let _ = std::fs::write(&md_path, format!("OCR failed: {}", e));
-                            }
+                            // The staged PDF only needs to exist during OCR; clean it up
+                            // so the OCR tmp dir doesn't leak one file per scanned upload.
+                            let _ = tokio::fs::remove_file(&staged_path).await;
                         }
-                        // The staged PDF only needs to exist during OCR; clean it up
-                        // so the OCR tmp dir doesn't leak one file per scanned upload.
-                        let _ = tokio::fs::remove_file(&staged_path).await;
-                    }
-                    Err(e) => {
-                        warn!("Failed to stage PDF for OCR {}: {}", safe_name, e);
-                        let _ = std::fs::write(&md_path, format!("PDF staging failed: {}", e));
+                        Err(e) => {
+                            warn!("Failed to stage PDF for OCR {}: {}", safe_name, e);
+                            let _ = std::fs::write(&md_path, format!("PDF staging failed: {}", e));
+                        }
                     }
                 }
-            }
-            doc_convert::ConvertOutcome::Unsupported => {
-                let note = format!(
-                    "File '{}' uploaded but could not be converted to text.",
-                    safe_name
-                );
-                let _ = std::fs::write(&md_path, &note);
-            }
+                doc_convert::ConvertOutcome::Unsupported => {
+                    let note = format!(
+                        "File '{}' uploaded but could not be converted to text.",
+                        safe_name
+                    );
+                    let _ = std::fs::write(&md_path, &note);
+                }
             }
         }
 
@@ -2121,7 +2165,10 @@ mod tests {
         assert!(!blazer_dir.exists(), ".blazer must be removed");
         assert!(!assets_dir.exists(), "assets must be removed");
         assert!(memory_dir.exists(), "memory must survive");
-        assert!(memory_dir.join("note.md").exists(), "memory contents must survive");
+        assert!(
+            memory_dir.join("note.md").exists(),
+            "memory contents must survive"
+        );
         assert!(dir.exists(), "a project keeping memory keeps its directory");
     }
 

@@ -259,7 +259,10 @@ fn reject(tx: &UnboundedSender<WsMessage>, id: &str, reason: &str) {
 /// engines only".
 pub async fn send_langs(cfg: &SnippetRunConfig, tx: &UnboundedSender<WsMessage>) {
     let langs = fetch_langs(cfg).await.unwrap_or_default();
-    send(tx, serde_json::json!({ "type": "run.langs", "langs": langs }));
+    send(
+        tx,
+        serde_json::json!({ "type": "run.langs", "langs": langs }),
+    );
 }
 
 async fn fetch_langs(cfg: &SnippetRunConfig) -> Option<Vec<String>> {
@@ -344,7 +347,10 @@ pub async fn shutdown(registry: RunRegistry) {
     registry.cancel_all();
 }
 
-async fn post_json(url: &str, body: &serde_json::Value) -> Result<reqwest::Response, reqwest::Error> {
+async fn post_json(
+    url: &str,
+    body: &serde_json::Value,
+) -> Result<reqwest::Response, reqwest::Error> {
     let client = reqwest::Client::builder()
         .timeout(RUNNER_REQUEST_TIMEOUT)
         .build()?;

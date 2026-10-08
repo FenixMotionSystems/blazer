@@ -447,10 +447,7 @@ impl StoredTokens {
 // mishandle a subscription credential.
 
 /// Ask the issuer to start a device-code login.
-pub async fn start_device_login(
-    http: &reqwest::Client,
-    issuer: &str,
-) -> Result<DeviceCodeStart> {
+pub async fn start_device_login(http: &reqwest::Client, issuer: &str) -> Result<DeviceCodeStart> {
     // JSON, not a form. The endpoint answers 403 to a form-encoded body, which
     // is indistinguishable from the Cloudflare challenge served at the wrong
     // path — two different mistakes with one misleading status code.
@@ -678,7 +675,9 @@ mod tests {
     /// Takes the auth module's process-wide env lock via the returned guard, so
     /// these tests cannot race the ones in `auth.rs` over `CODEX_AUTH_FILE`.
     fn scratch_store(name: &str) -> (std::path::PathBuf, std::sync::MutexGuard<'static, ()>) {
-        let guard = crate::auth::tests::env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let guard = crate::auth::tests::env_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let path = crate::auth::tests::unique_temp_path(name);
         let _ = std::fs::remove_file(&path);
         // SAFETY: the guard above serializes every test that touches this var.
@@ -756,7 +755,10 @@ mod tests {
             "device_auth_id": "d", "user_code": "c",
         }))
         .unwrap();
-        assert_eq!(absent.poll_interval_secs(), DEVICE_CODE_DEFAULT_INTERVAL_SECS);
+        assert_eq!(
+            absent.poll_interval_secs(),
+            DEVICE_CODE_DEFAULT_INTERVAL_SECS
+        );
     }
 
     #[test]
@@ -1090,10 +1092,12 @@ mod tests {
 
     #[test]
     fn an_api_key_does_not_read_back_as_tokens() {
-        assert!(StoredTokens::from_credential(&crate::auth::StoredCredential::ApiKey {
-            key: "sk-plain".into()
-        })
-        .is_none());
+        assert!(
+            StoredTokens::from_credential(&crate::auth::StoredCredential::ApiKey {
+                key: "sk-plain".into()
+            })
+            .is_none()
+        );
     }
 
     #[test]
@@ -1187,7 +1191,10 @@ mod tests {
             serde_json::from_str(r#"{"device_auth_id":"d1","usercode":"ABCD-1234"}"#).unwrap();
         assert_eq!(parsed.user_code, "ABCD-1234");
         // A missing interval must not become a busy loop against the auth server.
-        assert_eq!(parsed.poll_interval_secs(), DEVICE_CODE_DEFAULT_INTERVAL_SECS);
+        assert_eq!(
+            parsed.poll_interval_secs(),
+            DEVICE_CODE_DEFAULT_INTERVAL_SECS
+        );
 
         let explicit: DeviceCodeStart =
             serde_json::from_str(r#"{"device_auth_id":"d1","user_code":"X","interval":9}"#)

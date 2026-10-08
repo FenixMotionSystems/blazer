@@ -117,7 +117,11 @@ mod tests {
                 )
             })
             .collect();
-        std::fs::write(path, format!(r#"{{"mcpServers":{{{}}}}}"#, entries.join(","))).unwrap();
+        std::fs::write(
+            path,
+            format!(r#"{{"mcpServers":{{{}}}}}"#, entries.join(",")),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -137,7 +141,10 @@ mod tests {
         let merged = McpConfig::load_cascade(Some(&root));
         assert!(merged.mcp_servers.contains_key("from_repo"));
         assert_eq!(
-            merged.mcp_servers.get("shared").map(|s| s.command.as_deref()),
+            merged
+                .mcp_servers
+                .get("shared")
+                .map(|s| s.command.as_deref()),
             Some(Some("shared")),
             ".blazer/mcp.json must win the collision"
         );

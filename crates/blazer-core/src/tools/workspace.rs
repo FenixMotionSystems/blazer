@@ -802,7 +802,10 @@ async fn run_workspace_exec(
         .unwrap_or("general")
         .to_string();
     let requested_cwd = args.get("cwd").and_then(|value| value.as_str());
-    let configured = args.get("timeout_ms").and_then(|value| value.as_u64()).is_some();
+    let configured = args
+        .get("timeout_ms")
+        .and_then(|value| value.as_u64())
+        .is_some();
 
     // Runner-backed path: when a runner workspace is wired in (web surface), run
     // the command in the sidecar's jail over HTTP instead of local bwrap.
@@ -896,12 +899,8 @@ async fn run_workspace_exec(
         Ok(mut child) => {
             match timeout(Duration::from_millis(timeout_ms), child.wait()).await {
                 Ok(Ok(exit_status)) => {
-                    let stdout = fs::read_to_string(&stdout_path)
-                        .await
-                        .unwrap_or_default();
-                    let stderr = fs::read_to_string(&stderr_path)
-                        .await
-                        .unwrap_or_default();
+                    let stdout = fs::read_to_string(&stdout_path).await.unwrap_or_default();
+                    let stderr = fs::read_to_string(&stderr_path).await.unwrap_or_default();
                     let mut exit_code = exit_status.code();
                     // Honest exit: prefer EXIT=<n> printed at end of stdout when the
                     // shell exit is 0 only because of a trailing `echo EXIT=$?`.

@@ -266,9 +266,7 @@ fn anthropic_request(options: &JsonMap) -> JsonMap {
     for (key, value) in options {
         match key.as_str() {
             "effort" => merge_nested(&mut out, "output_config", "effort", value.clone()),
-            "taskBudget" => {
-                merge_nested(&mut out, "output_config", "task_budget", value.clone())
-            }
+            "taskBudget" => merge_nested(&mut out, "output_config", "task_budget", value.clone()),
             _ => {}
         }
     }
@@ -401,10 +399,7 @@ mod tests {
             provider.headers.get("OpenAI-Project"),
             Some(&"proj-456".to_string())
         );
-        assert_eq!(
-            provider.headers.get("X-Custom"),
-            Some(&"yes".to_string())
-        );
+        assert_eq!(provider.headers.get("X-Custom"), Some(&"yes".to_string()));
         assert_eq!(provider.body, Some(map(json!({ "extraField": 1 }))));
         assert_eq!(provider.settings, map(json!({ "timeout": 30 })));
     }
@@ -522,10 +517,7 @@ mod tests {
         let request = ConfigProviderOptionsV1::get("azure").request(&map(json!({
             "reasoningEffort": "medium"
         })));
-        assert_eq!(
-            request,
-            map(json!({ "reasoning": { "effort": "medium" } }))
-        );
+        assert_eq!(request, map(json!({ "reasoning": { "effort": "medium" } })));
     }
 
     #[test]
@@ -564,7 +556,10 @@ mod tests {
             "baseURL": "https://openrouter.ai/api/v1",
             "headers": { "HTTP-Referer": "https://blazer.local" }
         })));
-        assert_eq!(provider.url.as_deref(), Some("https://openrouter.ai/api/v1"));
+        assert_eq!(
+            provider.url.as_deref(),
+            Some("https://openrouter.ai/api/v1")
+        );
         assert_eq!(
             provider.headers.get("HTTP-Referer"),
             Some(&"https://blazer.local".to_string())
@@ -625,14 +620,10 @@ mod tests {
         })));
         assert_eq!(openai, map(json!({ "max_tokens": 8 })));
 
-        let anthropic =
-            ConfigProviderOptionsV1::get("anthropic_compat").provider(&map(json!({
-                "apiKey": "k"
-            })));
-        assert_eq!(
-            anthropic.headers.get("x-api-key"),
-            Some(&"k".to_string())
-        );
+        let anthropic = ConfigProviderOptionsV1::get("anthropic_compat").provider(&map(json!({
+            "apiKey": "k"
+        })));
+        assert_eq!(anthropic.headers.get("x-api-key"), Some(&"k".to_string()));
     }
 
     #[test]

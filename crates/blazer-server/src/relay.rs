@@ -161,11 +161,11 @@ pub async fn relay_chat_completions(
         return aggregate_completion(rx).await;
     }
 
-    // Tracks whether any native tool call was emitted so the terminal chunk
-    // can carry finish_reason "tool_calls" instead of "stop".
+    // What the stream has said that only the terminal chunk can repeat: whether
+    // a native tool call was emitted, and the cache split of the prompt.
     let sse = stream::unfold(
-        (rx, false, false),
-        |(mut rx, mut finished, mut had_tool_calls)| async move {
+        (rx, false, SseState::default()),
+        |(mut rx, mut finished, mut state)| async move {
             if finished {
                 return None;
             }
@@ -174,7 +174,7 @@ pub async fn relay_chat_completions(
                 // `Skip` means "this event puts nothing on the wire" — draw the
                 // next one rather than emitting an empty frame or ending the
                 // stream, either of which the client would notice.
-                match sse_payload_for_event(rx.recv().await, &mut had_tool_calls) {
+                match sse_payload_for_event(rx.recv().await, &mut state) {
                     SsePayload::Skip => continue,
                     SsePayload::Chunk(chunk) => break chunk,
                     SsePayload::Terminal(chunk) => {
@@ -186,7 +186,7 @@ pub async fn relay_chat_completions(
 
             Some((
                 Ok::<Bytes, Infallible>(Bytes::from(payload)),
-                (rx, finished, had_tool_calls),
+                (rx, finished, state),
             ))
         },
     );
@@ -242,7 +242,11 @@ async fn resolve_relay_provider(
             // would now construct a second client per request and throw away
             // the cached one, on the hottest path there is.
             let request_options = lowered_request_options(&handle.config);
-            return Ok((handle.client, request_options, handle.config.stream_limits()));
+            return Ok((
+                handle.client,
+                request_options,
+                handle.config.stream_limits(),
+            ));
         }
         // Not a provider id: surfaces usually send BARE model names (and model
         // ids can themselves contain '/'), so resolve against the providers'
@@ -250,7 +254,11 @@ async fn resolve_relay_provider(
         // back to the active provider — one GPU serving an entire swarm.
         if let Ok(handle) = state.backend.provider_handle_for_model(model).await {
             let request_options = lowered_request_options(&handle.config);
-            return Ok((handle.client, request_options, handle.config.stream_limits()));
+            return Ok((
+                handle.client,
+                request_options,
+                handle.config.stream_limits(),
+            ));
         }
         warn!("relay: model '{model}' did not resolve to a provider; using the active provider");
     }
@@ -287,8 +295,9 @@ fn relay_backstop(limits: StreamLimits) -> StreamLimits {
 fn lowered_request_options(
     config: &crate::config::LlmConfig,
 ) -> blazer_common::provider_options::JsonMap {
-    blazer_common::provider_options::ConfigProviderOptionsV1::get(&config.provider)
-        .request(&crate::config::toml_options_to_json(&config.request_options))
+    blazer_common::provider_options::ConfigProviderOptionsV1::get(&config.provider).request(
+        &crate::config::toml_options_to_json(&config.request_options),
+    )
 }
 
 /// Compose the `ChatInput::extra_body` passthrough layer: the provider's
@@ -435,9 +444,56 @@ enum SsePayload {
     Skip,
 }
 
-/// Map one provider stream event to its SSE chunk. `had_tool_calls` flips the
-/// terminal chunk's finish_reason from "stop" to "tool_calls".
-fn sse_payload_for_event(event: Option<StreamEvent>, had_tool_calls: &mut bool) -> SsePayload {
+/// What one provider stream has said so far, carried to the terminal chunk.
+///
+/// Two facts have to outlive the event that revealed them: whether a native
+/// tool call was emitted (it flips `finish_reason`), and how much of the
+/// prompt came from cache (it rides the terminal chunk's `usage`, because
+/// OpenAI's shape puts the cache inside `prompt_tokens_details` and the client
+/// reads it only there).
+#[derive(Debug, Default, Clone, Copy)]
+struct SseState {
+    had_tool_calls: bool,
+    cached_tokens: Option<u64>,
+    cache_written_tokens: Option<u64>,
+}
+
+impl SseState {
+    fn prompt_tokens_details(&self) -> Option<serde_json::Value> {
+        build_prompt_tokens_details(self.cached_tokens, self.cache_written_tokens)
+    }
+}
+
+/// The `usage.prompt_tokens_details` object, when there is anything to put in
+/// it. Absent otherwise: a client must be able to tell "the relay said
+/// nothing" from "the relay said zero". Shared by the streaming terminal
+/// chunk and the `stream: false` aggregate so both speak it identically.
+fn build_prompt_tokens_details(
+    cached_tokens: Option<u64>,
+    cache_written_tokens: Option<u64>,
+) -> Option<serde_json::Value> {
+    let mut details = serde_json::Map::new();
+    if let Some(cached) = cached_tokens {
+        details.insert("cached_tokens".to_string(), serde_json::json!(cached));
+    }
+    if let Some(written) = cache_written_tokens {
+        // LiteLLM's and vLLM's name for it, and the one Blazer's own
+        // client reads a cache write back from.
+        details.insert(
+            "created_cache_tokens".to_string(),
+            serde_json::json!(written),
+        );
+    }
+    if details.is_empty() {
+        None
+    } else {
+        Some(serde_json::Value::Object(details))
+    }
+}
+
+/// Map one provider stream event to its SSE chunk. `state.had_tool_calls`
+/// flips the terminal chunk's finish_reason from "stop" to "tool_calls".
+fn sse_payload_for_event(event: Option<StreamEvent>, state: &mut SseState) -> SsePayload {
     match event {
         Some(StreamEvent::Token { content }) => {
             let chunk = serde_json::json!({
@@ -466,8 +522,16 @@ fn sse_payload_for_event(event: Option<StreamEvent>, had_tool_calls: &mut bool) 
         // Same for the windows: no field for them in this shape, and the
         // server's own allowance is not the caller's business.
         Some(StreamEvent::Reasoning(_)) | Some(StreamEvent::Usage(_)) => SsePayload::Skip,
+        // Nothing of its own goes out: the split belongs in the terminal
+        // chunk's `usage`, which is where a Chat Completions client looks for
+        // it. Stash it and draw the next event.
+        Some(StreamEvent::CacheUsage { read, written }) => {
+            state.cached_tokens = read;
+            state.cache_written_tokens = written;
+            SsePayload::Skip
+        }
         Some(StreamEvent::ToolCalls(calls)) => {
-            *had_tool_calls = true;
+            state.had_tool_calls = true;
             let tool_calls: Vec<serde_json::Value> = calls
                 .iter()
                 .enumerate()
@@ -492,11 +556,19 @@ fn sse_payload_for_event(event: Option<StreamEvent>, had_tool_calls: &mut bool) 
             tokens_evaluated,
             ..
         }) => {
-            let finish_reason = if *had_tool_calls {
+            let finish_reason = if state.had_tool_calls {
                 "tool_calls"
             } else {
                 "stop"
             };
+            let mut usage = serde_json::json!({
+                "prompt_tokens": tokens_evaluated,
+                "completion_tokens": tokens_predicted,
+                "total_tokens": tokens_evaluated + tokens_predicted
+            });
+            if let Some(details) = state.prompt_tokens_details() {
+                usage["prompt_tokens_details"] = details;
+            }
             let chunk = serde_json::json!({
                 "object": "chat.completion.chunk",
                 "choices": [{
@@ -504,11 +576,7 @@ fn sse_payload_for_event(event: Option<StreamEvent>, had_tool_calls: &mut bool) 
                     "delta": {},
                     "finish_reason": finish_reason
                 }],
-                "usage": {
-                    "prompt_tokens": tokens_evaluated,
-                    "completion_tokens": tokens_predicted,
-                    "total_tokens": tokens_evaluated + tokens_predicted
-                }
+                "usage": usage
             });
             SsePayload::Terminal(format!("data: {chunk}\n\ndata: [DONE]\n\n"))
         }
@@ -529,6 +597,8 @@ async fn aggregate_completion(mut rx: mpsc::Receiver<StreamEvent>) -> Response {
     let mut tool_calls: Vec<blazer_common::llm::NativeToolCall> = Vec::new();
     let mut prompt_tokens = 0usize;
     let mut completion_tokens = 0usize;
+    let mut cached_tokens: Option<u64> = None;
+    let mut cache_written_tokens: Option<u64> = None;
     while let Some(event) = rx.recv().await {
         match event {
             StreamEvent::Token { content: chunk } => content.push_str(&chunk),
@@ -541,6 +611,12 @@ async fn aggregate_completion(mut rx: mpsc::Receiver<StreamEvent>) -> Response {
             // chat-completions shape, which has no field for them, and the
             // server's own account is not the caller's business.
             StreamEvent::Reasoning(_) | StreamEvent::Usage(_) => {}
+            // Same as the streaming path: the split belongs in `usage`, so it
+            // is stashed here and drawn when the body is assembled below.
+            StreamEvent::CacheUsage { read, written } => {
+                cached_tokens = read;
+                cache_written_tokens = written;
+            }
             StreamEvent::Done {
                 tokens_predicted,
                 tokens_evaluated,
@@ -576,6 +652,15 @@ async fn aggregate_completion(mut rx: mpsc::Receiver<StreamEvent>) -> Response {
         message["tool_calls"] = serde_json::Value::Array(calls);
     }
 
+    let mut usage = serde_json::json!({
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": prompt_tokens + completion_tokens
+    });
+    if let Some(details) = build_prompt_tokens_details(cached_tokens, cache_written_tokens) {
+        usage["prompt_tokens_details"] = details;
+    }
+
     Json(serde_json::json!({
         "object": "chat.completion",
         "choices": [{
@@ -583,11 +668,7 @@ async fn aggregate_completion(mut rx: mpsc::Receiver<StreamEvent>) -> Response {
             "message": message,
             "finish_reason": finish_reason
         }],
-        "usage": {
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": completion_tokens,
-            "total_tokens": prompt_tokens + completion_tokens
-        }
+        "usage": usage
     }))
     .into_response()
 }
@@ -852,21 +933,21 @@ mod tests {
 
     #[test]
     fn sse_stream_with_tool_calls_emits_chunks_and_tool_calls_finish_reason() {
-        let mut had_tool_calls = false;
+        let mut state = SseState::default();
 
         // Token chunk — same shape as before native support.
         let chunk = match sse_payload_for_event(
             Some(StreamEvent::Token {
                 content: "hi".into(),
             }),
-            &mut had_tool_calls,
+            &mut state,
         ) {
             SsePayload::Chunk(c) => c,
             SsePayload::Terminal(_) => panic!("token must be a plain chunk"),
             SsePayload::Skip => panic!("this event must put something on the wire"),
         };
         assert!(chunk.contains("\"delta\":{\"content\":\"hi\"}"));
-        assert!(!had_tool_calls);
+        assert!(!state.had_tool_calls);
 
         // ToolCalls chunk: indexed OpenAI deltas with stringified arguments.
         let chunk = match sse_payload_for_event(
@@ -878,7 +959,7 @@ mod tests {
                     serde_json::Value::String("not json{".into()),
                 ),
             ])),
-            &mut had_tool_calls,
+            &mut state,
         ) {
             SsePayload::Chunk(c) => c,
             SsePayload::Terminal(_) => panic!("tool calls must be a plain chunk"),
@@ -896,7 +977,7 @@ mod tests {
         assert_eq!(deltas[1]["index"], 1);
         // Raw-string arguments round-trip unescaped.
         assert_eq!(deltas[1]["function"]["arguments"], "not json{");
-        assert!(had_tool_calls);
+        assert!(state.had_tool_calls);
 
         // Terminal chunk: finish_reason flips to tool_calls, usage included.
         let terminal = match sse_payload_for_event(
@@ -906,7 +987,7 @@ mod tests {
                 duration_ms: 1,
                 finish_reason: None,
             }),
-            &mut had_tool_calls,
+            &mut state,
         ) {
             SsePayload::Terminal(c) => c,
             SsePayload::Chunk(_) => panic!("done must be terminal"),
@@ -919,7 +1000,7 @@ mod tests {
 
     #[test]
     fn sse_stream_without_tool_calls_keeps_legacy_stop_reason() {
-        let mut had_tool_calls = false;
+        let mut state = SseState::default();
         let terminal = match sse_payload_for_event(
             Some(StreamEvent::Done {
                 tokens_predicted: 1,
@@ -927,7 +1008,7 @@ mod tests {
                 duration_ms: 0,
                 finish_reason: None,
             }),
-            &mut had_tool_calls,
+            &mut state,
         ) {
             SsePayload::Terminal(c) => c,
             SsePayload::Chunk(_) => panic!("done must be terminal"),
@@ -935,11 +1016,118 @@ mod tests {
         };
         assert!(terminal.contains("\"finish_reason\":\"stop\""));
         // And a closed channel maps to a bare [DONE] marker.
-        match sse_payload_for_event(None, &mut had_tool_calls) {
+        match sse_payload_for_event(None, &mut state) {
             SsePayload::Terminal(c) => assert_eq!(c, "data: [DONE]\n\n"),
             SsePayload::Chunk(_) => panic!("closed stream must be terminal"),
             SsePayload::Skip => panic!("this event must put something on the wire"),
         }
+    }
+
+    fn first_frame(terminal: &str) -> serde_json::Value {
+        let data = terminal
+            .split("\n\n")
+            .next()
+            .expect("a terminal frame has at least one line")
+            .trim_start_matches("data:");
+        serde_json::from_str(data).unwrap_or_else(|error| {
+            panic!("terminal frame is not JSON ({error}): {terminal}");
+        })
+    }
+
+    #[test]
+    fn the_cache_split_reaches_the_terminal_chunk_on_this_wire() {
+        // The split is remembered, not repeated: it does not get a frame of
+        // its own, it rides the terminal chunk's `usage` — which is where the
+        // client on the other side of this wire reads it from (llm.rs,
+        // `openai_compat_usage_counts`).
+        let mut state = SseState::default();
+        let SsePayload::Skip = sse_payload_for_event(
+            Some(StreamEvent::CacheUsage {
+                read: Some(26_816),
+                written: Some(512),
+            }),
+            &mut state,
+        ) else {
+            panic!("the split must not invent a frame of its own");
+        };
+        let SsePayload::Terminal(terminal) = sse_payload_for_event(
+            Some(StreamEvent::Done {
+                tokens_predicted: 200,
+                tokens_evaluated: 27_391,
+                duration_ms: 1,
+                finish_reason: None,
+            }),
+            &mut state,
+        ) else {
+            panic!("done must be terminal");
+        };
+        let payload = first_frame(&terminal);
+        assert_eq!(payload["usage"]["prompt_tokens"], 27_391);
+        let details = &payload["usage"]["prompt_tokens_details"];
+        assert_eq!(details["cached_tokens"], 26_816);
+        assert_eq!(details["created_cache_tokens"], 512);
+    }
+
+    #[test]
+    fn a_stream_that_never_reports_a_cache_split_stays_silent_about_it() {
+        // Absent is not zero. If silence were rendered as a cached count of
+        // 0, the client would bill a fully fresh prompt and print the result
+        // as exact — a confident wrong number instead of an honest bound.
+        let mut state = SseState::default();
+        let SsePayload::Terminal(terminal) = sse_payload_for_event(
+            Some(StreamEvent::Done {
+                tokens_predicted: 1,
+                tokens_evaluated: 2,
+                duration_ms: 0,
+                finish_reason: None,
+            }),
+            &mut state,
+        ) else {
+            panic!("done must be terminal");
+        };
+        let payload = first_frame(&terminal);
+        assert!(
+            payload["usage"].get("prompt_tokens_details").is_none(),
+            "{payload}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_cache_split_reaches_the_aggregated_usage_too() {
+        // `stream: false` answers with one JSON body instead of frames; a
+        // client that asked for no stream must not be billed differently.
+        let (tx, rx) = mpsc::channel(8);
+        tx.send(StreamEvent::Token {
+            content: "hola".into(),
+        })
+        .await
+        .unwrap();
+        tx.send(StreamEvent::CacheUsage {
+            read: Some(26_816),
+            written: None,
+        })
+        .await
+        .unwrap();
+        tx.send(StreamEvent::Done {
+            tokens_predicted: 200,
+            tokens_evaluated: 27_391,
+            duration_ms: 1,
+            finish_reason: None,
+        })
+        .await
+        .unwrap();
+        drop(tx);
+
+        let response = aggregate_completion(rx).await;
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["usage"]["prompt_tokens"], 27_391);
+        let details = &body["usage"]["prompt_tokens_details"];
+        assert_eq!(details["cached_tokens"], 26_816);
+        // No write was reported: absent, not zero.
+        assert!(details.get("created_cache_tokens").is_none(), "{details}");
     }
 
     #[test]
@@ -957,7 +1145,7 @@ mod tests {
         // So the trace stays off this wire. It is not lost; it is already
         // inline. This test asserts the ONE route, which is what the previous
         // version of it missed by checking the new delta in isolation.
-        let mut had_tool_calls = false;
+        let mut state = SseState::default();
         assert!(
             matches!(
                 sse_payload_for_event(
@@ -966,7 +1154,7 @@ mod tests {
                             text: "check the cache first".into(),
                         }
                     )),
-                    &mut had_tool_calls,
+                    &mut state,
                 ),
                 SsePayload::Skip
             ),
@@ -980,15 +1168,17 @@ mod tests {
         // Signed Anthropic blocks and encrypted Responses items cannot be
         // expressed as Chat Completions text — flattening them is how the
         // signature gets dropped. They stay silent here.
-        let mut had_tool_calls = false;
+        let mut state = SseState::default();
         match sse_payload_for_event(
-            Some(StreamEvent::Reasoning(blazer_common::llm::ReasoningTrace::Signed {
-                blocks: Vec::new(),
-            })),
-            &mut had_tool_calls,
+            Some(StreamEvent::Reasoning(
+                blazer_common::llm::ReasoningTrace::Signed { blocks: Vec::new() },
+            )),
+            &mut state,
         ) {
             SsePayload::Skip => {}
-            SsePayload::Chunk(c) => panic!("non-plain reasoning must stay silent, got a chunk: {c}"),
+            SsePayload::Chunk(c) => {
+                panic!("non-plain reasoning must stay silent, got a chunk: {c}")
+            }
             SsePayload::Terminal(c) => {
                 panic!("non-plain reasoning must stay silent, got a terminal: {c}")
             }
@@ -1253,7 +1443,11 @@ mod tests {
             let first_token = self.first_token;
             tokio::spawn(async move {
                 if let Some(text) = first_token {
-                    let _ = tx.send(StreamEvent::Token { content: text.into() }).await;
+                    let _ = tx
+                        .send(StreamEvent::Token {
+                            content: text.into(),
+                        })
+                        .await;
                 }
                 tokio::time::sleep(Duration::from_secs(3600)).await;
                 drop(tx);
@@ -1280,7 +1474,9 @@ mod tests {
         let provider: Arc<dyn LlmProvider> = Arc::new(StalledProvider { first_token: None });
         let mut rx = stream_with_retry(provider, ChatInput::default(), ms_limits()).await;
         match next(&mut rx).await {
-            Some(StreamEvent::Error { message }) => assert!(message.contains("first-byte"), "{message}"),
+            Some(StreamEvent::Error { message }) => {
+                assert!(message.contains("first-byte"), "{message}")
+            }
             other => panic!("expected the first-byte error, got {other:?}"),
         }
     }
@@ -1291,21 +1487,26 @@ mod tests {
             first_token: Some("hola"),
         });
         let mut rx = stream_with_retry(provider, ChatInput::default(), ms_limits()).await;
-        assert!(matches!(next(&mut rx).await, Some(StreamEvent::Token { .. })));
+        assert!(matches!(
+            next(&mut rx).await,
+            Some(StreamEvent::Token { .. })
+        ));
         match next(&mut rx).await {
-            Some(StreamEvent::Error { message }) => assert!(message.contains("silent"), "{message}"),
+            Some(StreamEvent::Error { message }) => {
+                assert!(message.contains("silent"), "{message}")
+            }
             other => panic!("expected the silence error, got {other:?}"),
         }
     }
 
     #[test]
     fn a_stall_reaches_the_client_as_an_error_frame_the_client_can_read() {
-        let mut had_tool_calls = false;
+        let mut state = SseState::default();
         let SsePayload::Terminal(frame) = sse_payload_for_event(
             Some(StreamEvent::Error {
                 message: "no response from the provider within 5 min (first-byte limit)".into(),
             }),
-            &mut had_tool_calls,
+            &mut state,
         ) else {
             panic!("an error ends the stream");
         };

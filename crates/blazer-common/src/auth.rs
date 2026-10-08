@@ -59,6 +59,13 @@ fn normalize_scope(value: &str) -> Option<String> {
     (!normalized.is_empty()).then_some(normalized)
 }
 
+/// Where the credential store lives (`~/.blazer/auth.json`, or the file named
+/// by `BLAZER_AUTH_FILE`). Public so the tool layer can keep it out of what the
+/// model reads.
+pub fn auth_store_path() -> Option<PathBuf> {
+    default_auth_store_path()
+}
+
 fn default_auth_store_path() -> Option<PathBuf> {
     std::env::var_os("CODEX_AUTH_FILE")
         .or_else(|| std::env::var_os("BLAZER_AUTH_FILE"))
@@ -214,12 +221,7 @@ impl AuthStore {
     ///
     /// Replaces whatever was there, including an API key: re-linking an account
     /// must not leave the previous credential behind for something else to find.
-    pub fn set_oauth_token(
-        &mut self,
-        namespace: &str,
-        provider_id: &str,
-        token: StoredCredential,
-    ) {
+    pub fn set_oauth_token(&mut self, namespace: &str, provider_id: &str, token: StoredCredential) {
         let Some(namespace) = normalize_scope(namespace) else {
             return;
         };

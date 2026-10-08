@@ -8,11 +8,11 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
-use rand_core::OsRng as ArgonRng;
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::Argon2;
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use rand::RngCore;
+use rand_core::OsRng as ArgonRng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -436,7 +436,9 @@ mod tests {
     fn a_corrupt_accounts_file_is_not_treated_as_first_run() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("accounts.json");
-        assert!(AccountStore::load_from_path(&path).unwrap().setup_required());
+        assert!(AccountStore::load_from_path(&path)
+            .unwrap()
+            .setup_required());
         std::fs::write(&path, b"{broken json").unwrap();
         assert!(AccountStore::load_from_path(&path).is_err());
     }

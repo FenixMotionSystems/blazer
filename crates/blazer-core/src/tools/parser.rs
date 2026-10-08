@@ -413,7 +413,8 @@ fn find_tag_named(text: &str, name: &str, closing: bool) -> Option<(usize, usize
             continue;
         }
         let before = &text[..at];
-        let window_start = floor_char_boundary(before, before.len().saturating_sub(MAX_TAG_WRAPPER_BYTES));
+        let window_start =
+            floor_char_boundary(before, before.len().saturating_sub(MAX_TAG_WRAPPER_BYTES));
         if let Some(open) = before[window_start..].rfind('<') {
             let open = window_start + open;
             let wrapper = &text[open + 1..at];
@@ -1707,7 +1708,10 @@ mod char_boundary_tests {
         //   start byte index 134 is not a char boundary; it is inside 'í'
         let text = format!("á{}<tool_call>{{}}</tool_call>", "a".repeat(22));
         let before_len = text.find("tool_call").expect("tag present");
-        assert_eq!(before_len, 25, "the construction must put the window mid-char");
+        assert_eq!(
+            before_len, 25,
+            "the construction must put the window mid-char"
+        );
 
         // Panics here without `floor_char_boundary`.
         let _ = find_tag(&text, false);
@@ -1760,7 +1764,8 @@ mod envelope_repair_tests {
         // empty object, so it reported a missing `title` — true, but not the
         // problem, and the model spent its next turn "fixing" the field we
         // named instead of the envelope that was actually wrong.
-        let text = r##"<tool_call>{"name": "plan_write", "content": "# Alternativas"}</tool_call>"##;
+        let text =
+            r##"<tool_call>{"name": "plan_write", "content": "# Alternativas"}</tool_call>"##;
         let calls = parse_tool_calls(text, ToolType::all());
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "plan_write");

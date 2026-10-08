@@ -269,14 +269,11 @@ impl ToolsConfig {
             SearchProvider::Parallel => (&self.parallel_api_key, &self.parallel_api_key_env),
             SearchProvider::Tavily => (&self.tavily_api_key, &self.tavily_api_key_env),
         };
-        inline
-            .clone()
-            .filter(|v| !v.trim().is_empty())
-            .or_else(|| {
-                env.as_ref()
-                    .and_then(|name| std::env::var(name).ok())
-                    .filter(|v| !v.trim().is_empty())
-            })
+        inline.clone().filter(|v| !v.trim().is_empty()).or_else(|| {
+            env.as_ref()
+                .and_then(|name| std::env::var(name).ok())
+                .filter(|v| !v.trim().is_empty())
+        })
     }
 
     pub fn resolved_exa_api_key(&self) -> Option<String> {
@@ -549,7 +546,9 @@ impl LlmConfig {
     /// > family table > omitted. The single choke point both branches of
     /// `to_provider_config_for` go through — see
     /// `blazer_common::llm::resolve_sampling` for the precedence rule itself.
-    pub fn sampling_for_active_model(&self) -> (Option<f32>, Option<f32>, Option<u32>, Vec<String>) {
+    pub fn sampling_for_active_model(
+        &self,
+    ) -> (Option<f32>, Option<f32>, Option<u32>, Vec<String>) {
         let model = self
             .model_name
             .as_deref()
@@ -729,7 +728,8 @@ impl LlmConfig {
             .headers
             .into_iter()
             .filter(|(name, _)| {
-                !name.eq_ignore_ascii_case("authorization") && !name.eq_ignore_ascii_case("x-api-key")
+                !name.eq_ignore_ascii_case("authorization")
+                    && !name.eq_ignore_ascii_case("x-api-key")
             })
             .collect();
         let extra_body = lowered.body.map(serde_json::Value::Object);
@@ -745,11 +745,13 @@ impl LlmConfig {
         // `ensure_chatgpt_credential_fresh`, which writes the new token back
         // here for this function to find.
         if provider_id == "chatgpt" {
-            let stored = blazer_common::auth::AuthStore::load().ok().and_then(|store| {
-                store
-                    .get_oauth_token("server", "chatgpt")
-                    .and_then(blazer_common::chatgpt_oauth::StoredTokens::from_credential)
-            });
+            let stored = blazer_common::auth::AuthStore::load()
+                .ok()
+                .and_then(|store| {
+                    store
+                        .get_oauth_token("server", "chatgpt")
+                        .and_then(blazer_common::chatgpt_oauth::StoredTokens::from_credential)
+                });
             if let Some(tokens) = stored {
                 return blazer_common::llm::ProviderConfig {
                     provider: blazer_common::llm::ProviderKind::OpenAiResponses,
@@ -1378,14 +1380,20 @@ impl Config {
             let text = match std::fs::read_to_string(&path) {
                 Ok(text) => text,
                 Err(error) => {
-                    tracing::warn!("cascade: skipping unreadable config {}: {error}", path.display());
+                    tracing::warn!(
+                        "cascade: skipping unreadable config {}: {error}",
+                        path.display()
+                    );
                     continue;
                 }
             };
             let layer: Config = match toml::from_str(&text) {
                 Ok(layer) => layer,
                 Err(error) => {
-                    tracing::warn!("cascade: skipping unparseable config {}: {error}", path.display());
+                    tracing::warn!(
+                        "cascade: skipping unparseable config {}: {error}",
+                        path.display()
+                    );
                     continue;
                 }
             };
@@ -1648,11 +1656,15 @@ mod tests {
         use blazer_common::stream_guard::StreamLimits;
         use std::time::Duration;
 
-        let mut config: LlmConfig =
-            toml::from_str("base_url = \"https://api.example.com/v1\"\nsource = \"cloud\"\ncontext_size = 8192")
-                .unwrap();
+        let mut config: LlmConfig = toml::from_str(
+            "base_url = \"https://api.example.com/v1\"\nsource = \"cloud\"\ncontext_size = 8192",
+        )
+        .unwrap();
         assert_eq!(config.stream_limits(), StreamLimits::CLOUD);
-        assert_eq!(config.to_provider_config().stream_limits, StreamLimits::CLOUD);
+        assert_eq!(
+            config.to_provider_config().stream_limits,
+            StreamLimits::CLOUD
+        );
 
         // A providers.json written before these fields existed still loads and
         // gets the defaults for its source.
@@ -1730,11 +1742,15 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            tools.configured_search_key(SearchProvider::Parallel).as_deref(),
+            tools
+                .configured_search_key(SearchProvider::Parallel)
+                .as_deref(),
             Some("inline-parallel")
         );
         assert_eq!(
-            tools.configured_search_key(SearchProvider::Tavily).as_deref(),
+            tools
+                .configured_search_key(SearchProvider::Tavily)
+                .as_deref(),
             Some("from-env"),
             "a blank inline value is unset, not an override with an empty key"
         );
@@ -2260,8 +2276,7 @@ apiKey = "should-never-appear"
 
         let mut config: Config =
             toml::from_str(&std::fs::read_to_string(&near_path).unwrap()).unwrap();
-        let layer: Config =
-            toml::from_str(&std::fs::read_to_string(&far_path).unwrap()).unwrap();
+        let layer: Config = toml::from_str(&std::fs::read_to_string(&far_path).unwrap()).unwrap();
         Config::merge_provider_options_layer(&mut config, &layer);
 
         let main = &config.providers["main"];
@@ -2496,7 +2511,8 @@ nested = true
 
     #[test]
     fn tools_web_missing_section_yields_legacy_defaults() {
-        let config: Config = toml::from_str(r#"
+        let config: Config = toml::from_str(
+            r#"
 [llm]
 base_url = "http://localhost:8081"
 context_size = 16384
@@ -2504,7 +2520,8 @@ temperature = 0.2
 max_tokens = 8192
 top_p = 0.95
 stop_sequences = []
-"#)
+"#,
+        )
         .unwrap();
         assert!(!config.tools.web.search_filter_enabled);
         assert_eq!(config.tools.web.filter_min_results, 8);
@@ -2514,10 +2531,12 @@ stop_sequences = []
 
     #[test]
     fn tools_web_partial_section_merges_with_defaults() {
-        let config: Config = toml::from_str(r#"
+        let config: Config = toml::from_str(
+            r#"
 [tools.web]
 filter_keep = 5
-"#)
+"#,
+        )
         .unwrap();
         assert!(!config.tools.web.search_filter_enabled);
         assert_eq!(config.tools.web.filter_min_results, 8);
@@ -2527,13 +2546,15 @@ filter_keep = 5
 
     #[test]
     fn tools_web_full_section_parses_every_key() {
-        let config: Config = toml::from_str(r#"
+        let config: Config = toml::from_str(
+            r#"
 [tools.web]
 search_filter_enabled = true
 filter_min_results = 12
 filter_keep = 6
 fetch_mode = "file"
-"#)
+"#,
+        )
         .unwrap();
         assert!(config.tools.web.search_filter_enabled);
         assert_eq!(config.tools.web.filter_min_results, 12);
@@ -2543,7 +2564,8 @@ fetch_mode = "file"
 
     #[test]
     fn backend_web_filter_workload_parses_and_resolves() {
-        let config: Config = toml::from_str(r#"
+        let config: Config = toml::from_str(
+            r#"
 [backend]
 web_filter_provider = "cheap"
 web_filter_model = "qwen3-4b"
@@ -2556,7 +2578,8 @@ temperature = 0.2
 max_tokens = 2048
 top_p = 0.95
 stop_sequences = []
-"#)
+"#,
+        )
         .unwrap();
         assert_eq!(config.web_filter_provider_id().as_deref(), Some("cheap"));
         assert_eq!(config.web_filter_model().as_deref(), Some("qwen3-4b"));
@@ -2565,10 +2588,12 @@ stop_sequences = []
 
     #[test]
     fn backend_web_filter_unconfigured_is_none() {
-        let config: Config = toml::from_str(r#"
+        let config: Config = toml::from_str(
+            r#"
 [backend]
 active_provider = "main"
-"#)
+"#,
+        )
         .unwrap();
         assert!(config.web_filter_provider_id().is_none());
         assert!(config.web_filter_model().is_none());
@@ -2606,7 +2631,11 @@ mod shipped_server_example {
         let config = example();
         assert_eq!(config.server.port, 8080, "[server] did not land");
         assert!(
-            config.server.web_dir.as_deref().is_some_and(|d| !d.is_empty()),
+            config
+                .server
+                .web_dir
+                .as_deref()
+                .is_some_and(|d| !d.is_empty()),
             "[server].web_dir is unset, so the example serves no web build"
         );
         assert!(

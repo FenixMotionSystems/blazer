@@ -242,8 +242,11 @@ pub(crate) async fn ocr_handler(
                 // Text protocol here — OCR never requests native tool calls.
                 Some(StreamEvent::ToolCalls(_)) => {}
                 // One-shot helper: no next turn to replay reasoning into, and
-                // OCR has no bar to update.
-                Some(StreamEvent::Reasoning(_)) | Some(StreamEvent::Usage(_)) => {}
+                // OCR has no bar to update. The cache split rides the main
+                // turn's bill.
+                Some(StreamEvent::Reasoning(_))
+                | Some(StreamEvent::Usage(_))
+                | Some(StreamEvent::CacheUsage { .. }) => {}
             }
         }
         pages.push(OcrPageOut {
@@ -309,7 +312,14 @@ pub(crate) async fn handle_put_attachment_tool(
     };
 
     let worktrees_dir = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
-    match crate::files::load_session_file(&worktrees_dir, session_id, crate::runner::project_scope_for_session(&state.config, session_id).as_deref(), attachment_id).await {
+    match crate::files::load_session_file(
+        &worktrees_dir,
+        session_id,
+        crate::runner::project_scope_for_session(&state.config, session_id).as_deref(),
+        attachment_id,
+    )
+    .await
+    {
         Ok(record) => {
             match crate::runner::put_attachment(
                 &ws,
@@ -371,20 +381,26 @@ pub(crate) async fn handle_ocr_tool(
         );
     }
     let worktrees_dir = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
-    let record =
-        match crate::files::load_session_file(&worktrees_dir, session_id, crate::runner::project_scope_for_session(&state.config, session_id).as_deref(), attachment_id).await {
-            Ok(r) => r,
-            Err(e) => {
-                return (
-                    StatusCode::NOT_FOUND,
-                    axum::Json(RemoteToolExecuteResponse {
-                        success: false,
-                        output: String::new(),
-                        error: Some(format!("attachment not found: {e}")),
-                    }),
-                )
-            }
-        };
+    let record = match crate::files::load_session_file(
+        &worktrees_dir,
+        session_id,
+        crate::runner::project_scope_for_session(&state.config, session_id).as_deref(),
+        attachment_id,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            return (
+                StatusCode::NOT_FOUND,
+                axum::Json(RemoteToolExecuteResponse {
+                    success: false,
+                    output: String::new(),
+                    error: Some(format!("attachment not found: {e}")),
+                }),
+            )
+        }
+    };
     let bytes = match std::fs::read(&record.absolute_path) {
         Ok(b) => b,
         Err(e) => {
@@ -567,11 +583,17 @@ pub(crate) async fn handle_render_pdf_pages_tool(
     };
 
     let worktrees_dir = std::path::PathBuf::from(&state.config.storage.worktrees_dir);
-    let record =
-        match crate::files::load_session_file(&worktrees_dir, session_id, crate::runner::project_scope_for_session(&state.config, session_id).as_deref(), attachment_id).await {
-            Ok(r) => r,
-            Err(e) => return fail(StatusCode::NOT_FOUND, format!("attachment not found: {e}")),
-        };
+    let record = match crate::files::load_session_file(
+        &worktrees_dir,
+        session_id,
+        crate::runner::project_scope_for_session(&state.config, session_id).as_deref(),
+        attachment_id,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(e) => return fail(StatusCode::NOT_FOUND, format!("attachment not found: {e}")),
+    };
 
     let looks_pdf = record.original_name.to_ascii_lowercase().ends_with(".pdf")
         || record.mime_type.to_ascii_lowercase().contains("pdf")
@@ -1212,7 +1234,11 @@ pub(crate) async fn remote_tool_execute_handler(
     }
 
     let executor = blazer_core::ToolExecutor::new();
-    executor.set_search_keys(state.backend.resolve_search_keys(&state.config.tools, &*state.search_tiers.read().await));
+    executor.set_search_keys(
+        state
+            .backend
+            .resolve_search_keys(&state.config.tools, &*state.search_tiers.read().await),
+    );
 
     // Deep Research run context: the manifest's run id resolved against the
     // session's research dir. Valid only when the run dir exists (created at
@@ -1225,7 +1251,9 @@ pub(crate) async fn remote_tool_execute_handler(
             let Some(dir) = crate::research::run_dir_for_client_ids(&root, session_id, run_id)
             else {
                 tracing::warn!(
-                    session_id, run_id, "unsafe research ids in request; refusing to build a path"
+                    session_id,
+                    run_id,
+                    "unsafe research ids in request; refusing to build a path"
                 );
                 return (
                     StatusCode::BAD_REQUEST,
@@ -1240,7 +1268,9 @@ pub(crate) async fn remote_tool_execute_handler(
                 Some((session_id.clone(), run_id.clone(), dir))
             } else {
                 tracing::warn!(
-                    session_id, run_id, "research run dir missing; web call degrades to the plain path"
+                    session_id,
+                    run_id,
+                    "research run dir missing; web call degrades to the plain path"
                 );
                 None
             }
@@ -1263,8 +1293,7 @@ pub(crate) async fn remote_tool_execute_handler(
             executor.set_web_fetch_mode(mode);
         }
         if let Some(session_id) = &request.session_id {
-            let root =
-                crate::sessions_dir_for_surface(&state.config, Some(ClientSurface::Web));
+            let root = crate::sessions_dir_for_surface(&state.config, Some(ClientSurface::Web));
             executor.set_web_fetch_dir(Some(crate::research::web_cache_dir(&root, session_id)));
         }
     }
@@ -1392,11 +1421,13 @@ async fn research_web_fetch(
         match blazer_core::tools::web::fetch_page(&request.args, url, exa_key.as_deref()).await {
             Ok(mut page) => {
                 if let Some(max_chars) = explicit_max_chars {
-                    page.rendered = blazer_core::tools::web::truncate_chars(page.rendered, max_chars);
+                    page.rendered =
+                        blazer_core::tools::web::truncate_chars(page.rendered, max_chars);
                 }
                 let n = crate::research::next_evidence_index(run_dir);
                 let slug = blazer_core::tools::web::slug_from_url(&page.url);
-                let file_name = format!("{:03}-{}", n, blazer_core::tools::web::sanitize_slug(&slug));
+                let file_name =
+                    format!("{:03}-{}", n, blazer_core::tools::web::sanitize_slug(&slug));
                 let path = blazer_core::tools::web::save_page_to_file(
                     &pages_dir,
                     Some(&file_name),
@@ -1466,10 +1497,7 @@ async fn research_web_fetch(
                         "error": error.to_string(),
                     }),
                 );
-                outputs.push(format!(
-                    "# WebFetch\n- URL: {}\n- Error: {}\n",
-                    url, error
-                ));
+                outputs.push(format!("# WebFetch\n- URL: {}\n- Error: {}\n", url, error));
             }
         }
     }
@@ -1501,10 +1529,8 @@ impl blazer_core::tools::web::WebSearchFilterCall for ServerWebFilter {
         goal: Option<&'a str>,
         results: &'a [blazer_core::tools::web::WebSearchHit],
         keep: usize,
-    ) -> futures::future::BoxFuture<
-        'a,
-        anyhow::Result<Vec<blazer_core::tools::web::FilteredHit>>,
-    > {
+    ) -> futures::future::BoxFuture<'a, anyhow::Result<Vec<blazer_core::tools::web::FilteredHit>>>
+    {
         Box::pin(async move {
             let handle = self.backend.web_filter_provider_handle().await?;
             let prompt = build_search_filter_prompt(goal, results, keep);
@@ -1786,8 +1812,7 @@ mod tests {
         let output = render_pdf_pages_output("report.pdf", &produced);
 
         // The exact collector the agent runs on the next turn's tool results.
-        let (clean, images) =
-            blazer_core::agent::extract_tool_result_images(&output);
+        let (clean, images) = blazer_core::agent::extract_tool_result_images(&output);
 
         assert_eq!(
             images.len(),
@@ -1804,7 +1829,10 @@ mod tests {
         // The collector keeps the lines in the visible text (helpers.rs), so the
         // model still reads each path even in non-vision mode.
         for (_, path) in &produced {
-            assert!(clean.contains(path.as_str()), "visible text must keep {path}");
+            assert!(
+                clean.contains(path.as_str()),
+                "visible text must keep {path}"
+            );
         }
     }
 

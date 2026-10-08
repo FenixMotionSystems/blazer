@@ -207,6 +207,119 @@ fn execution_prompt(mode: PromptExecutionMode) -> &'static str {
 mod tests {
     use super::*;
 
+    /// Every surface and workload must carry the batching rule.
+    ///
+    /// It was the one instruction that moved how many requests a session
+    /// spends. The provider quota is small enough that one-call-per-turn
+    /// exhausted it mid-task — measured: a session at 9% of its context
+    /// window and out of requests. Without this test the rule can be dropped
+    /// from `base.md` in a reword and nothing fails; the bill just arrives
+    /// later.
+    #[test]
+    fn every_surface_tells_the_model_to_batch_independent_calls() {
+        for surface in [
+            ClientSurface::Web,
+            ClientSurface::Tui,
+            ClientSurface::BlazerRemote,
+        ] {
+            for workload in [
+                PromptWorkload::Chat,
+                PromptWorkload::Coding,
+                PromptWorkload::Autonomous,
+            ] {
+                let prompt = PromptProfile {
+                    assistant_name: "Blazer".into(),
+                    surface,
+                    workload,
+                    execution_mode: PromptExecutionMode::Direct,
+                    additional_instructions: None,
+                }
+                .build();
+                assert!(
+                    prompt.contains("do not depend on each other"),
+                    "{surface:?}/{workload:?} lost the batching rule"
+                );
+                assert!(
+                    prompt.contains("one request instead of one per call"),
+                    "{surface:?}/{workload:?} lost the reason for batching"
+                );
+            }
+        }
+    }
+
+    /// The rule has to keep its escape hatch. Batching everything is just as
+    /// broken as batching nothing: a call whose arguments come from an earlier
+    /// result cannot go out with it.
+    #[test]
+    fn the_batching_rule_keeps_the_dependent_case() {
+        let prompt = PromptProfile {
+            assistant_name: "Blazer".into(),
+            surface: ClientSurface::Tui,
+            workload: PromptWorkload::Coding,
+            execution_mode: PromptExecutionMode::Direct,
+            additional_instructions: None,
+        }
+        .build();
+        assert!(prompt.contains("What must wait is a call whose arguments come"));
+    }
+
+    /// The companion rule: the doom-loop detector only fires on byte-identical
+    /// batches, so telling the model not to re-ask is what stops it burning
+    /// turns on a repeat. Cheap insurance against the same regression.
+    #[test]
+    fn the_prompt_tells_the_model_not_to_repeat_a_call_verbatim() {
+        let prompt = PromptProfile {
+            assistant_name: "Blazer".into(),
+            surface: ClientSurface::Tui,
+            workload: PromptWorkload::Coding,
+            execution_mode: PromptExecutionMode::Direct,
+            additional_instructions: None,
+        }
+        .build();
+        assert!(prompt.contains("Repeating a call that just returned the same answer"));
+    }
+
+    /// Two rules added off a session transcript: the agent read files through
+    /// `bash | sed` and `grep` several times when `read_file` and `grep` exist as
+    /// tools, and twice tried to edit a file it had not read.
+    #[test]
+    fn the_prompt_prefers_the_built_tool_over_a_shell_one_liner() {
+        let prompt = PromptProfile {
+            assistant_name: "Blazer".into(),
+            surface: ClientSurface::Tui,
+            workload: PromptWorkload::Coding,
+            execution_mode: PromptExecutionMode::Direct,
+            additional_instructions: None,
+        }
+        .build();
+        assert!(
+            prompt.contains("each have a tool built for them here"),
+            "the tool-vs-shell rule is missing"
+        );
+        // The rule has to say what the shell IS for, or it reads as "never use
+        // bash" and the agent stops building and testing.
+        assert!(
+            prompt.contains("Reach for the shell for what a shell is good at"),
+            "the shell keeps its own job"
+        );
+    }
+
+    #[test]
+    fn the_prompt_says_read_before_you_edit() {
+        let prompt = PromptProfile {
+            assistant_name: "Blazer".into(),
+            surface: ClientSurface::Tui,
+            workload: PromptWorkload::Coding,
+            execution_mode: PromptExecutionMode::Direct,
+            additional_instructions: None,
+        }
+        .build();
+        assert!(
+            prompt.contains("If you have not read the part you are about to change"),
+            "the read-before-edit rule is missing"
+        );
+    }
+
     #[test]
     fn prompt_includes_identity_surface_and_workload() {
         let prompt = PromptProfile {
@@ -219,7 +332,11 @@ mod tests {
         .build();
 
         assert!(prompt.starts_with("You are Blazer"), "identity comes first");
-        let at = |needle: &str| prompt.find(needle).unwrap_or_else(|| panic!("missing {needle}"));
+        let at = |needle: &str| {
+            prompt
+                .find(needle)
+                .unwrap_or_else(|| panic!("missing {needle}"))
+        };
         // General to specific: core, then the kind of work, then the app,
         // then where it runs, then the host's own additions.
         assert!(at("## Working on code") < at("## Surface: terminal"));
@@ -232,8 +349,16 @@ mod tests {
         // base.md used to end with a "testing environment" note telling every
         // model to "execute freely and assume any operations are allowed" —
         // on every surface, YOLO included.
-        for surface in [ClientSurface::Web, ClientSurface::Tui, ClientSurface::BlazerRemote] {
-            for workload in [PromptWorkload::Chat, PromptWorkload::Coding, PromptWorkload::Autonomous] {
+        for surface in [
+            ClientSurface::Web,
+            ClientSurface::Tui,
+            ClientSurface::BlazerRemote,
+        ] {
+            for workload in [
+                PromptWorkload::Chat,
+                PromptWorkload::Coding,
+                PromptWorkload::Autonomous,
+            ] {
                 let prompt = PromptProfile {
                     assistant_name: "Blazer".into(),
                     surface,

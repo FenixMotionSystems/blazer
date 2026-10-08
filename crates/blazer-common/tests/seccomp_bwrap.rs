@@ -96,8 +96,7 @@ fn the_filter_actually_stops_a_denied_syscall() {
     // arrives as 128+31 rather than as a signal on this process. Accept either,
     // and nothing else: an ordinary non-zero exit would mean the command failed
     // for some unrelated reason and the filter is still unproven.
-    let killed_by_sigsys =
-        filtered.signal() == Some(31) || filtered.code() == Some(128 + 31);
+    let killed_by_sigsys = filtered.signal() == Some(31) || filtered.code() == Some(128 + 31);
     assert!(
         killed_by_sigsys,
         "expected the denied syscall to be killed with SIGSYS, got {filtered:?}"

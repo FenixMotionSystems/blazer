@@ -136,6 +136,15 @@ pub enum AgentMessage {
     LlmCallUsage {
         input_tokens: u64,
         output_tokens: u64,
+        /// Of `input_tokens`, how many the provider served from its cache.
+        /// `None` means the provider said nothing — never zero, because a zero
+        /// here is a claim that nothing was cached, and `cost.rs` reads that
+        /// claim as permission to price the whole prompt fresh.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cached_input_tokens: Option<u64>,
+        /// Of `input_tokens`, how many were written into the cache this call.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_write_input_tokens: Option<u64>,
     },
 
     /// Tool execution progress update
@@ -226,6 +235,19 @@ pub enum AgentMessage {
         /// Output tokens across every call this turn made.
         #[serde(default)]
         turn_output_tokens: u64,
+        /// Of `turn_input_tokens`, how many the provider served from its
+        /// cache, added up over the calls this turn made.
+        ///
+        /// `None` when no call reported a split, or when any call that
+        /// reported input did not report one: a partial total is priced as
+        /// exact and would overstate the discount. `None` is what makes
+        /// `cost.rs` label the figure an upper bound and say so.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_cached_input_tokens: Option<u64>,
+        /// Of `turn_input_tokens`, how many were written into the cache this
+        /// turn. Same rule: complete or absent, never a partial sum.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        turn_cache_write_input_tokens: Option<u64>,
         /// Provider finish reason from the LAST LLM call, when reported.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         finish_reason: Option<String>,
@@ -338,8 +360,7 @@ mod tests {
         assert_eq!(value["type"], "permission_mode_changed");
         assert_eq!(value["mode"], "plan");
         assert_eq!(value["previous"], "default");
-        let roundtrip: AgentMessage =
-            serde_json::from_value(value).expect("deserialize roundtrip");
+        let roundtrip: AgentMessage = serde_json::from_value(value).expect("deserialize roundtrip");
         match roundtrip {
             AgentMessage::PermissionModeChanged { mode, previous } => {
                 assert_eq!(mode, "plan");

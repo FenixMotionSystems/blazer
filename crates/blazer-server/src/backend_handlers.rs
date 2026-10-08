@@ -302,10 +302,11 @@ pub(crate) async fn capabilities_handler(State(state): State<Arc<AppState>>) -> 
         Ok(handle) => (Some(handle), None),
         Err(e) => (None, Some(e.to_string())),
     };
-    let (web_filter_handle, web_filter_error) = match state.backend.web_filter_provider_handle().await {
-        Ok(handle) => (Some(handle), None),
-        Err(e) => (None, Some(e.to_string())),
-    };
+    let (web_filter_handle, web_filter_error) =
+        match state.backend.web_filter_provider_handle().await {
+            Ok(handle) => (Some(handle), None),
+            Err(e) => (None, Some(e.to_string())),
+        };
     let ocr_model = ocr_handle
         .as_ref()
         .and_then(|h| h.config.model_name.clone());
@@ -1080,8 +1081,9 @@ pub(crate) async fn backend_complete_handler(
             // Text protocol here — backend_complete never requests native tool calls.
             StreamEvent::ToolCalls(_) => {}
             // One-shot helper: no next turn to replay reasoning into, and no
-            // surface on this path waiting for subscription windows.
-            StreamEvent::Reasoning(_) | StreamEvent::Usage(_) => {}
+            // surface on this path waiting for subscription windows. The cache
+            // split is priced with the main turn, not with this call.
+            StreamEvent::Reasoning(_) | StreamEvent::Usage(_) | StreamEvent::CacheUsage { .. } => {}
         }
     }
 
@@ -1131,8 +1133,7 @@ pub(crate) async fn backend_title_handler(
 /// failed probe. A probe result is a REPORT entry, never an error that aborts
 /// the diagnostics response — the timeout exists so a wedged endpoint cannot
 /// hang the endpoint instead.
-pub(crate) const WORKLOAD_PROBE_TIMEOUT: std::time::Duration =
-    std::time::Duration::from_secs(3);
+pub(crate) const WORKLOAD_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1408,7 +1409,8 @@ mod request_model_tests {
         // empty string", which resolves to nothing and would fall back anyway —
         // but noisily, once per title.
         let parsed: BackendTitleRequest =
-            serde_json::from_value(serde_json::json!({ "message": "hola", "model": "  " })).unwrap();
+            serde_json::from_value(serde_json::json!({ "message": "hola", "model": "  " }))
+                .unwrap();
         assert!(requested_model(parsed.model.as_deref()).is_none());
     }
 }
@@ -1621,7 +1623,7 @@ mod diagnostics_tests {
         let fixture = manager_with(vec![]).await;
         let manager = &fixture.manager;
 
-        let title =         workload_health_report(
+        let title = workload_health_report(
             manager.has_title_provider().await,
             WORKLOAD_PROBE_TIMEOUT,
             || manager.title_provider_handle(),
@@ -1630,7 +1632,7 @@ mod diagnostics_tests {
         assert_eq!(title.status, WorkloadStatus::NotConfigured);
         assert_eq!(title.provider_id.as_deref(), Some("alpha"));
 
-        let ocr =         workload_health_report(
+        let ocr = workload_health_report(
             manager.has_ocr_provider().await,
             WORKLOAD_PROBE_TIMEOUT,
             || manager.ocr_provider_handle(),
@@ -1639,7 +1641,7 @@ mod diagnostics_tests {
         assert_eq!(ocr.status, WorkloadStatus::NotConfigured);
         assert_eq!(ocr.provider_id.as_deref(), Some("alpha"));
 
-        let web_filter =         workload_health_report(
+        let web_filter = workload_health_report(
             manager.has_web_filter_provider().await,
             WORKLOAD_PROBE_TIMEOUT,
             || manager.web_filter_provider_handle(),
@@ -1652,7 +1654,7 @@ mod diagnostics_tests {
             "an unconfigured web_filter workload records the active-provider fallback"
         );
 
-        let vision =         workload_health_report(
+        let vision = workload_health_report(
             manager.has_vision_provider().await,
             WORKLOAD_PROBE_TIMEOUT,
             || manager.vision_provider_handle(),
@@ -1660,7 +1662,7 @@ mod diagnostics_tests {
         .await;
         assert_eq!(vision.status, WorkloadStatus::NotConfigured);
 
-        let embeddings =         workload_health_report(
+        let embeddings = workload_health_report(
             manager.has_embeddings_provider().await,
             WORKLOAD_PROBE_TIMEOUT,
             || manager.embeddings_provider_handle(),
@@ -1689,7 +1691,7 @@ mod diagnostics_tests {
             .await
             .unwrap();
 
-        let report =         workload_health_report(
+        let report = workload_health_report(
             manager.has_ocr_provider().await,
             WORKLOAD_PROBE_TIMEOUT,
             || manager.ocr_provider_handle(),
@@ -1741,7 +1743,7 @@ mod diagnostics_tests {
             .insert("alpha".into(), local_provider("Alpha", "alpha-model"));
         let manager = BackendManager::new(&config).unwrap();
 
-        let report =         workload_health_report(
+        let report = workload_health_report(
             manager.has_ocr_provider().await,
             WORKLOAD_PROBE_TIMEOUT,
             || manager.ocr_provider_handle(),
@@ -1751,7 +1753,11 @@ mod diagnostics_tests {
         assert_eq!(report.status, WorkloadStatus::Failing);
         assert_ne!(report.status, WorkloadStatus::NotConfigured);
         assert!(
-            report.error.as_deref().unwrap_or_default().contains("ghost"),
+            report
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("ghost"),
             "the report must say which provider id failed to resolve: {:?}",
             report.error
         );
@@ -1776,7 +1782,7 @@ mod diagnostics_tests {
             .await
             .unwrap();
 
-        let report =         workload_health_report(
+        let report = workload_health_report(
             manager.has_title_provider().await,
             WORKLOAD_PROBE_TIMEOUT,
             || manager.title_provider_handle(),
@@ -1841,7 +1847,7 @@ mod diagnostics_tests {
             .await
             .unwrap();
 
-        let report =         workload_health_report(
+        let report = workload_health_report(
             manager.has_ocr_provider().await,
             Duration::from_millis(300),
             || manager.ocr_provider_handle(),
@@ -1850,7 +1856,11 @@ mod diagnostics_tests {
 
         assert_eq!(report.status, WorkloadStatus::Failing);
         assert!(
-            report.error.as_deref().unwrap_or_default().contains("timed out"),
+            report
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("timed out"),
             "the wedge must surface as a timeout: {:?}",
             report.error
         );
@@ -1868,7 +1878,7 @@ mod diagnostics_tests {
         let fixture = manager_with(vec![]).await;
         let manager = &fixture.manager;
 
-        let absent =         workload_health_report(
+        let absent = workload_health_report(
             manager.has_embeddings_provider().await,
             WORKLOAD_PROBE_TIMEOUT,
             || manager.embeddings_provider_handle(),
@@ -1905,7 +1915,7 @@ mod diagnostics_tests {
         config.providers.insert("embed".into(), embed);
         let manager = BackendManager::new(&config).unwrap();
 
-        let broken =         workload_health_report(
+        let broken = workload_health_report(
             manager.has_embeddings_provider().await,
             WORKLOAD_PROBE_TIMEOUT,
             || manager.embeddings_provider_handle(),

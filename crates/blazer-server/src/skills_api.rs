@@ -171,7 +171,10 @@ mod tests {
 
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "render-step");
-        assert_eq!(entries[0].description, "Render a .step to PNG to verify it.");
+        assert_eq!(
+            entries[0].description,
+            "Render a .step to PNG to verify it."
+        );
         assert_eq!(entries[0].category, "general");
         assert_eq!(entries[0].scope, "global");
     }

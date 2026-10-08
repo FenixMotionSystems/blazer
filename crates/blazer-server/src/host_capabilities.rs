@@ -1191,10 +1191,19 @@ mod tests {
         has_oracle: bool,
         has_mcp: bool,
     ) -> Vec<String> {
-        available_host_tools_json(surface, workload, true, true, has_mcp, has_oracle, &[], false)
-            .iter()
-            .filter_map(|tool| tool["id"].as_str().map(str::to_string))
-            .collect()
+        available_host_tools_json(
+            surface,
+            workload,
+            true,
+            true,
+            has_mcp,
+            has_oracle,
+            &[],
+            false,
+        )
+        .iter()
+        .filter_map(|tool| tool["id"].as_str().map(str::to_string))
+        .collect()
     }
 
     /// The web-chat tool list is an allowlist, and its whole job is to keep

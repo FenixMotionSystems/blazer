@@ -64,8 +64,15 @@ pub fn hard_block_reason(
         .map(|c| resolve(c, ctx, None))
         .or_else(|| ctx.workspace_root.clone());
     match tool {
-        ToolType::WriteFile | ToolType::EditFile => str_arg("path")
-            .and_then(|p| write_block(&resolve(p, ctx, cwd.as_deref()), ctx)),
+        // Reading the credential store hands every key in it to the model
+        // provider and the logs (2026-10-03). Reading is refused here; a
+        // result that still carries a key is masked by `secrets.rs`.
+        ToolType::ReadFile | ToolType::Grep => {
+            str_arg("path").and_then(|p| credential_read_block(&resolve(p, ctx, cwd.as_deref())))
+        }
+        ToolType::WriteFile | ToolType::EditFile => {
+            str_arg("path").and_then(|p| write_block(&resolve(p, ctx, cwd.as_deref()), ctx))
+        }
         ToolType::MoveFile => {
             if let Some(reason) =
                 str_arg("from").and_then(|p| delete_block(&resolve(p, ctx, cwd.as_deref()), ctx))
@@ -75,12 +82,19 @@ pub fn hard_block_reason(
             str_arg("to").and_then(|p| write_block(&resolve(p, ctx, cwd.as_deref()), ctx))
         }
         ToolType::CopyFile => {
+            // Copying the store into the workspace is reading it with extra steps.
+            if let Some(reason) = str_arg("from")
+                .and_then(|p| credential_read_block(&resolve(p, ctx, cwd.as_deref())))
+            {
+                return Some(reason);
+            }
             str_arg("to").and_then(|p| write_block(&resolve(p, ctx, cwd.as_deref()), ctx))
         }
         // A generated file is a write like any other: approving the spend
         // does not make ~/.ssh or a .git a place to put it.
-        ToolType::GenerateImage | ToolType::GenerateVideo => str_arg("output_path")
-            .and_then(|p| write_block(&resolve(p, ctx, cwd.as_deref()), ctx)),
+        ToolType::GenerateImage | ToolType::GenerateVideo => {
+            str_arg("output_path").and_then(|p| write_block(&resolve(p, ctx, cwd.as_deref()), ctx))
+        }
         ToolType::Bash | ToolType::WorkspaceExec => {
             str_arg("command").and_then(|c| command_block(c, ctx, cwd.as_deref()))
         }
@@ -94,6 +108,43 @@ pub fn hard_block_reason(
 // ---------------------------------------------------------------------------
 // Paths
 // ---------------------------------------------------------------------------
+
+/// Blazer's credential store: `~/.blazer/auth.json`, the file `BLAZER_AUTH_FILE`
+/// names, and Codex's twin under `~/.codex`. Matched on the path's tail rather
+/// than its full text so `~`, `$HOME` and relative spellings all land on it,
+/// while an unrelated `auth.json` in a project does not.
+fn is_credential_store(path: &Path) -> bool {
+    let name = path.file_name().and_then(|n| n.to_str());
+    let parent = path
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str());
+    // The `*.env` files beside it (`blazer.env`, a leftover `codex.env`) hold
+    // keys too.
+    if matches!(parent, Some(".blazer") | Some(".codex"))
+        && name.is_some_and(|n| n.ends_with(".env"))
+    {
+        return true;
+    }
+    if name != Some("auth.json") {
+        return false;
+    }
+    if matches!(parent, Some(".blazer") | Some(".codex")) {
+        return true;
+    }
+    blazer_common::auth::auth_store_path().is_some_and(|store| store == path)
+}
+
+fn credential_read_block(path: &Path) -> Option<String> {
+    is_credential_store(path).then(|| {
+        "Blocked by Blazer's guardrails: that file is the credential store. Opening it would \
+         send every API key and login token in it to the model provider and into the logs. \
+         You do not need it. If a key is missing, tell the person which environment variable \
+         to set (for example FAL_KEY) or that they can add it under their `tui` namespace in \
+         ~/.blazer/auth.json themselves — and never ask them to paste a key into the chat."
+            .to_string()
+    })
+}
 
 const SYSTEM_SUBTREES: &[&str] = &[
     "/etc", "/usr", "/boot", "/bin", "/sbin", "/lib", "/lib32", "/lib64", "/sys", "/proc",
@@ -123,9 +174,11 @@ fn protected_roots(ctx: &GuardContext) -> Vec<PathBuf> {
 fn resolve(raw: &str, ctx: &GuardContext, cwd: Option<&Path>) -> PathBuf {
     let home = ctx.home.as_deref();
     let expanded: PathBuf = if raw == "~" {
-        home.map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from(raw))
+        home.map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from(raw))
     } else if let Some(rest) = raw.strip_prefix("~/") {
-        home.map(|h| h.join(rest)).unwrap_or_else(|| PathBuf::from(raw))
+        home.map(|h| h.join(rest))
+            .unwrap_or_else(|| PathBuf::from(raw))
     } else if let Some(rest) = raw
         .strip_prefix("$HOME")
         .or_else(|| raw.strip_prefix("${HOME}"))
@@ -180,7 +233,10 @@ fn real_path(path: &Path) -> PathBuf {
             }
             return out;
         }
-        match (existing.file_name().map(|n| n.to_os_string()), existing.parent()) {
+        match (
+            existing.file_name().map(|n| n.to_os_string()),
+            existing.parent(),
+        ) {
             (Some(name), Some(parent)) => {
                 tail.push(name);
                 existing = parent.to_path_buf();
@@ -352,7 +408,10 @@ fn lex(input: &str) -> Vec<Tok> {
                 if chars.peek() == Some(&'&') {
                     // `>&2`: duplicating a descriptor writes no file.
                     chars.next();
-                    while chars.peek().is_some_and(|d| d.is_ascii_digit() || *d == '-') {
+                    while chars
+                        .peek()
+                        .is_some_and(|d| d.is_ascii_digit() || *d == '-')
+                    {
                         chars.next();
                     }
                     continue;
@@ -414,7 +473,8 @@ fn strip_prefixes(words: &[String]) -> &[String] {
             i += 1;
             // Their own options and VAR=value assignments.
             while i < words.len()
-                && (words[i].starts_with('-') || words[i].contains('=') && !words[i].starts_with('/'))
+                && (words[i].starts_with('-')
+                    || words[i].contains('=') && !words[i].starts_with('/'))
             {
                 // `-n 5`, `-u user`: a short option with a separate value.
                 if matches!(words[i].as_str(), "-n" | "-u" | "-g" | "-c") && i + 1 < words.len() {
@@ -455,9 +515,11 @@ fn is_block_device(path: &str) -> bool {
     let Some(dev) = path.strip_prefix("/dev/") else {
         return false;
     };
-    ["sd", "hd", "vd", "xvd", "nvme", "mmcblk", "disk", "md", "dm-", "loop", "mapper/"]
-        .iter()
-        .any(|p| dev.starts_with(p))
+    [
+        "sd", "hd", "vd", "xvd", "nvme", "mmcblk", "disk", "md", "dm-", "loop", "mapper/",
+    ]
+    .iter()
+    .any(|p| dev.starts_with(p))
 }
 
 fn is_harmless_device(path: &str) -> bool {
@@ -469,9 +531,27 @@ fn is_harmless_device(path: &str) -> bool {
 
 fn command_block(command: &str, ctx: &GuardContext, cwd: Option<&Path>) -> Option<String> {
     if crate::tools::bash_classifier::is_fork_bomb_pub(command) {
-        return Some(
-            "Blocked by Blazer's guardrails: this is a fork bomb.".to_string(),
-        );
+        return Some("Blocked by Blazer's guardrails: this is a fork bomb.".to_string());
+    }
+    // Any word of the command that points at the credential store.
+    let mentions_blazer_dir = command.contains(".blazer");
+    for word in command
+        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '<' | '>'))
+    {
+        let word = word.trim_matches(|c| c == '"' || c == '\'' || c == '`');
+        if word.is_empty() {
+            continue;
+        }
+        if let Some(reason) = credential_read_block(&resolve(word, ctx, cwd)) {
+            return Some(reason);
+        }
+        // `cd ~/.blazer && cat auth.json`: the bare name only means the store
+        // because of where the command went first.
+        if mentions_blazer_dir
+            && Path::new(word).file_name().and_then(|n| n.to_str()) == Some("auth.json")
+        {
+            return credential_read_block(Path::new("/.blazer/auth.json"));
+        }
     }
     // `cd dir && …` changes what relative paths mean for the rest of the line.
     let mut cwd_buf: Option<PathBuf> = cwd.map(Path::to_path_buf);
@@ -677,15 +757,27 @@ mod git_in_shell_tests {
     #[test]
     fn finds_destructive_git_behind_wrappers_and_options() {
         assert_eq!(d("git reset --hard HEAD~2").as_deref(), Some("reset"));
-        assert_eq!(d("cd repo && git -C . push --force origin main").as_deref(), Some("push"));
+        assert_eq!(
+            d("cd repo && git -C . push --force origin main").as_deref(),
+            Some("push")
+        );
         assert_eq!(d("bash -c 'git clean -fdx'").as_deref(), Some("clean"));
-        assert_eq!(d("git -c user.name=x commit --amend -m y").as_deref(), Some("commit"));
+        assert_eq!(
+            d("git -c user.name=x commit --amend -m y").as_deref(),
+            Some("commit")
+        );
         assert_eq!(d("git branch -D old").as_deref(), Some("branch"));
     }
 
     #[test]
     fn ordinary_git_is_left_alone() {
-        for cmd in ["git status", "git commit -m x", "git push origin main", "git checkout -b f", "git log | head"] {
+        for cmd in [
+            "git status",
+            "git commit -m x",
+            "git push origin main",
+            "git checkout -b f",
+            "git log | head",
+        ] {
             assert!(d(cmd).is_none(), "{cmd}");
         }
     }
@@ -713,7 +805,11 @@ mod tests {
     }
 
     fn allowed(cmd: &str) {
-        assert!(bash(cmd).is_none(), "expected ALLOW: {cmd} -> {:?}", bash(cmd));
+        assert!(
+            bash(cmd).is_none(),
+            "expected ALLOW: {cmd} -> {:?}",
+            bash(cmd)
+        );
     }
 
     #[test]
@@ -759,7 +855,11 @@ mod tests {
         blocked("rm -rf .git");
         blocked("rm -rf .git/objects");
         blocked("echo x > .git/HEAD");
-        let edit = hard_block_reason(&ToolType::EditFile, &json!({ "path": ".git/config" }), &ctx());
+        let edit = hard_block_reason(
+            &ToolType::EditFile,
+            &json!({ "path": ".git/config" }),
+            &ctx(),
+        );
         assert!(edit.is_some());
     }
 
@@ -826,23 +926,66 @@ mod tests {
         assert!(block(ToolType::WriteFile, json!({ "path": "/etc/hosts" })).is_some());
         assert!(block(ToolType::WriteFile, json!({ "path": "src/main.rs" })).is_none());
         assert!(block(ToolType::EditFile, json!({ "path": "/home/ana/.bashrc" })).is_none());
-        assert!(block(ToolType::MoveFile, json!({ "from": "/home/ana/proyectos/app", "to": "/tmp/a" })).is_some());
-        assert!(block(ToolType::MoveFile, json!({ "from": "a.txt", "to": "~/.ssh/a.txt" })).is_some());
-        assert!(block(ToolType::MoveFile, json!({ "from": "a.txt", "to": "b.txt" })).is_none());
-        assert!(block(ToolType::CopyFile, json!({ "from": "a", "to": "/usr/bin/a" })).is_some());
+        assert!(block(
+            ToolType::MoveFile,
+            json!({ "from": "/home/ana/proyectos/app", "to": "/tmp/a" })
+        )
+        .is_some());
+        assert!(block(
+            ToolType::MoveFile,
+            json!({ "from": "a.txt", "to": "~/.ssh/a.txt" })
+        )
+        .is_some());
+        assert!(block(
+            ToolType::MoveFile,
+            json!({ "from": "a.txt", "to": "b.txt" })
+        )
+        .is_none());
+        assert!(block(
+            ToolType::CopyFile,
+            json!({ "from": "a", "to": "/usr/bin/a" })
+        )
+        .is_some());
         assert!(block(ToolType::ReadFile, json!({ "path": "~/.ssh/id_ed25519" })).is_none());
         // A generated file lands where output_path says: same rules.
-        assert!(block(ToolType::GenerateImage, json!({ "prompt": "x", "output_path": "~/.ssh/a.png" })).is_some());
-        assert!(block(ToolType::GenerateVideo, json!({ "prompt": "x", "output_path": ".git/v.mp4" })).is_some());
-        assert!(block(ToolType::GenerateImage, json!({ "prompt": "x", "output_path": "assets/hero.png" })).is_none());
+        assert!(block(
+            ToolType::GenerateImage,
+            json!({ "prompt": "x", "output_path": "~/.ssh/a.png" })
+        )
+        .is_some());
+        assert!(block(
+            ToolType::GenerateVideo,
+            json!({ "prompt": "x", "output_path": ".git/v.mp4" })
+        )
+        .is_some());
+        assert!(block(
+            ToolType::GenerateImage,
+            json!({ "prompt": "x", "output_path": "assets/hero.png" })
+        )
+        .is_none());
     }
 
     #[test]
     fn shell_tools_other_than_bash_are_checked_too() {
         let c = ctx();
-        assert!(hard_block_reason(&ToolType::WorkspaceExec, &json!({ "command": "rm -rf /" }), &c).is_some());
-        assert!(hard_block_reason(&ToolType::SuperShellWrite, &json!({ "shell_id": "s1", "text": "rm -rf ~\n" }), &c).is_some());
-        assert!(hard_block_reason(&ToolType::SuperShellWrite, &json!({ "shell_id": "s1", "text": "cargo test\n" }), &c).is_none());
+        assert!(hard_block_reason(
+            &ToolType::WorkspaceExec,
+            &json!({ "command": "rm -rf /" }),
+            &c
+        )
+        .is_some());
+        assert!(hard_block_reason(
+            &ToolType::SuperShellWrite,
+            &json!({ "shell_id": "s1", "text": "rm -rf ~\n" }),
+            &c
+        )
+        .is_some());
+        assert!(hard_block_reason(
+            &ToolType::SuperShellWrite,
+            &json!({ "shell_id": "s1", "text": "cargo test\n" }),
+            &c
+        )
+        .is_none());
     }
 
     #[test]
@@ -859,16 +1002,118 @@ mod tests {
             workspace_root: Some(std::fs::canonicalize(&ws).unwrap()),
             repo_root: None,
         };
-        let r = hard_block_reason(&ToolType::WriteFile, &json!({ "path": "keys/authorized_keys" }), &c);
+        let r = hard_block_reason(
+            &ToolType::WriteFile,
+            &json!({ "path": "keys/authorized_keys" }),
+            &c,
+        );
         assert!(r.is_some(), "symlinked write into ~/.ssh must be blocked");
     }
 
     #[test]
     fn relative_paths_follow_the_cwd_argument() {
         let c = ctx();
-        let r = hard_block_reason(&ToolType::Bash, &json!({ "command": "rm -rf ..", "cwd": "/home/ana/proyectos/app/src" }), &c);
+        let r = hard_block_reason(
+            &ToolType::Bash,
+            &json!({ "command": "rm -rf ..", "cwd": "/home/ana/proyectos/app/src" }),
+            &c,
+        );
         assert!(r.is_some(), "rm -rf .. from src/ deletes the repo root");
-        let ok = hard_block_reason(&ToolType::Bash, &json!({ "command": "rm -rf old", "cwd": "/home/ana/proyectos/app/src" }), &c);
+        let ok = hard_block_reason(
+            &ToolType::Bash,
+            &json!({ "command": "rm -rf old", "cwd": "/home/ana/proyectos/app/src" }),
+            &c,
+        );
         assert!(ok.is_none());
+    }
+
+    // ---- the credential store -------------------------------------------
+
+    #[test]
+    fn the_credential_store_cannot_be_opened_by_any_route() {
+        for path in [
+            "~/.blazer/auth.json",
+            "/home/ana/.blazer/auth.json",
+            "$HOME/.blazer/auth.json",
+        ] {
+            assert!(
+                hard_block_reason(&ToolType::ReadFile, &json!({ "path": path }), &ctx()).is_some(),
+                "read_file {path}"
+            );
+            assert!(
+                hard_block_reason(
+                    &ToolType::Grep,
+                    &json!({ "path": path, "pattern": "key" }),
+                    &ctx()
+                )
+                .is_some(),
+                "grep {path}"
+            );
+            assert!(
+                hard_block_reason(
+                    &ToolType::CopyFile,
+                    &json!({ "from": path, "to": "x.json" }),
+                    &ctx()
+                )
+                .is_some(),
+                "copy {path}"
+            );
+        }
+        for cmd in [
+            "cat ~/.blazer/auth.json",
+            "cat \"$HOME/.blazer/auth.json\" | head",
+            "jq . /home/ana/.blazer/auth.json",
+            "grep -r key ~/.blazer/auth.json",
+            "cd ~/.blazer && cat auth.json",
+            "python3 -c \"print(open('/home/ana/.blazer/auth.json').read())\"",
+            "less '~/.codex/auth.json'",
+        ] {
+            blocked(cmd);
+        }
+    }
+
+    #[test]
+    fn the_refusal_tells_the_model_what_to_do_instead() {
+        let reason = bash("cat ~/.blazer/auth.json").unwrap();
+        assert!(reason.contains("environment variable"), "{reason}");
+        assert!(reason.contains("paste"), "{reason}");
+    }
+
+    #[test]
+    fn ordinary_files_with_similar_names_are_still_readable() {
+        for cmd in [
+            "cat oauth.json",
+            "cat src/auth.json",
+            "cat package.json",
+            "cat ~/.blazer/tui.log",
+            "ls ~/.blazer",
+        ] {
+            allowed(cmd);
+        }
+        assert!(hard_block_reason(
+            &ToolType::ReadFile,
+            &json!({ "path": "config/auth.json" }),
+            &ctx()
+        )
+        .is_none());
+        // …but a project's own .env is a normal thing to read.
+        assert!(hard_block_reason(
+            &ToolType::ReadFile,
+            &json!({ "path": ".env.example" }),
+            &ctx()
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn the_env_files_beside_the_store_are_closed_too() {
+        blocked("cat ~/.blazer/codex.env");
+        blocked("source ~/.blazer/blazer.env && env");
+        assert!(hard_block_reason(
+            &ToolType::ReadFile,
+            &json!({ "path": "~/.blazer/codex.env" }),
+            &ctx()
+        )
+        .is_some());
     }
 }

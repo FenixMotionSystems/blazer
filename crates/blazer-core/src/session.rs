@@ -132,6 +132,15 @@ pub enum SessionEntry {
     LlmCallUsage {
         input_tokens: u64,
         output_tokens: u64,
+        /// Of `input_tokens`, how many the provider served from cache. `None`
+        /// means the provider said nothing, which is not the same as zero —
+        /// a session written before this field existed still reads back, and
+        /// its cost stays an upper bound rather than a fabricated exactness.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cached_input_tokens: Option<u64>,
+        /// Of `input_tokens`, how many were written into the cache this call.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cache_write_input_tokens: Option<u64>,
         ts: String,
     },
     ToolCall {
@@ -701,7 +710,8 @@ impl SessionStore {
             .parent()
             .and_then(|dir| dir.parent())
             .unwrap_or_else(|| Path::new("."));
-        let _ = update_session_index_in_dir(base_dir, session_id, None, title.as_deref(), None, None);
+        let _ =
+            update_session_index_in_dir(base_dir, session_id, None, title.as_deref(), None, None);
 
         self.append(&SessionEntry::SessionMeta {
             title,
@@ -811,10 +821,7 @@ fn write_index_atomic(index_path: &Path, entries: &[SessionIndexEntry]) -> anyho
 /// The id is validated before it is joined onto a path: it reaches here from a
 /// picker whose entries come off disk, and `../..` must never let a delete walk
 /// out of the sessions directory.
-pub fn delete_session_in_dir(
-    base_dir: impl AsRef<Path>,
-    session_id: &str,
-) -> anyhow::Result<bool> {
+pub fn delete_session_in_dir(base_dir: impl AsRef<Path>, session_id: &str) -> anyhow::Result<bool> {
     if !is_safe_session_id(session_id) {
         anyhow::bail!("unsafe session id: {session_id}");
     }
@@ -831,8 +838,7 @@ pub fn delete_session_in_dir(
     let index_path = base_dir.join("index.json");
     if index_path.exists() {
         let data = std::fs::read_to_string(&index_path).unwrap_or_default();
-        let mut entries: Vec<SessionIndexEntry> =
-            serde_json::from_str(&data).unwrap_or_default();
+        let mut entries: Vec<SessionIndexEntry> = serde_json::from_str(&data).unwrap_or_default();
         let before = entries.len();
         entries.retain(|entry| entry.id != session_id);
         if entries.len() != before {
@@ -1661,9 +1667,7 @@ pub fn last_compaction_index(entries: &[SessionEntry]) -> Option<usize> {
 /// Sum all token counts from `SessionEntry::Assistant` entries.
 /// Only sums the CURRENT session's entries (after the last Compaction).
 pub fn session_token_totals(entries: &[SessionEntry]) -> SessionTokenTotals {
-    let start = last_compaction_index(entries)
-        .map(|i| i + 1)
-        .unwrap_or(0);
+    let start = last_compaction_index(entries).map(|i| i + 1).unwrap_or(0);
 
     let mut totals = SessionTokenTotals::default();
     for entry in &entries[start..] {
@@ -1683,9 +1687,7 @@ pub fn session_token_totals(entries: &[SessionEntry]) -> SessionTokenTotals {
 /// Return token usage for the latest assistant turn in the current session
 /// segment (after the last compaction marker).
 pub fn latest_assistant_token_usage(entries: &[SessionEntry]) -> SessionLatestTokenUsage {
-    let start = last_compaction_index(entries)
-        .map(|i| i + 1)
-        .unwrap_or(0);
+    let start = last_compaction_index(entries).map(|i| i + 1).unwrap_or(0);
 
     for entry in entries[start..].iter().rev() {
         if let SessionEntry::Assistant {
@@ -1788,12 +1790,81 @@ mod token_usage_tests {
                 ts: "2026-09-17T00:00:00Z".into(),
                 input_tokens: 38_336,
                 output_tokens: 114,
+                // What this entry looked like before the split existed: nothing
+                // known about the cache, which the loader must keep reading as
+                // `None`.
+                cached_input_tokens: None,
+                cache_write_input_tokens: None,
             })
             .unwrap();
 
         let usage = load_session_latest_token_usage(dir.path(), session_id).unwrap();
         assert_eq!(usage.input, Some(38_336));
         assert_eq!(usage.output, Some(114));
+    }
+
+    /// The split is the whole point of the ledger: a call priced with it costs
+    /// a fifth of one priced without. It has to come back off disk intact, or
+    /// `/usage` reverts to its upper bound the moment a session is reopened.
+    #[test]
+    fn the_cache_split_survives_the_round_trip_to_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let session_id = "cache-split-round-trip";
+        let mut store = SessionStore::new_in_dir(dir.path(), session_id).unwrap();
+        store
+            .append(&SessionEntry::LlmCallUsage {
+                ts: "2026-10-02T19:51:27Z".into(),
+                input_tokens: 27_391,
+                output_tokens: 200,
+                cached_input_tokens: Some(26_816),
+                cache_write_input_tokens: Some(512),
+            })
+            .unwrap();
+
+        let entries = SessionStore::new_in_dir(dir.path(), session_id)
+            .unwrap()
+            .load()
+            .unwrap();
+        let Some(SessionEntry::LlmCallUsage {
+            input_tokens,
+            output_tokens,
+            cached_input_tokens,
+            cache_write_input_tokens,
+            ..
+        }) = entries.last()
+        else {
+            panic!("the usage entry must read back: {entries:?}");
+        };
+        assert_eq!(*input_tokens, 27_391);
+        assert_eq!(*output_tokens, 200);
+        assert_eq!(*cached_input_tokens, Some(26_816));
+        assert_eq!(*cache_write_input_tokens, Some(512));
+    }
+
+    /// Sessions written before this field existed must keep loading. `None` is
+    /// what an old entry means, and `cost.rs` prices `None` at the full rate
+    /// and says so — a missing field must never become an invented zero.
+    #[test]
+    fn an_entry_written_before_the_cache_split_still_reads_back() {
+        // Verbatim from a real session written on 2026-10-02, before this
+        // field existed.
+        let old = r#"{"type":"llm_call_usage","input_tokens":13727,"output_tokens":206,"ts":"2026-10-02T19:12:11.078321161+00:00"}"#;
+        let entry: SessionEntry =
+            serde_json::from_str(old).expect("old sessions must keep loading");
+        let SessionEntry::LlmCallUsage {
+            input_tokens,
+            output_tokens,
+            cached_input_tokens,
+            cache_write_input_tokens,
+            ..
+        } = entry
+        else {
+            panic!("expected a usage entry");
+        };
+        assert_eq!(input_tokens, 13_727);
+        assert_eq!(output_tokens, 206);
+        assert_eq!(cached_input_tokens, None);
+        assert_eq!(cache_write_input_tokens, None);
     }
 }
 
@@ -2088,7 +2159,9 @@ mod swarm_event_session_tests {
 
         let loaded = SessionStore::new_in_dir(dir.path(), session_id).unwrap();
         let entries = loaded.load().unwrap();
-        assert!(entries.iter().any(|entry| matches!(entry, SessionEntry::AgentEvent { .. })));
+        assert!(entries
+            .iter()
+            .any(|entry| matches!(entry, SessionEntry::AgentEvent { .. })));
         assert!(loaded.contains_event_id(&event_id));
         assert_eq!(loaded.recorded_event_ids().len(), 1);
     }
@@ -2767,8 +2840,9 @@ mod artifact_attachment_tests {
             SessionEntry::Artifact {
                 artifact_id: "bf99a283".into(),
                 original_name: "bf99a283-ec13-prueba-docs.pdf".into(),
-                stored_path: "workspaces/opt-blazer/sessions/s1/artifacts/bf99a283-ec13-prueba-docs.pdf"
-                    .into(),
+                stored_path:
+                    "workspaces/opt-blazer/sessions/s1/artifacts/bf99a283-ec13-prueba-docs.pdf"
+                        .into(),
                 mime_type: "application/pdf".into(),
                 kind: "pdf".into(),
                 size_bytes: 1234,
@@ -2944,7 +3018,9 @@ mod compaction_reload_marker_tests {
             );
             assert!(marker.content.contains("182") && marker.content.contains("41"));
             assert!(
-                marker.content.contains("30 mensajes reemplazados por un resumen"),
+                marker
+                    .content
+                    .contains("30 mensajes reemplazados por un resumen"),
                 "rung {:?}: expanded body must show what the report says was dropped, got {:?}",
                 rung,
                 marker.content
@@ -3167,8 +3243,15 @@ mod asset_dir_tests {
 
         // First write (e.g. ephemeral→permanent promotion) creates the entry
         // with an unrelated project_dir value.
-        update_session_index_in_dir(base, "sess-zorro", Some("/some/workspace/path"), None, None, None)
-            .unwrap();
+        update_session_index_in_dir(
+            base,
+            "sess-zorro",
+            Some("/some/workspace/path"),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
 
         // Later write (e.g. "encapsulate under project") tries to set the
         // real project slug on the SAME, already-existing entry.
@@ -3199,8 +3282,15 @@ mod asset_dir_tests {
 
         // A later update carries the session's workspace path + a new title.
         let workspace_path = "/opt/blazer/data/worktrees/workspaces/opt-blazer/sessions/79872313";
-        update_session_index_in_dir(base, "s1", Some(workspace_path), Some("Saludo v2"), None, None)
-            .unwrap();
+        update_session_index_in_dir(
+            base,
+            "s1",
+            Some(workspace_path),
+            Some("Saludo v2"),
+            None,
+            None,
+        )
+        .unwrap();
 
         let entries = load_session_index_in_dir(base).unwrap();
         let s1 = entries.iter().find(|e| e.id == "s1").unwrap();
@@ -3209,7 +3299,11 @@ mod asset_dir_tests {
             Some("film-making"),
             "a path-shaped project_dir must not clobber the real slug"
         );
-        assert_eq!(s1.title.as_deref(), Some("Saludo v2"), "the title still updates");
+        assert_eq!(
+            s1.title.as_deref(),
+            Some("Saludo v2"),
+            "the title still updates"
+        );
 
         // And a brand-new entry whose only project_dir is a path starts with no
         // project (None), never with the garbage path.
@@ -3367,24 +3461,40 @@ mod parent_session_id_tests {
         // Build a chain: a(parent=None) → b(parent=a) → c(parent=b)
         let a = SessionIndexEntry {
             id: "a".into(),
-            title: None, preview: None, project_dir: None,
-            agent_slug: None, parent_session_id: None,
-            created_at: "t1".into(), last_updated: "t1".into(),
+            title: None,
+            preview: None,
+            project_dir: None,
+            agent_slug: None,
+            parent_session_id: None,
+            created_at: "t1".into(),
+            last_updated: "t1".into(),
         };
         let b = SessionIndexEntry {
             id: "b".into(),
-            title: None, preview: None, project_dir: None,
-            agent_slug: None, parent_session_id: Some("a".into()),
-            created_at: "t2".into(), last_updated: "t2".into(),
+            title: None,
+            preview: None,
+            project_dir: None,
+            agent_slug: None,
+            parent_session_id: Some("a".into()),
+            created_at: "t2".into(),
+            last_updated: "t2".into(),
         };
         let c = SessionIndexEntry {
             id: "c".into(),
-            title: None, preview: None, project_dir: None,
-            agent_slug: None, parent_session_id: Some("b".into()),
-            created_at: "t3".into(), last_updated: "t3".into(),
+            title: None,
+            preview: None,
+            project_dir: None,
+            agent_slug: None,
+            parent_session_id: Some("b".into()),
+            created_at: "t3".into(),
+            last_updated: "t3".into(),
         };
         let index = vec![c.clone(), a.clone(), b.clone()]; // intentionally shuffled
-        std::fs::write(base.join("index.json"), serde_json::to_string(&index).unwrap()).unwrap();
+        std::fs::write(
+            base.join("index.json"),
+            serde_json::to_string(&index).unwrap(),
+        )
+        .unwrap();
 
         let chain = session_chain_in_dir(base, "c").unwrap();
         let ids: Vec<&str> = chain.iter().map(|e| e.id.as_str()).collect();
@@ -3398,18 +3508,30 @@ mod parent_session_id_tests {
         // Malicious: b → a → b (cycle)
         let a = SessionIndexEntry {
             id: "a".into(),
-            title: None, preview: None, project_dir: None,
-            agent_slug: None, parent_session_id: Some("b".into()),
-            created_at: "t1".into(), last_updated: "t1".into(),
+            title: None,
+            preview: None,
+            project_dir: None,
+            agent_slug: None,
+            parent_session_id: Some("b".into()),
+            created_at: "t1".into(),
+            last_updated: "t1".into(),
         };
         let b = SessionIndexEntry {
             id: "b".into(),
-            title: None, preview: None, project_dir: None,
-            agent_slug: None, parent_session_id: Some("a".into()),
-            created_at: "t2".into(), last_updated: "t2".into(),
+            title: None,
+            preview: None,
+            project_dir: None,
+            agent_slug: None,
+            parent_session_id: Some("a".into()),
+            created_at: "t2".into(),
+            last_updated: "t2".into(),
         };
         let index = vec![a, b];
-        std::fs::write(base.join("index.json"), serde_json::to_string(&index).unwrap()).unwrap();
+        std::fs::write(
+            base.join("index.json"),
+            serde_json::to_string(&index).unwrap(),
+        )
+        .unwrap();
 
         let chain = session_chain_in_dir(base, "b").unwrap();
         // Should stop, not loop forever — at most 2 entries
@@ -3422,15 +3544,27 @@ mod parent_session_id_tests {
         let base = dir.path();
         let orphan = SessionIndexEntry {
             id: "orphan".into(),
-            title: None, preview: None, project_dir: None,
-            agent_slug: None, parent_session_id: Some("nonexistent".into()),
-            created_at: "t1".into(), last_updated: "t1".into(),
+            title: None,
+            preview: None,
+            project_dir: None,
+            agent_slug: None,
+            parent_session_id: Some("nonexistent".into()),
+            created_at: "t1".into(),
+            last_updated: "t1".into(),
         };
         let index = vec![orphan];
-        std::fs::write(base.join("index.json"), serde_json::to_string(&index).unwrap()).unwrap();
+        std::fs::write(
+            base.join("index.json"),
+            serde_json::to_string(&index).unwrap(),
+        )
+        .unwrap();
 
         let chain = session_chain_in_dir(base, "orphan").unwrap();
-        assert_eq!(chain.len(), 1, "orphan itself is returned even if parent missing");
+        assert_eq!(
+            chain.len(),
+            1,
+            "orphan itself is returned even if parent missing"
+        );
         assert_eq!(chain[0].id, "orphan");
     }
 
@@ -3439,33 +3573,76 @@ mod parent_session_id_tests {
         // Simulate three sheets: grandparent → parent → child.
         // Each sheet has entries; boundaries get a compact-divider marker.
         let gp = vec![
-            SessionEntry::User { content: "gp1".into(), ts: "t1".into(), kind: None },
-            SessionEntry::Assistant { content: "gp2".into(), ts: "t2".into(),
-                thinking: None, input_tokens: None, output_tokens: None,
-                model: None, provider: None, kind: None },
+            SessionEntry::User {
+                content: "gp1".into(),
+                ts: "t1".into(),
+                kind: None,
+            },
+            SessionEntry::Assistant {
+                content: "gp2".into(),
+                ts: "t2".into(),
+                thinking: None,
+                input_tokens: None,
+                output_tokens: None,
+                model: None,
+                provider: None,
+                kind: None,
+            },
         ];
         let parent = vec![
-            SessionEntry::Compaction { summary: "summary1".into(), part: 1, ts: "t3".into(),
-                rung: None, trigger: None, report: None, replay_history: None },
-            SessionEntry::User { content: "p1".into(), ts: "t4".into(), kind: None },
+            SessionEntry::Compaction {
+                summary: "summary1".into(),
+                part: 1,
+                ts: "t3".into(),
+                rung: None,
+                trigger: None,
+                report: None,
+                replay_history: None,
+            },
+            SessionEntry::User {
+                content: "p1".into(),
+                ts: "t4".into(),
+                kind: None,
+            },
         ];
         let child = vec![
-            SessionEntry::Compaction { summary: "summary2".into(), part: 2, ts: "t5".into(),
-                rung: None, trigger: None, report: None, replay_history: None },
-            SessionEntry::User { content: "c1".into(), ts: "t6".into(), kind: None },
+            SessionEntry::Compaction {
+                summary: "summary2".into(),
+                part: 2,
+                ts: "t5".into(),
+                rung: None,
+                trigger: None,
+                report: None,
+                replay_history: None,
+            },
+            SessionEntry::User {
+                content: "c1".into(),
+                ts: "t6".into(),
+                kind: None,
+            },
         ];
 
         let result = chain_transcript(&[gp, parent, child]);
         // Should be: gp entries, boundary, parent entries, boundary, child entries
-        let non_boundary: Vec<&str> = result.iter().filter_map(|e| match e {
-            SessionEntry::User { content, .. } if !content.starts_with("---") => Some(content.as_str()),
-            _ => None,
-        }).collect();
+        let non_boundary: Vec<&str> = result
+            .iter()
+            .filter_map(|e| match e {
+                SessionEntry::User { content, .. } if !content.starts_with("---") => {
+                    Some(content.as_str())
+                }
+                _ => None,
+            })
+            .collect();
         assert_eq!(non_boundary, vec!["gp1", "p1", "c1"]);
         // Two boundaries between three sheets
-        let dividers: usize = result.iter().filter(|e| matches!(e,
-            SessionEntry::User { content, .. } if content.starts_with("---")
-        )).count();
+        let dividers: usize = result
+            .iter()
+            .filter(|e| {
+                matches!(e,
+                    SessionEntry::User { content, .. } if content.starts_with("---")
+                )
+            })
+            .count();
         assert_eq!(dividers, 2, "two boundaries between three sheets");
     }
 }
@@ -3574,7 +3751,6 @@ mod message_kind_tests {
             .expect("the user message must survive the load");
         assert!(user.kind.is_none());
     }
-
 }
 
 #[cfg(test)]
@@ -3623,8 +3799,7 @@ mod delete_session_tests {
         )
         .unwrap();
 
-        let removed =
-            delete_session_in_dir(base, "aaaaaaaa-0000-0000-0000-000000000001").unwrap();
+        let removed = delete_session_in_dir(base, "aaaaaaaa-0000-0000-0000-000000000001").unwrap();
 
         assert!(removed);
         assert!(!session_dir(base, "aaaaaaaa-0000-0000-0000-000000000001").exists());
@@ -3644,11 +3819,9 @@ mod delete_session_tests {
         // "false" rather than an error: nothing is wrong, there was simply
         // nothing there — and the caller must not claim it deleted something.
         let tmp = tempfile::tempdir().unwrap();
-        assert!(!delete_session_in_dir(
-            tmp.path(),
-            "cccccccc-0000-0000-0000-000000000003"
-        )
-        .unwrap());
+        assert!(
+            !delete_session_in_dir(tmp.path(), "cccccccc-0000-0000-0000-000000000003").unwrap()
+        );
     }
 
     #[test]
@@ -3681,6 +3854,9 @@ mod delete_session_tests {
                 "{id:?} must be refused"
             );
         }
-        assert!(victim.exists(), "nothing outside the sessions dir may be removed");
+        assert!(
+            victim.exists(),
+            "nothing outside the sessions dir may be removed"
+        );
     }
 }

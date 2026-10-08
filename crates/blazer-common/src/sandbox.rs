@@ -240,18 +240,12 @@ pub fn build_bwrap_command_with_options(
     } else {
         cmd.arg("--share-net"); // allow npm/pip/cargo to fetch packages
     }
-    cmd.arg("--proc")
-        .arg("/proc")
-        .arg("--dev")
-        .arg("/dev");
+    cmd.arg("--proc").arg("/proc").arg("--dev").arg("/dev");
     if let Some(bytes) = options.tmpfs_bytes {
         // `--size` applies to the tmpfs mounted right after it.
         cmd.arg("--size").arg(bytes.to_string());
     }
-    cmd.arg("--tmpfs")
-        .arg("/tmp")
-        .arg("--dir")
-        .arg("/run");
+    cmd.arg("--tmpfs").arg("/tmp").arg("--dir").arg("/run");
 
     for path in ["/usr", "/bin", "/sbin", "/lib", "/lib64", "/etc", "/opt"] {
         if Path::new(path).exists() {

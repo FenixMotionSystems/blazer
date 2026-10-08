@@ -60,6 +60,7 @@ mod files;
 mod github;
 mod host_capabilities;
 mod knowledge_search_impl;
+mod ledger_handler;
 mod mcp_config;
 mod mcp_handlers;
 mod memory_api;
@@ -733,8 +734,9 @@ pub(crate) async fn complete_with_handle(
             // Text protocol here — title generation never requests native tool calls.
             StreamEvent::ToolCalls(_) => {}
             // One-shot helper: no next turn to replay reasoning into, and no
-            // surface here waiting for subscription windows.
-            StreamEvent::Reasoning(_) | StreamEvent::Usage(_) => {}
+            // surface here waiting for subscription windows. The cache split
+            // is priced with the main turn.
+            StreamEvent::Reasoning(_) | StreamEvent::Usage(_) | StreamEvent::CacheUsage { .. } => {}
         }
     }
 
@@ -960,6 +962,16 @@ async fn main() -> Result<()> {
         tracing_subscriber::EnvFilter::new("blazer_server=debug,blazer_core=info,tower_http=debug")
     });
     tracing_subscriber::fmt().with_env_filter(filter).init();
+
+    // The spending ledger is opt-in on the server: a default directory inside a
+    // container may not survive a redeploy, so it only turns on when someone
+    // names a place that does (`BLAZER_LEDGER_DIR`).
+    if let Ok(dir) = std::env::var("BLAZER_LEDGER_DIR") {
+        if !dir.trim().is_empty() {
+            info!("Spending ledger: {}", dir);
+            blazer_common::ledger::activate(dir);
+        }
+    }
 
     // Internal server-to-server token: generated once at startup and exported
     // into our own process env so the agents we spawn inherit it. Tools that call
@@ -1314,6 +1326,7 @@ async fn main() -> Result<()> {
     let protected = Router::new()
         .route("/api/capabilities", get(capabilities_handler))
         .route("/api/diagnostics", get(diagnostics_handler))
+        .route("/api/ledger", get(ledger_handler::ledger_handler))
         .route("/api/backend", get(backend_handler))
         .route("/api/backend/select", post(select_backend_handler))
         .route("/api/backend/update", post(update_backend_handler))
@@ -2039,9 +2052,12 @@ async fn handle_client_message(
                     let inner_tx = tx.clone();
                     let resolved_surface = surface.unwrap_or(state.config.agent.default_surface);
                     tokio::spawn(async move {
-                        let _ =
-                            ensure_session_metadata(inner_state, inner_id.clone(), resolved_surface)
-                                .await;
+                        let _ = ensure_session_metadata(
+                            inner_state,
+                            inner_id.clone(),
+                            resolved_surface,
+                        )
+                        .await;
                         if let Ok(Some((session, _))) =
                             load_protocol_session_with_index_workspace(&inner_dir, &inner_id)
                         {
@@ -3826,6 +3842,8 @@ async fn handle_client_message(
                             // they stop here rather than being half-forwarded.
                             turn_input_tokens: _,
                             turn_output_tokens: _,
+                            turn_cached_input_tokens: _,
+                            turn_cache_write_input_tokens: _,
                             finish_reason: _,
                         } => {
                             let tps = if duration_ms > 0 {
@@ -3966,15 +3984,16 @@ async fn handle_client_message(
                         // A chat started as temporary may have been saved while
                         // this turn ran, so ask the transcript, not the flag
                         // the turn began with.
-                        let should_refresh_session_metadata = matches!(m, ServerMessage::Done { .. })
-                            && (!ephemeral
-                                || !session_is_ephemeral(
-                                    &sessions_dir_for_surface(
-                                        &state_c.config,
-                                        Some(resolved_surface),
-                                    ),
-                                    &session_id_c,
-                                ));
+                        let should_refresh_session_metadata =
+                            matches!(m, ServerMessage::Done { .. })
+                                && (!ephemeral
+                                    || !session_is_ephemeral(
+                                        &sessions_dir_for_surface(
+                                            &state_c.config,
+                                            Some(resolved_surface),
+                                        ),
+                                        &session_id_c,
+                                    ));
                         // NOTE: do NOT break on Done. The post-turn skill reflection is
                         // spawned and may emit a SkillNotice AFTER Done; it keeps a clone
                         // of the agent's event_tx, so agent_rx stays open until it finishes,
@@ -4454,7 +4473,11 @@ mod project_root_tests {
         }
     }
 
-    fn seed_chat(dir: &std::path::Path, id: &str, project: Option<&str>) -> blazer_core::SessionStore {
+    fn seed_chat(
+        dir: &std::path::Path,
+        id: &str,
+        project: Option<&str>,
+    ) -> blazer_core::SessionStore {
         let mut store = super::open_session_store_for_turn(dir, id, project).unwrap();
         store
             .append(&blazer_core::SessionEntry::User {
@@ -4490,17 +4513,33 @@ mod project_root_tests {
         let (_keep, state) = state_with_project("stream-deck");
         std::fs::create_dir_all(_keep.path().join("projects").join("cocina")).unwrap();
         let dir = tempfile::tempdir().unwrap();
-        blazer_core::update_session_index_in_dir(dir.path(), "s1", Some("stream-deck"), None, None, None)
-            .unwrap();
+        blazer_core::update_session_index_in_dir(
+            dir.path(),
+            "s1",
+            Some("stream-deck"),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
 
         let resolve = |sid: Option<&str>, client: Option<&str>| {
             super::resolve_turn_project(&state, dir.path(), sid, client.map(str::to_string))
         };
         assert_eq!(resolve(Some("s1"), None).as_deref(), Some("stream-deck"));
-        assert_eq!(resolve(Some("s1"), Some("")).as_deref(), Some("stream-deck"));
-        assert_eq!(resolve(Some("s1"), Some("  ")).as_deref(), Some("stream-deck"));
+        assert_eq!(
+            resolve(Some("s1"), Some("")).as_deref(),
+            Some("stream-deck")
+        );
+        assert_eq!(
+            resolve(Some("s1"), Some("  ")).as_deref(),
+            Some("stream-deck")
+        );
         // What the client says wins when it says something.
-        assert_eq!(resolve(Some("s1"), Some("cocina")).as_deref(), Some("cocina"));
+        assert_eq!(
+            resolve(Some("s1"), Some("cocina")).as_deref(),
+            Some("cocina")
+        );
         // Nothing to fall back to.
         assert_eq!(resolve(Some("otra"), None), None);
         assert_eq!(resolve(None, None), None);
@@ -4510,8 +4549,15 @@ mod project_root_tests {
     fn the_fallback_never_returns_a_project_that_no_longer_exists() {
         let (_keep, state) = state_with_project("stream-deck");
         let dir = tempfile::tempdir().unwrap();
-        blazer_core::update_session_index_in_dir(dir.path(), "s1", Some("borrado"), None, None, None)
-            .unwrap();
+        blazer_core::update_session_index_in_dir(
+            dir.path(),
+            "s1",
+            Some("borrado"),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(
             super::resolve_turn_project(&state, dir.path(), Some("s1"), None),
             None
@@ -4554,7 +4600,11 @@ mod project_root_tests {
         let dir = tempfile::tempdir().unwrap();
         let mut store = seed_chat(dir.path(), "s1", None);
         store
-            .append_metadata(Some("Revision del Stream Deck"), Some("Todo claro, seguimos."), None)
+            .append_metadata(
+                Some("Revision del Stream Deck"),
+                Some("Todo claro, seguimos."),
+                None,
+            )
             .unwrap();
         store.append_ephemeral_metadata(true).unwrap();
         let outcome = super::promote_ephemeral_session(&state, dir.path(), "s1")

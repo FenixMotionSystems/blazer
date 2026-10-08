@@ -99,9 +99,8 @@ pub async fn execute_git(
     args: &serde_json::Value,
     injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) -> anyhow::Result<String> {
-    let timeout_ms = blazer_common::tools::resolve_timeout_ms(
-        args.get("timeout_ms").and_then(|v| v.as_u64()),
-    );
+    let timeout_ms =
+        blazer_common::tools::resolve_timeout_ms(args.get("timeout_ms").and_then(|v| v.as_u64()));
     run_git_with_timeout(args, timeout_ms, injection_tx).await
 }
 
@@ -145,8 +144,8 @@ async fn run_git_with_timeout(
             .await
             .map_err(|e| {
                 anyhow::anyhow!(
-                    "No se ha ejecutado `git {subcommand}`: no se pudo guardar el respaldo previo ({e})."
-                )
+            "No se ha ejecutado `git {subcommand}`: no se pudo guardar el respaldo previo ({e})."
+        )
             })?;
 
     let configured = args.get("timeout_ms").and_then(|v| v.as_u64()).is_some();
@@ -203,8 +202,7 @@ async fn run_git_with_timeout(
             // No configured timeout: the default budget expired — hand the
             // command to the background registry instead of killing it.
             let command = format!("git {}", subcommand);
-            let message =
-                register_background_child(child, &command, log_path, injection_tx).await;
+            let message = register_background_child(child, &command, log_path, injection_tx).await;
             Ok(format!(
                 "Command outlived its default {timeout_ms}ms timeout and moved to background.\n{message}"
             ))
@@ -273,7 +271,11 @@ mod git_timeout_tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        git_in(&repo, &["config", "core.hooksPath", &hooks.display().to_string()]).await;
+        git_in(
+            &repo,
+            &["config", "core.hooksPath", &hooks.display().to_string()],
+        )
+        .await;
 
         let commit_args = vec!["-m".to_string(), "x".to_string()];
 
@@ -354,7 +356,11 @@ mod git_timeout_tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
-        git_in(&repo, &["config", "core.hooksPath", &hooks.display().to_string()]).await;
+        git_in(
+            &repo,
+            &["config", "core.hooksPath", &hooks.display().to_string()],
+        )
+        .await;
 
         // No timeout_ms in the args: the default budget applies, and the
         // command moves to background instead of being killed. Driven through
@@ -462,8 +468,7 @@ async fn run_foreground_with_log(
         // No configured timeout: the default budget expired — hand the
         // command to the background registry instead of killing it, so a
         // long build keeps running and the model can poll it.
-        let message =
-            register_background_child(child, &args.command, log_path, injection_tx).await;
+        let message = register_background_child(child, &args.command, log_path, injection_tx).await;
         return Ok(format!(
             "Command outlived its default {timeout_ms}ms timeout and moved to background.\n{message}"
         ));
@@ -741,6 +746,9 @@ async fn execute_with_timeout(
 /// The full output is persisted to ~/.blazer/tmp/ so the agent can read it
 /// later with ReadFile + offset/limit.
 pub(crate) async fn truncate_if_long(output: String) -> anyhow::Result<String> {
+    // The spill is a file anyone can read later: mask credentials BEFORE the
+    // text is split or written, not only in what is handed back.
+    let output = super::secrets::redact(&output).into_owned();
     let lines: Vec<&str> = output.lines().collect();
     if lines.len() <= MAX_OUTPUT_LINES {
         return Ok(output);
@@ -1291,5 +1299,3 @@ mod tests {
         );
     }
 }
-
-

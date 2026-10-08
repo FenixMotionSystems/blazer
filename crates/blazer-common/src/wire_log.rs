@@ -277,7 +277,13 @@ mod tests {
         );
 
         let written = std::fs::read_to_string(&path).unwrap();
-        let lines: Vec<_> = written.lines().collect();
+        // The switch and the sink are process-wide, so a test elsewhere that
+        // talks to a pretend provider while this one runs writes into the same
+        // file. Only this test's own model counts.
+        let lines: Vec<_> = written
+            .lines()
+            .filter(|l| l.contains("\"model\":\"k2\""))
+            .collect();
         assert_eq!(lines.len(), 2);
         assert!(!written.contains("sk-9"), "the key reached the file");
         for line in &lines {

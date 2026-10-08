@@ -54,7 +54,10 @@ pub use compaction::{
 };
 pub use context::*;
 pub use context_metrics::*;
-pub use context_metrics::{auto_compaction_fits, check_compaction_level, compaction_level_for, CompactionLadder, CompactionLevel, CompactionThresholds, AUTO_PCT, EMERGENCY_PCT, MICRO_PCT};
+pub use context_metrics::{
+    auto_compaction_fits, check_compaction_level, compaction_level_for, CompactionLadder,
+    CompactionLevel, CompactionThresholds, AUTO_PCT, EMERGENCY_PCT, MICRO_PCT,
+};
 pub use diff::*;
 pub use handshake::*;
 pub use hooks::*;

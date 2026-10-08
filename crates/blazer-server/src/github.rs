@@ -187,4 +187,3 @@ pub async fn fetch_user_repos(token: &str) -> Result<Vec<String>> {
     let data: Vec<GithubRepo> = res.json().await?;
     Ok(data.into_iter().map(|r| r.full_name).collect())
 }
-

@@ -516,8 +516,12 @@ impl ToolType {
             "lsp" | "Lsp" => Some(Self::Lsp),
             "ask_user" | "AskUser" | "question" => Some(Self::AskUser),
             "oracle_call" | "OracleCall" | "oracle" | "consult_oracle" => Some(Self::OracleCall),
-            "generate_image" | "GenerateImage" | "image_generate" | "create_image" => Some(Self::GenerateImage),
-            "generate_video" | "GenerateVideo" | "video_generate" | "create_video" => Some(Self::GenerateVideo),
+            "generate_image" | "GenerateImage" | "image_generate" | "create_image" => {
+                Some(Self::GenerateImage)
+            }
+            "generate_video" | "GenerateVideo" | "video_generate" | "create_video" => {
+                Some(Self::GenerateVideo)
+            }
             "todo_create" | "TodoCreate" => Some(Self::TodoCreate),
             "todo_edit" | "TodoEdit" => Some(Self::TodoEdit),
             "todo_delete" | "TodoDelete" => Some(Self::TodoDelete),
@@ -761,7 +765,7 @@ impl ToolType {
             Self::Lsp => "💡",
             Self::AskUser => "💬",
             Self::OracleCall => "🔮",
-            Self::GenerateImage => "🖼",
+            Self::GenerateImage => "🎨",
             Self::GenerateVideo => "🎬",
             Self::TodoCreate => "✅",
             Self::TodoEdit => "✅",
@@ -1882,6 +1886,10 @@ impl ToolType {
             Self::GenerateImage => serde_json::json!({
                 "type": "object",
                 "properties": {
+                    "description": {
+                        "type": "string",
+                        "description": "One short sentence for the person saying what this generation is for, in their language (e.g. \"Logo for the Fénix Deck project, warm colours\"). It is shown on the approval card and the tool card."
+                    },
                     "prompt": {
                         "type": "string",
                         "description": "What to create or what to change, in English and in detail: subject, composition, style, light, any text to render. For an edit, say what changes and what must stay."
@@ -1909,6 +1917,7 @@ impl ToolType {
                     "output_format": { "type": "string", "description": "\"png\", \"jpeg\" or \"webp\"." },
                     "background": { "type": "string", "description": "\"transparent\", \"opaque\" or \"auto\", where supported." },
                     "seed": { "type": "integer" },
+                    "model_options": { "type": "object", "description": "Switches particular to the chosen model, by name (for example {\"enable_prompt_expansion\": false}). Usually left out: the person sets them on the approval card." },
                     "description": { "type": "string", "description": "One sentence for the person: what this image is for." }
                 },
                 "required": ["prompt", "output_path"]
@@ -1917,6 +1926,10 @@ impl ToolType {
             Self::GenerateVideo => serde_json::json!({
                 "type": "object",
                 "properties": {
+                    "description": {
+                        "type": "string",
+                        "description": "One short sentence for the person saying what this generation is for, in their language (e.g. \"Logo for the Fénix Deck project, warm colours\"). It is shown on the approval card and the tool card."
+                    },
                     "prompt": {
                         "type": "string",
                         "description": "In English: the scene, what moves and how, the camera (pan, dolly, static), pace and mood. For an edit, what changes."
@@ -1942,6 +1955,7 @@ impl ToolType {
                     "audio": { "type": "boolean", "description": "Generate a soundtrack, where the model can." },
                     "negative_prompt": { "type": "string", "description": "What to avoid, where supported." },
                     "seed": { "type": "integer" },
+                    "model_options": { "type": "object", "description": "Switches particular to the chosen model, by name (for example {\"enable_thinking\": true}). Usually left out: the person sets them on the approval card." },
                     "description": { "type": "string", "description": "One sentence for the person: what this video is for." }
                 },
                 "required": ["prompt", "output_path"]
@@ -3424,7 +3438,9 @@ pub const MAX_TOOL_TIMEOUT_MS: u64 = 600_000;
 /// `timeout_ms` wins, clamped to the cap; with no `timeout_ms` the default
 /// budget applies.
 pub fn resolve_timeout_ms(timeout_ms: Option<u64>) -> u64 {
-    timeout_ms.unwrap_or(DEFAULT_TOOL_TIMEOUT_MS).min(MAX_TOOL_TIMEOUT_MS)
+    timeout_ms
+        .unwrap_or(DEFAULT_TOOL_TIMEOUT_MS)
+        .min(MAX_TOOL_TIMEOUT_MS)
 }
 
 /// Error message for a command cut by its timeout: states the limit that was
@@ -3503,7 +3519,9 @@ fn parse_page_number(token: &str, spec: &str) -> Result<u32, String> {
         .parse()
         .map_err(|_| format!("invalid page number \"{token}\" in \"{spec}\""))?;
     if n == 0 {
-        return Err(format!("page numbers are 1-based; 0 is invalid in \"{spec}\""));
+        return Err(format!(
+            "page numbers are 1-based; 0 is invalid in \"{spec}\""
+        ));
     }
     Ok(n)
 }
@@ -3617,8 +3635,14 @@ mod tests {
     fn timeout_error_states_the_limit_and_the_way_out() {
         let msg = timeout_error_message("bash", 1000);
         assert!(msg.contains("1000"), "the applied limit is stated: {msg}");
-        assert!(msg.contains("timeout_ms"), "reminds about timeout_ms: {msg}");
-        assert!(msg.contains("background"), "reminds about background: {msg}");
+        assert!(
+            msg.contains("timeout_ms"),
+            "reminds about timeout_ms: {msg}"
+        );
+        assert!(
+            msg.contains("background"),
+            "reminds about background: {msg}"
+        );
     }
 
     #[test]
@@ -3692,7 +3716,10 @@ mod tests {
     fn swarm_close_list_names_roundtrip() {
         assert_eq!(ToolType::SwarmClose.name(), "swarm_close");
         assert_eq!(ToolType::SwarmList.name(), "swarm_list");
-        assert_eq!(ToolType::from_name("swarm_close"), Some(ToolType::SwarmClose));
+        assert_eq!(
+            ToolType::from_name("swarm_close"),
+            Some(ToolType::SwarmClose)
+        );
         assert_eq!(ToolType::from_name("swarm_list"), Some(ToolType::SwarmList));
         // swarm_close kills a member session (destructive); swarm_list is read-only.
         assert!(ToolType::SwarmClose.is_destructive());
@@ -3728,11 +3755,11 @@ mod tests {
 
     #[test]
     fn parses_ranges_and_singletons() {
+        assert_eq!(parse_page_spec("6-8,13", 20).unwrap(), vec![6, 7, 8, 13]);
         assert_eq!(
-            parse_page_spec("6-8,13", 20).unwrap(),
-            vec![6, 7, 8, 13]
+            parse_page_spec("6-10,13", 20).unwrap(),
+            vec![6, 7, 8, 9, 10, 13]
         );
-        assert_eq!(parse_page_spec("6-10,13", 20).unwrap(), vec![6, 7, 8, 9, 10, 13]);
         assert_eq!(parse_page_spec(" 3 ", 20).unwrap(), vec![3]);
         // De-duplicates overlapping requests, preserving first-seen order.
         assert_eq!(parse_page_spec("1-3,2,3,5", 20).unwrap(), vec![1, 2, 3, 5]);
@@ -3996,7 +4023,10 @@ mod tests {
         let t: ToolType = serde_json::from_str("\"get_agent_draft\"").unwrap();
         assert_eq!(t, ToolType::GetAgentDraft);
         // Accepts the read_agent_draft alias too (weak models improvise names).
-        assert_eq!(ToolType::from_name("read_agent_draft"), Some(ToolType::GetAgentDraft));
+        assert_eq!(
+            ToolType::from_name("read_agent_draft"),
+            Some(ToolType::GetAgentDraft)
+        );
         // No-args tool: empty properties, so a bare call is valid.
         let schema = ToolType::GetAgentDraft.parameters_schema();
         assert!(schema["properties"].as_object().unwrap().is_empty());

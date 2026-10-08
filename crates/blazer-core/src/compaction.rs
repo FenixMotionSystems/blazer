@@ -800,10 +800,11 @@ pub fn describe_micro_prune(
             if before_body == after_body {
                 continue;
             }
-            let name = history_tool_name(before_header)
-                .unwrap_or("?")
-                .to_string();
-            let removed = before_body.chars().count().saturating_sub(after_body.chars().count());
+            let name = history_tool_name(before_header).unwrap_or("?").to_string();
+            let removed = before_body
+                .chars()
+                .count()
+                .saturating_sub(after_body.chars().count());
             let entry = by_tool.entry(name).or_insert((0, 0));
             entry.0 += 1;
             entry.1 += removed;
@@ -911,9 +912,8 @@ mod trigger_threshold_tests {
             max_context_tokens: 200_000,
             ..Default::default()
         };
-        let expected =
-            ((config.max_context_tokens as f32) * crate::context_metrics::AUTO_PCT).round()
-                as usize;
+        let expected = ((config.max_context_tokens as f32) * crate::context_metrics::AUTO_PCT)
+            .round() as usize;
         assert_eq!(config.trigger_threshold(), expected);
     }
 }
@@ -924,7 +924,10 @@ mod compaction_budget_tests {
 
     #[test]
     fn big_model_output_capped_at_compression_budget() {
-        assert_eq!(compaction_budget(Some(131_072)), COMPACTION_RESPONSE_MAX_TOKENS);
+        assert_eq!(
+            compaction_budget(Some(131_072)),
+            COMPACTION_RESPONSE_MAX_TOKENS
+        );
     }
 
     #[test]
@@ -1498,7 +1501,6 @@ mod multinivel_tests {
     }
 }
 
-
 #[cfg(test)]
 mod agent_history_ladder_tests {
     use super::*;
@@ -1563,7 +1565,10 @@ mod agent_history_ladder_tests {
         assert!(pruned[0].content.contains("[Tool: bash]"));
         assert!(pruned[0].content.contains("[Tool: read_file]"));
         assert_eq!(
-            pruned[0].content.matches("omitted by micro-compact").count(),
+            pruned[0]
+                .content
+                .matches("omitted by micro-compact")
+                .count(),
             2,
             "both results are pruned, independently"
         );

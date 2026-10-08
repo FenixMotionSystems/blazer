@@ -79,13 +79,14 @@ pub mod bash;
 pub mod supershell;
 pub use supershell::{global_shell_registry, SuperShellEvent};
 pub mod bash_classifier;
-pub mod guardrails;
-pub(crate) mod git_backup;
 pub mod browser;
 pub mod computer_use;
 pub mod file;
 pub mod generate;
+pub(crate) mod git_backup;
+pub mod guardrails;
 pub mod image;
+pub(crate) mod local_capabilities;
 pub mod memory;
 pub mod parser;
 pub mod propose_plan;
@@ -93,6 +94,7 @@ pub mod rewind;
 #[cfg(any(feature = "browser", feature = "computer-use"))]
 pub mod screenshot_util;
 pub mod search;
+pub(crate) mod secrets;
 pub mod skills;
 pub mod skills_audit;
 pub mod system_prompt;
@@ -152,6 +154,13 @@ type BrowserSlot = std::sync::Arc<tokio::sync::Mutex<Option<()>>>;
 /// Manages tool execution lifecycle
 pub struct ToolExecutor {
     host_capabilities_manifest: Option<String>,
+    /// The tools this agent was actually given. Only used when there is no
+    /// server manifest (TUI, embedded): `host_capabilities` and `tool_search`
+    /// then describe THIS list instead of saying nothing / everything.
+    offered_tools: Option<Vec<ToolType>>,
+    /// Whose spend a paid tool (image, video) belongs to in the ledger:
+    /// the session id and whether a sub-agent is calling.
+    ledger_context: std::sync::Mutex<Option<(String, bool)>>,
     image_analysis_runtime: Option<image::ImageAnalysisRuntime>,
     /// Gates the read-only Claude Code fallback inside skill_read
     /// (`~/.claude/skills/<name>`). Default true; the agent builder sets it
@@ -177,7 +186,10 @@ pub struct ToolExecutor {
     /// Zone A filter pass for web_search: config from `[tools.web]` plus the
     /// `web_filter` workload hook (set by the host). None → legacy behavior.
     web_search_filter: std::sync::Mutex<
-        Option<(web::WebSearchFilterConfig, Option<std::sync::Arc<dyn web::WebSearchFilterCall>>)>,
+        Option<(
+            web::WebSearchFilterConfig,
+            Option<std::sync::Arc<dyn web::WebSearchFilterCall>>,
+        )>,
     >,
     knowledge_search: std::sync::Mutex<Option<Arc<dyn KnowledgeSearch>>>,
     project_slug: std::sync::Mutex<Option<String>>,
@@ -571,9 +583,91 @@ fn available_tool_names_from_manifest(manifest: Option<&str>) -> Option<HashSet<
 }
 
 impl ToolExecutor {
+    /// Tell the executor whose spend paid tools should be filed under.
+    pub fn set_ledger_context(&self, session_id: String, subagent: bool) {
+        *self
+            .ledger_context
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((session_id, subagent));
+    }
+
+    /// File a finished generation in the spending ledger, if one is running.
+    fn record_generation(&self, receipt: &generate::GenerationReceipt) {
+        use blazer_common::generation::pricing::CostBasis;
+        use blazer_common::ledger::{self, CostSource, LedgerEntry, Modality};
+        if ledger::active().is_none() {
+            return;
+        }
+        let (session_id, subagent) = self
+            .ledger_context
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_else(|| ("unknown".to_string(), false));
+        let (cost_usd, cost_source) = match &receipt.cost {
+            Some(cost) => (
+                Some(cost.usd),
+                match cost.basis {
+                    CostBasis::Reported => CostSource::Provider,
+                    CostBasis::Billed => CostSource::Computed,
+                    CostBasis::Estimated => CostSource::Estimated,
+                },
+            ),
+            None => (None, CostSource::Unknown),
+        };
+        ledger::record(&LedgerEntry {
+            // With the provider's job id as the entry's id, fal's billing
+            // events (matched by `request_id`) line up with the ledger call by
+            // call, and the same job can never be counted twice.
+            id: match &receipt.job_id {
+                Some(job) => format!("{}:{job}", receipt.provider),
+                None => uuid::Uuid::new_v4().to_string(),
+            },
+            ts: chrono::Utc::now().to_rfc3339(),
+            surface: self.surface_label(),
+            session_id,
+            subagent,
+            provider: receipt.provider.clone(),
+            model: receipt.model.clone(),
+            modality: match receipt.kind {
+                blazer_common::generation::GenerationKind::Image => Modality::Image,
+                blazer_common::generation::GenerationKind::Video => Modality::Video,
+            },
+            units: receipt.units,
+            unit: receipt.unit.clone(),
+            endpoint: None,
+            input_tokens: 0,
+            cached_input_tokens: None,
+            cache_write_tokens: None,
+            output_tokens: 0,
+            latency_ms: Some(receipt.latency_ms),
+            cost_usd,
+            cost_source,
+            cache: None,
+        });
+    }
+
+    /// Tell the executor which tools this agent can call (see `offered_tools`).
+    pub fn set_offered_tools(&mut self, tools: &[ToolType]) {
+        self.offered_tools = Some(tools.to_vec());
+    }
+
+    /// The manifest `host_capabilities` and `tool_search` read: the server's
+    /// when there is one, else one built from the offered tools, else none.
+    fn capabilities_manifest(&self) -> Option<std::borrow::Cow<'_, str>> {
+        if let Some(manifest) = self.host_capabilities_manifest.as_deref() {
+            return Some(std::borrow::Cow::Borrowed(manifest));
+        }
+        self.offered_tools
+            .as_deref()
+            .map(|tools| std::borrow::Cow::Owned(local_capabilities::local_manifest(tools)))
+    }
+
     pub fn new() -> Self {
         Self {
             host_capabilities_manifest: None,
+            offered_tools: None,
+            ledger_context: std::sync::Mutex::new(None),
             image_analysis_runtime: None,
             claude_code_skills: true,
             builtin_customize_skill: false,
@@ -598,6 +692,8 @@ impl ToolExecutor {
     ) -> Self {
         Self {
             host_capabilities_manifest,
+            offered_tools: None,
+            ledger_context: std::sync::Mutex::new(None),
             image_analysis_runtime,
             claude_code_skills: true,
             builtin_customize_skill: false,
@@ -673,6 +769,14 @@ impl ToolExecutor {
     pub fn is_web_surface(&self) -> bool {
         HostPathPolicy::from_manifest(self.host_capabilities_manifest.as_deref())
             .map_or(false, |policy| policy.is_web_surface())
+    }
+
+    /// Where this run lives, for the spending ledger: the manifest's surface
+    /// (`web`, `coder`, …) or `tui` for an embedded run with no manifest.
+    pub fn surface_label(&self) -> String {
+        HostPathPolicy::from_manifest(self.host_capabilities_manifest.as_deref())
+            .and_then(|policy| policy.surface)
+            .unwrap_or_else(|| "tui".to_string())
     }
 
     pub fn set_server_tool_base_url(&self, base_url: Option<String>) {
@@ -906,12 +1010,8 @@ impl ToolExecutor {
             // Glob: find files by pattern
             ToolType::Glob => search::glob_files(&args).await,
             ToolType::ToolSearch => {
-                search::tool_search_filtered(
-                    &args,
-                    self.host_capabilities_manifest.as_deref(),
-                    &self.mcp_tools,
-                )
-                .await
+                let manifest = self.capabilities_manifest();
+                search::tool_search_filtered(&args, manifest.as_deref(), &self.mcp_tools).await
             }
 
             // Terminal
@@ -955,11 +1055,8 @@ impl ToolExecutor {
                         )
                         .and_then(|policy| policy.workspace_root);
                     }
-                    bash::execute_bash_with_log_and_notify(
-                        &bash_args,
-                        self.injection_tx.clone(),
-                    )
-                    .await
+                    bash::execute_bash_with_log_and_notify(&bash_args, self.injection_tx.clone())
+                        .await
                 }
             }
             ToolType::Git => {
@@ -1061,8 +1158,8 @@ impl ToolExecutor {
                         .unwrap()
                         .clone()
                         .unwrap_or_else(|| bash::blazer_tmp_dir().join("web_fetch"));
-                    let target = (mode != web::WebFetchMode::Context)
-                        .then_some(web::WebFetchToFile {
+                    let target =
+                        (mode != web::WebFetchMode::Context).then_some(web::WebFetchToFile {
                             dir: &dir,
                             file_name: None,
                         });
@@ -1088,7 +1185,8 @@ impl ToolExecutor {
                         move |text: String| {
                             // A dropped notice is better than a stalled search:
                             // this is information, not the answer.
-                            let _ = tx.try_send(crate::protocol::AgentMessage::SkillNotice { text });
+                            let _ =
+                                tx.try_send(crate::protocol::AgentMessage::SkillNotice { text });
                         }
                     });
                     let notify_ref = notify
@@ -1103,10 +1201,18 @@ impl ToolExecutor {
             }
 
             ToolType::GenerateImage => {
-                generate::generate(blazer_common::generation::GenerationKind::Image, &args).await
+                let receipt =
+                    generate::generate(blazer_common::generation::GenerationKind::Image, &args)
+                        .await?;
+                self.record_generation(&receipt);
+                Ok(receipt.text)
             }
             ToolType::GenerateVideo => {
-                generate::generate(blazer_common::generation::GenerationKind::Video, &args).await
+                let receipt =
+                    generate::generate(blazer_common::generation::GenerationKind::Video, &args)
+                        .await?;
+                self.record_generation(&receipt);
+                Ok(receipt.text)
             }
             ToolType::ImageAnalysis => {
                 image::analyze(
@@ -1142,7 +1248,8 @@ impl ToolExecutor {
                     .filter(|value| !value.is_empty())
                     .unwrap_or("all");
 
-                match self.host_capabilities_manifest.as_deref() {
+                let capabilities = self.capabilities_manifest();
+                match capabilities.as_deref() {
                     Some(manifest) => {
                         let output = if topic.eq_ignore_ascii_case("all") {
                             manifest.to_string()
@@ -1581,6 +1688,18 @@ impl ToolExecutor {
             }
         };
 
+        // Last stop before the model, the session log and the screen: no
+        // credential Blazer knows about leaves a tool, whatever read it.
+        let result = result
+            .map(|output| match secrets::redact(&output) {
+                std::borrow::Cow::Borrowed(_) => output,
+                std::borrow::Cow::Owned(masked) => masked,
+            })
+            .map_err(|error| match secrets::redact(&error.to_string()) {
+                std::borrow::Cow::Borrowed(_) => error,
+                std::borrow::Cow::Owned(masked) => anyhow::anyhow!(masked),
+            });
+
         result.map(|output| ToolExecutionResult {
             success: true,
             output,
@@ -1635,9 +1754,9 @@ mod path_policy_symlink_tests {
             policy.research_dir.as_deref(),
             Some(std::path::Path::new("/sessions/web/sess-1/research/run-9"))
         );
-        assert!(policy
-            .read_roots()
-            .contains(&std::path::PathBuf::from("/sessions/web/sess-1/research/run-9")));
+        assert!(policy.read_roots().contains(&std::path::PathBuf::from(
+            "/sessions/web/sess-1/research/run-9"
+        )));
     }
 
     #[cfg(unix)]

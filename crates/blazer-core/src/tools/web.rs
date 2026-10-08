@@ -483,8 +483,14 @@ mod search_keys_tests {
 
     #[test]
     fn an_unknown_provider_name_is_rejected_not_guessed() {
-        assert_eq!(SearchProvider::parse("Parallel"), Some(SearchProvider::Parallel));
-        assert_eq!(SearchProvider::parse(" tavily "), Some(SearchProvider::Tavily));
+        assert_eq!(
+            SearchProvider::parse("Parallel"),
+            Some(SearchProvider::Parallel)
+        );
+        assert_eq!(
+            SearchProvider::parse(" tavily "),
+            Some(SearchProvider::Tavily)
+        );
         assert_eq!(SearchProvider::parse("brave"), None);
     }
 }
@@ -674,11 +680,11 @@ mod failure_tests {
     fn an_unreadable_429_is_treated_as_the_cheap_mistake() {
         // The expensive mistake is losing a month of a working allowance. The
         // cheap one is a single request that fails again and falls through.
+        assert_eq!(classify_search_failure(429, "{}"), SearchFailure::Transient);
         assert_eq!(
-            classify_search_failure(429, "{}"),
+            classify_search_failure(500, "upstream boom"),
             SearchFailure::Transient
         );
-        assert_eq!(classify_search_failure(500, "upstream boom"), SearchFailure::Transient);
         assert_eq!(classify_search_failure(503, ""), SearchFailure::Transient);
     }
 
@@ -1064,7 +1070,6 @@ async fn search_exa_rest_hits(
         .collect())
 }
 
-
 #[cfg(test)]
 mod highlight_budget_tests {
     use super::*;
@@ -1092,7 +1097,8 @@ mod highlight_budget_tests {
         // A highlight exists to decide whether the page is worth fetching. The
         // fetch tool is what reads it.
         let long = "dato ".repeat(4000);
-        let rendered = render_search_output(SearchProvider::Exa, &["q".to_string()], &[hit_with(&long)]);
+        let rendered =
+            render_search_output(SearchProvider::Exa, &["q".to_string()], &[hit_with(&long)]);
         assert!(
             rendered.chars().count() < 1_200,
             "one hit should not cost thousands of tokens: {} chars",
@@ -1100,7 +1106,6 @@ mod highlight_budget_tests {
         );
         assert!(rendered.contains('…'), "and it should say it was shortened");
     }
-
 
     #[test]
     fn only_the_top_hits_carry_snippets_the_rest_are_still_listed() {
@@ -1129,7 +1134,11 @@ mod highlight_budget_tests {
 
     #[test]
     fn a_short_highlight_is_left_exactly_as_it_came() {
-        let rendered = render_search_output(SearchProvider::Exa, &["q".to_string()], &[hit_with("corto y útil")]);
+        let rendered = render_search_output(
+            SearchProvider::Exa,
+            &["q".to_string()],
+            &[hit_with("corto y útil")],
+        );
         assert!(rendered.contains("corto y útil"));
         assert!(!rendered.contains('…'));
     }
@@ -1151,9 +1160,8 @@ fn render_search_output(
 
     if hits.is_empty() {
         if queries.len() > 1 {
-            output.push_str(
-                "No search results found. Try broader queries, or fewer distinct ones.",
-            );
+            output
+                .push_str("No search results found. Try broader queries, or fewer distinct ones.");
         } else {
             output.push_str("No search results found.");
         }
@@ -1214,7 +1222,10 @@ async fn apply_filter_pass(
                 truncate_filter_pass(hits, config.keep)
             }
             Err(error) => {
-                tracing::warn!("web_filter helper call failed; falling back to truncation: {}", error);
+                tracing::warn!(
+                    "web_filter helper call failed; falling back to truncation: {}",
+                    error
+                );
                 truncate_filter_pass(hits, config.keep)
             }
         },
@@ -1224,7 +1235,12 @@ async fn apply_filter_pass(
     chosen
         .into_iter()
         .filter(|kept| kept.index < hits.len())
-        .map(|kept| (hits[kept.index].clone(), Some(kept.note).filter(|n| !n.is_empty())))
+        .map(|kept| {
+            (
+                hits[kept.index].clone(),
+                Some(kept.note).filter(|n| !n.is_empty()),
+            )
+        })
         .collect()
 }
 
@@ -1428,7 +1444,9 @@ pub fn parse_fetch_urls(args: &Value) -> anyhow::Result<Vec<reqwest::Url>> {
             match value.as_str().map(str::trim).filter(|v| !v.is_empty()) {
                 Some(url) => raw.push(url),
                 None => {
-                    return Err(anyhow::anyhow!("web_fetch 'urls' must be non-empty strings"))
+                    return Err(anyhow::anyhow!(
+                        "web_fetch 'urls' must be non-empty strings"
+                    ))
                 }
             }
         }
@@ -1488,8 +1506,8 @@ pub async fn fetch_page(
         .unwrap_or(DEFAULT_TIMEOUT_MS)
         .clamp(1_000, MAX_TIMEOUT_MS);
 
-    let mut builder = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_millis(timeout_ms));
+    let mut builder =
+        reqwest::Client::builder().timeout(std::time::Duration::from_millis(timeout_ms));
     if ssrf_protection_enabled() {
         // reqwest follows redirects by default. Check every destination before
         // following it; otherwise a public URL can redirect into the Docker
@@ -1687,7 +1705,11 @@ pub fn save_page_to_file(
                 candidate
             }
         }
-        _ => dir.join(format!("{}-{}.md", uuid::Uuid::new_v4(), slug_from_url(&page.url))),
+        _ => dir.join(format!(
+            "{}-{}.md",
+            uuid::Uuid::new_v4(),
+            slug_from_url(&page.url)
+        )),
     };
 
     let mut content = String::new();
@@ -1913,10 +1935,7 @@ pub async fn web_search(
         {
             apply_filter_pass(goal.as_deref(), &merged, config, call).await
         }
-        _ => merged
-            .into_iter()
-            .map(|hit| (hit, None))
-            .collect(),
+        _ => merged.into_iter().map(|hit| (hit, None)).collect(),
     };
 
     Ok(render_search_output(provider, &queries, &chosen))
@@ -1981,7 +2000,9 @@ mod tests {
     #[test]
     fn blocked_ipv4_mapped_ipv6_cannot_hide_a_private_address() {
         assert!(is_blocked_host_ip("::ffff:127.0.0.1".parse().unwrap()));
-        assert!(is_blocked_host_ip("::ffff:169.254.169.254".parse().unwrap()));
+        assert!(is_blocked_host_ip(
+            "::ffff:169.254.169.254".parse().unwrap()
+        ));
         assert!(is_blocked_host_ip("::ffff:10.0.0.1".parse().unwrap()));
         assert!(!is_blocked_host_ip("::ffff:8.8.8.8".parse().unwrap()));
     }
@@ -2034,10 +2055,7 @@ mod tests {
     #[test]
     fn parse_search_queries_batched() {
         let args = serde_json::json!({ "queries": ["a", "b", "c"] });
-        assert_eq!(
-            parse_search_queries(&args).unwrap(),
-            vec!["a", "b", "c"]
-        );
+        assert_eq!(parse_search_queries(&args).unwrap(), vec!["a", "b", "c"]);
     }
 
     #[test]
@@ -2123,7 +2141,11 @@ mod tests {
 
     #[test]
     fn render_empty_batched_coaches_broader_query() {
-        let out = render_search_output(SearchProvider::Exa, &["q1".to_string(), "q2".to_string()], &[]);
+        let out = render_search_output(
+            SearchProvider::Exa,
+            &["q1".to_string(), "q2".to_string()],
+            &[],
+        );
         assert!(out.contains("Try broader queries"), "{out}");
     }
 
@@ -2344,10 +2366,7 @@ mod tests {
 
     #[test]
     fn slug_from_url_sanitizes_unsafe_chars() {
-        assert_eq!(
-            slug_from_url("https://example.com/a%20b/c%2Fd"),
-            "c-2Fd"
-        );
+        assert_eq!(slug_from_url("https://example.com/a%20b/c%2Fd"), "c-2Fd");
     }
 
     #[test]
@@ -2388,8 +2407,12 @@ mod tests {
 
     #[test]
     fn save_page_to_file_uuid_name_and_head_summary() {
-        let dir = std::env::temp_dir().join(format!("blazer-webfetch-test-{}", uuid::Uuid::new_v4()));
-        let page = page("https://example.com/docs/hello-world.html", "line1\nline2\nline3");
+        let dir =
+            std::env::temp_dir().join(format!("blazer-webfetch-test-{}", uuid::Uuid::new_v4()));
+        let page = page(
+            "https://example.com/docs/hello-world.html",
+            "line1\nline2\nline3",
+        );
         let path = save_page_to_file(&dir, None, &page, None).unwrap();
         assert!(path.starts_with(&dir));
         let name = path.file_name().unwrap().to_string_lossy().to_string();
@@ -2408,10 +2431,14 @@ mod tests {
 
     #[test]
     fn save_page_to_file_explicit_name_and_collision_safety() {
-        let dir = std::env::temp_dir().join(format!("blazer-webfetch-test-{}", uuid::Uuid::new_v4()));
+        let dir =
+            std::env::temp_dir().join(format!("blazer-webfetch-test-{}", uuid::Uuid::new_v4()));
         let page = page("https://example.com/x", "text");
         let first = save_page_to_file(&dir, Some("003-article"), &page, None).unwrap();
-        assert_eq!(first.file_name().unwrap().to_str().unwrap(), "003-article.md");
+        assert_eq!(
+            first.file_name().unwrap().to_str().unwrap(),
+            "003-article.md"
+        );
         // Same explicit name again → suffixed, not overwritten.
         let second = save_page_to_file(&dir, Some("003-article"), &page, None).unwrap();
         assert_ne!(first, second);
@@ -2426,7 +2453,10 @@ mod tests {
 
     #[test]
     fn to_file_summary_caps_head_lines() {
-        let rendered = (1..=100).map(|i| format!("line{i}")).collect::<Vec<_>>().join("\n");
+        let rendered = (1..=100)
+            .map(|i| format!("line{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
         let page = page("https://example.com/big", &rendered);
         let path = std::path::PathBuf::from("/tmp/x.md");
         let summary = render_to_file_summary(&page, &path, rendered.chars().count(), None);
