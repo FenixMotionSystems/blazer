@@ -345,6 +345,24 @@ pub async fn spawn_supershell_in_dir(
 // supershell_write — write text to a running shell's stdin
 // =============================================================================
 
+/// The text to send for a `super_shell_write`, given whether to press Enter.
+///
+/// Submitting is the default. The tool used to press Enter only when the text
+/// itself ended in a newline, and models send commands without one: on
+/// 2026-10-07 the first five writes of a session went in without it, so each
+/// command sat typed at the prompt until the next write supplied the Enter and
+/// ran both glued together (`ls /tmp | head -3echo …` → "head: invalid option
+/// -- e"). That one cause read as three bugs — output that "only flushes on the
+/// next command", an `ssh` that "hangs", and "no recorded executions yet".
+/// `submit: false` is the way to type without Enter (half a line, a key).
+pub fn submitted_text(text: &str, submit: bool) -> std::borrow::Cow<'_, str> {
+    if submit && !text.ends_with('\n') {
+        std::borrow::Cow::Owned(format!("{text}\n"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    }
+}
+
 /// Write text to a running shell's stdin.
 /// If text ends with '\n' (i.e., a submitted command), inserts an execution
 /// marker into the log and records it in exec_index. Clears waiting_for_input.
@@ -1033,6 +1051,30 @@ mod tests {
         assert_eq!(index[0].command, "echo hello");
 
         global_shell_registry().remove(&handle.id);
+    }
+
+    /// What models actually send: a command with no trailing newline.
+    #[tokio::test]
+    async fn a_command_without_a_newline_still_runs_and_shows_its_output() {
+        let handle = spawn_supershell(None, None).await.unwrap();
+        tokio::time::sleep(tokio::time::Duration::from_millis(150)).await;
+
+        let text = submitted_text("echo NO_NEWLINE_MARKER_42", true);
+        supershell_write(&handle.id, &text, None).await.unwrap();
+        tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
+
+        let executions = handle.exec_index.lock().unwrap().len();
+        let out = supershell_read(&handle.id, Some(-1), 0, 100).await.unwrap_or_default();
+        // Close the shell BEFORE asserting: a failing assertion with the PTY
+        // still open leaves the reader task blocked and hangs the whole suite.
+        let _ = supershell_kill(&handle.id).await;
+
+        assert_eq!(executions, 1, "recorded as an execution");
+        assert!(
+            out.lines().any(|l| l.trim() == "NO_NEWLINE_MARKER_42"),
+            "the output is there without a second command: {out}"
+        );
+        assert_eq!(submitted_text("half a line", false), "half a line", "submit=false types only");
     }
 
     #[tokio::test]

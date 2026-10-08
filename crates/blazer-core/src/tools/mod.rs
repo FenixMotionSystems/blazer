@@ -1475,7 +1475,9 @@ impl ToolExecutor {
                             .collect()
                     })
                     .filter(|v: &Vec<String>| !v.is_empty());
-                supershell::supershell_write(shell_id, text, watch_patterns.as_deref()).await
+                let submit = args.get("submit").and_then(|v| v.as_bool()).unwrap_or(true);
+                let text = supershell::submitted_text(text, submit);
+                supershell::supershell_write(shell_id, &text, watch_patterns.as_deref()).await
             }
             ToolType::SuperShellRead => {
                 let shell_id = args
