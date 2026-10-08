@@ -16,7 +16,8 @@
 
 use crate::llm::{
     image_base64, media_unsupported_note, push_utf8_streaming, vision_unsupported_note, ChatInput,
-    ImageAttachment, LlmHealth, LlmProvider, MediaKind, NativeToolCall, ProviderConfig, StreamEvent,
+    ImageAttachment, LlmHealth, LlmProvider, MediaKind, NativeToolCall, ProviderConfig,
+    StreamEvent,
 };
 use anyhow::Result;
 use futures::StreamExt;
@@ -28,6 +29,22 @@ use std::time::Instant;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
+
+
+/// The error text for a refused Responses request.
+///
+/// The agent loop decides whether to retry from this text alone, because the
+/// status code does not travel with the error. The other two clients name the
+/// kind in it ("HTTP 429 (rate limit / quota): …"); this one wrote only
+/// "responses http 429: <body>", so a 429 or a 503 whose body did not happen to
+/// say "rate limit" was classified as a plain failure and killed the turn.
+fn responses_http_error(hint: &str, status: u16, detail: &str) -> String {
+    let body: String = detail.chars().take(500).collect();
+    format!(
+        "{hint}responses {}",
+        crate::llm::normalize_http_error_impl(status, &body)
+    )
+}
 
 #[cfg(test)]
 mod tests;
@@ -225,7 +242,11 @@ impl OpenAiResponsesClient {
     /// `vision_supported` gates image attachments the same way the Chat
     /// Completions path gates them: on, an image becomes an `input_image`
     /// part; off, it becomes a text note instead so nothing silently vanishes.
-    fn build_input(input: &ChatInput, preserve_reasoning: bool, vision_supported: bool) -> Vec<Value> {
+    fn build_input(
+        input: &ChatInput,
+        preserve_reasoning: bool,
+        vision_supported: bool,
+    ) -> Vec<Value> {
         let mut items = Vec::new();
         for message in &input.messages {
             // A tool result is NOT a message here.
@@ -313,7 +334,11 @@ impl OpenAiResponsesClient {
     /// message) when it cannot be sent — the attachment is audio/video (no
     /// media part exists on this wire format's user content), vision is off,
     /// or the file could not be read. Never a panic.
-    fn responses_media_part(img: &ImageAttachment, content_type: &str, vision_supported: bool) -> Value {
+    fn responses_media_part(
+        img: &ImageAttachment,
+        content_type: &str,
+        vision_supported: bool,
+    ) -> Value {
         if let Some(kind) = MediaKind::of(&img.mime_type) {
             return json!({"type": content_type, "text": media_unsupported_note(&img.path, kind)});
         }
@@ -571,6 +596,7 @@ impl LlmProvider for OpenAiResponsesClient {
             }
             if !response.status().is_success() {
                 let status = response.status().as_u16();
+                let hint = crate::llm::retry_hint_prefix(response.headers());
                 let detail = response.text().await.unwrap_or_default();
                 // The body of a refusal says exactly which field the endpoint
                 // did not accept, and it was the one thing the capture did not
@@ -586,10 +612,7 @@ impl LlmProvider for OpenAiResponsesClient {
                 }
                 let _ = tx
                     .send(StreamEvent::Error {
-                        message: format!(
-                            "responses http {status}: {}",
-                            detail.chars().take(500).collect::<String>()
-                        ),
+                        message: responses_http_error(&hint, status, &detail),
                     })
                     .await;
                 return;
@@ -607,6 +630,11 @@ impl LlmProvider for OpenAiResponsesClient {
             let mut encrypted_items: Vec<Value> = Vec::new();
             let mut tok_pred = 0usize;
             let mut tok_eval = 0usize;
+            // The cache slice of `tok_eval`, when the response reports one.
+            // `None` (not 0) while nobody says anything. Responses has no
+            // cache-write field at all, so that side is not a local: it goes
+            // out as `None` below, which is the truth rather than a zero.
+            let mut tok_cached: Option<u64> = None;
             let mut finish_reason: Option<String> = None;
             let mut done = false;
             // Did any delta actually reach the caller? Drives the salvage at
@@ -948,6 +976,13 @@ impl LlmProvider for OpenAiResponsesClient {
                                         {
                                             if let Some(input_tokens) = usage.get("input_tokens").and_then(Value::as_u64) {
                                                 tok_eval = input_tokens as usize;
+                                                // Same blob, same source: the
+                                                // slice only means anything next
+                                                // to the total it belongs to.
+                                                tok_cached = usage
+                                                    .get("input_tokens_details")
+                                                    .and_then(|d| d.get("cached_tokens"))
+                                                    .and_then(Value::as_u64);
                                             }
                                             if let Some(output_tokens) = usage.get("output_tokens").and_then(Value::as_u64) {
                                                 tok_pred = output_tokens as usize;
@@ -1023,9 +1058,11 @@ impl LlmProvider for OpenAiResponsesClient {
             // assistant message and the next request hands them back.
             if !encrypted_items.is_empty() {
                 let _ = tx
-                    .send(StreamEvent::Reasoning(crate::llm::ReasoningTrace::Encrypted {
-                        items: encrypted_items,
-                    }))
+                    .send(StreamEvent::Reasoning(
+                        crate::llm::ReasoningTrace::Encrypted {
+                            items: encrypted_items,
+                        },
+                    ))
                     .await;
             }
 
@@ -1045,6 +1082,15 @@ impl LlmProvider for OpenAiResponsesClient {
             if !tool_calls.is_empty() {
                 let _ = tx.send(StreamEvent::ToolCalls(tool_calls)).await;
             }
+            // Before `Done`, which keeps carrying the totals unchanged.
+            if tok_cached.is_some() {
+                let _ = tx
+                    .send(StreamEvent::CacheUsage {
+                        read: tok_cached,
+                        written: None,
+                    })
+                    .await;
+            }
 
             let _ = tx
                 .send(StreamEvent::Done {
@@ -1059,3 +1105,13 @@ impl LlmProvider for OpenAiResponsesClient {
         rx
     }
 }
+
+    #[test]
+    fn a_refused_responses_request_says_what_kind_of_failure_it_is() {
+        use crate::provider_error::{classify, ProviderErrorKind};
+        let throttled = responses_http_error("", 429, "slow down please");
+        assert_eq!(classify(None, &throttled), ProviderErrorKind::RateLimit, "{throttled}");
+        let busy = responses_http_error("", 503, "upstream overloaded");
+        assert_eq!(classify(None, &busy), ProviderErrorKind::ServerError, "{busy}");
+        assert!(throttled.contains("HTTP 429"), "the status stays readable: {throttled}");
+    }

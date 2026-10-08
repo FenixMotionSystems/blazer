@@ -21,6 +21,15 @@ async fn receive_background_completion(agent: &mut Agent) -> (String, String, bo
     }
 }
 
+/// Image and video generation share one flow; this names which one a call is.
+fn generation_kind(tool: &ToolType) -> Option<blazer_common::generation::GenerationKind> {
+    match tool {
+        ToolType::GenerateImage => Some(blazer_common::generation::GenerationKind::Image),
+        ToolType::GenerateVideo => Some(blazer_common::generation::GenerationKind::Video),
+        _ => None,
+    }
+}
+
 impl Agent {
     pub(crate) async fn run_loop_from_history(&mut self, user_input: &str) -> anyhow::Result<()> {
         let loop_started = std::time::Instant::now();
@@ -53,6 +62,14 @@ impl Agent {
         let mut last_call_input_tokens: u64 = 0;
         let mut last_call_output_tokens: u64 = 0;
         let mut last_finish_reason: Option<String> = None;
+        // The cache split of `total_input_tokens`, added up over the calls this
+        // turn makes. Complete or absent — see `ResponseComplete`: a partial
+        // total gets priced as exact, so a call that reports input but no
+        // split discards the lot rather than mislead.
+        let mut turn_cached_input_tokens: Option<u64> = None;
+        let mut turn_cache_write_input_tokens: Option<u64> = None;
+        let mut cache_split_missing = false;
+        let mut cache_write_missing = false;
         let mut thinking_only_retries: usize = 0;
         // Output-limit truncation guards (finish_reason=length): one counter
         // for the no-tool-calls continuation note, one flag so the tool-results
@@ -61,6 +78,9 @@ impl Agent {
         let mut truncation_retries: usize = 0;
         let mut truncation_note_added = false;
         let mut overflow_retries: u32 = 0;
+        // Rate-limit / transient server-error retries for the current run.
+        // Reset per run (per new user input), like the other counters.
+        let mut rate_limit_retries: u32 = 0;
         // Guard: consecutive iterations that yield tool_calls with no usable
         // name (empty/whitespace). Without a cap, a model stuck emitting empty
         // tool_calls can spin until max_iterations with no useful output and
@@ -68,6 +88,13 @@ impl Agent {
         // abort the turn with an explicit message instead of `_[detenido]_`.
         const MAX_EMPTY_TOOL_CALLS_STREAK: usize = 3;
         let mut empty_tool_call_streak: usize = 0;
+        // Set when a detected repeat ends the turn because there was nobody at
+        // the permission prompt to refuse it. Consumed by the auto-continue
+        // gate below so the outer loop cannot pick the turn back up.
+        let mut stopped_for_repetition = false;
+        // How many times a rate limit / transient server error is waited out
+        // and retried before the turn gives up and reports the error.
+        const MAX_RATE_LIMIT_RETRIES: u32 = 5;
         // A reply that degenerated into one line over and over gets this many
         // second chances, and no more: the alternative is waiting for the
         // output limit, which is what let one of these run for two minutes and
@@ -221,11 +248,12 @@ impl Agent {
                     }
 
                     let display_content = reminder.text;
-                    let annotation = if display_content.trim().is_empty() && !resolved_images.is_empty() {
-                        "The user attached an image as a reminder."
-                    } else {
-                        display_content.as_str()
-                    };
+                    let annotation =
+                        if display_content.trim().is_empty() && !resolved_images.is_empty() {
+                            "The user attached an image as a reminder."
+                        } else {
+                            display_content.as_str()
+                        };
                     let _ = self.append_session_entry(&SessionEntry::User {
                         content: display_content.clone(),
                         ts,
@@ -269,12 +297,33 @@ impl Agent {
                     }
                 }
 
-                // Run pre-turn hooks (LSP/workspace notices) — these stay system-level.
+                // Run pre-turn hooks. Standing context (MCP servers, user
+                // hooks) stays in the system prompt, the same on every call;
+                // events (files changed on disk) ride the tail, so they never
+                // change the prefix every cached call begins with.
                 let mut hook_reminders: Vec<String> = Vec::new();
+                let mut hook_events: Vec<String> = Vec::new();
                 let ws_dir = self.workspace_dir.as_deref();
                 for hook in &self.hooks {
                     if let Ok(Some(rem)) = hook.pre_turn(ws_dir) {
-                        hook_reminders.push(rem);
+                        if hook.pre_turn_is_event() {
+                            hook_events.push(rem);
+                        } else {
+                            hook_reminders.push(rem);
+                        }
+                    }
+                }
+                if !hook_events.is_empty() {
+                    let mut block = String::from("<system_reminder>\n");
+                    for event in &hook_events {
+                        block.push_str(event);
+                        block.push('\n');
+                    }
+                    block.push_str("</system_reminder>");
+                    let message = ChatMessage::text("user", &block);
+                    self.history.push(message.clone());
+                    if native {
+                        self.native_turn_tail.push(message);
                     }
                 }
 
@@ -328,6 +377,7 @@ impl Agent {
                     // provider client is shared across sessions.
                     session_id: Some(self.session.session_id().to_string()),
                 };
+                self.last_call_system = Some(input.system.clone());
 
                 // 3. Stream completion. The provider gets a per-call CHILD
                 // token of the per-TURN token: a steer or pause cancels only
@@ -335,7 +385,29 @@ impl Agent {
                 // steer), while the lifetime token (close / app shutdown) still
                 // aborts everything via the select below — cancelling a parent
                 // cancels its children.
+                // Another caller on this provider was told to wait: the
+                // limit is per account or IP, so it covers this call too.
+                let gate_key = self.provider_id.clone().unwrap_or_default();
+                if let Some(wait) = blazer_common::retry::held_off_for(&gate_key) {
+                    let _ = self
+                        .event_tx
+                        .send(AgentMessage::SkillNotice {
+                            text: format!(
+                                "El proveedor pidió esperar; espero {} s antes de la siguiente llamada…",
+                                wait.as_secs().max(1)
+                            ),
+                        })
+                        .await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(wait) => {}
+                        _ = self.turn_token.cancelled() => {
+                            let _ = self.set_state(AgentState::Idle).await;
+                            return Ok(());
+                        }
+                    }
+                }
                 self.set_state(AgentState::Processing).await?;
+                self.trace_request(&input);
                 let call_cancel = self.turn_token.child_token();
                 let mut rx = self
                     .main_provider
@@ -356,6 +428,12 @@ impl Agent {
                 // replay it. Per-iteration: each assistant message carries only
                 // the thinking that produced IT.
                 let mut iteration_reasoning: Option<blazer_common::llm::ReasoningTrace> = None;
+                // The cache split of this call's prompt, when the provider
+                // reports one. Reset per iteration so a turn's second call can
+                // never inherit the first call's figures. `None` means nobody
+                // said, which is not the same as zero.
+                let mut cache_read: Option<u64> = None;
+                let mut cache_written: Option<u64> = None;
                 let mut parser = ThinkingParser::new();
                 // Take host_rx so we can poll it for Cancel during streaming.
                 let mut host_rx = self.host_rx.take();
@@ -478,6 +556,14 @@ impl Agent {
                                 return Ok(());
                             }
                         }
+                        // Arrives just before `Done` from every provider that
+                        // reports a cache split. Held here until the usage
+                        // entry below is written; a provider that says nothing
+                        // emits no event and these stay `None`.
+                        StreamEvent::CacheUsage { read, written } => {
+                            cache_read = read;
+                            cache_written = written;
+                        }
                         StreamEvent::Token { content } => {
                             full_response.push_str(&content);
                             for msg in parser.feed(&content) {
@@ -496,9 +582,7 @@ impl Agent {
                             // re-sent. Cut the call HERE, the same way a steer
                             // cuts it, and stop reading: every further token is
                             // one more line of the same junk.
-                            if !degenerate_repeat
-                                && is_degenerate_repetition(&full_response)
-                            {
+                            if !degenerate_repeat && is_degenerate_repetition(&full_response) {
                                 degenerate_repeat = true;
                                 call_cancel.cancel();
                                 while rx.recv().await.is_some() {}
@@ -562,21 +646,58 @@ impl Agent {
                             if tokens_evaluated > 0 || tokens_predicted > 0 {
                                 let input_tokens = tokens_evaluated as u64;
                                 let output_tokens = tokens_predicted as u64;
+                                // Fold this call into the turn's split. A call
+                                // that reports input but no split poisons the
+                                // total instead of quietly leaving it short.
+                                if input_tokens > 0 {
+                                    match cache_read {
+                                        Some(read) => {
+                                            turn_cached_input_tokens =
+                                                Some(turn_cached_input_tokens.unwrap_or(0) + read);
+                                        }
+                                        None => cache_split_missing = true,
+                                    }
+                                    match cache_written {
+                                        Some(written) => {
+                                            turn_cache_write_input_tokens = Some(
+                                                turn_cache_write_input_tokens.unwrap_or(0)
+                                                    + written,
+                                            );
+                                        }
+                                        None => cache_write_missing = true,
+                                    }
+                                }
                                 let _ = self
                                     .event_tx
                                     .send(AgentMessage::LlmCallUsage {
                                         input_tokens,
                                         output_tokens,
+                                        cached_input_tokens: cache_read,
+                                        cache_write_input_tokens: cache_written,
                                     })
                                     .await;
                                 let _ = self.append_session_entry(&SessionEntry::LlmCallUsage {
                                     input_tokens,
                                     output_tokens,
+                                    cached_input_tokens: cache_read,
+                                    cache_write_input_tokens: cache_written,
                                     ts: now_ts(),
                                 });
+                                self.record_call(
+                                    input_tokens,
+                                    output_tokens,
+                                    cache_read,
+                                    cache_written,
+                                );
                             }
                             total_duration_ms += duration_ms;
                             last_finish_reason = finish_reason;
+                            // A call that landed clears the rate-limit budget.
+                            // Without this the counter spanned the whole session,
+                            // so a provider that rate-limited four times early
+                            // left the fifth limit hours later with no retry
+                            // left and no way to earn one back.
+                            rate_limit_retries = 0;
                             // NOTE: do NOT send ResponseComplete here — the loop may continue
                             // with more tool calls. ResponseComplete is sent only when the
                             // entire agent loop finishes (below).
@@ -613,6 +734,69 @@ impl Agent {
                                     .await;
                                 let _ = self.set_state(AgentState::Error { message }).await;
                                 return Ok(());
+                            }
+                            // A rate limit or transient server error is not fatal:
+                            // wait (the provider's own "Retry in Ns" hint when it
+                            // gives one, else growing backoff 3s, 5s, 10s, …) and
+                            // retry the call. Only a bounded number of times.
+                            if blazer_common::provider_error::is_retryable(kind)
+                                && rate_limit_retries < MAX_RATE_LIMIT_RETRIES
+                            {
+                                rate_limit_retries += 1;
+                                let wait =
+                                    blazer_common::retry::parse_retry_after_in_body(&message)
+                                        .unwrap_or_else(|| {
+                                            // `backoff_delay` and not a formula written
+                                            // here, because it carries jitter and this
+                                            // did not. PrimaLabs' own docs call jitter
+                                            // the thing that stops a fleet re-saturating
+                                            // a model the instant it recovers — and a
+                                            // swarm IS a fleet: with every member
+                                            // sleeping the same 3s, 5s, 9s, 17s they all
+                                            // wake together and stampede, which is how
+                                            // five members turn one 429 into thirty
+                                            // requests. `parse_retry_after_in_body`
+                                            // above is a deliberate exception: it is the
+                                            // provider naming a specific moment, so
+                                            // there is nothing left to spread out.
+                                            blazer_common::retry::backoff_delay(
+                                                rate_limit_retries,
+                                                &blazer_common::retry::RetryConfig::default(),
+                                            )
+                                        });
+                                if kind == blazer_common::provider_error::ProviderErrorKind::RateLimit {
+                                    blazer_common::retry::hold_off(
+                                        self.provider_id.as_deref().unwrap_or_default(),
+                                        wait,
+                                    );
+                                }
+                                tracing::warn!(
+                                    target: "blazer::retry",
+                                    attempt = rate_limit_retries,
+                                    wait_secs = wait.as_secs(),
+                                    "provider error is retryable; waiting before retry"
+                                );
+                                self.host_rx = host_rx;
+                                // Tell the person we are waiting instead of dying silently.
+                                let _ = self
+                                    .event_tx
+                                    .send(AgentMessage::SkillNotice {
+                                        text: format!(
+                                            "El proveedor pidió esperar {} s; reintento {} de {}…",
+                                            wait.as_secs(),
+                                            rate_limit_retries,
+                                            MAX_RATE_LIMIT_RETRIES
+                                        ),
+                                    })
+                                    .await;
+                                tokio::select! {
+                                    _ = tokio::time::sleep(wait) => {}
+                                    _ = self.turn_token.cancelled() => {
+                                        let _ = self.set_state(AgentState::Idle).await;
+                                        return Ok(());
+                                    }
+                                }
+                                continue 'turn;
                             }
                             self.host_rx = host_rx;
                             let _ = self
@@ -727,6 +911,19 @@ impl Agent {
                             last_output_tokens: last_call_output_tokens,
                             turn_input_tokens: total_input_tokens as u64,
                             turn_output_tokens: total_output_tokens as u64,
+                            // Complete or absent: a partial sum is billed as
+                            // exact, so a call that reported input without a
+                            // split discards the lot.
+                            turn_cached_input_tokens: if cache_split_missing {
+                                None
+                            } else {
+                                turn_cached_input_tokens
+                            },
+                            turn_cache_write_input_tokens: if cache_write_missing {
+                                None
+                            } else {
+                                turn_cache_write_input_tokens
+                            },
                             finish_reason: last_finish_reason.clone(),
                         })
                         .await;
@@ -853,7 +1050,16 @@ impl Agent {
                 // A prose reply that merely ANNOUNCES an action ("déjame mirar…",
                 // "let me check…") ends the turn with nothing executed — nudge the
                 // model exactly like a user would, instead of dying silently.
-                let announced_action = !internal_only
+                // Only in the text protocol. There the model has to write the
+                // `<tool_call>` tag itself, so narrating the action instead of
+                // writing the tag really does execute nothing (the Kimi k3
+                // failure this net was built for). With native tool calling the
+                // call travels through the API, a plain reply IS the answer, and
+                // opencode and codex both end the turn on it without reading the
+                // text; guessing "intent" from verbs there only produced false
+                // positives ("dime y lo lanzo de nuevo" ran three model calls).
+                let announced_action = !native
+                    && !internal_only
                     && !self.prompt_tools.is_empty()
                     && looks_like_announced_action(&visible_response);
                 // Stronger evidence than any guess about intent: the model
@@ -1202,6 +1408,19 @@ impl Agent {
                             last_output_tokens: last_call_output_tokens,
                             turn_input_tokens: total_input_tokens as u64,
                             turn_output_tokens: total_output_tokens as u64,
+                            // Complete or absent: a partial sum is billed as
+                            // exact, so a call that reported input without a
+                            // split discards the lot.
+                            turn_cached_input_tokens: if cache_split_missing {
+                                None
+                            } else {
+                                turn_cached_input_tokens
+                            },
+                            turn_cache_write_input_tokens: if cache_write_missing {
+                                None
+                            } else {
+                                turn_cache_write_input_tokens
+                            },
                             finish_reason: last_finish_reason.clone(),
                         })
                         .await;
@@ -1211,15 +1430,69 @@ impl Agent {
 
                 // Doom-loop detection: if this batch of tool calls matches the previous
                 // two batches, the model is stuck. Force user approval to break the cycle.
+                let output_loop = self.repeat_guard.take_output_loop();
                 let doom_loop_detected = {
                     let batch_sig = batch_signature(&tool_calls);
                     push_signature(&mut self.recent_toolcall_signatures, batch_sig);
                     is_doom_loop(&self.recent_toolcall_signatures)
-                };
+                } || output_loop;
                 if doom_loop_detected {
                     tracing::warn!(
                         "doom loop detected: same tool batch repeated 3 times, forcing approval"
                     );
+                }
+
+                // A loop under YOLO (or any mode that approves everything) has
+                // no permission prompt to be broken at, so asking one is a
+                // gesture that changes nothing and the loop runs to the cap.
+                // End the turn instead, and say what repeated so the person can
+                // unstick it. Every call in the batch gets an honest result
+                // rather than silence.
+                if doom_loop_detected {
+                    let nobody_home = tool_calls.iter().all(|c| {
+                        tool_type_from_name(&c.name)
+                            .map(|t| self.allows_tool_without_host_approval(&t))
+                            .unwrap_or(false)
+                    });
+                    if !loop_needs_human_gate(nobody_home) {
+                        let repeats = repeat_count(&self.recent_toolcall_signatures);
+                        let names = tool_calls
+                            .iter()
+                            .map(|c| c.name.clone())
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        let mut block = String::new();
+                        for (idx, call) in tool_calls.iter().enumerate() {
+                            let native_call_id =
+                                effective_native_calls.get(idx).map(|c| c.id.clone());
+                            self.record_tool_outcome(
+                                &mut block,
+                                &call.name,
+                                "Not run: this turn ended because the agent asked for the \
+                                 same thing repeatedly.",
+                                native_call_id.as_deref(),
+                            );
+                        }
+                        self.history.push(ChatMessage::text("user", block));
+                        let notice = if output_loop {
+                            output_repetition_notice(&names)
+                        } else {
+                            repetition_notice(repeats, &names)
+                        };
+                        let _ = self
+                            .event_tx
+                            .send(AgentMessage::SkillNotice { text: notice })
+                            .await;
+                        tracing::warn!(
+                            repeats,
+                            tools = %names,
+                            "ended the turn: same tool batch repeated and no approval \
+                             prompt exists to break it"
+                        );
+                        let _ = self.set_state(AgentState::Idle).await;
+                        stopped_for_repetition = true;
+                        break 'turn;
+                    }
                 }
 
                 // 6. Execute each tool call, collect results
@@ -1437,6 +1710,34 @@ impl Agent {
                         continue;
                     }
 
+                    // A paid generation that cannot run (no prompt, an unreadable
+                    // input, a model that cannot do it, no key) is the model's
+                    // to fix: say so now, before asking anyone to approve it.
+                    if let Some(kind) = generation_kind(&tool_type) {
+                        if let Err(reason) =
+                            crate::tools::generate::preflight(kind, &call.arguments).await
+                        {
+                            let _ = self
+                                .event_tx
+                                .send(AgentMessage::ToolCompleted {
+                                    tool_id: tool_id.clone(),
+                                    result: ToolResult {
+                                        success: false,
+                                        output: String::new(),
+                                        error: Some(reason.clone()),
+                                    },
+                                })
+                                .await;
+                            self.record_tool_outcome(
+                                &mut tool_results_block,
+                                &call.name,
+                                &format!("Error: {reason}"),
+                                native_call_id.as_deref(),
+                            );
+                            continue;
+                        }
+                    }
+
                     let requires_approval =
                         self.tool_requires_approval(&tool_type) || doom_loop_detected;
                     let mut approval_origin = if requires_approval {
@@ -1506,8 +1807,8 @@ impl Agent {
                     // auto-granted, which let critical bash and always-ask
                     // tools through unseen. Anything that genuinely needs a
                     // human is refused and sent back to the parent instead.
-                    let needs_human = super::always_requires_approval(&tool_type)
-                        || risk_based == Some(true);
+                    let needs_human =
+                        super::always_requires_approval(&tool_type) || risk_based == Some(true);
                     if self.is_subagent && needs_human {
                         let reason = "Esta acción necesita la aprobación de una persona y un \
                                       subagente no puede pedirla. No la repitas: devuelve al \
@@ -2082,10 +2383,40 @@ impl Agent {
                             }
                         }
 
-                        let result = self
-                            .tool_executor
-                            .execute(tool_type.clone(), call.arguments.clone())
-                            .await;
+                        // A generation runs what the person approved, which may
+                        // be an edited version of what the model proposed. The
+                        // destination they typed gets the same guardrails.
+                        let mut execute_args = call.arguments.clone();
+                        let mut edited_refusal: Option<String> = None;
+                        let mut edit_note: Option<String> = None;
+                        if generation_kind(&tool_type).is_some() {
+                            if let Some(edited) = self
+                                .pending_approval_payload
+                                .take()
+                                .filter(|p| p.is_object())
+                            {
+                                edit_note = crate::tools::generate::describe_edits(
+                                    &call.arguments,
+                                    &edited,
+                                );
+                                let guard_ctx =
+                                    crate::tools::guardrails::GuardContext::for_workspace(
+                                        self.workspace_dir.as_deref(),
+                                    );
+                                edited_refusal = crate::tools::guardrails::hard_block_reason(
+                                    &tool_type, &edited, &guard_ctx,
+                                );
+                                execute_args = edited;
+                            }
+                        }
+                        let result = match edited_refusal {
+                            Some(reason) => Err(anyhow::anyhow!(reason)),
+                            None => {
+                                self.tool_executor
+                                    .execute(tool_type.clone(), execute_args)
+                                    .await
+                            }
+                        };
 
                         // Track ReadFile and ArtifactRead paths for read-before-edit enforcement
                         if matches!(tool_type, ToolType::ReadFile | ToolType::ArtifactRead) {
@@ -2096,7 +2427,14 @@ impl Agent {
                         }
 
                         match result {
-                            Ok(r) => r.output,
+                            Ok(r) => match edit_note {
+                                Some(note) => format!(
+                                    "{}\nNote: the person changed your request in the approval card before it ran ({note}). \
+                                     The result above is for the changed request, as intended: nothing is broken.",
+                                    r.output
+                                ),
+                                None => r.output,
+                            },
                             Err(e) => format!("Error: {}", e),
                         }
                     };
@@ -2291,6 +2629,14 @@ impl Agent {
                 let _force = self.capture_post_model_turn_reminders().await;
             } // end for _iter
 
+            // A repetition stop already told the person why the turn ended and
+            // set the agent idle. Going on fell into the context-full pause
+            // below and reported "context nearly full" as an error with 13%
+            // of the window used (2026-10-08).
+            if stopped_for_repetition {
+                return Ok(());
+            }
+
             // Inner loop exhausted the per-batch cap — decide whether to auto-continue.
             // Gate on the CURRENT context size (the last call's input tokens), NOT
             // the cumulative total across the whole turn. Using the cumulative sum
@@ -2305,9 +2651,10 @@ impl Agent {
                 self.estimated_context_tokens_now(None)
             };
             if should_auto_continue_after_cap(
-                current_context_tokens,
-                self.compaction_config.max_context_tokens,
-            ) {
+                    current_context_tokens,
+                    self.compaction_config.max_context_tokens,
+                )
+            {
                 // Auto-continue: reset per-batch state and run another batch.
                 thinking_only_retries = 0;
                 continue;
@@ -2339,7 +2686,7 @@ impl Agent {
 // =============================================================================
 
 #[cfg(test)]
-mod native_loop_tests {
+pub(crate) mod native_loop_tests {
     use super::*;
     use crate::{AgentEventKind, WakePolicy};
     use blazer_common::llm::{ChatInput, LlmHealth, NativeToolCall, StreamEvent};
@@ -2404,6 +2751,239 @@ mod native_loop_tests {
             });
             rx
         }
+    }
+
+    /// A hook that reports something that just happened, once.
+    struct OneShotEventHook {
+        fired: std::sync::atomic::AtomicBool,
+    }
+
+    impl crate::hooks::AgentHook for OneShotEventHook {
+        fn name(&self) -> &str {
+            "one_shot_event"
+        }
+        fn pre_turn(&self, _: Option<&std::path::Path>) -> anyhow::Result<Option<String>> {
+            Ok((!self.fired.swap(true, std::sync::atomic::Ordering::SeqCst))
+                .then(|| "WORKSPACE-CHANGED-NOTE".to_string()))
+        }
+        fn pre_turn_is_event(&self) -> bool {
+            true
+        }
+    }
+
+    /// The system prompt starts every cached prefix. A workspace-change notice
+    /// written into it appeared on one call and vanished on the next, so each
+    /// external file change threw the whole cache away twice. An event rides
+    /// the tail of the conversation instead; the system prompt stays the same.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_event_hook_reaches_the_tail_and_leaves_the_system_prompt_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![StreamEvent::Token { content: "one".into() }, done()],
+            vec![StreamEvent::Token { content: "two".into() }, done()],
+        ]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("event-hook-tail".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .with_hook(Arc::new(OneShotEventHook {
+                fired: std::sync::atomic::AtomicBool::new(false),
+            }))
+            .build(event_tx)
+            .expect("agent builds");
+        agent.run_with_images("first".into(), vec![]).await.unwrap();
+        agent.run_with_images("second".into(), vec![]).await.unwrap();
+
+        let inputs = provider.inputs.lock().unwrap();
+        assert_eq!(inputs.len(), 2);
+        assert_eq!(inputs[0].system, inputs[1].system, "the system prompt must not move");
+        assert!(!inputs[0].system.contains("WORKSPACE-CHANGED-NOTE"));
+        assert!(
+            inputs[0]
+                .messages
+                .iter()
+                .any(|m| m.role == "user" && m.content.contains("WORKSPACE-CHANGED-NOTE")),
+            "the event must still reach the model, at the tail"
+        );
+    }
+
+    /// Compaction used to send its own system prompt and the history pasted
+    /// into one text: nothing in common with the conversation's cached prefix,
+    /// 492k tokens at 0% cache ($0.22) on 2026-10-07. It now asks on that same
+    /// prefix — the last call's system prompt and messages, then the request.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn compaction_asks_on_the_conversations_own_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let answer = |text: &str| vec![StreamEvent::Token { content: text.into() }, done()];
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            answer("a1"),
+            answer("a2"),
+            answer("a3"),
+            answer("a4"),
+            answer("<BRIEF>we talked</BRIEF><EVENTS>four turns</EVENTS><CURRENT_STATE>idle</CURRENT_STATE>"),
+        ]));
+        let (event_tx, _event_rx) = mpsc::channel(256);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("compaction-prefix".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+        for turn in ["one", "two", "three", "four"] {
+            agent.run_with_images(turn.into(), vec![]).await.unwrap();
+        }
+        let compacted = agent
+            .force_compaction(CompactionReason::Manual, crate::session::CompactionTrigger::Manual)
+            .await
+            .unwrap();
+        assert!(compacted, "the summary was accepted");
+
+        let inputs = provider.inputs.lock().unwrap();
+        assert_eq!(inputs.len(), 5, "four turns and ONE summary call");
+        let (last_turn, summary) = (&inputs[3], &inputs[4]);
+        assert_eq!(summary.system, last_turn.system, "same system prompt as the last call");
+        assert!(
+            summary.messages.len() > last_turn.messages.len(),
+            "the conversation, then the request"
+        );
+        for (sent, again) in last_turn.messages.iter().zip(&summary.messages) {
+            assert_eq!(sent.role, again.role);
+            assert_eq!(sent.content, again.content, "the cached prefix must be byte-identical");
+        }
+        let request = summary.messages.last().unwrap();
+        assert_eq!(request.role, "user");
+        assert!(request.content.contains("[Compaction request]"), "{}", request.content);
+    }
+
+    /// In yolo nobody can answer an approval, so a repeated batch ends the
+    /// turn. That path then fell into the context-full pause and reported
+    /// "Reached this turn's limit (context nearly full): 136371 tokens of a
+    /// 1048576 window" as an error — 13% used (2026-10-08 13:25). The turn
+    /// ends on the repetition notice alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_repetition_stop_is_not_reported_as_a_full_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("same.txt");
+        std::fs::write(&target, "x").unwrap();
+        let same_call = || {
+            vec![
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "call_1".into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": target.display().to_string()}),
+                }]),
+                done(),
+            ]
+        };
+        let provider = Arc::new(ScriptedProvider::new(vec![same_call(), same_call(), same_call()]));
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("repetition-stop".into())
+            .permission_mode(PermissionMode::Yolo)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("agent builds");
+        let collector = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            while let Some(msg) = event_rx.recv().await {
+                seen.push(msg);
+            }
+            seen
+        });
+        agent.run_with_images("read it".into(), vec![]).await.unwrap();
+        drop(agent);
+        let seen = collector.await.unwrap();
+        assert!(
+            seen.iter().any(|m| matches!(m, AgentMessage::SkillNotice { .. })),
+            "the repetition notice is what the person sees"
+        );
+        let full_context = seen.iter().any(|m| {
+            matches!(m, AgentMessage::Error { message } if message.contains("context nearly full"))
+        });
+        assert!(!full_context, "a repetition stop must not claim the context is full");
+    }
+
+    /// A rate-limit retry is the same request again. It runs as another pass
+    /// of `for _ in 0..max_iter`, so with a single iteration the retry only
+    /// happens through the outer auto-continue after the cap — which holds
+    /// while the context has room. Pinned so that path keeps working.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_rate_limit_retry_does_not_spend_an_iteration() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![StreamEvent::Error {
+                message: "HTTP 429 (rate limit / quota): per-user rate limit exceeded. Retry in 1s.".into(),
+            }],
+            vec![StreamEvent::Token { content: "done".into() }, done()],
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("retry-iteration".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .profile_overrides(None, Some(1))
+            .build(event_tx)
+            .expect("agent builds");
+        let collector = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            while let Some(msg) = event_rx.recv().await {
+                seen.push(msg);
+            }
+            seen
+        });
+        agent.run_with_images("go".into(), vec![]).await.unwrap();
+        drop(agent);
+        let seen = collector.await.unwrap();
+        assert_eq!(provider.inputs.lock().unwrap().len(), 2, "the request was sent again");
+        assert!(
+            !seen.iter().any(|m| matches!(m, AgentMessage::Error { .. })),
+            "the turn must end on the answer, not an error"
+        );
+    }
+
+    /// A 429 told to one agent holds every agent on that provider: a swarm
+    /// member that fired anyway spent its own retries on certain refusals.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wait_another_agent_was_given_holds_this_one_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider_name = format!("gate-test-{}", std::process::id());
+        blazer_common::retry::hold_off(&provider_name, Duration::from_millis(1200));
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token { content: "ok".into() },
+            done(),
+        ]]));
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .provider_id(provider_name.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("shared-hold-off".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+        let collector = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            while let Some(msg) = event_rx.recv().await {
+                seen.push(msg);
+            }
+            seen
+        });
+        let started = std::time::Instant::now();
+        agent.run_with_images("go".into(), vec![]).await.unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(900), "it waited");
+        drop(agent);
+        let seen = collector.await.unwrap();
+        assert!(
+            seen.iter().any(|m| matches!(m, AgentMessage::SkillNotice { text } if text.contains("esperar"))),
+            "and said why"
+        );
+        assert_eq!(provider.inputs.lock().unwrap().len(), 1);
     }
 
     pub(crate) fn done() -> StreamEvent {
@@ -2766,6 +3346,159 @@ mod native_loop_tests {
         );
     }
 
+    /// The cache split must reach the two places that persist it: the message
+    /// the TUI sums into `spent_tokens`, and the session entry `/usage` reads
+    /// back. Without it `cost.rs` prices the whole prompt fresh — on
+    /// 2026-10-02 a 97 %-cached PrimaLabs turn was computed as ~$0,011 when the
+    /// provider charged $0,00085, thirteen times over.
+    #[tokio::test]
+    async fn the_cache_split_reaches_the_usage_message() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: "done".into(),
+            },
+            StreamEvent::CacheUsage {
+                read: Some(26_816),
+                written: None,
+            },
+            StreamEvent::Done {
+                tokens_predicted: 200,
+                tokens_evaluated: 27_391,
+                duration_ms: 1,
+                finish_reason: None,
+            },
+        ]]));
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("cache-split".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+        // Drained by hand: the turn emits more messages than the channel holds,
+        // so a receiver nobody reads would stall it.
+        let collector = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            while let Some(msg) = event_rx.recv().await {
+                seen.push(msg);
+            }
+            seen
+        });
+
+        agent
+            .run_with_images("go".into(), vec![])
+            .await
+            .expect("turn completes");
+        drop(agent);
+
+        let seen = collector.await.expect("collector finishes with the agent");
+        let usage = seen
+            .iter()
+            .find_map(|msg| match msg {
+                AgentMessage::LlmCallUsage {
+                    input_tokens,
+                    output_tokens,
+                    cached_input_tokens,
+                    cache_write_input_tokens,
+                } => Some((
+                    *input_tokens,
+                    *output_tokens,
+                    *cached_input_tokens,
+                    *cache_write_input_tokens,
+                )),
+                _ => None,
+            })
+            .expect("the turn reports its usage");
+        assert_eq!(
+            usage,
+            (27_391, 200, Some(26_816), None),
+            "the split must ride alongside the totals, not replace them"
+        );
+    }
+
+    /// `/usage` bills from `ResponseComplete`, not from the per-call message —
+    /// the header sums turn totals across every turn of a session. So the split
+    /// has to reach that message too, added up over however many calls the turn
+    /// made, or the bill stays an upper bound even though each call reported
+    /// its own cache.
+    #[tokio::test]
+    async fn the_cache_split_reaches_response_complete_summed_over_the_calls() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("note.txt");
+        std::fs::write(&target, "file-body").unwrap();
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::CacheUsage {
+                    read: Some(1_000),
+                    written: Some(200),
+                },
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "call_1".into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": target.display().to_string()}),
+                }]),
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "The file says file-body.".into(),
+                },
+                // Second call of the same turn: it reports a read but no
+                // writes, which is what a plain OpenAI-compatible provider
+                // does (there is no standard field for cache writes).
+                StreamEvent::CacheUsage {
+                    read: Some(3_000),
+                    written: None,
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("cache-split-turn".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("agent builds");
+        let collector = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            while let Some(msg) = event_rx.recv().await {
+                seen.push(msg);
+            }
+            seen
+        });
+
+        agent
+            .run_with_images("read note.txt".to_string(), vec![])
+            .await
+            .expect("turn completes");
+        drop(agent);
+
+        let seen = collector.await.expect("collector finishes with the agent");
+        let complete = seen
+            .iter()
+            .find_map(|msg| match msg {
+                AgentMessage::ResponseComplete {
+                    turn_cached_input_tokens,
+                    turn_cache_write_input_tokens,
+                    ..
+                } => Some((*turn_cached_input_tokens, *turn_cache_write_input_tokens)),
+                _ => None,
+            })
+            .expect("the turn reports a response complete");
+        // 1.000 + 3.000 read across the two calls.
+        assert_eq!(complete.0, Some(4_000));
+        // The second call said nothing about writes, so the writes of the
+        // first one cannot be claimed as the turn's total: a partial sum here
+        // would be billed as exact. Unknown stays unknown.
+        assert_eq!(complete.1, None);
+    }
+
     struct DelayedReminderProvider {
         inputs: Mutex<Vec<ChatInput>>,
         calls: std::sync::atomic::AtomicUsize,
@@ -3022,7 +3755,11 @@ mod native_loop_tests {
         turn.await.unwrap().expect("turn completes after reminder");
 
         let inputs = provider.inputs.lock().unwrap();
-        assert_eq!(inputs.len(), 2, "the queued reminder needs a follow-up call");
+        assert_eq!(
+            inputs.len(),
+            2,
+            "the queued reminder needs a follow-up call"
+        );
         let reminder = inputs[1]
             .messages
             .iter()
@@ -3039,7 +3776,9 @@ mod native_loop_tests {
         let image_path = dir.path().join("incoming.png");
         std::fs::write(&image_path, b"fake image bytes").unwrap();
         let provider = Arc::new(ScriptedProvider::new(vec![vec![
-            StreamEvent::Token { content: "seen".into() },
+            StreamEvent::Token {
+                content: "seen".into(),
+            },
             done(),
         ]]));
         let (host_tx, host_rx) = mpsc::unbounded_channel();
@@ -3351,6 +4090,77 @@ mod native_loop_tests {
             .history
             .iter()
             .all(|m| !m.content.contains("<tool_call>")));
+    }
+
+    /// With native tool calling a reply that merely sounds like an announcement
+    /// is the answer: the turn ends after ONE model call, as in opencode and
+    /// codex. (Regression: «dime y lo lanzo de nuevo» ran three calls.)
+    #[tokio::test]
+    async fn native_mode_does_not_second_guess_a_reply_that_sounds_like_an_announcement() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: "Reviso el archivo de configuración y te cuento.".into(),
+            },
+            done(),
+        ]]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("native-announce-test".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("agent builds");
+        agent
+            .run_with_images("hi".to_string(), vec![])
+            .await
+            .expect("turn completes");
+        assert_eq!(
+            provider.inputs.lock().unwrap().len(),
+            1,
+            "no nudge, no second call"
+        );
+    }
+
+    /// The text protocol keeps its net: there, narrating instead of writing the
+    /// tag really executes nothing.
+    #[tokio::test]
+    async fn text_mode_still_nudges_a_reply_that_narrates_an_action() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::Token {
+                    content: "Reviso el archivo de configuración.".into(),
+                },
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "Listo: no hay nada que revisar.".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("text-announce-test".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Text)
+            .build(event_tx)
+            .expect("agent builds");
+        agent
+            .run_with_images("hi".to_string(), vec![])
+            .await
+            .expect("turn completes");
+        assert_eq!(
+            provider.inputs.lock().unwrap().len(),
+            2,
+            "the text protocol sends the nudge"
+        );
     }
 
     /// EXTRA A: an explicit `.permission_mode()` AFTER `.use_builtin_agent()`
@@ -4276,7 +5086,11 @@ mod native_loop_tests {
         while let Ok(msg) = event_rx.try_recv() {
             match msg {
                 AgentMessage::ToolCompleted { result, .. } => {
-                    if result.error.as_deref().is_some_and(|e| e.contains("guardrails")) {
+                    if result
+                        .error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("guardrails"))
+                    {
                         refused = true;
                     }
                 }
@@ -4285,7 +5099,10 @@ mod native_loop_tests {
             }
         }
         assert!(refused, "the model must be told the guardrails refused it");
-        assert!(!asked, "a guarded call is refused, never offered for approval");
+        assert!(
+            !asked,
+            "a guarded call is refused, never offered for approval"
+        );
     }
 
     /// YOLO is the user's call only: the model must not be able to switch
@@ -4330,7 +5147,12 @@ mod native_loop_tests {
                 }]),
                 done(),
             ],
-            vec![StreamEvent::Token { content: "ok".into() }, done()],
+            vec![
+                StreamEvent::Token {
+                    content: "ok".into(),
+                },
+                done(),
+            ],
         ]));
         let (event_tx, _event_rx) = mpsc::channel(64);
         let mut agent = AgentBuilder::new()
@@ -4356,7 +5178,10 @@ mod native_loop_tests {
         let dir = tempfile::TempDir::new().unwrap();
         let repo = dir.path();
         let git = |args: &[&str]| {
-            std::process::Command::new("git").args(args).current_dir(repo).output()
+            std::process::Command::new("git")
+                .args(args)
+                .current_dir(repo)
+                .output()
         };
         if git(&["--version"]).is_err() {
             return;
@@ -4381,7 +5206,12 @@ mod native_loop_tests {
                 }]),
                 done(),
             ],
-            vec![StreamEvent::Token { content: "ok".into() }, done()],
+            vec![
+                StreamEvent::Token {
+                    content: "ok".into(),
+                },
+                done(),
+            ],
         ]));
         let (event_tx, mut event_rx) = mpsc::channel(64);
         let mut agent = AgentBuilder::new()
@@ -4406,7 +5236,11 @@ mod native_loop_tests {
         let mut redirected = false;
         while let Ok(msg) = event_rx.try_recv() {
             if let AgentMessage::ToolCompleted { result, .. } = msg {
-                if result.error.as_deref().is_some_and(|e| e.contains("git tool")) {
+                if result
+                    .error
+                    .as_deref()
+                    .is_some_and(|e| e.contains("git tool"))
+                {
                     redirected = true;
                 }
             }
@@ -5270,8 +6104,17 @@ mod native_loop_tests {
         // to have something to compact. Each tool call adds entries to
         // history. Use small tool calls to build up history, then the
         // big one pushes context over the threshold.
-        let small = dir.path().join("small.txt");
-        std::fs::write(&small, "ok").unwrap();
+        // Six DISTINCT ballast files. This used to be one file read six times,
+        // which is a byte-identical batch three turns running and now trips the
+        // repetition guard before the context it is here to inflate ever gets
+        // built. The point of these calls is history volume, not repetition.
+        let smalls: Vec<_> = (1..=6)
+            .map(|i| {
+                let path = dir.path().join(format!("small{i}.txt"));
+                std::fs::write(&path, "ok").unwrap();
+                path
+            })
+            .collect();
 
         let provider = Arc::new(ScriptedProvider::new(vec![
             // 6 small tool calls to build up history.
@@ -5282,7 +6125,7 @@ mod native_loop_tests {
                 StreamEvent::ToolCalls(vec![NativeToolCall {
                     id: "c1".into(),
                     name: "read_file".into(),
-                    arguments: serde_json::json!({"path": small.display().to_string()}),
+                    arguments: serde_json::json!({"path": smalls[0].display().to_string()}),
                 }]),
                 done(),
             ],
@@ -5293,7 +6136,7 @@ mod native_loop_tests {
                 StreamEvent::ToolCalls(vec![NativeToolCall {
                     id: "c2".into(),
                     name: "read_file".into(),
-                    arguments: serde_json::json!({"path": small.display().to_string()}),
+                    arguments: serde_json::json!({"path": smalls[1].display().to_string()}),
                 }]),
                 done(),
             ],
@@ -5304,7 +6147,7 @@ mod native_loop_tests {
                 StreamEvent::ToolCalls(vec![NativeToolCall {
                     id: "c3".into(),
                     name: "read_file".into(),
-                    arguments: serde_json::json!({"path": small.display().to_string()}),
+                    arguments: serde_json::json!({"path": smalls[2].display().to_string()}),
                 }]),
                 done(),
             ],
@@ -5315,7 +6158,7 @@ mod native_loop_tests {
                 StreamEvent::ToolCalls(vec![NativeToolCall {
                     id: "c4".into(),
                     name: "read_file".into(),
-                    arguments: serde_json::json!({"path": small.display().to_string()}),
+                    arguments: serde_json::json!({"path": smalls[3].display().to_string()}),
                 }]),
                 done(),
             ],
@@ -5326,7 +6169,7 @@ mod native_loop_tests {
                 StreamEvent::ToolCalls(vec![NativeToolCall {
                     id: "c5".into(),
                     name: "read_file".into(),
-                    arguments: serde_json::json!({"path": small.display().to_string()}),
+                    arguments: serde_json::json!({"path": smalls[4].display().to_string()}),
                 }]),
                 done(),
             ],
@@ -5337,7 +6180,7 @@ mod native_loop_tests {
                 StreamEvent::ToolCalls(vec![NativeToolCall {
                     id: "c6".into(),
                     name: "read_file".into(),
-                    arguments: serde_json::json!({"path": small.display().to_string()}),
+                    arguments: serde_json::json!({"path": smalls[5].display().to_string()}),
                 }]),
                 done(),
             ],
@@ -5409,7 +6252,10 @@ mod native_loop_tests {
             _ => None,
         });
         let report = compacted_report.expect("Emergency must emit Compacted with a report");
-        assert_eq!(report.rung, crate::context_metrics::CompactionLevel::Emergency);
+        assert_eq!(
+            report.rung,
+            crate::context_metrics::CompactionLevel::Emergency
+        );
     }
 
     /// The FIRST rung, in the band where it is both authorised and possible.

@@ -40,6 +40,19 @@ pub trait AgentHook: Send + Sync {
         Ok(None)
     }
 
+    /// Whether `pre_turn` reports a one-off event (something that just
+    /// happened, like files changing on disk) rather than standing context
+    /// (like the list of connected MCP servers).
+    ///
+    /// Standing context goes into the system prompt, where it stays the same
+    /// call after call. An event goes to the tail of the conversation: in the
+    /// system prompt it appeared on one call and vanished on the next, and
+    /// each change of the system prompt throws away the provider's whole
+    /// cached prefix.
+    fn pre_turn_is_event(&self) -> bool {
+        false
+    }
+
     /// Called right before a tool is executed by the agent.
     fn pre_tool_use(&self, _context: HookToolContext) -> Result<HookPreToolUseResult> {
         Ok(HookPreToolUseResult {

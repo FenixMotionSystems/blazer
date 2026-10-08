@@ -2,29 +2,60 @@ pub mod types;
 pub use types::*;
 mod doom_loop;
 mod goal;
-mod repeat_guard;
+
+/// Strip `<think>`/`<thinking>` blocks, which local models put before the
+/// structured summary.
+fn strip_reasoning_tags(text: &str) -> String {
+    let mut s = text.to_string();
+    for tag in &["<think>", "<thinking>"] {
+        let close = tag.replacen('<', "</", 1);
+        while let (Some(open_pos), Some(close_pos)) = (s.find(tag), s.find(close.as_str())) {
+            if open_pos < close_pos {
+                s.drain(open_pos..close_pos + close.len());
+            } else {
+                break;
+            }
+        }
+    }
+    s.trim().to_string()
+}
+
+/// The part of the separate-request compaction prompt that is not the
+/// conversation itself: the JSONL path and the TODO snapshot. On the
+/// conversation's own prefix the model already has the conversation.
+fn compaction_prompt_tail(prompt: &str) -> String {
+    let path = prompt.lines().next().unwrap_or_default();
+    match prompt.rfind("\n\nActive TODO snapshot:\n") {
+        Some(at) => format!("{path}{}", &prompt[at..]),
+        None => path.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod goal_judge_test_support;
+mod repeat_guard;
 use doom_loop::{
-    assistant_message_kind, batch_signature, is_doom_loop, is_turn_paused_notice, push_signature,
-    runner_backed, should_auto_continue_after_cap, should_continue_after_truncation,
+    assistant_message_kind, batch_signature, is_doom_loop, is_turn_paused_notice,
+    loop_needs_human_gate, push_signature, repeat_count, repetition_notice, output_repetition_notice, runner_backed,
+    should_auto_continue_after_cap, should_continue_after_truncation,
     truncation_note_for_tool_results, turn_paused_notice, TRUNCATED_OUTPUT_CONTINUE_NOTE,
 };
 use repeat_guard::{is_degenerate_repetition, DEGENERATE_REPEAT_LINES};
 mod thinking_parser;
-use thinking_parser::ThinkingParser;
 pub use thinking_parser::visible_answer_text;
+use thinking_parser::ThinkingParser;
+mod helpers;
 #[cfg(test)]
 mod prompt_inventory;
-mod helpers;
-pub use helpers::{extract_tool_result_images, strip_thinking_blocks};
 use helpers::{
     canonical_text_response, elapsed_ms_u64, filter_native_calls, fold_subagent_result,
     is_model_internal_only_response, looks_like_announced_action, looks_like_malformed_tool_call,
     mcp_arguments_without_transport_fields, parse_json_string_value, render_tool_call_block,
     split_mcp_tool_reference, string_field, strip_model_internal_blocks, tool_name_field,
 };
+pub use helpers::{extract_tool_result_images, strip_thinking_blocks};
 mod builder;
+mod ledger_hook;
 mod run_loop;
 mod skill_reflection;
 pub use builder::{AgentBuilder, PlansScope};
@@ -129,6 +160,12 @@ pub struct Agent {
     history: Vec<ChatMessage>,
     system_prompt: String, // per-app, set at construction
     tool_runtime_hint: Option<String>,
+    /// The date the system prompt states: the day the session started, so it
+    /// never changes under a cached prefix. See `session_prompt_date`.
+    prompt_date: String,
+    /// The system prompt of the last model call, exactly as sent. Compaction
+    /// reuses it so its request shares that call's cached prefix.
+    last_call_system: Option<String>,
     prompt_tools: Vec<ToolType>,
     /// Tool-calling mode for this agent: text protocol (default) or the
     /// provider's native function-calling API (resolved per provider+model).
@@ -246,6 +283,8 @@ pub struct Agent {
     // Model/provider metadata for JSONL persistence
     model_name: Option<String>,
     provider_id: Option<String>,
+    /// What the loop remembers between calls to explain a lost cache.
+    cache_trace: ledger_hook::CacheTrace,
     native_vision_supported: Option<bool>,
 
     // Native tool-calling wire state for the in-flight turn (Native mode only):
@@ -1338,10 +1377,11 @@ impl Agent {
     }
 
     fn combined_system_prompt(&self) -> String {
-        let tool_block = crate::tools::build_tool_definitions_for_mode(
+        let tool_block = crate::tools::build_tool_definitions_for_mode_on(
             self.tool_runtime_hint.as_deref(),
             &self.prompt_tools,
             self.tool_mode,
+            &self.prompt_date,
         );
         let mcp_block = self
             .mcp_summary_hint
@@ -1898,6 +1938,11 @@ impl Agent {
         if resolved_images.is_empty() {
             self.history.push(ChatMessage::text("user", &model_input));
         } else {
+            // The model sees the pixels and the `[Image 1]` marker, but not the
+            // file — so it could not hand the picture to a tool that wants a path
+            // (generate_image's `image`/`references`). Said once, to the model
+            // only; the transcript keeps `display` untouched.
+            let model_input = format!("{model_input}{}", attachment_paths_note(&resolved_images));
             self.history.push(ChatMessage::with_images(
                 "user",
                 &model_input,
@@ -2436,11 +2481,10 @@ impl Agent {
         let thresholds = crate::context_metrics::CompactionThresholds::default();
         // The agent's real summariser budget, not the 8k ceiling: assuming the
         // ceiling on a 32k window would skip compactions that do fit.
-        let mut ladder = crate::context_metrics::CompactionLadder::new(
-            crate::compaction::compaction_budget(Some(
-                self.compaction_config.max_output_tokens as u32,
-            )) as usize,
-        );
+        let mut ladder =
+            crate::context_metrics::CompactionLadder::new(crate::compaction::compaction_budget(
+                Some(self.compaction_config.max_output_tokens as u32),
+            ) as usize);
         // One id ties every rung of a single climb together so two climbs in a
         // busy swarm can be told apart. Reported 2026-09-16: an emergency
         // compaction cut ~427 messages and nothing on disk said whether the
@@ -2470,7 +2514,8 @@ impl Agent {
             let messages_before = self.history.len();
             let produced_summary = match level {
                 crate::context_metrics::CompactionLevel::Auto => {
-                    self.force_compaction(CompactionReason::Auto, trigger).await?
+                    self.force_compaction(CompactionReason::Auto, trigger)
+                        .await?
                 }
                 // The prune rungs drop material; neither writes a summary, and
                 // saying otherwise here would hide exactly what was lost.
@@ -2504,9 +2549,10 @@ impl Agent {
                 }
                 crate::context_metrics::CompactionLevel::Emergency => {
                     let _ = self.event_tx.send(AgentMessage::Compacting).await;
-                    let discarded = self.history.len().saturating_sub(
-                        thresholds.emergency_keep_messages.min(self.history.len()),
-                    );
+                    let discarded = self
+                        .history
+                        .len()
+                        .saturating_sub(thresholds.emergency_keep_messages.min(self.history.len()));
                     self.history =
                         crate::compaction::emergency_compact_history(&self.history, &thresholds);
                     self.real_input_token_baseline = None;
@@ -2514,7 +2560,10 @@ impl Agent {
                     let dropped = format!(
                         "{} mensajes descartados, quedan los {} más recientes",
                         discarded,
-                        self.history.len().saturating_sub(1).min(thresholds.emergency_keep_messages)
+                        self.history
+                            .len()
+                            .saturating_sub(1)
+                            .min(thresholds.emergency_keep_messages)
                     );
                     self.persist_compaction_rung(
                         level,
@@ -2646,6 +2695,130 @@ impl Agent {
     /// compaction — see `compaction_should_continue_turn`. `trigger` is the
     /// richer, persisted three-way reason (threshold/overflow/manual) that
     /// `reason` (Auto/Manual) collapses Threshold and Overflow into.
+    /// The summary request on the conversation's own cached prefix: the last
+    /// call's exact system prompt, the same tools
+    /// and the same messages, then the summary instructions as a final user
+    /// message. Codex compacts the same way, for the same reason.
+    fn compaction_request_on_prefix(&self, prompt: &str, max_tokens: Option<u32>) -> ChatInput {
+        let native = matches!(self.tool_mode, blazer_common::llm::ToolMode::Native);
+        // Outside a turn (a `/compact` agent never ran one) there is no native
+        // tail, and `native_wire_messages` would count the whole history as
+        // the in-flight turn and send none of it.
+        let mut messages = if native && !self.native_turn_tail.is_empty() {
+            self.native_wire_messages()
+        } else {
+            self.windowed_history()
+        };
+        messages.push(ChatMessage::text(
+            "user",
+            format!(
+                "[Compaction request] This conversation is about to be replaced by a summary. \
+                 Do not call any tool and do not continue the task: write the summary now, \
+                 following these instructions exactly.\n\n{COMPACTION_PROMPT}\n\n{prompt_tail}",
+                prompt_tail = compaction_prompt_tail(prompt),
+            ),
+        ));
+        ChatInput {
+            system: self
+                .last_call_system
+                .clone()
+                .unwrap_or_else(|| self.combined_system_prompt()),
+            messages,
+            temperature: self.generation.temperature,
+            top_p: self.generation.top_p,
+            top_k: self.generation.top_k,
+            presence_penalty: self.generation.presence_penalty,
+            min_p: self.generation.min_p,
+            chat_template_kwargs: self
+                .generation
+                .enable_thinking
+                .map(|t| serde_json::json!({"enable_thinking": t})),
+            reasoning_effort: self.generation.reasoning_effort.clone(),
+            tools: native.then(|| {
+                self.prompt_tools
+                    .iter()
+                    .map(blazer_common::llm::NativeToolDef::from_tool_type)
+                    .collect()
+            }),
+            // Left as the turn sends it. `"none"` made PrimaLabs (vLLM) drop
+            // the tool schemas from the rendered prompt, and they sit at its
+            // head: 6k tokens instead of 16k, 0% cached (2026-10-08). The
+            // request says not to call tools; a call anyway falls back.
+            tool_choice: None,
+            max_tokens,
+            extra_body: None,
+            session_id: Some(self.session.session_id().to_string()),
+        }
+    }
+
+    /// Run one compaction summary call and record it like any other call:
+    /// in the cache diagnosis and in the spending ledger, which never saw
+    /// compaction before (two of them, $0.30, were missing on 2026-10-08).
+    /// `None` when the call failed or answered with a tool call instead of a
+    /// summary.
+    async fn run_compaction_call(
+        &mut self,
+        request: ChatInput,
+        reason: CompactionReason,
+        trigger: crate::session::CompactionTrigger,
+    ) -> Option<String> {
+        self.trace_request(&request);
+        let mut rx = self
+            .main_provider
+            .stream_completion(request, CancellationToken::new());
+        let mut text = String::new();
+        let mut cache_read = None;
+        let mut cache_written = None;
+        let mut called_a_tool = false;
+        while let Some(event) = rx.recv().await {
+            match event {
+                StreamEvent::Token { content } => text.push_str(&content),
+                StreamEvent::CacheUsage { read, written } => {
+                    cache_read = read;
+                    cache_written = written;
+                }
+                StreamEvent::Done {
+                    tokens_predicted,
+                    tokens_evaluated,
+                    ..
+                } => {
+                    self.record_call(
+                        tokens_evaluated as u64,
+                        tokens_predicted as u64,
+                        cache_read,
+                        cache_written,
+                    );
+                    break;
+                }
+                StreamEvent::Error { message } => {
+                    tracing::warn!(
+                        target: "blazer::compaction",
+                        ?reason,
+                        ?trigger,
+                        error = %message,
+                        "automatic compaction summary call failed"
+                    );
+                    return None;
+                }
+                StreamEvent::ToolCalls(_) => called_a_tool = true,
+                // One-shot call: the summary is the product, and there is no
+                // next turn to replay reasoning into. Nor a surface waiting on
+                // the subscription windows.
+                StreamEvent::Reasoning(_) | StreamEvent::Usage(_) => {}
+            }
+        }
+        if called_a_tool {
+            tracing::warn!(
+                target: "blazer::compaction",
+                ?reason,
+                ?trigger,
+                "the compaction call answered with a tool call instead of a summary"
+            );
+            return None;
+        }
+        Some(text)
+    }
+
     async fn force_compaction(
         &mut self,
         reason: CompactionReason,
@@ -2720,41 +2893,51 @@ impl Agent {
             )
         };
 
-        let mut rx = self.main_provider.stream_completion(
-            ChatInput {
-                system: COMPACTION_PROMPT.to_string(),
-                messages: vec![ChatMessage::text("user", prompt)],
-                max_tokens: Some(crate::compaction::compaction_budget(Some(
-                    self.compaction_config.max_output_tokens as u32,
-                ))),
-                ..Default::default()
-            },
-            CancellationToken::new(),
-        );
-        let mut summary_xml = String::new();
-
-        while let Some(event) = rx.recv().await {
-            match event {
-                StreamEvent::Token { content } => summary_xml.push_str(&content),
-                StreamEvent::Done { .. } => break,
-                StreamEvent::Error { message } => {
-                    tracing::warn!(
-                        target: "blazer::compaction",
-                        ?reason,
-                        ?trigger,
-                        error = %message,
-                        "automatic compaction summary call failed"
-                    );
-                    return Ok(false);
-                }
-                // Text protocol here — compaction never requests native tool calls.
-                StreamEvent::ToolCalls(_) => {}
-                // One-shot call: the summary is the product, and there is no
-                // next turn to replay reasoning into. Nor a surface waiting on
-                // the subscription windows.
-                StreamEvent::Reasoning(_) | StreamEvent::Usage(_) => {}
-            }
+        let max_tokens = Some(crate::compaction::compaction_budget(Some(
+            self.compaction_config.max_output_tokens as u32,
+        )));
+        // First on the conversation's own prefix: same system prompt, tools and
+        // messages as the last call, with the summary request appended, so the
+        // provider serves nearly all of it from cache. Built as a separate
+        // request (its own system prompt, the history re-rendered as one text)
+        // it shared nothing: 492k tokens at 0% cache, $0.22, on 2026-10-07.
+        // Not when the provider has just said the conversation does not fit:
+        // sending all of it again would only overflow again.
+        let mut summary_xml = None;
+        if !matches!(trigger, crate::session::CompactionTrigger::Overflow) {
+            let request = self.compaction_request_on_prefix(&prompt, max_tokens);
+            summary_xml = self
+                .run_compaction_call(request, reason.clone(), trigger)
+                .await
+                .filter(|text| {
+                    !strip_reasoning_tags(text).is_empty()
+                        && parse_compaction_output(
+                        &strip_reasoning_tags(text),
+                        compacted.len(),
+                        original_tokens,
+                        part,
+                        &self.session.path().display().to_string(),
+                        todo_snapshot.clone(),
+                    )
+                    .is_ok()
+                });
         }
+        let summary_xml = match summary_xml {
+            Some(text) => text,
+            None => {
+                let request = ChatInput {
+                    system: COMPACTION_PROMPT.to_string(),
+                    messages: vec![ChatMessage::text("user", prompt)],
+                    max_tokens,
+                    session_id: Some(self.session.session_id().to_string()),
+                    ..Default::default()
+                };
+                match self.run_compaction_call(request, reason.clone(), trigger).await {
+                    Some(text) => text,
+                    None => return Ok(false),
+                }
+            }
+        };
 
         // Strip <think>/<thinking> blocks before parsing — local models may
         // include reasoning traces that are not part of the structured output.
@@ -2898,6 +3081,11 @@ impl Agent {
                         // to price. Zero is the truth here, not a placeholder.
                         turn_input_tokens: 0,
                         turn_output_tokens: 0,
+                        // No call, so nothing was read from or written to any
+                        // cache either — and `None`, not zero: nobody claimed
+                        // a cache existed here.
+                        turn_cached_input_tokens: None,
+                        turn_cache_write_input_tokens: None,
                         finish_reason: None,
                     })
                     .await;
@@ -3643,8 +3831,7 @@ impl Agent {
 
         if matches!(
             delivery,
-            crate::swarm_event::DeliveryMode::Steer
-                | crate::swarm_event::DeliveryMode::Reminder
+            crate::swarm_event::DeliveryMode::Steer | crate::swarm_event::DeliveryMode::Reminder
         ) {
             if let Some(host_tx) = self.running_subagents.get_host_tx(&session_id) {
                 let host_msg = match delivery {
@@ -4303,7 +4490,8 @@ impl Agent {
                 blazer_common::llm::StreamEvent::ToolCalls(_) => {}
                 // One-shot call: no next turn, nothing to preserve it for.
                 blazer_common::llm::StreamEvent::Reasoning(_)
-                | blazer_common::llm::StreamEvent::Usage(_) => {}
+                | blazer_common::llm::StreamEvent::Usage(_)
+                | blazer_common::llm::StreamEvent::CacheUsage { .. } => {}
             }
         }
 
@@ -4389,10 +4577,7 @@ impl Agent {
             .await;
 
         if replacing {
-            format!(
-                "Goal activado (reemplazando el anterior): {}",
-                objective
-            )
+            format!("Goal activado (reemplazando el anterior): {}", objective)
         } else {
             format!("Goal activado: {}", objective)
         }
@@ -5489,7 +5674,10 @@ impl Agent {
                     let _ = store.transition_member(
                         &member_id,
                         crate::swarm_event::AgentLifecycleStatus::Closing,
-                        Some(format!("close requested by {}", reason.requested_by.kind.as_str())),
+                        Some(format!(
+                            "close requested by {}",
+                            reason.requested_by.kind.as_str()
+                        )),
                     );
                 }
             }
@@ -5723,13 +5911,13 @@ impl Agent {
             Err(error) => return format!("swarm_ask_coordinator: {error}"),
         };
         let request_id = crate::swarm_event::CoordinatorRequestId::new();
-        let member_id: crate::swarm_event::AgentSessionId =
-            match self.session.session_id().parse() {
-                Ok(id) => id,
-                Err(_) => {
-                    return "swarm_ask_coordinator: session id is not a UUID".into();
-                }
-            };
+        let member_id: crate::swarm_event::AgentSessionId = match self.session.session_id().parse()
+        {
+            Ok(id) => id,
+            Err(_) => {
+                return "swarm_ask_coordinator: session id is not a UUID".into();
+            }
+        };
         let coordinator_id: crate::swarm_event::AgentSessionId = match coordinator_id.parse() {
             Ok(id) => id,
             Err(_) => return "swarm_ask_coordinator: coordinator id is not a UUID".into(),
@@ -5862,10 +6050,8 @@ impl Agent {
         // makes a late `swarm_reply` get refused, instead of "answering" a
         // question whose asker has already moved on.
         if self.cancel.is_cancelled() || interrupt.is_cancelled() {
-            let _ = store.close_open_asks_for_child(
-                &member_id,
-                "the member was interrupted while waiting",
-            );
+            let _ = store
+                .close_open_asks_for_child(&member_id, "the member was interrupted while waiting");
         }
 
         // Back to Running: the turn resumes (or the member is closing).
@@ -6962,7 +7148,9 @@ mod host_reminder_tests {
         let dir = tempfile::TempDir::new().unwrap();
         let (event_tx, _event_rx) = mpsc::channel(8);
         let mut agent = AgentBuilder::new()
-            .main_provider(Arc::new(FakeLlmProvider { response: "ok".into() }))
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
             .session_store_dir(dir.path().to_path_buf())
             .session_id("tier-change-test".into())
             .build(event_tx)
@@ -6974,7 +7162,10 @@ mod host_reminder_tests {
         agent.pending_system_reminders.clear();
 
         agent.note_generation_tier_changes_against(GenerationTiersConfig::default());
-        assert!(agent.pending_system_reminders.is_empty(), "no change, no note");
+        assert!(
+            agent.pending_system_reminders.is_empty(),
+            "no change, no note"
+        );
 
         let mut changed = GenerationTiersConfig::default();
         changed.image[0].model = "flare".into();
@@ -6985,7 +7176,11 @@ mod host_reminder_tests {
         // Seen now: the same config again says nothing more.
         agent.note_generation_tier_changes_against(changed);
         assert_eq!(agent.pending_system_reminders.len(), 1);
-        assert_eq!(agent.combined_system_prompt(), prompt_before, "the prompt is never rebuilt");
+        assert_eq!(
+            agent.combined_system_prompt(),
+            prompt_before,
+            "the prompt is never rebuilt"
+        );
 
         // An agent that cannot generate never looks.
         agent.generation_tiers_seen = None;
@@ -7478,11 +7673,12 @@ impl Agent {
         native_call_id: Option<&str>,
     ) {
         let mut text = format!("[Tool: {name}]\n{body}\n\n");
-        if let Some(advice) = self
-            .repeat_guard
-            .observe(name, &self.current_call_arguments.clone())
-        {
-            tracing::info!(tool = %name, "repeated tool call; advising the model");
+        let arguments = self.current_call_arguments.clone();
+        let same_call = self.repeat_guard.observe(name, &arguments);
+        let same_result = self.repeat_guard.observe_output(name, &arguments, body);
+        // One note is enough; the result-based one says more.
+        if let Some(advice) = same_result.or(same_call) {
+            tracing::info!(tool = %name, "repeated tool call or result; advising the model");
             text.push_str(&advice);
             text.push_str("\n\n");
         }
@@ -7690,7 +7886,10 @@ mod subagent_result_tests {
         assert!(!report.contains("error"), "{report}");
         // The coordinator reads this text. The numbers have to reach it, or
         // nobody can tell a pause worth resuming from one worth abandoning.
-        assert!(report.contains("244800") && report.contains("272000"), "{report}");
+        assert!(
+            report.contains("244800") && report.contains("272000"),
+            "{report}"
+        );
     }
 
     #[test]
@@ -7802,7 +8001,11 @@ mod approval_gating_tests {
                 "YOLO must not ask for {tool:?}"
             );
         }
-        for tool in [ToolType::OracleCall, ToolType::SkillWrite, ToolType::SkillRefine] {
+        for tool in [
+            ToolType::OracleCall,
+            ToolType::SkillWrite,
+            ToolType::SkillRefine,
+        ] {
             assert!(
                 !allows_tool_without_host_approval_pure(&tool, &PermissionMode::Yolo, false, false),
                 "{tool:?} asks even in YOLO"
@@ -8050,7 +8253,10 @@ mod activate_goal_tests {
         assert_eq!(goal.objective, "Add OAuth login");
         assert_eq!(goal.hard_conditions.len(), 2);
         assert_eq!(goal.hard_conditions[0].command, "cargo build");
-        assert_eq!(goal.soft_criteria, vec!["la documentación está actualizada".to_string()]);
+        assert_eq!(
+            goal.soft_criteria,
+            vec!["la documentación está actualizada".to_string()]
+        );
     }
 
     #[test]
@@ -8193,7 +8399,10 @@ mod parse_subagent_and_marker_tests {
             todo_snapshot: None,
         };
         let marker = summary.to_system_message();
-        assert!(marker.contains("Part 3"), "marker must include part number: {marker}");
+        assert!(
+            marker.contains("Part 3"),
+            "marker must include part number: {marker}"
+        );
     }
 }
 
@@ -9257,5 +9466,89 @@ mod subagent_completion_delivery_tests {
         assert!(parent_rx.try_recv().is_ok());
         let parent_id: crate::swarm_event::AgentSessionId = parent.parse().unwrap();
         assert!(!hub.has_wakeable_pending(&parent_id).unwrap());
+    }
+}
+
+/// "[Image 1] is at …" for each attachment of a message, in the order the
+/// markers number them, for the model's copy of the message.
+fn attachment_paths_note(images: &[blazer_common::llm::ImageAttachment]) -> String {
+    let list: Vec<String> = images
+        .iter()
+        .enumerate()
+        .map(|(i, image)| format!("[Image {}] = {}", i + 1, image.path))
+        .collect();
+    format!(
+        "\n\n(Files attached to this message, numbered as in the text: {}. \
+         Pass these paths to tools that take an image input, such as generate_image.)",
+        list.join("; ")
+    )
+}
+
+#[cfg(test)]
+mod attachment_path_tests {
+    use super::*;
+    use crate::agent::run_loop::native_loop_tests::ScriptedProvider;
+    use blazer_common::llm::ImageAttachment;
+
+    #[test]
+    fn each_attachment_is_listed_with_its_number_and_path() {
+        let note = attachment_paths_note(&[
+            ImageAttachment::from_path("/a/one.png"),
+            ImageAttachment::from_path("/b/two screenshot.jpg"),
+        ]);
+        assert!(note.contains("[Image 1] = /a/one.png"), "{note}");
+        assert!(note.contains("[Image 2] = /b/two screenshot.jpg"), "{note}");
+    }
+
+    /// The model gets the paths; the transcript the person reads does not.
+    #[tokio::test]
+    async fn the_model_is_told_where_an_attached_picture_is_and_the_transcript_is_not() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let shot = dir.path().join("captura.png");
+        std::fs::write(&shot, [0x89, b'P', b'N', b'G']).unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: "ok".into(),
+            },
+            StreamEvent::Done {
+                tokens_predicted: 1,
+                tokens_evaluated: 1,
+                duration_ms: 1,
+                finish_reason: None,
+            },
+        ]]));
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("attachment-paths".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+        let collector = tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+
+        agent
+            .run_with_images(
+                "hazme algo parecido a [Image 1]".into(),
+                vec![ImageAttachment::from_path(shot.to_string_lossy())],
+            )
+            .await
+            .expect("turn completes");
+        drop(agent);
+        let _ = collector.await;
+
+        let sent = provider.inputs.lock().unwrap();
+        let user = sent[0]
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == "user")
+            .expect("a user message");
+        assert!(user.content.contains("[Image 1] = "), "{}", user.content);
+        assert!(user.content.contains("captura.png"), "{}", user.content);
+        assert!(
+            user.content.starts_with("hazme algo parecido a [Image 1]"),
+            "the person's words come first"
+        );
     }
 }

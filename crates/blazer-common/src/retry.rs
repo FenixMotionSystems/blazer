@@ -73,6 +73,49 @@ pub fn parse_retry_after(headers: &HeaderMap) -> Option<Duration> {
     None
 }
 
+/// Parse a retry hint out of an error MESSAGE BODY.
+///
+/// Some providers put the wait in the prose and nowhere else, so the header
+/// parser sees nothing. PrimaLabs (LiteLLM) sends `retry-after` *as well* —
+/// measured: `retry-after: 47`, `55`, `34` on successive rate-limited
+/// responses — so this is the second source, not the only one. A provider that
+/// fills in neither leaves the caller on the exponential schedule.
+///
+/// Kept because it costs nothing to try both, and because the body hint is the
+/// only one left when a proxy strips headers on the way through.
+pub fn parse_retry_after_in_body(message: &str) -> Option<Duration> {
+    let lower = message.to_ascii_lowercase();
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find("retry in") {
+        let start = search_from + rel + "retry in".len();
+        search_from = start;
+        let rest = lower[start..].trim_start();
+        let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if digits.is_empty() {
+            continue;
+        }
+        let Ok(secs) = digits.parse::<u64>() else {
+            continue;
+        };
+        // Confirm the unit is a time unit so "retry in 2 turns" is ignored.
+        let after_num = rest[digits.len()..].trim_start();
+        let unit: String = after_num
+            .chars()
+            .take_while(|c| c.is_ascii_alphabetic())
+            .collect();
+        let multiplier = match unit.as_str() {
+            "s" | "sec" | "secs" | "second" | "seconds" => 1_000u64,
+            "ms" | "msec" | "msecs" | "millisecond" | "milliseconds" => 1,
+            "min" | "mins" | "minute" | "minutes" => 60_000,
+            _ => continue,
+        };
+        return Some(cap_to_max(Duration::from_millis(
+            secs.saturating_mul(multiplier),
+        )));
+    }
+    None
+}
+
 fn cap_to_max(d: Duration) -> Duration {
     if d > ABSOLUTE_MAX_DELAY {
         ABSOLUTE_MAX_DELAY
@@ -164,9 +207,59 @@ pub fn is_transient_connection_error(err: &reqwest::Error) -> bool {
     err.is_connect() || err.is_timeout() || err.is_request()
 }
 
+
+/// Until when each provider asked this process to stop sending requests.
+///
+/// A rate limit is per account or per IP, not per agent. When one swarm member
+/// is told "retry in 23 s", its siblings on the same provider are under the
+/// same limit: firing anyway spends their own retries on certain 429s and
+/// keeps the window full (2026-10-06: two members on PrimaLabs, both killed).
+/// So the wait the provider names is shared by every caller in the process.
+static HOLD_OFF: std::sync::Mutex<Option<std::collections::HashMap<String, std::time::Instant>>> =
+    std::sync::Mutex::new(None);
+
+/// Record that `provider` asked for no requests during `wait`. A shorter wait
+/// never shortens one already recorded.
+pub fn hold_off(provider: &str, wait: Duration) {
+    if provider.is_empty() || wait.is_zero() {
+        return;
+    }
+    let until = std::time::Instant::now() + wait;
+    let mut map = HOLD_OFF.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let map = map.get_or_insert_with(Default::default);
+    let slot = map.entry(provider.to_string()).or_insert(until);
+    if until > *slot {
+        *slot = until;
+    }
+}
+
+/// How much longer `provider` asked to be left alone, if it still does.
+pub fn held_off_for(provider: &str) -> Option<Duration> {
+    let map = HOLD_OFF.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let until = *map.as_ref()?.get(provider)?;
+    until
+        .checked_duration_since(std::time::Instant::now())
+        .filter(|left| !left.is_zero())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_hold_off_is_shared_and_only_for_that_provider() {
+        let provider = format!("test-provider-{}", std::process::id());
+        assert!(held_off_for(&provider).is_none());
+        hold_off(&provider, Duration::from_secs(30));
+        let left = held_off_for(&provider).expect("everyone now sees the wait");
+        assert!(left > Duration::from_secs(25) && left <= Duration::from_secs(30));
+        hold_off(&provider, Duration::from_secs(1));
+        assert!(
+            held_off_for(&provider).unwrap() > Duration::from_secs(25),
+            "a shorter wait never cuts a longer one short"
+        );
+        assert!(held_off_for("some-other-provider").is_none());
+    }
     use reqwest::header::{HeaderMap, HeaderValue};
 
     fn hm(pairs: &[(&str, &str)]) -> HeaderMap {
@@ -285,6 +378,145 @@ mod tests {
         assert!(
             unique.len() > 1,
             "expected jitter to produce varying delays"
+        );
+    }
+}
+
+#[test]
+fn body_retry_hint_seconds() {
+    assert_eq!(
+        parse_retry_after_in_body("Rate limited. Retry in 23s"),
+        Some(Duration::from_secs(23))
+    );
+}
+
+#[test]
+fn body_retry_hint_minutes_and_ms() {
+    // 2 minutes exceeds the 30s absolute cap, so it is clamped.
+    assert_eq!(
+        parse_retry_after_in_body("Too many requests, retry in 2 minutes"),
+        Some(ABSOLUTE_MAX_DELAY)
+    );
+    assert_eq!(
+        parse_retry_after_in_body("retry in 500 ms"),
+        Some(Duration::from_millis(500))
+    );
+}
+
+#[test]
+fn body_retry_hint_ignores_non_time_units() {
+    assert_eq!(parse_retry_after_in_body("retry in 2 turns"), None);
+    assert_eq!(parse_retry_after_in_body("no hint here"), None);
+}
+
+#[test]
+fn body_retry_hint_caps_at_max() {
+    assert_eq!(
+        parse_retry_after_in_body("retry in 1000s"),
+        Some(ABSOLUTE_MAX_DELAY)
+    );
+}
+
+/// The header hint leads the message, so this is the one the loop reads —
+/// even when the body also carries a hint, and even when the body's own
+/// wording comes first in the provider's own text.
+#[cfg(test)]
+mod retry_after_header_tests {
+    use super::*;
+    use reqwest::header::{HeaderMap, HeaderValue};
+
+    fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
+        let mut h = HeaderMap::new();
+        for (k, v) in pairs {
+            h.insert(
+                reqwest::header::HeaderName::from_bytes(k.as_bytes()).unwrap(),
+                HeaderValue::from_str(v).unwrap(),
+            );
+        }
+        h
+    }
+
+    /// The header hint leads the message, so it is the one the loop reads —
+    /// even when the body also carries one. It still goes through the same
+    /// 30s cap as every other wait, so a provider asking for a minute yields
+    /// "Retry in 30s." rather than an hour-long stall. The loop's own backoff
+    /// (3s, 5s, 9s, 17s, 30s) carries it past the real window within the five
+    /// attempts it allows.
+    #[test]
+    fn header_hint_leads_the_message_and_is_capped() {
+        let message = format!(
+            "{}{}",
+            crate::llm::retry_hint_prefix(&headers(&[("retry-after", "47")])),
+            "HTTP 429 (rate limit / quota): per-user rate limit exceeded (requests). Retry in 16s."
+        );
+        assert!(
+            message.starts_with("Retry in 30s. "),
+            "the header hint must lead: {message}"
+        );
+        assert_eq!(
+            parse_retry_after_in_body(&message),
+            Some(ABSOLUTE_MAX_DELAY),
+            "and it is the hint the loop reads"
+        );
+    }
+
+    /// A header inside the cap passes through untouched, and the number the
+    /// provider chose is the one we wait.
+    #[test]
+    fn a_header_under_the_cap_survives_verbatim() {
+        let message = format!(
+            "{}HTTP 429 (rate limit / quota): per-user rate limit exceeded (requests).",
+            crate::llm::retry_hint_prefix(&headers(&[("retry-after", "12")]))
+        );
+        assert_eq!(
+            parse_retry_after_in_body(&message),
+            Some(Duration::from_secs(12))
+        );
+    }
+
+    /// No header at all: the body hint is still there and still read. This is
+    /// the fallback that keeps working when a proxy strips headers.
+    #[test]
+    fn the_body_hint_still_works_without_a_header() {
+        let message =
+            "HTTP 429 (rate limit / quota): per-user rate limit exceeded (requests). Retry in 16s.";
+        assert_eq!(
+            parse_retry_after_in_body(message),
+            Some(Duration::from_secs(16))
+        );
+    }
+
+    #[test]
+    fn no_header_leaves_the_message_alone() {
+        assert_eq!(
+            crate::llm::retry_hint_prefix(&headers(&[("content-type", "application/json")])),
+            ""
+        );
+    }
+
+    #[test]
+    fn zero_wait_reads_as_no_hint() {
+        assert_eq!(
+            crate::llm::retry_hint_prefix(&headers(&[("retry-after", "0")])),
+            ""
+        );
+    }
+
+    /// A millisecond hint under a second must still read as a wait, not as
+    /// silence: `0s` would be indistinguishable from "no hint given".
+    #[test]
+    fn sub_second_hint_is_rounded_up_to_one_second() {
+        assert_eq!(
+            crate::llm::retry_hint_prefix(&headers(&[("retry-after-ms", "250")])),
+            "Retry in 1s. "
+        );
+    }
+
+    #[test]
+    fn a_capped_header_still_reads_as_one_wait() {
+        assert_eq!(
+            crate::llm::retry_hint_prefix(&headers(&[("retry-after", "7200")])),
+            format!("Retry in {}s. ", ABSOLUTE_MAX_DELAY.as_secs())
         );
     }
 }

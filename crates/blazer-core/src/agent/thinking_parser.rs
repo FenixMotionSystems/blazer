@@ -618,9 +618,9 @@ mod tests {
     fn tool_call_inside_code_fence_is_literal() {
         let mut p = ThinkingParser::new();
         let mut all = Vec::new();
-        all.extend(p.feed(
-            "Aquí un ejemplo:\n```\n<tool_call>{\"name\":\"bash\"}</tool_call>\n```\nfin",
-        ));
+        all.extend(
+            p.feed("Aquí un ejemplo:\n```\n<tool_call>{\"name\":\"bash\"}</tool_call>\n```\nfin"),
+        );
         all.extend(p.flush());
         assert!(!all
             .iter()
@@ -755,11 +755,7 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(
-            pending.len(),
-            1,
-            "duplicate announcements: {all:#?}"
-        );
+        assert_eq!(pending.len(), 1, "duplicate announcements: {all:#?}");
         assert_eq!(pending[0], "bash");
     }
 

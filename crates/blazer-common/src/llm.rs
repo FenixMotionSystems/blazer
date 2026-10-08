@@ -98,7 +98,7 @@ fn normalize_stream_error_impl(error: &str) -> String {
     error.to_string()
 }
 
-fn normalize_http_error_impl(status: u16, body: &str) -> String {
+pub(crate) fn normalize_http_error_impl(status: u16, body: &str) -> String {
     use crate::provider_error::{classify, describe, ProviderErrorKind};
 
     let kind = classify(Some(status), body);
@@ -106,6 +106,30 @@ fn normalize_http_error_impl(status: u16, body: &str) -> String {
         ProviderErrorKind::Other => format!("HTTP {}: {}", status, body),
         _ => format!("HTTP {} ({}): {}", status, describe(kind), body),
     }
+}
+
+/// The provider's `Retry-After`, rendered so the agent loop can read it.
+///
+/// `LlmProvider::stream_completion` surfaces failures as a message string and
+/// nothing else — there is no channel for response headers, so a header that
+/// arrives on a 429 died here. Measured against PrimaLabs (a LiteLLM proxy),
+/// which does send it: `retry-after: 47` on the rate-limited response. The
+/// body also carries a `Retry in Ns.` hint, but not every provider writes one,
+/// and the header is the one the provider controls deliberately.
+///
+/// The hint goes in FRONT of the message so it is the first thing both a
+/// person and `parse_retry_after_in_body` read. Appended after the body it
+/// would lose to whatever prose the provider wrote first.
+pub(crate) fn retry_hint_prefix(headers: &reqwest::header::HeaderMap) -> String {
+    let Some(wait) = crate::retry::parse_retry_after(headers) else {
+        return String::new();
+    };
+    if wait.is_zero() {
+        return String::new();
+    }
+    // A sub-second hint means "go now"; rounding it down to 0s would read as
+    // "no hint given", so the floor is one second.
+    format!("Retry in {}s. ", wait.as_secs().max(1))
 }
 
 // =============================================================================
@@ -443,6 +467,24 @@ pub enum StreamEvent {
     /// would only delay them. Most providers send nothing and this event never
     /// fires; that is the ordinary case and not a failure.
     Usage(Vec<crate::usage::UsageWindow>),
+    /// How this turn's input split between fresh tokens and cache, when the
+    /// provider says so.
+    ///
+    /// Emitted once per turn, immediately before `Done` — that is when the
+    /// final usage chunk arrives, and `Done` keeps carrying the totals so every
+    /// existing construction of it stays valid. Either figure may be `None`
+    /// when the provider reports the other one only; both `None` is not
+    /// emitted. Nothing here is ever guessed: a provider that says nothing
+    /// about the cache produces no event, and `cost.rs` then labels its figure
+    /// an upper bound.
+    CacheUsage {
+        /// Of `tokens_evaluated`, how many were served from cache.
+        read: Option<u64>,
+        /// Of `tokens_evaluated`, how many were written into the cache this
+        /// turn. No OpenAI standard field exists for this, so it is mostly
+        /// `None` outside LiteLLM and vLLM.
+        written: Option<u64>,
+    },
     Done {
         tokens_predicted: usize,
         tokens_evaluated: usize,
@@ -901,6 +943,25 @@ fn accepts_input(entry: &DirectProviderCatalogEntry, model: Option<&str>, modali
         .is_some_and(|inputs| inputs.iter().any(|input| input == modality))
 }
 
+/// Whether the catalogue says `model` takes images: the per-model flag, then
+/// the model's own input list, then the provider's flag, then the provider's
+/// input list. `None` when nothing declares it — the caller then keeps its
+/// default and the first refusal from the provider settles it.
+pub fn declared_vision(entry: &DirectProviderCatalogEntry, model: Option<&str>) -> Option<bool> {
+    let model_entry = model.and_then(|name| entry.model_vision_support.get(name).copied());
+    let model_inputs = model
+        .and_then(|name| entry.model_input_modalities.get(name))
+        .map(|inputs| inputs.iter().any(|input| input == "image"));
+    let provider_inputs = entry
+        .input_modalities
+        .as_ref()
+        .map(|inputs| inputs.iter().any(|input| input == "image"));
+    model_entry
+        .or(model_inputs)
+        .or(entry.vision_supported)
+        .or(provider_inputs)
+}
+
 pub fn provider_config_for_entry(
     entry: &DirectProviderCatalogEntry,
     model: Option<&str>,
@@ -968,11 +1029,7 @@ pub fn provider_config_for_entry(
         reasoning_effort: model
             .as_deref()
             .and_then(|name| entry.model_reasoning_efforts.get(name).cloned()),
-        vision_supported: model
-            .as_deref()
-            .and_then(|name| entry.model_vision_support.get(name).copied())
-            .or(entry.vision_supported)
-            .unwrap_or(false),
+        vision_supported: declared_vision(entry, model.as_deref()).unwrap_or(false),
         audio_supported: accepts_input(entry, model.as_deref(), "audio"),
         video_supported: accepts_input(entry, model.as_deref(), "video"),
         tool_mode: model
@@ -1222,7 +1279,81 @@ fn parse_provider_catalog_file(path: &Path) -> Vec<DirectProviderCatalogEntry> {
     parse_provider_catalog_bytes(&text)
 }
 
+/// What every file the catalog is built from looked like: its path and, when it
+/// exists, its length and modification time. Two loads with the same
+/// fingerprint would read exactly the same bytes.
+type CatalogFingerprint = Vec<(PathBuf, Option<(u64, std::time::SystemTime)>)>;
+
+fn catalog_fingerprint(anchor: Option<&Path>) -> CatalogFingerprint {
+    let mut paths = provider_catalog_paths(anchor);
+    if let Some(cache) = crate::models_dev::cache_path() {
+        paths.push(cache);
+    }
+    paths
+        .into_iter()
+        .map(|path| {
+            let seen = std::fs::metadata(&path)
+                .ok()
+                .filter(|meta| meta.is_file())
+                .map(|meta| (meta.len(), meta.modified().unwrap_or(std::time::UNIX_EPOCH)));
+            (path, seen)
+        })
+        .collect()
+}
+
+struct CatalogSlot {
+    fingerprint: CatalogFingerprint,
+    catalog: Arc<Vec<DirectProviderCatalogEntry>>,
+}
+
+/// One slot per anchor. A handful of anchors exist per process (the project,
+/// sometimes none), so a short list is enough; the oldest is dropped past it.
+static CATALOG_CACHE: std::sync::Mutex<Vec<CatalogSlot>> = std::sync::Mutex::new(Vec::new());
+const CATALOG_CACHE_SLOTS: usize = 8;
+
+/// The provider catalog, built once and shared until one of its files changes.
+///
+/// Building it parses the baked models.dev snapshot and `~/.blazer/models.json`
+/// (about 4 MB each) and merges every providers file between `anchor` and `/`.
+/// The TUI header asks for it to name the model, so rebuilding it per call put
+/// the whole parse inside the frame: 50-250 ms of a quiet screen, measured
+/// 2026-10-08. A `stat` per source file is all a hit costs.
+pub fn load_direct_provider_catalog_shared(
+    anchor: Option<&Path>,
+) -> Arc<Vec<DirectProviderCatalogEntry>> {
+    let fingerprint = catalog_fingerprint(anchor);
+    {
+        let slots = CATALOG_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(slot) = slots.iter().find(|slot| slot.fingerprint == fingerprint) {
+            return Arc::clone(&slot.catalog);
+        }
+    }
+    // Built outside the lock: a slow first build must not stall other threads
+    // asking for a different anchor. Two threads racing on the same miss both
+    // build, and the second insert simply replaces the first.
+    let catalog = Arc::new(build_direct_provider_catalog(anchor));
+    let mut slots = CATALOG_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    slots.retain(|slot| slot.fingerprint != fingerprint);
+    // Same paths, older contents: that anchor's previous build is stale now.
+    let paths: Vec<&PathBuf> = fingerprint.iter().map(|(path, _)| path).collect();
+    slots.retain(|slot| slot.fingerprint.iter().map(|(path, _)| path).collect::<Vec<_>>() != paths);
+    if slots.len() >= CATALOG_CACHE_SLOTS {
+        slots.remove(0);
+    }
+    slots.push(CatalogSlot {
+        fingerprint,
+        catalog: Arc::clone(&catalog),
+    });
+    catalog
+}
+
+/// The provider catalog as an owned list. Callers that only look something up
+/// should prefer [`load_direct_provider_catalog_shared`], which does not copy.
 pub fn load_direct_provider_catalog(anchor: Option<&Path>) -> Vec<DirectProviderCatalogEntry> {
+    load_direct_provider_catalog_shared(anchor).as_ref().clone()
+}
+
+fn build_direct_provider_catalog(anchor: Option<&Path>) -> Vec<DirectProviderCatalogEntry> {
     let mut merged = std::collections::BTreeMap::new();
 
     for seed in seed_direct_provider_catalog() {
@@ -1288,9 +1419,32 @@ pub fn resolve_direct_provider(
         other => other,
     };
 
-    load_direct_provider_catalog(anchor)
-        .into_iter()
+    load_direct_provider_catalog_shared(anchor)
+        .iter()
         .find(|entry| entry.id == alias)
+        .cloned()
+}
+
+/// Whether `model`, as served by `entry`, supports native tool calls: the
+/// entry's own flag, else the flag of the same model at its origin elsewhere in
+/// the catalog (same name normalization as the rest of the origin lookup).
+/// The second step matters for providers models.dev does not list: their
+/// `models` holds only the ids someone wrote down, so a model picked later from
+/// the provider's live list never got the origin fill.
+pub fn model_tool_call_flag(
+    entry: &DirectProviderCatalogEntry,
+    model: &str,
+    catalog: &[DirectProviderCatalogEntry],
+) -> Option<bool> {
+    if let Some(flag) = entry.model_tool_call.get(model) {
+        return Some(*flag);
+    }
+    let others: Vec<DirectProviderCatalogEntry> = catalog
+        .iter()
+        .filter(|candidate| candidate.id != entry.id)
+        .cloned()
+        .collect();
+    crate::models_dev::origin_model_metadata(model, &others).and_then(|meta| meta.tool_call)
 }
 
 /// Resolve the effective tool-calling mode for `(provider, model)`.
@@ -1428,7 +1582,9 @@ pub fn family_sampling_defaults(model_name: &str) -> FamilySamplingDefaults {
         };
     }
     if id.contains("minimax-m2") {
-        let wide_top_k = ["m2.", "m25", "m21"].iter().any(|needle| id.contains(needle));
+        let wide_top_k = ["m2.", "m25", "m21"]
+            .iter()
+            .any(|needle| id.contains(needle));
         return FamilySamplingDefaults {
             temperature: Some(1.0),
             top_p: Some(0.95),
@@ -2078,18 +2234,48 @@ fn native_tool_call_to_openai(call: &NativeToolCall) -> ChatCompletionMessageToo
 // Supports: LM Studio, Ollama, vLLM, SGLang, Lemonade, llama.cpp /v1, …
 // =============================================================================
 
+/// Token counts read from one provider usage blob, kept apart wherever the
+/// provider keeps them apart.
+///
+/// A prompt served from cache bills ~120× cheaper than a fresh one (PrimaLabs
+/// MiMo V2.6 Pro: 0,435 vs 0,0036 $/M), so collapsing the split into a single
+/// "input" number turns an exact figure into an upper bound — which is what
+/// `/usage` shows today. `None` always means "the provider said nothing",
+/// never zero: a zero here is a real claim that nothing came from cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct CompatUsage {
+    prompt: Option<u64>,
+    completion: Option<u64>,
+    /// Of `prompt`, how many were served from cache
+    /// (`prompt_tokens_details.cached_tokens`, llama.cpp `timings.cache_n`).
+    cached: Option<u64>,
+    /// Of `prompt`, how many were written into the cache this turn
+    /// (`prompt_tokens_details.created_cache_tokens`, as LiteLLM and vLLM
+    /// report it). No OpenAI standard field exists for this.
+    cache_written: Option<u64>,
+}
+
 /// Read token counts from OpenAI-compatible streaming chunks.
 ///
 /// Modern Ollama and llama.cpp return standard `usage`; older/local builds
 /// often expose only their native counters. Prefer the standard shape, then
-/// fall back without turning a missing field into a fabricated zero.
-fn openai_compat_usage_counts(value: &serde_json::Value) -> (Option<u64>, Option<u64>) {
+/// fall back without turning a missing field into a fabricated zero. The cache
+/// split follows the same precedence as the prompt count it belongs to, so the
+/// two never come from different shapes.
+fn openai_compat_usage_counts(value: &serde_json::Value) -> CompatUsage {
     let usage = value.get("usage");
+    let details = usage.and_then(|usage| usage.get("prompt_tokens_details"));
     let standard_prompt = usage
         .and_then(|usage| usage.get("prompt_tokens"))
         .and_then(|value| value.as_u64());
     let standard_completion = usage
         .and_then(|usage| usage.get("completion_tokens"))
+        .and_then(|value| value.as_u64());
+    let standard_cached = details
+        .and_then(|details| details.get("cached_tokens"))
+        .and_then(|value| value.as_u64());
+    let standard_written = details
+        .and_then(|details| details.get("created_cache_tokens"))
         .and_then(|value| value.as_u64());
 
     let timings = value.get("timings");
@@ -2104,6 +2290,9 @@ fn openai_compat_usage_counts(value: &serde_json::Value) -> (Option<u64>, Option
     let timing_completion = timings
         .and_then(|timings| timings.get("predicted_n"))
         .and_then(|value| value.as_u64());
+    let timing_cached = timings
+        .and_then(|timings| timings.get("cache_n"))
+        .and_then(|value| value.as_u64());
 
     let native_prompt = value
         .get("prompt_eval_count")
@@ -2114,10 +2303,24 @@ fn openai_compat_usage_counts(value: &serde_json::Value) -> (Option<u64>, Option
         .or_else(|| value.get("tokens_predicted"))
         .and_then(|value| value.as_u64());
 
-    (
-        standard_prompt.or(timing_prompt).or(native_prompt),
-        standard_completion.or(timing_completion).or(native_completion),
-    )
+    CompatUsage {
+        prompt: standard_prompt.or(timing_prompt).or(native_prompt),
+        completion: standard_completion
+            .or(timing_completion)
+            .or(native_completion),
+        cached: if standard_prompt.is_some() {
+            standard_cached
+        } else if timing_prompt.is_some() {
+            timing_cached
+        } else {
+            None
+        },
+        cache_written: if standard_prompt.is_some() {
+            standard_written
+        } else {
+            None
+        },
+    }
 }
 
 pub struct OpenAiCompatClient {
@@ -2236,6 +2439,11 @@ impl OpenAiCompatClient {
             return false;
         }
         let body = body.to_ascii_lowercase();
+        // "is not a multimodal model" (LiteLLM) never says "image": the word
+        // that identifies the refusal is "multimodal" itself.
+        if body.contains("not a multimodal") || body.contains("non-multimodal") {
+            return true;
+        }
         body.contains("image")
             && (body.contains("not support")
                 || body.contains("unsupported")
@@ -2491,7 +2699,12 @@ pub(crate) fn image_base64(img: &ImageAttachment) -> Result<(String, String), St
         return rest
             .split_once(";base64,")
             .map(|(mime, data)| (mime.to_string(), data.to_string()))
-            .ok_or_else(|| format!("[Image '{}' could not be read: not a base64 data URI]", img.path));
+            .ok_or_else(|| {
+                format!(
+                    "[Image '{}' could not be read: not a base64 data URI]",
+                    img.path
+                )
+            });
     }
     std::fs::read(&img.path)
         .map(|bytes| (img.mime_type.clone(), B64.encode(&bytes)))
@@ -2512,9 +2725,9 @@ fn media_part(
     media_parts: &mut Vec<serde_json::Value>,
 ) -> ChatCompletionRequestUserMessageContentPart {
     let note = |text: String| {
-        ChatCompletionRequestUserMessageContentPart::Text(ChatCompletionRequestMessageContentPartText {
-            text,
-        })
+        ChatCompletionRequestUserMessageContentPart::Text(
+            ChatCompletionRequestMessageContentPartText { text },
+        )
     };
     let (word, supported) = match kind {
         MediaKind::Audio => ("audio", media.audio),
@@ -2674,28 +2887,32 @@ impl LlmProvider for OpenAiCompatClient {
             let mut tok_eval: usize = 0;
             // When the server provides usage counts we trust those and stop counting manually.
             let mut got_server_usage = false;
+            // The cache split of `tok_eval`, when the provider reports one.
+            // Stays `None` (not 0) while nobody says anything.
+            let mut tok_cached: Option<u64> = None;
+            let mut tok_cache_written: Option<u64> = None;
 
-        let reasoning_caps = caps_cell
-            .get_or_init(|| async {
-                // A capability probe, not the answer: a host that accepts the
-                // connection and then says nothing must not hold the turn
-                // hostage before the stream limits even start.
-                let probe = async {
-                    match caps_http.get(&caps_props_url).send().await {
-                        Ok(resp) => match resp.text().await {
-                            Ok(b) => crate::reasoning::parse_props_caps(&b),
+            let reasoning_caps = caps_cell
+                .get_or_init(|| async {
+                    // A capability probe, not the answer: a host that accepts the
+                    // connection and then says nothing must not hold the turn
+                    // hostage before the stream limits even start.
+                    let probe = async {
+                        match caps_http.get(&caps_props_url).send().await {
+                            Ok(resp) => match resp.text().await {
+                                Ok(b) => crate::reasoning::parse_props_caps(&b),
+                                Err(_) => crate::reasoning::ReasoningCaps::default(),
+                            },
                             Err(_) => crate::reasoning::ReasoningCaps::default(),
-                        },
-                        Err(_) => crate::reasoning::ReasoningCaps::default(),
-                    }
-                };
-                tokio::time::timeout(Duration::from_secs(20), probe)
-                    .await
-                    .unwrap_or_default()
-            })
-            .await
-            .clone();
-        let reasoning_style = crate::reasoning::style_for_openai_compat(&reasoning_caps);
+                        }
+                    };
+                    tokio::time::timeout(Duration::from_secs(20), probe)
+                        .await
+                        .unwrap_or_default()
+                })
+                .await
+                .clone();
+            let reasoning_style = crate::reasoning::style_for_openai_compat(&reasoning_caps);
 
             let res: Result<Option<String>, String> = async {
                 // vision_flag may be flipped to false mid-session if the backend
@@ -2907,6 +3124,7 @@ impl LlmProvider for OpenAiCompatClient {
                             Ok(resp) if resp.status().is_success() => break (resp, clock),
                             Ok(resp) => {
                                 let status = resp.status().as_u16();
+                                let hint = retry_hint_prefix(resp.headers());
                                 let body = resp.text().await.unwrap_or_default();
                                 let snippet: String = body.chars().take(500).collect();
 
@@ -2959,7 +3177,10 @@ impl LlmProvider for OpenAiCompatClient {
                                     &model,
                                     &format!("HTTP {status} {snippet}"),
                                 );
-                                return Err(Self::normalize_http_error(status, &snippet));
+                                return Err(format!(
+                                    "{hint}{}",
+                                    Self::normalize_http_error(status, &snippet)
+                                ));
                             }
                             Err(error) => {
                                 let message = Self::normalize_stream_error(&error.to_string());
@@ -3073,12 +3294,16 @@ impl LlmProvider for OpenAiCompatClient {
                                             continue;
                                         }
                                     };
-                                    let (prompt_tokens, completion_tokens) =
-                                        openai_compat_usage_counts(&value);
-                                    if let Some(prompt) = prompt_tokens {
+                                    let counts = openai_compat_usage_counts(&value);
+                                    if let Some(prompt) = counts.prompt {
                                         tok_eval = prompt as usize;
+                                        // Same blob, same source: the split only
+                                        // means anything next to the total it
+                                        // belongs to.
+                                        tok_cached = counts.cached;
+                                        tok_cache_written = counts.cache_written;
                                     }
-                                    if let Some(completion) = completion_tokens {
+                                    if let Some(completion) = counts.completion {
                                         tok_pred = completion as usize;
                                         got_server_usage = true;
                                     }
@@ -3293,6 +3518,16 @@ impl LlmProvider for OpenAiCompatClient {
             }
             match res {
                 Ok(finish_reason) => {
+                    // Before `Done`, so whoever collects the turn can read the
+                    // split and still see the totals arrive last, unchanged.
+                    if tok_cached.is_some() || tok_cache_written.is_some() {
+                        let _ = tx
+                            .send(StreamEvent::CacheUsage {
+                                read: tok_cached,
+                                written: tok_cache_written,
+                            })
+                            .await;
+                    }
                     let _ = tx
                         .send(StreamEvent::Done {
                             tokens_predicted: tok_pred,
@@ -3438,6 +3673,70 @@ pub fn valid_efforts_for_provider<'a>(provider_id: &str, model: &str) -> (&'a [&
 mod openai_compat_tests {
     use super::*;
 
+    /// Measured 2026-10-08 with `strace` on a quiet TUI: the header asked for
+    /// the model name, and every answer re-read and re-parsed ~8 MB of model
+    /// catalog (the baked snapshot plus `~/.blazer/models.json`), 26 times in
+    /// 35 seconds. That was most of a 50-250 ms frame. The catalog only changes
+    /// when one of its files does, so it is kept until then.
+    /// A provider models.dev does not list (PrimaLabs) names only some of the
+    /// models it serves in `models`; the rest (GLM-5.3-Flash, picked later
+    /// from the live list) never had their origin looked up, so their
+    /// tool-call flag was unknown and the TUI fell back to the text protocol,
+    /// where GLM narrated instead of calling tools (2026-10-05).
+    #[test]
+    fn a_served_model_missing_from_the_list_still_inherits_its_tool_call_flag() {
+        let catalog = load_direct_provider_catalog_shared(None);
+        let mut primalabs = DirectProviderCatalogEntry {
+            id: "primalabs-test".into(),
+            base_url: "https://api.primalabs.ai/v1".into(),
+            models: vec!["primalabs-ai/MiMo-V2.6-Pro".into()],
+            ..Default::default()
+        };
+        crate::models_dev::fill_model_metadata_from_origins(&mut primalabs, &catalog);
+        assert_eq!(
+            model_tool_call_flag(&primalabs, "primalabs-ai/GLM-5.3-Flash", &catalog),
+            Some(true)
+        );
+        assert_eq!(
+            model_tool_call_flag(&primalabs, "primalabs-ai/MiMo-V2.6-Pro", &catalog),
+            Some(true)
+        );
+        assert_eq!(
+            model_tool_call_flag(&primalabs, "primalabs-ai/TotallyMadeUpModel-9000", &catalog),
+            None
+        );
+    }
+
+    #[test]
+    fn the_catalog_is_reused_until_one_of_its_files_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("blazer-providers.json");
+        let write = |id: &str| {
+            std::fs::write(
+                &file,
+                format!(r#"{{"providers":[{{"id":"{id}","baseUrl":"http://localhost:1/v1"}}]}}"#),
+            )
+            .unwrap();
+        };
+        write("cache-probe-one");
+
+        let first = load_direct_provider_catalog_shared(Some(dir.path()));
+        let second = load_direct_provider_catalog_shared(Some(dir.path()));
+        assert!(
+            Arc::ptr_eq(&first, &second),
+            "nothing changed on disk, so the second load must not rebuild"
+        );
+        assert!(first.iter().any(|e| e.id == "cache-probe-one"));
+
+        // A different length is enough to change the fingerprint even on a
+        // filesystem with coarse timestamps.
+        write("cache-probe-number-two");
+        let third = load_direct_provider_catalog_shared(Some(dir.path()));
+        assert!(!Arc::ptr_eq(&first, &third), "an edited file must be read again");
+        assert!(third.iter().any(|e| e.id == "cache-probe-number-two"));
+        assert!(!third.iter().any(|e| e.id == "cache-probe-one"));
+    }
+
     #[test]
     fn endpoint_caps_beat_the_static_table() {
         use crate::reasoning::ReasoningCaps;
@@ -3502,7 +3801,9 @@ mod openai_compat_tests {
         // 5.2+ gained xhigh — the tier that was invisible before.
         for model in ["gpt-5.2", "gpt-5.6", "openai/gpt-5.4-codex"] {
             assert!(
-                valid_efforts_for_provider("openai", model).0.contains(&"xhigh"),
+                valid_efforts_for_provider("openai", model)
+                    .0
+                    .contains(&"xhigh"),
                 "{model} should expose xhigh"
             );
         }
@@ -4177,9 +4478,10 @@ impl LlmProvider for AnthropicCompatClient {
 
                 if !resp.status().is_success() {
                     let status = resp.status().as_u16();
+                    let hint = retry_hint_prefix(resp.headers());
                     let body = resp.text().await.unwrap_or_default();
                     let snippet: String = body.chars().take(300).collect();
-                    return Err(normalize_http_error_impl(status, &snippet));
+                    return Err(format!("{hint}{}", normalize_http_error_impl(status, &snippet)));
                 }
 
                 let mut stream = resp.bytes_stream();
@@ -4207,6 +4509,10 @@ impl LlmProvider for AnthropicCompatClient {
                 let mut tool_calls: Vec<NativeToolCall> = Vec::new();
                 let mut tok_out: u64 = 0;
                 let mut tok_in: u64 = 0;
+                // The split behind `tok_in`. `None` while the provider has
+                // said nothing — never a guessed zero.
+                let mut tok_cached: Option<u64> = None;
+                let mut tok_cache_written: Option<u64> = None;
 
                 loop {
                     tokio::select! {
@@ -4292,6 +4598,18 @@ impl LlmProvider for AnthropicCompatClient {
                                                 tok_in = u.input_tokens.unwrap_or(0)
                                                     + cache_read
                                                     + cache_written;
+                                                // Keep the split the sum just
+                                                // flattened: the totals go on
+                                                // `Done`, these ride alongside.
+                                                if u.cache_read_input_tokens.is_some()
+                                                    || u
+                                                        .cache_creation_input_tokens
+                                                        .is_some()
+                                                {
+                                                    tok_cached = u.cache_read_input_tokens;
+                                                    tok_cache_written =
+                                                        u.cache_creation_input_tokens;
+                                                }
                                                 if cache_read > 0 || cache_written > 0 {
                                                     debug!(
                                                         cache_read,
@@ -4481,6 +4799,14 @@ impl LlmProvider for AnthropicCompatClient {
                 if !tool_calls.is_empty() {
                     // Native tool calls are emitted right before `Done`.
                     let _ = tx.send(StreamEvent::ToolCalls(tool_calls)).await;
+                }
+                if tok_cached.is_some() || tok_cache_written.is_some() {
+                    let _ = tx
+                        .send(StreamEvent::CacheUsage {
+                            read: tok_cached,
+                            written: tok_cache_written,
+                        })
+                        .await;
                 }
                 let _ = tx
                     .send(StreamEvent::Done {
@@ -5130,11 +5456,15 @@ mod native_tool_tests {
         let msg = ChatMessage::with_images(
             "user",
             "mira esto",
-            vec![ImageAttachment::from_path(path.to_string_lossy().into_owned())],
+            vec![ImageAttachment::from_path(
+                path.to_string_lossy().into_owned(),
+            )],
         );
 
         let content = anthropic_message_content(&msg, true, true);
-        let blocks = content.as_array().expect("images force the block array form");
+        let blocks = content
+            .as_array()
+            .expect("images force the block array form");
         assert_eq!(blocks[0]["type"], "text");
         assert_eq!(blocks[0]["text"], "mira esto");
         assert_eq!(blocks[1]["type"], "image");
@@ -5520,7 +5850,14 @@ mod native_tool_tests {
             "prompt_eval_count": 5,
             "eval_count": 6
         });
-        assert_eq!(openai_compat_usage_counts(&value), (Some(120), Some(7)));
+        let counts = openai_compat_usage_counts(&value);
+        assert_eq!(counts.prompt, Some(120));
+        assert_eq!(counts.completion, Some(7));
+        // No `prompt_tokens_details` in this shape: nothing is known about the
+        // cache, and the `timings` fields the standard shape overrides must not
+        // leak into it either.
+        assert_eq!(counts.cached, None);
+        assert_eq!(counts.cache_written, None);
     }
 
     #[test]
@@ -5528,15 +5865,67 @@ mod native_tool_tests {
         let value = serde_json::json!({
             "timings": {"prompt_n": 31, "cache_n": 236, "predicted_n": 35}
         });
-        assert_eq!(openai_compat_usage_counts(&value), (Some(267), Some(35)));
+        let counts = openai_compat_usage_counts(&value);
+        // llama.cpp reports the fresh and the cached half separately; the prompt
+        // total is their sum and the cached half stays available on its own.
+        assert_eq!(counts.prompt, Some(267));
+        assert_eq!(counts.completion, Some(35));
+        assert_eq!(counts.cached, Some(236));
+        assert_eq!(counts.cache_written, None);
+    }
+
+    /// PrimaLabs (2026-10-02): `prompt_tokens_details.cached_tokens` is what
+    /// separates a 0,011 $ turn from a 0,0005 $ one on the same conversation.
+    #[test]
+    fn openai_compat_usage_keeps_the_cache_split() {
+        let value = serde_json::json!({
+            "usage": {
+                "prompt_tokens": 27391,
+                "completion_tokens": 200,
+                "prompt_tokens_details": {"cached_tokens": 26816}
+            }
+        });
+        let counts = openai_compat_usage_counts(&value);
+        assert_eq!(counts.prompt, Some(27391));
+        assert_eq!(counts.completion, Some(200));
+        assert_eq!(counts.cached, Some(26816));
+        assert_eq!(counts.cache_written, None);
+    }
+
+    /// LiteLLM and vLLM also say how much of the prompt was WRITTEN into the
+    /// cache this turn; `cost.rs` prices that at its own rate and needs the
+    /// number before it may call a figure exact.
+    #[test]
+    fn openai_compat_usage_reads_cache_writes_when_the_proxy_reports_them() {
+        let value = serde_json::json!({
+            "usage": {
+                "prompt_tokens": 2114,
+                "completion_tokens": 17,
+                "prompt_tokens_details": {
+                    "cached_tokens": 0,
+                    "created_cache_tokens": 2112
+                }
+            }
+        });
+        let counts = openai_compat_usage_counts(&value);
+        assert_eq!(counts.cached, Some(0));
+        assert_eq!(counts.cache_written, Some(2112));
     }
 
     #[test]
     fn openai_compat_usage_reads_native_local_counters() {
         let ollama = serde_json::json!({"prompt_eval_count": 42, "eval_count": 11});
-        assert_eq!(openai_compat_usage_counts(&ollama), (Some(42), Some(11)));
+        let counts = openai_compat_usage_counts(&ollama);
+        assert_eq!(counts.prompt, Some(42));
+        assert_eq!(counts.completion, Some(11));
+        assert_eq!(counts.cached, None);
+        assert_eq!(counts.cache_written, None);
         let legacy = serde_json::json!({"tokens_evaluated": 9, "tokens_predicted": 3});
-        assert_eq!(openai_compat_usage_counts(&legacy), (Some(9), Some(3)));
+        let counts = openai_compat_usage_counts(&legacy);
+        assert_eq!(counts.prompt, Some(9));
+        assert_eq!(counts.completion, Some(3));
+        assert_eq!(counts.cached, None);
+        assert_eq!(counts.cache_written, None);
     }
 
     const OPENAI_TOOL_SSE: &str = concat!(
@@ -5561,6 +5950,16 @@ mod native_tool_tests {
         "data: [DONE]\n\n",
     );
 
+    /// PrimaLabs' last-chunk shape: the whole prompt, of which almost all came
+    /// from cache (`stream_options.include_usage`).
+    const OPENAI_CACHED_SSE: &str = concat!(
+        r#"data: {"choices":[{"index":0,"delta":{"content":"Hello"}}]}"#,
+        "\n\n",
+        r#"data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":27391,"completion_tokens":200,"prompt_tokens_details":{"cached_tokens":26816}}}"#,
+        "\n\n",
+        "data: [DONE]\n\n",
+    );
+
     const OPENAI_BAD_ARGS_SSE: &str = concat!(
         r#"data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"bash","arguments":"not json{"}}]}}]}"#,
         "\n\n",
@@ -5568,6 +5967,73 @@ mod native_tool_tests {
         "\n\n",
         "data: [DONE]\n\n",
     );
+
+    /// The split has to survive the wire. `Done` carries the totals and stays
+    /// as it is, so the cache figures ride on their own event immediately
+    /// before it — the same slot `Usage` uses for the subscription windows.
+    /// PrimaLabs in streaming only reveals the split in the last chunk, next
+    /// to `finish_reason`, which is exactly where this lands.
+    #[tokio::test]
+    async fn a_stream_that_reports_cache_emits_it_before_done() {
+        let (base_url, server) = spawn_sse_server(OPENAI_CACHED_SSE).await;
+        let input = ChatInput {
+            system: "sys".into(),
+            messages: vec![ChatMessage::text("user", "hi")],
+            ..Default::default()
+        };
+        let client = OpenAiCompatClient::new(test_config(base_url));
+        let events =
+            collect_events(client.stream_completion(input, CancellationToken::new())).await;
+        server.abort();
+
+        let done_index = events
+            .iter()
+            .position(|event| matches!(event, StreamEvent::Done { .. }))
+            .unwrap_or_else(|| panic!("a stream must end in Done: {events:?}"));
+        let (read, written) = events[..done_index]
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                StreamEvent::CacheUsage { read, written } => Some((*read, *written)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("the provider said where the prompt came from: {events:?}"));
+        assert_eq!((read, written), (Some(26816), None));
+
+        // The totals still count the whole prompt — the cache is a slice of
+        // them, not an addition.
+        let StreamEvent::Done {
+            tokens_evaluated, ..
+        } = events[done_index]
+        else {
+            unreachable!("just matched it");
+        };
+        assert_eq!(tokens_evaluated, 27391);
+    }
+
+    /// The other side of the same coin: a provider that says nothing about the
+    /// cache must not make one up. No event, no invented zero — `cost.rs`
+    /// treats the missing split as an upper bound and needs it to stay missing.
+    #[tokio::test]
+    async fn a_stream_without_cache_details_emits_no_cache_event() {
+        let (base_url, server) = spawn_sse_server(OPENAI_PLAIN_SSE).await;
+        let input = ChatInput {
+            system: "sys".into(),
+            messages: vec![ChatMessage::text("user", "hi")],
+            ..Default::default()
+        };
+        let client = OpenAiCompatClient::new(test_config(base_url));
+        let events =
+            collect_events(client.stream_completion(input, CancellationToken::new())).await;
+        server.abort();
+
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, StreamEvent::CacheUsage { .. })),
+            "no details in, no cache event out: {events:?}"
+        );
+    }
 
     #[tokio::test]
     async fn openai_tools_are_sent_and_tool_call_deltas_accumulate() {
@@ -6126,6 +6592,68 @@ mod native_tool_tests {
         "\n\n",
     );
 
+    /// Anthropic is the provider that spells the split out: `input_tokens` is
+    /// only the fresh part, and the cache arrives on its own two fields. The
+    /// prompt total keeps summing the three (on a long session most of the
+    /// context is cache), but the sum alone would leave `cost.rs` pricing the
+    /// whole prompt at the fresh rate.
+    #[tokio::test]
+    async fn anthropic_reports_its_cache_split_before_done() {
+        let (base_url, server) = spawn_sse_server(ANTHROPIC_CACHED_SSE).await;
+        let input = ChatInput {
+            system: "sys".into(),
+            messages: vec![ChatMessage::text("user", "hi")],
+            ..Default::default()
+        };
+        let client = AnthropicCompatClient::new(test_config(base_url));
+        let events =
+            collect_events(client.stream_completion(input, CancellationToken::new())).await;
+        server.abort();
+
+        let done_index = events
+            .iter()
+            .position(|event| matches!(event, StreamEvent::Done { .. }))
+            .unwrap_or_else(|| panic!("a stream must end in Done: {events:?}"));
+        let (read, written) = events[..done_index]
+            .iter()
+            .rev()
+            .find_map(|event| match event {
+                StreamEvent::CacheUsage { read, written } => Some((*read, *written)),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("anthropic said where the prompt came from: {events:?}"));
+        assert_eq!((read, written), (Some(900), Some(60)));
+
+        let StreamEvent::Done {
+            tokens_evaluated, ..
+        } = events[done_index]
+        else {
+            unreachable!("just matched it");
+        };
+        assert_eq!(tokens_evaluated, 963);
+    }
+
+    const ANTHROPIC_CACHED_SSE: &str = concat!(
+        "event: message_start\n",
+        r#"data: {"type":"message_start","message":{"usage":{"input_tokens":3,"cache_read_input_tokens":900,"cache_creation_input_tokens":60}}}"#,
+        "\n\n",
+        "event: content_block_start\n",
+        r#"data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#,
+        "\n\n",
+        "event: content_block_delta\n",
+        r#"data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi there"}}"#,
+        "\n\n",
+        "event: content_block_stop\n",
+        r#"data: {"type":"content_block_stop","index":0}"#,
+        "\n\n",
+        "event: message_delta\n",
+        r#"data: {"type":"message_delta","usage":{"output_tokens":4}}"#,
+        "\n\n",
+        "event: message_stop\n",
+        r#"data: {"type":"message_stop"}"#,
+        "\n\n",
+    );
+
     #[tokio::test]
     async fn anthropic_tools_are_sent_and_tool_use_blocks_accumulate() {
         let (base_url, server) = spawn_sse_server(ANTHROPIC_TOOL_SSE).await;
@@ -6404,7 +6932,10 @@ mod native_tool_tests {
             "cache_control",
             "chat_template_kwargs",
         ] {
-            assert!(body.get(key).is_none(), "managed key '{key}' must be dropped");
+            assert!(
+                body.get(key).is_none(),
+                "managed key '{key}' must be dropped"
+            );
         }
         assert_eq!(body["unrelated"], "kept");
     }
@@ -6707,10 +7238,7 @@ mod native_tool_tests {
         assert!(built.headers().get("content-type").is_none());
         assert!(built.headers().get("x-api-key").is_none());
         // …everything else is.
-        assert_eq!(
-            built.headers().get("openai-organization").unwrap(),
-            "org-1"
-        );
+        assert_eq!(built.headers().get("openai-organization").unwrap(), "org-1");
     }
 
     #[tokio::test]
@@ -6826,7 +7354,9 @@ mod direct_provider_config_tests {
         source.model_input_modalities = BTreeMap::from([
             (
                 "mimo".to_string(),
-                ["text", "image", "audio", "video"].map(String::from).to_vec(),
+                ["text", "image", "audio", "video"]
+                    .map(String::from)
+                    .to_vec(),
             ),
             ("text-only".to_string(), vec!["text".to_string()]),
         ]);
@@ -6843,6 +7373,48 @@ mod direct_provider_config_tests {
 
         let unknown = provider_config_for_entry(&entry("nadie"), Some("x"), None);
         assert!(!unknown.audio_supported && !unknown.video_supported);
+    }
+
+    #[test]
+    fn vision_is_declared_by_the_model_then_the_provider_and_unknown_stays_unknown() {
+        let mut source = entry("prima");
+        assert_eq!(
+            declared_vision(&source, Some("x")),
+            None,
+            "nothing declared"
+        );
+        source.input_modalities = Some(["text", "image"].map(String::from).to_vec());
+        assert_eq!(
+            declared_vision(&source, Some("x")),
+            Some(true),
+            "provider-wide list"
+        );
+        source.model_input_modalities =
+            BTreeMap::from([("blind".to_string(), vec!["text".to_string()])]);
+        assert_eq!(
+            declared_vision(&source, Some("blind")),
+            Some(false),
+            "the model's own list wins"
+        );
+        source.model_vision_support = BTreeMap::from([("blind".to_string(), true)]);
+        assert_eq!(
+            declared_vision(&source, Some("blind")),
+            Some(true),
+            "an explicit flag wins over the list"
+        );
+    }
+
+    #[test]
+    fn a_litellm_not_multimodal_refusal_is_recognised_without_the_word_image() {
+        let body = r#"{"error":{"message":"litellm.BadRequestError: OpenAIException - deepseek-ai/DeepSeek-V4-Flash-0731 is not a multimodal model. Received Model Group=primalabs-ai/DeepSeek-V4-Flash-0731"}}"#;
+        assert!(OpenAiCompatClient::is_vision_not_supported_error(400, body));
+        assert!(!OpenAiCompatClient::is_vision_not_supported_error(
+            500, body
+        ));
+        assert!(!OpenAiCompatClient::is_vision_not_supported_error(
+            400,
+            r#"{"error":"rate limit"}"#
+        ));
     }
 
     #[test]
@@ -6952,7 +7524,10 @@ mod media_input_tests {
         let (messages, media_parts) = OpenAiCompatClient::build_messages(input, media);
         let mut body = serde_json::json!({ "messages": messages });
         splice_media_parts(&mut body, &media_parts);
-        body["messages"][0]["content"].as_array().cloned().unwrap_or_default()
+        body["messages"][0]["content"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default()
     }
 
     const ALL: MediaInputs = MediaInputs {
@@ -6970,7 +7545,10 @@ mod media_input_tests {
         assert_eq!(ImageAttachment::from_path("a.flac").mime_type, "audio/flac");
         assert_eq!(ImageAttachment::from_path("a.m4a").mime_type, "audio/mp4");
         assert_eq!(ImageAttachment::from_path("a.mp4").mime_type, "video/mp4");
-        assert_eq!(ImageAttachment::from_path("a.mov").mime_type, "video/quicktime");
+        assert_eq!(
+            ImageAttachment::from_path("a.mov").mime_type,
+            "video/quicktime"
+        );
         assert_eq!(ImageAttachment::from_path("a.webm").mime_type, "video/webm");
         assert_eq!(ImageAttachment::from_path("a.jpg").mime_type, "image/jpeg");
         assert_eq!(ImageAttachment::from_path("a.png").mime_type, "image/png");
@@ -7032,11 +7610,14 @@ mod media_input_tests {
         };
         for (name, word) in [("nota.wav", "audio"), ("clip.mp4", "video")] {
             let parts = sent_parts(&input_with(attachment(&dir, name, b"x")), text_only);
-            assert!(parts.iter().all(|p| p["type"] == "text"), "{name}: {parts:?}");
             assert!(
-                parts
-                    .iter()
-                    .any(|p| p["text"].as_str().is_some_and(|t| t.contains(word) && t.contains(name))),
+                parts.iter().all(|p| p["type"] == "text"),
+                "{name}: {parts:?}"
+            );
+            assert!(
+                parts.iter().any(|p| p["text"]
+                    .as_str()
+                    .is_some_and(|t| t.contains(word) && t.contains(name))),
                 "{name}: no note in {parts:?}"
             );
         }
@@ -7046,7 +7627,10 @@ mod media_input_tests {
     fn images_still_go_out_as_image_url() {
         let dir = tempfile::tempdir().unwrap();
         let parts = sent_parts(&input_with(attachment(&dir, "foto.png", b"PNG")), ALL);
-        let image = parts.iter().find(|p| p["type"] == "image_url").expect("image_url");
+        let image = parts
+            .iter()
+            .find(|p| p["type"] == "image_url")
+            .expect("image_url");
         assert_eq!(
             image["image_url"]["url"],
             format!("data:image/png;base64,{}", B64.encode(b"PNG"))
@@ -7144,7 +7728,8 @@ mod stream_limit_tests {
     #[tokio::test]
     async fn chat_no_response_head_at_all_trips_the_first_byte_limit() {
         let url = spawn(vec![Step::Hang]).await;
-        let events = run(chat_client(url).stream_completion(input(), CancellationToken::new())).await;
+        let events =
+            run(chat_client(url).stream_completion(input(), CancellationToken::new())).await;
         let message = error_of(&events);
         assert!(message.contains("first-byte"), "{message}");
     }
@@ -7152,7 +7737,8 @@ mod stream_limit_tests {
     #[tokio::test]
     async fn chat_head_but_no_body_trips_the_first_byte_limit() {
         let url = spawn(vec![CHAT_HEAD, Step::Hang]).await;
-        let events = run(chat_client(url).stream_completion(input(), CancellationToken::new())).await;
+        let events =
+            run(chat_client(url).stream_completion(input(), CancellationToken::new())).await;
         let message = error_of(&events);
         assert!(message.contains("first-byte"), "{message}");
     }
@@ -7165,7 +7751,8 @@ mod stream_limit_tests {
             Step::Hang,
         ])
         .await;
-        let events = run(chat_client(url).stream_completion(input(), CancellationToken::new())).await;
+        let events =
+            run(chat_client(url).stream_completion(input(), CancellationToken::new())).await;
         assert_eq!(text_of(&events), "partial");
         let message = error_of(&events);
         assert!(message.contains("silent"), "{message}");
@@ -7191,7 +7778,8 @@ mod stream_limit_tests {
             Step::Write("data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"),
         ])
         .await;
-        let events = run(chat_client(url).stream_completion(input(), CancellationToken::new())).await;
+        let events =
+            run(chat_client(url).stream_completion(input(), CancellationToken::new())).await;
         assert!(
             matches!(events.last(), Some(StreamEvent::Done { .. })),
             "a slow but live stream must finish: {events:?}"
@@ -7207,7 +7795,8 @@ mod stream_limit_tests {
             Step::Write("data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"fghij\"},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n"),
         ])
         .await;
-        let events = run(chat_client(url).stream_completion(input(), CancellationToken::new())).await;
+        let events =
+            run(chat_client(url).stream_completion(input(), CancellationToken::new())).await;
         let message = error_of(&events);
         assert!(message.contains("only produced reasoning"), "{message}");
         assert!(message.contains("10 characters"), "{message}");
@@ -7224,14 +7813,22 @@ mod stream_limit_tests {
             Step::Write("data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"),
         ])
         .await;
-        let events = run(chat_client(url).stream_completion(input(), CancellationToken::new())).await;
+        let events =
+            run(chat_client(url).stream_completion(input(), CancellationToken::new())).await;
         assert!(
-            !events.iter().any(|event| matches!(event, StreamEvent::Error { .. })),
+            !events
+                .iter()
+                .any(|event| matches!(event, StreamEvent::Error { .. })),
             "{events:?}"
         );
-        assert!(matches!(events.last(), Some(StreamEvent::Done { .. })), "{events:?}");
         assert!(
-            events.iter().any(|event| matches!(event, StreamEvent::Reasoning(_))),
+            matches!(events.last(), Some(StreamEvent::Done { .. })),
+            "{events:?}"
+        );
+        assert!(
+            events
+                .iter()
+                .any(|event| matches!(event, StreamEvent::Reasoning(_))),
             "the reasoning still reaches the agent: {events:?}"
         );
     }
@@ -7244,7 +7841,8 @@ mod stream_limit_tests {
             Step::Write("data: [DONE]\n\n"),
         ])
         .await;
-        let events = run(chat_client(url).stream_completion(input(), CancellationToken::new())).await;
+        let events =
+            run(chat_client(url).stream_completion(input(), CancellationToken::new())).await;
         let message = error_of(&events);
         assert!(message.contains("error inside the stream"), "{message}");
         assert!(message.contains("upstream exploded"), "{message}");
@@ -7258,15 +7856,20 @@ mod stream_limit_tests {
             Step::Close,
         ])
         .await;
-        let events = run(chat_client(url).stream_completion(input(), CancellationToken::new())).await;
+        let events =
+            run(chat_client(url).stream_completion(input(), CancellationToken::new())).await;
         let message = error_of(&events);
-        assert!(message.contains("error inside the stream") && message.contains("no capacity"), "{message}");
+        assert!(
+            message.contains("error inside the stream") && message.contains("no capacity"),
+            "{message}"
+        );
     }
 
     #[tokio::test]
     async fn chat_a_stream_that_closes_with_nothing_says_so() {
         let url = spawn(vec![CHAT_HEAD, Step::Close]).await;
-        let events = run(chat_client(url).stream_completion(input(), CancellationToken::new())).await;
+        let events =
+            run(chat_client(url).stream_completion(input(), CancellationToken::new())).await;
         let message = error_of(&events);
         assert!(message.contains("closed with nothing"), "{message}");
     }
@@ -7276,7 +7879,8 @@ mod stream_limit_tests {
     #[tokio::test]
     async fn anthropic_stall_before_and_during_the_stream_trips_the_right_limit() {
         let url = spawn(vec![Step::Hang]).await;
-        let events = run(anthropic_client(url).stream_completion(input(), CancellationToken::new())).await;
+        let events =
+            run(anthropic_client(url).stream_completion(input(), CancellationToken::new())).await;
         assert!(error_of(&events).contains("first-byte"));
 
         let url = spawn(vec![
@@ -7285,7 +7889,8 @@ mod stream_limit_tests {
             Step::Hang,
         ])
         .await;
-        let events = run(anthropic_client(url).stream_completion(input(), CancellationToken::new())).await;
+        let events =
+            run(anthropic_client(url).stream_completion(input(), CancellationToken::new())).await;
         assert!(error_of(&events).contains("silent"), "{events:?}");
     }
 
@@ -7297,9 +7902,13 @@ mod stream_limit_tests {
             Step::Close,
         ])
         .await;
-        let events = run(anthropic_client(url).stream_completion(input(), CancellationToken::new())).await;
+        let events =
+            run(anthropic_client(url).stream_completion(input(), CancellationToken::new())).await;
         let message = error_of(&events);
-        assert!(message.contains("error inside the stream") && message.contains("Overloaded"), "{message}");
+        assert!(
+            message.contains("error inside the stream") && message.contains("Overloaded"),
+            "{message}"
+        );
     }
 
     #[tokio::test]
@@ -7313,7 +7922,8 @@ mod stream_limit_tests {
             Step::Write("data: {\"type\":\"message_stop\"}\n\n"),
         ])
         .await;
-        let events = run(anthropic_client(url).stream_completion(input(), CancellationToken::new())).await;
+        let events =
+            run(anthropic_client(url).stream_completion(input(), CancellationToken::new())).await;
         let message = error_of(&events);
         assert!(message.contains("only produced reasoning"), "{message}");
         assert!(message.contains("12 characters"), "{message}");

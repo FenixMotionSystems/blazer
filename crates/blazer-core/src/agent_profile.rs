@@ -607,12 +607,7 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
             .into(),
             permission_mode: PermissionMode::Plan,
             max_iterations: Some(20),
-            generation: GenerationConfig {
-                temperature: Some(1.0),
-                presence_penalty: Some(1.5),
-                enable_thinking: Some(true),
-                ..Default::default()
-            },
+            generation: GenerationConfig::default(),
             recommended_model: None,
             tools_blocked: vec![],
             conversation_starters: vec![],
@@ -644,12 +639,7 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
             .into(),
             permission_mode: PermissionMode::Plan,
             max_iterations: Some(15),
-            generation: GenerationConfig {
-                temperature: Some(1.0),
-                presence_penalty: Some(1.5),
-                enable_thinking: Some(true),
-                ..Default::default()
-            },
+            generation: GenerationConfig::default(),
             recommended_model: None,
             tools_blocked: vec!["plan_write".into(), "plan_edit".into()],
             conversation_starters: vec![],
@@ -679,12 +669,7 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
             .into(),
             permission_mode: PermissionMode::Plan,
             max_iterations: Some(25),
-            generation: GenerationConfig {
-                temperature: Some(0.6),
-                presence_penalty: Some(0.0),
-                enable_thinking: Some(false),
-                ..Default::default()
-            },
+            generation: GenerationConfig::default(),
             recommended_model: None,
             tools_blocked: vec!["plan_write".into(), "plan_edit".into()],
             conversation_starters: vec![],
@@ -717,12 +702,7 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
             .into(),
             permission_mode: PermissionMode::BypassPermissions,
             max_iterations: Some(500),
-            generation: GenerationConfig {
-                temperature: Some(0.6),
-                presence_penalty: Some(0.0),
-                enable_thinking: Some(false),
-                ..Default::default()
-            },
+            generation: GenerationConfig::default(),
             recommended_model: None,
             tools_blocked: vec![],
             conversation_starters: vec![],
@@ -759,12 +739,7 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
             .into(),
             permission_mode: PermissionMode::BypassPermissions,
             max_iterations: Some(50),
-            generation: GenerationConfig {
-                temperature: Some(0.6),
-                presence_penalty: Some(0.0),
-                enable_thinking: Some(false),
-                ..Default::default()
-            },
+            generation: GenerationConfig::default(),
             recommended_model: None,
             tools_blocked: vec![],
             conversation_starters: vec![],
@@ -793,12 +768,7 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
             .into(),
             permission_mode: PermissionMode::Plan,
             max_iterations: Some(15),
-            generation: GenerationConfig {
-                temperature: Some(1.0),
-                presence_penalty: Some(1.5),
-                enable_thinking: Some(true),
-                ..Default::default()
-            },
+            generation: GenerationConfig::default(),
             recommended_model: None,
             tools_blocked: vec!["plan_write".into(), "plan_edit".into()],
             conversation_starters: vec![],
@@ -821,12 +791,7 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
             system_prompt: include_str!("../../../prompts/modes/deep_research.md").into(),
             permission_mode: PermissionMode::Plan,
             max_iterations: Some(60),
-            generation: GenerationConfig {
-                temperature: Some(0.6),
-                presence_penalty: Some(0.0),
-                enable_thinking: Some(true),
-                ..Default::default()
-            },
+            generation: GenerationConfig::default(),
             recommended_model: None,
             tools_blocked: vec![],
             conversation_starters: vec![],
@@ -858,12 +823,7 @@ pub fn builtin_agent_definitions() -> BTreeMap<String, AgentDefinition> {
             .into(),
             permission_mode: PermissionMode::Default,
             max_iterations: Some(60),
-            generation: GenerationConfig {
-                temperature: Some(1.0),
-                presence_penalty: Some(1.5),
-                enable_thinking: Some(true),
-                ..Default::default()
-            },
+            generation: GenerationConfig::default(),
             recommended_model: None,
             tools_blocked: vec![],
             conversation_starters: vec![],
@@ -900,8 +860,6 @@ mod tests {
         let def = builtin_agent_definition("research").expect("research definition exists");
         assert_eq!(def.permission_mode, PermissionMode::Plan);
         assert_eq!(def.max_iterations, Some(60));
-        assert_eq!(def.generation.temperature, Some(0.6));
-        assert_eq!(def.generation.enable_thinking, Some(true));
         assert!(
             !def.tools_blocked.iter().any(|t| t == "plan_write"),
             "`research` must NOT block plan_write"
@@ -1048,20 +1006,28 @@ mod tests {
         assert_eq!(merged.enable_thinking, Some(false)); // None doesn't override Some
     }
 
+    /// A role is not a model. The built-in roles used to carry Qwen's local
+    /// sampling (temperature 0.6/1.0, presence_penalty 0.0/1.5) and a thinking
+    /// switch, and every request sent them to whatever model was in use.
+    /// `build` — the agent behind auto and yolo — sent `enable_thinking:
+    /// false`, and PrimaLabs' MiMo honoured it: a whole yolo session of a
+    /// reasoning model that never reasoned and kept re-running the same
+    /// command (2026-10-07/08; measured: MiMo reasons on every request without
+    /// that key, and stops with it). Sampling is per model (agreed
+    /// 2026-09-27, `diseno/2026-09-27-datos-de-modelo-fuera-de-models-dev.md`
+    /// §3) and thinking is the person's `/effort`, so a role sets neither.
     #[test]
-    fn execute_agent_has_expected_defaults() {
-        let def = builtin_agent_definition("execute").unwrap();
-        assert_eq!(def.generation.temperature, Some(0.6));
-        assert_eq!(def.generation.presence_penalty, Some(0.0));
-        assert_eq!(def.generation.enable_thinking, Some(false));
-    }
-
-    #[test]
-    fn plan_agent_has_expected_defaults() {
-        let def = builtin_agent_definition("plan").unwrap();
-        assert_eq!(def.generation.temperature, Some(1.0));
-        assert_eq!(def.generation.presence_penalty, Some(1.5));
-        assert_eq!(def.generation.enable_thinking, Some(true));
+    fn no_builtin_role_imposes_sampling_or_thinking() {
+        for (name, def) in builtin_agent_definitions() {
+            let g = &def.generation;
+            assert_eq!(g.temperature, None, "{name} sets a temperature");
+            assert_eq!(g.top_p, None, "{name} sets top_p");
+            assert_eq!(g.top_k, None, "{name} sets top_k");
+            assert_eq!(g.presence_penalty, None, "{name} sets presence_penalty");
+            assert_eq!(g.min_p, None, "{name} sets min_p");
+            assert_eq!(g.enable_thinking, None, "{name} switches thinking");
+            assert_eq!(g.reasoning_effort, None, "{name} sets an effort");
+        }
     }
 
     #[test]
@@ -1304,10 +1270,9 @@ provider = "local"
                 resolved.generation.reasoning_effort.as_deref(),
                 resolved_effort
             );
-            assert_eq!(
-                resolved.generation.enable_thinking,
-                thinking.or(Some(false))
-            );
+            // No built-in role switches thinking any more: only what the
+            // profile itself said reaches the request.
+            assert_eq!(resolved.generation.enable_thinking, thinking);
         }
     }
 
@@ -1401,9 +1366,10 @@ provider = "local"
             resolved.provenance.generation.reasoning_effort,
             RuntimeValueSource::ParentTurn
         );
+        // Nothing in any layer sets it, so it is left to the provider/model.
         assert_eq!(
             resolved.provenance.generation.enable_thinking,
-            RuntimeValueSource::Builtin
+            RuntimeValueSource::ProviderDefault
         );
         assert_eq!(
             resolved.provenance.system_prompt,

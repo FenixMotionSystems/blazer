@@ -249,6 +249,40 @@ pub(super) fn looks_like_announced_action(visible_response: &str) -> bool {
         // Conversational closer, not an announced action.
         return false;
     }
+    // An offer that waits for the person is not an announcement: «dime y lo
+    // lanzo de nuevo» promises nothing until they answer. It matched the
+    // first-person rule below (`lanzo de`) and sent the model back twice to say
+    // the same closing sentence — three copies on screen, three model calls.
+    // Sentences that hang on the person's say-so are left out before judging
+    // the rest.
+    const WAITS_FOR_THE_PERSON: [&str; 14] = [
+        "si quieres",
+        "si prefieres",
+        "si lo deseas",
+        "si te parece",
+        "cuando quieras",
+        "dime ",
+        "avísame",
+        "avisame",
+        "if you want",
+        "if you'd like",
+        "if you like",
+        "just say",
+        "tell me",
+        "when you're ready",
+    ];
+    let lower: String = lower
+        .split(|c: char| matches!(c, '.' | '!' | '\n' | ';'))
+        .filter(|sentence| {
+            !WAITS_FOR_THE_PERSON
+                .iter()
+                .any(|marker| sentence.contains(marker))
+        })
+        .collect::<Vec<_>>()
+        .join(". ");
+    if lower.trim().is_empty() {
+        return false;
+    }
     // Spanish announces an action in the plain present indicative far more
     // often than with a periphrasis: "leo el README", not "voy a leer el
     // README". The intent list below only had the periphrastic forms, so the
@@ -632,6 +666,27 @@ mod tests {
         // A question is always a legitimate ending.
         assert!(!looks_like_announced_action(
             "¿Reviso el archivo de configuración?"
+        ));
+    }
+
+    /// The report: a rejected video, then «Si quieres probarlo más adelante, dime
+    /// y lo lanzo de nuevo» — an offer, not an announcement. It was nudged twice.
+    #[test]
+    fn an_offer_that_waits_for_the_person_is_not_an_announcement() {
+        assert!(!looks_like_announced_action(
+            "El vídeo no se generó: rechazaste la llamada, así que no hay nada que mostrar. \
+             Si quieres probarlo más adelante, dime y lo lanzo de nuevo (puedo cambiar el \
+             prompt o el tier)."
+        ));
+        assert!(!looks_like_announced_action(
+            "Dime cuándo y lo ejecuto en el entorno de pruebas."
+        ));
+        assert!(!looks_like_announced_action(
+            "If you want, I'll run the tests afterwards."
+        ));
+        // But a real announcement next to a polite closer is still caught.
+        assert!(looks_like_announced_action(
+            "Reviso el archivo de configuración. Si quieres algo más, dime."
         ));
     }
 

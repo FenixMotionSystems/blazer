@@ -148,7 +148,8 @@ pub async fn run_goal_judge(
 
     let input = blazer_common::llm::ChatInput {
         system: "You are a strict reviewer judging whether a coding task is genuinely complete. \
-                 Be specific about gaps. Do not guess at things not shown to you.".to_string(),
+                 Be specific about gaps. Do not guess at things not shown to you."
+            .to_string(),
         messages: vec![blazer_common::llm::ChatMessage::text("user", &prompt)],
         ..Default::default()
     };
@@ -171,8 +172,11 @@ pub async fn run_goal_judge(
             // there is nothing to preserve it for. Same for the subscription
             // windows — the surface that shows those reads them from the main
             // turn, not from the judge.
+            // Same for the cache split: the judge's spend is not on the
+            // main turn's bill, so nothing here prices it.
             blazer_common::llm::StreamEvent::Reasoning(_)
-            | blazer_common::llm::StreamEvent::Usage(_) => {}
+            | blazer_common::llm::StreamEvent::Usage(_)
+            | blazer_common::llm::StreamEvent::CacheUsage { .. } => {}
         }
     }
 
@@ -182,9 +186,15 @@ pub async fn run_goal_judge(
 fn parse_judge_verdict(response: &str) -> JudgeVerdict {
     let trimmed = response.trim();
     if let Some(rest) = trimmed.strip_prefix("PASS:") {
-        JudgeVerdict { passed: true, feedback: rest.trim().to_string() }
+        JudgeVerdict {
+            passed: true,
+            feedback: rest.trim().to_string(),
+        }
     } else if let Some(rest) = trimmed.strip_prefix("FAIL:") {
-        JudgeVerdict { passed: false, feedback: rest.trim().to_string() }
+        JudgeVerdict {
+            passed: false,
+            feedback: rest.trim().to_string(),
+        }
     } else {
         // Didn't follow the expected format — fail closed rather than
         // silently declaring success on an unparseable response.
@@ -222,11 +232,17 @@ pub async fn check_goal_completion(
             .map(|r| format!("- `{}` failed:\n{}", r.command, r.output.trim()))
             .collect::<Vec<_>>()
             .join("\n\n");
-        return CompletionCheckResult { passed: false, feedback };
+        return CompletionCheckResult {
+            passed: false,
+            feedback,
+        };
     }
 
     if goal.soft_criteria.is_empty() {
-        return CompletionCheckResult { passed: true, feedback: String::new() };
+        return CompletionCheckResult {
+            passed: true,
+            feedback: String::new(),
+        };
     }
 
     let Some(oracle) = oracle else {
@@ -238,10 +254,17 @@ pub async fn check_goal_completion(
 
     let diff = current_git_diff(workspace_root).await;
     let criteria_text = goal.soft_criteria.join("\n- ");
-    let objective_with_criteria = format!("{}\n\nSoft criteria to verify:\n- {}", goal.objective, criteria_text);
+    let objective_with_criteria = format!(
+        "{}\n\nSoft criteria to verify:\n- {}",
+        goal.objective, criteria_text
+    );
 
-    let verdict = run_goal_judge(oracle, &objective_with_criteria, &diff, agent_claim, cancel).await;
-    CompletionCheckResult { passed: verdict.passed, feedback: verdict.feedback }
+    let verdict =
+        run_goal_judge(oracle, &objective_with_criteria, &diff, agent_claim, cancel).await;
+    CompletionCheckResult {
+        passed: verdict.passed,
+        feedback: verdict.feedback,
+    }
 }
 
 #[cfg(test)]
@@ -264,7 +287,10 @@ mod tests {
     fn no_stagnation_with_fewer_than_window_entries() {
         let mut short = VecDeque::new();
         short.push_back("edit_file(a.rs)".to_string());
-        assert_eq!(is_stagnating(&short, &empty_window(), &empty_window()), None);
+        assert_eq!(
+            is_stagnating(&short, &empty_window(), &empty_window()),
+            None
+        );
     }
 
     #[test]
@@ -282,7 +308,10 @@ mod tests {
         tools.push_back("edit_file(a.rs)".to_string());
         tools.push_back("edit_file(b.rs)".to_string());
         tools.push_back("bash(cargo build)".to_string());
-        assert_eq!(is_stagnating(&tools, &empty_window(), &empty_window()), None);
+        assert_eq!(
+            is_stagnating(&tools, &empty_window(), &empty_window()),
+            None
+        );
     }
 
     #[test]
@@ -300,7 +329,10 @@ mod tests {
         diffs.push_back("diff-hash-abc".to_string());
         diffs.push_back("diff-hash-def".to_string());
         diffs.push_back("diff-hash-ghi".to_string());
-        assert_eq!(is_stagnating(&empty_window(), &diffs, &empty_window()), None);
+        assert_eq!(
+            is_stagnating(&empty_window(), &diffs, &empty_window()),
+            None
+        );
     }
 
     #[test]
@@ -308,7 +340,10 @@ mod tests {
         // An empty diff (e.g. a read-only investigation phase making no file
         // changes yet) must not be mistaken for "stuck re-doing the same edit".
         let diffs = window_of("");
-        assert_eq!(is_stagnating(&empty_window(), &diffs, &empty_window()), None);
+        assert_eq!(
+            is_stagnating(&empty_window(), &diffs, &empty_window()),
+            None
+        );
     }
 
     #[test]
@@ -326,7 +361,10 @@ mod tests {
         errors.push_back("error[E0308]: mismatched types".to_string());
         errors.push_back("error[E0502]: cannot borrow".to_string());
         errors.push_back("error[E0499]: cannot borrow as mutable".to_string());
-        assert_eq!(is_stagnating(&empty_window(), &empty_window(), &errors), None);
+        assert_eq!(
+            is_stagnating(&empty_window(), &empty_window(), &errors),
+            None
+        );
     }
 
     #[test]
@@ -346,7 +384,9 @@ mod tests {
     #[tokio::test]
     async fn passing_command_reports_passed_true() {
         let dir = tempfile::TempDir::new().unwrap();
-        let condition = HardCondition { command: "true".to_string() };
+        let condition = HardCondition {
+            command: "true".to_string(),
+        };
         let result = condition.run(dir.path()).await;
         assert!(result.passed);
     }
@@ -354,7 +394,9 @@ mod tests {
     #[tokio::test]
     async fn failing_command_reports_passed_false_with_output() {
         let dir = tempfile::TempDir::new().unwrap();
-        let condition = HardCondition { command: "echo something-broke && false".to_string() };
+        let condition = HardCondition {
+            command: "echo something-broke && false".to_string(),
+        };
         let result = condition.run(dir.path()).await;
         assert!(!result.passed);
         assert!(result.output.contains("something-broke"));
@@ -364,7 +406,9 @@ mod tests {
     async fn runs_in_the_given_workspace_root() {
         let dir = tempfile::TempDir::new().unwrap();
         std::fs::write(dir.path().join("marker.txt"), "present").unwrap();
-        let condition = HardCondition { command: "cat marker.txt".to_string() };
+        let condition = HardCondition {
+            command: "cat marker.txt".to_string(),
+        };
         let result = condition.run(dir.path()).await;
         assert!(result.passed);
         assert!(result.output.contains("present"));
@@ -373,7 +417,9 @@ mod tests {
     #[tokio::test]
     async fn unknown_command_reports_passed_false_not_a_panic() {
         let dir = tempfile::TempDir::new().unwrap();
-        let condition = HardCondition { command: "this-command-does-not-exist-anywhere".to_string() };
+        let condition = HardCondition {
+            command: "this-command-does-not-exist-anywhere".to_string(),
+        };
         let result = condition.run(dir.path()).await;
         assert!(!result.passed);
     }
@@ -505,17 +551,25 @@ mod completion_check_tests {
         let dir = tempfile::TempDir::new().unwrap();
         let goal = Goal {
             objective: "test".to_string(),
-            hard_conditions: vec![HardCondition { command: "false".to_string() }],
+            hard_conditions: vec![HardCondition {
+                command: "false".to_string(),
+            }],
             soft_criteria: vec!["docs updated".to_string()],
         };
         // A judge that would always PASS — if it got called, this test
         // would still pass, which is exactly the bug this test catches.
-        let oracle: Arc<dyn blazer_common::llm::LlmProvider> =
-            Arc::new(FakeLlmProvider { response: "PASS: fine".to_string() });
+        let oracle: Arc<dyn blazer_common::llm::LlmProvider> = Arc::new(FakeLlmProvider {
+            response: "PASS: fine".to_string(),
+        });
 
         let result = check_goal_completion(
-            &goal, dir.path(), Some(&oracle), "done", tokio_util::sync::CancellationToken::new(),
-        ).await;
+            &goal,
+            dir.path(),
+            Some(&oracle),
+            "done",
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
 
         assert!(!result.passed);
         assert!(result.feedback.contains("false"));
@@ -526,12 +580,19 @@ mod completion_check_tests {
         let dir = tempfile::TempDir::new().unwrap();
         let goal = Goal {
             objective: "test".to_string(),
-            hard_conditions: vec![HardCondition { command: "true".to_string() }],
+            hard_conditions: vec![HardCondition {
+                command: "true".to_string(),
+            }],
             soft_criteria: vec![],
         };
         let result = check_goal_completion(
-            &goal, dir.path(), None, "done", tokio_util::sync::CancellationToken::new(),
-        ).await;
+            &goal,
+            dir.path(),
+            None,
+            "done",
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
         assert!(result.passed);
     }
 
@@ -540,7 +601,9 @@ mod completion_check_tests {
         let dir = tempfile::TempDir::new().unwrap();
         let goal = Goal {
             objective: "Add login and logout".to_string(),
-            hard_conditions: vec![HardCondition { command: "true".to_string() }],
+            hard_conditions: vec![HardCondition {
+                command: "true".to_string(),
+            }],
             soft_criteria: vec!["both login and logout exist".to_string()],
         };
         let oracle: Arc<dyn blazer_common::llm::LlmProvider> = Arc::new(FakeLlmProvider {
@@ -548,8 +611,13 @@ mod completion_check_tests {
         });
 
         let result = check_goal_completion(
-            &goal, dir.path(), Some(&oracle), "added login", tokio_util::sync::CancellationToken::new(),
-        ).await;
+            &goal,
+            dir.path(),
+            Some(&oracle),
+            "added login",
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
 
         assert!(!result.passed);
         assert!(result.feedback.contains("logout"));
@@ -566,10 +634,14 @@ mod completion_check_tests {
             soft_criteria: vec!["docs updated".to_string()],
         };
         let result = check_goal_completion(
-            &goal, dir.path(), None, "done", tokio_util::sync::CancellationToken::new(),
-        ).await;
+            &goal,
+            dir.path(),
+            None,
+            "done",
+            tokio_util::sync::CancellationToken::new(),
+        )
+        .await;
         assert!(!result.passed);
         assert!(result.feedback.to_lowercase().contains("oracle"));
     }
 }
-

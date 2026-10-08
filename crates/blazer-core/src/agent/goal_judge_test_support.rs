@@ -3,8 +3,8 @@
 //! existed anywhere in this crate before — every other test either avoids
 //! calling an LlmProvider at all, or only exercises the two real client
 //! implementations directly.
-use std::pin::Pin;
 use std::future::Future;
+use std::pin::Pin;
 
 use blazer_common::llm::{ChatInput, LlmHealth, LlmProvider, StreamEvent};
 use tokio_util::sync::CancellationToken;

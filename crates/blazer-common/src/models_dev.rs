@@ -381,7 +381,7 @@ use std::path::PathBuf;
 pub const REFRESH_TTL_SECS: u64 = 24 * 60 * 60;
 const MODELS_DEV_URL: &str = "https://models.dev/api.json";
 
-fn cache_path() -> Option<PathBuf> {
+pub(crate) fn cache_path() -> Option<PathBuf> {
     crate::llm::home_dir().map(|h| h.join(".blazer").join("models.json"))
 }
 
@@ -854,11 +854,21 @@ mod tests {
         let entries = map_models_dev(json).expect("parse");
         let xiaomi = entries.iter().find(|e| e.id == "xiaomi").expect("xiaomi");
         assert_eq!(
-            xiaomi.model_input_modalities.get("mimo-v2.6-pro").map(Vec::as_slice),
-            Some(["text", "image", "audio", "video"].map(String::from).as_slice())
+            xiaomi
+                .model_input_modalities
+                .get("mimo-v2.6-pro")
+                .map(Vec::as_slice),
+            Some(
+                ["text", "image", "audio", "video"]
+                    .map(String::from)
+                    .as_slice()
+            )
         );
         assert_eq!(
-            xiaomi.model_input_modalities.get("text-only").map(Vec::as_slice),
+            xiaomi
+                .model_input_modalities
+                .get("text-only")
+                .map(Vec::as_slice),
             Some(["text".to_string()].as_slice())
         );
     }
@@ -1062,7 +1072,10 @@ mod tests {
         // The renamed provider's own coding model now declares the 1M window
         // (it used to be 256k under the old snapshot); the high-speed and
         // 256k variants keep their smaller windows.
-        assert_eq!(kfc.model_context_sizes.get("kimi-for-coding"), Some(&1_048_576));
+        assert_eq!(
+            kfc.model_context_sizes.get("kimi-for-coding"),
+            Some(&1_048_576)
+        );
         assert_eq!(
             kfc.model_context_sizes.get("kimi-for-coding-highspeed"),
             Some(&262_144)
@@ -1350,7 +1363,9 @@ mod tests {
             .expect("opencode present");
 
         assert_eq!(
-            entry.model_api_formats.get("muse-spark-1.3-contributor-free"),
+            entry
+                .model_api_formats
+                .get("muse-spark-1.3-contributor-free"),
             Some(&"responses".to_string()),
             "Muse must resolve to the Responses API"
         );
@@ -1433,7 +1448,10 @@ mod tests {
             wire_format_for_model_npm("@ai-sdk/openai-compatible"),
             Some("openai")
         );
-        assert_eq!(wire_format_for_model_npm("@ai-sdk/openai"), Some("responses"));
+        assert_eq!(
+            wire_format_for_model_npm("@ai-sdk/openai"),
+            Some("responses")
+        );
         assert_eq!(
             wire_format_for_model_npm("@ai-sdk/openai@3.0.88"),
             Some("responses")
@@ -1544,11 +1562,7 @@ mod tests {
     #[test]
     fn an_unknown_model_resolves_to_none() {
         let catalog = baked_snapshot();
-        assert!(find_model_origin(
-            "primalabs-ai/TotallyMadeUpModel-9000",
-            &catalog
-        )
-        .is_none());
+        assert!(find_model_origin("primalabs-ai/TotallyMadeUpModel-9000", &catalog).is_none());
         assert!(origin_model_metadata("primalabs-ai/TotallyMadeUpModel-9000", &catalog).is_none());
         // Edge cases: empty and whitespace-only ids.
         assert!(find_model_origin("", &catalog).is_none());
@@ -1582,7 +1596,12 @@ mod tests {
             make_entry(
                 "big-marketplace",
                 &[
-                    "gpt-9", "claude-x", "llama-5", "gemini-3", "mimo-v2.6-pro", "grok-7",
+                    "gpt-9",
+                    "claude-x",
+                    "llama-5",
+                    "gemini-3",
+                    "mimo-v2.6-pro",
+                    "grok-7",
                 ],
             ),
             make_entry(
@@ -1652,19 +1671,22 @@ mod tests {
         prima
             .model_context_sizes
             .insert("primalabs-ai/MiMo-V2.6-Pro-RL".to_string(), 42);
-        prima
-            .model_costs
-            .insert("deepseek-v4-flash-0731".to_string(), crate::cost::ModelCost {
+        prima.model_costs.insert(
+            "deepseek-v4-flash-0731".to_string(),
+            crate::cost::ModelCost {
                 input: 1.0,
                 output: 2.0,
                 cache_read: None,
                 cache_write: None,
-            });
+            },
+        );
 
         fill_model_metadata_from_origins(&mut prima, &catalog);
 
         assert_eq!(
-            prima.model_context_sizes.get("primalabs-ai/MiMo-V2.6-Pro-RL"),
+            prima
+                .model_context_sizes
+                .get("primalabs-ai/MiMo-V2.6-Pro-RL"),
             Some(&42),
             "an existing value must never be overridden"
         );
@@ -1679,7 +1701,10 @@ mod tests {
         );
         // Price is a provider-specific fact, never copied from the origin.
         assert_eq!(
-            prima.model_costs.get("deepseek-v4-flash-0731").map(|c| c.input),
+            prima
+                .model_costs
+                .get("deepseek-v4-flash-0731")
+                .map(|c| c.input),
             Some(1.0),
             "the pre-existing price is untouched, and nothing else adds one"
         );

@@ -65,6 +65,38 @@ const AUTH_PATTERNS: &[&str] = &[
     "api key not valid",
 ];
 
+/// The subset of `AUTH_PATTERNS` specific enough to outrank a bare 403.
+///
+/// "forbidden" and "permission denied" are what an edge throttle actually
+/// says, so they cannot be allowed to decide the kind on their own — see the
+/// 403 branch in `classify`.
+const AUTH_KEY_PATTERNS: &[&str] = &[
+    "invalid api key",
+    "invalid_api_key",
+    "api key not valid",
+    "authentication failed",
+    "unauthorized",
+    "invalid token",
+    // OpenAI: "Incorrect API key provided: sk-…"
+    "incorrect api key",
+    // Anthropic: "invalid x-api-key"
+    "invalid x-api-key",
+    // OpenRouter: "No auth credentials found"
+    "no auth credentials",
+    // Anthropic 403 `permission_error`: "Your API key does not have
+    // permission to use the specified resource." Retrying cannot fix it, and
+    // calling it a rate limit sent the person waiting for nothing.
+    "does not have permission",
+    "permission_error",
+];
+
+/// The first "http NNN" in an error text (lowercased), if any.
+fn status_in_text(lower: &str) -> Option<u16> {
+    let tail = lower.split_once("http ")?.1;
+    let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+    (digits.len() == 3).then(|| digits.parse().ok()).flatten()
+}
+
 fn matches_any(haystack_lower: &str, patterns: &[&str]) -> bool {
     patterns.iter().any(|p| haystack_lower.contains(p))
 }
@@ -75,6 +107,11 @@ fn matches_any(haystack_lower: &str, patterns: &[&str]) -> bool {
 /// "exceeds the context window" is an overflow, not a generic bad request.
 pub fn classify(http_status: Option<u16>, message: &str) -> ProviderErrorKind {
     let lower = message.to_ascii_lowercase();
+    // The agent loop classifies from the error text alone: the status code does
+    // not travel with `StreamEvent::Error`. Every client writes it into the text
+    // ("HTTP 503 (…): …"), so read it back. Without this a 502/503/504 matched
+    // no pattern, came out as `Other`, and was never retried.
+    let http_status = http_status.or_else(|| status_in_text(&lower));
 
     if matches_any(&lower, CONTEXT_OVERFLOW_PATTERNS) {
         return ProviderErrorKind::ContextOverflow;
@@ -82,12 +119,53 @@ pub fn classify(http_status: Option<u16>, message: &str) -> ProviderErrorKind {
     if matches_any(&lower, RATE_LIMIT_PATTERNS) {
         return ProviderErrorKind::RateLimit;
     }
+
+    // 403 from a gateway is a throttle as often as it is a refusal, and the
+    // providers that throttle say so. PrimaLabs: the per-IP limit "can return a
+    // 429 (or, at the network edge, a 403)". A bare 403 arrived here as Auth,
+    // which is not retryable, so an edge throttle killed the turn outright and
+    // the person read "authentication failed" for a request whose key was
+    // fine.
+    //
+    // Only a body that names the credential outranks the status. "forbidden" and
+    // "permission denied" deliberately do not count: they are what a throttled
+    // edge sends, and leaving them in `AUTH_KEY_PATTERNS` would put this branch
+    // straight back where it started.
+    //
+    // Wrong guess cost: a genuinely forbidden request gets retried up to
+    // MAX_RATE_LIMIT_RETRIES times (~30s) instead of failing at once. Bounded,
+    // and cheaper than killing a turn that would have worked.
+    // A body that names the credential is a credential problem, whatever the
+    // status. Checked first: the 403 branch below only asks whether it names
+    // the key, and a key-naming phrase missing from `AUTH_PATTERNS` then fell
+    // through to `Some(403) => RateLimit`.
+    if matches_any(&lower, AUTH_KEY_PATTERNS) {
+        return ProviderErrorKind::Auth;
+    }
+    if http_status == Some(403) {
+        return ProviderErrorKind::RateLimit;
+    }
+
     if matches_any(&lower, AUTH_PATTERNS) {
         return ProviderErrorKind::Auth;
     }
 
     match http_status {
-        Some(401) | Some(403) => ProviderErrorKind::Auth,
+        // 401 is unambiguously a credential problem. 403 is not, once we are
+        // here: AUTH_PATTERNS was checked above, so this body is not claiming a
+        // bad key. Gateways that rate limit at the edge answer 403 rather than
+        // 429, and providers document it — PrimaLabs: the per-IP limit "can
+        // return a 429 (or, at the network edge, a 403)". Classifying that as
+        // Auth made it non-retryable, so an edge throttle killed the turn
+        // outright instead of backing off, and the person saw
+        // "authentication failed" for a request whose key was fine.
+        //
+        // The cost when this guess is wrong: a genuinely forbidden request is
+        // retried up to MAX_RATE_LIMIT_RETRIES times (~30s of backoff) before
+        // failing, instead of failing at once. Bounded, and much cheaper than
+        // the alternative of killing a turn that would have worked.
+        Some(401) => ProviderErrorKind::Auth,
+        Some(403) => ProviderErrorKind::RateLimit,
         Some(429) => ProviderErrorKind::RateLimit,
         Some(413) => ProviderErrorKind::ContextOverflow,
         Some(s) if (500..600).contains(&s) => ProviderErrorKind::ServerError,
@@ -120,6 +198,37 @@ pub fn is_retryable(kind: ProviderErrorKind) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The loop has only the text. A gateway error without a telling word in
+    /// its body was `Other`, so never retried.
+    #[test]
+    fn the_status_written_in_the_text_counts_when_none_is_given() {
+        assert_eq!(
+            classify(None, "HTTP 503 (provider server error): upstream overloaded"),
+            ProviderErrorKind::ServerError
+        );
+        assert_eq!(classify(None, "responses HTTP 502: bad gateway"), ProviderErrorKind::ServerError);
+        assert_eq!(classify(None, "HTTP 429: slow down"), ProviderErrorKind::RateLimit);
+        assert_eq!(classify(None, "something odd happened"), ProviderErrorKind::Other);
+    }
+
+    /// Found reviewing the 403 change (2026-10-08): a credential refusal
+    /// worded the way OpenAI, Anthropic or OpenRouter word it, arriving as
+    /// 403 through a gateway, was classified as a rate limit — five retries
+    /// and a misleading label for a key that will never work.
+    #[test]
+    fn a_403_that_names_the_key_is_auth_whatever_the_provider() {
+        for body in [
+            "Incorrect API key provided: sk-abc. You can find your API key at …",
+            r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#,
+            r#"{"error":{"message":"No auth credentials found","code":401}}"#,
+            r#"{"type":"error","error":{"type":"permission_error","message":"Your API key does not have permission to use the specified resource."}}"#,
+        ] {
+            assert_eq!(classify(Some(403), body), ProviderErrorKind::Auth, "{body}");
+        }
+        // And an edge throttle that says nothing about keys is still a throttle.
+        assert_eq!(classify(Some(403), "Forbidden"), ProviderErrorKind::RateLimit);
+    }
 
     #[test]
     fn detects_openai_overflow() {
@@ -165,6 +274,46 @@ mod tests {
     #[test]
     fn auth_by_status_only() {
         assert_eq!(classify(Some(401), "no key"), ProviderErrorKind::Auth);
+    }
+
+    /// A 403 that does not claim to be about credentials is an edge throttle.
+    /// PrimaLabs documents the per-IP limit as able to answer 403 at the edge;
+    /// treating it as Auth made it non-retryable and killed the turn.
+    #[test]
+    fn a_403_that_does_not_mention_credentials_is_a_rate_limit() {
+        assert_eq!(
+            classify(Some(403), "forbidden"),
+            ProviderErrorKind::RateLimit
+        );
+        assert!(is_retryable(classify(Some(403), "forbidden")));
+    }
+
+    /// The wording a throttled edge actually sends. Both were in AUTH_PATTERNS
+    /// and both made the 403 branch unreachable, which is the whole reason the
+    /// narrow `AUTH_KEY_PATTERNS` list exists.
+    #[test]
+    fn the_wording_a_throttled_edge_uses_reads_as_a_rate_limit() {
+        for body in ["forbidden", "Forbidden", "permission denied", ""] {
+            assert_eq!(
+                classify(Some(403), body),
+                ProviderErrorKind::RateLimit,
+                "{body:?} at 403 is a throttle, not a credential problem"
+            );
+        }
+    }
+
+    /// And when the body DOES say the key is bad, Auth still wins — the
+    /// pattern check runs before the status match.
+    #[test]
+    fn a_403_that_mentions_a_bad_key_is_still_auth() {
+        assert_eq!(
+            classify(Some(403), "invalid api key provided"),
+            ProviderErrorKind::Auth
+        );
+        assert!(!is_retryable(classify(
+            Some(403),
+            "invalid api key provided"
+        )));
     }
 
     #[test]

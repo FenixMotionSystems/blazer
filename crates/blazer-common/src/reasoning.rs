@@ -8,9 +8,7 @@ use serde_json::{json, Value};
 pub const WIDELY_SUPPORTED_EFFORTS: &[&str] = &["low", "medium", "high"];
 /// Full OpenAI vocabulary across model generations. Individual models expose
 /// a capability-filtered subset; GPT-5.6 adds the literal `max` rung.
-pub const OPENAI_EFFORTS: &[&str] = &[
-    "none", "minimal", "low", "medium", "high", "xhigh", "max",
-];
+pub const OPENAI_EFFORTS: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 /// Claude family version from a model id: `claude-opus-4-8` → (4, 8),
 /// `claude-opus-5` → (5, 0), `claude-4.7-opus` → (4, 7). Minors are capped at
@@ -35,7 +33,11 @@ fn claude_version(model: &str) -> Option<(u32, u32)> {
     let minor = tail
         .strip_prefix('.')
         .or_else(|| tail.strip_prefix('-'))
-        .map(|t| t.chars().take_while(char::is_ascii_digit).collect::<String>())
+        .map(|t| {
+            t.chars()
+                .take_while(char::is_ascii_digit)
+                .collect::<String>()
+        })
         .filter(|digits| !digits.is_empty() && digits.len() <= 2)
         .and_then(|digits| digits.parse().ok())
         .unwrap_or(0);
@@ -393,8 +395,7 @@ pub fn apply_reasoning(
                 if let Some(obj) = body.as_object_mut() {
                     obj.remove("thinking");
                     // An effort level left behind would contradict the request.
-                    if let Some(cfg) = obj.get_mut("output_config").and_then(Value::as_object_mut)
-                    {
+                    if let Some(cfg) = obj.get_mut("output_config").and_then(Value::as_object_mut) {
                         cfg.remove("effort");
                     }
                 }
@@ -721,26 +722,45 @@ mod tests {
     fn plain_replay_off_never_travels() {
         // The toggle governs cost: off means no reasoning_content on ANY
         // format, local or remote.
-        assert!(!plain_replay_allowed(false, ReasoningStyle::OpenAi, &ReasoningCaps::default()));
-        assert!(!plain_replay_allowed(false, ReasoningStyle::Llamacpp, &caps_preserve(true)));
+        assert!(!plain_replay_allowed(
+            false,
+            ReasoningStyle::OpenAi,
+            &ReasoningCaps::default()
+        ));
+        assert!(!plain_replay_allowed(
+            false,
+            ReasoningStyle::Llamacpp,
+            &caps_preserve(true)
+        ));
     }
 
     #[test]
     fn plain_replay_on_openai_is_unconditional() {
         // OpenAI-compatible servers that do not know `reasoning_content`
         // ignore it — nothing to ask, nothing to gate.
-        assert!(plain_replay_allowed(true, ReasoningStyle::OpenAi, &ReasoningCaps::default()));
+        assert!(plain_replay_allowed(
+            true,
+            ReasoningStyle::OpenAi,
+            &ReasoningCaps::default()
+        ));
     }
 
     #[test]
     fn plain_replay_on_llamacpp_asks_the_endpoint() {
-
         // The froggeric template advertises `supports_preserve_reasoning` in
         // /props; a template that does not ignores the field, so sending it
         // just re-pays the tokens (with zero KV-cache reuse, every token is
         // reprocessed on every turn). Asked, not guessed.
-        assert!(plain_replay_allowed(true, ReasoningStyle::Llamacpp, &caps_preserve(true)));
-        assert!(!plain_replay_allowed(true, ReasoningStyle::Llamacpp, &caps_preserve(false)));
+        assert!(plain_replay_allowed(
+            true,
+            ReasoningStyle::Llamacpp,
+            &caps_preserve(true)
+        ));
+        assert!(!plain_replay_allowed(
+            true,
+            ReasoningStyle::Llamacpp,
+            &caps_preserve(false)
+        ));
     }
 
     #[test]
@@ -1335,7 +1355,13 @@ mod tests {
             effort_ladder: vec!["low".into(), "medium".into(), "xhigh".into()],
         };
         let mut body = serde_json::json!({});
-        apply_reasoning(&mut body, ReasoningStyle::Llamacpp, Some("medium"), &caps, None);
+        apply_reasoning(
+            &mut body,
+            ReasoningStyle::Llamacpp,
+            Some("medium"),
+            &caps,
+            None,
+        );
         assert_eq!(body["chat_template_kwargs"]["enable_thinking"], true);
         assert_eq!(body["chat_template_kwargs"]["reasoning_effort"], "medium");
     }
@@ -1351,9 +1377,17 @@ mod tests {
             effort_ladder: Vec::new(),
         };
         let mut body = serde_json::json!({});
-        apply_reasoning(&mut body, ReasoningStyle::Llamacpp, Some("medium"), &caps, None);
+        apply_reasoning(
+            &mut body,
+            ReasoningStyle::Llamacpp,
+            Some("medium"),
+            &caps,
+            None,
+        );
         assert_eq!(body["chat_template_kwargs"]["enable_thinking"], true);
-        assert!(body["chat_template_kwargs"].get("reasoning_effort").is_none());
+        assert!(body["chat_template_kwargs"]
+            .get("reasoning_effort")
+            .is_none());
     }
 
     #[test]
@@ -1365,9 +1399,17 @@ mod tests {
             effort_ladder: vec!["low".into(), "medium".into(), "xhigh".into()],
         };
         let mut body = serde_json::json!({});
-        apply_reasoning(&mut body, ReasoningStyle::Llamacpp, Some("none"), &caps, None);
+        apply_reasoning(
+            &mut body,
+            ReasoningStyle::Llamacpp,
+            Some("none"),
+            &caps,
+            None,
+        );
         assert_eq!(body["chat_template_kwargs"]["enable_thinking"], false);
-        assert!(body["chat_template_kwargs"].get("reasoning_effort").is_none());
+        assert!(body["chat_template_kwargs"]
+            .get("reasoning_effort")
+            .is_none());
     }
 
     #[test]
@@ -1437,14 +1479,26 @@ mod tests {
             effort_ladder: vec!["low".into(), "medium".into(), "xhigh".into()],
         };
         let mut body = serde_json::json!({});
-        apply_reasoning(&mut body, ReasoningStyle::Llamacpp, Some("high"), &caps, None);
+        apply_reasoning(
+            &mut body,
+            ReasoningStyle::Llamacpp,
+            Some("high"),
+            &caps,
+            None,
+        );
         assert_eq!(
             body["chat_template_kwargs"]["reasoning_effort"], "medium",
             "`high` ties between medium and xhigh; the tie goes to the cheaper one"
         );
 
         let mut body = serde_json::json!({});
-        apply_reasoning(&mut body, ReasoningStyle::Llamacpp, Some("minimal"), &caps, None);
+        apply_reasoning(
+            &mut body,
+            ReasoningStyle::Llamacpp,
+            Some("minimal"),
+            &caps,
+            None,
+        );
         assert_eq!(body["chat_template_kwargs"]["reasoning_effort"], "low");
     }
 
@@ -1462,6 +1516,8 @@ mod tests {
         let mut body = serde_json::json!({});
         apply_reasoning(&mut body, ReasoningStyle::Llamacpp, Some("on"), &caps, None);
         assert_eq!(body["chat_template_kwargs"]["enable_thinking"], true);
-        assert!(body["chat_template_kwargs"].get("reasoning_effort").is_none());
+        assert!(body["chat_template_kwargs"]
+            .get("reasoning_effort")
+            .is_none());
     }
 }

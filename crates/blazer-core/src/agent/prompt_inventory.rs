@@ -74,7 +74,12 @@ fn assembled(
 
 fn section(out: &mut String, title: &str, where_: &str, body: &str) {
     let _ = writeln!(out, "\n## {title}\n");
-    let _ = writeln!(out, "_Dónde: {where_} · {} caracteres, ~{} tokens_\n", body.len(), body.len() / 4);
+    let _ = writeln!(
+        out,
+        "_Dónde: {where_} · {} caracteres, ~{} tokens_\n",
+        body.len(),
+        body.len() / 4
+    );
     // Four backticks: several prompts contain triple-backtick fences of their own.
     let _ = writeln!(out, "````text\n{}\n````", body.trim_end());
 }
@@ -83,7 +88,8 @@ fn section(out: &mut String, title: &str, where_: &str, body: &str) {
 /// call. Kept verbatim from `app_client_config.rs::current_prompt_profile`; if
 /// that text changes, this copy goes stale — which is the whole argument for
 /// deleting the paragraph rather than maintaining it (see PENDING_FIXES).
-const TUI_SERVER_EXTRAS: &str = "LLM relay: your provider API calls are proxied through a Blazer server. \
+const TUI_SERVER_EXTRAS: &str =
+    "LLM relay: your provider API calls are proxied through a Blazer server. \
 This is transparent to you — all tools still run locally in the TUI.\n\
 Server extras available on top of local capabilities:\n\
 - Shared memory: memory files are synced with the web UI and other connected clients.\n\
@@ -134,7 +140,10 @@ async fn prompt_inventory() {
         "Ensamblado · Subagente (`sub_agent`, sin swarm)",
         "is_subagent(true)",
         &assembled(
-            |b| b.is_subagent(true).permission_mode(PermissionMode::BypassPermissions),
+            |b| {
+                b.is_subagent(true)
+                    .permission_mode(PermissionMode::BypassPermissions)
+            },
             None,
         ),
     );
@@ -196,5 +205,9 @@ async fn prompt_inventory() {
 
     let written = std::fs::write(&path, &out);
     written.expect("write the prompt inventory");
-    println!("wrote {} bytes to {}", out.len(), std::path::Path::new(&path).display());
+    println!(
+        "wrote {} bytes to {}",
+        out.len(),
+        std::path::Path::new(&path).display()
+    );
 }

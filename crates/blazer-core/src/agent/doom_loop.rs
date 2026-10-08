@@ -11,10 +11,33 @@ pub(super) fn runner_backed(manifest: Option<&str>) -> bool {
         .unwrap_or(false)
 }
 
+/// Argument keys that only ever reach the UI, never the effect of a call.
+/// `bash` takes a `description` "shown in the UI above this tool card" (and
+/// `web` takes a `title`) precisely so the model can narrate what it is about
+/// to do. Including them here made the doom-loop detector trivially defeated:
+/// repeating one identical command five times while rewording the narration
+/// produced five different signatures, so nothing ever looked like a loop.
+const COSMETIC_ARG_KEYS: &[&str] = &["description", "title", "label", "summary"];
+
+/// The arguments with the narration fields removed, so two calls that differ
+/// only in how they were described compare equal. Falls back to the raw value
+/// if it is not an object — a non-object has no keys to strip.
+pub(super) fn effectful_arguments(arguments: &serde_json::Value) -> String {
+    let Some(object) = arguments.as_object() else {
+        return arguments.to_string();
+    };
+    let mut object = object.clone();
+    for key in COSMETIC_ARG_KEYS {
+        object.remove(*key);
+    }
+    // Sorted so argument order cannot disguise a repeat either.
+    serde_json::to_string(&serde_json::Value::Object(object)).unwrap_or_default()
+}
+
 pub(super) fn batch_signature(tool_calls: &[crate::tools::parser::ToolCallRequest]) -> String {
     tool_calls
         .iter()
-        .map(|c| format!("{}|{}", c.name, c.arguments))
+        .map(|c| format!("{}|{}", c.name, effectful_arguments(&c.arguments)))
         .collect::<Vec<_>>()
         .join(";")
 }
@@ -26,8 +49,57 @@ pub(super) fn push_signature(sigs: &mut std::collections::VecDeque<String>, sig:
     sigs.push_back(sig);
 }
 
+/// Why a turn stopped, stated in terms the person can act on. Names what
+/// repeated and how many times, because "the agent got stuck" on its own
+/// gives the reader nothing to go on.
+pub(super) fn repetition_notice(repeats: usize, tools: &str) -> String {
+    format!(
+        "Turno detenido: el agente ha pedido {repeats} veces seguidas lo mismo ({tools}) y \
+         no había nadie que lo apruebe o lo rechace. Ninguna de esas llamadas se ha ejecutado. \
+         Dile qué hacer, o quita YOLO para que pueda preguntarte."
+    )
+}
+
 pub(super) fn is_doom_loop(sigs: &std::collections::VecDeque<String>) -> bool {
     sigs.len() == 3 && sigs.iter().all(|s| s == &sigs[0])
+}
+
+/// How many consecutive turns have repeated the same batch, counted back from
+/// the newest — which is the one just recorded. The signature queue is capped
+/// at three, so this saturates there.
+/// The notice when the stop came from the same RESULT coming back, not the
+/// same request.
+pub(super) fn output_repetition_notice(tools: &str) -> String {
+    format!(
+        "Turno detenido: el agente ha recibido el mismo resultado una y otra vez ({tools}) \
+         y no había nadie que lo apruebe o lo rechace. La última llamada no se ha ejecutado. \
+         Dile qué hacer, o quita YOLO para que pueda preguntarte."
+    )
+}
+
+pub(super) fn repeat_count(sigs: &std::collections::VecDeque<String>) -> usize {
+    let Some(newest) = sigs.back() else {
+        return 0;
+    };
+    sigs.iter().rev().take_while(|s| *s == newest).count()
+}
+
+/// Whether a detected loop needs the turn ended rather than a permission
+/// asked for.
+///
+/// The existing response to a loop is to force an approval prompt, which only
+/// works when a person is there to deny it. Under YOLO and under the auto
+/// modes every call is approved by definition, so the prompt is answered
+/// before it is read and the loop runs to the iteration cap — measured on a
+/// session that repeated one identical `grep` five times while the run burned
+/// the provider's request quota. Detecting a loop and then asking a question
+/// nobody is there to answer is worse than not detecting it, because it looks
+/// like a safeguard.
+///
+/// So: with a human gate, keep asking. With nobody home, end the turn and say
+/// what repeated, which is the information the person needs to unstick it.
+pub(super) fn loop_needs_human_gate(permission_mode_allows_anything: bool) -> bool {
+    !permission_mode_allows_anything
 }
 
 /// After hitting the iteration cap, decide whether to auto-continue the turn:
@@ -278,6 +350,130 @@ mod tests {
             call("read_file", serde_json::json!({"path": "b.rs"})),
         ];
         assert_eq!(batch_signature(&batch), batch_signature(&batch));
+    }
+
+    /// The exact shape seen in the TUI: one `grep` command run five times while
+    /// the model rewrote its own narration each turn. Byte-identical effect,
+    /// different `description` — and the loop went unnoticed.
+    #[test]
+    fn signature_ignores_cosmetic_description() {
+        let cmd = "grep -rn \"Status\" crates/blazer-core/src/protocol.rs";
+        let narrated = |desc: &str| {
+            call(
+                "bash",
+                serde_json::json!({
+                    "command": cmd,
+                    "description": desc,
+                    "read_after": "head -20",
+                }),
+            )
+        };
+        let s1 = batch_signature(&[narrated("Find Status lines in protocol.rs")]);
+        let s2 = batch_signature(&[narrated("Find Status variant in protocol.rs")]);
+        assert_eq!(s1, s2, "narration must not change the signature");
+
+        let mut sigs = VecDeque::new();
+        for desc in ["one", "two", "three"] {
+            push_signature(&mut sigs, batch_signature(&[narrated(desc)]));
+        }
+        assert!(
+            is_doom_loop(&sigs),
+            "three identical commands reworded must read as a doom loop"
+        );
+    }
+
+    #[test]
+    fn signature_ignores_web_title() {
+        let page = |title: &str| {
+            call(
+                "web_fetch",
+                serde_json::json!({"url": "https://example.com", "title": title}),
+            )
+        };
+        assert_eq!(
+            batch_signature(&[page("Home")]),
+            batch_signature(&[page("Página principal")])
+        );
+    }
+
+    /// Stripping narration must not make genuinely different calls look equal.
+    #[test]
+    fn signature_still_separates_effectful_differences() {
+        let with = |cmd: &str, desc: &str| {
+            call(
+                "bash",
+                serde_json::json!({"command": cmd, "description": desc}),
+            )
+        };
+        assert_ne!(
+            batch_signature(&[with("grep -rn A f.rs", "find A")]),
+            batch_signature(&[with("grep -rn B f.rs", "find A")]),
+        );
+    }
+
+    #[test]
+    fn signature_ignores_argument_order() {
+        let s1 = batch_signature(&[call(
+            "bash",
+            serde_json::json!({"command": "ls", "background": false, "cwd": "/tmp"}),
+        )]);
+        let s2 = batch_signature(&[call(
+            "bash",
+            serde_json::json!({"cwd": "/tmp", "background": false, "command": "ls"}),
+        )]);
+        assert_eq!(s1, s2);
+    }
+
+    #[test]
+    fn effectful_arguments_keeps_non_objects() {
+        assert_eq!(effectful_arguments(&serde_json::json!("bare")), "\"bare\"");
+        assert_eq!(effectful_arguments(&serde_json::json!(7)), "7");
+    }
+
+    #[test]
+    fn repeat_count_counts_consecutive_turns() {
+        let mut sigs = VecDeque::new();
+        push_signature(&mut sigs, "a".into());
+        assert_eq!(repeat_count(&sigs), 1, "the newest turn always counts");
+        push_signature(&mut sigs, "a".into());
+        assert_eq!(repeat_count(&sigs), 2);
+        assert!(
+            !is_doom_loop(&sigs),
+            "two in a row is ordinary work, not a loop"
+        );
+        push_signature(&mut sigs, "a".into());
+        assert_eq!(repeat_count(&sigs), 3);
+        assert!(is_doom_loop(&sigs));
+        // A different batch resets the run: the person does not have to wait
+        // out a repeat to get their agent back.
+        push_signature(&mut sigs, "b".into());
+        assert_eq!(repeat_count(&sigs), 1);
+        assert!(!is_doom_loop(&sigs));
+    }
+
+    /// The whole point of the change: under a mode that approves everything,
+    /// asking again is not a safeguard, it is a gesture. The turn ends instead.
+    #[test]
+    fn a_loop_with_nobody_at_the_prompt_ends_the_turn() {
+        // YOLO and the auto modes approve every call in the batch, so no prompt
+        // would ever be denied.
+        assert!(!loop_needs_human_gate(true));
+        // Default and Plan still put a person in front of it.
+        assert!(loop_needs_human_gate(false));
+    }
+
+    #[test]
+    fn the_repetition_notice_says_what_repeated_and_that_nothing_ran() {
+        let notice = repetition_notice(3, "bash, bash");
+        assert!(notice.contains('3'), "the count is in it: {notice}");
+        assert!(
+            notice.contains("bash, bash"),
+            "the tools are named: {notice}"
+        );
+        assert!(
+            notice.contains("Ninguna de esas llamadas se ha ejecutado"),
+            "and the person is told nothing ran: {notice}"
+        );
     }
 
     #[test]

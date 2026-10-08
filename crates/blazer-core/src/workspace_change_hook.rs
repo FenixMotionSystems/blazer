@@ -180,6 +180,10 @@ impl AgentHook for WorkspaceChangeHook {
         self.detect_changes(workspace_dir)
     }
 
+    fn pre_turn_is_event(&self) -> bool {
+        true
+    }
+
     fn pre_tool_use(
         &self,
         _context: crate::hooks::HookToolContext,
@@ -322,7 +326,10 @@ fn fingerprint_changed(previous: &FileFingerprint, current: &FileFingerprint) ->
     if previous.len != current.len || previous.modified_ms != current.modified_ms {
         return true;
     }
-    match (previous.text_excerpt.as_deref(), current.text_excerpt.as_deref()) {
+    match (
+        previous.text_excerpt.as_deref(),
+        current.text_excerpt.as_deref(),
+    ) {
         (Some(a), Some(b)) => a != b,
         _ => false,
     }

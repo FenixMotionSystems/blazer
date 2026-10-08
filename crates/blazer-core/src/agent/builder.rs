@@ -17,7 +17,7 @@ use crate::swarm_runtime::MailboxHub;
 use crate::todo::TodoList;
 use crate::tools::search::McpToolEntry;
 use crate::tools::system_prompt::{
-    build_tool_definitions_for_mode, prompt_tools_from_host_manifest,
+    build_tool_definitions_for_mode_on, prompt_tools_from_host_manifest,
 };
 use crate::tools::ToolExecutor;
 use crate::tools::ToolType;
@@ -911,10 +911,17 @@ impl AgentBuilder {
             })
             .unwrap_or_default();
 
+        let (prompt_date, new_day_note) =
+            session_prompt_date(&persisted_entries, chrono::Local::now().date_naive());
         let full_system_prompt = format!(
             "{}\n\n{}",
             system_prompt,
-            build_tool_definitions_for_mode(tool_runtime_hint.as_deref(), &prompt_tools, tool_mode)
+            build_tool_definitions_for_mode_on(
+                tool_runtime_hint.as_deref(),
+                &prompt_tools,
+                tool_mode,
+                &prompt_date
+            )
         );
         // What the prompt just described, to notice a mid-session change.
         let generation_tiers_seen = prompt_tools
@@ -973,8 +980,13 @@ impl AgentBuilder {
         let claude_code_skills_enabled = config.claude_code_skills_enabled;
         let builtin_customize_skill = config.builtin_customize_skill;
 
+        // `prompt_tools` moves into the Agent below; the executor keeps its own
+        // copy to describe what this agent can call.
+        let offered_tools = prompt_tools.clone();
+
         Ok(Agent {
             config,
+            cache_trace: Default::default(),
             state: AgentState::Idle,
             main_provider,
             oracle_provider,
@@ -987,6 +999,8 @@ impl AgentBuilder {
                     image_analysis_runtime,
                 );
                 te.injection_tx = Some(tool_tx);
+                te.set_offered_tools(&offered_tools);
+                te.set_ledger_context(sid.clone(), is_subagent);
                 te.set_search_keys(search_keys);
                 te.set_notice_tx(event_tx.clone());
                 te.set_claude_code_skills(claude_code_skills_enabled);
@@ -1010,6 +1024,8 @@ impl AgentBuilder {
             loaded_skills,
             system_prompt,
             tool_runtime_hint,
+            prompt_date,
+            last_call_system: None,
             prompt_tools,
             tool_mode,
             workspace_dir,
@@ -1024,7 +1040,7 @@ impl AgentBuilder {
             compaction_config,
             current_tokens,
             hooks,
-            pending_system_reminders: Vec::new(),
+            pending_system_reminders: new_day_note.into_iter().collect(),
             generation_tiers_seen,
             pending_user_reminders: Vec::new(),
             steer_pending: None,
@@ -1070,8 +1086,12 @@ impl AgentBuilder {
             real_input_token_baseline: None,
             recent_toolcall_signatures: std::collections::VecDeque::with_capacity(3),
             active_goal: None,
-            recent_goal_diffs: std::collections::VecDeque::with_capacity(super::goal::STAGNATION_WINDOW),
-            recent_goal_errors: std::collections::VecDeque::with_capacity(super::goal::STAGNATION_WINDOW),
+            recent_goal_diffs: std::collections::VecDeque::with_capacity(
+                super::goal::STAGNATION_WINDOW,
+            ),
+            recent_goal_errors: std::collections::VecDeque::with_capacity(
+                super::goal::STAGNATION_WINDOW,
+            ),
             skills_used_this_turn: Vec::new(),
             workspace_exec_used_this_turn: false,
             workspace_keep_proposed: false,
@@ -1086,9 +1106,76 @@ impl Default for AgentBuilder {
     }
 }
 
+
+/// The date a session's prompt states, and the note to give it when that is
+/// no longer today.
+///
+/// The prompt sits at the head of every cached prefix, so it states the day
+/// the session STARTED (from its `SessionStart` entry), which never changes.
+/// A session still running on a later day is told the real date at the tail of
+/// the turn, where it costs a few tokens instead of the whole cache. A new
+/// session, or one whose start cannot be read, simply states today.
+pub(crate) fn session_prompt_date(
+    entries: &[SessionEntry],
+    today: chrono::NaiveDate,
+) -> (String, Option<String>) {
+    let started = entries.iter().find_map(|entry| match entry {
+        SessionEntry::SessionStart { ts, .. } => chrono::DateTime::parse_from_rfc3339(ts)
+            .ok()
+            .map(|at| at.with_timezone(&chrono::Local).date_naive()),
+        _ => None,
+    });
+    match started {
+        Some(day) if day < today => (
+            day.format("%Y-%m-%d").to_string(),
+            Some(format!(
+                "This conversation started on {}; today's local date is now {}.",
+                day.format("%Y-%m-%d"),
+                today.format("%Y-%m-%d")
+            )),
+        ),
+        _ => (today.format("%Y-%m-%d").to_string(), None),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn start_entry(ts: &str) -> SessionEntry {
+        SessionEntry::SessionStart {
+            session_id: "s".into(),
+            project_dir: None,
+            ts: ts.into(),
+        }
+    }
+
+    /// The prompt states the day the session STARTED, so a conversation that
+    /// crosses midnight keeps its cached prefix; the new day is a tail note.
+    #[test]
+    fn the_prompt_date_is_the_sessions_first_day() {
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 10, 8).unwrap();
+        let started = start_entry(
+            &chrono::NaiveDate::from_ymd_opt(2026, 10, 7)
+                .unwrap()
+                .and_hms_opt(12, 0, 0)
+                .unwrap()
+                .and_local_timezone(chrono::Local)
+                .unwrap()
+                .to_rfc3339(),
+        );
+        let (date, note) = session_prompt_date(&[started], today);
+        assert_eq!(date, "2026-10-07");
+        let note = note.expect("a session older than today hears the new date");
+        assert!(note.contains("2026-10-08"), "{note}");
+
+        let (date, note) = session_prompt_date(&[], today);
+        assert_eq!(date, "2026-10-08", "a new session states today");
+        assert!(note.is_none());
+
+        let (date, _) = session_prompt_date(&[start_entry("not a date")], today);
+        assert_eq!(date, "2026-10-08", "an unreadable start falls back to today");
+    }
     use crate::agent::goal_judge_test_support::FakeLlmProvider;
 
     /// Build an agent whose session already has one plan on disk, and return
@@ -1623,8 +1710,14 @@ mod tests {
             "build",
         );
         let seen = everything_the_model_reads(&other);
-        assert!(!seen.contains("stream-deck"), "leaked into the prompt: {seen}");
-        assert!(!seen.contains("stream deck"), "leaked into the prompt: {seen}");
+        assert!(
+            !seen.contains("stream-deck"),
+            "leaked into the prompt: {seen}"
+        );
+        assert!(
+            !seen.contains("stream deck"),
+            "leaked into the prompt: {seen}"
+        );
         let listed = other
             .execute_plan_tool(ToolType::PlanList, &serde_json::json!({}))
             .unwrap();
@@ -1647,8 +1740,20 @@ mod tests {
     fn a_chat_without_a_project_keeps_its_plans_to_itself() {
         let store = tempfile::TempDir::new().unwrap();
         let shared = tempfile::TempDir::new().unwrap();
-        let first = web_agent(store.path(), shared.path(), "loose-1", PlansScope::Session, "build");
-        let second = web_agent(store.path(), shared.path(), "loose-2", PlansScope::Session, "build");
+        let first = web_agent(
+            store.path(),
+            shared.path(),
+            "loose-1",
+            PlansScope::Session,
+            "build",
+        );
+        let second = web_agent(
+            store.path(),
+            shared.path(),
+            "loose-2",
+            PlansScope::Session,
+            "build",
+        );
         assert_ne!(first.plans_dir, second.plans_dir);
         assert_ne!(first.todo_path, second.todo_path);
         assert!(first.plans_dir.starts_with(store.path()));
@@ -1678,7 +1783,11 @@ mod tests {
             PlansScope::Dir(project.path().to_path_buf()),
             "research",
         );
-        assert!(agent.plans_dir.starts_with(store.path()), "{:?}", agent.plans_dir);
+        assert!(
+            agent.plans_dir.starts_with(store.path()),
+            "{:?}",
+            agent.plans_dir
+        );
         assert!(!agent.plans_dir.starts_with(project.path()));
     }
 

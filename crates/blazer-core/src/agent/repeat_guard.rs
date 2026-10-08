@@ -55,7 +55,119 @@ const DEGENERATE_TAIL_BYTES: usize = 64 * 1024;
 /// Walks backwards from the end of `text` and stops at the first line that
 /// differs, so the cost is the tail and not the whole reply. Blank lines are
 /// not content: they neither count towards the streak nor break it.
+/// Longest repeating line-block the detector will consider.
+///
+/// Two is the important one: a model that announces one line and then says what
+/// it is about to do writes a TWO-line cycle, and those two lines differ from
+/// each other, so a detector that only compares a line with the line before it
+/// never sees a streak at all. Live case (2026-10-07, DeepSeek-V4-Flash in
+/// text mode): fifteen repetitions of
+///
+/// ```text
+/// Voy a leerla.
+/// Déjame leer la documentación del nodo TextEncodeQwenImage21.
+/// ```
+///
+/// Thirty lines, pattern 2, 146k of context burned, stopped by hand.
+const MAX_CYCLE_LINES: usize = 4;
+
+/// Whole repetitions of a multi-line block before it counts. A cycle of more
+/// than one line is much stronger evidence than one line repeated, so it does
+/// not need the same volume to be believable — and it cannot use the same bar,
+/// because 40 identical lines never arrive when the model is emitting a
+/// two-line preamble each time.
+const MIN_CYCLE_REPEATS: usize = 3;
+
+/// The least text a repeated block must carry to count. Short labelled lines
+/// repeat in perfectly good answers — a form with three "Firma: / Fecha:"
+/// pairs (12 characters), field labels, table separators — and three of them
+/// are not a model stuck. A narrated loop is longer: "Voy a leerla. / Déjame
+/// leer la documentación." is 40, the live one above about 80.
+const MIN_CYCLE_BLOCK_CHARS: usize = 24;
+
+/// Whether the reply has degenerated into one line written over and over, or
+/// into a short block of lines written over and over.
+///
+/// The first case is the original check, unchanged, including the handling of a
+/// trailing partial line. The second is a cycle, which the original could not
+/// see at all: with a two-line block the lines alternate, so no two adjacent
+/// lines are ever equal and the streak stayed at one forever.
 pub(super) fn is_degenerate_repetition(text: &str) -> bool {
+    one_line_repeated_to_degeneracy(text) || block_repeated_to_degeneracy(text)
+}
+
+fn block_repeated_to_degeneracy(text: &str) -> bool {
+    let lines = tail_whole_lines(text, MAX_CYCLE_LINES * (MIN_CYCLE_REPEATS + 1));
+    if lines.len() < 2 * MIN_CYCLE_REPEATS {
+        return false;
+    }
+    (2..=MAX_CYCLE_LINES).any(|period| {
+        lines.len() >= period * MIN_CYCLE_REPEATS
+            && tail_repeats_with_period(&lines, period) >= MIN_CYCLE_REPEATS
+    })
+}
+
+/// The last `limit` non-empty trimmed lines, oldest first. Only whole lines: a
+/// tail cut mid-line is the fragment case and belongs to the single-line check
+/// above, which knows how to complete it.
+fn tail_whole_lines(text: &str, limit: usize) -> Vec<&str> {
+    let mut out: Vec<&str> = Vec::new();
+    // A trailing fragment is not a line.
+    let complete = match text.rfind('\n') {
+        Some(at) => &text[..=at],
+        None => return Vec::new(),
+    };
+    let mut budget = DEGENERATE_TAIL_BYTES;
+    for line in complete.rsplit('\n') {
+        let content = line.trim();
+        if !content.is_empty() {
+            out.push(content);
+            if out.len() >= limit {
+                break;
+            }
+        }
+        budget = budget.saturating_sub(line.len() + 1);
+        if budget == 0 {
+            break;
+        }
+    }
+    out.reverse();
+    out
+}
+
+/// How many whole times the tail repeats its own last `period` entries,
+/// counting back from the newest. A partial block does not count.
+fn tail_repeats_with_period(lines: &[&str], period: usize) -> usize {
+    if period == 0 || lines.len() < period * 2 {
+        return 0;
+    }
+    let block = &lines[lines.len() - period..];
+    // The block has to be primitive — not itself one line repeated. A run of
+    // identical lines is also a valid cycle of ANY period (every pair of
+    // neighbours matches), and without this the cycle check would claim a run
+    // of 39 identical lines, which the single-line check deliberately tolerates
+    // until 40. Period 1 keeps its own, much higher, bar for exactly that
+    // reason, so the block case must not reach it.
+    if block.windows(2).all(|pair| pair[0] == pair[1]) {
+        return 0;
+    }
+    if block.iter().map(|line| line.chars().count()).sum::<usize>() < MIN_CYCLE_BLOCK_CHARS {
+        return 0;
+    }
+    let mut idx = lines.len();
+    let mut repeats = 0usize;
+    while idx >= period {
+        let start = idx - period;
+        if &lines[start..idx] != block {
+            break;
+        }
+        repeats += 1;
+        idx = start;
+    }
+    repeats
+}
+
+fn one_line_repeated_to_degeneracy(text: &str) -> bool {
     // The line still arriving, which is a fragment: it counts as the line it
     // belongs to only if that line starts with it. Every line before it ended at
     // a newline, so from the second one on they must match exactly.
@@ -69,8 +181,6 @@ pub(super) fn is_degenerate_repetition(text: &str) -> bool {
             Some(split) => split,
             None => ("", rest),
         };
-        // A line's content is its trimmed text: a line of whitespace is not a
-        // line, and trailing spaces do not make two lines different.
         let content = line.trim();
         if !content.is_empty() {
             if let Some(seen) = whole {
@@ -101,12 +211,21 @@ pub(super) fn is_degenerate_repetition(text: &str) -> bool {
     }
 }
 
+/// Identical results from one tool, within a turn, at which the model is told.
+const OUTPUT_ADVICE_AT: u32 = 3;
+/// …and at which the turn stops, through the same path as a repeated batch.
+const OUTPUT_STOP_AT: u32 = 5;
+
 #[derive(Default)]
 pub(super) struct RepeatGuard {
     /// The call being repeated, as `name` plus key-sorted arguments.
     signature: Option<String>,
     /// How many times in a row it has now been made.
     run: u32,
+    /// Results seen since the person last spoke: hash of tool + result → times.
+    outputs: std::collections::HashMap<u64, u32>,
+    /// The most times any one result has come back since then.
+    worst_output_repeat: u32,
 }
 
 impl RepeatGuard {
@@ -142,11 +261,97 @@ impl RepeatGuard {
         })
     }
 
+    /// Record what a call returned, and say so when the same result keeps
+    /// coming back.
+    ///
+    /// The argument check above only sees exact repeats. A model re-running a
+    /// command with a different slice or a reordered list sends new arguments
+    /// every time and gets the same answer (2026-10-08, up to fifteen times in
+    /// a row). The result is what says it learned nothing new.
+    pub(super) fn observe_output(
+        &mut self,
+        name: &str,
+        arguments: &serde_json::Value,
+        body: &str,
+    ) -> Option<String> {
+        if is_polling(arguments) {
+            return None;
+        }
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        name.hash(&mut hasher);
+        // Two different files that happen to read the same are two reads, not
+        // one read repeated. A shell command has no such anchor: there the
+        // output is the whole identity, which is what catches a re-run with a
+        // cosmetic change.
+        for key in ["path", "file_path", "url"] {
+            if let Some(target) = arguments.get(key).and_then(|v| v.as_str()) {
+                target.hash(&mut hasher);
+            }
+        }
+        for line in body.lines() {
+            // The log footer names a fresh file every call.
+            if !line.trim_start().starts_with("[Log: ") {
+                line.trim_end().hash(&mut hasher);
+            }
+        }
+        let times = self.outputs.entry(hasher.finish()).or_insert(0);
+        *times += 1;
+        let times = *times;
+        self.worst_output_repeat = self.worst_output_repeat.max(times);
+        match times {
+            OUTPUT_ADVICE_AT => Some(format!(
+                "[System note: `{name}` has now returned exactly this result {times} times in \
+                 this turn. Running it again, even with slightly different arguments, will not \
+                 tell you anything new. Use what you already have, or change approach.]"
+            )),
+            n if n == OUTPUT_STOP_AT - 1 => Some(format!(
+                "[System note: `{name}` returned this same result {n} times. One more identical \
+                 result ends the turn. Stop re-checking: act on it, or finish.]"
+            )),
+            _ => None,
+        }
+    }
+
+    /// Whether one result has come back often enough to stop the turn.
+    pub(super) fn output_loop(&self) -> bool {
+        self.worst_output_repeat >= OUTPUT_STOP_AT
+    }
+
+    /// `output_loop`, and if so start counting again, so a person who lets
+    /// the agent go on is not stopped again by the very next call.
+    pub(super) fn take_output_loop(&mut self) -> bool {
+        let stop = self.output_loop();
+        if stop {
+            self.outputs.clear();
+            self.worst_output_repeat = 0;
+        }
+        stop
+    }
+
+    /// The most times any one result has come back.
+    pub(super) fn worst_output_repeat(&self) -> u32 {
+        self.worst_output_repeat
+    }
+
     /// A person said something, so the streak no longer means what it meant.
     pub(super) fn user_spoke(&mut self) {
         self.signature = None;
         self.run = 0;
+        self.outputs.clear();
+        self.worst_output_repeat = 0;
     }
+}
+
+/// Waiting on something prints the same thing until it changes; that is not a
+/// loop. Recognised by the shell idioms for waiting.
+fn is_polling(arguments: &serde_json::Value) -> bool {
+    let Some(command) = arguments.get("command").and_then(|c| c.as_str()) else {
+        return false;
+    };
+    ["sleep ", "watch ", "tail -f", "--follow", "until ", "while "]
+        .iter()
+        .any(|idiom| command.contains(idiom))
 }
 
 /// Arguments as a string that does not depend on key order.
@@ -182,11 +387,94 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// Found reviewing the cycle check (2026-10-08): a form with three
+    /// short labelled pairs read as a model stuck in a loop.
+    #[test]
+    fn a_short_labelled_block_repeated_is_a_form_not_a_loop() {
+        let form = "Firma:\nFecha:\n\n".repeat(3) + "\n";
+        assert!(!is_degenerate_repetition(&form), "{form}");
+        let live = "Voy a leerla.\nDéjame leer la documentación del nodo TextEncodeQwenImage21.\n".repeat(3);
+        assert!(is_degenerate_repetition(&live), "the real cycle must still be caught");
+    }
+
+    fn python_slice(n: usize) -> serde_json::Value {
+        json!({"command": format!("python3 -c \"print(open('/tmp/w.json').read()[:{n}])\"")})
+    }
+
+    /// 2026-10-08: MiMo ran the same `python3 -c` five to fifteen times,
+    /// changing only the slice (`[:200]`, `[:170]`, `[:160]`) — different
+    /// arguments every time, so nothing caught it — and got the same output.
+    #[test]
+    fn the_same_output_again_and_again_is_a_loop_whatever_the_arguments() {
+        let mut guard = RepeatGuard::default();
+        let body = "8 TextEncodeQwenImage21 {...}\n9 KSampler {...}";
+        assert!(guard.observe_output("bash", &python_slice(200), body).is_none());
+        assert!(guard.observe_output("bash", &python_slice(170), body).is_none());
+        let advice = guard
+            .observe_output("bash", &python_slice(160), body)
+            .expect("the third identical output earns a word");
+        assert!(advice.contains("bash"), "{advice}");
+        assert!(!guard.output_loop(), "advice first, not a stop");
+        guard.observe_output("bash", &python_slice(150), body);
+        guard.observe_output("bash", &python_slice(140), body);
+        assert!(guard.output_loop(), "five identical outputs in one turn stop it");
+        assert!(guard.take_output_loop());
+        assert!(!guard.output_loop(), "taken: the next stop needs five more");
+    }
+
+    /// The log line names a fresh file every call; it says nothing about the
+    /// result and must not disguise a repeat.
+    #[test]
+    fn the_log_footer_does_not_make_an_output_new() {
+        let mut guard = RepeatGuard::default();
+        for i in 0..5 {
+            let body = format!("same result\n[Log: /home/u/.blazer/tmp/{i}.log (1 total lines). Use Bash with read_after to filter.]");
+            guard.observe_output("bash", &python_slice(i), &body);
+        }
+        assert!(guard.output_loop());
+    }
+
+    /// Waiting on something legitimately prints the same thing until it
+    /// changes: a sleep-and-check is not a loop.
+    #[test]
+    fn polling_is_not_a_loop() {
+        let mut guard = RepeatGuard::default();
+        let poll = json!({"command": "sleep 30; docker ps --filter name=comfy"});
+        for _ in 0..6 {
+            assert!(guard.observe_output("bash", &poll, "comfy  Up 2 minutes").is_none());
+        }
+        assert!(!guard.output_loop());
+    }
+
+    #[test]
+    fn different_files_with_the_same_text_are_different_reads() {
+        let mut guard = RepeatGuard::default();
+        for i in 0..6 {
+            guard.observe_output("read_file", &json!({"path": format!("/tmp/f{i}.txt")}), "same");
+        }
+        assert!(!guard.output_loop());
+    }
+
+    #[test]
+    fn a_person_stepping_in_resets_the_output_count() {
+        let mut guard = RepeatGuard::default();
+        for _ in 0..4 {
+            guard.observe_output("read_file", &json!({"path": "a"}), "same");
+        }
+        guard.user_spoke();
+        guard.observe_output("read_file", &json!({"path": "a"}), "same");
+        assert!(!guard.output_loop());
+    }
+
     #[test]
     fn a_call_made_once_is_not_a_loop() {
         let mut guard = RepeatGuard::default();
-        assert!(guard.observe("web_search", &json!({"query": "a"})).is_none());
-        assert!(guard.observe("web_search", &json!({"query": "b"})).is_none());
+        assert!(guard
+            .observe("web_search", &json!({"query": "a"}))
+            .is_none());
+        assert!(guard
+            .observe("web_search", &json!({"query": "b"}))
+            .is_none());
     }
 
     #[test]
@@ -320,6 +608,86 @@ mod tests {
 
     /// Trailing spaces come out of how a stream is chunked, not out of meaning:
     /// they must not disguise the streak.
+    /// The live case, 2026-10-07: DeepSeek-V4-Flash in text mode repeated a
+    /// TWO-line block fifteen times. Thirty lines, 146k of context, and the
+    /// machine never bogged down — the stream just kept arriving, so only a
+    /// person stopped it. No two adjacent lines are equal, so the original
+    /// single-line streak stayed at one and saw nothing.
+    #[test]
+    fn a_two_line_block_repeated_over_and_over_is_degenerate() {
+        let text = repeats(
+            "Voy a leerla.\nDéjame leer la documentación del nodo TextEncodeQwenImage21.",
+            6,
+        );
+        assert!(
+            is_degenerate_repetition(&text),
+            "six repetitions of a two-line block is stuck, not progress"
+        );
+    }
+
+    /// Three is the bar for a multi-line block, because a cycle is far stronger
+    /// evidence than a repeated line. One or two is a model thinking out loud.
+    #[test]
+    fn one_or_two_repetitions_of_a_block_is_not_degenerate() {
+        let block = "Voy a leerla.\nDéjame leer la documentación.";
+        assert!(!is_degenerate_repetition(&repeats(block, 1)));
+        assert!(!is_degenerate_repetition(&repeats(block, 2)));
+        assert!(is_degenerate_repetition(&repeats(block, 3)));
+    }
+
+    /// A block that ends mid-repeat is still stuck; the check must not need a
+    /// whole number of copies to be there.
+    #[test]
+    fn a_block_repetition_cut_short_still_counts() {
+        let text = format!(
+            "{}Voy a leerla.",
+            repeats("Voy a leerla.\nDéjame leer la documentación.", 4)
+        );
+        assert!(is_degenerate_repetition(&text));
+    }
+
+    /// The dangerous false positive: a run of identical lines is ALSO a
+    /// two-line cycle, so the cycle check has to leave it to the single-line
+    /// check and its much higher bar. Thirty-nine is not degenerate.
+    #[test]
+    fn a_plain_run_of_identical_lines_is_still_only_judged_at_forty() {
+        let line = "sigo pensando en el mismo nodo";
+        assert!(!is_degenerate_repetition(&format!("{line}\n").repeat(39)));
+        assert!(is_degenerate_repetition(&format!("{line}\n").repeat(40)));
+    }
+
+    /// Prose that happens to repeat a line is not a cycle of a BLOCK, and a
+    /// table has different rows, so neither may trip it.
+    #[test]
+    fn a_table_of_forty_rows_is_not_a_cycle() {
+        let mut table = String::new();
+        for i in 0..40 {
+            table.push_str(&format!("| nodo-{i} | listo |\n"));
+        }
+        assert!(!is_degenerate_repetition(&table));
+    }
+
+    /// A real answer: forty lines, all similar in shape, none of them cycling.
+    /// A check that only asked "does this line match one higher up" would call
+    /// this degenerate.
+    #[test]
+    fn a_long_ordinary_answer_is_not_a_cycle() {
+        let mut answer = String::new();
+        for i in 0..40 {
+            answer.push_str(&format!(
+                "El nodo {i} arranca sin intervencion de red y escribe en cola local.\n"
+            ));
+        }
+        assert!(!is_degenerate_repetition(&answer));
+    }
+
+    /// `n` copies of `block`, one per line, newline-terminated. `str::repeat`
+    /// would concatenate without a break and weld the last line of one copy to
+    /// the first of the next, which is not what a repeating reply looks like.
+    fn repeats(block: &str, n: usize) -> String {
+        (0..n).map(|_| block).collect::<Vec<_>>().join("\n") + "\n"
+    }
+
     #[test]
     fn trailing_spaces_do_not_disguise_the_streak() {
         let padded = (0..DEGENERATE_REPEAT_LINES)
