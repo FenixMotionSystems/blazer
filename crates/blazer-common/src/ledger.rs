@@ -1,0 +1,1139 @@
+//! The spending ledger: one entry per model call (spec:
+//! `design-notes/diseno/2026-10-03-libro-de-gastos-v1.md`, which develops
+//! `2026-09-27-control-de-gasto.md`).
+//!
+//! Three rules shape it:
+//!
+//! * **Entries, not totals.** Every call is a line with its own id; totals by
+//!   day, provider, model or session are derived when read. Merging two ledgers
+//!   (a TUI's and a server's) is a union by id, so a call is never counted twice.
+//! * **A price is stamped at write time.** If a provider changes its rates next
+//!   month, last month's lines keep what they cost then.
+//! * **Unknown is not zero.** A call whose model has no price carries no cost and
+//!   is counted separately; a total never quietly drops it into a `0.00`.
+//!
+//! Nothing is written until a program calls [`activate`]. Tests and library
+//! users that never do pay nothing and touch no disk.
+
+use crate::cache_diag::CacheNote;
+use crate::cost::{CostPrecision, ModelCost, TokenUsage};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::RwLock;
+
+/// Where a cost figure comes from, best first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CostSource {
+    /// The provider said what the call cost.
+    Provider,
+    /// Real token counts (cache split included) times a known price.
+    Computed,
+    /// Priced, but a maximum: the provider did not say how much was cached.
+    Estimated,
+    /// The model has no known price.
+    #[default]
+    Unknown,
+}
+
+/// What was bought.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Modality {
+    /// A call to a language model.
+    #[default]
+    Llm,
+    Image,
+    Video,
+}
+
+impl Modality {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Llm => "llm",
+            Self::Image => "image",
+            Self::Video => "video",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LedgerEntry {
+    pub id: String,
+    /// RFC 3339, UTC.
+    pub ts: String,
+    /// `tui`, `web`, `coder`, …
+    pub surface: String,
+    pub session_id: String,
+    #[serde(default)]
+    pub subagent: bool,
+    pub provider: String,
+    pub model: String,
+    /// Language model call, image or video. Older lines have none: they are LLM.
+    #[serde(default)]
+    pub modality: Modality,
+    /// For image and video: how many billing units were charged (images,
+    /// seconds…) and what the unit is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    /// Who actually served the call, when the provider says (an OpenRouter
+    /// upstream, for instance).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
+    /// Total prompt tokens, cached ones included.
+    pub input_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
+    pub output_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    #[serde(default)]
+    pub cost_source: CostSource,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache: Option<CacheNote>,
+}
+
+impl LedgerEntry {
+    /// Share of the prompt served from cache, when the provider said.
+    pub fn hit_rate(&self) -> Option<f64> {
+        let cached = self.cached_input_tokens?;
+        (self.input_tokens > 0).then(|| cached as f64 / self.input_tokens as f64)
+    }
+}
+
+/// Price one call against a known rate card. Pure; [`price_call`] adds the lookup.
+pub fn price_with(cost: Option<ModelCost>, usage: &TokenUsage) -> (Option<f64>, CostSource) {
+    let Some(cost) = cost else {
+        return (None, CostSource::Unknown);
+    };
+    let estimate = cost.estimate(usage);
+    let source = match estimate.precision {
+        CostPrecision::Exact => CostSource::Computed,
+        CostPrecision::UpperBound | CostPrecision::Approximate => CostSource::Estimated,
+    };
+    (Some(estimate.usd), source)
+}
+
+type PriceMemo = std::collections::HashMap<(String, String), Option<ModelCost>>;
+static PRICES: std::sync::OnceLock<std::sync::Mutex<PriceMemo>> = std::sync::OnceLock::new();
+
+/// Forget remembered prices (after the price book changes).
+pub fn forget_prices() {
+    if let Some(memo) = PRICES.get() {
+        if let Ok(mut memo) = memo.lock() {
+            memo.clear();
+        }
+    }
+}
+
+/// Price a call by looking `(provider, model)` up. The lookup parses a large
+/// catalogue, so it is remembered per pair for the life of the process.
+pub fn price_call(provider: &str, model: &str, usage: &TokenUsage) -> (Option<f64>, CostSource) {
+    let memo = PRICES.get_or_init(Default::default);
+    let key = (provider.to_string(), model.to_string());
+    let cached = memo.lock().ok().and_then(|m| m.get(&key).copied());
+    let cost = match cached {
+        Some(cost) => cost,
+        None => {
+            let anchor = std::env::current_dir().ok();
+            let cost = crate::cost::cost_for_model(anchor.as_deref(), provider, model);
+            if let Ok(mut m) = memo.lock() {
+                m.insert(key, cost);
+            }
+            cost
+        }
+    };
+    price_with(cost, usage)
+}
+
+// ── storage ──────────────────────────────────────────────────────────────────
+
+/// The default directory: `$BLAZER_LEDGER_DIR`, else `~/.blazer/ledger`.
+pub fn default_dir() -> Option<PathBuf> {
+    if let Ok(dir) = std::env::var("BLAZER_LEDGER_DIR") {
+        if !dir.trim().is_empty() {
+            return Some(PathBuf::from(dir));
+        }
+    }
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .ok()?;
+    Some(PathBuf::from(home).join(".blazer").join("ledger"))
+}
+
+#[derive(Clone, Debug)]
+pub struct Ledger {
+    dir: PathBuf,
+}
+
+impl Ledger {
+    pub fn new(dir: impl Into<PathBuf>) -> Self {
+        Self { dir: dir.into() }
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn file_for(&self, ts: &str) -> PathBuf {
+        // `2026-10-03T…` → `2026-10.jsonl`; anything malformed goes to a
+        // catch-all rather than being lost.
+        let month = ts
+            .get(..7)
+            .filter(|m| m.as_bytes().get(4) == Some(&b'-'))
+            .unwrap_or("undated");
+        self.dir.join(format!("{month}.jsonl"))
+    }
+
+    /// Append one entry as one line. A single `write` in append mode, so two
+    /// processes writing the same month do not interleave inside a line.
+    pub fn append(&self, entry: &LedgerEntry) -> std::io::Result<()> {
+        std::fs::create_dir_all(&self.dir)?;
+        let mut line = serde_json::to_string(entry)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        line.push('\n');
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(self.file_for(&entry.ts))?;
+        file.write_all(line.as_bytes())
+    }
+
+    /// Everything on disk, oldest first, each id once. Lines that do not parse
+    /// are skipped: a half-written line must not hide the rest of the ledger.
+    pub fn read_all(&self) -> Vec<LedgerEntry> {
+        let Ok(dir) = std::fs::read_dir(&self.dir) else {
+            return Vec::new();
+        };
+        let mut files: Vec<PathBuf> = dir
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
+            .collect();
+        files.sort();
+        read_files(&files)
+    }
+
+    /// One month only (`2026-10`): what a screen that shows "this month" needs,
+    /// without parsing years of history.
+    pub fn read_month(&self, month: &str) -> Vec<LedgerEntry> {
+        read_files(&[self.dir.join(format!("{month}.jsonl"))])
+    }
+}
+
+/// A month file already parsed, valid while the file is the same size and was
+/// last written at the same moment. A header that wants "what has this session
+/// cost" every second would otherwise parse the whole month every second.
+type MonthStamp = (u64, Option<std::time::SystemTime>);
+static MONTH_CACHE: std::sync::Mutex<
+    Option<BTreeMap<PathBuf, (MonthStamp, std::sync::Arc<Vec<LedgerEntry>>)>>,
+> = std::sync::Mutex::new(None);
+
+impl Ledger {
+    /// [`Ledger::read_month`], but reusing the last parse when the file has not
+    /// changed since.
+    pub fn read_month_cached(&self, month: &str) -> std::sync::Arc<Vec<LedgerEntry>> {
+        let path = self.dir.join(format!("{month}.jsonl"));
+        let stamp: MonthStamp = match std::fs::metadata(&path) {
+            Ok(meta) => (meta.len(), meta.modified().ok()),
+            Err(_) => return std::sync::Arc::new(Vec::new()),
+        };
+        let mut guard = MONTH_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let cache = guard.get_or_insert_with(BTreeMap::new);
+        if let Some((seen, entries)) = cache.get(&path) {
+            if *seen == stamp {
+                return entries.clone();
+            }
+        }
+        let entries = std::sync::Arc::new(read_files(std::slice::from_ref(&path)));
+        cache.insert(path, (stamp, entries.clone()));
+        entries
+    }
+
+    /// Everything from `start_day` (`2026-10-01`) up to now, oldest first,
+    /// reading only the month files that can hold it.
+    pub fn read_since(&self, start_day: &str) -> Vec<LedgerEntry> {
+        let mut out: Vec<LedgerEntry> = Vec::new();
+        for month in months_from(start_day) {
+            out.extend(self.read_month_cached(&month).iter().cloned());
+        }
+        out.retain(|e| e.ts.get(..10).is_some_and(|day| day >= start_day));
+        out
+    }
+}
+
+/// `2026-08-17` → `["2026-08", "2026-09", "2026-10"]` (as of today).
+pub fn months_from(start_day: &str) -> Vec<String> {
+    let Some((year, month)) = start_day.get(..7).and_then(|m| {
+        Some((
+            m.get(..4)?.parse::<i32>().ok()?,
+            m.get(5..7)?.parse::<u32>().ok()?,
+        ))
+    }) else {
+        return Vec::new();
+    };
+    let today = chrono::Utc::now().date_naive();
+    let (mut y, mut m) = (year, month);
+    let mut out = Vec::new();
+    while (y, m)
+        <= (
+            chrono::Datelike::year(&today),
+            chrono::Datelike::month(&today),
+        )
+        && out.len() < 600
+    {
+        out.push(format!("{y:04}-{m:02}"));
+        if m == 12 {
+            y += 1;
+            m = 1;
+        } else {
+            m += 1;
+        }
+    }
+    out
+}
+
+/// A span of time a screen can ask about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Period {
+    Today,
+    /// The last seven days, today included.
+    Week,
+    /// This calendar month.
+    Month,
+    /// This calendar quarter.
+    Quarter,
+    Year,
+    All,
+}
+
+impl Period {
+    pub const ALL: [Period; 6] = [
+        Self::Today,
+        Self::Week,
+        Self::Month,
+        Self::Quarter,
+        Self::Year,
+        Self::All,
+    ];
+
+    /// The first day (`YYYY-MM-DD`) the period covers, as of `today`.
+    pub fn start_day(self, today: chrono::NaiveDate) -> String {
+        use chrono::Datelike;
+        let start = match self {
+            Self::Today => today,
+            Self::Week => today - chrono::Duration::days(6),
+            Self::Month => today.with_day(1).unwrap_or(today),
+            Self::Quarter => {
+                let first_month = (today.month0() / 3) * 3 + 1;
+                chrono::NaiveDate::from_ymd_opt(today.year(), first_month, 1).unwrap_or(today)
+            }
+            Self::Year => chrono::NaiveDate::from_ymd_opt(today.year(), 1, 1).unwrap_or(today),
+            Self::All => return "0000-00-00".to_string(),
+        };
+        start.format("%Y-%m-%d").to_string()
+    }
+}
+
+impl Ledger {
+    /// The entries of `period`, as of `today`. `All` reads every file.
+    pub fn read_period(&self, period: Period, today: chrono::NaiveDate) -> Vec<LedgerEntry> {
+        if period == Period::All {
+            return self.read_all();
+        }
+        self.read_since(&period.start_day(today))
+    }
+
+    /// How many month files the ledger holds and how many bytes they take: what
+    /// a "clear old months" question must show before anyone confirms it.
+    pub fn disk_usage(&self) -> (usize, u64) {
+        let Ok(dir) = std::fs::read_dir(&self.dir) else {
+            return (0, 0);
+        };
+        let mut files = 0;
+        let mut bytes = 0;
+        for entry in dir.flatten() {
+            if entry.path().extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                files += 1;
+                bytes += entry.metadata().map(|m| m.len()).unwrap_or(0);
+            }
+        }
+        (files, bytes)
+    }
+}
+
+fn read_files(files: &[PathBuf]) -> Vec<LedgerEntry> {
+    let mut seen = std::collections::HashSet::new();
+    let mut entries = Vec::new();
+    for file in files {
+        let Ok(text) = std::fs::read_to_string(file) else {
+            continue;
+        };
+        for line in text.lines() {
+            if let Ok(entry) = serde_json::from_str::<LedgerEntry>(line) {
+                if seen.insert(entry.id.clone()) {
+                    entries.push(entry);
+                }
+            }
+        }
+    }
+    entries.sort_by(|a, b| a.ts.cmp(&b.ts));
+    entries
+}
+
+static ACTIVE: RwLock<Option<Ledger>> = RwLock::new(None);
+
+/// Turn the ledger on for this process.
+pub fn activate(dir: impl Into<PathBuf>) {
+    if let Ok(mut active) = ACTIVE.write() {
+        *active = Some(Ledger::new(dir));
+    }
+}
+
+pub fn deactivate() {
+    if let Ok(mut active) = ACTIVE.write() {
+        *active = None;
+    }
+}
+
+/// The active ledger, if any.
+pub fn active() -> Option<Ledger> {
+    ACTIVE.read().ok().and_then(|a| a.clone())
+}
+
+/// Write an entry to the active ledger; does nothing when none is active.
+/// Failure is logged, never raised: the ledger must not stop a conversation.
+pub fn record(entry: &LedgerEntry) {
+    if let Some(ledger) = active() {
+        if let Err(error) = ledger.append(entry) {
+            tracing::warn!(target: "blazer::ledger", %error, "could not write a ledger entry");
+        }
+    }
+}
+
+// ── reading it back ──────────────────────────────────────────────────────────
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GroupBy {
+    Day,
+    Provider,
+    Model,
+    Session,
+    Endpoint,
+    Modality,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Row {
+    pub key: String,
+    pub calls: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    /// Cached tokens over the calls that reported a split.
+    pub cached_tokens: u64,
+    /// Prompt tokens of just those calls, so `cached / reported` is honest.
+    pub input_with_split: u64,
+    pub cache_write_tokens: u64,
+    /// Sum of the costs that are known.
+    pub cost_usd: f64,
+    /// Calls with no price: the real total is higher than `cost_usd`.
+    pub unpriced_calls: u64,
+    /// Calls whose figure is a maximum rather than the bill.
+    pub estimated_calls: u64,
+    pub latency_ms_total: u64,
+    pub latency_calls: u64,
+}
+
+impl Row {
+    pub fn hit_rate(&self) -> Option<f64> {
+        (self.input_with_split > 0)
+            .then(|| self.cached_tokens as f64 / self.input_with_split as f64)
+    }
+
+    /// Average generation speed is not derivable from a call alone; this is
+    /// the plain mean latency.
+    pub fn mean_latency_ms(&self) -> Option<u64> {
+        (self.latency_calls > 0).then(|| self.latency_ms_total / self.latency_calls)
+    }
+}
+
+fn key_of(entry: &LedgerEntry, group: GroupBy) -> String {
+    match group {
+        GroupBy::Day => entry.ts.get(..10).unwrap_or("undated").to_string(),
+        GroupBy::Provider => entry.provider.clone(),
+        GroupBy::Model => format!("{}/{}", entry.provider, entry.model),
+        GroupBy::Session => entry.session_id.clone(),
+        GroupBy::Endpoint => entry.endpoint.clone().unwrap_or_else(|| "—".into()),
+        GroupBy::Modality => entry.modality.as_str().to_string(),
+    }
+}
+
+/// Group and total. Rows come back sorted by key.
+pub fn summarize(entries: &[LedgerEntry], group: GroupBy) -> Vec<Row> {
+    let mut rows: BTreeMap<String, Row> = BTreeMap::new();
+    for entry in entries {
+        let key = key_of(entry, group);
+        let row = rows.entry(key.clone()).or_insert_with(|| Row {
+            key,
+            ..Row::default()
+        });
+        row.calls += 1;
+        row.input_tokens += entry.input_tokens;
+        row.output_tokens += entry.output_tokens;
+        if let Some(cached) = entry.cached_input_tokens {
+            row.cached_tokens += cached.min(entry.input_tokens);
+            row.input_with_split += entry.input_tokens;
+        }
+        row.cache_write_tokens += entry.cache_write_tokens.unwrap_or(0);
+        match entry.cost_usd {
+            Some(usd) => row.cost_usd += usd,
+            None => row.unpriced_calls += 1,
+        }
+        if entry.cost_source == CostSource::Estimated {
+            row.estimated_calls += 1;
+        }
+        if let Some(ms) = entry.latency_ms {
+            row.latency_ms_total += ms;
+            row.latency_calls += 1;
+        }
+    }
+    rows.into_values().collect()
+}
+
+/// One row summing everything.
+pub fn total(entries: &[LedgerEntry]) -> Row {
+    let mut all =
+        summarize(entries, GroupBy::Provider)
+            .into_iter()
+            .fold(Row::default(), |mut acc, row| {
+                acc.calls += row.calls;
+                acc.input_tokens += row.input_tokens;
+                acc.output_tokens += row.output_tokens;
+                acc.cached_tokens += row.cached_tokens;
+                acc.input_with_split += row.input_with_split;
+                acc.cache_write_tokens += row.cache_write_tokens;
+                acc.cost_usd += row.cost_usd;
+                acc.unpriced_calls += row.unpriced_calls;
+                acc.estimated_calls += row.estimated_calls;
+                acc.latency_ms_total += row.latency_ms_total;
+                acc.latency_calls += row.latency_calls;
+                acc
+            });
+    all.key = "total".into();
+    all
+}
+
+/// Entries whose timestamp starts with `prefix` (`2026-10` for a month,
+/// `2026-10-03` for a day).
+pub fn in_period<'a>(entries: &'a [LedgerEntry], prefix: &str) -> Vec<&'a LedgerEntry> {
+    entries
+        .iter()
+        .filter(|e| e.ts.starts_with(prefix))
+        .collect()
+}
+
+fn csv_field(value: &str) -> String {
+    if value.contains([',', '"', '\n']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
+    }
+}
+
+/// Every entry as CSV, one line per call. An unknown cost is an empty cell.
+pub fn to_csv(entries: &[LedgerEntry]) -> String {
+    let mut out = String::from(
+        "time,surface,session,subagent,provider,model,modality,units,unit,endpoint,input_tokens,cached_tokens,cache_write_tokens,output_tokens,latency_ms,cost_usd,cost_source,cache_note,id\n",
+    );
+    for e in entries {
+        let source = serde_json::to_value(e.cost_source)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default();
+        let note = e
+            .cache
+            .as_ref()
+            .map(crate::cache_diag::describe)
+            .unwrap_or_default();
+        let cells = [
+            e.ts.clone(),
+            e.surface.clone(),
+            e.session_id.clone(),
+            e.subagent.to_string(),
+            e.provider.clone(),
+            e.model.clone(),
+            e.modality.as_str().to_string(),
+            e.units.map(|v| v.to_string()).unwrap_or_default(),
+            e.unit.clone().unwrap_or_default(),
+            e.endpoint.clone().unwrap_or_default(),
+            e.input_tokens.to_string(),
+            e.cached_input_tokens
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+            e.cache_write_tokens
+                .map(|v| v.to_string())
+                .unwrap_or_default(),
+            e.output_tokens.to_string(),
+            e.latency_ms.map(|v| v.to_string()).unwrap_or_default(),
+            e.cost_usd.map(|v| format!("{v:.6}")).unwrap_or_default(),
+            source,
+            note,
+            e.id.clone(),
+        ];
+        out.push_str(
+            &cells
+                .iter()
+                .map(|c| csv_field(c))
+                .collect::<Vec<_>>()
+                .join(","),
+        );
+        out.push('\n');
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn entry(
+        id: &str,
+        ts: &str,
+        provider: &str,
+        model: &str,
+        input: u64,
+        cached: Option<u64>,
+        output: u64,
+        cost: Option<f64>,
+    ) -> LedgerEntry {
+        LedgerEntry {
+            id: id.into(),
+            ts: ts.into(),
+            surface: "tui".into(),
+            session_id: "s1".into(),
+            subagent: false,
+            provider: provider.into(),
+            model: model.into(),
+            modality: Modality::Llm,
+            units: None,
+            unit: None,
+            endpoint: None,
+            input_tokens: input,
+            cached_input_tokens: cached,
+            cache_write_tokens: None,
+            output_tokens: output,
+            latency_ms: Some(1000),
+            cost_usd: cost,
+            cost_source: if cost.is_some() {
+                CostSource::Computed
+            } else {
+                CostSource::Unknown
+            },
+            cache: None,
+        }
+    }
+
+    #[test]
+    fn periods_start_where_a_person_expects() {
+        let day = |y, m, d| chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap();
+        let today = day(2026, 11, 18);
+        assert_eq!(Period::Today.start_day(today), "2026-11-18");
+        assert_eq!(
+            Period::Week.start_day(today),
+            "2026-11-12",
+            "seven days, today included"
+        );
+        assert_eq!(Period::Month.start_day(today), "2026-11-01");
+        assert_eq!(
+            Period::Quarter.start_day(today),
+            "2026-10-01",
+            "Q4 starts in October"
+        );
+        assert_eq!(Period::Year.start_day(today), "2026-01-01");
+        assert_eq!(Period::Quarter.start_day(day(2026, 2, 3)), "2026-01-01");
+    }
+
+    #[test]
+    fn a_week_reaches_back_into_the_previous_month() {
+        let dir = tmp();
+        let ledger = Ledger::new(dir.path());
+        let today = chrono::Utc::now().date_naive();
+        let yesterday = today - chrono::Duration::days(1);
+        let long_ago = today - chrono::Duration::days(40);
+        for (id, day) in [("a", today), ("b", yesterday), ("c", long_ago)] {
+            ledger
+                .append(&entry(
+                    id,
+                    &format!("{}T10:00:00Z", day.format("%Y-%m-%d")),
+                    "p",
+                    "m",
+                    10,
+                    None,
+                    1,
+                    Some(0.5),
+                ))
+                .unwrap();
+        }
+        let week = ledger.read_period(Period::Week, today);
+        let ids: Vec<&str> = week.iter().map(|e| e.id.as_str()).collect();
+        assert!(
+            ids.contains(&"a") && ids.contains(&"b") && !ids.contains(&"c"),
+            "{ids:?}"
+        );
+        assert_eq!(ledger.read_period(Period::All, today).len(), 3);
+    }
+
+    #[test]
+    fn the_cached_month_follows_the_file() {
+        let dir = tmp();
+        let ledger = Ledger::new(dir.path());
+        ledger
+            .append(&entry(
+                "a",
+                "2026-10-03T10:00:00Z",
+                "p",
+                "m",
+                10,
+                None,
+                1,
+                Some(0.5),
+            ))
+            .unwrap();
+        assert_eq!(ledger.read_month_cached("2026-10").len(), 1);
+        ledger
+            .append(&entry(
+                "b",
+                "2026-10-03T10:05:00Z",
+                "p",
+                "m",
+                10,
+                None,
+                1,
+                Some(0.5),
+            ))
+            .unwrap();
+        assert_eq!(
+            ledger.read_month_cached("2026-10").len(),
+            2,
+            "a bigger file is read again"
+        );
+    }
+
+    fn tmp() -> tempfile::TempDir {
+        tempfile::tempdir().unwrap()
+    }
+
+    #[test]
+    fn what_is_appended_comes_back_in_time_order() {
+        let dir = tmp();
+        let ledger = Ledger::new(dir.path());
+        ledger
+            .append(&entry(
+                "b",
+                "2026-10-03T12:00:00Z",
+                "p",
+                "m",
+                10,
+                None,
+                1,
+                None,
+            ))
+            .unwrap();
+        ledger
+            .append(&entry(
+                "a",
+                "2026-10-03T11:00:00Z",
+                "p",
+                "m",
+                10,
+                None,
+                1,
+                None,
+            ))
+            .unwrap();
+        let ids: Vec<_> = ledger.read_all().into_iter().map(|e| e.id).collect();
+        assert_eq!(ids, vec!["a", "b"]);
+    }
+
+    #[test]
+    fn each_month_gets_its_own_file() {
+        let dir = tmp();
+        let ledger = Ledger::new(dir.path());
+        ledger
+            .append(&entry(
+                "a",
+                "2026-09-30T23:59:00Z",
+                "p",
+                "m",
+                1,
+                None,
+                1,
+                None,
+            ))
+            .unwrap();
+        ledger
+            .append(&entry(
+                "b",
+                "2026-10-01T00:01:00Z",
+                "p",
+                "m",
+                1,
+                None,
+                1,
+                None,
+            ))
+            .unwrap();
+        assert!(dir.path().join("2026-09.jsonl").exists());
+        assert!(dir.path().join("2026-10.jsonl").exists());
+    }
+
+    #[test]
+    fn the_same_call_written_twice_counts_once() {
+        let dir = tmp();
+        let ledger = Ledger::new(dir.path());
+        let e = entry("same", "2026-10-03T12:00:00Z", "p", "m", 10, None, 1, None);
+        ledger.append(&e).unwrap();
+        ledger.append(&e).unwrap();
+        assert_eq!(ledger.read_all().len(), 1);
+    }
+
+    #[test]
+    fn a_torn_line_does_not_hide_the_rest() {
+        let dir = tmp();
+        let ledger = Ledger::new(dir.path());
+        ledger
+            .append(&entry(
+                "a",
+                "2026-10-03T12:00:00Z",
+                "p",
+                "m",
+                1,
+                None,
+                1,
+                None,
+            ))
+            .unwrap();
+        let path = dir.path().join("2026-10.jsonl");
+        let mut text = std::fs::read_to_string(&path).unwrap();
+        text.push_str("{\"id\":\"half\",\"ts\":\n");
+        std::fs::write(&path, text).unwrap();
+        ledger
+            .append(&entry(
+                "c",
+                "2026-10-03T13:00:00Z",
+                "p",
+                "m",
+                1,
+                None,
+                1,
+                None,
+            ))
+            .unwrap();
+        let ids: Vec<_> = ledger.read_all().into_iter().map(|e| e.id).collect();
+        assert_eq!(ids, vec!["a", "c"]);
+    }
+
+    #[test]
+    fn one_month_can_be_read_without_the_others() {
+        let dir = tmp();
+        let ledger = Ledger::new(dir.path());
+        ledger
+            .append(&entry(
+                "a",
+                "2026-09-30T23:59:00Z",
+                "p",
+                "m",
+                1,
+                None,
+                1,
+                None,
+            ))
+            .unwrap();
+        ledger
+            .append(&entry(
+                "b",
+                "2026-10-01T00:01:00Z",
+                "p",
+                "m",
+                1,
+                None,
+                1,
+                None,
+            ))
+            .unwrap();
+        let ids: Vec<_> = ledger
+            .read_month("2026-10")
+            .into_iter()
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(ids, vec!["b"]);
+        assert!(ledger.read_month("2025-01").is_empty());
+    }
+
+    #[test]
+    fn an_empty_or_missing_directory_is_just_an_empty_ledger() {
+        let dir = tmp();
+        assert!(Ledger::new(dir.path().join("nope")).read_all().is_empty());
+    }
+
+    #[test]
+    fn totals_keep_unknown_cost_apart_from_zero() {
+        let entries = vec![
+            entry(
+                "1",
+                "2026-10-03T10:00:00Z",
+                "prima",
+                "mimo",
+                1000,
+                Some(900),
+                100,
+                Some(0.002),
+            ),
+            entry(
+                "2",
+                "2026-10-03T11:00:00Z",
+                "prima",
+                "mimo",
+                1000,
+                Some(0),
+                100,
+                Some(0.010),
+            ),
+            entry(
+                "3",
+                "2026-10-03T12:00:00Z",
+                "local",
+                "ornith",
+                500,
+                None,
+                50,
+                None,
+            ),
+        ];
+        let rows = summarize(&entries, GroupBy::Provider);
+        let prima = rows.iter().find(|r| r.key == "prima").unwrap();
+        assert_eq!(prima.calls, 2);
+        assert!((prima.cost_usd - 0.012).abs() < 1e-9);
+        assert_eq!(prima.unpriced_calls, 0);
+        assert_eq!(prima.hit_rate(), Some(0.45));
+        let local = rows.iter().find(|r| r.key == "local").unwrap();
+        assert_eq!(
+            local.unpriced_calls, 1,
+            "an unpriced call is counted, not zeroed"
+        );
+        assert_eq!(local.hit_rate(), None, "no split reported means no rate");
+    }
+
+    #[test]
+    fn the_hit_rate_only_counts_calls_that_reported_a_split() {
+        let entries = vec![
+            entry(
+                "1",
+                "2026-10-03T10:00:00Z",
+                "p",
+                "m",
+                1000,
+                Some(1000),
+                1,
+                Some(0.0),
+            ),
+            entry(
+                "2",
+                "2026-10-03T10:01:00Z",
+                "p",
+                "m",
+                9000,
+                None,
+                1,
+                Some(0.0),
+            ),
+        ];
+        assert_eq!(total(&entries).hit_rate(), Some(1.0));
+    }
+
+    #[test]
+    fn grouping_by_day_and_by_model() {
+        let entries = vec![
+            entry("1", "2026-10-02T23:00:00Z", "p", "a", 1, None, 1, Some(1.0)),
+            entry("2", "2026-10-03T01:00:00Z", "p", "b", 1, None, 1, Some(2.0)),
+            entry("3", "2026-10-03T02:00:00Z", "p", "b", 1, None, 1, Some(3.0)),
+        ];
+        let days = summarize(&entries, GroupBy::Day);
+        assert_eq!(
+            days.iter()
+                .map(|r| (r.key.as_str(), r.calls))
+                .collect::<Vec<_>>(),
+            vec![("2026-10-02", 1), ("2026-10-03", 2)]
+        );
+        let models = summarize(&entries, GroupBy::Model);
+        assert_eq!(
+            models.iter().find(|r| r.key == "p/b").unwrap().cost_usd,
+            5.0
+        );
+    }
+
+    #[test]
+    fn periods_are_selected_by_prefix() {
+        let entries = vec![
+            entry("1", "2026-09-30T23:00:00Z", "p", "m", 1, None, 1, None),
+            entry("2", "2026-10-03T01:00:00Z", "p", "m", 1, None, 1, None),
+        ];
+        assert_eq!(in_period(&entries, "2026-10").len(), 1);
+        assert_eq!(in_period(&entries, "2026-10-03").len(), 1);
+    }
+
+    #[test]
+    fn csv_escapes_and_leaves_unknown_cells_empty() {
+        let mut e = entry(
+            "id1",
+            "2026-10-03T10:00:00Z",
+            "p",
+            "weird,model\"x",
+            10,
+            None,
+            2,
+            None,
+        );
+        e.latency_ms = None;
+        let csv = to_csv(&[e]);
+        let line = csv.lines().nth(1).unwrap();
+        assert!(line.contains("\"weird,model\"\"x\""), "{line}");
+        assert!(line.contains(",unknown,"), "{line}");
+        assert!(csv
+            .lines()
+            .next()
+            .unwrap()
+            .starts_with("time,surface,session"));
+    }
+
+    #[test]
+    fn an_old_line_without_the_newer_fields_still_reads() {
+        let old = r#"{"id":"x","ts":"2026-10-03T10:00:00Z","surface":"tui","session_id":"s","provider":"p","model":"m","input_tokens":5,"output_tokens":1}"#;
+        let e: LedgerEntry = serde_json::from_str(old).unwrap();
+        assert_eq!(e.cost_source, CostSource::Unknown);
+        assert_eq!(e.cached_input_tokens, None);
+        assert!(!e.subagent);
+    }
+
+    // ---- pricing ------------------------------------------------------
+
+    const RATES: ModelCost = ModelCost {
+        input: 0.435,
+        output: 0.87,
+        cache_read: Some(0.0036),
+        cache_write: Some(0.435),
+    };
+
+    #[test]
+    fn a_known_split_prices_exactly() {
+        let usage = TokenUsage {
+            input: 27_391,
+            output: 200,
+            cached_input: Some(26_816),
+            cache_write_input: Some(512),
+        };
+        let (usd, source) = price_with(Some(RATES), &usage);
+        assert_eq!(source, CostSource::Computed);
+        // 63 fresh × 0.435 + 26816 cached × 0.0036 + 512 written × 0.435
+        // + 200 out × 0.87, per million = $0.000520663.
+        assert!((usd.unwrap() - 0.000_520_663).abs() < 1e-9, "{usd:?}");
+    }
+
+    #[test]
+    fn a_missing_split_is_a_maximum_not_the_bill() {
+        let usage = TokenUsage {
+            input: 27_391,
+            output: 200,
+            cached_input: None,
+            cache_write_input: None,
+        };
+        let (usd, source) = price_with(Some(RATES), &usage);
+        assert_eq!(source, CostSource::Estimated);
+        assert!(usd.unwrap() > 0.01);
+    }
+
+    #[test]
+    fn no_price_means_no_cost_at_all() {
+        let (usd, source) = price_with(
+            None,
+            &TokenUsage {
+                input: 5,
+                output: 1,
+                cached_input: None,
+                cache_write_input: None,
+            },
+        );
+        assert_eq!((usd, source), (None, CostSource::Unknown));
+    }
+
+    #[test]
+    fn recording_with_nothing_active_writes_nothing() {
+        deactivate();
+        let dir = tmp();
+        record(&entry(
+            "x",
+            "2026-10-03T10:00:00Z",
+            "p",
+            "m",
+            1,
+            None,
+            1,
+            None,
+        ));
+        assert!(Ledger::new(dir.path()).read_all().is_empty());
+        assert!(active().is_none());
+    }
+
+    #[test]
+    fn images_and_video_are_told_apart_and_summed_separately() {
+        let mut image = entry(
+            "img",
+            "2026-10-03T10:00:00Z",
+            "fal",
+            "muse",
+            0,
+            None,
+            0,
+            Some(0.011),
+        );
+        image.modality = Modality::Image;
+        image.units = Some(1.0);
+        image.unit = Some("image".into());
+        let llm = entry(
+            "llm",
+            "2026-10-03T10:01:00Z",
+            "prima",
+            "mimo",
+            1000,
+            None,
+            10,
+            Some(0.002),
+        );
+        let rows = summarize(&[image.clone(), llm], GroupBy::Modality);
+        let by = |k: &str| rows.iter().find(|r| r.key == k).unwrap().cost_usd;
+        assert!((by("image") - 0.011).abs() < 1e-9);
+        assert!((by("llm") - 0.002).abs() < 1e-9);
+        let csv = to_csv(&[image]);
+        assert!(csv.lines().next().unwrap().contains("modality,units,unit"));
+        assert!(
+            csv.lines().nth(1).unwrap().contains(",image,1,image,"),
+            "{csv}"
+        );
+    }
+
+    #[test]
+    fn a_line_from_before_modalities_existed_is_an_llm_call() {
+        let old = r#"{"id":"x","ts":"2026-10-03T10:00:00Z","surface":"tui","session_id":"s","provider":"p","model":"m","input_tokens":5,"output_tokens":1}"#;
+        let e: LedgerEntry = serde_json::from_str(old).unwrap();
+        assert_eq!(e.modality, Modality::Llm);
+        assert_eq!(e.units, None);
+    }
+}

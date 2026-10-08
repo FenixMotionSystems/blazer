@@ -336,6 +336,28 @@ fn bare_model_id(id: &str) -> &str {
 /// `None` means unpriced — a local endpoint, or a model models.dev carries no
 /// `cost` for — and callers must render nothing for it.
 pub fn cost_for_model(anchor: Option<&Path>, provider: &str, model: &str) -> Option<ModelCost> {
+    cost_for_model_using(
+        anchor,
+        provider,
+        model,
+        crate::price_book::default_path().as_deref(),
+    )
+}
+
+/// [`cost_for_model`] with the price book's location explicit. A price the
+/// provider itself reported (recorded by `/probe`) beats the catalogue, which
+/// may not know the provider at all or may be out of date.
+pub fn cost_for_model_using(
+    anchor: Option<&Path>,
+    provider: &str,
+    model: &str,
+    price_book: Option<&Path>,
+) -> Option<ModelCost> {
+    if let Some(literal) =
+        price_book.and_then(|path| crate::price_book::PriceBook::load(path).get(provider, model))
+    {
+        return Some(literal);
+    }
     // `resolve_direct_provider` already applies the full precedence chain
     // (const seeds → baked snapshot → refreshed cache → user/project files, last
     // wins), so whatever it hands back is the hand-set entry when there is one.
@@ -427,6 +449,36 @@ pub fn estimate_session_cost<'a>(
         estimate,
         unpriced_turns,
     })
+}
+
+#[cfg(test)]
+mod price_book_precedence_tests {
+    use super::*;
+
+    #[test]
+    fn a_price_the_provider_reported_beats_the_catalogue() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prices.json");
+        let mut book = crate::price_book::PriceBook::default();
+        let literal = ModelCost {
+            input: 9.0,
+            output: 18.0,
+            cache_read: None,
+            cache_write: None,
+        };
+        // A provider and model no catalogue has ever heard of.
+        book.set("brand-new-inference-co", "fast-model-1", literal);
+        book.save(&path).unwrap();
+        assert_eq!(
+            cost_for_model_using(None, "brand-new-inference-co", "fast-model-1", Some(&path)),
+            Some(literal)
+        );
+        // Without the book the same pair is simply unpriced — never a zero.
+        assert_eq!(
+            cost_for_model_using(None, "brand-new-inference-co", "fast-model-1", None),
+            None
+        );
+    }
 }
 
 #[cfg(test)]

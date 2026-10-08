@@ -1,0 +1,1451 @@
+//! `/cost` — the spending screen.
+//!
+//! Everything comes from the spending ledger (one line per language-model call,
+//! image or video, written as it happens), so this screen, `/usage`, `/status`
+//! and the header can never disagree: they add up the same lines.
+//!
+//! Period across the top (today · week · month · quarter · year · all), a view
+//! under it (per model, per day, per kind, per provider, this conversation,
+//! accounts), scrolling for the long ones. Accounts asks the providers that
+//! publish a balance, when that view is opened — never in the background.
+//!
+//! Spec: `design-notes/diseno/2026-10-03-libro-de-gastos-v1.md`.
+
+use super::modals::hints;
+use super::modals::{centered_rect, AppModal};
+use super::text_utils::compact_token_count;
+use super::theme::Theme;
+use super::*;
+use blazer_common::balance::{self, Balance};
+use blazer_common::ledger::{self, CostSource, GroupBy, LedgerEntry, Period, Row};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::{
+    style::{Modifier, Style},
+    text::{Line, Span},
+    widgets::{Clear, Paragraph},
+    Frame,
+};
+use std::sync::{Arc, Mutex};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CostView {
+    Models,
+    Days,
+    Kinds,
+    Providers,
+    Conversation,
+    Accounts,
+}
+
+impl CostView {
+    const ALL: [CostView; 6] = [
+        Self::Models,
+        Self::Days,
+        Self::Kinds,
+        Self::Providers,
+        Self::Conversation,
+        Self::Accounts,
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Models => "costm-view-models",
+            Self::Days => "costm-view-days",
+            Self::Kinds => "costm-view-kinds",
+            Self::Providers => "costm-view-providers",
+            Self::Conversation => "costm-view-conversation",
+            Self::Accounts => "costm-view-accounts",
+        }
+    }
+}
+
+fn period_key(period: Period) -> &'static str {
+    match period {
+        Period::Today => "costm-period-today",
+        Period::Week => "costm-period-week",
+        Period::Month => "costm-period-month",
+        Period::Quarter => "costm-period-quarter",
+        Period::Year => "costm-period-year",
+        Period::All => "costm-period-all",
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AccountState {
+    /// The provider publishes no balance endpoint.
+    NoEndpoint,
+    Loading,
+    Ready(Balance),
+    Failed(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct AccountRow {
+    pub provider: String,
+    pub state: AccountState,
+}
+
+#[derive(Clone)]
+pub struct CostModal {
+    pub period: Period,
+    pub view: CostView,
+    pub scroll: usize,
+    /// The period's entries, oldest first.
+    entries: Vec<LedgerEntry>,
+    /// The ledger ids of the conversation that was open.
+    conversation_ids: Vec<String>,
+    ledger_on: bool,
+    /// Month files on disk and their size, for the footer.
+    disk: (usize, u64),
+    pub accounts: Arc<Mutex<Vec<AccountRow>>>,
+    accounts_asked: bool,
+    /// What the last export or refresh said.
+    pub notice: Option<String>,
+    /// Entries read from this computer's ledger.
+    local: Vec<LedgerEntry>,
+    /// The server's side, when the TUI is talking to one.
+    server_url: Option<String>,
+    server: Arc<Mutex<ServerLedger>>,
+    merged_version: u64,
+}
+
+/// What the server answered to `GET /api/ledger`.
+#[derive(Default)]
+pub struct ServerLedger {
+    pub status: ServerStatus,
+    pub entries: Vec<LedgerEntry>,
+    /// Bumped on every arrival, so the screen knows to merge again.
+    pub version: u64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum ServerStatus {
+    /// Not talking to a server.
+    #[default]
+    None,
+    Loading,
+    Ready {
+        calls: usize,
+        truncated: bool,
+    },
+    /// The server has no ledger switched on.
+    Off,
+    Failed(String),
+}
+
+/// Local and server entries as one list: by id, so a call both sides saw
+/// counts once. Oldest first.
+pub fn merge_entries(local: &[LedgerEntry], server: &[LedgerEntry]) -> Vec<LedgerEntry> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out: Vec<LedgerEntry> = local
+        .iter()
+        .chain(server.iter())
+        .filter(|e| seen.insert(e.id.clone()))
+        .cloned()
+        .collect();
+    out.sort_by(|a, b| a.ts.cmp(&b.ts));
+    out
+}
+
+/// Parse the server's answer; the error says what was wrong with it.
+pub fn parse_server_ledger(
+    json: &serde_json::Value,
+) -> Result<(ServerStatus, Vec<LedgerEntry>), String> {
+    if json.get("enabled").and_then(|v| v.as_bool()) == Some(false) {
+        return Ok((ServerStatus::Off, Vec::new()));
+    }
+    let entries: Vec<LedgerEntry> = serde_json::from_value(
+        json.get("entries")
+            .cloned()
+            .ok_or("the server answered without «entries»")?,
+    )
+    .map_err(|e| format!("unreadable entries: {e}"))?;
+    let truncated = json
+        .get("truncated")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    Ok((
+        ServerStatus::Ready {
+            calls: entries.len(),
+            truncated,
+        },
+        entries,
+    ))
+}
+
+/// One printable table row.
+struct TableRow {
+    key: String,
+    row: Row,
+}
+
+impl CostModal {
+    pub fn from_entries(
+        entries: Vec<LedgerEntry>,
+        conversation_ids: Vec<String>,
+        period: Period,
+        ledger_on: bool,
+    ) -> Self {
+        Self {
+            period,
+            view: CostView::Models,
+            scroll: 0,
+            local: entries.clone(),
+            entries,
+            conversation_ids,
+            ledger_on,
+            disk: (0, 0),
+            accounts: Arc::new(Mutex::new(Vec::new())),
+            accounts_asked: false,
+            notice: None,
+            server_url: None,
+            server: Arc::new(Mutex::new(ServerLedger::default())),
+            merged_version: 0,
+        }
+    }
+
+    /// Ask the server for its side of the period. No-op without a server.
+    pub fn fetch_server(&mut self) {
+        let Some(url) = self.server_url.clone() else {
+            return;
+        };
+        let since = self.period.start_day(chrono::Utc::now().date_naive());
+        let state = self.server.clone();
+        {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.status = ServerStatus::Loading;
+            guard.entries.clear();
+            guard.version += 1;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        handle.spawn(async move {
+            let base = App::server_http_base_url(&url);
+            let answer = async {
+                let response = App::server_http_client()
+                    .get(format!("{base}/api/ledger"))
+                    .query(&[("since", since.as_str())])
+                    .send()
+                    .await
+                    .map_err(|e| format!("could not reach the server: {e}"))?;
+                if !response.status().is_success() {
+                    return Err(format!("the server answered {}", response.status()));
+                }
+                let json: serde_json::Value = response
+                    .json()
+                    .await
+                    .map_err(|e| format!("unreadable answer: {e}"))?;
+                parse_server_ledger(&json)
+            }
+            .await;
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            match answer {
+                Ok((status, entries)) => {
+                    guard.status = status;
+                    guard.entries = entries;
+                }
+                Err(error) => {
+                    guard.status = ServerStatus::Failed(error);
+                    guard.entries.clear();
+                }
+            }
+            guard.version += 1;
+        });
+    }
+
+    /// Fold the server's entries in when new ones have arrived.
+    pub fn sync_server(&mut self) {
+        let guard = self.server.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.version == self.merged_version {
+            return;
+        }
+        let merged = merge_entries(&self.local, &guard.entries);
+        self.merged_version = guard.version;
+        drop(guard);
+        self.entries = merged;
+    }
+
+    pub fn server_status(&self) -> ServerStatus {
+        self.server
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .status
+            .clone()
+    }
+
+    pub fn total(&self) -> Row {
+        ledger::total(&self.entries)
+    }
+
+    fn rows(&self, group: GroupBy) -> Vec<TableRow> {
+        let mut rows: Vec<TableRow> = ledger::summarize(&self.entries, group)
+            .into_iter()
+            .map(|row| TableRow {
+                key: row.key.clone(),
+                row,
+            })
+            .collect();
+        match group {
+            // Newest day first.
+            GroupBy::Day => rows.sort_by(|a, b| b.key.cmp(&a.key)),
+            _ => rows.sort_by(|a, b| {
+                b.row
+                    .cost_usd
+                    .partial_cmp(&a.row.cost_usd)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(b.row.calls.cmp(&a.row.calls))
+            }),
+        }
+        rows
+    }
+
+    fn conversation_calls(&self) -> Vec<&LedgerEntry> {
+        self.entries
+            .iter()
+            .filter(|e| self.conversation_ids.contains(&e.session_id))
+            .collect()
+    }
+
+    pub fn next_period(&mut self, delta: isize) {
+        let all = Period::ALL;
+        let at = all.iter().position(|p| *p == self.period).unwrap_or(0) as isize;
+        self.period = all[(at + delta).rem_euclid(all.len() as isize) as usize];
+        self.scroll = 0;
+    }
+
+    pub fn next_view(&mut self, delta: isize) {
+        let at = CostView::ALL
+            .iter()
+            .position(|v| *v == self.view)
+            .unwrap_or(0) as isize;
+        self.view = CostView::ALL[(at + delta).rem_euclid(CostView::ALL.len() as isize) as usize];
+        self.scroll = 0;
+    }
+}
+
+/// A bar `width` cells wide, `share` of it filled.
+fn bar(share: f64, width: usize) -> String {
+    let filled = ((share.clamp(0.0, 1.0) * width as f64).round() as usize).min(width);
+    format!("{}{}", "█".repeat(filled), "░".repeat(width - filled))
+}
+
+fn dollars(usd: f64) -> String {
+    super::app_spend::money(usd)
+}
+
+fn pct(rate: Option<f64>) -> String {
+    rate.map(|r| format!("{:.0}%", r * 100.0))
+        .unwrap_or_else(|| "—".to_string())
+}
+
+fn clip(text: &str, width: usize) -> String {
+    if text.chars().count() <= width {
+        format!("{text:<width$}")
+    } else {
+        let head: String = text.chars().take(width.saturating_sub(1)).collect();
+        format!("{head}…")
+    }
+}
+
+fn human_bytes(bytes: u64) -> String {
+    if bytes >= 1_000_000 {
+        format!("{:.1} MB", bytes as f64 / 1_000_000.0)
+    } else {
+        format!("{:.0} KB", (bytes as f64 / 1000.0).max(1.0))
+    }
+}
+
+impl App {
+    /// `/cost`: open the screen, on `view` and the month.
+    pub(super) fn open_cost_modal(&mut self, view: CostView) {
+        let today = chrono::Utc::now().date_naive();
+        let period = Period::Month;
+        let (entries, on, disk) = match ledger::active() {
+            Some(active) => (active.read_period(period, today), true, active.disk_usage()),
+            None => (Vec::new(), false, (0, 0)),
+        };
+        let mut modal =
+            CostModal::from_entries(entries, self.conversation_ledger_ids(), period, on);
+        modal.disk = disk;
+        modal.view = view;
+        if self.resolved_connection_mode_snapshot() == "server" {
+            let url = self.resolved_server_url_snapshot();
+            if !url.trim().is_empty() {
+                modal.server_url = Some(url);
+                modal.fetch_server();
+            }
+        }
+        if view == CostView::Accounts {
+            self.ask_accounts(&mut modal);
+        }
+        self.modal = Some(AppModal::Cost(modal));
+        self.modal_scroll = 0;
+    }
+
+    /// Reload the period's entries from the ledger.
+    fn reload_cost_modal(modal: &mut CostModal) {
+        let today = chrono::Utc::now().date_naive();
+        if let Some(active) = ledger::active() {
+            modal.local = active.read_period(modal.period, today);
+            modal.disk = active.disk_usage();
+            modal.ledger_on = true;
+        } else {
+            modal.local.clear();
+            modal.ledger_on = false;
+        }
+        modal.entries = modal.local.clone();
+        modal.merged_version = 0;
+        modal.fetch_server();
+        modal.sync_server();
+        modal.scroll = 0;
+    }
+
+    /// Ask every provider that publishes a balance, once per opening.
+    fn ask_accounts(&self, modal: &mut CostModal) {
+        if modal.accounts_asked {
+            return;
+        }
+        modal.accounts_asked = true;
+        let cwd = std::env::current_dir().ok();
+        let catalog = blazer_common::llm::load_direct_provider_catalog(cwd.as_deref());
+        let mut rows: Vec<AccountRow> = Vec::new();
+        let mut jobs: Vec<(usize, balance::BalanceKind, String, Option<String>)> = Vec::new();
+        for entry in &catalog {
+            let spent_here = modal.entries.iter().any(|e| e.provider == entry.id);
+            let kind = balance::kind_for(&entry.id, &entry.base_url);
+            // Only the providers that matter here: one with a balance to ask
+            // for, or one this period actually spent money on.
+            if kind.is_none() && !spent_here {
+                continue;
+            }
+            let state = match kind {
+                None => AccountState::NoEndpoint,
+                Some(kind) => match account_key(entry) {
+                    Some(key) => {
+                        // A LiteLLM proxy is asked at its own address, without the
+                        // OpenAI-style `/v1` the chat calls use.
+                        let base = (kind == balance::BalanceKind::LiteLlm).then(|| {
+                            entry
+                                .base_url
+                                .trim_end_matches('/')
+                                .trim_end_matches("/v1")
+                                .to_string()
+                        });
+                        jobs.push((rows.len(), kind, key, base));
+                        AccountState::Loading
+                    }
+                    None => AccountState::Failed("no key configured for it".to_string()),
+                },
+            };
+            rows.push(AccountRow {
+                provider: entry.id.clone(),
+                state,
+            });
+        }
+        // Providers the ledger knows that the catalog does not (fal, for the
+        // generation tools).
+        for provider in modal
+            .entries
+            .iter()
+            .map(|e| e.provider.clone())
+            .collect::<std::collections::BTreeSet<_>>()
+        {
+            if rows.iter().any(|r| r.provider == provider) {
+                continue;
+            }
+            if provider == "fal" {
+                // fal's balance needs an ADMIN key, a different one from the key
+                // that generates; it is only read, never used to generate.
+                let state = match fal_admin_key() {
+                    Some(key) => {
+                        jobs.push((rows.len(), balance::BalanceKind::Fal, key, None));
+                        AccountState::Loading
+                    }
+                    None => AccountState::Failed(tr!(self, "costm-fal-needs-admin").to_string()),
+                };
+                rows.push(AccountRow { provider, state });
+                continue;
+            }
+            rows.push(AccountRow {
+                provider,
+                state: AccountState::NoEndpoint,
+            });
+        }
+        *modal.accounts.lock().unwrap_or_else(|e| e.into_inner()) = rows;
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        for (index, kind, key, base) in jobs {
+            let accounts = modal.accounts.clone();
+            handle.spawn(async move {
+                let state = match balance::fetch(kind, &key, base.as_deref()).await {
+                    Ok(balance) => AccountState::Ready(balance),
+                    Err(error) => AccountState::Failed(error),
+                };
+                if let Some(row) = accounts
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get_mut(index)
+                {
+                    row.state = state;
+                }
+            });
+        }
+    }
+
+    /// Keys while the screen is open. Every key is consumed.
+    pub(super) fn handle_cost_modal_key(&mut self, key: KeyEvent) -> bool {
+        if !matches!(self.modal, Some(AppModal::Cost(_))) {
+            return false;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let Some(AppModal::Cost(mut modal)) = self.modal.take() else {
+            return false;
+        };
+        let mut keep = true;
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') => keep = false,
+            KeyCode::Char('c') if ctrl => keep = false,
+            KeyCode::Left | KeyCode::Char('h') => {
+                modal.next_period(-1);
+                Self::reload_cost_modal(&mut modal);
+            }
+            KeyCode::Right | KeyCode::Char('l') => {
+                modal.next_period(1);
+                Self::reload_cost_modal(&mut modal);
+            }
+            KeyCode::Char(c @ '1'..='6') => {
+                modal.period = Period::ALL[(c as usize) - ('1' as usize)];
+                Self::reload_cost_modal(&mut modal);
+            }
+            KeyCode::Tab => {
+                modal.next_view(1);
+                if modal.view == CostView::Accounts {
+                    self.ask_accounts(&mut modal);
+                }
+            }
+            KeyCode::BackTab => {
+                modal.next_view(-1);
+                if modal.view == CostView::Accounts {
+                    self.ask_accounts(&mut modal);
+                }
+            }
+            KeyCode::Up | KeyCode::Char('k') => modal.scroll = modal.scroll.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => modal.scroll += 1,
+            KeyCode::PageUp => modal.scroll = modal.scroll.saturating_sub(10),
+            KeyCode::PageDown => modal.scroll += 10,
+            KeyCode::Home => modal.scroll = 0,
+            KeyCode::End => modal.scroll = usize::MAX / 2,
+            KeyCode::Char('r') => {
+                Self::reload_cost_modal(&mut modal);
+                modal.accounts_asked = false;
+                if modal.view == CostView::Accounts {
+                    self.ask_accounts(&mut modal);
+                }
+                modal.notice = Some(tr!(self, "costm-reloaded").to_string());
+            }
+            KeyCode::Char('e') => {
+                let dir = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
+                modal.notice = Some(self.export_cost_csv(&modal, &dir));
+            }
+            _ => {}
+        }
+        if keep {
+            self.modal = Some(AppModal::Cost(modal));
+        }
+        true
+    }
+
+    /// Write the period's entries as CSV into `dir`; the message says where.
+    pub(super) fn export_cost_csv(&self, modal: &CostModal, dir: &std::path::Path) -> String {
+        let name = format!(
+            "blazer-cost-{}-{}.csv",
+            modal.period_name(),
+            chrono::Utc::now().format("%Y-%m-%d")
+        );
+        let path = dir.join(name);
+        match std::fs::write(&path, ledger::to_csv(&modal.entries)) {
+            Ok(()) => i18n::t(
+                &self.lang,
+                "cost-csv-done",
+                &[
+                    ("path", &path.display().to_string()),
+                    ("rows", &modal.entries.len().to_string()),
+                ],
+            )
+            .to_string(),
+            Err(error) => i18n::t(
+                &self.lang,
+                "cost-csv-failed",
+                &[
+                    ("path", &path.display().to_string()),
+                    ("error", &error.to_string()),
+                ],
+            )
+            .to_string(),
+        }
+    }
+}
+
+impl CostModal {
+    fn period_name(&self) -> &'static str {
+        match self.period {
+            Period::Today => "today",
+            Period::Week => "week",
+            Period::Month => "month",
+            Period::Quarter => "quarter",
+            Period::Year => "year",
+            Period::All => "all",
+        }
+    }
+}
+
+/// fal's admin key, for reading the balance and usage: `FAL_ADMIN_KEY`, or a
+/// «fal-admin» entry saved with `/gen key fal-admin`. Never shown.
+fn fal_admin_key() -> Option<String> {
+    if let Ok(value) = std::env::var("FAL_ADMIN_KEY") {
+        if !value.trim().is_empty() {
+            return Some(value.trim().to_string());
+        }
+    }
+    let namespaces: Vec<String> = ["tui", "server", "shared"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    blazer_common::auth::resolve_provider_api_key(&namespaces, "fal-admin")
+}
+
+/// The key to ask a provider's balance with. Never shown.
+fn account_key(entry: &blazer_common::llm::DirectProviderCatalogEntry) -> Option<String> {
+    if let Some(name) = &entry.api_key_env {
+        if let Ok(value) = std::env::var(name) {
+            if !value.trim().is_empty() {
+                return Some(value.trim().to_string());
+            }
+        }
+    }
+    let namespaces: Vec<String> = ["tui", "server", "shared"]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    blazer_common::auth::resolve_provider_api_key(&namespaces, &entry.id)
+        .or_else(|| entry.api_key.clone().filter(|k| !k.trim().is_empty()))
+}
+
+// ---- drawing --------------------------------------------------------------
+
+fn tab_line(app: &App, theme: &Theme, labels: Vec<(String, bool)>) -> Line<'static> {
+    let _ = app;
+    let mut spans = vec![Span::raw(" ")];
+    for (label, selected) in labels {
+        let style = if selected {
+            Style::default()
+                .fg(theme.bg)
+                .bg(theme.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(theme.fg_dim)
+        };
+        spans.push(Span::styled(format!(" {label} "), style));
+        spans.push(Span::raw(" "));
+    }
+    Line::from(spans)
+}
+
+/// Lines above the scrolling part: period, total, view.
+fn header_lines(app: &App, theme: &Theme, modal: &CostModal) -> Vec<Line<'static>> {
+    let dim = Style::default().fg(theme.fg_dim);
+    let mut lines = Vec::new();
+    lines.push(tab_line(
+        app,
+        theme,
+        Period::ALL
+            .iter()
+            .map(|p| {
+                (
+                    i18n::t_simple(&app.lang, period_key(*p)).to_string(),
+                    *p == modal.period,
+                )
+            })
+            .collect(),
+    ));
+    lines.push(Line::default());
+    if !modal.ledger_on && modal.server_status() == ServerStatus::None {
+        lines.push(Line::from(Span::styled(
+            format!(" {}", tr!(app, "cost-off")),
+            Style::default().fg(theme.warning),
+        )));
+        return lines;
+    }
+    let total = modal.total();
+    lines.push(Line::from(vec![
+        Span::raw(" "),
+        Span::styled(
+            dollars(total.cost_usd),
+            Style::default()
+                .fg(theme.success)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            format!(
+                "   {} · in {} (cache {}) · out {}",
+                super::app_usage::calls_phrase(&app.lang, total.calls),
+                compact_token_count(total.input_tokens),
+                pct(total.hit_rate()),
+                compact_token_count(total.output_tokens),
+            ),
+            Style::default().fg(theme.fg),
+        ),
+    ]));
+    let mut notes: Vec<String> = Vec::new();
+    if total.unpriced_calls > 0 {
+        notes.push(
+            i18n::t(
+                &app.lang,
+                "cost-unpriced",
+                &[("n", &total.unpriced_calls.to_string())],
+            )
+            .to_string(),
+        );
+    }
+    if total.estimated_calls > 0 {
+        notes.push(
+            i18n::t(
+                &app.lang,
+                "cost-estimated",
+                &[("n", &total.estimated_calls.to_string())],
+            )
+            .to_string(),
+        );
+    }
+    let server_note = match modal.server_status() {
+        ServerStatus::None => None,
+        ServerStatus::Loading => Some((tr!(app, "costm-server-loading").to_string(), theme.fg_dim)),
+        ServerStatus::Ready { calls, truncated } => {
+            let mut text = i18n::t(
+                &app.lang,
+                "costm-server-ready",
+                &[(
+                    "calls",
+                    &super::app_usage::calls_phrase(&app.lang, calls as u64),
+                )],
+            )
+            .to_string();
+            if truncated {
+                text.push(' ');
+                text.push_str(&tr!(app, "costm-server-truncated"));
+            }
+            Some((text, theme.fg_dim))
+        }
+        ServerStatus::Off => Some((tr!(app, "costm-server-off").to_string(), theme.warning)),
+        ServerStatus::Failed(why) => Some((
+            i18n::t(&app.lang, "costm-server-failed", &[("why", &why)]).to_string(),
+            theme.error,
+        )),
+    };
+    if let Some((text, color)) = server_note {
+        lines.push(Line::from(Span::styled(
+            format!(" {text}"),
+            Style::default().fg(color),
+        )));
+    }
+    for note in notes {
+        lines.push(Line::from(Span::styled(
+            format!(" {note}"),
+            Style::default().fg(theme.warning),
+        )));
+    }
+    lines.push(Line::default());
+    lines.push(tab_line(
+        app,
+        theme,
+        CostView::ALL
+            .iter()
+            .map(|v| {
+                (
+                    i18n::t_simple(&app.lang, v.key()).to_string(),
+                    *v == modal.view,
+                )
+            })
+            .collect(),
+    ));
+    lines.push(Line::from(Span::styled(
+        " ".to_string() + &"─".repeat(60),
+        dim,
+    )));
+    lines
+}
+
+fn table_header(app: &App, theme: &Theme, key_label: &str, key_width: usize) -> Line<'static> {
+    Line::from(Span::styled(
+        format!(
+            " {} {:>6} {:>7} {:>6} {:>7}  {:>9}  {}",
+            clip(key_label, key_width),
+            tr!(app, "costm-col-calls"),
+            tr!(app, "costm-col-in"),
+            tr!(app, "costm-col-cache"),
+            tr!(app, "costm-col-out"),
+            tr!(app, "costm-col-cost"),
+            tr!(app, "costm-col-share"),
+        ),
+        Style::default()
+            .fg(theme.fg_dim)
+            .add_modifier(Modifier::BOLD),
+    ))
+}
+
+fn table_lines(
+    app: &App,
+    theme: &Theme,
+    modal: &CostModal,
+    group: GroupBy,
+    key_label: &str,
+) -> Vec<Line<'static>> {
+    let rows = modal.rows(group);
+    let total = modal.total().cost_usd;
+    let key_width = 34;
+    let mut lines = vec![table_header(app, theme, key_label, key_width)];
+    if rows.is_empty() {
+        lines.push(Line::from(Span::styled(
+            format!(" {}", tr!(app, "costm-empty")),
+            Style::default().fg(theme.fg_dim),
+        )));
+        return lines;
+    }
+    for TableRow { key, row } in rows {
+        let share = if total > 0.0 {
+            row.cost_usd / total
+        } else {
+            0.0
+        };
+        let floor = if row.unpriced_calls > 0 { "+?" } else { "" };
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!(" {} ", clip(&key, key_width)),
+                Style::default().fg(theme.fg),
+            ),
+            Span::styled(
+                format!(
+                    "{:>6} {:>7} {:>6} {:>7}  ",
+                    row.calls,
+                    compact_token_count(row.input_tokens),
+                    pct(row.hit_rate()),
+                    compact_token_count(row.output_tokens),
+                ),
+                Style::default().fg(theme.fg_dim),
+            ),
+            Span::styled(
+                format!("{:>9}", format!("{}{floor}", dollars(row.cost_usd))),
+                Style::default().fg(theme.success),
+            ),
+            Span::styled(
+                format!("  {}", bar(share, 12)),
+                Style::default().fg(theme.accent),
+            ),
+        ]));
+    }
+    lines
+}
+
+fn conversation_lines(app: &App, theme: &Theme, modal: &CostModal) -> Vec<Line<'static>> {
+    let calls = modal.conversation_calls();
+    if calls.is_empty() {
+        return vec![Line::from(Span::styled(
+            format!(" {}", tr!(app, "cost-session-empty")),
+            Style::default().fg(theme.fg_dim),
+        ))];
+    }
+    app.call_lines(&calls)
+        .into_iter()
+        .map(|text| {
+            Line::from(Span::styled(
+                format!(" {text}"),
+                Style::default().fg(theme.fg),
+            ))
+        })
+        .collect()
+}
+
+fn accounts_lines(app: &App, theme: &Theme, modal: &CostModal) -> Vec<Line<'static>> {
+    let rows = modal
+        .accounts
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    if rows.is_empty() {
+        return vec![Line::from(Span::styled(
+            format!(" {}", tr!(app, "costm-accounts-none")),
+            Style::default().fg(theme.fg_dim),
+        ))];
+    }
+    let mut lines = vec![Line::from(Span::styled(
+        format!(" {}", tr!(app, "costm-accounts-intro")),
+        Style::default().fg(theme.fg_dim),
+    ))];
+    lines.push(Line::default());
+    for row in rows {
+        let spent: f64 = modal
+            .entries
+            .iter()
+            .filter(|e| e.provider == row.provider)
+            .filter_map(|e| e.cost_usd)
+            .sum();
+        let (text, style) = match &row.state {
+            AccountState::NoEndpoint => (
+                tr!(app, "costm-account-no-endpoint").to_string(),
+                Style::default().fg(theme.fg_dim),
+            ),
+            AccountState::Loading => (
+                tr!(app, "costm-account-loading").to_string(),
+                Style::default().fg(theme.warning),
+            ),
+            AccountState::Failed(why) => (
+                i18n::t(&app.lang, "costm-account-failed", &[("why", why)]).to_string(),
+                Style::default().fg(theme.error),
+            ),
+            AccountState::Ready(balance) => {
+                let mut parts = Vec::new();
+                if let Some(left) = balance.remaining_usd {
+                    parts.push(
+                        i18n::t(
+                            &app.lang,
+                            "costm-account-left",
+                            &[("amount", &dollars(left))],
+                        )
+                        .to_string(),
+                    );
+                }
+                if !balance.note.is_empty() {
+                    parts.push(balance.note.clone());
+                }
+                (parts.join(" · "), Style::default().fg(theme.success))
+            }
+        };
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!(" {} ", clip(&row.provider, 22)),
+                Style::default().fg(theme.fg),
+            ),
+            Span::styled(
+                format!("{:>10}  ", dollars(spent)),
+                Style::default().fg(theme.fg_dim),
+            ),
+            Span::styled(text, style),
+        ]));
+    }
+    lines.push(Line::default());
+    lines.push(Line::from(Span::styled(
+        format!(" {}", tr!(app, "costm-accounts-spent-note")),
+        Style::default().fg(theme.fg_dim),
+    )));
+    lines
+}
+
+fn body_lines(app: &App, theme: &Theme, modal: &CostModal) -> Vec<Line<'static>> {
+    if !modal.ledger_on && modal.server_status() == ServerStatus::None {
+        return Vec::new();
+    }
+    match modal.view {
+        CostView::Models => table_lines(
+            app,
+            theme,
+            modal,
+            GroupBy::Model,
+            &tr!(app, "costm-key-model"),
+        ),
+        CostView::Days => table_lines(app, theme, modal, GroupBy::Day, &tr!(app, "costm-key-day")),
+        CostView::Kinds => table_lines(
+            app,
+            theme,
+            modal,
+            GroupBy::Modality,
+            &tr!(app, "costm-key-kind"),
+        ),
+        CostView::Providers => table_lines(
+            app,
+            theme,
+            modal,
+            GroupBy::Provider,
+            &tr!(app, "costm-key-provider"),
+        ),
+        CostView::Conversation => conversation_lines(app, theme, modal),
+        CostView::Accounts => accounts_lines(app, theme, modal),
+    }
+}
+
+pub fn render_cost_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
+    if let Some(AppModal::Cost(m)) = app.modal.as_mut() {
+        m.sync_server();
+    }
+    let mut modal = match app.modal.as_ref() {
+        Some(AppModal::Cost(m)) => m.clone(),
+        _ => return,
+    };
+    let area = centered_rect(92, 90, f.area());
+    app.modal_rendered_area = Some(area);
+    f.render_widget(Clear, area);
+
+    let mut lines = header_lines(app, theme, &modal);
+    let body = body_lines(app, theme, &modal);
+    let room = (area.height as usize)
+        .saturating_sub(2 + lines.len() + 2)
+        .max(1);
+    let max_scroll = body.len().saturating_sub(room);
+    modal.scroll = modal.scroll.min(max_scroll);
+    // Keep the clamped position, so End and then Up move from where the eye is.
+    if let Some(AppModal::Cost(stored)) = app.modal.as_mut() {
+        stored.scroll = modal.scroll;
+    }
+    let shown = body.len().min(room);
+    let more_below = modal.scroll + shown < body.len();
+    lines.extend(body.into_iter().skip(modal.scroll).take(room));
+    lines.push(Line::default());
+    let mut footer = String::new();
+    if let Some(notice) = &modal.notice {
+        footer.push_str(notice);
+    } else if modal.ledger_on {
+        footer.push_str(&i18n::t(
+            &app.lang,
+            "costm-disk",
+            &[
+                ("files", &modal.disk.0.to_string()),
+                ("size", &human_bytes(modal.disk.1)),
+            ],
+        ));
+    }
+    if more_below {
+        footer.push_str("   ▼");
+    }
+    lines.push(Line::from(Span::styled(
+        format!(" {footer}"),
+        Style::default().fg(theme.fg_dim),
+    )));
+
+    let title = i18n::t(
+        &app.lang,
+        "costm-title",
+        &[(
+            "period",
+            &i18n::t_simple(&app.lang, period_key(modal.period)).to_string(),
+        )],
+    )
+    .to_string();
+    let hint_period = tr!(app, "costm-key-period").to_string();
+    let hint_view = tr!(app, "costm-key-view").to_string();
+    let hint_scroll = tr!(app, "costm-key-scroll").to_string();
+    let hint_export = tr!(app, "costm-key-export").to_string();
+    let hint_close = tr!(app, "costm-key-close").to_string();
+    let block = hints::picker_block(
+        title,
+        &[
+            ("←→", hint_period.as_str()),
+            ("Tab", hint_view.as_str()),
+            ("↑↓", hint_scroll.as_str()),
+            ("e", hint_export.as_str()),
+            ("Esc", hint_close.as_str()),
+        ],
+        area.width,
+        theme,
+    );
+    f.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    #[allow(clippy::too_many_arguments)]
+    fn entry(
+        id: &str,
+        day: &str,
+        provider: &str,
+        model: &str,
+        modality: ledger::Modality,
+        cost: Option<f64>,
+    ) -> LedgerEntry {
+        LedgerEntry {
+            id: id.into(),
+            ts: format!("{day}T10:00:00Z"),
+            surface: "tui".into(),
+            session_id: "mine".into(),
+            subagent: false,
+            provider: provider.into(),
+            model: model.into(),
+            modality,
+            units: None,
+            unit: None,
+            endpoint: None,
+            input_tokens: 1000,
+            cached_input_tokens: Some(900),
+            cache_write_tokens: None,
+            output_tokens: 100,
+            latency_ms: Some(900),
+            cost_usd: cost,
+            cost_source: if cost.is_some() {
+                CostSource::Computed
+            } else {
+                CostSource::Unknown
+            },
+            cache: None,
+        }
+    }
+
+    fn sample() -> CostModal {
+        use ledger::Modality::*;
+        CostModal::from_entries(
+            vec![
+                entry(
+                    "1",
+                    "2026-10-02",
+                    "primalabs",
+                    "mimo-v2.6-pro",
+                    Llm,
+                    Some(0.40),
+                ),
+                entry(
+                    "2",
+                    "2026-10-03",
+                    "primalabs",
+                    "mimo-v2.6-pro",
+                    Llm,
+                    Some(0.10),
+                ),
+                entry("3", "2026-10-03", "fal", "muse", Image, Some(0.04)),
+                entry("4", "2026-10-03", "local", "qwen", Llm, None),
+            ],
+            vec!["mine".into()],
+            Period::Month,
+            true,
+        )
+    }
+
+    fn app_with(modal: CostModal) -> App {
+        let mut app = App::default();
+        app.modal = Some(AppModal::Cost(modal));
+        app
+    }
+
+    fn open(app: &App) -> &CostModal {
+        match app.modal.as_ref() {
+            Some(AppModal::Cost(m)) => m,
+            _ => panic!("the cost screen is not open"),
+        }
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        app.handle_cost_modal_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    fn draw(app: &mut App, w: u16, h: u16) -> String {
+        let theme = Theme::default();
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        terminal
+            .draw(|f| render_cost_modal(f, app, &theme))
+            .unwrap();
+        terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|c| c.symbol())
+            .collect()
+    }
+
+    #[test]
+    fn models_sort_by_what_they_cost() {
+        let rows = sample().rows(GroupBy::Model);
+        assert_eq!(rows[0].key, "primalabs/mimo-v2.6-pro");
+        assert!((rows[0].row.cost_usd - 0.50).abs() < 1e-9);
+        assert_eq!(
+            rows.last().unwrap().key,
+            "local/qwen",
+            "the unpriced one costs nothing known"
+        );
+    }
+
+    #[test]
+    fn days_come_newest_first() {
+        let keys: Vec<String> = sample()
+            .rows(GroupBy::Day)
+            .into_iter()
+            .map(|r| r.key)
+            .collect();
+        assert_eq!(keys, vec!["2026-10-03", "2026-10-02"]);
+    }
+
+    #[test]
+    fn kinds_split_language_from_images() {
+        let keys: Vec<String> = sample()
+            .rows(GroupBy::Modality)
+            .into_iter()
+            .map(|r| r.key)
+            .collect();
+        assert!(
+            keys.contains(&"llm".to_string()) && keys.contains(&"image".to_string()),
+            "{keys:?}"
+        );
+    }
+
+    #[test]
+    fn the_total_line_flags_the_call_that_could_not_be_priced() {
+        let screen = draw(&mut app_with(sample()), 120, 40);
+        assert!(
+            screen.contains("$0.540"),
+            "total of the priced calls: {screen}"
+        );
+        assert!(
+            screen.contains("4 calls") || screen.contains("4 llamadas"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("+?"),
+            "a call with no price is flagged, not zeroed: {screen}"
+        );
+    }
+
+    #[test]
+    fn the_model_table_names_each_model_and_its_share() {
+        let screen = draw(&mut app_with(sample()), 120, 40);
+        assert!(
+            screen.contains("primalabs/mimo-v2.6-pro") && screen.contains("fal/muse"),
+            "{screen}"
+        );
+        assert!(screen.contains('█'), "share bar: {screen}");
+    }
+
+    #[test]
+    fn left_and_right_walk_the_periods_and_wrap() {
+        let mut app = app_with(sample());
+        press(&mut app, KeyCode::Right);
+        assert_eq!(open(&app).period, Period::Quarter);
+        press(&mut app, KeyCode::Left);
+        press(&mut app, KeyCode::Left);
+        assert_eq!(open(&app).period, Period::Week);
+        for _ in 0..6 {
+            press(&mut app, KeyCode::Left);
+        }
+        assert_eq!(open(&app).period, Period::Week, "a full lap comes back");
+    }
+
+    #[test]
+    fn number_keys_jump_to_a_period() {
+        let mut app = app_with(sample());
+        press(&mut app, KeyCode::Char('1'));
+        assert_eq!(open(&app).period, Period::Today);
+        press(&mut app, KeyCode::Char('6'));
+        assert_eq!(open(&app).period, Period::All);
+    }
+
+    #[test]
+    fn tab_changes_the_view_and_resets_the_scroll() {
+        let mut app = app_with(sample());
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Tab);
+        let modal = open(&app);
+        assert_eq!(modal.view, CostView::Days);
+        assert_eq!(modal.scroll, 0);
+        let screen = draw(&mut app, 120, 40);
+        assert!(screen.contains("2026-10-03"), "{screen}");
+    }
+
+    #[test]
+    fn scrolling_never_runs_past_the_end() {
+        let many: Vec<LedgerEntry> = (1..=28)
+            .map(|d| {
+                entry(
+                    &format!("d{d}"),
+                    &format!("2026-10-{d:02}"),
+                    "p",
+                    "m",
+                    ledger::Modality::Llm,
+                    Some(0.01),
+                )
+            })
+            .collect();
+        let mut modal = CostModal::from_entries(many, vec![], Period::Month, true);
+        modal.view = CostView::Days;
+        let mut app = app_with(modal);
+        press(&mut app, KeyCode::End);
+        let screen = draw(&mut app, 120, 24);
+        assert!(
+            screen.contains("2026-10-01"),
+            "the oldest day is reachable: {screen}"
+        );
+        assert!(
+            open(&app).scroll < 1000,
+            "clamped to the content, not to usize::MAX"
+        );
+    }
+
+    #[test]
+    fn escape_closes_the_screen() {
+        let mut app = app_with(sample());
+        press(&mut app, KeyCode::Esc);
+        assert!(app.modal.is_none());
+    }
+
+    #[test]
+    fn an_empty_period_says_so() {
+        let modal = CostModal::from_entries(vec![], vec![], Period::Today, true);
+        let screen = draw(&mut app_with(modal), 120, 30);
+        assert!(
+            screen.contains("Nothing recorded") || screen.contains("No hay nada registrado"),
+            "{screen}"
+        );
+        assert!(!screen.contains("█"), "no bars for nothing: {screen}");
+    }
+
+    #[test]
+    fn without_a_ledger_it_explains_instead_of_showing_an_empty_table() {
+        let modal = CostModal::from_entries(vec![], vec![], Period::Month, false);
+        let screen = draw(&mut app_with(modal), 120, 30);
+        assert!(
+            screen.contains("ledger") || screen.contains("libro"),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn export_writes_the_periods_calls_and_says_where() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = app_with(sample());
+        let message = app.export_cost_csv(open(&app), dir.path());
+        assert!(message.contains("blazer-cost-month-"), "{message}");
+        let file = std::fs::read_dir(dir.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        let csv = std::fs::read_to_string(file).unwrap();
+        assert_eq!(csv.lines().count(), 5, "header and four calls");
+        assert!(csv.contains("mimo-v2.6-pro") && csv.contains("image"));
+    }
+
+    #[test]
+    fn the_accounts_view_lists_what_each_provider_says() {
+        let mut modal = sample();
+        modal.view = CostView::Accounts;
+        *modal.accounts.lock().unwrap() = vec![
+            AccountRow {
+                provider: "openrouter".into(),
+                state: AccountState::Ready(Balance {
+                    remaining_usd: Some(14.75),
+                    used_usd: Some(10.25),
+                    note: String::new(),
+                }),
+            },
+            AccountRow {
+                provider: "fal".into(),
+                state: AccountState::NoEndpoint,
+            },
+            AccountRow {
+                provider: "deepseek".into(),
+                state: AccountState::Failed("the provider answered 401".into()),
+            },
+        ];
+        let screen = draw(&mut app_with(modal), 120, 30);
+        assert!(screen.contains("$14.75"), "{screen}");
+        assert!(
+            screen.contains("openrouter") && screen.contains("fal") && screen.contains("401"),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn a_call_both_sides_saw_counts_once() {
+        let a = entry(
+            "same",
+            "2026-10-03",
+            "p",
+            "m",
+            ledger::Modality::Llm,
+            Some(0.1),
+        );
+        let b = entry(
+            "only-server",
+            "2026-10-02",
+            "p",
+            "m",
+            ledger::Modality::Llm,
+            Some(0.2),
+        );
+        let merged = merge_entries(&[a.clone()], &[a, b]);
+        let ids: Vec<&str> = merged.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, vec!["only-server", "same"], "once each, oldest first");
+    }
+
+    #[test]
+    fn the_servers_answer_is_read_and_a_missing_ledger_is_named() {
+        let on = serde_json::json!({"enabled": true, "truncated": false, "entries": [
+            serde_json::to_value(entry("s1", "2026-10-03", "p", "m", ledger::Modality::Llm, Some(0.3))).unwrap()
+        ]});
+        let (status, entries) = parse_server_ledger(&on).unwrap();
+        assert_eq!(
+            status,
+            ServerStatus::Ready {
+                calls: 1,
+                truncated: false
+            }
+        );
+        assert_eq!(entries.len(), 1);
+        let off = serde_json::json!({"enabled": false, "entries": []});
+        assert_eq!(parse_server_ledger(&off).unwrap().0, ServerStatus::Off);
+        assert!(parse_server_ledger(&serde_json::json!({"enabled": true})).is_err());
+    }
+
+    #[test]
+    fn the_server_entries_join_the_local_ones_when_they_arrive() {
+        let mut modal = sample();
+        modal.server_url = Some("http://example.invalid".into());
+        {
+            let mut guard = modal.server.lock().unwrap();
+            guard.status = ServerStatus::Ready {
+                calls: 1,
+                truncated: false,
+            };
+            guard.entries = vec![entry(
+                "srv",
+                "2026-10-03",
+                "primalabs",
+                "mimo-v2.6-pro",
+                ledger::Modality::Llm,
+                Some(1.0),
+            )];
+            guard.version = 1;
+        }
+        modal.sync_server();
+        assert!(
+            (modal.total().cost_usd - 1.54).abs() < 1e-9,
+            "{}",
+            modal.total().cost_usd
+        );
+        let screen = draw(&mut app_with(modal), 120, 40);
+        assert!(screen.contains("$1.54"), "{screen}");
+        assert!(
+            screen.contains("1 call") || screen.contains("1 llamada"),
+            "the server line says how many it sent: {screen}"
+        );
+    }
+
+    #[test]
+    fn a_server_that_cannot_be_reached_says_so_on_screen() {
+        let modal = sample();
+        {
+            let mut guard = modal.server.lock().unwrap();
+            guard.status = ServerStatus::Failed("could not reach the server: refused".into());
+            guard.version = 1;
+        }
+        let screen = draw(&mut app_with(modal), 130, 40);
+        assert!(screen.contains("refused"), "{screen}");
+    }
+
+    #[test]
+    fn the_bar_fills_in_proportion() {
+        assert_eq!(bar(0.5, 10), "█████░░░░░");
+        assert_eq!(bar(0.0, 4), "░░░░");
+        assert_eq!(bar(2.0, 4), "████", "never past the width");
+    }
+}

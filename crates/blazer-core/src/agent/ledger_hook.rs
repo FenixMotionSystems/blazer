@@ -1,0 +1,306 @@
+//! Feeds the spending ledger and the cache diagnosis from the agent loop.
+//!
+//! This is the one place every surface passes through when a model call
+//! finishes (TUI, web, coder, sub-agents), so one implementation serves them
+//! all. Spec: `design-notes/diseno/2026-10-03-libro-de-gastos-v1.md`.
+
+use super::*;
+use blazer_common::cache_diag::{self, CacheNote, PromptFingerprint, Verdict};
+use blazer_common::cost::TokenUsage;
+use blazer_common::ledger::{self, LedgerEntry};
+use blazer_common::llm::ChatInput;
+
+/// What the loop remembers between two calls to compare their prefixes.
+#[derive(Default)]
+pub(super) struct CacheTrace {
+    /// The last call that finished: its request and when it started.
+    previous: Option<(PromptFingerprint, std::time::Instant)>,
+    /// How much of that call's prompt came from cache, when it said.
+    previous_hit: Option<f64>,
+    /// The call in flight.
+    pending: Option<(PromptFingerprint, std::time::Instant, Option<CacheNote>)>,
+}
+
+/// A request reduced to hashes in cache order: tools, system, messages.
+pub(super) fn fingerprint_of(input: &ChatInput) -> PromptFingerprint {
+    let tools = input
+        .tools
+        .as_ref()
+        .and_then(|tools| serde_json::to_string(tools).ok())
+        .unwrap_or_default();
+    let messages: Vec<(String, String)> = input
+        .messages
+        .iter()
+        .map(|m| (m.role.clone(), serde_json::to_string(m).unwrap_or_default()))
+        .collect();
+    PromptFingerprint::new(&tools, &input.system, &messages)
+}
+
+impl Agent {
+    /// Called right before a request goes out.
+    pub(super) fn trace_request(&mut self, input: &ChatInput) {
+        let now = std::time::Instant::now();
+        let fingerprint = fingerprint_of(input);
+        let mut note = cache_diag::compare(
+            self.cache_trace.previous.as_ref().map(|(fp, _)| fp),
+            &fingerprint,
+        );
+        if let (Some(note), Some((_, at))) = (note.as_mut(), self.cache_trace.previous.as_ref()) {
+            note.gap_ms = Some(now.duration_since(*at).as_millis() as u64);
+        }
+        self.cache_trace.pending = Some((fingerprint, now, note));
+    }
+
+    /// Called when a call finishes and its token counts are known: logs the
+    /// cache story, and writes the ledger entry if a ledger is on.
+    pub(super) fn record_call(
+        &mut self,
+        input_tokens: u64,
+        output_tokens: u64,
+        cached: Option<u64>,
+        written: Option<u64>,
+    ) {
+        let Some((fingerprint, started, note)) = self.cache_trace.pending.take() else {
+            return;
+        };
+        let latency_ms = started.elapsed().as_millis() as u64;
+        let hit = cached
+            .filter(|_| input_tokens > 0)
+            .map(|c| c.min(input_tokens) as f64 / input_tokens as f64);
+
+        let story = note
+            .as_ref()
+            .map(cache_diag::describe)
+            .unwrap_or_else(|| "first call of the session".to_string());
+        let hit_text = hit
+            .map(|h| format!("{:.0}%", h * 100.0))
+            .unwrap_or_else(|| "not reported".to_string());
+        match cache_diag::verdict(hit, self.cache_trace.previous_hit, note.as_ref(), None) {
+            Verdict::Fine => tracing::info!(
+                target: "blazer::cache",
+                input = input_tokens, cached = ?cached, hit = %hit_text, "{story}"
+            ),
+            Verdict::LostAfterOurChange(why) => tracing::warn!(
+                target: "blazer::cache",
+                input = input_tokens, cached = ?cached, hit = %hit_text,
+                "cache lost after OUR change ({why:?}): {story}"
+            ),
+            // Within one run a missing note means a missing previous call too,
+            // so this cannot happen here; the screens that read the ledger back
+            // are where a reopened session shows it.
+            Verdict::LostAfterReopen { gap_ms } => tracing::info!(
+                target: "blazer::cache",
+                input = input_tokens, cached = ?cached, hit = %hit_text, gap_ms = ?gap_ms,
+                "cache low on the first call after a reopen: {story}"
+            ),
+            Verdict::LostWithSamePrefix { gap_ms } => tracing::warn!(
+                target: "blazer::cache",
+                input = input_tokens, cached = ?cached, hit = %hit_text, gap_ms = ?gap_ms,
+                "cache lost with an identical prefix: the provider dropped it; {story}"
+            ),
+        }
+
+        if ledger::active().is_some() {
+            let provider = self.provider_id.clone().unwrap_or_else(|| "unknown".into());
+            let model = self.model_name.clone().unwrap_or_else(|| "unknown".into());
+            let usage = TokenUsage {
+                input: input_tokens,
+                output: output_tokens,
+                cached_input: cached,
+                cache_write_input: written,
+            };
+            let (cost_usd, cost_source) = ledger::price_call(&provider, &model, &usage);
+            ledger::record(&LedgerEntry {
+                id: uuid::Uuid::new_v4().to_string(),
+                ts: chrono::Utc::now().to_rfc3339(),
+                surface: self.tool_executor.surface_label(),
+                session_id: self.session.session_id().to_string(),
+                subagent: self.is_subagent,
+                provider,
+                model,
+                modality: ledger::Modality::Llm,
+                units: None,
+                unit: None,
+                endpoint: None,
+                input_tokens,
+                cached_input_tokens: cached,
+                cache_write_tokens: written,
+                output_tokens,
+                latency_ms: Some(latency_ms),
+                cost_usd,
+                cost_source,
+                cache: note,
+            });
+        }
+
+        self.cache_trace.previous = Some((fingerprint, started));
+        self.cache_trace.previous_hit = hit;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::run_loop::native_loop_tests::ScriptedProvider;
+    use blazer_common::ledger::Ledger;
+
+    /// The ledger switch is process-wide; two tests turning it on and off at
+    /// once would write into each other's directories.
+    static LEDGER_SWITCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    fn input(system: &str, messages: &[(&str, &str)]) -> ChatInput {
+        ChatInput {
+            system: system.into(),
+            messages: messages
+                .iter()
+                .map(|(role, text)| blazer_common::llm::ChatMessage::text(*role, *text))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_same_request_has_the_same_fingerprint_and_an_edit_changes_it() {
+        let a = fingerprint_of(&input("sys", &[("user", "hi")]));
+        let b = fingerprint_of(&input("sys", &[("user", "hi")]));
+        assert_eq!(a, b);
+        assert_ne!(a, fingerprint_of(&input("sys", &[("user", "hello")])));
+        assert_ne!(a, fingerprint_of(&input("sys2", &[("user", "hi")])));
+    }
+
+    /// The whole chain on a real turn: the loop hands the call to the ledger
+    /// with the provider's own numbers, a cost stamped at that moment, and the
+    /// time it took.
+    #[tokio::test]
+    async fn a_finished_call_becomes_a_ledger_entry() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let ledger_dir = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: "done".into(),
+            },
+            StreamEvent::CacheUsage {
+                read: Some(26_816),
+                written: Some(512),
+            },
+            StreamEvent::Done {
+                tokens_predicted: 200,
+                tokens_evaluated: 27_391,
+                duration_ms: 1,
+                finish_reason: None,
+            },
+        ]]));
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("ledger-hook-test".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+        let collector = tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+
+        let _switch = LEDGER_SWITCH.lock().await;
+        ledger::activate(ledger_dir.path());
+        agent
+            .run_with_images("go".into(), vec![])
+            .await
+            .expect("turn completes");
+        ledger::deactivate();
+        drop(agent);
+        let _ = collector.await;
+
+        let entries: Vec<_> = Ledger::new(ledger_dir.path())
+            .read_all()
+            .into_iter()
+            .filter(|e| e.session_id == "ledger-hook-test")
+            .collect();
+        assert_eq!(entries.len(), 1, "one model call, one entry: {entries:?}");
+        let e = &entries[0];
+        assert_eq!((e.input_tokens, e.output_tokens), (27_391, 200));
+        assert_eq!(
+            (e.cached_input_tokens, e.cache_write_tokens),
+            (Some(26_816), Some(512))
+        );
+        assert!(e.latency_ms.is_some());
+        assert!(!e.subagent);
+        assert_eq!(e.surface, "tui", "no host manifest means an embedded run");
+        assert!(
+            e.cache.is_none(),
+            "the first call of a session has nothing to compare with"
+        );
+    }
+
+    /// What the diagnosis is FOR: the second call of a session must say how its
+    /// request relates to the first, and that gap in time.
+    #[tokio::test]
+    async fn the_second_call_reports_its_prefix_against_the_first() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let ledger_dir = tempfile::TempDir::new().unwrap();
+        let call = |text: &str| {
+            vec![
+                StreamEvent::Token {
+                    content: text.into(),
+                },
+                StreamEvent::CacheUsage {
+                    read: Some(100),
+                    written: None,
+                },
+                StreamEvent::Done {
+                    tokens_predicted: 5,
+                    tokens_evaluated: 200,
+                    duration_ms: 1,
+                    finish_reason: None,
+                },
+            ]
+        };
+        let provider = Arc::new(ScriptedProvider::new(vec![call("one"), call("two")]));
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("ledger-two-calls".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+        let collector = tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+
+        let _switch = LEDGER_SWITCH.lock().await;
+        ledger::activate(ledger_dir.path());
+        agent
+            .run_with_images("first".into(), vec![])
+            .await
+            .expect("turn one");
+        agent
+            .run_with_images("second".into(), vec![])
+            .await
+            .expect("turn two");
+        ledger::deactivate();
+        drop(agent);
+        let _ = collector.await;
+
+        let entries: Vec<_> = Ledger::new(ledger_dir.path())
+            .read_all()
+            .into_iter()
+            .filter(|e| e.session_id == "ledger-two-calls")
+            .collect();
+        assert_eq!(entries.len(), 2, "{entries:?}");
+        assert!(entries[0].cache.is_none());
+        let note = entries[1]
+            .cache
+            .as_ref()
+            .expect("the second call compares with the first");
+        assert_eq!(
+            note.divergence, None,
+            "a conversation that only grows keeps its prefix: {note:?}"
+        );
+        // The first request held one message; the second holds that one, the reply
+        // and the new question.
+        assert_eq!(
+            (note.shared_messages, note.total_messages),
+            (1, 3),
+            "{note:?}"
+        );
+        assert!(note.gap_ms.is_some());
+    }
+}

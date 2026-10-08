@@ -25,13 +25,18 @@ impl App {
             .filter(|model| !model.is_empty())
             .unwrap_or_else(|| "—".to_string());
 
-        let mut out = format!("Uso — {provider} · {model}\n");
+        let mut out = i18n::t(
+            &self.lang,
+            "usage-title",
+            &[("provider", &provider), ("model", &model)],
+        )
+        .to_string();
+        out.push('\n');
 
         if self.usage_windows.is_empty() {
-            out.push_str(
-                "\nEste proveedor no publica consumo de suscripción.\n\
-                 Sin ventanas que mostrar: no es un fallo, es que no lo dice.\n",
-            );
+            out.push('\n');
+            out.push_str(&tr!(self, "usage-no-windows"));
+            out.push('\n');
         } else {
             let now = chrono::Utc::now().timestamp();
             let mut windows: Vec<&UsageWindow> = self.usage_windows.iter().collect();
@@ -43,9 +48,131 @@ impl App {
             out.push('\n');
         }
 
-        out.push_str(&self.spend_section(&provider, &model));
-        out.push_str(&format!("\nContexto   {}\n", self.context_usage_text()));
+        match self.ledger_spend_section() {
+            Some(section) => out.push_str(&section),
+            None => out.push_str(&self.spend_section(&provider, &model)),
+        }
+        out.push_str(&format!(
+            "\n{:<13}{}\n",
+            tr!(self, "usage-context"),
+            self.context_usage_text()
+        ));
         out
+    }
+
+    /// What this conversation has cost, and what everything has cost today,
+    /// this week and this month: the ledger's numbers, the same ones `/cost`
+    /// and the header show. `None` when the ledger is off (server mode without
+    /// one), and the token-based estimate below takes over.
+    fn ledger_spend_section(&self) -> Option<String> {
+        let active = blazer_common::ledger::active()?;
+        let today = chrono::Utc::now().date_naive();
+        let week_start = blazer_common::ledger::Period::Week.start_day(today);
+        let month_start = blazer_common::ledger::Period::Month.start_day(today);
+        let from = week_start.clone().min(month_start.clone());
+        let entries = active.read_since(&from);
+        let ids = self.conversation_ledger_ids();
+        let mine: Vec<&blazer_common::ledger::LedgerEntry> = entries
+            .iter()
+            .filter(|e| ids.contains(&e.session_id))
+            .collect();
+        let conversation =
+            super::app_session_spend::SessionSpend::from_entries(mine.iter().copied(), &ids);
+
+        let money = super::app_spend::money;
+        let mut out = String::from("\n");
+        out.push_str(&tr!(self, "usage-conversation"));
+        out.push('\n');
+        if conversation.calls == 0 {
+            out.push_str(&format!("  {}\n", tr!(self, "usage-conversation-empty")));
+        } else {
+            let floor = if conversation.unpriced > 0 { "+" } else { "" };
+            let mut parts = vec![
+                format!("{}{floor}", money(conversation.usd)),
+                calls_phrase(&self.lang, conversation.calls),
+            ];
+            if conversation.image_usd > 0.0 {
+                parts.push(
+                    i18n::t(
+                        &self.lang,
+                        "usage-images",
+                        &[("cost", &money(conversation.image_usd))],
+                    )
+                    .to_string(),
+                );
+            }
+            if conversation.video_usd > 0.0 {
+                parts.push(
+                    i18n::t(
+                        &self.lang,
+                        "usage-video",
+                        &[("cost", &money(conversation.video_usd))],
+                    )
+                    .to_string(),
+                );
+            }
+            out.push_str(&format!("  {}\n", parts.join(" · ")));
+            let owned: Vec<blazer_common::ledger::LedgerEntry> =
+                mine.iter().map(|e| (*e).clone()).collect();
+            let mut by_model =
+                blazer_common::ledger::summarize(&owned, blazer_common::ledger::GroupBy::Model);
+            by_model.sort_by(|a, b| {
+                b.cost_usd
+                    .partial_cmp(&a.cost_usd)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            for row in by_model.iter().take(4) {
+                out.push_str(&format!(
+                    "    {:<34} {:>9}  {}\n",
+                    row.key.chars().take(34).collect::<String>(),
+                    money(row.cost_usd),
+                    calls_phrase(&self.lang, row.calls)
+                ));
+            }
+            if conversation.unpriced > 0 {
+                out.push_str(&format!(
+                    "  {}\n",
+                    i18n::t(
+                        &self.lang,
+                        "cost-unpriced",
+                        &[("n", &conversation.unpriced)]
+                    )
+                ));
+            }
+        }
+
+        let sum = |start: &str| -> f64 {
+            entries
+                .iter()
+                .filter(|e| e.ts.get(..10).is_some_and(|day| day >= start))
+                .filter_map(|e| e.cost_usd)
+                .sum()
+        };
+        out.push('\n');
+        out.push_str(&i18n::t(
+            &self.lang,
+            "usage-all",
+            &[
+                ("today", &money(sum(&today.format("%Y-%m-%d").to_string()))),
+                ("week", &money(sum(&week_start))),
+                ("month", &money(sum(&month_start))),
+            ],
+        ));
+        out.push('\n');
+        out.push_str(&format!("{}\n", tr!(self, "usage-more")));
+        let spent = self.spent_tokens;
+        if spent.input > 0 || spent.output > 0 {
+            out.push_str(&i18n::t(
+                &self.lang,
+                "usage-tokens",
+                &[
+                    ("input", &thousands(spent.input)),
+                    ("output", &thousands(spent.output)),
+                ],
+            ));
+            out.push('\n');
+        }
+        Some(out)
     }
 
     /// What this sitting has cost, when the catalogue can price it.
@@ -85,6 +212,16 @@ impl App {
             out.push_str(&format!("\x20          {caveat}\n"));
         }
         out
+    }
+}
+
+/// "1 call" / "12 calls": Fluent here only sees strings, so the plural is chosen
+/// by the caller.
+pub(super) fn calls_phrase(lang: &unic_langid::LanguageIdentifier, n: u64) -> String {
+    if n == 1 {
+        i18n::t_simple(lang, "usage-call-one").to_string()
+    } else {
+        i18n::t(lang, "usage-calls", &[("n", &n)]).to_string()
     }
 }
 

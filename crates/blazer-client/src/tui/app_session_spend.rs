@@ -1,0 +1,227 @@
+//! What this conversation has cost so far, for the header.
+//!
+//! One number across everything bought in it: language-model calls, images and
+//! videos, the sub-agents' calls included. The header used to show the share of
+//! a ChatGPT window left — useful only to the people who have one; the money
+//! spent is meaningful to everyone. It reads the spending ledger (the same
+//! source as `/cost`), at most once a second, and only parses a month file
+//! again when the file changed.
+
+use super::*;
+use blazer_common::ledger::{self, Modality};
+use std::time::{Duration, Instant};
+
+const REFRESH: Duration = Duration::from_secs(1);
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SessionSpend {
+    pub usd: f64,
+    pub calls: u64,
+    /// Calls with no known price: the real total is higher than `usd`.
+    pub unpriced: u64,
+    pub image_usd: f64,
+    pub video_usd: f64,
+}
+
+impl SessionSpend {
+    pub fn from_entries<'a>(
+        entries: impl IntoIterator<Item = &'a ledger::LedgerEntry>,
+        ids: &[String],
+    ) -> Self {
+        let mut spend = Self::default();
+        for entry in entries.into_iter().filter(|e| ids.contains(&e.session_id)) {
+            spend.calls += 1;
+            match entry.cost_usd {
+                Some(usd) => {
+                    spend.usd += usd;
+                    match entry.modality {
+                        Modality::Image => spend.image_usd += usd,
+                        Modality::Video => spend.video_usd += usd,
+                        Modality::Llm => {}
+                    }
+                }
+                None => spend.unpriced += 1,
+            }
+        }
+        spend
+    }
+
+    /// `$0.0526`, with a trailing `+` when some call could not be priced
+    /// (the figure is then a floor). Nothing before the first call.
+    pub fn header_text(&self) -> Option<String> {
+        if self.calls == 0 {
+            return None;
+        }
+        let floor = if self.unpriced > 0 { "+" } else { "" };
+        Some(format!("{}{floor}", super::app_spend::money(self.usd)))
+    }
+}
+
+#[derive(Default)]
+pub(super) struct SpendCache {
+    refreshed: Option<Instant>,
+    ids: Vec<String>,
+    value: SessionSpend,
+}
+
+impl App {
+    /// Every ledger id the active conversation answers to: its own, and those
+    /// of the sub-agents that descend from it.
+    pub(super) fn conversation_ledger_ids(&self) -> Vec<String> {
+        let Some(root) = self
+            .sub_agent_parent_session_id()
+            .or_else(|| self.active_session_id.clone())
+        else {
+            return Vec::new();
+        };
+        let mut ids = Vec::new();
+        for (outer, session) in &self.sessions {
+            let mut top = outer.clone();
+            let mut current = session;
+            for _ in 0..32 {
+                match current
+                    .parent_session_id
+                    .as_ref()
+                    .and_then(|p| self.sessions.get(p).map(|s| (p, s)))
+                {
+                    Some((pid, parent)) if current.is_subagent => {
+                        top = pid.clone();
+                        current = parent;
+                    }
+                    _ => break,
+                }
+            }
+            if top == root {
+                ids.push(outer.clone());
+                if let Some(inner) = session.session.as_ref().map(|e| e.id.clone()) {
+                    if !ids.contains(&inner) {
+                        ids.push(inner);
+                    }
+                }
+            }
+        }
+        ids
+    }
+
+    /// Called once per frame; does real work at most once a second.
+    pub(super) fn refresh_session_spend(&mut self) {
+        let now = Instant::now();
+        let ids = self.conversation_ledger_ids();
+        let fresh = self
+            .spend_cache
+            .refreshed
+            .is_some_and(|at| now.duration_since(at) < REFRESH);
+        if fresh && self.spend_cache.ids == ids {
+            return;
+        }
+        let Some(active) = ledger::active() else {
+            self.spend_cache = SpendCache {
+                refreshed: Some(now),
+                ids,
+                value: SessionSpend::default(),
+            };
+            return;
+        };
+        let today = chrono::Utc::now();
+        let this_month = today.format("%Y-%m").to_string();
+        let mut value =
+            SessionSpend::from_entries(active.read_month_cached(&this_month).iter(), &ids);
+        // A conversation that straddles midnight on the 1st.
+        if today.format("%d").to_string() == "01" {
+            let last_month = (today - chrono::Duration::days(1))
+                .format("%Y-%m")
+                .to_string();
+            let earlier =
+                SessionSpend::from_entries(active.read_month_cached(&last_month).iter(), &ids);
+            value.usd += earlier.usd;
+            value.calls += earlier.calls;
+            value.unpriced += earlier.unpriced;
+            value.image_usd += earlier.image_usd;
+            value.video_usd += earlier.video_usd;
+        }
+        self.spend_cache = SpendCache {
+            refreshed: Some(now),
+            ids,
+            value,
+        };
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_session_spend_for_tests(&mut self, value: SessionSpend) {
+        self.spend_cache = SpendCache {
+            refreshed: Some(Instant::now()),
+            ids: self.conversation_ledger_ids(),
+            value,
+        };
+    }
+
+    pub(super) fn session_spend(&self) -> &SessionSpend {
+        &self.spend_cache.value
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use blazer_common::ledger::{CostSource, LedgerEntry};
+
+    fn entry(session: &str, modality: Modality, cost: Option<f64>) -> LedgerEntry {
+        LedgerEntry {
+            id: format!("{session}-{modality:?}-{cost:?}"),
+            ts: "2026-10-03T10:00:00Z".into(),
+            surface: "tui".into(),
+            session_id: session.into(),
+            subagent: false,
+            provider: "p".into(),
+            model: "m".into(),
+            modality,
+            units: None,
+            unit: None,
+            endpoint: None,
+            input_tokens: 0,
+            cached_input_tokens: None,
+            cache_write_tokens: None,
+            output_tokens: 0,
+            latency_ms: None,
+            cost_usd: cost,
+            cost_source: CostSource::Computed,
+            cache: None,
+        }
+    }
+
+    #[test]
+    fn the_total_adds_language_images_and_video_of_this_conversation_only() {
+        let entries = vec![
+            entry("mine", Modality::Llm, Some(0.02)),
+            entry("mine", Modality::Image, Some(0.04)),
+            entry("sub", Modality::Video, Some(0.50)),
+            entry("someone-else", Modality::Llm, Some(9.0)),
+        ];
+        let spend = SessionSpend::from_entries(&entries, &["mine".into(), "sub".into()]);
+        assert!((spend.usd - 0.56).abs() < 1e-9);
+        assert_eq!(spend.calls, 3);
+        assert!((spend.image_usd - 0.04).abs() < 1e-9 && (spend.video_usd - 0.50).abs() < 1e-9);
+    }
+
+    #[test]
+    fn an_unpriced_call_makes_the_figure_a_floor() {
+        let entries = vec![
+            entry("mine", Modality::Llm, Some(0.02)),
+            entry("mine", Modality::Llm, None),
+        ];
+        let spend = SessionSpend::from_entries(&entries, &["mine".into()]);
+        assert_eq!(spend.header_text().as_deref(), Some("$0.0200+"));
+    }
+
+    #[test]
+    fn before_the_first_call_the_header_shows_nothing() {
+        assert_eq!(SessionSpend::default().header_text(), None);
+    }
+
+    #[test]
+    fn a_free_conversation_shows_zero_and_not_nothing() {
+        let entries = vec![entry("mine", Modality::Llm, Some(0.0))];
+        let spend = SessionSpend::from_entries(&entries, &["mine".into()]);
+        assert_eq!(spend.header_text().as_deref(), Some("$0.00"));
+    }
+}

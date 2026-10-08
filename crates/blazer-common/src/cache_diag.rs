@@ -1,0 +1,389 @@
+//! Why a prompt cache was lost, from our side of the wire.
+//!
+//! Providers cache by **prefix**: the longest run of identical leading content
+//! (tools, then system prompt, then messages) is read back cheaply, and
+//! everything after the first difference is billed fresh. A turn that loses
+//! its cache therefore has exactly two possible stories:
+//!
+//! 1. *We* changed something early in the request (an edited system prompt, a
+//!    tool result that was pruned, a message that disappeared in a
+//!    compaction). The prefix differs from the previous call's and the first
+//!    difference says where.
+//! 2. *They* dropped it. The prefix is byte-identical to the previous call's
+//!    and the cache still missed: it expired or was evicted on their side.
+//!
+//! This module fingerprints a request and compares it with the previous one so
+//! the two stories can be told apart in a log line, instead of guessed at from a
+//! CSV after the fact.
+
+use serde::{Deserialize, Serialize};
+use std::hash::{Hash, Hasher};
+
+/// One request, reduced to hashes in cache order.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PromptFingerprint {
+    tools: u64,
+    system: u64,
+    /// `(role, hash of the whole serialized message)`.
+    messages: Vec<(String, u64)>,
+}
+
+fn hash_of(text: &str) -> u64 {
+    // `DefaultHasher::new()` is SipHash with fixed keys: deterministic inside a
+    // process, which is all a comparison between two calls needs.
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+impl PromptFingerprint {
+    /// `tools` and each message are whatever stable serialization the caller
+    /// has (JSON works); only equality between two calls matters.
+    pub fn new(tools: &str, system: &str, messages: &[(String, String)]) -> Self {
+        Self {
+            tools: hash_of(tools),
+            system: hash_of(system),
+            messages: messages
+                .iter()
+                .map(|(role, body)| (role.clone(), hash_of(body)))
+                .collect(),
+        }
+    }
+
+    pub fn message_count(&self) -> usize {
+        self.messages.len()
+    }
+}
+
+/// How a message in the shared region changed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MessageChange {
+    /// Same position, different content (a pruned or rewritten message).
+    Changed,
+    /// The previous request had a message here and this one does not (history
+    /// was cut short, as a compaction does).
+    Removed,
+}
+
+/// The first place this request stops matching the previous one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "at", rename_all = "snake_case")]
+pub enum Divergence {
+    Tools,
+    System,
+    Message {
+        index: u32,
+        role: String,
+        change: MessageChange,
+    },
+}
+
+/// What one call's prefix looked like next to the previous call's.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheNote {
+    /// Leading messages identical to the previous request's (meaningful only
+    /// when `divergence` is `None` or a message divergence).
+    pub shared_messages: u32,
+    pub total_messages: u32,
+    /// `None`: the previous request is a prefix of this one, which is how a
+    /// conversation normally grows.
+    pub divergence: Option<Divergence>,
+    /// Milliseconds since the previous call started, when known.
+    pub gap_ms: Option<u64>,
+}
+
+/// Compare `now` with the request before it. `None` when there is no earlier
+/// request (the first call of a session has nothing to compare with).
+pub fn compare(previous: Option<&PromptFingerprint>, now: &PromptFingerprint) -> Option<CacheNote> {
+    let previous = previous?;
+    let total_messages = now.messages.len() as u32;
+    let note = |shared: usize, divergence: Option<Divergence>| CacheNote {
+        shared_messages: shared as u32,
+        total_messages,
+        divergence,
+        gap_ms: None,
+    };
+    if previous.tools != now.tools {
+        return Some(note(0, Some(Divergence::Tools)));
+    }
+    if previous.system != now.system {
+        return Some(note(0, Some(Divergence::System)));
+    }
+    let mut shared = 0usize;
+    for (before, after) in previous.messages.iter().zip(now.messages.iter()) {
+        if before == after {
+            shared += 1;
+        } else {
+            return Some(note(
+                shared,
+                Some(Divergence::Message {
+                    index: shared as u32,
+                    role: before.0.clone(),
+                    change: MessageChange::Changed,
+                }),
+            ));
+        }
+    }
+    if previous.messages.len() > now.messages.len() {
+        let gone = &previous.messages[now.messages.len()];
+        return Some(note(
+            shared,
+            Some(Divergence::Message {
+                index: shared as u32,
+                role: gone.0.clone(),
+                change: MessageChange::Removed,
+            }),
+        ));
+    }
+    Some(note(shared, None))
+}
+
+/// What to say about a call, given its measured cache use.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Verdict {
+    /// Nothing worth saying.
+    Fine,
+    /// The cache dropped and the prefix changed: ours to fix.
+    LostAfterOurChange(Divergence),
+    /// The cache dropped and the prefix is identical: the provider's doing.
+    LostWithSamePrefix { gap_ms: Option<u64> },
+    /// The cache dropped on a call with no earlier call in this run to compare
+    /// against — the first one after the session was reopened. Whose doing it
+    /// was cannot be known; the time since the previous call usually explains
+    /// it (providers keep a cache for minutes).
+    LostAfterReopen { gap_ms: Option<u64> },
+}
+
+/// A drop of more than this many percentage points against the previous call's
+/// hit rate is worth a warning.
+pub const DROP_THRESHOLD: f64 = 0.40;
+
+/// `hit` and `previous_hit` are cached/input ratios in `0..=1`; `None` when the
+/// provider reported no split for that call (then nothing can be said).
+///
+/// `gap_since_previous_ms` is the time between this call and the previous one
+/// in the ledger; it is only used when there is no fingerprint comparison.
+pub fn verdict(
+    hit: Option<f64>,
+    previous_hit: Option<f64>,
+    note: Option<&CacheNote>,
+    gap_since_previous_ms: Option<u64>,
+) -> Verdict {
+    let (Some(hit), Some(previous_hit)) = (hit, previous_hit) else {
+        return Verdict::Fine;
+    };
+    if previous_hit - hit < DROP_THRESHOLD {
+        return Verdict::Fine;
+    }
+    let Some(note) = note else {
+        return Verdict::LostAfterReopen {
+            gap_ms: gap_since_previous_ms,
+        };
+    };
+    match &note.divergence {
+        Some(divergence) => Verdict::LostAfterOurChange(divergence.clone()),
+        None => Verdict::LostWithSamePrefix {
+            gap_ms: note.gap_ms,
+        },
+    }
+}
+
+/// One line for the log.
+pub fn describe(note: &CacheNote) -> String {
+    let place = match &note.divergence {
+        None => "prefix intact".to_string(),
+        Some(Divergence::Tools) => "tool definitions changed".to_string(),
+        Some(Divergence::System) => "system prompt changed".to_string(),
+        Some(Divergence::Message {
+            index,
+            role,
+            change,
+        }) => format!(
+            "message {index} ({role}) {}",
+            match change {
+                MessageChange::Changed => "changed",
+                MessageChange::Removed => "was removed",
+            }
+        ),
+    };
+    format!(
+        "{place}; {}/{} messages shared with the previous call",
+        note.shared_messages, note.total_messages
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fp(tools: &str, system: &str, messages: &[(&str, &str)]) -> PromptFingerprint {
+        let owned: Vec<(String, String)> = messages
+            .iter()
+            .map(|(r, b)| (r.to_string(), b.to_string()))
+            .collect();
+        PromptFingerprint::new(tools, system, &owned)
+    }
+
+    #[test]
+    fn the_first_call_has_nothing_to_compare_with() {
+        assert_eq!(compare(None, &fp("t", "s", &[("user", "hi")])), None);
+    }
+
+    #[test]
+    fn a_conversation_that_only_grows_keeps_its_prefix() {
+        let before = fp("t", "s", &[("user", "a"), ("assistant", "b")]);
+        let now = fp(
+            "t",
+            "s",
+            &[("user", "a"), ("assistant", "b"), ("user", "c")],
+        );
+        let note = compare(Some(&before), &now).unwrap();
+        assert_eq!(note.divergence, None);
+        assert_eq!((note.shared_messages, note.total_messages), (2, 3));
+    }
+
+    #[test]
+    fn an_edited_system_prompt_is_named_as_such() {
+        let before = fp("t", "s1", &[("user", "a")]);
+        let now = fp("t", "s2", &[("user", "a")]);
+        assert_eq!(
+            compare(Some(&before), &now).unwrap().divergence,
+            Some(Divergence::System)
+        );
+    }
+
+    #[test]
+    fn changed_tool_definitions_win_over_everything_after_them() {
+        let before = fp("t1", "s", &[("user", "a")]);
+        let now = fp("t2", "s2", &[("user", "b")]);
+        assert_eq!(
+            compare(Some(&before), &now).unwrap().divergence,
+            Some(Divergence::Tools)
+        );
+    }
+
+    #[test]
+    fn a_pruned_tool_result_is_found_at_its_position() {
+        let before = fp(
+            "t",
+            "s",
+            &[
+                ("user", "a"),
+                ("assistant", "call"),
+                ("tool", "BIG OUTPUT"),
+                ("user", "b"),
+            ],
+        );
+        let now = fp(
+            "t",
+            "s",
+            &[
+                ("user", "a"),
+                ("assistant", "call"),
+                ("tool", "[elided]"),
+                ("user", "b"),
+            ],
+        );
+        let note = compare(Some(&before), &now).unwrap();
+        assert_eq!(
+            note.divergence,
+            Some(Divergence::Message {
+                index: 2,
+                role: "tool".into(),
+                change: MessageChange::Changed
+            })
+        );
+        assert_eq!(note.shared_messages, 2);
+    }
+
+    #[test]
+    fn a_shorter_history_reads_as_a_removal() {
+        let before = fp(
+            "t",
+            "s",
+            &[("user", "a"), ("assistant", "b"), ("user", "c")],
+        );
+        let now = fp("t", "s", &[("user", "a")]);
+        assert_eq!(
+            compare(Some(&before), &now).unwrap().divergence,
+            Some(Divergence::Message {
+                index: 1,
+                role: "assistant".into(),
+                change: MessageChange::Removed
+            })
+        );
+    }
+
+    #[test]
+    fn a_big_drop_with_a_changed_prefix_is_our_fault() {
+        let note = CacheNote {
+            shared_messages: 40,
+            total_messages: 90,
+            divergence: Some(Divergence::Message {
+                index: 40,
+                role: "tool".into(),
+                change: MessageChange::Changed,
+            }),
+            gap_ms: Some(2_000),
+        };
+        assert!(matches!(
+            verdict(Some(0.05), Some(0.97), Some(&note), None),
+            Verdict::LostAfterOurChange(_)
+        ));
+    }
+
+    #[test]
+    fn a_big_drop_with_an_identical_prefix_is_the_providers() {
+        let note = CacheNote {
+            shared_messages: 90,
+            total_messages: 91,
+            divergence: None,
+            gap_ms: Some(900_000),
+        };
+        assert_eq!(
+            verdict(Some(0.0), Some(0.99), Some(&note), None),
+            Verdict::LostWithSamePrefix {
+                gap_ms: Some(900_000)
+            }
+        );
+    }
+
+    #[test]
+    fn small_wobbles_and_unknown_splits_say_nothing() {
+        let note = CacheNote {
+            shared_messages: 5,
+            total_messages: 6,
+            divergence: None,
+            gap_ms: None,
+        };
+        assert_eq!(
+            verdict(Some(0.80), Some(0.97), Some(&note), None),
+            Verdict::Fine
+        );
+        assert_eq!(verdict(None, Some(0.97), Some(&note), None), Verdict::Fine);
+        assert_eq!(verdict(Some(0.1), None, Some(&note), None), Verdict::Fine);
+        assert_eq!(
+            verdict(Some(0.1), Some(0.97), None, Some(3_000_000)),
+            Verdict::LostAfterReopen {
+                gap_ms: Some(3_000_000)
+            },
+            "no fingerprint to compare: it says so, with the time gap, instead of staying silent"
+        );
+        assert_eq!(
+            verdict(Some(0.9), Some(0.97), None, Some(3_000_000)),
+            Verdict::Fine
+        );
+    }
+
+    #[test]
+    fn the_log_line_says_where_it_broke() {
+        let note = compare(
+            Some(&fp("t", "s", &[("user", "a"), ("tool", "x")])),
+            &fp("t", "s", &[("user", "a"), ("tool", "y")]),
+        )
+        .unwrap();
+        let line = describe(&note);
+        assert!(line.contains("message 1 (tool) changed"), "{line}");
+    }
+}

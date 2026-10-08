@@ -257,8 +257,10 @@ mod tests {
     fn a_provider_that_says_nothing_yields_nothing() {
         // OpenCode Zen's free tier sends no usage headers at all (measured).
         // Empty is "says nothing" — zero would claim a full allowance.
-        assert!(windows_from_codex_headers(&headers(&[("content-type", "application/json")]))
-            .is_empty());
+        assert!(
+            windows_from_codex_headers(&headers(&[("content-type", "application/json")]))
+                .is_empty()
+        );
     }
 
     #[test]
