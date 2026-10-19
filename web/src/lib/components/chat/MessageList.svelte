@@ -199,7 +199,7 @@
       <div class="injected-body">{injectedNoteText(msg)}</div>
     </details>
   {:else}
-    <div class="msg-wrap" data-msg-id={msg.id} class:user={msg.role === 'user'}>
+    <div class="msg-wrap" data-msg-id={msg.id} class:user={msg.role === 'user'} class:assistant={msg.role === 'assistant'}>
       <div class="msg-ava" class:ai={msg.role === 'assistant'} class:hu={msg.role === 'user'}>
         {#if msg.role === 'assistant'}<img src="/favicon.png" alt="AI" style="width:100%;height:100%;object-fit:contain;" />{:else}J{/if}
       </div>
@@ -963,6 +963,22 @@
   .msg-wrap { padding: 7px 16px; gap: 0; }
   .msg-ava { display: none; }
   .msg-wrap.user .msg-body { max-width: 85%; }
+}
+
+/* Estilo de las respuestas = "plain" (preferencia): la respuesta del asistente
+   va directa sobre el fondo, sin tarjeta ni avatar. Solo afecta al asistente;
+   el usuario y el modo "card" (por defecto) no cambian. */
+:global(:root[data-answer-style="plain"]) .msg-wrap.assistant .msg-ava { display: none; }
+:global(:root[data-answer-style="plain"]) .msg-wrap.assistant .bubble {
+  background: transparent;
+  border-color: transparent;
+  box-shadow: none;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  padding: 0;
+}
+:global(:root[data-answer-style="plain"]) .msg-wrap.assistant:hover .bubble {
+  border-color: transparent;
 }
 
 /* Inside bubble: code blocks rendered via @html */
