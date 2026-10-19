@@ -2,9 +2,14 @@
   import { formatModelLabel } from '$lib/modelLabel';
   import { copyFor } from '$lib/i18n';
   import { app } from '$lib/stores/app.svelte';
-  import { conn, directBaseUrl, isServerMode as isServerConnectionMode, persistConfig, probeServer, refreshBackendModels, refreshDirectModels, selectBackend, effectiveServerUrl, updateModelReasoningEffort, fetchValidEfforts } from '$lib/stores/connection.svelte';
+  import { conn, directBaseUrl, isServerMode as isServerConnectionMode, probeServer, refreshBackendModels, refreshDirectModels, effectiveServerUrl, fetchValidEfforts } from '$lib/stores/connection.svelte';
+  import { applyModelSelection, applyEffortSelection, modelUi } from '$lib/stores/modelSelection.svelte';
+  import { modelPrefs, toggleFavoriteModel } from '$lib/stores/modelFavorites.svelte';
+  import { isFavorite } from '$lib/modelFavorites';
+  import { effortOptions as buildEffortOptions, effortLabel as buildEffortLabel, effortLabelOf, reasoningModelFor, storedEffort, modelRefFor } from '$lib/modelSelection';
 
-  let { tone = 'chat' }: { tone?: 'chat' | 'coder' } = $props();
+  // `showPill=false`: el modal vive aquí pero lo abre el chip del cuadro (modelUi.modalOpen).
+  let { tone = 'chat', showPill = true }: { tone?: 'chat' | 'coder'; showPill?: boolean } = $props();
 
   let open = $state(false);
   let busy = $state(false);
@@ -102,10 +107,10 @@
   // saved) the ACTIVE model's effort, so you had to apply, reopen the modal and
   // only then choose. Falls back to the active model before anything is picked.
   const reasoningEffortModel = $derived(
-    isServerMode ? (manualModel.trim() || activeProvider?.activeModel || '') : '',
+    reasoningModelFor(isServerMode, manualModel, activeProvider?.activeModel),
   );
   const reasoningEffortValue = $derived(
-    reasoningEffortModel ? (activeProvider?.modelReasoningEfforts?.[reasoningEffortModel] ?? '') : ''
+    storedEffort(activeProvider?.modelReasoningEfforts, reasoningEffortModel)
   );
 
   // Which effort levels the current provider/model combination actually
@@ -148,6 +153,7 @@
 
   function closePanel() {
     open = false;
+    modelUi.modalOpen = false;
     providerMenuOpen = false;
     effortMenuOpen = false;
     filter = '';
@@ -173,30 +179,11 @@
   }
 
   function effortOptions() {
-    // Every level any provider can expose, weakest to strongest. The list is
-    // filtered down per model below — but a level missing from here can never
-    // be picked at all, which is how `xhigh` stayed invisible on GPT-5.2+.
-    const all = [
-      { value: '', label: copy.reasoningEffortAuto },
-      { value: 'none', label: copy.reasoningEffortOff },
-      { value: 'on', label: copy.reasoningEffortOn },
-      { value: 'minimal', label: copy.reasoningEffortMinimal },
-      { value: 'low', label: copy.reasoningEffortLow },
-      { value: 'medium', label: copy.reasoningEffortMedium },
-      { value: 'high', label: copy.reasoningEffortHigh },
-      { value: 'xhigh', label: copy.reasoningEffortXhigh },
-      { value: 'max', label: copy.reasoningEffortMax },
-    ];
-    const allowed = validEfforts;
-    if (allowed === null) return all;
-    // '' (auto/default) isn't part of the wire vocabulary the backend
-    // validates against — it's a sentinel meaning "use the provider's own
-    // default" — so it's always kept regardless of capability filtering.
-    return all.filter((option) => option.value === '' || allowed.includes(option.value));
+    return buildEffortOptions(copy, validEfforts);
   }
 
   function effortLabel(value: string): string {
-    return effortOptions().find((option) => option.value === value)?.label ?? copy.reasoningEffortAuto;
+    return buildEffortLabel(copy, validEfforts, value);
   }
 
   function selectModelDraft(modelId: string) {
@@ -233,6 +220,11 @@
     }
   }
 
+  // El chip del cuadro abre este modal desde fuera.
+  $effect(() => {
+    if (!showPill && modelUi.modalOpen && !open) void openPanel();
+  });
+
   async function openPanel() {
     open = true;
     localProviderId = conn.backend?.activeProviderId ?? null;
@@ -249,18 +241,7 @@
     noteKind = 'idle';
 
     try {
-      if (isServerMode) {
-        if (!localProviderId && !conn.backend?.activeProviderId) {
-          await probeServer();
-        }
-        const providerId = localProviderId || conn.backend?.activeProviderId;
-        if (!providerId) throw new Error('No active backend provider');
-        await selectBackend(providerId, trimmed);
-      } else {
-        conn.config.model = trimmed;
-        persistConfig();
-        await probeServer();
-      }
+      await applyModelSelection(trimmed, localProviderId);
 
       manualModel = trimmed;
       closePanel();
@@ -282,18 +263,8 @@
     noteKind = 'idle';
 
     try {
-      await updateModelReasoningEffort(providerId, model, value || undefined);
-      const levelLabels: Record<string, string> = {
-        none: copy.reasoningEffortOff,
-        on: copy.reasoningEffortOn,
-        minimal: copy.reasoningEffortMinimal,
-        low: copy.reasoningEffortLow,
-        medium: copy.reasoningEffortMedium,
-        high: copy.reasoningEffortHigh,
-        xhigh: copy.reasoningEffortXhigh,
-        max: copy.reasoningEffortMax,
-      };
-      note = `${copy.reasoningEffort}: ${levelLabels[value] ?? copy.reasoningEffortAuto}`;
+      await applyEffortSelection(providerId, model, value);
+      note = `${copy.reasoningEffort}: ${effortLabelOf(copy, value)}`;
       noteKind = 'ok';
       effortMenuOpen = false;
     } catch (error) {
@@ -321,6 +292,7 @@
 <svelte:document onkeydown={onDocumentKeydown} />
 
 <div class="selector-shell">
+  {#if showPill}
   <button
     class="model-pill"
     class:coder-tone={tone === 'coder'}
@@ -338,6 +310,7 @@
       <path d="M7.247 11.14 2.451 5.658C1.885 5.013 2.345 4 3.204 4h9.592a1 1 0 0 1 .753 1.659l-4.796 5.48a1 1 0 0 1-1.506 0z"/>
     </svg>
   </button>
+  {/if}
 
   {#if open}
     <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
@@ -480,23 +453,38 @@
         <div class="selector-list">
           {#if filteredModels.length > 0}
             {#each filteredModels as model}
-              <button
-                class="model-option"
-                class:is-active={model === currentModel}
-                class:is-selected={model === manualModel && model !== currentModel}
-                type="button"
-                onclick={() => selectModelDraft(model)}
-                ondblclick={() => void applyModel(model)}
-                disabled={busy}
-                title={model}
-              >
-                <span class="model-option-name">{formatModelLabel(model)}</span>
-                {#if model === currentModel}
-                  <span class="model-option-badge">Active</span>
-                {:else if model === manualModel}
-                  <span class="model-option-badge is-draft">Selected</span>
+              {@const favRef = modelRefFor(isServerMode, localProviderId || conn.backend?.activeProviderId, model)}
+              {@const faved = favRef ? isFavorite(modelPrefs.favorites, favRef) : false}
+              <div class="model-row">
+                <button
+                  class="model-option"
+                  class:is-active={model === currentModel}
+                  class:is-selected={model === manualModel && model !== currentModel}
+                  type="button"
+                  onclick={() => selectModelDraft(model)}
+                  ondblclick={() => void applyModel(model)}
+                  disabled={busy}
+                  title={model}
+                >
+                  <span class="model-option-name">{formatModelLabel(model)}</span>
+                  {#if model === currentModel}
+                    <span class="model-option-badge">Active</span>
+                  {:else if model === manualModel}
+                    <span class="model-option-badge is-draft">Selected</span>
+                  {/if}
+                </button>
+                {#if favRef}
+                  <button
+                    class="star-btn"
+                    class:is-on={faved}
+                    type="button"
+                    aria-pressed={faved}
+                    aria-label={faved ? 'Quitar de favoritos' : 'Marcar como favorito'}
+                    title={faved ? 'Quitar de favoritos' : 'Marcar como favorito'}
+                    onclick={() => toggleFavoriteModel(favRef)}
+                  >{faved ? '★' : '☆'}</button>
                 {/if}
-              </button>
+              </div>
             {/each}
           {:else if availableModels.length > 0}
             <div class="empty-state">{copy.noModelsMatch}</div>
@@ -1016,7 +1004,26 @@
     color-mix(in srgb, var(--surface-2) 82%, black 18%);
 }
 
+.model-row { display: flex; align-items: center; gap: 4px; }
+.star-btn {
+  flex: none;
+  width: 32px;
+  height: 32px;
+  border: 0;
+  border-radius: 10px;
+  background: transparent;
+  color: var(--text-3);
+  font-size: 17px;
+  line-height: 1;
+  cursor: pointer;
+}
+.star-btn:hover { background: rgba(255,255,255,0.05); color: var(--text); }
+.star-btn.is-on { color: var(--yellow); }
+.star-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
 .model-option {
+  flex: 1;
+  min-width: 0;
   width: 100%;
   display: flex;
   align-items: center;

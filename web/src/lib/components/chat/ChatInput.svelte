@@ -2,6 +2,8 @@
   import { onMount } from 'svelte';
   import { fly } from 'svelte/transition';
   import { copyFor } from '$lib/i18n';
+  import ModelChip          from '$lib/components/chat/ModelChip.svelte';
+  import { design } from '$lib/stores/design.svelte';
   import AttachPopover      from '$lib/components/ui/AttachPopover.svelte';
   import { sendChatMessage, stopGeneration } from '$lib/stores/ws.svelte';
   import { app, ensureCanvasState, requestChatSearchFocus, ensureActiveChatSessionId, updateActiveChatSession, toggleDeepResearch } from '$lib/stores/app.svelte';
@@ -511,7 +513,9 @@
           {/if}
         </div>
       </div>
-      <div class="model-slot"></div>
+      <div class="model-slot">
+        {#if design.modelPlacement === 'favorites'}<ModelChip />{/if}
+      </div>
       <div class="send-group">
         {#if showStop || app.isGenerating}
           <!-- Enter steers while the agent runs, but the only button was Stop, so
