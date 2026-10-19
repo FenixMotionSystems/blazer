@@ -434,7 +434,15 @@
                     </div>
                     <div class="cell-caps">
                       {#each row.capabilities as cap (cap)}
-                        <span class="cap-tag">{CAPABILITY_LABELS[cap]}</span>
+                        <span class="cap-icon" title={CAPABILITY_LABELS[cap]} aria-label={CAPABILITY_LABELS[cap]}>
+                          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            {#if cap === 'vision'}<path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>
+                            {:else if cap === 'audio'}<path d="M4 10v4M8 7v10M12 4v16M16 8v8M20 11v2"/>
+                            {:else if cap === 'video'}<rect x="3" y="6" width="13" height="12" rx="2"/><path d="M16 10l5-3v10l-5-3"/>
+                            {:else if cap === 'tools'}<path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L3 18l3 3 6.3-6.3a4 4 0 0 0 5.4-5.4l-2.6 2.6-2.4-.6-.6-2.4z"/>
+                            {:else}<path d="M12 3l1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8z"/>{/if}
+                          </svg>
+                        </span>
                       {:else}
                         <span class="cap-none" title="Sin datos de capacidades">—</span>
                       {/each}
@@ -911,7 +919,7 @@
 
 .trow {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 170px) 64px 96px 34px;
+  grid-template-columns: minmax(0, 1fr) 132px 64px 96px 34px;
   align-items: center;
   gap: 10px;
   padding: 8px 8px 8px 12px;
@@ -961,15 +969,18 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.cell-caps { display: flex; flex-wrap: wrap; gap: 4px; min-width: 0; }
-.cap-tag {
-  padding: 1px 7px;
-  border-radius: 999px;
-  font-size: 10.5px;
-  color: var(--text-2);
-  background: color-mix(in srgb, var(--accent) 12%, transparent);
-  border: 1px solid color-mix(in srgb, var(--accent) 24%, transparent);
+.cell-caps { display: flex; gap: 4px; min-width: 0; }
+.cap-icon {
+  display: inline-flex;
+  width: 22px;
+  height: 22px;
+  align-items: center;
+  justify-content: center;
+  border-radius: 7px;
+  color: color-mix(in srgb, var(--accent) 75%, var(--text-2));
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
 }
+.cap-icon svg { width: 14px; height: 14px; }
 .cell-ctx, .cell-price { font-size: 12px; color: var(--text-2); font-variant-numeric: tabular-nums; }
 .cell-price.is-unknown { color: var(--text-3); }
 .cap-none { font-size: 12px; color: var(--text-3); }
