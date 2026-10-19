@@ -629,7 +629,7 @@
   display: flex; align-items: center; gap: 6px;
   container-type: inline-size;
 }
-.model-slot { flex: none; }
+.model-slot { flex: 0 1 auto; min-width: 0; }
 .send-group {
   display: flex; align-items: center;
   margin-left: auto;
@@ -853,6 +853,13 @@ textarea::placeholder { color: var(--text-3); }
 }
 .hint kbd { font: inherit; color: var(--text-2); }
 @container (max-width: 620px) { .hint { display: none; } }
+/* A narrow composer on a wide screen (the canvas open beside the chat) gets
+   the phone toolbar too: the labelled tools and the model chip side by side
+   need ~600px, and below that they ran over each other. */
+@container (max-width: 600px) {
+  .desktop-tool { display: none; }
+  .mobile-tools { display: inline-flex; }
+}
 
 @media (max-width: 768px) {
   .input-zone { padding: 8px 12px calc(12px + env(safe-area-inset-bottom, 0px)); }

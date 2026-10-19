@@ -47,34 +47,52 @@ pub fn select_catalog_enrichment<'a>(
 /// vision flag.
 fn enrich_provider_metadata(config: &mut LlmConfig, entry: Option<DirectProviderCatalogEntry>) {
     let Some(entry) = entry else { return };
-    if config.model_context_sizes.is_empty() {
-        config.model_context_sizes = entry.model_context_sizes;
+    // Per model, not per map: once any model has data the maps are no longer
+    // empty, and a model the provider lists later would never get its own.
+    fn gap_fill<V>(mine: &mut BTreeMap<String, V>, theirs: BTreeMap<String, V>) {
+        for (model, value) in theirs {
+            mine.entry(model).or_insert(value);
+        }
     }
-    if config.model_output_tokens.is_empty() {
-        config.model_output_tokens = entry.model_output_tokens;
-    }
-    if config.model_vision_support.is_empty() {
-        config.model_vision_support = entry.model_vision_support;
-    }
-    if config.model_input_modalities.is_empty() {
-        config.model_input_modalities = entry.model_input_modalities;
-    }
+    gap_fill(&mut config.model_context_sizes, entry.model_context_sizes);
+    gap_fill(&mut config.model_output_tokens, entry.model_output_tokens);
+    gap_fill(&mut config.model_vision_support, entry.model_vision_support);
+    gap_fill(&mut config.model_input_modalities, entry.model_input_modalities);
     if config.input_modalities.is_none() {
         config.input_modalities = entry.input_modalities;
     }
-    if config.model_tool_call.is_empty() {
-        config.model_tool_call = entry.model_tool_call;
-    }
-    if config.model_reasoning_support.is_empty() {
-        config.model_reasoning_support = entry.model_reasoning_support;
-    }
-    if config.model_tool_modes.is_empty() {
-        config.model_tool_modes = entry
+    gap_fill(&mut config.model_tool_call, entry.model_tool_call);
+    gap_fill(&mut config.model_reasoning_support, entry.model_reasoning_support);
+    gap_fill(
+        &mut config.model_tool_modes,
+        entry
             .model_tool_modes
             .into_iter()
             .map(|(model, mode)| (model, crate::config::tool_mode_str(mode).to_string()))
-            .collect();
-    }
+            .collect(),
+    );
+}
+
+/// Both gap-fill passes over models.dev: the provider's own entry first, then
+/// each model's origin elsewhere. Runs at load and again after «Refrescar»,
+/// because a refresh can bring models the first pass never saw.
+fn fill_metadata_gaps(
+    provider_id: &str,
+    config: &mut LlmConfig,
+    candidates: &[DirectProviderCatalogEntry],
+) {
+    let entry = select_catalog_enrichment(provider_id, &config.base_url, candidates).cloned();
+    enrich_provider_metadata(config, entry);
+    enrich_provider_metadata_from_origins(config, candidates);
+}
+
+/// models.dev as gap-fill candidates: fresh cache first, then the baked
+/// fallback, parsed once and shared (every provider load and every refresh
+/// asks). Not the merged `load_direct_provider_catalog`: a cloud/user
+/// provider of the same id has already shadowed the models.dev entry with its
+/// empty maps, so a merged lookup returns our own gap.
+fn models_dev_candidates() -> std::sync::Arc<Vec<DirectProviderCatalogEntry>> {
+    blazer_common::cost::models_dev_entries()
 }
 
 /// Fill per-model metadata gaps using each model's ORIGIN elsewhere in the
@@ -101,6 +119,13 @@ fn enrich_provider_metadata_from_origins(
         }
     }
     for model in models {
+        // Already described (by its own catalogue entry or by hand): searching
+        // the whole catalogue for it again would cost time and add nothing.
+        if config.model_context_sizes.contains_key(&model)
+            && config.model_input_modalities.contains_key(&model)
+        {
+            continue;
+        }
         let Some(meta) = blazer_common::models_dev::origin_model_metadata(&model, catalog) else {
             continue;
         };
@@ -138,6 +163,38 @@ fn enrich_provider_metadata_from_origins(
             .model_metadata_source
             .entry(model.clone())
             .or_insert_with(|| meta.origin.source_label());
+    }
+}
+
+/// Prices the provider publishes itself (a LiteLLM `/v1/model/info`, as
+/// PrimaLabs has) go to the price book, which `ledger::model_costs` reads
+/// before models.dev. The TUI's `/probe` does the same; without this the web
+/// showed no price for providers models.dev does not list. Best effort: most
+/// providers publish nothing, and that is not an error worth surfacing.
+async fn record_published_prices(provider_id: &str, provider: &blazer_common::llm::ProviderConfig) {
+    if let Some(path) = blazer_common::price_book::default_path() {
+        record_published_prices_into(&path, provider_id, provider).await;
+    }
+}
+
+async fn record_published_prices_into(
+    path: &std::path::Path,
+    provider_id: &str,
+    provider: &blazer_common::llm::ProviderConfig,
+) {
+    let Ok(table) =
+        blazer_common::probe::fetch_litellm_prices(&provider.base_url, provider.api_key.as_deref())
+            .await
+    else {
+        return;
+    };
+    let mut book = blazer_common::price_book::PriceBook::load(path);
+    for (model, cost) in &table {
+        book.set(provider_id, model, *cost);
+    }
+    match book.save(path) {
+        Ok(()) => blazer_common::ledger::forget_prices(),
+        Err(error) => tracing::warn!("could not save the price book: {error}"),
     }
 }
 
@@ -570,33 +627,12 @@ impl BackendManager {
     ) -> Result<RuntimeProvider> {
         // Enrich per-model metadata from the models.dev catalog when missing.
         // Configuring a catalog provider via the web persists only base_url +
-        // chosen model, dropping the per-model context window and vision flags,
-        // so providers.json ends up with an empty `model_context_sizes`. Without
-        // this, mimo-v2.5 (real context = 1M) fell back to the generic 16k
-        // default. We only fill gaps — never override values the user set.
-        if config.model_context_sizes.is_empty()
-            || config.model_output_tokens.is_empty()
-            || config.model_vision_support.is_empty()
-        {
-            // Consult the models.dev catalog *layer* directly (fresh cache first,
-            // then the baked fallback). We must NOT use the merged
-            // load_direct_provider_catalog here: a cloud/user provider of the same
-            // id has already shadowed the models.dev entry with its empty maps, so
-            // a merged lookup returns our own gap. Match by id, then by endpoint.
-            let candidates: Vec<DirectProviderCatalogEntry> =
-                blazer_common::models_dev::cached_entries()
-                    .into_iter()
-                    .chain(blazer_common::models_dev::baked_snapshot())
-                    .collect();
-            let entry =
-                select_catalog_enrichment(provider_id, &config.base_url, &candidates).cloned();
-            enrich_provider_metadata(&mut config, entry);
-            // PrimaLabs and friends: no models.dev entry for the PROVIDER at
-            // all, but its MODELS usually are catalogued elsewhere. Per-model
-            // fallback, so it also fills whatever `enrich_provider_metadata`
-            // above left empty.
-            enrich_provider_metadata_from_origins(&mut config, &candidates);
-        }
+        // chosen model, dropping the per-model context window and vision flags;
+        // without this, mimo-v2.5 (real context = 1M) fell back to the generic
+        // 16k default. PrimaLabs and friends have no models.dev entry for the
+        // PROVIDER, but its MODELS usually are catalogued elsewhere; the origin
+        // pass covers that. Gap-fill only — never overrides values the user set.
+        fill_metadata_gaps(provider_id, &mut config, &models_dev_candidates());
         if config.resolved_api_key().is_none() {
             if let Some(key) = resolve_provider_api_key(auth_namespaces, provider_id) {
                 config.api_key = Some(key);
@@ -821,8 +857,15 @@ impl BackendManager {
             runtime.config.model_name.as_deref() == Some(model)
                 || runtime.config.models.iter().any(|m| m == model)
         };
+        // Active first, then the providers the user set up, and only then the
+        // catalogue ones: alphabetical order alone sent `moonshotai/kimi-k2`
+        // to `aimlapi` once models.dev started listing it there too.
+        let configured = self.configured_provider_ids.read().await.clone();
+        let (mine, catalogue): (Vec<&String>, Vec<&String>) =
+            providers.keys().partition(|id| configured.contains(*id));
         let matched_id = std::iter::once(&active_id)
-            .chain(providers.keys())
+            .chain(mine)
+            .chain(catalogue)
             .find(|id| providers.get(id.as_str()).is_some_and(lists_model))
             .cloned()
             .ok_or_else(|| anyhow!("no configured provider lists model '{model}'"))?;
@@ -1118,9 +1161,9 @@ impl BackendManager {
                 .clone()
         };
 
-        let fetched_models =
-            fetch_openai_compat_models(&provider_config.to_provider_config_for(&provider_id))
-                .await?;
+        let provider_handle = provider_config.to_provider_config_for(&provider_id);
+        let fetched_models = fetch_openai_compat_models(&provider_handle).await?;
+        record_published_prices(&provider_id, &provider_handle).await;
 
         {
             let mut providers = self.providers.write().await;
@@ -1133,6 +1176,7 @@ impl BackendManager {
                 fetched_models,
                 &runtime.config.removed_models,
             );
+            fill_metadata_gaps(&provider_id, &mut runtime.config, &models_dev_candidates());
         }
 
         self.snapshot().await
@@ -2508,6 +2552,84 @@ pub(crate) mod tests {
         assert_eq!(cfg.model_vision_support.get("mimo-v2.5"), Some(&false));
         assert_eq!(cfg.model_context_sizes.get("mimo-v2.5"), Some(&32_768));
         assert_eq!(cfg.model_output_tokens.get("mimo-v2.5"), Some(&4_096));
+    }
+
+    #[test]
+    fn enrich_fills_a_model_the_maps_did_not_have_yet() {
+        // The maps are not empty once any model has data, so a model the
+        // provider started listing later used to get nothing at all.
+        let mut cfg = local_provider("Xiaomi", "mimo-v2.5");
+        cfg.model_context_sizes.insert("mimo-v2.5".into(), 32_768);
+        cfg.model_vision_support.insert("mimo-v2.5".into(), false);
+        let entry = catalog_entry("xiaomi-token-plan-ams", "x", "mimo-v2.6-flash", true);
+        enrich_provider_metadata(&mut cfg, Some(entry));
+        assert_eq!(cfg.model_context_sizes.get("mimo-v2.6-flash"), Some(&1_048_576));
+        assert_eq!(cfg.model_vision_support.get("mimo-v2.6-flash"), Some(&true));
+        assert_eq!(cfg.model_context_sizes.get("mimo-v2.5"), Some(&32_768));
+        assert_eq!(cfg.model_vision_support.get("mimo-v2.5"), Some(&false));
+    }
+
+    #[test]
+    fn a_model_listed_after_the_first_load_still_gets_its_origin_data() {
+        // PrimaLabs as it sits on the server: MiMo already filled at startup,
+        // DeepSeek V4.1 Flash arriving later through «Refrescar».
+        let mut cfg = primalabs_config("primalabs-ai/MiMo-V2.6-Pro-RL");
+        cfg.model_context_sizes
+            .insert("primalabs-ai/MiMo-V2.6-Pro-RL".into(), 1_048_576);
+        cfg.model_output_tokens
+            .insert("primalabs-ai/MiMo-V2.6-Pro-RL".into(), 65_536);
+        cfg.model_vision_support
+            .insert("primalabs-ai/MiMo-V2.6-Pro-RL".into(), true);
+        cfg.models.push("primalabs-ai/DeepSeek-V4.1-Flash".into());
+
+        let catalog = blazer_common::models_dev::baked_snapshot();
+        fill_metadata_gaps("primalabs", &mut cfg, &catalog);
+
+        assert_eq!(
+            cfg.model_vision_support.get("primalabs-ai/DeepSeek-V4.1-Flash"),
+            Some(&true)
+        );
+        assert!(cfg
+            .model_context_sizes
+            .get("primalabs-ai/DeepSeek-V4.1-Flash")
+            .is_some_and(|c| *c >= 1_000_000));
+    }
+
+    #[tokio::test]
+    async fn a_refresh_keeps_the_prices_the_provider_publishes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        // A LiteLLM proxy answering /v1/model/info the way PrimaLabs does.
+        let body = r#"{"data":[{"model_name":"primalabs-ai/MiMo-V2.6-Pro","model_info":{"input_cost_per_token":0.000001,"output_cost_per_token":0.000003}}]}"#;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let asked = String::from_utf8_lossy(&buf[..n]).to_string();
+                let reply = if asked.starts_with("GET /v1/model/info") {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    )
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n".to_string()
+                };
+                let _ = sock.write_all(reply.as_bytes()).await;
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let book_path = dir.path().join("prices.json");
+        let mut cfg = primalabs_config("primalabs-ai/MiMo-V2.6-Pro");
+        cfg.base_url = format!("http://{addr}/v1");
+
+        record_published_prices_into(&book_path, "primalabs", &cfg.to_provider_config_for("primalabs"))
+            .await;
+
+        let cost = blazer_common::price_book::PriceBook::load(&book_path)
+            .get("primalabs", "primalabs-ai/MiMo-V2.6-Pro")
+            .expect("the published price was kept");
+        assert!((cost.input - 1.0).abs() < 1e-9 && (cost.output - 3.0).abs() < 1e-9);
     }
 
     #[test]

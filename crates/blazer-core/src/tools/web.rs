@@ -864,6 +864,26 @@ fn parallel_hits_from(response: ParallelSearchResponse) -> Vec<WebSearchHit> {
         .collect()
 }
 
+/// The request body for Parallel's `/v1/search`. Since the move from beta to
+/// GA `max_results` lives under `advanced_settings`; sent at the top level it
+/// is a 422, and every search fell through to the next provider.
+fn parallel_search_body(
+    queries: &[String],
+    max_results: usize,
+    goal: Option<&str>,
+    tier: Option<&str>,
+) -> serde_json::Value {
+    let mut body = serde_json::json!({
+        "search_queries": queries,
+        "mode": tier.unwrap_or("advanced"),
+        "advanced_settings": { "max_results": max_results },
+    });
+    if let Some(goal) = goal {
+        body["objective"] = serde_json::json!(goal);
+    }
+    body
+}
+
 /// One call for every query, which is Parallel's own shape — Exa needs one
 /// round trip per query, so the batched path pays N of them.
 ///
@@ -882,14 +902,7 @@ async fn search_parallel_hits(
     // index, and a thousand searches a month is more than this user spends.
     // `turbo` is a fifth of the price for a few points of accuracy and is one
     // setting away when the month gets tight.
-    let mut body = serde_json::json!({
-        "search_queries": queries,
-        "max_results": max_results,
-        "mode": tier.unwrap_or("advanced"),
-    });
-    if let Some(goal) = goal {
-        body["objective"] = serde_json::json!(goal);
-    }
+    let body = parallel_search_body(queries, max_results, goal, tier);
 
     let response = client
         .post("https://api.parallel.ai/v1/search")
@@ -909,6 +922,15 @@ async fn search_parallel_hits(
 #[cfg(test)]
 mod parallel_tests {
     use super::*;
+
+    #[test]
+    fn the_result_count_goes_where_the_ga_api_reads_it() {
+        let body = parallel_search_body(&["ucc28251".to_string()], 5, Some("datasheet"), None);
+        assert_eq!(body["advanced_settings"]["max_results"], 5);
+        assert!(body.get("max_results").is_none(), "top level is a 422 since GA");
+        assert_eq!(body["objective"], "datasheet");
+        assert_eq!(body["mode"], "advanced");
+    }
 
     #[test]
     fn a_result_maps_onto_the_shape_every_provider_shares() {

@@ -408,7 +408,7 @@ pub fn costs_for_models_using(
 /// second, parsed once and kept until the refreshed cache file changes. Both
 /// are megabytes of JSON; parsing them per lookup made every priced call and
 /// every model-picker refresh pay for it again.
-fn models_dev_entries() -> std::sync::Arc<Vec<DirectProviderCatalogEntry>> {
+pub fn models_dev_entries() -> std::sync::Arc<Vec<DirectProviderCatalogEntry>> {
     type Memo = Option<(Option<std::time::SystemTime>, std::sync::Arc<Vec<DirectProviderCatalogEntry>>)>;
     static MEMO: std::sync::Mutex<Memo> = std::sync::Mutex::new(None);
     let stamp = crate::models_dev::cache_path()

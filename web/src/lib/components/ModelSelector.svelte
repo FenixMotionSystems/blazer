@@ -911,7 +911,9 @@
   flex: 1;
   min-height: 0;
   overflow: auto;
-  padding: 4px;
+  /* No top padding: the sticky header pins to the padding edge, and rows
+     scrolling under it showed through that strip. */
+  padding: 0 4px 4px;
   border-radius: 16px;
   border: 1px solid var(--border);
   background: color-mix(in srgb, var(--surface-2) 82%, black 18%);
@@ -930,6 +932,10 @@
   position: sticky;
   top: 0;
   z-index: 1;
+  border-radius: 0;
+  margin: 0 -4px;
+  padding-left: 16px;
+  padding-right: 12px;
   background: color-mix(in srgb, var(--surface-2) 92%, black 8%);
   font-size: 10px;
   letter-spacing: 0.08em;
