@@ -40,6 +40,18 @@ import MarqueeText from './ui/MarqueeText.svelte';
     (conn.status !== 'connected' || conn.caps.coder)
   );
 
+  // Pantalla estrecha (<=768px): la barra es un cajón que se oculta; en escritorio
+  // plegada se queda como columna de iconos (rail).
+  let narrow = $state(typeof window !== 'undefined' && window.matchMedia('(max-width: 768px)').matches);
+  $effect(() => {
+    if (typeof window === 'undefined') return;
+    const mq = window.matchMedia('(max-width: 768px)');
+    const onChange = () => { narrow = mq.matches; };
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  });
+  const railMode = $derived(!app.sidebarOpen && !narrow);
+
   function openSettings() {
     app.modal = { type: 'settings' };
   }
@@ -224,7 +236,30 @@ import MarqueeText from './ui/MarqueeText.svelte';
 <!-- svelte-ignore a11y_click_events_have_key_events -->
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div class="sidebar-overlay" onclick={() => app.sidebarOpen = false}></div>
-<aside class="sidebar" style="--sidebar-w: {app.sidebarWidth}px">
+{/if}
+{#if app.sidebarOpen || !narrow}
+<aside class="sidebar" class:rail={railMode} style="--sidebar-w: {app.sidebarWidth}px">
+  <!-- Rail (plegada en escritorio): solo iconos de acción -->
+  <div class="sidebar-rail" aria-hidden={!railMode}>
+    <button class="rail-btn" aria-label={copy.toggleSidebar} title={copy.toggleSidebar} onclick={() => app.sidebarOpen = true}>
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><rect x="2" y="3" width="12" height="10" rx="2"/><path d="M6 3v10"/></svg>
+    </button>
+    <button class="rail-btn" aria-label={copy.newChat} title={copy.newChat} onclick={newChat}>
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><path d="M8 3v10M3 8h10"/></svg>
+    </button>
+    <button class="rail-btn" aria-label={copy.searchChats} title={copy.searchChats} onclick={() => { app.sidebarOpen = true; app.chatSearchFocusNonce += 1; }}>
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"><circle cx="7" cy="7" r="4.5"/><path d="M10.5 10.5 14 14"/></svg>
+    </button>
+    <button class="rail-btn" aria-label={copy.projects} title={copy.projects} onclick={() => { goBackToProjects(); app.sidebarOpen = true; }}>
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"><path d="M2 4.5a1 1 0 0 1 1-1h3l1.5 1.5H13a1 1 0 0 1 1 1V12a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1z"/></svg>
+    </button>
+    {#if coderAvailable}
+      <button class="rail-btn" class:active={app.mode === 'coder'} aria-label={copy.coder} title={copy.coder} onclick={() => { app.mode = 'coder'; app.sidebarOpen = true; }}>
+        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M5.5 4 2 8l3.5 4M10.5 4 14 8l-3.5 4"/></svg>
+      </button>
+    {/if}
+  </div>
+
   <!-- Brand -->
   <div class="sidebar-top">
     <div class="brand">
@@ -561,13 +596,13 @@ import MarqueeText from './ui/MarqueeText.svelte';
   <!-- Footer -->
   <div class="sidebar-footer">
     <div class="user-ava">{app.githubAccounts[0]?.login?.[0]?.toUpperCase() ?? 'U'}</div>
-    <div class="user-info">
+    <div class="user-info full-only">
       <div class="user-name">{app.githubAccounts[0]?.login ?? copy.localUser}</div>
       <div class="user-sub">{connLabel()}</div>
     </div>
     <!-- Theme toggle (sun / moon) -->
     <button
-      class="gear-btn"
+      class="gear-btn full-only"
       aria-label="Toggle theme"
       title={copy.toggleTheme}
       onclick={() => app.theme = app.theme === 'dark' ? 'light' : 'dark'}
@@ -583,7 +618,7 @@ import MarqueeText from './ui/MarqueeText.svelte';
       {/if}
     </button>
     <button
-      class="gear-btn locale-btn"
+      class="gear-btn locale-btn full-only"
       aria-label={copy.toggleLocale}
       title={copy.toggleLocale}
       onclick={toggleLocale}
@@ -617,6 +652,48 @@ import MarqueeText from './ui/MarqueeText.svelte';
   overflow: hidden;
   position: relative;
   transition: width 0.2s ease, min-width 0.2s ease;
+}
+
+/* Rail: barra plegada en escritorio, columna estrecha de iconos */
+.sidebar.rail {
+  width: 56px;
+  min-width: 56px;
+}
+.sidebar-rail {
+  display: none;
+}
+.sidebar.rail .sidebar-rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  padding: 12px 0 8px;
+  flex-shrink: 0;
+}
+.sidebar.rail > .sidebar-top,
+.sidebar.rail > .sessions-panel,
+.sidebar.rail > .resize-handle,
+.sidebar.rail .full-only {
+  display: none;
+}
+.sidebar.rail .sidebar-footer {
+  flex-direction: column;
+  align-items: center;
+  padding: 10px 0;
+  margin-top: auto;
+}
+.rail-btn {
+  width: 36px; height: 36px;
+  display: flex; align-items: center; justify-content: center;
+  background: transparent; border: none; border-radius: var(--r-sm);
+  color: var(--text-3); cursor: pointer;
+  transition: color 0.15s, background 0.15s;
+}
+.rail-btn:hover { color: var(--text-2); background: var(--surface-2); }
+.rail-btn.active { color: var(--accent); }
+.rail-btn svg { width: 18px; height: 18px; }
+@media (prefers-reduced-motion: reduce) {
+  .sidebar { transition: none; }
 }
 
 .resize-handle {

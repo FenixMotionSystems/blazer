@@ -735,6 +735,11 @@
   );
   flex-shrink: 0;
 }
+/* On desktop the folded sidebar stays as a column of icons with its own
+   unfold button, so this one would be a second copy of it. */
+@media (min-width: 769px) {
+  .sidebar-toggle { display: none; }
+}
 .sidebar-toggle {
   margin-right: 4px;
 }

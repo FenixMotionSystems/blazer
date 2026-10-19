@@ -109,6 +109,11 @@
   padding: 16px calc(24px + env(safe-area-inset-right, 0px)) 0 calc(24px + env(safe-area-inset-left, 0px));
 }
 
+/* On desktop the folded sidebar stays as a column of icons with its own
+   unfold button, so this one would be a second copy of it. */
+@media (min-width: 769px) {
+  .sidebar-toggle { display: none; }
+}
 .sidebar-toggle, .pipeline-toggle {
   margin-right: 4px;
 }
