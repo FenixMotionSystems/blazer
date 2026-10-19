@@ -204,7 +204,10 @@ pub async fn clone_repo(
     };
     let _ = store2.touch(&id);
     match res {
-        Ok(name) => (StatusCode::OK, Json(json!({"cloned": name}))),
+        Ok(outcome) => (
+            StatusCode::OK,
+            Json(json!({"cloned": outcome.name, "updated": outcome.updated})),
+        ),
         Err(e) => (
             StatusCode::BAD_GATEWAY,
             Json(json!({"error": e.to_string()})),

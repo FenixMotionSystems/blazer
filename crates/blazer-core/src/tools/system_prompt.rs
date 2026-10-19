@@ -115,6 +115,7 @@ fn should_expose_in_prompt(
                     | ToolType::Glob
                     | ToolType::WorkspaceExec
                     | ToolType::WorkspacePersist
+                    | ToolType::WorkspacePutAttachment
                     | ToolType::WorkspaceManage
                     | ToolType::ArtifactList
                     | ToolType::ArtifactRead
@@ -157,6 +158,7 @@ fn should_expose_in_prompt(
                 | ToolType::Glob
                 | ToolType::WorkspaceExec
                 | ToolType::WorkspacePersist
+                | ToolType::WorkspacePutAttachment
                 | ToolType::WorkspaceManage
                 | ToolType::ArtifactList
                 | ToolType::ArtifactRead
@@ -1021,6 +1023,22 @@ mod tests {
             Some(PromptWorkload::Chat),
             false
         ));
+    }
+
+    // The web-chat prompt tells the model an upload is not in the workspace
+    // until it pulls it with `workspace_put_attachment`. Without the tool in
+    // this filter the call was refused as "not a tool available in this turn"
+    // and an uploaded zip could never be opened (live session 2026-10-19).
+    #[test]
+    fn web_chat_can_pull_the_uploads_its_prompt_tells_it_to_pull() {
+        for research_turn in [false, true] {
+            assert!(should_expose_in_prompt(
+                &ToolType::WorkspacePutAttachment,
+                Some("web"),
+                Some(PromptWorkload::Chat),
+                research_turn
+            ));
+        }
     }
 
     #[test]

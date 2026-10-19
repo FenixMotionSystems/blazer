@@ -1145,6 +1145,71 @@ pub(crate) async fn handle_workspace_manage_tool(
                 },
             }
         }
+        "clone" => {
+            let Some(repo_url) = args
+                .get("url")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                return fail(StatusCode::BAD_REQUEST, "action=clone needs url");
+            };
+            if my_active.is_empty() {
+                return fail(
+                    StatusCode::BAD_REQUEST,
+                    "action=clone needs an active runner workspace",
+                );
+            }
+            let branch = args.get("branch").and_then(|v| v.as_str());
+            // The token stays on this side: the runner injects it into the one
+            // git command and never writes it into the workspace.
+            let account = state
+                .github
+                .read()
+                .await
+                .account_for_repo(repo_url)
+                .map(|a| (a.login.clone(), a.access_token.clone()));
+            let login = account.as_ref().map(|(login, _)| login.as_str());
+            let token = account.as_ref().map(|(_, token)| token.as_str());
+            let is_github = repo_url.contains("://github.com/");
+            match crate::runner::clone_repo_into_workspace(
+                base_url, my_active, repo_url, token, branch,
+            )
+            .await
+            {
+                Ok(answer) => {
+                    let name = answer
+                        .get("cloned")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("repo");
+                    let updated = answer
+                        .get("updated")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let what = if updated {
+                        format!("repo/{name} was already cloned; pulled the latest changes")
+                    } else {
+                        format!("Cloned into repo/{name} (shallow)")
+                    };
+                    let with = login
+                        .map(|login| format!(" using the GitHub account {login}"))
+                        .unwrap_or_default();
+                    ok(format!(
+                        "{what}{with}. Work on it with workspace_exec cwd=\"repo/{name}\". Run action=clone with the same url again to pull updates."
+                    ))
+                }
+                Err(e) => {
+                    let hint = match login {
+                        Some(login) => format!(
+                            " Tried with the GitHub account {login}: the repo may not exist, or that account cannot see it."
+                        ),
+                        None if is_github => " No GitHub account is connected to Blazer, so only public repos can be cloned; the person can connect one from the web settings (GitHub).".to_string(),
+                        None => String::new(),
+                    };
+                    fail(StatusCode::BAD_GATEWAY, format!("{e}.{hint}"))
+                }
+            }
+        }
         other => fail(
             StatusCode::BAD_REQUEST,
             format!("unknown workspace_manage action '{other}'"),

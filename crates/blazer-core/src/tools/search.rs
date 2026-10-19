@@ -242,6 +242,14 @@ const TOOL_SEARCH_CATALOG: &[ToolSearchEntry] = &[
         keywords: &["workspace", "exec", "sandbox", "scratch", "lab", "command"],
     },
     ToolSearchEntry {
+        tool: ToolType::WorkspacePutAttachment,
+        keywords: &["attachment", "upload", "uploaded", "file", "zip", "pull", "workspace"],
+    },
+    ToolSearchEntry {
+        tool: ToolType::WorkspaceManage,
+        keywords: &["workspace", "clone", "github", "repo", "git", "private", "pull"],
+    },
+    ToolSearchEntry {
         tool: ToolType::ArtifactList,
         keywords: &["artifact", "list", "published", "output", "download"],
     },

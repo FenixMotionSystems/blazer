@@ -344,7 +344,7 @@ async fn run_coder_job_pipeline(
         &base_url,
         &ws_id,
         &clean_url,
-        &token,
+        Some(&token),
         Some(&base_branch),
     )
     .await

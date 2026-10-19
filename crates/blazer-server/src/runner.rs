@@ -600,7 +600,7 @@ fn clone_request_parts(
     base_url: &str,
     ws_id: &str,
     repo_url: &str,
-    token: &str,
+    token: Option<&str>,
     branch: Option<&str>,
 ) -> (String, Value) {
     let url = format!("{base_url}/clone");
@@ -616,14 +616,16 @@ fn clone_request_parts(
 }
 
 /// Clone `repo_url` (optionally a specific `branch`) into an existing runner
-/// workspace via `POST /clone`.
+/// workspace via `POST /clone`. When repo/<name> is already a checkout the
+/// runner pulls it instead. Returns the runner's answer:
+/// `{"cloned": <name>, "updated": <pulled rather than cloned>}`.
 pub async fn clone_repo_into_workspace(
     base_url: &str,
     ws_id: &str,
     repo_url: &str,
-    token: &str,
+    token: Option<&str>,
     branch: Option<&str>,
-) -> Result<()> {
+) -> Result<Value> {
     let (url, body) = clone_request_parts(base_url, ws_id, repo_url, token, branch);
     let client = reqwest::Client::new();
     let mut req = client
@@ -642,7 +644,7 @@ pub async fn clone_repo_into_workspace(
         let detail = resp.text().await.unwrap_or_default();
         anyhow::bail!("runner clone failed ({status}): {detail}");
     }
-    Ok(())
+    Ok(resp.json().await.unwrap_or(Value::Null))
 }
 
 /// Run a single command in a runner workspace via `POST /exec` and return stdout.
@@ -1090,7 +1092,7 @@ mod tests {
             "http://runner:5100",
             "ws1",
             "https://github.com/o/r.git",
-            "ghp_x",
+            Some("ghp_x"),
             Some("feature/extras"),
         );
         assert_eq!(url, "http://runner:5100/clone");
@@ -1099,8 +1101,11 @@ mod tests {
         assert_eq!(body["token"], "ghp_x");
         assert_eq!(body["branch"], "feature/extras");
         // No branch → key omitted.
-        let (_, b2) = super::clone_request_parts("u", "w", "r", "t", None);
+        let (_, b2) = super::clone_request_parts("u", "w", "r", Some("t"), None);
         assert!(b2.get("branch").is_none());
+        // No account → no token at all, not an empty one.
+        let (_, b3) = super::clone_request_parts("u", "w", "r", None, None);
+        assert!(b3["token"].is_null());
     }
 
     #[test]

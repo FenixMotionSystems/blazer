@@ -613,7 +613,7 @@ impl ToolType {
                 "Renders specific pages of an uploaded PDF attachment to PNG images (poppler pdftoppm at 150 DPI, in the runner) so you can SEE their figures, diagrams, charts or scanned layout. Use when the text layer is not enough and you need to look at the pages. Then view each produced PNG with image_analysis (or, if the chat model has native vision, they are delivered directly). Arguments: attachment_id (from the available_attachments catalog) and pages like \"6-10,13\" (max 20 pages per call)."
             }
             Self::WorkspaceManage => {
-                "Manage the session's runner workspace. action=\"list\": show attachable workspaces (cooked templates + promoted ones, with status: idle / in use by another session / executing). action=\"attach\" with template=\"<id>\" creates a fresh workspace from that template and switches to it (for something more involved); with workspace_id=\"<id>\" attaches to an existing promoted one. action=\"reset\" goes back to the session's basic workspace. Takes effect from the next turn. Use workspace_persist to promote the current one so other sessions can see/attach it."
+                "Manage the session's runner workspace. action=\"list\": show attachable workspaces (cooked templates + promoted ones, with status: idle / in use by another session / executing). action=\"attach\" with template=\"<id>\" creates a fresh workspace from that template and switches to it (for something more involved); with workspace_id=\"<id>\" attaches to an existing promoted one. action=\"reset\" goes back to the session's basic workspace. attach and reset take effect from the next turn. action=\"clone\" with url=\"https://github.com/owner/name\" clones that repo into repo/<name> right away (or pulls it if already cloned); GitHub repos go through the account connected to Blazer, so the person's private repos work, and plain `git clone` in workspace_exec has no credentials. Use workspace_persist to promote the current one so other sessions can see/attach it."
             }
             Self::WorkspaceExec => {
                 "Execute a command inside the current session workspace with profile-aware directories and persisted logs"
@@ -1300,8 +1300,16 @@ impl ToolType {
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["list", "attach", "reset"],
-                        "description": "list: show attachable workspaces + templates with status. attach: switch the session's active workspace (provide template OR workspace_id). reset: go back to the session's basic workspace."
+                        "enum": ["list", "attach", "reset", "clone"],
+                        "description": "list: show attachable workspaces + templates with status. attach: switch the session's active workspace (provide template OR workspace_id). reset: go back to the session's basic workspace. clone: clone a git repo (url) into repo/<name> of the current workspace, or pull it if it is already there; GitHub repos use the account connected to Blazer, so private ones work."
+                    },
+                    "url": {
+                        "type": "string",
+                        "description": "For action=clone: the repo URL, e.g. https://github.com/owner/name."
+                    },
+                    "branch": {
+                        "type": "string",
+                        "description": "For action=clone: branch to clone (default branch if omitted). Ignored when the repo is already cloned."
                     },
                     "template": {
                         "type": "string",
@@ -3227,7 +3235,7 @@ impl ToolType {
             Self::WorkspacePutAttachment => "attachment_id: str",
             Self::Ocr => "attachment_id: str",
             Self::RenderPdfPages => "attachment_id: str, pages: str",
-            Self::WorkspaceManage => "action: list|attach|reset, template?: str, workspace_id?: str, name?: str",
+            Self::WorkspaceManage => "action: list|attach|reset|clone, template?: str, workspace_id?: str, name?: str, url?: str, branch?: str",
             Self::ArtifactList => "path_prefix?: str, kind?: str",
             Self::ArtifactRead => "path: str, offset?: int, limit?: int",
             Self::ArtifactPublish => "source_path: str, label?: str",
@@ -3332,7 +3340,7 @@ impl ToolType {
             Self::WorkspacePutAttachment => "attachment_id: str",
             Self::Ocr => "attachment_id: str",
             Self::RenderPdfPages => "attachment_id: str, pages: str (e.g. \"6-10,13\", max 20 pages)",
-            Self::WorkspaceManage => "action: list|attach|reset, template?: str, workspace_id?: str, name?: str",
+            Self::WorkspaceManage => "action: list|attach|reset|clone, template?: str, workspace_id?: str, name?: str, url?: str, branch?: str",
             Self::ArtifactList => "path_prefix?: str, kind?: str, limit?: int",
             Self::ArtifactRead => "path: str, offset?: int, limit?: int",
             Self::ArtifactPublish => "source_path: str, label?: str, move_source?: bool",

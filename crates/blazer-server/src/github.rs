@@ -87,6 +87,21 @@ impl GithubState {
     pub fn list_accounts(&self) -> Vec<GithubCredentials> {
         self.accounts.values().cloned().collect()
     }
+
+    /// The connected account to clone `repo_url` with: only for a github.com
+    /// URL, preferring the account that owns the repo, otherwise the first by
+    /// login (an organisation's repo is reached through a member's account).
+    /// `None` for any other host, so a GitHub token is never sent elsewhere.
+    pub fn account_for_repo(&self, repo_url: &str) -> Option<&GithubCredentials> {
+        let path = repo_url
+            .strip_prefix("https://github.com/")
+            .or_else(|| repo_url.strip_prefix("http://github.com/"))?;
+        let owner = path.split('/').next().unwrap_or("");
+        self.accounts
+            .values()
+            .find(|a| a.login.eq_ignore_ascii_case(owner))
+            .or_else(|| self.accounts.values().min_by(|a, b| a.login.cmp(&b.login)))
+    }
 }
 
 pub async fn initiate_device_flow() -> Result<DeviceCodeResponse> {
@@ -186,4 +201,56 @@ pub async fn fetch_user_repos(token: &str) -> Result<Vec<String>> {
         .error_for_status()?;
     let data: Vec<GithubRepo> = res.json().await?;
     Ok(data.into_iter().map(|r| r.full_name).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state_with(logins: &[&str]) -> GithubState {
+        let mut state = GithubState::new(PathBuf::from("/nonexistent/github_accounts.json"));
+        for login in logins {
+            state.accounts.insert(
+                login.to_string(),
+                GithubCredentials {
+                    login: login.to_string(),
+                    avatar_url: None,
+                    access_token: format!("token-of-{login}"),
+                    scopes: "repo".into(),
+                    stored_at: chrono::Utc::now(),
+                },
+            );
+        }
+        state
+    }
+
+    #[test]
+    fn the_owner_of_the_repo_is_the_account_used() {
+        let state = state_with(&["alpha", "FenixMotionSystems"]);
+        let account = state
+            .account_for_repo("https://github.com/javiju555/fenix-display-sdk.git")
+            .unwrap();
+        assert_eq!(account.login, "FenixMotionSystems");
+    }
+
+    #[test]
+    fn a_repo_of_someone_else_falls_back_to_a_connected_account() {
+        let state = state_with(&["zeta", "alpha"]);
+        let account = state.account_for_repo("https://github.com/some-org/tool").unwrap();
+        assert_eq!(account.login, "alpha");
+    }
+
+    #[test]
+    fn a_github_token_is_never_handed_to_another_host() {
+        let state = state_with(&["FenixMotionSystems"]);
+        assert!(state
+            .account_for_repo("https://gitlab.com/FenixMotionSystems/repo")
+            .is_none());
+        assert!(state
+            .account_for_repo("https://github.com.evil.example/FenixMotionSystems/repo")
+            .is_none());
+        assert!(state_with(&[])
+            .account_for_repo("https://github.com/FenixMotionSystems/repo")
+            .is_none());
+    }
 }

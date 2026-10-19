@@ -16,19 +16,22 @@ fn basic_auth_header(token: &str) -> String {
     format!("Authorization: Basic {basic}")
 }
 
-/// Clone `repo_url` into the workspace repo/ dir, shallow, inside the jail.
+/// Clone `repo_url` into the workspace repo/ dir, shallow, inside the jail —
+/// or, when repo/<name> is already a checkout, pull it instead, so asking for
+/// the same repo again brings it up to date rather than failing on an
+/// existing directory.
 ///
-/// When `token` is `Some`, the GitHub credential is injected as an
-/// `http.https://github.com/.extraHeader` via a transient `git -c …` flag (not
-/// env — `exec::run` takes no env — and not persisted to any gitconfig). The
-/// clone runs before the agent starts, so the token in argv is short-lived and
-/// nothing concurrent observes it.
+/// When `token` is `Some` (and not empty), the GitHub credential is injected as
+/// an `http.https://github.com/.extraHeader` via a transient `git -c …` flag
+/// (not env — `exec::run` takes no env — and not persisted to any gitconfig).
+/// The command runs while the agent waits on it, so the token in argv is
+/// short-lived and nothing concurrent observes it.
 pub fn clone(
     manifest: &WorkspaceManifest,
     repo_url: &str,
     token: Option<&str>,
     branch: Option<&str>,
-) -> Result<String> {
+) -> Result<CloneOutcome> {
     if !(repo_url.starts_with("https://")
         || repo_url.starts_with("http://")
         || repo_url.starts_with("git://"))
@@ -41,9 +44,40 @@ pub fn clone(
         .unwrap_or_else(|| manifest.workspace_root.join("repo"));
     // Clone into repo/<name>; cwd is repo/ (inside the jail).
     let name = safe_clone_name(repo_url);
-    // Build: git [-c http.…extraHeader=Basic …] clone --depth 1 [-b <branch>] <url> <name>
+    let updated = repo.join(name).join(".git").exists();
+    let cmd = git_command(repo_url, name, token, branch, updated);
+    let out = exec::run(manifest, "git_lab", &cmd, &repo)?;
+    if out.exit_code != Some(0) {
+        let verb = if updated { "pull" } else { "clone" };
+        bail!("git {verb} failed: {}", out.stderr.trim());
+    }
+    Ok(CloneOutcome {
+        name: name.to_string(),
+        updated,
+    })
+}
+
+/// What [`clone`] did: the directory under repo/, and whether it was already
+/// there and got pulled rather than cloned.
+#[derive(Debug, PartialEq)]
+pub struct CloneOutcome {
+    pub name: String,
+    pub updated: bool,
+}
+
+/// `git [-c http.…extraHeader=Basic …] clone --depth 1 [-b <branch>] <url> <name>`
+/// for a new checkout, or `git [-c …] -C <name> pull --ff-only` for one that
+/// exists. A pull stays on the branch the checkout has; `branch` only picks
+/// the branch of a fresh clone.
+fn git_command(
+    repo_url: &str,
+    name: &str,
+    token: Option<&str>,
+    branch: Option<&str>,
+    existing: bool,
+) -> String {
     let mut cmd = String::from("git");
-    if let Some(t) = token {
+    if let Some(t) = token.map(str::trim).filter(|t| !t.is_empty()) {
         cmd.push_str(&format!(
             " -c {}",
             shell_quote(&format!(
@@ -52,16 +86,16 @@ pub fn clone(
             ))
         ));
     }
+    if existing {
+        cmd.push_str(&format!(" -C {} pull --ff-only", shell_quote(name)));
+        return cmd;
+    }
     cmd.push_str(" clone --depth 1");
     if let Some(b) = branch.map(str::trim).filter(|b| !b.is_empty()) {
         cmd.push_str(&format!(" -b {}", shell_quote(b)));
     }
     cmd.push_str(&format!(" {} {}", shell_quote(repo_url), shell_quote(name)));
-    let out = exec::run(manifest, "git_lab", &cmd, &repo)?;
-    if out.exit_code != Some(0) {
-        bail!("git clone failed: {}", out.stderr.trim());
-    }
-    Ok(name.to_string())
+    cmd
 }
 
 fn shell_quote(s: &str) -> String {
@@ -93,7 +127,35 @@ fn safe_clone_name(repo_url: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::safe_clone_name;
+    use super::{git_command, safe_clone_name};
+
+    #[test]
+    fn a_new_repo_is_cloned_with_the_credential_and_the_branch() {
+        let cmd = git_command("https://github.com/a/b", "b", Some("tok"), Some("dev"), false);
+        assert!(cmd.starts_with("git -c 'http.https://github.com/.extraHeader=Authorization: Basic "));
+        assert!(cmd.ends_with(" clone --depth 1 -b 'dev' 'https://github.com/a/b' 'b'"));
+        assert!(!cmd.contains("tok"), "the token only travels base64-encoded");
+    }
+
+    // Asking for a repo that is already there used to fail on the existing
+    // directory; it now brings the checkout up to date.
+    #[test]
+    fn a_repo_already_cloned_is_pulled_instead() {
+        let cmd = git_command("https://github.com/a/b", "b", Some("tok"), Some("dev"), true);
+        assert!(cmd.contains("extraHeader"));
+        assert!(cmd.ends_with(" -C 'b' pull --ff-only"));
+        assert!(!cmd.contains("clone"));
+    }
+
+    // An empty token must not become an `Authorization` header with nothing in
+    // it: a public repo is cloned with no credential at all.
+    #[test]
+    fn no_token_means_no_credential_header() {
+        for token in [None, Some(""), Some("  ")] {
+            let cmd = git_command("https://github.com/a/b", "b", token, None, false);
+            assert_eq!(cmd, "git clone --depth 1 'https://github.com/a/b' 'b'");
+        }
+    }
 
     #[test]
     fn safe_clone_name_extracts_the_last_path_segment() {

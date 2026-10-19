@@ -183,6 +183,7 @@ fn available_host_tools_json(
             ToolType::Glob,
             ToolType::WorkspaceExec,
             ToolType::WorkspacePersist,
+            ToolType::WorkspacePutAttachment,
             ToolType::WorkspaceManage,
             ToolType::ArtifactList,
             ToolType::ArtifactRead,
@@ -1113,10 +1114,10 @@ pub fn build_host_capabilities_prompt_hint(manifest: &Value) -> String {
         // Runner-backed: one tool (workspace_exec) drives an isolated, network-enabled
         // jail. Keep it concrete and step-by-step so even a small model follows it.
         "\nYou have an ISOLATED SANDBOX WORKSPACE (a bubblewrap jail with network). \
-         Drive it with ONE tool: workspace_exec. Layout (paths relative to the workspace root): \
+         Drive it with workspace_exec. Layout (paths relative to the workspace root): \
          repo/ (clone code here), scratch/ (working dir + $HOME), artifacts/ (put FINAL files for the user here), logs/.\n\
          The clone → investigate → produce loop:\n\
-         1. Clone:   workspace_exec command=\"git clone --depth 1 <url> .\" cwd=\"repo\" profile=\"git_lab\"\n\
+         1. Clone:   workspace_manage action=\"clone\" url=\"<url>\"  (GitHub goes through the account connected to Blazer, so private repos work; plain git clone has no credentials. Same call again = pull)\n\
          2. Look:    workspace_exec command=\"ls repo\"  then  \"tree -L 2 repo/<name>\"\n\
          3. Read:    workspace_exec command=\"cat repo/<name>/<file>\"   (read_file/list_dir do NOT see this workspace — only uploads)\n\
          4. Search:  workspace_exec command=\"rg -n <pattern> repo/<name>\"\n\
@@ -1299,6 +1300,20 @@ mod tests {
                 expected.name()
             );
         }
+    }
+
+    /// Every web-chat hint says an upload must be pulled with
+    /// `workspace_put_attachment` before it can be opened. The list never had
+    /// it, so a zip the person uploaded could not be unpacked at all
+    /// (live session 2026-10-19).
+    #[test]
+    fn web_chat_has_the_tool_that_brings_uploads_into_the_workspace() {
+        let ids = tool_ids(ClientSurface::Web, PromptWorkload::Chat, false, false);
+        assert!(
+            ids.iter()
+                .any(|id| id == ToolType::WorkspacePutAttachment.name()),
+            "web chat cannot pull its own uploads: {ids:?}"
+        );
     }
 
     /// The same restriction is keyed on BOTH surface and workload: a web

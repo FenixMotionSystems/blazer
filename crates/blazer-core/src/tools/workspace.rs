@@ -587,16 +587,19 @@ pub async fn manage(args: &Value, manifest: Option<&str>) -> Result<String> {
         "runner_workspace_id": runner.workspace_id,
         "action": action,
     });
-    for key in ["template", "workspace_id", "name"] {
+    for key in ["template", "workspace_id", "name", "url", "branch"] {
         if let Some(v) = args.get(key) {
             fwd[key] = v.clone();
         }
     }
+    // A clone waits on the network inside the runner (the server gives it
+    // 120 s); every other action is a quick bookkeeping call.
+    let timeout = if action == "clone" { 150 } else { 60 };
 
     let client = reqwest::Client::new();
     let mut request = client
         .post(format!("{server_base}/api/tools/execute"))
-        .timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(timeout))
         .json(&serde_json::json!({ "tool_name": "workspace_manage", "args": fwd }));
     if let Some(token) = crate::tools::internal_server_token() {
         request = request.bearer_auth(token);
