@@ -170,6 +170,44 @@
     c = c.replace(/:::(?:canvas|canvasedit)[^\n]*\n[\s\S]*?(?::::end|$)/g, '');
     return c.trim();
   }
+
+  // "Copiar respuesta": copies the Markdown the model wrote, minus the canvas
+  // blocks the chat does not show either.
+  let copiedMsgId = $state<string | null>(null);
+  let copiedTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function showsActions(msg: ChatMessage): boolean {
+    if (msg.role !== 'assistant' || !msg.done) return false;
+    if (generating && messages[messages.length - 1]?.id === msg.id) return false;
+    return !!displayContent(msg);
+  }
+
+  function fallbackCopy(text: string) {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    try { document.execCommand('copy'); } catch { /* ignore */ }
+    ta.remove();
+  }
+
+  function copyResponse(msg: ChatMessage) {
+    const text = displayContent(msg);
+    const flash = () => {
+      copiedMsgId = msg.id;
+      clearTimeout(copiedTimer);
+      copiedTimer = setTimeout(() => (copiedMsgId = null), 1500);
+    };
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(text).then(flash).catch(() => { fallbackCopy(text); flash(); });
+    } else {
+      fallbackCopy(text);
+      flash();
+    }
+  }
 </script>
 
 {#each messages as msg (msg.id)}
@@ -377,6 +415,25 @@
         <!-- Sources last, under everything the turn produced: the answer first,
              then what it rests on. -->
         <Citations citations={extractCitations(msg.toolCalls)} />
+
+        {#if showsActions(msg)}
+          <div class="msg-actions">
+            <button
+              type="button"
+              class="msg-action"
+              class:copied={copiedMsgId === msg.id}
+              onclick={() => copyResponse(msg)}
+              aria-label={copiedMsgId === msg.id ? copy.copied : copy.copyResponse}
+              title={copiedMsgId === msg.id ? copy.copied : copy.copyResponse}
+            >
+              {#if copiedMsgId === msg.id}
+                <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 8.5 6.5 12 13 4.5"/></svg>
+              {:else}
+                <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5V3.5a1.5 1.5 0 0 0-1.5-1.5H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5h2"/></svg>
+              {/if}
+            </button>
+          </div>
+        {/if}
       </div>
     </div>
   {/if}
@@ -980,6 +1037,25 @@
 :global(:root[data-answer-style="plain"]) .msg-wrap.assistant:hover .bubble {
   border-color: transparent;
 }
+
+/* Action row under a finished assistant answer. Only "Copiar" for now. */
+.msg-actions {
+  display: flex; align-items: center; justify-content: flex-start;
+  margin-top: 4px; min-height: 26px;
+  opacity: 0; transition: opacity 0.15s ease;
+}
+.msg-wrap:hover .msg-actions,
+.msg-actions:focus-within { opacity: 1; }
+@media (hover: none) { .msg-actions { opacity: 1; } }
+.msg-action {
+  display: inline-flex; align-items: center; justify-content: center;
+  width: 26px; height: 26px; padding: 0;
+  border: none; background: none; cursor: pointer;
+  color: var(--text-3); border-radius: 6px;
+}
+.msg-action:hover { color: var(--text); }
+.msg-action:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.msg-action.copied { color: var(--text); }
 
 /* Inside bubble: code blocks rendered via @html */
 :global(.bubble code) {
