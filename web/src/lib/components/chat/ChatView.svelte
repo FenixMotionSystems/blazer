@@ -382,6 +382,7 @@
         <button
           class="icon-btn incognito-btn"
           class:active={app.incognito}
+          aria-pressed={app.incognito}
           aria-label={copy.incognito}
           title={app.incognito && !incognitoAvailable ? copy.saveConversation : copy.incognito}
           disabled={!incognitoAvailable && !app.incognito}
@@ -406,9 +407,7 @@
             }
           }}
         >
-          <svg viewBox="0 0 16 16" fill="currentColor">
-            <path d="M7.5 1A5.5 5.5 0 0 0 2 6.5C2 9.5 4.5 12 7.5 12s5.5-2.5 5.5-5.5A5.5 5.5 0 0 0 7.5 1zm3.7.8a4.5 4.5 0 1 1-7.4 0 4.5 4.5 0 0 1 7.4 0zM8 8.5a.5.5 0 0 1-1 0V4a.5.5 0 0 1 1 0v4.5zM7.5 10a.5.5 0 1 1 0-1 .5.5 0 0 1 0 1z"/>
-          </svg>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-dasharray="3 2.5"><circle cx="12" cy="12" r="8.5"/></svg>
         </button>
       {/if}
     </div>
@@ -416,9 +415,7 @@
 
   {#if app.incognito && app.messages.length === 0}
     <div class="incognito-banner" transition:slide>
-      <svg viewBox="0 0 16 16" fill="currentColor">
-        <path d="M7.5 1A5.5 5.5 0 0 0 2 6.5C2 9.5 4.5 12 7.5 12s5.5-2.5 5.5-5.5A5.5 5.5 0 0 0 7.5 1zm3.7.8a4.5 4.5 0 1 1-7.4 0 4.5 4.5 0 0 1 7.4 0zM8 8.5a.5.5 0 0 1-1 0V4a.5.5 0 0 1 1 0v4.5zM7.5 10a.5.5 0 1 1 0-1 .5.5 0 0 1 0 1z"/>
-      </svg>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-dasharray="3 2.5"><circle cx="12" cy="12" r="8.5"/></svg>
       <span>{copy.incognitoBanner}</span>
     </div>
   {/if}
@@ -435,9 +432,7 @@
         <div class="empty-chat">
           {#if app.incognito}
             <div class="incognito-watermark">
-              <svg viewBox="0 0 16 16" fill="currentColor" width="160" height="160">
-                <path d="M7.5 1A5.5 5.5 0 0 0 2 6.5C2 9.5 4.5 12 7.5 12s5.5-2.5 5.5-5.5A5.5 5.5 0 0 0 7.5 1zm3.7.8a4.5 4.5 0 1 1-7.4 0 4.5 4.5 0 0 1 7.4 0zM8 8.5a.5.5 0 0 1-1 0V4a.5.5 0 0 1 1 0v4.5zM7.5 10a.5.5 0 1 1 0-1 .5.5 0 0 1 0 1z"/>
-              </svg>
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="0.6" stroke-dasharray="3 2.5" width="160" height="160"><circle cx="12" cy="12" r="8.5"/></svg>
             </div>
           {/if}
           <div class="empty-glow" aria-hidden="true"></div>
@@ -832,6 +827,16 @@
 }
 .incognito-btn.active svg {
   filter: drop-shadow(0 0 6px color-mix(in srgb, var(--accent) 60%, transparent));
+}
+.incognito-btn.active svg {
+  animation: incognito-spin 12s linear infinite;
+}
+@keyframes incognito-spin {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .incognito-btn.active svg { animation: none; }
 }
 
 /* Incognito watermark in empty state */
