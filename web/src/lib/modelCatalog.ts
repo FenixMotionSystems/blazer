@@ -4,12 +4,13 @@
 import type { ModelRef } from '$lib/modelFavorites';
 import { sameModel } from '$lib/modelFavorites';
 
-export type Capability = 'vision' | 'tools' | 'audio' | 'reasoning';
+export type Capability = 'vision' | 'audio' | 'video' | 'tools' | 'reasoning';
 
 export const CAPABILITY_LABELS: Record<Capability, string> = {
   vision: 'Visión',
-  tools: 'Herramientas',
   audio: 'Audio',
+  video: 'Vídeo',
+  tools: 'Herramientas',
   reasoning: 'Razonamiento',
 };
 
@@ -18,6 +19,7 @@ const CAPABILITY_ALIASES: Record<Capability, string[]> = {
   vision: ['vision', 'imagen', 'imagenes', 'image', 'images'],
   tools: ['herramientas', 'herramienta', 'tools', 'tool', 'funciones'],
   audio: ['audio', 'voz'],
+  video: ['video', 'videos'],
   reasoning: ['razonamiento', 'reasoning', 'thinking'],
 };
 

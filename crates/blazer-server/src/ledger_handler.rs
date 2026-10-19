@@ -8,7 +8,11 @@
 //!
 //! Off unless `BLAZER_LEDGER_DIR` names a directory (see `main`).
 
-use axum::{extract::Query, response::IntoResponse, Json};
+use axum::{
+    extract::{Path, Query},
+    response::IntoResponse,
+    Json,
+};
 use blazer_common::ledger::{self, Ledger};
 use serde_json::json;
 use std::collections::HashMap;
@@ -56,6 +60,40 @@ pub(crate) async fn ledger_handler(
     Json(body)
 }
 
+/// What one session has cost so far: the web shows it next to the model.
+/// `unpricedCalls` > 0 means the real figure is higher than `costUsd`.
+pub(crate) fn session_cost_response(ledger: Option<Ledger>, session_id: &str) -> serde_json::Value {
+    let Some(ledger) = ledger else {
+        return json!({ "enabled": false });
+    };
+    let entries: Vec<_> = ledger
+        .read_all()
+        .into_iter()
+        .filter(|e| e.session_id == session_id)
+        .collect();
+    let total = ledger::total(&entries);
+    json!({
+        "enabled": true,
+        "calls": total.calls,
+        "costUsd": total.cost_usd,
+        "unpricedCalls": total.unpriced_calls,
+        "estimatedCalls": total.estimated_calls,
+        "inputTokens": total.input_tokens,
+        "outputTokens": total.output_tokens,
+        "cachedTokens": total.cached_tokens,
+    })
+}
+
+/// `GET /api/ledger/session/{id}`.
+pub(crate) async fn session_cost_handler(Path(session_id): Path<String>) -> impl IntoResponse {
+    let body = tokio::task::spawn_blocking(move || {
+        session_cost_response(ledger::active(), &session_id)
+    })
+    .await
+    .unwrap_or_else(|_| json!({ "enabled": false }));
+    Json(body)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -83,6 +121,31 @@ mod tests {
             cost_source: CostSource::Computed,
             cache: None,
         }
+    }
+
+    #[test]
+    fn a_session_total_counts_only_that_sessions_calls() {
+        let dir = tempfile::tempdir().unwrap();
+        let ledger = Ledger::new(dir.path());
+        ledger.append(&entry("a", "2026-10-01")).unwrap();
+        ledger.append(&entry("b", "2026-10-02")).unwrap();
+        let mut other = entry("c", "2026-10-02");
+        other.session_id = "otra".into();
+        ledger.append(&other).unwrap();
+        let mut unpriced = entry("d", "2026-10-03");
+        unpriced.cost_usd = None;
+        ledger.append(&unpriced).unwrap();
+
+        let answer = session_cost_response(Some(ledger), "s");
+        assert_eq!(answer["enabled"], true);
+        assert_eq!(answer["calls"], 3);
+        assert!((answer["costUsd"].as_f64().unwrap() - 0.02).abs() < 1e-9);
+        assert_eq!(answer["unpricedCalls"], 1);
+    }
+
+    #[test]
+    fn a_session_total_without_a_ledger_says_it_is_off() {
+        assert_eq!(session_cost_response(None, "s")["enabled"], false);
     }
 
     #[test]

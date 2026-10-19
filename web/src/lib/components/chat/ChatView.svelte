@@ -8,6 +8,8 @@
   import { slide } from 'svelte/transition';
   import { copyFor } from '$lib/i18n';
   import { pickGreeting, type Greeting } from '$lib/greetings';
+  import { sessionCost, refreshSessionCost } from '$lib/stores/sessionCost.svelte';
+  import { formatSessionCost, describeSessionCost } from '$lib/sessionCost';
   import { auth } from '$lib/stores/auth.svelte';
   import { isPlaceholderSessionTitle } from '$lib/sessionTitle';
   import { app, ensureCanvasState, requestChatSearchFocus, awaitingUserGate, confirmModal } from '$lib/stores/app.svelte';
@@ -33,6 +35,18 @@
   });
 
   const session = createSessionController();
+
+  // The session's spend, from the server's ledger: fetched when a session is
+  // opened and again whenever a reply finishes (that is when calls are added).
+  let wasGenerating = false;
+  $effect(() => {
+    const id = app.incognito ? '' : (app.activeChatId ?? '');
+    const generating = app.isGenerating;
+    if (id !== sessionCost.id || (wasGenerating && !generating)) void refreshSessionCost(id);
+    wasGenerating = generating;
+  });
+  const costText = $derived(sessionCost.id === (app.activeChatId ?? '') ? formatSessionCost(sessionCost.cost) : '');
+  const costTip = $derived(describeSessionCost(sessionCost.cost));
 
   // Auto-probe server for capabilities once WS connects (populates model pill)
   $effect(() => {
@@ -330,6 +344,9 @@
       <ModelSelector tone="chat" />
     {/if}
     <div class="topbar-actions">
+      {#if costText}
+        <span class="session-cost" title={costTip}>{costText}</span>
+      {/if}
       {#if activeProject}
         <button class="agent-edit-btn" title={copy.adjustAgent} onclick={() => app.modal = { type: 'agentProject', slug: activeProject.slug }}>
           <svg viewBox="0 0 16 16" fill="currentColor">
@@ -799,6 +816,14 @@
   color: var(--text-2);
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.session-cost {
+  font-size: 12px;
+  color: var(--text-3);
+  font-variant-numeric: tabular-nums;
+  padding: 0 4px;
+  cursor: default;
   white-space: nowrap;
 }
 .topbar-actions { margin-left: auto; display: flex; gap: 6px; align-items: center; flex-shrink: 0; }

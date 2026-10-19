@@ -137,6 +137,48 @@ pub fn forget_prices() {
 /// Price a call by looking `(provider, model)` up. The lookup parses a large
 /// catalogue, so it is remembered per pair for the life of the process.
 pub fn price_call(provider: &str, model: &str, usage: &TokenUsage) -> (Option<f64>, CostSource) {
+    price_with(model_cost(provider, model), usage)
+}
+
+/// [`model_cost`] for every model of one provider, reading the catalogue once
+/// for the ones not looked up yet. What the model picker lists.
+pub fn model_costs(provider: &str, models: &[String]) -> std::collections::BTreeMap<String, ModelCost> {
+    let memo = PRICES.get_or_init(Default::default);
+    let missing: Vec<String> = {
+        let m = memo.lock().ok();
+        models
+            .iter()
+            .filter(|model| {
+                m.as_ref()
+                    .is_none_or(|m| !m.contains_key(&(provider.to_string(), (*model).clone())))
+            })
+            .cloned()
+            .collect()
+    };
+    if !missing.is_empty() {
+        let anchor = std::env::current_dir().ok();
+        let found = crate::cost::costs_for_models(anchor.as_deref(), provider, &missing);
+        if let Ok(mut m) = memo.lock() {
+            for model in missing {
+                let cost = found.get(&model).copied();
+                m.insert((provider.to_string(), model), cost);
+            }
+        }
+    }
+    let m = memo.lock().ok();
+    models
+        .iter()
+        .filter_map(|model| {
+            let cost = m.as_ref()?.get(&(provider.to_string(), model.clone())).copied()??;
+            Some((model.clone(), cost))
+        })
+        .collect()
+}
+
+/// The price `(provider, model)` is charged at, looked up once per pair for
+/// the life of the process (the lookup parses a large catalogue). The model
+/// picker shows this same figure, so what it lists is what the ledger bills.
+pub fn model_cost(provider: &str, model: &str) -> Option<ModelCost> {
     let memo = PRICES.get_or_init(Default::default);
     let key = (provider.to_string(), model.to_string());
     let cached = memo.lock().ok().and_then(|m| m.get(&key).copied());
@@ -151,7 +193,7 @@ pub fn price_call(provider: &str, model: &str, usage: &TokenUsage) -> (Option<f6
             cost
         }
     };
-    price_with(cost, usage)
+    cost
 }
 
 // ── storage ──────────────────────────────────────────────────────────────────

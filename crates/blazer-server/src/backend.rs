@@ -65,6 +65,9 @@ fn enrich_provider_metadata(config: &mut LlmConfig, entry: Option<DirectProvider
     if config.model_tool_call.is_empty() {
         config.model_tool_call = entry.model_tool_call;
     }
+    if config.model_reasoning_support.is_empty() {
+        config.model_reasoning_support = entry.model_reasoning_support;
+    }
     if config.model_tool_modes.is_empty() {
         config.model_tool_modes = entry
             .model_tool_modes
@@ -126,6 +129,11 @@ fn enrich_provider_metadata_from_origins(
                 config.model_tool_call.insert(model.clone(), v);
             }
         }
+        if !config.model_reasoning_support.contains_key(&model) {
+            if let Some(v) = meta.reasoning_support {
+                config.model_reasoning_support.insert(model.clone(), v);
+            }
+        }
         config
             .model_metadata_source
             .entry(model.clone())
@@ -185,6 +193,16 @@ pub struct BackendProviderView {
     /// Absent for a model whose data came from its own provider or nowhere.
     #[serde(default)]
     pub model_metadata_source: BTreeMap<String, String>,
+    /// Per-model capabilities (`vision`, `audio`, `video`, `tools`,
+    /// `reasoning`) for the web's model picker. See
+    /// `LlmConfig::model_capabilities`.
+    #[serde(default)]
+    pub model_capabilities: BTreeMap<String, Vec<String>>,
+    /// Per-model price in USD per million tokens, the same one the spend ledger
+    /// charges with. Absent when nobody publishes one (local, PrimaLabs
+    /// without a probe).
+    #[serde(default)]
+    pub model_pricing: BTreeMap<String, ModelPriceView>,
     pub api_key_configured: bool,
     pub api_key_env: Option<String>,
     pub configured: bool,
@@ -192,6 +210,12 @@ pub struct BackendProviderView {
     #[serde(default)]
     pub context_is_default: bool,
     pub chat_selectable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ModelPriceView {
+    pub input: f64,
+    pub output: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -959,6 +983,22 @@ impl BackendManager {
                 vision_supported: runtime.config.vision_supported_for_active_model(),
                 vision_capable: runtime.config.any_model_supports_vision(),
                 model_metadata_source: runtime.config.model_metadata_source.clone(),
+                model_capabilities: runtime.config.model_capabilities(),
+                model_pricing: blazer_common::ledger::model_costs(
+                    id,
+                    &runtime.config.advertised_models(),
+                )
+                .into_iter()
+                .map(|(model, cost)| {
+                    (
+                        model,
+                        ModelPriceView {
+                            input: cost.input,
+                            output: cost.output,
+                        },
+                    )
+                })
+                .collect(),
                 api_key_configured: runtime.config.resolved_api_key().is_some(),
                 api_key_env: runtime.config.api_key_env.clone(),
                 configured: configured_ids.contains(id),
@@ -1597,6 +1637,7 @@ impl BackendManager {
                 model_vision_support: BTreeMap::new(),
                 input_modalities: input_modalities.clone(),
                 model_input_modalities: BTreeMap::new(),
+                model_reasoning_support: BTreeMap::new(),
                 api_key: api_key.clone(),
                 api_key_env,
                 context_size: 16384,
@@ -1649,6 +1690,7 @@ impl BackendManager {
                 model_vision_support: BTreeMap::new(),
                 input_modalities: input_modalities.clone(),
                 model_input_modalities: BTreeMap::new(),
+                model_reasoning_support: BTreeMap::new(),
                 api_key: api_key.clone(),
                 api_key_env: api_key_env.or_else(|| preset.api_key_env.map(|s| s.to_string())),
                 context_size: preset.context_size.unwrap_or(4096),
@@ -2515,11 +2557,19 @@ pub(crate) mod tests {
             cfg.context_size_for_active_model() as u64,
             context.unwrap() as u64
         );
-        assert_eq!(
-            cfg.model_metadata_source
-                .get("primalabs-ai/MiMo-V2.6-Pro-RL")
-                .map(String::as_str),
-            Some("xiaomi/mimo-v2.6-pro")
+        // Since the 2026-10 catalogue refresh vultr lists `mimo-v2.6-pro-rl`,
+        // the very name PrimaLabs serves, so that is now the closer match;
+        // before it, xiaomi's own `mimo-v2.6-pro` was. Both carry the same
+        // 1M window and modalities — what matters is that SOME MiMo 2.6 Pro
+        // entry is the source, not a guess.
+        let source = cfg
+            .model_metadata_source
+            .get("primalabs-ai/MiMo-V2.6-Pro-RL")
+            .cloned()
+            .unwrap_or_default();
+        assert!(
+            ["xiaomi/mimo-v2.6-pro", "vultr/mimo-v2.6-pro-rl"].contains(&source.as_str()),
+            "unexpected origin {source:?}"
         );
     }
 
@@ -3331,6 +3381,8 @@ pub(crate) mod tests {
             vision_supported: false,
             vision_capable: false,
             model_metadata_source: std::collections::BTreeMap::new(),
+            model_capabilities: std::collections::BTreeMap::new(),
+            model_pricing: std::collections::BTreeMap::new(),
             api_key_configured: false,
             api_key_env: None,
             configured: true,

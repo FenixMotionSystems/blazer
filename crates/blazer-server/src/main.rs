@@ -1327,6 +1327,10 @@ async fn main() -> Result<()> {
         .route("/api/capabilities", get(capabilities_handler))
         .route("/api/diagnostics", get(diagnostics_handler))
         .route("/api/ledger", get(ledger_handler::ledger_handler))
+        .route(
+            "/api/ledger/session/{id}",
+            get(ledger_handler::session_cost_handler),
+        )
         .route("/api/backend", get(backend_handler))
         .route("/api/backend/select", post(select_backend_handler))
         .route("/api/backend/update", post(update_backend_handler))

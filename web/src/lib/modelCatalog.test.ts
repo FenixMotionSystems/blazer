@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'bun:test';
 import {
   buildRow,
+  CAPABILITY_LABELS,
   capabilityForWord,
   favoriteRows,
   filterRows,
@@ -99,5 +100,13 @@ describe('favoriteRows', () => {
       [provider, other],
     );
     expect(rows.map((r) => `${r.providerId}:${r.id}`)).toEqual(['p2:m', 'p1:big-1']);
+  });
+});
+
+describe('capacidades y precio que manda el servidor', () => {
+  test('el vídeo es una capacidad y el buscador la entiende', () => {
+    const row = buildRow({ id: 'x', modelCapabilities: { m: ['vision', 'audio', 'video', 'tools'] } }, 'm');
+    expect(row.capabilities).toEqual(['vision', 'audio', 'video', 'tools']);
+    expect(CAPABILITY_LABELS.video).toBe('Vídeo');
   });
 });

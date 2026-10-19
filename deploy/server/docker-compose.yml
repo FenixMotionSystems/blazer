@@ -53,6 +53,9 @@ services:
       BLAZER_OCR_TMP_DIR: /ocr-tmp
       BLAZER_OCR_GLMOCR_URL_PREFIX: file:///models/blazer-ocr-tmp
       BLAZER_OCR_FULL_TIMEOUT_SECS: "1800"
+      # Spending ledger (cost per call; the web shows a session's total from it).
+      # Inside the blazer-home volume so it survives redeploys.
+      BLAZER_LEDGER_DIR: /root/.blazer/ledger
     extra_hosts:
       - "host.docker.internal:host-gateway"
     networks:

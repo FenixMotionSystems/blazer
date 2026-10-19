@@ -381,6 +381,10 @@ pub struct LlmConfig {
     /// Per-model input modalities from the catalogue; wins over the above.
     #[serde(default)]
     pub model_input_modalities: BTreeMap<String, Vec<String>>,
+    /// Per-model reasoning support from the catalogue (models.dev `reasoning`).
+    /// Display only: what the model picker lists as a capability.
+    #[serde(default)]
+    pub model_reasoning_support: BTreeMap<String, bool>,
     /// Optional inline API key. Prefer `api_key_env` for real deployments.
     #[serde(default)]
     pub api_key: Option<String>,
@@ -601,6 +605,41 @@ impl LlmConfig {
     /// True when ANY advertised model (or the active one) supports vision. Used to
     /// filter the VISION-route provider picker — surfaces show only providers that
     /// can actually do vision, instead of every configured provider.
+    /// What each advertised model accepts and can do, for the model picker:
+    /// `vision`, `audio`, `video` (from its input modalities, or its vision
+    /// flag), `tools` and `reasoning`. Models with nothing to report are left
+    /// out rather than listed empty.
+    pub fn model_capabilities(&self) -> BTreeMap<String, Vec<String>> {
+        let mut out = BTreeMap::new();
+        for model in self.advertised_models() {
+            let modalities =
+                Self::lookup_model_value(&self.model_input_modalities, &model).unwrap_or_default();
+            let has = |m: &str| modalities.iter().any(|x| x.eq_ignore_ascii_case(m));
+            let flag = |map: &BTreeMap<String, bool>| {
+                Self::lookup_model_value(map, &model).unwrap_or(false)
+            };
+            let mut caps = Vec::new();
+            if has("image") || flag(&self.model_vision_support) {
+                caps.push("vision".to_string());
+            }
+            for kind in ["audio", "video"] {
+                if has(kind) {
+                    caps.push(kind.to_string());
+                }
+            }
+            if flag(&self.model_tool_call) {
+                caps.push("tools".to_string());
+            }
+            if flag(&self.model_reasoning_support) {
+                caps.push("reasoning".to_string());
+            }
+            if !caps.is_empty() {
+                out.insert(model, caps);
+            }
+        }
+        out
+    }
+
     pub fn any_model_supports_vision(&self) -> bool {
         if self.vision_supported_for_active_model() {
             return true;
@@ -1033,6 +1072,7 @@ impl Default for LlmConfig {
             model_vision_support: BTreeMap::new(),
             input_modalities: None,
             model_input_modalities: BTreeMap::new(),
+            model_reasoning_support: BTreeMap::new(),
             api_key: None,
             api_key_env: None,
             context_size: 16384,
@@ -1650,6 +1690,48 @@ impl Default for Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The web's model picker had only the active model's vision flag to go
+    // on, so every other model showed no capabilities at all — mimo-v2.6-pro
+    // looked like a text-only model next to the flash (2026-10-19).
+    #[test]
+    fn every_model_reports_what_the_catalogue_says_it_accepts() {
+        let config = LlmConfig {
+            model_name: Some("mimo-v2.6-flash".into()),
+            models: vec![
+                "mimo-v2.6-flash".into(),
+                "mimo-v2.6-pro".into(),
+                "mimo-v2.5-tts".into(),
+            ],
+            model_input_modalities: BTreeMap::from([
+                ("mimo-v2.6-flash".into(), vec!["text".into(), "image".into(), "audio".into(), "video".into()]),
+                ("mimo-v2.6-pro".into(), vec!["text".into(), "image".into(), "audio".into(), "video".into()]),
+                ("mimo-v2.5-tts".into(), vec!["text".into()]),
+            ]),
+            model_tool_call: BTreeMap::from([
+                ("mimo-v2.6-flash".into(), true),
+                ("mimo-v2.6-pro".into(), true),
+                ("mimo-v2.5-tts".into(), false),
+            ]),
+            model_reasoning_support: BTreeMap::from([("mimo-v2.6-pro".into(), true)]),
+            ..LlmConfig::default()
+        };
+        let caps = config.model_capabilities();
+        assert_eq!(caps["mimo-v2.6-pro"], ["vision", "audio", "video", "tools", "reasoning"]);
+        assert_eq!(caps["mimo-v2.6-flash"], ["vision", "audio", "video", "tools"]);
+        // Nothing to say about a text-only model: no entry rather than an empty one.
+        assert!(!caps.contains_key("mimo-v2.5-tts"));
+    }
+
+    #[test]
+    fn a_vision_flag_without_modalities_still_counts_as_vision() {
+        let config = LlmConfig {
+            models: vec!["glm-4v".into()],
+            model_vision_support: BTreeMap::from([("glm-4v".into(), true)]),
+            ..LlmConfig::default()
+        };
+        assert_eq!(config.model_capabilities()["glm-4v"], ["vision"]);
+    }
 
     #[test]
     fn stream_limits_follow_the_source_and_take_per_provider_overrides() {

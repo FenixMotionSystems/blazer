@@ -370,14 +370,90 @@ pub fn cost_for_model_using(
     resolve_cost(manual, catalog_cost(provider, model))
 }
 
+/// [`cost_for_model_using`] for many models of one provider at once, reading
+/// each source once instead of once per model. The per-model call re-parses
+/// the catalogue every time, which is fine for one turn and hopeless for a
+/// provider that lists hundreds of models (a model picker listing OpenRouter
+/// spent minutes in it). Same precedence: price book, then the hand-set entry,
+/// then models.dev. Unpriced models are left out.
+pub fn costs_for_models_using(
+    anchor: Option<&Path>,
+    provider: &str,
+    models: &[String],
+    price_book: Option<&Path>,
+) -> std::collections::BTreeMap<String, ModelCost> {
+    let book = price_book.map(crate::price_book::PriceBook::load);
+    let manual_entry = crate::llm::resolve_direct_provider(anchor, provider);
+    let wanted = provider.trim().to_lowercase();
+    let catalog = models_dev_entries();
+    let catalog_entry = catalog.iter().find(|entry| entry.id == wanted);
+    models
+        .iter()
+        .filter_map(|model| {
+            let cost = book
+                .as_ref()
+                .and_then(|b| b.get(provider, model))
+                .or_else(|| {
+                    resolve_cost(
+                        manual_entry.as_ref().and_then(|e| cost_in_entry(e, model)),
+                        catalog_entry.and_then(|e| cost_in_entry(e, model)),
+                    )
+                })?;
+            Some((model.clone(), cost))
+        })
+        .collect()
+}
+
+/// models.dev as parsed entries, refreshed cache first and baked snapshot
+/// second, parsed once and kept until the refreshed cache file changes. Both
+/// are megabytes of JSON; parsing them per lookup made every priced call and
+/// every model-picker refresh pay for it again.
+fn models_dev_entries() -> std::sync::Arc<Vec<DirectProviderCatalogEntry>> {
+    type Memo = Option<(Option<std::time::SystemTime>, std::sync::Arc<Vec<DirectProviderCatalogEntry>>)>;
+    static MEMO: std::sync::Mutex<Memo> = std::sync::Mutex::new(None);
+    let stamp = crate::models_dev::cache_path()
+        .and_then(|path| std::fs::metadata(path).ok())
+        .and_then(|meta| meta.modified().ok());
+    if let Ok(memo) = MEMO.lock() {
+        if let Some((seen, entries)) = memo.as_ref() {
+            if *seen == stamp {
+                return entries.clone();
+            }
+        }
+    }
+    let entries: std::sync::Arc<Vec<_>> = std::sync::Arc::new(
+        crate::models_dev::cached_entries()
+            .into_iter()
+            .chain(crate::models_dev::baked_snapshot())
+            .collect(),
+    );
+    if let Ok(mut memo) = MEMO.lock() {
+        *memo = Some((stamp, entries.clone()));
+    }
+    entries
+}
+
+/// [`costs_for_models_using`] with the default price book.
+pub fn costs_for_models(
+    anchor: Option<&Path>,
+    provider: &str,
+    models: &[String],
+) -> std::collections::BTreeMap<String, ModelCost> {
+    costs_for_models_using(
+        anchor,
+        provider,
+        models,
+        crate::price_book::default_path().as_deref(),
+    )
+}
+
 /// The models.dev price for `(provider, model)`, ignoring any local config:
 /// refreshed cache first, baked snapshot second.
 fn catalog_cost(provider: &str, model: &str) -> Option<ModelCost> {
     let wanted = provider.trim().to_lowercase();
-    crate::models_dev::cached_entries()
-        .into_iter()
-        .chain(crate::models_dev::baked_snapshot())
-        .find_map(|entry| (entry.id == wanted).then(|| cost_in_entry(&entry, model))?)
+    models_dev_entries()
+        .iter()
+        .find_map(|entry| (entry.id == wanted).then(|| cost_in_entry(entry, model))?)
 }
 
 /// Free-or-needs-a-key marking for `(provider, model)`.
@@ -478,6 +554,43 @@ mod price_book_precedence_tests {
             cost_for_model_using(None, "brand-new-inference-co", "fast-model-1", None),
             None
         );
+        // The batch lookup honours the book the same way.
+        let batch = costs_for_models_using(
+            None,
+            "brand-new-inference-co",
+            &["fast-model-1".to_string(), "unknown".to_string()],
+            Some(&path),
+        );
+        assert_eq!(batch.get("fast-model-1"), Some(&literal));
+        assert!(!batch.contains_key("unknown"), "unpriced is left out, not zero");
+    }
+
+    // The model picker prices every model a provider lists. One model at a
+    // time that re-parsed the catalogue per model and took minutes for
+    // OpenRouter; the batch reads it once and must agree with the single
+    // lookup on every model.
+    #[test]
+    fn the_batch_lookup_agrees_with_the_single_one_and_is_quick() {
+        let models: Vec<String> = crate::models_dev::baked_snapshot()
+            .into_iter()
+            .find(|e| e.id == "openrouter")
+            .expect("openrouter is in the snapshot")
+            .models;
+        assert!(models.len() > 100, "a provider with many models");
+        let started = std::time::Instant::now();
+        let batch = costs_for_models_using(None, "openrouter", &models, None);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(20),
+            "batch took {:?}",
+            started.elapsed()
+        );
+        for model in models.iter().take(5) {
+            assert_eq!(
+                batch.get(model).copied(),
+                cost_for_model_using(None, "openrouter", model, None),
+                "{model}"
+            );
+        }
     }
 }
 
