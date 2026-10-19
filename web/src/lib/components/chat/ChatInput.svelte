@@ -279,7 +279,7 @@
   function autoGrow() {
     if (!taEl) return;
     taEl.style.height = 'auto';
-    taEl.style.height = Math.min(taEl.scrollHeight, 140) + 'px';
+    taEl.style.height = Math.min(taEl.scrollHeight, 180) + 'px';
   }
 
   function onKeydown(e: KeyboardEvent) {
@@ -352,98 +352,6 @@
         <span>Suelta para adjuntar</span>
       </div>
     {/if}
-    <!-- Toolbar -->
-    <div class="toolbar">
-      {#if showAttachments}
-        <span class="desktop-tool">
-          <AttachPopover onFiles={uploadFiles} />
-        </span>
-      {/if}
-      <button
-        type="button"
-        class="canvas-btn desktop-tool"
-        class:active={app.canvas?.active ?? false}
-        title={copy.canvasEditor}
-        onclick={toggleCanvas}
-      >
-        <svg viewBox="0 0 16 16" fill="currentColor">
-          <rect x="2" y="2" width="5" height="5" rx="1" />
-          <rect x="9" y="2" width="5" height="5" rx="1" />
-          <rect x="2" y="9" width="5" height="5" rx="1" />
-          <rect x="9" y="9" width="5" height="5" rx="1" />
-        </svg>
-        {copy.canvas}
-      </button>
-      <button
-        type="button"
-        class="canvas-btn research-btn desktop-tool"
-        class:active={app.deepResearch}
-        title={copy.deepResearchDesc}
-        onclick={toggleDeepResearch}
-      >
-        <svg viewBox="0 0 16 16" fill="currentColor">
-          <path d="M11.742 10.344a6.5 6.5 0 1 0-1.397 1.398h-.001q.044.06.098.115l3.85 3.85a1 1 0 0 0 1.415-1.414l-3.85-3.85a1 1 0 0 0-.115-.1zM12 6.5a5.5 5.5 0 1 1-11 0 5.5 5.5 0 0 1 11 0"/>
-        </svg>
-        {copy.deepResearch}
-      </button>
-
-      <!-- Mobile (≤768px): Adjuntar / Canvas / Investigar collapse here -->
-      <div class="mobile-tools">
-        <button
-          type="button"
-          class="canvas-btn"
-          title={copy.moreTools}
-          onclick={(event) => {
-            event.stopPropagation();
-            mobileToolsOpen = !mobileToolsOpen;
-          }}
-        >
-          <svg viewBox="0 0 16 16" fill="currentColor">
-            <circle cx="8" cy="2.5" r="1.5" />
-            <circle cx="8" cy="8" r="1.5" />
-            <circle cx="8" cy="13.5" r="1.5" />
-          </svg>
-        </button>
-        {#if mobileToolsOpen}
-          <!-- y: 8 starts the sheet nearer the trigger and lifts it into place,
-               which is the motion of a menu that opens upward (see the CSS). -->
-          <div class="mobile-tools-pop" transition:fly={{ y: 8, duration: 200 }}>
-            {#if showAttachments}
-              <button class="mobile-tool-item" onclick={() => { mobileToolsOpen = false; pickFilesAnyType(); }}>
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"></path>
-                </svg>
-                {copy.attach}
-              </button>
-            {/if}
-            <button
-              class="mobile-tool-item"
-              class:active={app.canvas?.active ?? false}
-              onclick={() => { mobileToolsOpen = false; toggleCanvas(); }}
-            >
-              <svg viewBox="0 0 16 16" fill="currentColor">
-                <rect x="2" y="2" width="5" height="5" rx="1" />
-                <rect x="9" y="2" width="5" height="5" rx="1" />
-                <rect x="2" y="9" width="5" height="5" rx="1" />
-                <rect x="9" y="9" width="5" height="5" rx="1" />
-              </svg>
-              {copy.canvas}
-            </button>
-            <button
-              class="mobile-tool-item"
-              class:active={app.deepResearch}
-              onclick={() => { mobileToolsOpen = false; toggleDeepResearch(); }}
-            >
-              <svg viewBox="0 0 16 16" fill="currentColor">
-                <path d="M11.742 10.344a6.5 6.5 0 1 0-1.397 1.398h-.001q.044.06.098.115l3.85 3.85a1 1 0 0 0 1.415-1.414l-3.85-3.85a1 1 0 0 0-.115-.1zM12 6.5a5.5 5.5 0 1 1-11 0 5.5 5.5 0 0 1 11 0"/>
-              </svg>
-              {copy.deepResearch}
-            </button>
-          </div>
-        {/if}
-      </div>
-    </div>
-
     <!-- Pending attachments — a single horizontal strip of fixed-size tiles.
          They used to wrap, and on a phone each filename filled a row, so eight
          files were enough to push the textarea and the send button off screen. -->
@@ -499,8 +407,6 @@
     {#if uploadError}
       <div class="upload-error">{uploadError}</div>
     {/if}
-
-    <!-- Text + send -->
     <div class="input-row">
       <textarea
         bind:this={taEl}
@@ -512,46 +418,142 @@
         enterkeyhint={softKeyboard ? 'enter' : undefined}
         rows={1}
       ></textarea>
-      {#if showStop || app.isGenerating}
-        <!-- Enter steers while the agent runs, but the only button was Stop, so
-             the action existed with nothing to click and read as "typing here
-             does nothing". Show both while there is something to send: stopping
-             must stay reachable even with text in the box. -->
-        <button class="send-btn stop" aria-label={copy.stopGenerating} title={copy.stopGenerating} onclick={() => { if (onstop) onstop(); else stopGeneration(); }}>
-          <svg viewBox="0 0 16 16" fill="white">
-            <rect x="4" y="4" width="8" height="8" rx="1" />
+    </div>
+    <div class="composer-row">
+      <!-- Toolbar -->
+      <div class="toolbar">
+        {#if showAttachments}
+          <span class="desktop-tool">
+            <AttachPopover onFiles={uploadFiles} />
+          </span>
+        {/if}
+        <button
+          type="button"
+          class="canvas-btn desktop-tool"
+          class:active={app.canvas?.active ?? false}
+          title={copy.canvasEditor}
+          onclick={toggleCanvas}
+        >
+          <svg viewBox="0 0 16 16" fill="currentColor">
+            <rect x="2" y="2" width="5" height="5" rx="1" />
+            <rect x="9" y="2" width="5" height="5" rx="1" />
+            <rect x="2" y="9" width="5" height="5" rx="1" />
+            <rect x="9" y="9" width="5" height="5" rx="1" />
           </svg>
+          {copy.canvas}
         </button>
-        {#if text.trim() || pending.length}
+        <button
+          type="button"
+          class="canvas-btn research-btn desktop-tool"
+          class:active={app.deepResearch}
+          title={copy.deepResearchDesc}
+          onclick={toggleDeepResearch}
+        >
+          <svg viewBox="0 0 16 16" fill="currentColor">
+            <path d="M11.742 10.344a6.5 6.5 0 1 0-1.397 1.398h-.001q.044.06.098.115l3.85 3.85a1 1 0 0 0 1.415-1.414l-3.85-3.85a1 1 0 0 0-.115-.1zM12 6.5a5.5 5.5 0 1 1-11 0 5.5 5.5 0 0 1 11 0"/>
+          </svg>
+          {copy.deepResearch}
+        </button>
+
+        <!-- Mobile (≤768px): Adjuntar / Canvas / Investigar collapse here -->
+        <div class="mobile-tools">
           <button
-            class="send-btn steer"
-            aria-label={copy.sendSteer}
-            title={copy.sendSteer}
-            onclick={send}
-            disabled={uploadInFlight}
+            type="button"
+            class="canvas-btn"
+            title={copy.moreTools}
+            onclick={(event) => {
+              event.stopPropagation();
+              mobileToolsOpen = !mobileToolsOpen;
+            }}
           >
-            <svg viewBox="0 0 16 16" fill="white">
-              <path d="M15.854.146a.5.5 0 0 1 .11.54l-5.819 14.547a.75.75 0 0 1-1.329.124l-3.178-4.995L.643 7.184a.75.75 0 0 1 .124-1.33L15.314.037a.5.5 0 0 1 .54.11"/>
+            <svg viewBox="0 0 16 16" fill="currentColor">
+              <circle cx="8" cy="2.5" r="1.5" />
+              <circle cx="8" cy="8" r="1.5" />
+              <circle cx="8" cy="13.5" r="1.5" />
             </svg>
           </button>
-        {/if}
-      {:else}
-        <button
-          class="send-btn"
-          aria-label="Send"
-          onclick={send}
-          title={uploadInFlight ? 'Esperando a que termine de subirse el archivo…' : undefined}
-          disabled={(!text.trim() && !pending.length) || uploadInFlight}
-        >
-          {#if sendLabel}
-            {sendLabel}
-          {:else}
-            <svg viewBox="0 0 16 16" fill="white">
-              <path d="M15.854.146a.5.5 0 0 1 .11.54l-5.819 14.547a.75.75 0 0 1-1.329.124l-3.178-4.995L.643 7.184a.75.75 0 0 1 .124-1.33L15.314.037a.5.5 0 0 1 .54.11"/>
-            </svg>
+          {#if mobileToolsOpen}
+            <!-- y: 8 starts the sheet nearer the trigger and lifts it into place,
+                 which is the motion of a menu that opens upward (see the CSS). -->
+            <div class="mobile-tools-pop" transition:fly={{ y: 8, duration: 200 }}>
+              {#if showAttachments}
+                <button class="mobile-tool-item" onclick={() => { mobileToolsOpen = false; pickFilesAnyType(); }}>
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"></path>
+                  </svg>
+                  {copy.attach}
+                </button>
+              {/if}
+              <button
+                class="mobile-tool-item"
+                class:active={app.canvas?.active ?? false}
+                onclick={() => { mobileToolsOpen = false; toggleCanvas(); }}
+              >
+                <svg viewBox="0 0 16 16" fill="currentColor">
+                  <rect x="2" y="2" width="5" height="5" rx="1" />
+                  <rect x="9" y="2" width="5" height="5" rx="1" />
+                  <rect x="2" y="9" width="5" height="5" rx="1" />
+                  <rect x="9" y="9" width="5" height="5" rx="1" />
+                </svg>
+                {copy.canvas}
+              </button>
+              <button
+                class="mobile-tool-item"
+                class:active={app.deepResearch}
+                onclick={() => { mobileToolsOpen = false; toggleDeepResearch(); }}
+              >
+                <svg viewBox="0 0 16 16" fill="currentColor">
+                  <path d="M11.742 10.344a6.5 6.5 0 1 0-1.397 1.398h-.001q.044.06.098.115l3.85 3.85a1 1 0 0 0 1.415-1.414l-3.85-3.85a1 1 0 0 0-.115-.1zM12 6.5a5.5 5.5 0 1 1-11 0 5.5 5.5 0 0 1 11 0"/>
+                </svg>
+                {copy.deepResearch}
+              </button>
+            </div>
           {/if}
-        </button>
-      {/if}
+        </div>
+      </div>
+      <div class="model-slot"></div>
+      <div class="send-group">
+        {#if showStop || app.isGenerating}
+          <!-- Enter steers while the agent runs, but the only button was Stop, so
+               the action existed with nothing to click and read as "typing here
+               does nothing". Show both while there is something to send: stopping
+               must stay reachable even with text in the box. -->
+          <button class="send-btn stop" aria-label={copy.stopGenerating} title={copy.stopGenerating} onclick={() => { if (onstop) onstop(); else stopGeneration(); }}>
+            <svg viewBox="0 0 16 16" fill="white">
+              <rect x="4" y="4" width="8" height="8" rx="1" />
+            </svg>
+          </button>
+          {#if text.trim() || pending.length}
+            <button
+              class="send-btn steer"
+              aria-label={copy.sendSteer}
+              title={copy.sendSteer}
+              onclick={send}
+              disabled={uploadInFlight}
+            >
+              <svg viewBox="0 0 16 16" fill="white">
+                <path d="M15.854.146a.5.5 0 0 1 .11.54l-5.819 14.547a.75.75 0 0 1-1.329.124l-3.178-4.995L.643 7.184a.75.75 0 0 1 .124-1.33L15.314.037a.5.5 0 0 1 .54.11"/>
+              </svg>
+            </button>
+          {/if}
+        {:else}
+          <button
+            class="send-btn"
+            aria-label="Send"
+            onclick={send}
+            title={uploadInFlight ? 'Esperando a que termine de subirse el archivo…' : undefined}
+            disabled={(!text.trim() && !pending.length) || uploadInFlight}
+          >
+            {#if sendLabel}
+              {sendLabel}
+            {:else}
+              <svg viewBox="0 0 16 16" fill="white">
+                <path d="M15.854.146a.5.5 0 0 1 .11.54l-5.819 14.547a.75.75 0 0 1-1.329.124l-3.178-4.995L.643 7.184a.75.75 0 0 1 .124-1.33L15.314.037a.5.5 0 0 1 .54.11"/>
+              </svg>
+            {/if}
+          </button>
+        {/if}
+      </div>
     </div>
     <!-- The hint has to describe the keyboard in front of the user: promising
          Shift+Enter on a touch screen names a key combination that cannot be
@@ -568,14 +570,16 @@
 
 .input-card {
   position: relative;
+  display: flex; flex-direction: column; gap: 10px;
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 16px;
+  border-radius: 22px;
+  padding: 14px 12px 10px 18px;
   transition: all 0.25s ease;
   box-shadow: 0 2px 12px rgba(0,0,0,0.08);
 }
 .input-card:focus-within {
-  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 8%, transparent), 0 4px 20px rgba(0,0,0,0.12);
 }
 .input-card.drag-over {
@@ -609,9 +613,18 @@
 
 
 .toolbar {
-  display: flex; align-items: center; gap: 8px;
-  flex-wrap: wrap;
-  padding: 8px 12px 0;
+  display: flex; align-items: center; gap: 4px;
+  min-width: 0;
+}
+/* Second row of the composer: tools on the left, a gap for a future model
+   selector, and send/stop/steer pushed to the right edge. */
+.composer-row {
+  display: flex; align-items: center; gap: 6px;
+}
+.model-slot { flex: none; }
+.send-group {
+  display: flex; align-items: center;
+  margin-left: auto;
 }
 .canvas-btn {
   display: flex; align-items: center; gap: 4px;
@@ -782,15 +795,15 @@
 .chip-dim    { background: rgba(255,255,255,0.04); border-color: rgba(255,255,255,0.1);  color: var(--text-2); }
 
 .input-row {
-  display: flex; align-items: flex-end; gap: 8px;
-  padding: 6px 9px 8px;
+  display: flex; align-items: flex-end;
 }
 
 textarea {
   flex: 1; background: transparent; border: none; outline: none;
-  color: var(--text); font-size: 13.5px; resize: none;
+  color: var(--text); font-size: 16px; resize: none;
   font-family: inherit; line-height: 1.5;
-  min-height: 22px; max-height: 140px;
+  min-height: 24px; max-height: 180px;
+  padding: 2px 0 0;
 }
 textarea::placeholder { color: var(--text-3); }
 
@@ -825,7 +838,7 @@ textarea::placeholder { color: var(--text-3); }
 
 @media (max-width: 768px) {
   .input-zone { padding: 8px 12px calc(12px + env(safe-area-inset-bottom, 0px)); }
-  .input-card { border-radius: 14px; }
+  .input-card { border-radius: 16px; padding: 12px 10px 8px 14px; }
   /* The toolbar collapses into the single dropdown (spec §B1). */
   .desktop-tool { display: none; }
   .mobile-tools { display: inline-flex; }
