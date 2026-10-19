@@ -6,7 +6,8 @@
   import { applyModelSelection, applyEffortSelection, modelUi } from '$lib/stores/modelSelection.svelte';
   import { modelPrefs, toggleFavoriteModel } from '$lib/stores/modelFavorites.svelte';
   import { isFavorite } from '$lib/modelFavorites';
-  import { effortOptions as buildEffortOptions, effortLabel as buildEffortLabel, effortLabelOf, reasoningModelFor, storedEffort, modelRefFor } from '$lib/modelSelection';
+  import { CAPABILITY_LABELS, buildRow, favoriteRows, filterRows, formatContext, formatPrice, type ProviderModelData } from '$lib/modelCatalog';
+  import { effortOptions as buildEffortOptions, effortLabel as buildEffortLabel, effortLabelOf, reasoningModelFor, storedEffort, modelRefFor, DIRECT_PROVIDER_REF, refsForMode } from '$lib/modelSelection';
 
   // `showPill=false`: el modal vive aquí pero lo abre el chip del cuadro (modelUi.modalOpen).
   let { tone = 'chat', showPill = true }: { tone?: 'chat' | 'coder'; showPill?: boolean } = $props();
@@ -18,7 +19,7 @@
   let note = $state('');
   let noteKind = $state<'idle' | 'ok' | 'error'>('idle');
   let localProviderId = $state<string | null>(null);
-  let providerMenuOpen = $state(false);
+  let showFavs = $state(false);
   let effortMenuOpen = $state(false);
   let effortBusy = $state(false);
 
@@ -139,11 +140,37 @@
     return raw.filter((model, index, all) => model && all.indexOf(model) === index);
   });
 
-  const filteredModels = $derived.by(() => {
-    const query = filter.trim().toLowerCase();
-    if (!query) return availableModels;
-    return availableModels.filter((model) => model.toLowerCase().includes(query));
+  // Proveedores del modal: en server los seleccionables; en directo, uno solo.
+  const providerData = $derived.by((): ProviderModelData[] => {
+    if (isServerMode) {
+      return selectableProviders.map((provider) => ({
+        id: provider.id,
+        label: providerDisplayName(provider),
+        activeModel: provider.activeModel,
+        visionSupported: provider.visionSupported,
+        modelContextSizes: provider.modelContextSizes,
+        modelMetadataSource: provider.modelMetadataSource,
+        modelCapabilities: provider.modelCapabilities,
+        modelPricing: provider.modelPricing,
+      }));
+    }
+    return [{ id: DIRECT_PROVIDER_REF, label: endpointLabel, activeModel: conn.config.model }];
   });
+  const providerTabs = $derived(
+    providerData.map((p) => ({
+      id: p.id,
+      label: p.label ?? p.id,
+      hint: isServerMode ? (conn.backend?.providers.find((x) => x.id === p.id)?.baseUrl ?? '') : endpointLabel,
+    }))
+  );
+  const currentTabId = $derived(isServerMode ? (localProviderId || conn.backend?.activeProviderId || '') : DIRECT_PROVIDER_REF);
+  const favRows = $derived(favoriteRows(refsForMode(isServerMode, modelPrefs.favorites), providerData));
+  const baseRows = $derived.by(() => {
+    if (showFavs) return favRows;
+    const data = providerData.find((p) => p.id === currentTabId);
+    return data ? availableModels.map((model) => buildRow(data, model)) : [];
+  });
+  const visibleRows = $derived(filterRows(baseRows, filter));
 
   const statusTone = $derived.by(() => {
     if (busy || conn.status === 'connecting') return 'dot-busy';
@@ -154,7 +181,7 @@
   function closePanel() {
     open = false;
     modelUi.modalOpen = false;
-    providerMenuOpen = false;
+    showFavs = false;
     effortMenuOpen = false;
     filter = '';
     note = '';
@@ -186,10 +213,16 @@
     return buildEffortLabel(copy, validEfforts, value);
   }
 
-  function selectModelDraft(modelId: string) {
-    manualModel = modelId;
-    note = '';
-    noteKind = 'idle';
+  function selectProviderTab(providerId: string) {
+    showFavs = false;
+    effortMenuOpen = false;
+    if (!isServerMode || providerId === currentTabId) return;
+    localProviderId = providerId;
+    // El borrador vuelve al modelo propio de ese proveedor: uno elegido en otro
+    // proveedor no debe viajar con la pestaña y aplicarse al equivocado.
+    manualModel = conn.backend?.providers.find((p) => p.id === providerId)?.activeModel?.trim() || '';
+    filter = '';
+    void refreshModels();
   }
 
   async function refreshModels() {
@@ -232,7 +265,7 @@
     await refreshModels();
   }
 
-  async function applyModel(modelId: string) {
+  async function applyModel(modelId: string, providerId?: string) {
     const trimmed = modelId.trim();
     if (!trimmed || busy) return;
 
@@ -241,7 +274,7 @@
     noteKind = 'idle';
 
     try {
-      await applyModelSelection(trimmed, localProviderId);
+      await applyModelSelection(trimmed, providerId || localProviderId);
 
       manualModel = trimmed;
       closePanel();
@@ -278,7 +311,6 @@
   function toggleEffortMenu() {
     if (effortBusy || !reasoningEffortModel) return;
     effortMenuOpen = !effortMenuOpen;
-    providerMenuOpen = false;
   }
 
   function onManualKeydown(event: KeyboardEvent) {
@@ -327,78 +359,6 @@
           <button class="close-btn" type="button" onclick={closePanel}>×</button>
         </div>
 
-        <div class="selector-meta">
-          {#if isServerMode && selectableProviders.length > 1}
-            <div
-              class="meta-chip is-clickable"
-              role="button"
-              tabindex="0"
-              onclick={() => { providerMenuOpen = !providerMenuOpen; effortMenuOpen = false; }}
-              onkeydown={(event) => {
-                if (event.key === 'Enter' || event.key === ' ') {
-                  event.preventDefault();
-                  providerMenuOpen = !providerMenuOpen;
-                  effortMenuOpen = false;
-                }
-              }}
-            >
-              <span class="meta-k">Provider</span>
-              <div class="meta-v-wrap">
-                <span class="meta-v" title={activeProvider?.baseUrl}>
-                  <span class="meta-name">{providerDisplayName(activeProvider)}</span>
-                  <span class="meta-endpoint">{activeProvider?.baseUrl}</span>
-                </span>
-                <svg viewBox="0 0 16 16" fill="currentColor" class="meta-arr" class:is-open={providerMenuOpen}>
-                  <path d="M7.247 11.14 2.451 5.658C1.885 5.013 2.345 4 3.204 4h9.592a1 1 0 0 1 .753 1.659l-4.796 5.48a1 1 0 0 1-1.506 0z"/>
-                </svg>
-              </div>
-
-              {#if providerMenuOpen}
-                <div class="provider-dropdown">
-                  {#each selectableProviders as provider (provider.id)}
-                    <button
-                      class="provider-option"
-                      class:is-active={provider.id === (localProviderId || conn.backend?.activeProviderId)}
-                      type="button"
-                      onclick={(e) => {
-                        e.stopPropagation();
-                        localProviderId = provider.id;
-                        providerMenuOpen = false;
-                        effortMenuOpen = false;
-                        // Re-seed the draft to THIS provider's own active model —
-                        // otherwise a model staged (single-click, not yet applied)
-                        // while browsing a different provider survives the tab
-                        // switch, and hitting Aplicar sends it to the WRONG
-                        // provider's selectBackend call, which persists it into
-                        // that provider's model list unconditionally.
-                        manualModel = provider.activeModel?.trim() || '';
-                        filter = '';
-                        void refreshModels();
-                      }}
-                    >
-                      <div class="provider-option-label">{providerDisplayName(provider)}</div>
-                      <div class="provider-option-url">{provider.baseUrl}</div>
-                    </button>
-                  {/each}
-                </div>
-              {/if}
-            </div>
-          {:else}
-            <div class="meta-chip">
-              <span class="meta-k">Endpoint</span>
-              <span class="meta-v" title={endpointLabel}>{endpointLabel}</span>
-            </div>
-          {/if}
-          <div class="meta-chip">
-            <span class="meta-k">{copy.current}</span>
-            <span class="meta-v" title={currentModel}>{formatModelLabel(currentModel)}</span>
-          </div>
-          <div class="meta-chip">
-            <span class="meta-k">{copy.models}</span>
-            <span class="meta-v">{availableModels.length}</span>
-          </div>
-        </div>
-
         <div class="effort-row" class:is-visible={!!reasoningEffortModel}>
           <div class="effort-copy">
             <span class="effort-label">{copy.reasoningEffort}</span>
@@ -438,59 +398,103 @@
           </div>
         </div>
 
-        <div class="selector-toolbar">
-          <input
-            class="selector-search"
-            bind:value={filter}
-            placeholder={copy.filterModels}
-            spellcheck="false"
-          />
-          <button class="refresh-btn" type="button" onclick={() => void refreshModels()} disabled={busy}>
-            {busy ? copy.refreshing : copy.refresh}
-          </button>
-        </div>
-
-        <div class="selector-list">
-          {#if filteredModels.length > 0}
-            {#each filteredModels as model}
-              {@const favRef = modelRefFor(isServerMode, localProviderId || conn.backend?.activeProviderId, model)}
-              {@const faved = favRef ? isFavorite(modelPrefs.favorites, favRef) : false}
-              <div class="model-row">
-                <button
-                  class="model-option"
-                  class:is-active={model === currentModel}
-                  class:is-selected={model === manualModel && model !== currentModel}
-                  type="button"
-                  onclick={() => selectModelDraft(model)}
-                  ondblclick={() => void applyModel(model)}
-                  disabled={busy}
-                  title={model}
-                >
-                  <span class="model-option-name">{formatModelLabel(model)}</span>
-                  {#if model === currentModel}
-                    <span class="model-option-badge">Active</span>
-                  {:else if model === manualModel}
-                    <span class="model-option-badge is-draft">Selected</span>
-                  {/if}
-                </button>
-                {#if favRef}
-                  <button
-                    class="star-btn"
-                    class:is-on={faved}
-                    type="button"
-                    aria-pressed={faved}
-                    aria-label={faved ? 'Quitar de favoritos' : 'Marcar como favorito'}
-                    title={faved ? 'Quitar de favoritos' : 'Marcar como favorito'}
-                    onclick={() => toggleFavoriteModel(favRef)}
-                  >{faved ? '★' : '☆'}</button>
-                {/if}
-              </div>
+        <div class="selector-body">
+          <nav class="prov-col" aria-label="Proveedores">
+            <button
+              class="prov-tab"
+              class:is-active={showFavs}
+              type="button"
+              onclick={() => { showFavs = true; }}
+            >
+              <span class="prov-star">★</span><span class="prov-name">Favoritos</span>
+              <span class="prov-count">{favRows.length}</span>
+            </button>
+            {#each providerTabs as tab (tab.id)}
+              <button
+                class="prov-tab"
+                class:is-active={!showFavs && tab.id === currentTabId}
+                type="button"
+                title={tab.hint}
+                onclick={() => selectProviderTab(tab.id)}
+              >
+                <span class="prov-name">{tab.label}</span>
+              </button>
             {/each}
-          {:else if availableModels.length > 0}
-            <div class="empty-state">{copy.noModelsMatch}</div>
-          {:else}
-            <div class="empty-state">{copy.noModelsLoaded}</div>
-          {/if}
+          </nav>
+
+          <div class="models-pane">
+            <div class="selector-toolbar">
+              <input
+                class="selector-search"
+                bind:value={filter}
+                placeholder="Buscar por nombre o capacidad: visión, herramientas, audio…"
+                aria-label="Buscar modelos"
+                spellcheck="false"
+              />
+              <button class="refresh-btn" type="button" onclick={() => void refreshModels()} disabled={busy}>
+                {busy ? copy.refreshing : copy.refresh}
+              </button>
+            </div>
+
+            <div class="selector-list" role="list" aria-label="Modelos">
+              <div class="trow thead">
+                <span>Modelo</span>
+                <span>Capacidades</span>
+                <span>Contexto</span>
+                <span>Precio / M (ent. / sal.)</span>
+                <span></span>
+              </div>
+              {#if visibleRows.length > 0}
+                {#each visibleRows as row (row.providerId + '\u0000' + row.id)}
+                  {@const favRef = modelRefFor(isServerMode, row.providerId, row.id)}
+                  {@const faved = favRef ? isFavorite(modelPrefs.favorites, favRef) : false}
+                  <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+                  <div
+                    class="trow model-row"
+                    class:is-active={row.id === currentModel && row.providerId === (conn.backend?.activeProviderId ?? row.providerId)}
+                    class:is-disabled={busy}
+                   
+                    onclick={() => void applyModel(row.id, row.providerId)}
+                  >
+                    <div class="cell-name">
+                      <button class="name-btn" type="button" disabled={busy} title={row.id} onclick={(e) => { e.stopPropagation(); void applyModel(row.id, row.providerId); }}>
+                        {formatModelLabel(row.id)}
+                      </button>
+                      <span class="cell-sub">
+                        {row.id}{#if showFavs} · {row.providerLabel}{/if}{#if row.source} · datos de {row.source}{/if}
+                      </span>
+                    </div>
+                    <div class="cell-caps">
+                      {#each row.capabilities as cap (cap)}
+                        <span class="cap-tag">{CAPABILITY_LABELS[cap]}</span>
+                      {/each}
+                    </div>
+                    <div class="cell-ctx" data-label="Contexto">{formatContext(row.context)}</div>
+                    <div class="cell-price" class:is-unknown={!row.price} data-label="Precio">{formatPrice(row.price)}</div>
+                    <div class="cell-star">
+                      {#if favRef}
+                        <button
+                          class="star-btn"
+                          class:is-on={faved}
+                          type="button"
+                          aria-pressed={faved}
+                          aria-label={faved ? 'Quitar de favoritos' : 'Marcar como favorito'}
+                          title={faved ? 'Quitar de favoritos' : 'Marcar como favorito'}
+                          onclick={(e) => { e.stopPropagation(); toggleFavoriteModel(favRef); }}
+                        >{faved ? '★' : '☆'}</button>
+                      {/if}
+                    </div>
+                  </div>
+                {/each}
+              {:else if showFavs && favRows.length === 0}
+                <div class="empty-state">Aún no hay favoritos. Marca la estrella de un modelo para tenerlo aquí.</div>
+              {:else if baseRows.length > 0}
+                <div class="empty-state">{copy.noModelsMatch}</div>
+              {:else}
+                <div class="empty-state">{copy.noModelsLoaded}</div>
+              {/if}
+            </div>
+          </div>
         </div>
 
         <div class="manual-row">
@@ -609,7 +613,7 @@
 }
 
 .selector-modal {
-  width: min(680px, calc(100vw - 32px));
+  width: min(900px, calc(100vw - 32px));
   max-height: min(85vh, 720px);
   display: flex;
   flex-direction: column;
@@ -664,147 +668,6 @@
 }
 
 .close-btn:hover { background: var(--surface-2); color: var(--text); }
-
-.selector-meta {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 12px;
-}
-
-.meta-chip {
-  min-width: 0;
-  padding: 12px 13px;
-  border-radius: 16px;
-  border: 1px solid var(--border);
-  background: rgba(255,255,255,0.02);
-}
-
-.meta-k {
-  display: block;
-  font-size: 10px;
-  text-transform: uppercase;
-  letter-spacing: 0.1em;
-  color: var(--text-3);
-  margin-bottom: 6px;
-}
-
-.meta-v {
-  display: block;
-  color: var(--text);
-  font-size: 12.5px;
-  line-height: 1.4;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.meta-name {
-  display: block;
-  color: var(--text);
-  font-size: 12.5px;
-  font-weight: 600;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.meta-endpoint {
-  display: block;
-  color: var(--text-3);
-  font-size: 10.5px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
-.meta-chip.is-clickable {
-  width: 100%;
-  cursor: pointer;
-  position: relative;
-  color: inherit;
-  font: inherit;
-  text-align: left;
-  transition: all 0.2s ease;
-}
-
-.meta-chip.is-clickable:hover {
-  background: rgba(255, 255, 255, 0.05);
-  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
-}
-
-.meta-v-wrap {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  min-width: 0;
-}
-
-.meta-arr {
-  width: 10px;
-  height: 10px;
-  color: var(--text-3);
-  transition: transform 0.2s ease;
-}
-
-.meta-arr.is-open {
-  transform: rotate(180deg);
-}
-
-.provider-dropdown {
-  position: absolute;
-  top: calc(100% + 8px);
-  left: 0;
-  right: 0;
-  z-index: 100;
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: 14px;
-  padding: 6px;
-  box-shadow: 0 10px 30px rgba(0,0,0,0.5);
-  animation: slide-up 0.2s ease;
-}
-
-.provider-option {
-  width: 100%;
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  padding: 8px 12px;
-  border-radius: 10px;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--text);
-  text-align: left;
-  cursor: pointer;
-  font: inherit;
-  gap: 2px;
-}
-
-.provider-option:hover {
-  background: rgba(255, 255, 255, 0.03);
-}
-
-.provider-option.is-active {
-  background: color-mix(in srgb, var(--accent) 10%, transparent);
-  border-color: color-mix(in srgb, var(--accent) 20%, transparent);
-}
-
-.provider-option-label {
-  font-size: 13px;
-  font-weight: 600;
-}
-
-.provider-option-url {
-  font-size: 11px;
-  color: var(--text-3);
-  word-break: break-all;
-}
-
-@keyframes slide-up {
-  from { opacity: 0; transform: translateY(4px); }
-  to { opacity: 1; transform: translateY(0); }
-}
 
 .effort-row {
   /* Always mounted (never behind an {#if}) so it reserves a stable height —
@@ -992,23 +855,128 @@
   cursor: not-allowed;
 }
 
+.selector-body {
+  display: grid;
+  grid-template-columns: 170px minmax(0, 1fr);
+  gap: 14px;
+  min-height: 0;
+}
+
+.prov-col {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  max-height: 46vh;
+  overflow-y: auto;
+}
+
+.prov-tab {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 9px 11px;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  background: transparent;
+  color: var(--text-2);
+  font: inherit;
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+}
+.prov-tab:hover { background: var(--surface-2); color: var(--text); }
+.prov-tab.is-active {
+  color: var(--text);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+}
+.prov-tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.prov-star { color: var(--yellow); flex: none; }
+.prov-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.prov-count { flex: none; font-size: 11px; color: var(--text-3); }
+
+.models-pane { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+
 .selector-list {
   min-height: 220px;
   max-height: 42vh;
   overflow: auto;
   padding: 4px;
-  border-radius: 18px;
+  border-radius: 16px;
   border: 1px solid var(--border);
-  background:
-    linear-gradient(180deg, rgba(255,255,255,0.02), transparent),
-    color-mix(in srgb, var(--surface-2) 82%, black 18%);
+  background: color-mix(in srgb, var(--surface-2) 82%, black 18%);
 }
 
-.model-row { display: flex; align-items: center; gap: 4px; }
+.trow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 150px) 64px 128px 34px;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 8px 8px 12px;
+  border-radius: 12px;
+  border: 1px solid transparent;
+}
+.thead {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: color-mix(in srgb, var(--surface-2) 92%, black 8%);
+  font-size: 10px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--text-3);
+  padding-top: 6px;
+  padding-bottom: 6px;
+}
+.model-row { cursor: pointer; }
+.model-row:hover { background: rgba(255,255,255,0.03); border-color: var(--border); }
+.model-row.is-disabled { opacity: 0.6; cursor: default; }
+.model-row.is-active {
+  background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 18%, transparent), color-mix(in srgb, var(--accent) 8%, transparent));
+  border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+}
+
+.cell-name { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.name-btn {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  font-size: 13.5px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.name-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 4px; }
+.cell-sub {
+  font-size: 11px;
+  color: var(--text-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.cell-caps { display: flex; flex-wrap: wrap; gap: 4px; min-width: 0; }
+.cap-tag {
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  color: var(--text-2);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  border: 1px solid color-mix(in srgb, var(--accent) 24%, transparent);
+}
+.cell-ctx, .cell-price { font-size: 12px; color: var(--text-2); font-variant-numeric: tabular-nums; }
+.cell-price.is-unknown { color: var(--text-3); }
+.cell-star { display: flex; justify-content: center; }
 .star-btn {
   flex: none;
-  width: 32px;
-  height: 32px;
+  width: 30px;
+  height: 30px;
   border: 0;
   border-radius: 10px;
   background: transparent;
@@ -1020,61 +988,6 @@
 .star-btn:hover { background: rgba(255,255,255,0.05); color: var(--text); }
 .star-btn.is-on { color: var(--yellow); }
 .star-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-
-.model-option {
-  flex: 1;
-  min-width: 0;
-  width: 100%;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 14px;
-  padding: 12px 14px;
-  border-radius: 14px;
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--text);
-  text-align: left;
-  cursor: pointer;
-  font: inherit;
-}
-
-.model-option:hover {
-  background: rgba(255,255,255,0.03);
-  border-color: var(--border);
-}
-
-.model-option.is-active {
-  background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 18%, transparent), color-mix(in srgb, var(--accent) 8%, transparent));
-  border-color: color-mix(in srgb, var(--accent) 32%, transparent);
-}
-
-.model-option.is-selected {
-  background: rgba(255,255,255,0.035);
-  border-color: color-mix(in srgb, var(--accent) 34%, var(--border) 66%);
-}
-
-.model-option-name {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.model-option-badge {
-  flex-shrink: 0;
-  padding: 4px 8px;
-  border-radius: 999px;
-  background: color-mix(in srgb, var(--accent) 16%, transparent);
-  color: color-mix(in srgb, var(--accent) 72%, white 28%);
-  font-size: 11px;
-  font-weight: 700;
-}
-
-.model-option-badge.is-draft {
-  background: rgba(255,255,255,0.06);
-  color: var(--text-2);
-}
 
 .empty-state {
   min-height: 220px;
@@ -1155,19 +1068,26 @@
 
 @media (max-width: 840px) {
   .selector-overlay { padding: 14px; }
-  .selector-modal { width: 100%; padding: 14px; border-radius: 18px; }
+  .selector-modal { width: 100%; padding: 14px; border-radius: 18px; max-height: 92vh; }
   .selector-title { font-size: 18px; }
-  /* Dense, not stacked. Making these full-width one per row avoided cramped
-     columns and cost something worse: three tall cards filled the screen and
-     pushed the model list — the only interactive thing here — below the fold.
-     Provider, current model and count are reference; the list is the task. */
-  .selector-meta { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
-  .meta-chip { padding: 7px 9px; border-radius: 12px; }
-  .meta-k { font-size: 10px; }
-  .meta-v { font-size: 12px; }
-  /* The count is the least useful of the three on a phone; let it share a row
-     rather than claim one. */
-  .selector-meta > :global(*:last-child) { grid-column: span 2; }
+  .selector-body { grid-template-columns: minmax(0, 1fr); gap: 10px; }
+  /* Proveedores como pestañas en una fila que se desplaza dentro de su caja. */
+  .prov-col { flex-direction: row; max-height: none; overflow-x: auto; overflow-y: hidden; padding-bottom: 2px; }
+  .prov-tab { width: auto; flex: none; white-space: nowrap; }
+  .prov-name { flex: none; max-width: 160px; }
+  .thead { display: none; }
+  .trow {
+    grid-template-columns: minmax(0, 1fr) auto auto 34px;
+    grid-template-areas: "name name name star" "caps ctx price price";
+    row-gap: 4px;
+  }
+  .cell-name { grid-area: name; }
+  .cell-star { grid-area: star; }
+  .cell-caps { grid-area: caps; }
+  .cell-ctx { grid-area: ctx; }
+  .cell-price { grid-area: price; }
+  .cell-ctx::before, .cell-price::before { content: attr(data-label) ' '; color: var(--text-3); }
+  .selector-list { min-height: 160px; max-height: 38vh; }
   .selector-toolbar,
   .manual-controls { flex-direction: column; }
   .refresh-btn,

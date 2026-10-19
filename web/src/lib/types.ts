@@ -80,6 +80,14 @@ export interface BackendProvider {
    *  host many models with wildly different reasoning-effort support, so this is
    *  keyed per model rather than one flat value for the whole provider. */
   modelReasoningEfforts?: Record<string, string>;
+  /** Per-model origin of the metadata when it was gap-filled from another provider's
+   *  catalog entry (model id → "xiaomi/mimo-v2.6-pro"). Absent for own/no data. */
+  modelMetadataSource?: Record<string, string>;
+  /** Per-model capabilities (model id → vision|tools|audio|reasoning). The server does
+   *  not send this yet; the model picker shows it as soon as it does. */
+  modelCapabilities?: Record<string, string[]>;
+  /** Per-model price in USD per million tokens. Not sent by the server yet. */
+  modelPricing?: Record<string, { input?: number; output?: number }>;
 }
 
 export interface BackendState {
