@@ -14,6 +14,7 @@
   import ApiKeysSection from './sections/ApiKeysSection.svelte';
   import AssetsSection from './sections/AssetsSection.svelte';
   import ResearchSection from './sections/ResearchSection.svelte';
+  import DesignSection from './sections/DesignSection.svelte';
   import {
     settingsData,
     fetchAssets,
@@ -243,12 +244,13 @@
 
   const isServerMode = $derived(isServerConnectionMode(conn.config));
 
-  type SettingsSection = 'connection' | 'account' | 'providers' | 'routing' | 'research' | 'capabilities' | 'general' | 'memory' | 'skills' | 'mcp' | 'assets';
+  type SettingsSection = 'connection' | 'account' | 'providers' | 'routing' | 'research' | 'capabilities' | 'general' | 'design' | 'memory' | 'skills' | 'mcp' | 'assets';
   let activeSection = $state<SettingsSection>('connection');
 
   const NAV_SECTIONS = $derived(
     [
       { id: 'general'     as SettingsSection, label: 'General' },
+      { id: 'design'      as SettingsSection, label: 'Diseño' },
       { id: 'connection'  as SettingsSection, label: copy.connection },
       { id: 'account'     as SettingsSection, label: copy.account },
       { id: 'providers'   as SettingsSection, label: copy.providers },
@@ -259,7 +261,7 @@
       { id: 'memory'      as SettingsSection, label: 'Memoria' },
       { id: 'skills'      as SettingsSection, label: 'Skills' },
       { id: 'mcp'         as SettingsSection, label: 'MCP' },
-    ].filter((s) => s.id === 'general' || s.id === 'connection' || isServerMode)
+    ].filter((s) => s.id === 'general' || s.id === 'design' || s.id === 'connection' || isServerMode)
   );
 
   $effect(() => {
@@ -368,6 +370,10 @@
           </div>
         </div>
       </section>
+    {/if}
+
+    {#if activeSection === 'design'}
+      <DesignSection />
     {/if}
 
     {#if activeSection === 'assets' && isServerMode}

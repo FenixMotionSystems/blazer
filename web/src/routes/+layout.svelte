@@ -3,12 +3,22 @@
   import { onMount } from 'svelte';
   import { updated } from '$app/state';
   import { app } from '$lib/stores/app.svelte';
+  import { design } from '$lib/stores/design.svelte';
+  import { accentFor } from '$lib/design';
   import { isStaleChunkError, reloadForStaleClient } from '$lib/staleClient';
 
   // Apply theme class and lang to <html> reactively
   $effect(() => {
     document.documentElement.className = app.theme === 'light' ? 'light' : '';
     document.documentElement.lang = app.locale;
+  });
+
+  // Apply design preferences (accent follows the theme) to <html> reactively
+  $effect(() => {
+    const root = document.documentElement;
+    root.style.setProperty('--accent', accentFor(design, app.theme === 'light' ? 'light' : 'dark'));
+    root.dataset.answerStyle = design.answerStyle;
+    root.dataset.modelPlacement = design.modelPlacement;
   });
 
   // A redeploy deletes the hashed chunks this tab was built against. Reload
