@@ -1,7 +1,14 @@
+<script lang="ts" module>
+  // Última clave de saludo mostrada en la portada (evita repetir al volver a un chat vacío).
+  let lastGreetingKey: string | null = null;
+</script>
+
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { tick, untrack } from 'svelte';
   import { slide } from 'svelte/transition';
   import { copyFor } from '$lib/i18n';
+  import { pickGreeting, type Greeting } from '$lib/greetings';
+  import { auth } from '$lib/stores/auth.svelte';
   import { isPlaceholderSessionTitle } from '$lib/sessionTitle';
   import { app, ensureCanvasState, requestChatSearchFocus, awaitingUserGate, confirmModal } from '$lib/stores/app.svelte';
   import { askToSaveTemporaryChat } from '$lib/saveTemporaryChat';
@@ -107,23 +114,26 @@
   const isActiveCompacting = $derived(
     !!app.activeChatId && app.compactingSessions.has(app.activeChatId)
   );
-  const emptyCapabilitiesCopy = $derived.by(() => {
-    if (!isServerConnectionMode(conn.config)) {
-      return copy.directReadyDesc;
+  // Saludo de la portada: se elige uno nuevo cada vez que aparece (chat vacío nuevo)
+  // y queda fijo mientras sigue a la vista.
+  let greeting = $state<Greeting | null>(null);
+  let greetingWasEmpty = false;
+  let greetingChatId: string | null = null;
+  $effect(() => {
+    const empty = app.messages.length === 0;
+    const chatId = app.activeChatId;
+    if (!empty) {
+      greetingWasEmpty = false;
+      return;
     }
-
-    const capabilities: string[] = [];
-    if (conn.caps.coder) capabilities.push(copy.autonomousCoding);
-    if (conn.caps.fim) capabilities.push('FIM');
-    if (conn.caps.vision) capabilities.push(copy.visionLabel);
-    if (conn.caps.webSearch) capabilities.push(copy.webSearchLabel);
-    if (conn.caps.oracleCall) capabilities.push('oracle');
-
-    if (capabilities.length === 0) {
-      return copy.serverCapsDesc;
+    if (!greetingWasEmpty || chatId !== greetingChatId) {
+      untrack(() => {
+        greeting = pickGreeting(app.locale, auth.username || null, new Date().getHours(), lastGreetingKey);
+        lastGreetingKey = greeting.key;
+      });
     }
-
-    return `${copy.activeServerCaps} ${capabilities.join(', ')}.`;
+    greetingWasEmpty = true;
+    greetingChatId = chatId;
   });
 
   const activeSessionTitle = $derived.by((): string => {
@@ -430,25 +440,12 @@
               </svg>
             </div>
           {/if}
-          <div class="empty-glow"></div>
-          <div class="empty-logo"><img src="/favicon.png" alt="Blazer" style="width:100%;height:100%;object-fit:contain;" /></div>
-          <h2 class="empty-h">blazer</h2>
-          <p class="empty-sub">
-            {copy.askAnythingDesc}
-            <br />
-            {emptyCapabilitiesCopy}
-          </p>
-          <div class="suggestion-chips">
-            <button class="suggestion-chip" onclick={() => { const el = document.querySelector<HTMLTextAreaElement>('.input-zone textarea'); if (el) { el.focus(); } }}>
-              {copy.brainstorm}
-            </button>
-            <button class="suggestion-chip" onclick={() => { const el = document.querySelector<HTMLTextAreaElement>('.input-zone textarea'); if (el) { el.focus(); } }}>
-              {copy.summarize}
-            </button>
-            <button class="suggestion-chip" onclick={() => { const el = document.querySelector<HTMLTextAreaElement>('.input-zone textarea'); if (el) { el.focus(); } }}>
-              {copy.research}
-            </button>
-          </div>
+          <div class="empty-glow" aria-hidden="true"></div>
+          {#if greeting}
+            {#key greeting.text}
+              <h1 class="greeting">{greeting.text}</h1>
+            {/key}
+          {/if}
         </div>
       {/if}
     </div>
@@ -1346,58 +1343,40 @@
   flex: 1; display: flex; flex-direction: column; align-items: center;
   justify-content: center; padding: 40px 24px; gap: 14px; text-align: center;
   position: relative;
+  /* The halo is wider than a phone; clip it sideways so it never adds a
+     horizontal scrollbar to the message list. */
+  overflow-x: clip;
 }
 .empty-glow {
-  position: absolute;
-  width: 200px; height: 200px;
-  background: radial-gradient(circle, color-mix(in srgb, var(--accent) 12%, transparent) 0%, transparent 70%);
+  position: absolute; left: 50%; top: 50%;
+  width: min(900px, 120%); height: 520px;
+  translate: -50% -50%;
   border-radius: 50%;
-  animation: breathe 4s ease-in-out infinite;
+  background: radial-gradient(closest-side,
+    color-mix(in srgb, var(--accent) 18%, transparent),
+    color-mix(in srgb, var(--accent) 6%, transparent) 55%,
+    transparent 100%);
+  animation: portada-breathe 7s ease-in-out infinite;
   pointer-events: none;
 }
-.empty-logo {
-  width: 56px; height: 56px; border-radius: 16px;
-  background: linear-gradient(135deg, var(--accent), var(--accent-light), var(--accent));
-  display: flex; align-items: center; justify-content: center;
-  font-size: 24px;
-  box-shadow: 0 6px 32px color-mix(in srgb, var(--accent) 30%, transparent);
-  margin-bottom: 6px;
-  animation: breathe 3s ease-in-out infinite;
-  position: relative;
-  z-index: 1;
-}
-.empty-h {
-  font-size: 22px; font-weight: 800; letter-spacing: -0.03em;
+.greeting {
   position: relative; z-index: 1;
+  margin: 0;
+  font-size: 30px; font-weight: 600; letter-spacing: -0.03em;
+  color: var(--text);
+  text-wrap: balance;
+  animation: portada-rise 0.4s ease both;
 }
-.empty-sub {
-  font-size: 13px; color: var(--text-3); max-width: 340px; line-height: 1.65;
-  position: relative; z-index: 1;
+@keyframes portada-breathe {
+  0%, 100% { opacity: 0.6; scale: 1; }
+  50% { opacity: 0.95; scale: 1.08; }
 }
-.suggestion-chips {
-  display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px;
-  justify-content: center;
-  pointer-events: all;
-  position: relative; z-index: 1;
+@keyframes portada-rise {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: none; }
 }
-.suggestion-chip {
-  padding: 8px 16px;
-  border-radius: 20px;
-  border: 1px solid var(--border-2);
-  background: var(--surface);
-  color: var(--text-2);
-  font-size: 12.5px;
-  font-weight: 500;
-  cursor: pointer;
-  font-family: inherit;
-  transition: all 0.2s ease;
-}
-.suggestion-chip:hover {
-  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
-  color: var(--accent);
-  background: var(--accent-soft);
-  transform: translateY(-2px);
-  box-shadow: 0 4px 12px color-mix(in srgb, var(--accent) 10%, transparent);
+@media (prefers-reduced-motion: reduce) {
+  .empty-glow, .greeting { animation: none; }
 }
 
 /* Inside bubble: code blocks rendered via @html */
