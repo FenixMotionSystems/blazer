@@ -18,6 +18,7 @@
   import ChatPane            from './ChatPane.svelte';
   import { createSessionController } from '$lib/chat/sessionController.svelte';
   import ModelSelector       from '$lib/components/ModelSelector.svelte';
+  import { design } from '$lib/stores/design.svelte';
   import MarqueeText         from '$lib/components/ui/MarqueeText.svelte';
   import CanvasPanel         from '$lib/components/canvas/CanvasPanel.svelte';
   import type { Attachment, CanvasSnapshot, CanvasType } from '$lib/types';
@@ -142,6 +143,9 @@
     // The server's placeholder is English; show the one in the user's language.
     return title && !isPlaceholderSessionTitle(title) ? title : copy.newConversation;
   });
+  // Measured height of the floating topbar; the message list and the
+  // incognito banner use it to start below the header.
+  let topbarH = $state(56);
 
   // Active project (agentes)
   const activeProject = $derived(
@@ -297,9 +301,9 @@
     class:show-canvas={app.canvas?.active && app.mobileCanvasView === 'canvas'}
     class:show-chat={app.canvas?.active && app.mobileCanvasView === 'chat'}
   >
-    <div class="chat-column">
+    <div class="chat-column" style="--topbar-h: {topbarH}px">
   <!-- Topbar -->
-  <div class="topbar">
+  <div class="topbar" bind:clientHeight={topbarH}>
     {#if !app.sidebarOpen}
       <button class="icon-btn sidebar-toggle" aria-label={copy.toggleSidebar} title={copy.toggleSidebar} onclick={() => app.sidebarOpen = true}>
         <svg viewBox="0 0 16 16" fill="currentColor">
@@ -309,12 +313,9 @@
     {/if}
     <div class="topbar-copy" class:shifted={!app.sidebarOpen}>
       {#if activeProject}
-        <div class="topbar-kicker">
-          {copy.conversationSurface}
-          <span class="topbar-sep">·</span>
-          {activeProject.name}
-        </div>
         <div class="topbar-title">
+          {activeProject.name}
+          <span class="topbar-sep">·</span>
           {#if activeProject.hasAgent}
             <span class="agent-name-badge">{activeProject.agentName ?? activeProject.name}</span>
             <span class="topbar-sep">·</span>
@@ -322,11 +323,12 @@
           {activeSessionTitle}
         </div>
       {:else}
-        <div class="topbar-kicker">{copy.conversationSurface}</div>
         <div class="topbar-title"><MarqueeText text={activeSessionTitle} /></div>
       {/if}
     </div>
-    <ModelSelector tone="chat" />
+    {#if design.modelPlacement === 'pill'}
+      <ModelSelector tone="chat" />
+    {/if}
     <div class="topbar-actions">
       {#if activeProject}
         <button class="agent-edit-btn" title={copy.adjustAgent} onclick={() => app.modal = { type: 'agentProject', slug: activeProject.slug }}>
@@ -483,6 +485,7 @@
   padding: 0 clamp(14px, 1.2vw, 22px) clamp(14px, 1.2vw, 22px) 0;
 }
 .chat-column {
+  position: relative;
   display: flex;
   flex-direction: column;
   flex: 1;
@@ -490,8 +493,11 @@
   height: 100%;
   overflow: hidden;
 }
+.chat-main.with-canvas {
+  --canvas-pad: clamp(660px, 56vw, 1220px);
+}
 .chat-main.with-canvas .chat-column {
-  padding-right: clamp(660px, 56vw, 1220px);
+  padding-right: var(--canvas-pad);
   transition: padding-right 0.24s ease, opacity 0.24s ease;
 }
 /* With the canvas open the chat sits over a darker backdrop, so the topbar
@@ -574,16 +580,16 @@
   to   { opacity: 1; }
 }
 @media (min-width: 1680px) {
-  .chat-main.with-canvas .chat-column {
-    padding-right: clamp(800px, 58vw, 1380px);
+  .chat-main.with-canvas {
+    --canvas-pad: clamp(800px, 58vw, 1380px);
   }
   .canvas-column {
     width: clamp(760px, 58vw, 1360px);
   }
 }
 @media (max-width: 1500px) {
-  .chat-main.with-canvas .chat-column {
-    padding-right: clamp(560px, 58vw, 920px);
+  .chat-main.with-canvas {
+    --canvas-pad: clamp(560px, 58vw, 920px);
   }
   .canvas-column {
     width: min(760px, 58vw);
@@ -597,8 +603,10 @@
   .chat-main.with-canvas::before {
     background: color-mix(in srgb, var(--bg) 66%, transparent);
   }
+  .chat-main.with-canvas {
+    --canvas-pad: 0px;
+  }
   .chat-main.with-canvas .chat-column {
-    padding-right: 0;
     min-width: 0;
   }
   .canvas-scrim {
@@ -686,7 +694,7 @@
 
 /* Keep the soft bottom fade in incognito too — just tint it purple. A solid
    background here would bring back the hard header divider we removed. */
-.chat-view.is-incognito .topbar {
+.chat-view.is-incognito .topbar::before {
   background: linear-gradient(
     to bottom,
     color-mix(in srgb, var(--surface) 82%, color-mix(in srgb, var(--accent) 16%, transparent)) 0%,
@@ -694,7 +702,7 @@
     transparent 100%
   );
 }
-:root.light .chat-view.is-incognito .topbar {
+:root.light .chat-view.is-incognito .topbar::before {
   background: linear-gradient(
     to bottom,
     color-mix(in srgb, var(--bg) 88%, color-mix(in srgb, var(--accent) 18%, transparent)) 0%,
@@ -703,7 +711,13 @@
   );
 }
 
+/* Overlays the list under the header; it never pushes the header down. */
 .incognito-banner {
+  position: absolute;
+  top: var(--topbar-h, 56px);
+  left: 0;
+  right: var(--canvas-pad, 0px);
+  z-index: 3;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -722,18 +736,42 @@
 
 /* Topbar — soft bottom fade instead of a hard divider line, in every mode.
    The chat dissolves upward into the header rather than being cut by a border. */
+/* Floating header: overlays the message list so text scrolls underneath it.
+   It does not take up layout space, and the pane below pads itself by
+   --topbar-h. Its right edge stops at the canvas padding when a canvas is open. */
 .topbar {
-  position: relative;
+  position: absolute;
+  top: 0; left: 0;
+  right: var(--canvas-pad, 0px);
+  z-index: 4;
   display: flex; align-items: center; gap: 10px;
-  padding: 11px calc(20px + env(safe-area-inset-right, 0px)) 11px calc(20px + env(safe-area-inset-left, 0px));
-  border-bottom: 1px solid transparent;
+  padding: 12px calc(20px + env(safe-area-inset-right, 0px)) 12px calc(20px + env(safe-area-inset-left, 0px));
+  pointer-events: none;
+  transition: right 0.24s ease;
+}
+.topbar > * { pointer-events: auto; }
+/* The blur lives on ::before, not on .topbar: backdrop-filter on .topbar
+   would make it the containing block of the ModelSelector's fixed modal. */
+.topbar::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 -36px 0;
+  z-index: -1;
+  pointer-events: none;
   background: linear-gradient(
-    to bottom,
-    var(--surface) 0%,
-    color-mix(in srgb, var(--surface) 58%, transparent) 68%,
+    180deg,
+    color-mix(in srgb, var(--bg) 72%, var(--accent) 4%) 0%,
+    color-mix(in srgb, var(--bg) 40%, transparent) 55%,
     transparent 100%
   );
-  flex-shrink: 0;
+  -webkit-backdrop-filter: blur(14px) saturate(120%);
+  backdrop-filter: blur(14px) saturate(120%);
+  -webkit-mask-image: linear-gradient(180deg, #000 40%, transparent 100%);
+  mask-image: linear-gradient(180deg, #000 40%, transparent 100%);
+}
+/* Messages start below the floating header, with a little air. */
+.chat-column :global(.pane-msgs) {
+  padding-top: calc(var(--topbar-h, 56px) + 16px);
 }
 /* On desktop the folded sidebar stays as a column of icons with its own
    unfold button, so this one would be a second copy of it. */
@@ -752,16 +790,10 @@
   min-width: 0;
   flex: 1 1 auto;
 }
-.topbar-kicker {
-  font-size: 10px;
-  text-transform: uppercase;
-  letter-spacing: 0.1em;
-  color: var(--text-3);
-}
 .topbar-title {
   font-size: 14px;
-  font-weight: 600;
-  color: var(--text);
+  font-weight: 500;
+  color: var(--text-2);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
