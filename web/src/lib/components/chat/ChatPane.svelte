@@ -16,7 +16,8 @@
     compacting = false,
     onapprove,
     onreject,
-    oncanvasopen
+    oncanvasopen,
+    centered
   }: {
     controller: ChatController;
     showAttachments?: boolean;
@@ -24,7 +25,13 @@
     onapprove?: (id: string) => void;
     onreject?: (id: string) => void;
     oncanvasopen?: (m: ChatMessage) => void;
+    /** Opt-in portada layout: undefined = classic bottom input; true = greeting
+     *  + input centered as a block; false = input docked at the bottom. */
+    centered?: boolean;
   } = $props();
+
+  let paneH = $state(0);
+  let dockH = $state(0);
 
   const copy = $derived(copyFor(app.locale));
 
@@ -127,7 +134,7 @@
   }
 </script>
 
-<div class="chat-pane">
+<div class="chat-pane" bind:clientHeight={paneH} style="--pane-h:{paneH}px; --dock-h:{dockH}px">
   <div class="pane-msgs-wrap">
     <div class="pane-msgs msgs" bind:this={msgsContainer} onclick={handleMsgsClick}>
       <slot name="header" />
@@ -146,6 +153,11 @@
   <!-- Stop only while something is actually running (coder cloning→running).
        `mode === 'observe'` was ALWAYS true for the coder controller, so a
        finished job kept showing a dead "cancel" button (live 2026-07-09). -->
+  <div class="dock" class:hero={centered === true} class:has-hero={centered !== undefined} bind:clientHeight={dockH}>
+  {#if centered !== undefined}
+    <div class="dock-halo" aria-hidden="true"><div class="dock-halo-in"></div></div>
+    <div class="hero-greet" aria-hidden={centered ? undefined : 'true'}><slot name="hero" /></div>
+  {/if}
   <ChatInput
     showAttachments={showAttachments}
     showStop={controller.status === 'running'}
@@ -156,6 +168,7 @@
         : undefined}
     onsend={(t, a) => controller.send(t, a)}
     onstop={() => controller.stop()} />
+  </div>
   <CodeRunModal />
 </div>
 
@@ -174,5 +187,34 @@
      `align-self:center` (max-width 920px reading column) and the empty-state
      uses `flex:1` to fill + center. Dropping this in the chat-primitive refactor
      left messages stuck to the left edge. */
+  .chat-pane { position:relative; overflow-x:clip; }
+  /* Wrapper around the input. In the portada (.hero) it is lifted to the
+     vertical middle with a transform (no layout change, so the transcript never
+     jumps) and slides back down when the first message arrives. */
+  .dock { position:relative; z-index:1; flex-shrink:0; display:flex; flex-direction:column; }
+  .dock.has-hero { transition:transform .65s cubic-bezier(.2,.8,.2,1); }
+  .dock.hero { transform:translateY(calc(-1 * max(0px, (var(--pane-h) - var(--topbar-h, 56px)) / 2 - var(--dock-h) / 2 - 40px))); }
+  .dock-halo { position:absolute; left:50%; top:50%; width:min(900px,120%); height:520px; translate:-50% -50%;
+    pointer-events:none; z-index:-1; opacity:.5; transition:opacity .6s; }
+  .dock.hero .dock-halo { opacity:1; }
+  .dock-halo-in { width:100%; height:100%; border-radius:50%;
+    background:radial-gradient(closest-side, color-mix(in srgb, var(--accent) 18%, transparent), color-mix(in srgb, var(--accent) 6%, transparent) 55%, transparent 100%);
+    animation:dock-breathe 7s ease-in-out infinite; }
+  @keyframes dock-breathe { 0%,100% { opacity:.6; scale:1; } 50% { opacity:.95; scale:1.08; } }
+  /* Greeting sits ON TOP of the input so it can never end up below it. */
+  .hero-greet { position:absolute; left:0; right:0; bottom:100%; padding:0 24px 8px; display:flex; justify-content:center;
+    text-align:center; pointer-events:none; opacity:0; translate:0 -24px; scale:.97;
+    transition:opacity .35s, translate .6s cubic-bezier(.2,.8,.2,1), scale .6s; }
+  .dock.hero .hero-greet { opacity:1; translate:0 0; scale:1; }
+  @media (max-width: 768px) {
+    /* Input always at the bottom; greeting centered in the free space above it. */
+    .dock.hero { transform:none; }
+    .dock-halo { top:auto; bottom:0; translate:-50% 30%; }
+    .hero-greet { height:calc(var(--pane-h) - var(--dock-h) - var(--topbar-h, 56px)); align-items:center; padding-bottom:0; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .dock.has-hero, .dock-halo, .hero-greet { transition:none; }
+    .dock-halo-in { animation:none; }
+  }
   .pane-msgs { flex:1; overflow-y:auto; min-height:0; min-width:0; display:flex; flex-direction:column; }
 </style>

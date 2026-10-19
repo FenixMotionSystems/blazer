@@ -428,6 +428,7 @@
     onapprove={approveTool}
     onreject={rejectTool}
     oncanvasopen={openCanvasFromChatMessage}
+    centered={app.messages.length === 0}
   >
     <div slot="header">
       {#if app.messages.length === 0}
@@ -437,13 +438,14 @@
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="0.6" stroke-dasharray="3 2.5" width="160" height="160"><circle cx="12" cy="12" r="8.5"/></svg>
             </div>
           {/if}
-          <div class="empty-glow" aria-hidden="true"></div>
-          {#if greeting}
-            {#key greeting.text}
-              <h1 class="greeting">{greeting.text}</h1>
-            {/key}
-          {/if}
         </div>
+      {/if}
+    </div>
+    <div slot="hero">
+      {#if greeting}
+        {#key greeting.text}
+          <h1 class="greeting">{greeting.text}</h1>
+        {/key}
       {/if}
     </div>
   </ChatPane>
@@ -1389,18 +1391,6 @@
      horizontal scrollbar to the message list. */
   overflow-x: clip;
 }
-.empty-glow {
-  position: absolute; left: 50%; top: 50%;
-  width: min(900px, 120%); height: 520px;
-  translate: -50% -50%;
-  border-radius: 50%;
-  background: radial-gradient(closest-side,
-    color-mix(in srgb, var(--accent) 18%, transparent),
-    color-mix(in srgb, var(--accent) 6%, transparent) 55%,
-    transparent 100%);
-  animation: portada-breathe 7s ease-in-out infinite;
-  pointer-events: none;
-}
 .greeting {
   position: relative; z-index: 1;
   margin: 0;
@@ -1409,16 +1399,12 @@
   text-wrap: balance;
   animation: portada-rise 0.4s ease both;
 }
-@keyframes portada-breathe {
-  0%, 100% { opacity: 0.6; scale: 1; }
-  50% { opacity: 0.95; scale: 1.08; }
-}
 @keyframes portada-rise {
   from { opacity: 0; transform: translateY(8px); }
   to { opacity: 1; transform: none; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .empty-glow, .greeting { animation: none; }
+  .greeting { animation: none; }
 }
 
 /* Inside bubble: code blocks rendered via @html */
