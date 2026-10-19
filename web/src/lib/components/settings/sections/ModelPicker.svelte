@@ -162,7 +162,7 @@
     letter-spacing: 0.3px;
     font-weight: 600;
   }
-  .mp-catalog { color: var(--accent); background: rgba(155, 135, 255, 0.1); }
+  .mp-catalog { color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent); }
   .mp-live { color: #4ade80; background: rgba(74, 222, 128, 0.1); }
   .mp-manual { color: var(--text-3); }
   .mp-loading { opacity: 0.5; }

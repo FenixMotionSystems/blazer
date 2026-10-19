@@ -92,14 +92,14 @@
         padding: '0 10px 0 8px',
       },
       '.cm-activeLine': {
-        backgroundColor: 'rgba(155,135,255,0.055)',
+        backgroundColor: 'color-mix(in srgb, var(--accent) 5.5%, transparent)',
       },
       '.cm-activeLineGutter': {
-        backgroundColor: 'rgba(155,135,255,0.08)',
+        backgroundColor: 'color-mix(in srgb, var(--accent) 8%, transparent)',
         color: 'var(--text-2, #b7b7c8)',
       },
       '.cm-selectionBackground, &.cm-focused .cm-selectionBackground': {
-        backgroundColor: 'rgba(155, 135, 255, 0.28)',
+        backgroundColor: 'color-mix(in srgb, var(--accent) 28%, transparent)',
       },
       '&.cm-focused': {
         outline: 'none',
@@ -108,8 +108,8 @@
         borderLeftColor: 'var(--accent, #9b87ff)',
       },
       '.cm-matchingBracket, .cm-nonmatchingBracket': {
-        backgroundColor: 'rgba(155,135,255,0.14)',
-        outline: '1px solid rgba(155,135,255,0.28)',
+        backgroundColor: 'color-mix(in srgb, var(--accent) 14%, transparent)',
+        outline: '1px solid color-mix(in srgb, var(--accent) 28%, transparent)',
       },
     });
   }
@@ -123,7 +123,7 @@
       { tag: [t.definition(t.name), t.separator], color: '#f8fafc' },
       { tag: [t.className, t.number, t.changed, t.annotation, t.modifier, t.self, t.namespace], color: '#67e8f9' },
       { tag: [t.typeName, t.angleBracket], color: '#5eead4' },
-      { tag: [t.operator, t.url, t.escape, t.regexp, t.link], color: '#a78bfa' },
+      { tag: [t.operator, t.url, t.escape, t.regexp, t.link], color: 'var(--accent-light)' },
       { tag: [t.meta, t.comment], color: '#7d8394' },
       { tag: t.strong, fontWeight: '700' },
       { tag: t.emphasis, fontStyle: 'italic' },

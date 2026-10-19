@@ -504,7 +504,7 @@
     cursor: pointer;
     transition: border-color 0.15s;
   }
-  .catalog-row:hover { border-color: rgba(155, 135, 255, 0.5); }
+  .catalog-row:hover { border-color: color-mix(in srgb, var(--accent) 50%, transparent); }
   .catalog-name {
     font-size: 12.5px;
     font-weight: 600;
@@ -522,7 +522,7 @@
     font-size: 9.5px;
     padding: 1px 5px;
     border-radius: 4px;
-    background: rgba(155, 135, 255, 0.12);
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
     color: var(--accent);
     font-weight: 600;
     text-transform: uppercase;

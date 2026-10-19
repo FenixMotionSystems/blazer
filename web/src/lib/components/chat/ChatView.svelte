@@ -669,7 +669,7 @@
     font-size: 11px;
     font-weight: 600;
     color: var(--accent);
-    border-color: rgba(155, 135, 255, 0.35);
+    border-color: color-mix(in srgb, var(--accent) 35%, transparent);
     white-space: nowrap;
     border-radius: var(--r-sm);
     flex-shrink: 0;
@@ -685,11 +685,11 @@
 /* Incognito Global State */
 .chat-view.is-incognito {
   background: 
-    radial-gradient(circle at top, rgba(155, 135, 255, 0.08) 0%, transparent 60%),
+    radial-gradient(circle at top, color-mix(in srgb, var(--accent) 8%, transparent) 0%, transparent 60%),
     color-mix(in srgb, var(--surface-2) 20%, #08080a 80%);
 }
 :root.light .chat-view.is-incognito {
-  background: color-mix(in srgb, var(--bg) 95%, rgba(155, 135, 255, 0.5) 5%);
+  background: color-mix(in srgb, var(--bg) 95%, color-mix(in srgb, var(--accent) 50%, transparent) 5%);
 }
 
 /* Keep the soft bottom fade in incognito too — just tint it purple. A solid
@@ -697,7 +697,7 @@
 .chat-view.is-incognito .topbar {
   background: linear-gradient(
     to bottom,
-    color-mix(in srgb, var(--surface) 82%, rgba(155,135,255,0.16)) 0%,
+    color-mix(in srgb, var(--surface) 82%, color-mix(in srgb, var(--accent) 16%, transparent)) 0%,
     color-mix(in srgb, var(--surface) 50%, transparent) 68%,
     transparent 100%
   );
@@ -705,7 +705,7 @@
 :root.light .chat-view.is-incognito .topbar {
   background: linear-gradient(
     to bottom,
-    color-mix(in srgb, var(--bg) 88%, rgba(155,135,255,0.18)) 0%,
+    color-mix(in srgb, var(--bg) 88%, color-mix(in srgb, var(--accent) 18%, transparent)) 0%,
     color-mix(in srgb, var(--bg) 52%, transparent) 68%,
     transparent 100%
   );
@@ -716,14 +716,14 @@
   align-items: center;
   justify-content: center;
   gap: 8px;
-  background: color-mix(in srgb, var(--bg) 20%, rgba(155,135,255,0.12));
+  background: color-mix(in srgb, var(--bg) 20%, color-mix(in srgb, var(--accent) 12%, transparent));
   color: var(--accent);
   padding: 8px 16px;
   font-size: 11.5px;
   font-weight: 600;
   letter-spacing: 0.02em;
-  border-bottom: 1px solid rgba(155,135,255,0.25);
-  box-shadow: inset 0 2px 10px rgba(155,135,255,0.05);
+  border-bottom: 1px solid color-mix(in srgb, var(--accent) 25%, transparent);
+  box-shadow: inset 0 2px 10px color-mix(in srgb, var(--accent) 5%, transparent);
   flex-shrink: 0;
 }
 .incognito-banner svg { width: 13px; height: 13px; }
@@ -780,7 +780,7 @@
 .agent-edit-btn {
   display: flex; align-items: center; gap: 4px;
   background: var(--accent-soft);
-  border: 1px solid rgba(155,135,255,0.22);
+  border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
   color: var(--accent);
   padding: 4px 10px;
   border-radius: var(--r-sm);
@@ -789,8 +789,8 @@
   transition: all 0.15s;
 }
 .agent-edit-btn:hover {
-  background: rgba(155,135,255,0.2);
-  border-color: rgba(155,135,255,0.4);
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
 }
 .agent-edit-btn svg { width: 12px; height: 12px; }
 
@@ -817,7 +817,7 @@
 }
 .icon-btn:hover {
   background: var(--surface-2); color: var(--text);
-  border-color: rgba(155,135,255,0.3);
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
   transform: translateY(-1px);
 }
 .icon-btn svg { width: 14px; height: 14px; }
@@ -828,13 +828,13 @@
 }
 
 .incognito-btn.active {
-  background: rgba(155,135,255,0.15);
-  border-color: rgba(155,135,255,0.4);
+  background: color-mix(in srgb, var(--accent) 15%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
   color: var(--accent);
   animation: glow-pulse 2s infinite;
 }
 .incognito-btn.active svg {
-  filter: drop-shadow(0 0 6px rgba(155,135,255,0.6));
+  filter: drop-shadow(0 0 6px color-mix(in srgb, var(--accent) 60%, transparent));
 }
 
 /* Incognito watermark in empty state */
@@ -898,9 +898,9 @@
 }
 .msg-wrap:hover .msg-ava { transform: scale(1.05); }
 .msg-ava.ai {
-  background: linear-gradient(135deg, rgba(155,135,255,0.28), rgba(167,139,250,0.15));
-  border: 1px solid rgba(155,135,255,0.35); color: var(--accent);
-  box-shadow: 0 2px 8px rgba(155,135,255,0.12);
+  background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 28%, transparent), rgba(167,139,250,0.15));
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent); color: var(--accent);
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--accent) 12%, transparent);
 }
 .msg-ava.hu {
   background: var(--surface-3); border: 1px solid var(--border-2);
@@ -978,7 +978,7 @@
 .chip-yellow { background: rgba(251,191,36,0.08);  border-color: rgba(251,191,36,0.25);  color: var(--yellow); }
 .chip-blue   { background: rgba(96,165,250,0.08);  border-color: rgba(96,165,250,0.25);  color: var(--blue);   }
 .chip-red    { background: rgba(248,113,113,0.08); border-color: rgba(248,113,113,0.25); color: var(--red);    }
-.chip-accent { background: rgba(155,135,255,0.08); border-color: rgba(155,135,255,0.25); color: var(--accent); }
+.chip-accent { background: color-mix(in srgb, var(--accent) 8%, transparent); border-color: color-mix(in srgb, var(--accent) 25%, transparent); color: var(--accent); }
 .chip-dim    { background: rgba(255,255,255,0.04); border-color: rgba(255,255,255,0.1);  color: var(--text-2); }
 
 .att-name-txt {
@@ -1010,7 +1010,7 @@
   align-items: center;
   gap: 12px;
   padding: 12px 13px;
-  border: 1px solid rgba(155, 135, 255, 0.28);
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
   border-radius: 8px;
   background:
     linear-gradient(135deg, rgba(41, 51, 118, 0.92), rgba(72, 51, 132, 0.78)),
@@ -1025,7 +1025,7 @@
 .canvas-artifact-card:hover {
   transform: translateY(-2px);
   border-color: rgba(185, 172, 255, 0.56);
-  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.32), 0 0 22px rgba(155, 135, 255, 0.13);
+  box-shadow: 0 14px 34px rgba(0, 0, 0, 0.32), 0 0 22px color-mix(in srgb, var(--accent) 13%, transparent);
 }
 .canvas-art-icon {
   width: 30px;
@@ -1090,15 +1090,15 @@
   content: '';
   position: absolute;
   inset: 0;
-  background: radial-gradient(circle at top right, rgba(155,135,255,0.08), transparent 70%);
+  background: radial-gradient(circle at top right, color-mix(in srgb, var(--accent) 8%, transparent), transparent 70%);
   opacity: 0;
   transition: opacity 0.3s;
 }
 
 .artifact-card:hover {
-  border-color: rgba(155,135,255,0.4);
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
   transform: translateY(-3px) scale(1.01);
-  box-shadow: 0 8px 24px rgba(0,0,0,0.25), 0 0 20px rgba(155,135,255,0.1);
+  box-shadow: 0 8px 24px rgba(0,0,0,0.25), 0 0 20px color-mix(in srgb, var(--accent) 10%, transparent);
   background: var(--surface-3);
 }
 
@@ -1109,20 +1109,20 @@
 .art-icon {
   width: 40px;
   height: 40px;
-  background: rgba(155,135,255,0.12);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
   border-radius: 10px;
   display: flex;
   align-items: center;
   justify-content: center;
   font-size: 20px;
   flex-shrink: 0;
-  border: 1px solid rgba(155,135,255,0.2);
+  border: 1px solid color-mix(in srgb, var(--accent) 20%, transparent);
   transition: transform 0.3s;
 }
 
 .artifact-card:hover .art-icon {
   transform: scale(1.1) rotate(5deg);
-  background: rgba(155,135,255,0.2);
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
 }
 
 .art-body { flex: 1; min-width: 0; }
@@ -1170,7 +1170,7 @@
   font-weight: 800;
   padding: 1px 4px;
   border-radius: 6px;
-  box-shadow: 0 0 10px rgba(155,135,255,0.5);
+  box-shadow: 0 0 10px color-mix(in srgb, var(--accent) 50%, transparent);
   border: 1px solid var(--surface);
 }
 
@@ -1251,8 +1251,8 @@
   background: var(--surface);
 }
 .tool-row.awaiting {
-  border-color: rgba(155,135,255,0.45);
-  background: rgba(155,135,255,0.04);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  background: color-mix(in srgb, var(--accent) 4%, transparent);
   animation: glow-pulse 2s ease-in-out infinite;
 }
 
@@ -1273,7 +1273,7 @@
   color: var(--red);
 }
 .btn-deny:hover { background: rgba(248,113,113,0.2); transform: translateY(-1px); }
-.tool-name { color: #a78bfa; font-weight: 600; }
+.tool-name { color: var(--accent-light); font-weight: 600; }
 .tool-args { color: var(--text-3); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tool-ok   { color: var(--green); font-size: 11px; margin-left: auto; white-space: nowrap; }
 :global(.md-hr) {
@@ -1284,14 +1284,14 @@
 /* Thinking block */
 .think-block {
   margin-bottom: 5px;
-  border: 1px solid rgba(155,135,255,0.2);
+  border: 1px solid color-mix(in srgb, var(--accent) 20%, transparent);
   border-radius: var(--r-sm);
-  background: rgba(155,135,255,0.03);
+  background: color-mix(in srgb, var(--accent) 3%, transparent);
   transition: all 0.3s;
 }
 .think-block.pulse {
-  border-color: rgba(155,135,255,0.4);
-  box-shadow: 0 0 12px rgba(155,135,255,0.1);
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+  box-shadow: 0 0 12px color-mix(in srgb, var(--accent) 10%, transparent);
 }
 .think-toggle {
   display: flex; align-items: center; gap: 6px;
@@ -1305,7 +1305,7 @@
 .think-lbl { flex-shrink: 0; }
 .think-spinner {
   width: 12px; height: 12px; border-radius: 50%;
-  border: 2px solid rgba(155,135,255,0.2);
+  border: 2px solid color-mix(in srgb, var(--accent) 20%, transparent);
   border-top-color: var(--accent);
   animation: spin 0.8s linear infinite;
   margin-left: 4px;
@@ -1319,7 +1319,7 @@
 .think-content {
   padding: 8px 12px 10px;
   font-size: 12px; color: var(--text-3); line-height: 1.55;
-  border-top: 1px solid rgba(155,135,255,0.12);
+  border-top: 1px solid color-mix(in srgb, var(--accent) 12%, transparent);
   font-style: italic;
   overflow: hidden;
 }
@@ -1337,8 +1337,8 @@
   border-color: var(--border-2);
 }
 .msg-wrap.user .bubble {
-  background: linear-gradient(135deg, rgba(155,135,255,0.14), rgba(155,135,255,0.08));
-  border-color: rgba(155,135,255,0.28);
+  background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 14%, transparent), color-mix(in srgb, var(--accent) 8%, transparent));
+  border-color: color-mix(in srgb, var(--accent) 28%, transparent);
 }
 
 /* Empty state */
@@ -1350,17 +1350,17 @@
 .empty-glow {
   position: absolute;
   width: 200px; height: 200px;
-  background: radial-gradient(circle, rgba(155,135,255,0.12) 0%, transparent 70%);
+  background: radial-gradient(circle, color-mix(in srgb, var(--accent) 12%, transparent) 0%, transparent 70%);
   border-radius: 50%;
   animation: breathe 4s ease-in-out infinite;
   pointer-events: none;
 }
 .empty-logo {
   width: 56px; height: 56px; border-radius: 16px;
-  background: linear-gradient(135deg, var(--accent), #c4b5fd, #818cf8);
+  background: linear-gradient(135deg, var(--accent), var(--accent-light), var(--accent));
   display: flex; align-items: center; justify-content: center;
   font-size: 24px;
-  box-shadow: 0 6px 32px rgba(155,135,255,0.3);
+  box-shadow: 0 6px 32px color-mix(in srgb, var(--accent) 30%, transparent);
   margin-bottom: 6px;
   animation: breathe 3s ease-in-out infinite;
   position: relative;
@@ -1393,11 +1393,11 @@
   transition: all 0.2s ease;
 }
 .suggestion-chip:hover {
-  border-color: rgba(155,135,255,0.4);
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
   color: var(--accent);
   background: var(--accent-soft);
   transform: translateY(-2px);
-  box-shadow: 0 4px 12px rgba(155,135,255,0.1);
+  box-shadow: 0 4px 12px color-mix(in srgb, var(--accent) 10%, transparent);
 }
 
 /* Inside bubble: code blocks rendered via @html */
@@ -1435,14 +1435,14 @@
   transition: color .12s ease, border-color .12s ease, background .12s ease;
 }
 .msg-wrap :global(.code-copy:hover) {
-  color: var(--text); border-color: var(--accent); background: rgba(155,135,255,0.08);
+  color: var(--text); border-color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, transparent);
 }
 .msg-wrap :global(.code-copy.copied) {
   color: var(--accent); border-color: var(--accent);
 }
 .msg-wrap :global(.code-copy svg) { flex-shrink: 0; }
 .msg-wrap :global(code) {
-  background: rgba(155,135,255,0.1); color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, transparent); color: var(--accent);
   padding: 2px 5px; border-radius: 4px; font-family: var(--font-mono); font-size: 0.88em;
 }
 .msg-wrap :global(pre code) {
@@ -1455,7 +1455,7 @@
   margin-bottom: 3px; line-height: 1.55;
 }
 .msg-wrap :global(blockquote) {
-  border-left: 3px solid rgba(155,135,255,0.4);
+  border-left: 3px solid color-mix(in srgb, var(--accent) 40%, transparent);
   padding-left: 12px; margin: 6px 0;
   color: var(--text-3); font-style: italic;
 }

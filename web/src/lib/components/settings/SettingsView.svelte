@@ -794,10 +794,10 @@
   text-align: left; cursor: pointer; transition: all 0.18s;
   font-family: inherit;
 }
-.s-panel :global(.mode-card:hover) { border-color: rgba(155,135,255,0.35); transform: translateY(-1px); }
+.s-panel :global(.mode-card:hover) { border-color: color-mix(in srgb, var(--accent) 35%, transparent); transform: translateY(-1px); }
 .s-panel :global(.mode-card.active) {
   border-color: var(--accent); background: var(--accent-soft);
-  box-shadow: 0 0 0 2px rgba(155,135,255,0.06);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 6%, transparent);
 }
 .s-panel :global(.mc-label) { font-size: 12.5px; font-weight: 500; color: var(--text); margin-bottom: 2px; }
 .s-panel :global(.mc-desc)  { font-size: 11px; color: var(--text-3); }
@@ -824,8 +824,8 @@
 }
 :root.light .s-panel :global(.finput) { color-scheme: light; }
 .s-panel :global(.finput:focus) {
-  border-color: rgba(155,135,255,0.5);
-  box-shadow: 0 0 0 2px rgba(155,135,255,0.06);
+  border-color: color-mix(in srgb, var(--accent) 50%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 6%, transparent);
 }
 .s-panel :global(.finput::placeholder) { color: var(--text-3); }
 .s-panel :global(.select-wrap) {

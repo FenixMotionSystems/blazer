@@ -575,13 +575,13 @@
   box-shadow: 0 2px 12px rgba(0,0,0,0.08);
 }
 .input-card:focus-within {
-  border-color: rgba(155,135,255,0.45);
-  box-shadow: 0 0 0 3px rgba(155,135,255,0.08), 0 4px 20px rgba(0,0,0,0.12);
+  border-color: color-mix(in srgb, var(--accent) 45%, transparent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 8%, transparent), 0 4px 20px rgba(0,0,0,0.12);
 }
 .input-card.drag-over {
   border-color: var(--accent);
   border-style: dashed;
-  box-shadow: 0 0 0 3px rgba(155,135,255,0.18);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 18%, transparent);
 }
 .drop-overlay {
   position: absolute;
@@ -602,9 +602,9 @@
 }
 .drop-overlay svg { width: 26px; height: 26px; opacity: 0.85; }
 .input-card.incognito {
-  border-color: rgba(155,135,255,0.4);
-  background: rgba(155,135,255,0.03);
-  box-shadow: 0 0 20px rgba(155,135,255,0.06);
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+  background: color-mix(in srgb, var(--accent) 3%, transparent);
+  box-shadow: 0 0 20px color-mix(in srgb, var(--accent) 6%, transparent);
 }
 
 
@@ -623,15 +623,15 @@
 .canvas-btn svg { width: 12px; height: 12px; }
 .canvas-btn:hover { background: var(--surface-2); color: var(--text-2); }
 .canvas-btn.active {
-  background: rgba(155,135,255,0.12);
-  border-color: rgba(155,135,255,0.3);
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
   color: var(--accent);
 }
 .sep { width: 1px; height: 13px; background: var(--border); margin: 0 2px; }
 /* Deep Research toggle — same family as .canvas-btn, accent when on. */
 .research-btn.active {
-  background: rgba(155,135,255,0.14);
-  border-color: rgba(155,135,255,0.35);
+  background: color-mix(in srgb, var(--accent) 14%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 35%, transparent);
   color: var(--accent);
 }
 .desktop-tool { display: inline-flex; }
@@ -679,7 +679,7 @@
 }
 .mobile-tool-item svg { width: 15px; height: 15px; opacity: 0.85; flex-shrink: 0; }
 .mobile-tool-item:hover { background: rgba(255, 255, 255, 0.04); color: var(--text); }
-.mobile-tool-item.active { color: var(--accent); background: rgba(155,135,255,0.12); }
+.mobile-tool-item.active { color: var(--accent); background: color-mix(in srgb, var(--accent) 12%, transparent); }
 .tool-btn {
   display: flex; align-items: center; gap: 4px;
   padding: 4px 8px; border-radius: 5px;
@@ -689,7 +689,7 @@
 }
 .tool-btn svg { width: 12px; height: 12px; }
 .tool-btn:hover { background: var(--surface-2); color: var(--text-2); }
-.tool-btn.active { color: var(--accent); background: rgba(155,135,255,0.15); }
+.tool-btn.active { color: var(--accent); background: color-mix(in srgb, var(--accent) 15%, transparent); }
 
 /* One row that scrolls sideways instead of wrapping. Wrapped rows had no height
    cap, so N attachments meant N rows and the column grew until the textarea and
@@ -778,7 +778,7 @@
 .chip-yellow { background: rgba(251,191,36,0.08);  border-color: rgba(251,191,36,0.25);  color: var(--yellow); }
 .chip-blue   { background: rgba(96,165,250,0.08);  border-color: rgba(96,165,250,0.25);  color: var(--blue);   }
 .chip-red    { background: rgba(248,113,113,0.08); border-color: rgba(248,113,113,0.25); color: var(--red);    }
-.chip-accent { background: rgba(155,135,255,0.08); border-color: rgba(155,135,255,0.25); color: var(--accent); }
+.chip-accent { background: color-mix(in srgb, var(--accent) 8%, transparent); border-color: color-mix(in srgb, var(--accent) 25%, transparent); color: var(--accent); }
 .chip-dim    { background: rgba(255,255,255,0.04); border-color: rgba(255,255,255,0.1);  color: var(--text-2); }
 
 .input-row {
@@ -796,18 +796,18 @@ textarea::placeholder { color: var(--text-3); }
 
 .send-btn {
   width: 30px; height: 30px;
-  background: linear-gradient(135deg, var(--accent), #818cf8);
+  background: linear-gradient(135deg, var(--accent), var(--accent-light));
   border: none;
   border-radius: 8px; cursor: pointer;
   display: flex; align-items: center; justify-content: center;
   flex-shrink: 0;
   transition: all 0.2s ease;
-  box-shadow: 0 2px 8px rgba(155,135,255,0.25);
+  box-shadow: 0 2px 8px color-mix(in srgb, var(--accent) 25%, transparent);
 }
 .send-btn:disabled { opacity: .3; cursor: default; box-shadow: none; }
 .send-btn:not(:disabled):hover {
   transform: translateY(-1px) scale(1.05);
-  box-shadow: 0 4px 16px rgba(155,135,255,0.35);
+  box-shadow: 0 4px 16px color-mix(in srgb, var(--accent) 35%, transparent);
 }
 .send-btn.stop {
   background: var(--surface-2); border: 1px solid var(--border-2);

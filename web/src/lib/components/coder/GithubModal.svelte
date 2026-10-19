@@ -240,7 +240,7 @@
   }
 
   .gh-code-box:hover {
-    border-color: rgba(155, 135, 255, 0.25);
+    border-color: color-mix(in srgb, var(--accent) 25%, transparent);
   }
 
   .gh-code-text {
@@ -290,14 +290,14 @@
     justify-content: center;
     gap: 8px;
     cursor: pointer;
-    box-shadow: 0 4px 14px rgba(155,135,255,0.25);
+    box-shadow: 0 4px 14px color-mix(in srgb, var(--accent) 25%, transparent);
     transition: all 0.2s ease;
   }
 
   .gh-open-btn:hover {
     opacity: 0.9;
     transform: translateY(-1.5px);
-    box-shadow: 0 6px 20px rgba(155,135,255,0.35);
+    box-shadow: 0 6px 20px color-mix(in srgb, var(--accent) 35%, transparent);
   }
 
   .gh-open-btn:active {

@@ -900,7 +900,7 @@
     font-family: inherit; transition: all 0.15s;
   }
   .tool-toggle.enabled {
-    background: var(--accent-soft); border-color: rgba(155,135,255,0.3);
+    background: var(--accent-soft); border-color: color-mix(in srgb, var(--accent) 30%, transparent);
     color: var(--accent);
   }
   .tool-toggle:hover { border-color: var(--accent); }
@@ -976,7 +976,7 @@
     background: var(--surface-2); border-bottom-left-radius: 4px;
   }
   .msg-content :global(code) {
-    background: rgba(155, 135, 255, 0.1); color: var(--accent);
+    background: color-mix(in srgb, var(--accent) 10%, transparent); color: var(--accent);
     padding: 2px 5px; border-radius: 4px; font-family: var(--font-mono); font-size: 0.88em;
   }
   .msg-content :global(pre) {
@@ -1004,13 +1004,13 @@
     text-transform: none; letter-spacing: 0; line-height: 1.4;
   }
   .msg-content :global(.code-copy:hover) {
-    color: var(--text); border-color: var(--accent); background: rgba(155, 135, 255, 0.08);
+    color: var(--text); border-color: var(--accent); background: color-mix(in srgb, var(--accent) 8%, transparent);
   }
   .msg-content :global(.code-copy svg) { flex-shrink: 0; }
   .msg-content :global(ul), .msg-content :global(ol) { padding-left: 24px; margin: 4px 0; }
   .msg-content :global(li) { margin-bottom: 3px; line-height: 1.55; }
   .msg-content :global(blockquote) {
-    border-left: 3px solid rgba(155, 135, 255, 0.4);
+    border-left: 3px solid color-mix(in srgb, var(--accent) 40%, transparent);
     padding-left: 12px; margin: 6px 0; color: var(--text-3); font-style: italic;
   }
   .msg-content :global(h1), .msg-content :global(h2), .msg-content :global(h3) {
@@ -1083,7 +1083,7 @@
     font-family: inherit;
   }
   .tab-btn.active {
-    background: rgba(155, 135, 255, 0.12);
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
     color: var(--accent);
   }
 
@@ -1113,8 +1113,8 @@
     margin-bottom: 8px;
     padding: 8px 12px;
     border-radius: 8px;
-    background: rgba(155, 135, 255, 0.04);
-    border-left: 2px solid rgba(155, 135, 255, 0.4);
+    background: color-mix(in srgb, var(--accent) 4%, transparent);
+    border-left: 2px solid color-mix(in srgb, var(--accent) 40%, transparent);
     max-width: 85%;
     align-self: flex-start;
   }
@@ -1193,7 +1193,7 @@
       font-family: inherit;
     }
     .left-tab-btn.active {
-      background: rgba(155, 135, 255, 0.12);
+      background: color-mix(in srgb, var(--accent) 12%, transparent);
       color: var(--accent);
     }
 

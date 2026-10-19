@@ -197,7 +197,7 @@
     box-shadow:
       0 26px 80px rgba(0, 0, 0, 0.46),
       0 0 0 1px rgba(255, 255, 255, 0.025) inset,
-      -22px 0 52px rgba(155, 135, 255, 0.07);
+      -22px 0 52px color-mix(in srgb, var(--accent) 7%, transparent);
     /* overflow: visible so the canvas selector dropdown can escape the panel boundary */
     overflow: visible;
     backdrop-filter: blur(14px);

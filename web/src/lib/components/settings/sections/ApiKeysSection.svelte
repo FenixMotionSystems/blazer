@@ -241,9 +241,9 @@
     vertical-align: middle;
   }
   .role-admin {
-    background: rgba(155, 135, 255, 0.15);
+    background: color-mix(in srgb, var(--accent) 15%, transparent);
     color: var(--accent);
-    border: 1px solid rgba(155, 135, 255, 0.3);
+    border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
   }
   .role-user {
     background: var(--surface-2);

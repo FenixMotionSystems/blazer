@@ -628,7 +628,7 @@ import MarqueeText from './ui/MarqueeText.svelte';
   transition: background 0.15s;
 }
 .resize-handle:hover {
-  background: rgba(155,135,255,0.2);
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
 }
 
 /* Brand */
@@ -644,7 +644,7 @@ import MarqueeText from './ui/MarqueeText.svelte';
 }
 .brand-icon:hover {
   transform: scale(1.08);
-  box-shadow: 0 4px 16px rgba(155,135,255,0.5);
+  box-shadow: 0 4px 16px color-mix(in srgb, var(--accent) 50%, transparent);
 }
 .brand-name { font-size: 13.5px; font-weight: 700; letter-spacing: -0.01em; }
 .brand-name em { color: var(--accent); font-style: normal; }
@@ -688,8 +688,8 @@ import MarqueeText from './ui/MarqueeText.svelte';
   transition: border-color 0.2s, box-shadow 0.2s;
 }
 .search-bar:focus-within {
-  border-color: rgba(155,135,255,0.4);
-  box-shadow: 0 0 0 2px rgba(155,135,255,0.06);
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 6%, transparent);
 }
 .search-bar svg { width: 12px; height: 12px; color: var(--text-3); flex-shrink: 0; }
 .search-bar input {
@@ -702,15 +702,15 @@ import MarqueeText from './ui/MarqueeText.svelte';
 .new-btn {
   width: 100%; padding: 7px 11px;
   background: var(--accent-soft);
-  border: 1px solid rgba(155,135,255,0.22);
+  border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
   color: var(--accent); border-radius: var(--r-sm);
   cursor: pointer; font-size: 12.5px; font-weight: 500;
   display: flex; align-items: center; gap: 6px;
   transition: all 0.18s ease; font-family: inherit;
 }
 .new-btn:hover {
-  background: rgba(155,135,255,0.2);
-  border-color: rgba(155,135,255,0.4);
+  background: color-mix(in srgb, var(--accent) 20%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
   transform: translateY(-1px);
 }
 .new-btn svg { width: 12px; height: 12px; }
@@ -880,7 +880,7 @@ import MarqueeText from './ui/MarqueeText.svelte';
   width: 5px; height: 5px; border-radius: 50%; flex-shrink: 0;
 }
 .dot-dim    { background: var(--text-3); }
-.dot-accent { background: var(--accent); box-shadow: 0 0 6px rgba(155,135,255,0.5); animation: pulse 1.8s infinite; }
+.dot-accent { background: var(--accent); box-shadow: 0 0 6px color-mix(in srgb, var(--accent) 50%, transparent); animation: pulse 1.8s infinite; }
 .dot-green  { background: var(--green); }
 .dot-red    { background: var(--red); }
 .sess-title {
@@ -961,8 +961,8 @@ import MarqueeText from './ui/MarqueeText.svelte';
 }
 .user-ava {
   width: 26px; height: 26px; border-radius: 50%;
-  background: linear-gradient(135deg, var(--accent-soft), rgba(155,135,255,0.18));
-  border: 1px solid rgba(155,135,255,0.3);
+  background: linear-gradient(135deg, var(--accent-soft), color-mix(in srgb, var(--accent) 18%, transparent));
+  border: 1px solid color-mix(in srgb, var(--accent) 30%, transparent);
   display: flex; align-items: center; justify-content: center;
   font-size: 11px; font-weight: 700; color: var(--accent); flex-shrink: 0;
   transition: transform 0.15s;

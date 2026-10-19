@@ -152,8 +152,8 @@
     transition: border-color 0.2s, box-shadow 0.2s;
   }
   .finput:focus {
-    border-color: rgba(155, 135, 255, 0.5);
-    box-shadow: 0 0 0 2px rgba(155, 135, 255, 0.06);
+    border-color: color-mix(in srgb, var(--accent) 50%, transparent);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 6%, transparent);
   }
   .finput:disabled { opacity: 0.6; }
   .pw-wrap { position: relative; display: flex; }

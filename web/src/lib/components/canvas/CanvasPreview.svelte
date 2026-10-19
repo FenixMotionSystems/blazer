@@ -117,9 +117,9 @@
       thText: '#c8c8d8',
       zebra: '#17171c',
       link: '#8ab4ff',
-      quoteRule: '#9b87ff',
+      quoteRule: 'var(--accent)',
       cite: '#a99bff',
-      citeBg: 'rgba(155,135,255,0.16)',
+      citeBg: 'color-mix(in srgb, var(--accent) 16%, transparent)',
       chip: '#8a8a9e',
     },
     light: {
@@ -142,17 +142,28 @@
       thText: '#44403c',
       zebra: '#fafaf9',
       link: '#2563eb',
-      quoteRule: '#a78bfa',
+      quoteRule: 'var(--accent)',
       cite: '#5b46d6',
-      citeBg: 'rgba(112,89,240,0.12)',
+      citeBg: 'color-mix(in srgb, var(--accent) 12%, transparent)',
       chip: '#78716c',
     },
   };
+
+  // The frame is its own document: the page's CSS variables do not reach it,
+  // so the accent the person chose is read here and declared inside it.
+  function frameAccentRule(): string {
+    const accent =
+      typeof document === 'undefined'
+        ? ''
+        : getComputedStyle(document.documentElement).getPropertyValue('--accent').trim();
+    return `:root{--accent:${accent || '#9b87ff'}}`;
+  }
 
   function buildMarkdownHtml(md: string, theme: PreviewTheme = 'dark'): string {
     const body = renderMarkdown(md);
     const c = PREVIEW_PALETTES[theme];
     return `<!DOCTYPE html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><style>
+${frameAccentRule()}
 body{margin:0;background:${c.mat};color:${c.text};font-family:Inter,ui-sans-serif,system-ui,sans-serif}
 .page{box-sizing:border-box;width:min(820px,calc(100vw - 32px));min-height:calc(100vh - 32px);margin:16px auto;padding:48px 56px;background:${c.page};border:1px solid ${c.pageBorder};box-shadow:${c.shadow};line-height:1.68}
 h1,h2,h3{color:${c.heading};margin:1.3em 0 .45em;line-height:1.15}
@@ -360,7 +371,7 @@ li.report-source .src-url:hover{color:${c.link};text-decoration:underline}
     transform-origin: 2px -20px;
   }
 
-  .work-orbit span:nth-child(2) { animation-delay: -0.6s; background: #a78bfa; }
+  .work-orbit span:nth-child(2) { animation-delay: -0.6s; background: var(--accent-light); }
   .work-orbit span:nth-child(3) { animation-delay: -1.2s; background: #34d399; }
 
   @keyframes orbit {

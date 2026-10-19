@@ -304,7 +304,7 @@ input[type='number'] { min-width: 90px; }
 .save-msg { font-size: 12px; color: var(--green); }
 .save-msg.error { color: var(--red); }
 .preset-btn.primary {
-  background: rgba(155,135,255,0.16); border-color: rgba(155,135,255,0.45); color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, transparent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); color: var(--accent);
 }
 
   .save-row { flex-wrap: wrap; }

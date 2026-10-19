@@ -555,17 +555,17 @@
 }
 
 .model-pill:hover {
-  border-color: rgba(155,135,255,0.3);
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
   background: var(--surface-2);
 }
 
 .model-pill.coder-tone {
-  background: rgba(155,135,255,0.05);
-  border-color: rgba(155,135,255,0.2);
+  background: color-mix(in srgb, var(--accent) 5%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 20%, transparent);
 }
 .model-pill.coder-tone:hover {
-  background: rgba(155,135,255,0.1);
-  border-color: rgba(155,135,255,0.35);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 35%, transparent);
 }
 
 .status-dot {
@@ -741,7 +741,7 @@
 
 .meta-chip.is-clickable:hover {
   background: rgba(255, 255, 255, 0.05);
-  border-color: rgba(155, 135, 255, 0.3);
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
 }
 
 .meta-v-wrap {
@@ -798,8 +798,8 @@
 }
 
 .provider-option.is-active {
-  background: rgba(155, 135, 255, 0.1);
-  border-color: rgba(155, 135, 255, 0.2);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 20%, transparent);
 }
 
 .provider-option-label {
@@ -891,7 +891,7 @@
 .effort-select.is-open {
   outline: none;
   border-color: color-mix(in srgb, var(--accent) 54%, var(--border) 46%);
-  box-shadow: 0 0 0 3px rgba(155, 135, 255, 0.11);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 11%, transparent);
 }
 
 .effort-select:disabled {
@@ -951,8 +951,8 @@
 }
 
 .effort-option.is-active {
-  background: rgba(155,135,255,0.1);
-  border-color: rgba(155,135,255,0.22);
+  background: color-mix(in srgb, var(--accent) 10%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 22%, transparent);
   color: color-mix(in srgb, var(--accent) 74%, white 26%);
 }
 
@@ -982,13 +982,13 @@
 .manual-input:focus {
   outline: none;
   border-color: color-mix(in srgb, var(--accent) 54%, var(--border) 46%);
-  box-shadow: 0 0 0 3px rgba(155, 135, 255, 0.11);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 11%, transparent);
 }
 
 .refresh-btn,
 .apply-btn {
   border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--border) 68%);
-  background: linear-gradient(180deg, rgba(155,135,255,0.14), rgba(155,135,255,0.06));
+  background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 14%, transparent), color-mix(in srgb, var(--accent) 6%, transparent));
   color: var(--text);
   border-radius: 14px;
   padding: 0 14px;
@@ -1038,8 +1038,8 @@
 }
 
 .model-option.is-active {
-  background: linear-gradient(180deg, rgba(155,135,255,0.18), rgba(155,135,255,0.08));
-  border-color: rgba(155,135,255,0.32);
+  background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 18%, transparent), color-mix(in srgb, var(--accent) 8%, transparent));
+  border-color: color-mix(in srgb, var(--accent) 32%, transparent);
 }
 
 .model-option.is-selected {
@@ -1058,7 +1058,7 @@
   flex-shrink: 0;
   padding: 4px 8px;
   border-radius: 999px;
-  background: rgba(155,135,255,0.16);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
   color: color-mix(in srgb, var(--accent) 72%, white 28%);
   font-size: 11px;
   font-weight: 700;

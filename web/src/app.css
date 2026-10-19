@@ -10,8 +10,9 @@
   --text-2:       #9898ac;
   --text-3:       #55556a;
   --accent:       #9b87ff;   /* lighter / brighter purple */
-  --accent-soft:  rgba(155, 135, 255, 0.10);
-  --accent-glow:  rgba(155, 135, 255, 0.06);
+  --accent-soft:  color-mix(in srgb, var(--accent) 10%, transparent);
+  --accent-glow:  color-mix(in srgb, var(--accent) 6%, transparent);
+  --accent-light: color-mix(in srgb, var(--accent) 70%, white);
   --green:        #4ade80;
   --green-soft:   rgba(74, 222, 128, 0.10);
   --yellow:       #fbbf24;
@@ -39,8 +40,9 @@
   --text-2:       #4c4c70;
   --text-3:       #8888a8;
   --accent:       #7059f0;   /* slightly darker for contrast on light bg */
-  --accent-soft:  rgba(112, 89, 240, 0.08);
-  --accent-glow:  rgba(112, 89, 240, 0.04);
+  --accent-soft:  color-mix(in srgb, var(--accent) 8%, transparent);
+  --accent-glow:  color-mix(in srgb, var(--accent) 4%, transparent);
+  --accent-light: color-mix(in srgb, var(--accent) 80%, white);
   --green:        #16a34a;
   --green-soft:   rgba(22, 163, 74, 0.08);
   --yellow:       #d97706;
@@ -98,8 +100,8 @@ html, body {
 
 /* Breathing glow — used for logo, active indicators */
 @keyframes breathe {
-  0%, 100% { opacity: 1; filter: drop-shadow(0 0 8px rgba(155,135,255,0.4)); }
-  50%      { opacity: 0.85; filter: drop-shadow(0 0 16px rgba(155,135,255,0.6)); }
+  0%, 100% { opacity: 1; filter: drop-shadow(0 0 8px color-mix(in srgb, var(--accent) 40%, transparent)); }
+  50%      { opacity: 0.85; filter: drop-shadow(0 0 16px color-mix(in srgb, var(--accent) 60%, transparent)); }
 }
 
 /* Pulse — generic dot/indicator pulse */
@@ -139,12 +141,12 @@ html, body {
 
 /* Glow pulse — for focus states */
 @keyframes glow-pulse {
-  0%, 100% { box-shadow: 0 0 0 2px rgba(155,135,255,0.15), 0 0 12px rgba(155,135,255,0.08); }
-  50%      { box-shadow: 0 0 0 3px rgba(155,135,255,0.25), 0 0 20px rgba(155,135,255,0.12); }
+  0%, 100% { box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 15%, transparent), 0 0 12px color-mix(in srgb, var(--accent) 8%, transparent); }
+  50%      { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 25%, transparent), 0 0 20px color-mix(in srgb, var(--accent) 12%, transparent); }
 }
 
 /* Selection style */
 ::selection {
-  background: rgba(155, 135, 255, 0.25);
+  background: color-mix(in srgb, var(--accent) 25%, transparent);
   color: var(--text);
 }

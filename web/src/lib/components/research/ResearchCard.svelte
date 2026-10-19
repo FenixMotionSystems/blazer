@@ -137,8 +137,8 @@
 
 <style>
 .research-card {
-  border: 1px solid rgba(155,135,255,0.35);
-  background: linear-gradient(135deg, rgba(155,135,255,0.07), rgba(155,135,255,0.02));
+  border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent);
+  background: linear-gradient(135deg, color-mix(in srgb, var(--accent) 7%, transparent), color-mix(in srgb, var(--accent) 2%, transparent));
   border-radius: 12px;
   padding: 12px 14px;
   margin: 8px 0;
@@ -153,7 +153,7 @@
 .rc-badge {
   font-size: 11px; font-weight: 600;
   padding: 3px 9px; border-radius: 999px;
-  background: rgba(155,135,255,0.14); color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent);
   letter-spacing: 0.02em;
 }
 .rc-badge.running { background: rgba(96,165,250,0.14); color: var(--blue, #60a5fa); }
@@ -169,7 +169,7 @@
   color: var(--text-2); font-family: inherit; transition: all 0.15s;
 }
 .rc-btn:hover { border-color: var(--accent); color: var(--text); }
-.rc-btn.primary { background: rgba(155,135,255,0.16); border-color: rgba(155,135,255,0.45); color: var(--accent); }
+.rc-btn.primary { background: color-mix(in srgb, var(--accent) 16%, transparent); border-color: color-mix(in srgb, var(--accent) 45%, transparent); color: var(--accent); }
 .rc-btn.danger { background: rgba(248,113,113,0.08); border-color: rgba(248,113,113,0.3); color: var(--red, #f87171); }
 .rc-btn.inline { padding: 3px 9px; font-size: 11px; margin-left: auto; }
 .rc-hint { margin-top: 8px; font-size: 11px; color: var(--text-3); font-style: italic; }
@@ -182,7 +182,7 @@
   border-radius: 8px; padding: 6px 8px; margin: 0;
   font-family: inherit; transition: background 0.15s, border-color 0.15s;
 }
-.rc-phases:hover { background: rgba(155,135,255,0.07); border-color: rgba(155,135,255,0.22); }
+.rc-phases:hover { background: color-mix(in srgb, var(--accent) 7%, transparent); border-color: color-mix(in srgb, var(--accent) 22%, transparent); }
 
 .rc-steps {
   list-style: none; margin: 0 0 10px; padding: 0;
@@ -213,7 +213,7 @@
 .rc-phase-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .rc-spinner {
   width: 10px; height: 10px; border-radius: 50%; flex-shrink: 0;
-  border: 2px solid rgba(155,135,255,0.25); border-top-color: var(--accent);
+  border: 2px solid color-mix(in srgb, var(--accent) 25%, transparent); border-top-color: var(--accent);
   animation: rc-spin 0.7s linear infinite;
 }
 @keyframes rc-spin { to { transform: rotate(360deg); } }

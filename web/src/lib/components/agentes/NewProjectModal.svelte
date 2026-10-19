@@ -203,7 +203,7 @@
   .input-label input:focus {
     outline: none;
     border-color: var(--accent);
-    box-shadow: 0 0 0 2px rgba(155, 135, 255, 0.08);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 8%, transparent);
   }
 
   .custom-select {
@@ -238,7 +238,7 @@
   .custom-select-trigger.open {
     outline: none;
     border-color: var(--accent);
-    box-shadow: 0 0 0 2px rgba(155, 135, 255, 0.08);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 8%, transparent);
   }
 
   .custom-select-trigger .chevron {

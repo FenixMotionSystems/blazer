@@ -225,7 +225,7 @@
     cursor: pointer; font-family: inherit; text-align: left;
   }
   .ch-opt:hover { background: var(--surface-2); }
-  .ch-opt.active { background: rgba(155,135,255,0.12); color: var(--accent); }
+  .ch-opt.active { background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--accent); }
   .ch-opt-type { font-size: 10px; color: var(--text-3); text-transform: uppercase; width: 40px; flex-shrink: 0; }
   .ch-opt-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 

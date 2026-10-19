@@ -123,7 +123,7 @@
 }
 .icon-btn:hover {
   background: var(--surface-2); color: var(--text);
-  border-color: rgba(155,135,255,0.3);
+  border-color: color-mix(in srgb, var(--accent) 30%, transparent);
   transform: translateY(-1px);
 }
 .icon-btn svg { width: 14px; height: 14px; }
@@ -156,7 +156,7 @@
 /* Dot grid — radial-gradient trick, pure CSS, zero JS */
 .dot-grid {
   position: absolute; inset: 0;
-  background-image: radial-gradient(circle, rgba(155,135,255,0.18) 1.5px, transparent 1.5px);
+  background-image: radial-gradient(circle, color-mix(in srgb, var(--accent) 18%, transparent) 1.5px, transparent 1.5px);
   background-size: 20px 20px;
   pointer-events: none; z-index: 0;
 }
@@ -167,9 +167,9 @@
   background: linear-gradient(
     to right,
     transparent 0%,
-    rgba(155,135,255,0.5) 20%,
+    color-mix(in srgb, var(--accent) 50%, transparent) 20%,
     rgba(196,181,253,0.85) 50%,
-    rgba(155,135,255,0.5) 80%,
+    color-mix(in srgb, var(--accent) 50%, transparent) 80%,
     transparent 100%
   );
   pointer-events: none; z-index: 1;
@@ -179,7 +179,7 @@
 .coder-view::before {
   content: ''; position: absolute; inset: 0;
   background:
-    radial-gradient(ellipse 420px 260px at 50% 110%, rgba(155,135,255,0.05) 0%, transparent 70%);
+    radial-gradient(ellipse 420px 260px at 50% 110%, color-mix(in srgb, var(--accent) 5%, transparent) 0%, transparent 70%);
   pointer-events: none; z-index: 0;
 }
 

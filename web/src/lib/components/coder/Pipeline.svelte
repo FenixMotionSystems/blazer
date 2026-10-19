@@ -113,7 +113,7 @@
 .badge {
   font-size: 10.5px; font-weight: 600; padding: 2px 8px; border-radius: 20px;
 }
-.badge-run  { background: var(--accent-soft); color: var(--accent); border: 1px solid rgba(155,135,255,0.35); animation: pulse 1.8s infinite; }
+.badge-run  { background: var(--accent-soft); color: var(--accent); border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent); animation: pulse 1.8s infinite; }
 .badge-done { background: var(--green-soft);  color: var(--green);  border: 1px solid rgba(74,222,128,0.3); }
 .badge-err  { background: var(--red-soft, rgba(248,113,113,0.12)); color: var(--red); border: 1px solid rgba(248,113,113,0.3); }
 .badge-stop { background: var(--surface-3); color: var(--text-2); border: 1px solid var(--border); }
@@ -146,7 +146,7 @@
 .br-tag {
   display: inline-flex; align-items: center; gap: 3px;
   background: var(--accent-soft); color: var(--accent);
-  border: 1px solid rgba(155,135,255,0.22);
+  border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
   padding: 1px 7px; border-radius: 4px;
   font-family: var(--font-mono); font-size: 11px;
 }
@@ -159,7 +159,7 @@
 }
 .phase-dot {
   width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; margin-top: 4px;
-  background: var(--accent); box-shadow: 0 0 10px rgba(155,135,255,0.5);
+  background: var(--accent); box-shadow: 0 0 10px color-mix(in srgb, var(--accent) 50%, transparent);
   animation: pulse 1.8s infinite;
 }
 .phase-sub { color: var(--text-3); }
