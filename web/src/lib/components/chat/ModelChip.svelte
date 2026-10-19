@@ -13,12 +13,15 @@
   const copy = $derived(copyFor(app.locale));
   const isServerMode = $derived(isServerConnectionMode(conn.config));
 
-  let open = $state(false);
+  /** Which menu is open: the model list or the reasoning levels. Two buttons,
+   *  two plain dropdowns — not one card mixing both. */
+  let open = $state<'model' | 'effort' | null>(null);
   let busy = $state(false);
   let errorNote = $state('');
   let validEfforts = $state<string[] | null>(null);
   let root: HTMLDivElement | undefined = $state();
   let chipBtn: HTMLButtonElement | undefined = $state();
+  let effortBtn: HTMLButtonElement | undefined = $state();
 
   const activeProvider = $derived(
     isServerMode ? (conn.backend?.providers.find((p) => p.id === conn.backend?.activeProviderId) ?? null) : null,
@@ -33,9 +36,13 @@
   const effortValue = $derived(storedEffort(activeProvider?.modelReasoningEfforts, effortModel));
   const activeRef = $derived(modelRefFor(isServerMode, activeProvider?.id, activeModel));
 
-  const menu = $derived(
-    menuModels(refsForMode(isServerMode, modelPrefs.favorites), refsForMode(isServerMode, modelPrefs.recents)),
-  );
+  const menu = $derived.by(() => {
+    const m = menuModels(refsForMode(isServerMode, modelPrefs.favorites), refsForMode(isServerMode, modelPrefs.recents));
+    // Nothing starred and nothing used yet: at least list the model in use,
+    // so the menu is never just an empty box.
+    if (m.items.length === 0 && activeRef) return { kind: 'recents' as const, items: [activeRef] };
+    return m;
+  });
   const levels = $derived(effortOptions(copy, validEfforts));
 
   const statusClass = $derived(
@@ -59,17 +66,18 @@
   });
 
   function close(returnFocus = false) {
-    open = false;
+    const was = open;
+    open = null;
     errorNote = '';
-    if (returnFocus) void tick().then(() => chipBtn?.focus());
+    if (returnFocus) void tick().then(() => (was === 'effort' ? effortBtn : chipBtn)?.focus());
   }
 
-  async function toggle() {
-    if (open) return close();
-    open = true;
+  async function toggle(which: 'model' | 'effort') {
+    if (open === which) return close();
+    open = which;
     errorNote = '';
     await tick();
-    root?.querySelector<HTMLElement>('[role="menuitemradio"]')?.focus();
+    root?.querySelector<HTMLElement>('.pop [aria-checked="true"], .pop [role="menuitemradio"]')?.focus();
   }
 
   async function pick(provider: string, model: string) {
@@ -93,6 +101,7 @@
     errorNote = '';
     try {
       await applyEffortSelection(providerId, effortModel, value);
+      close(true);
     } catch (error) {
       errorNote = (error as Error).message;
     } finally {
@@ -122,24 +131,37 @@
 <div class="model-chip" bind:this={root}>
   <button
     bind:this={chipBtn}
-    class="chip"
+    class="chip chip-model"
     type="button"
     aria-haspopup="menu"
-    aria-expanded={open}
+    aria-expanded={open === 'model'}
     title={activeModel}
-    onclick={() => void toggle()}
+    onclick={() => void toggle('model')}
   >
     <span class="dot {statusClass}"></span>
     <span class="nm">{formatModelLabel(activeModel) || copy.selectModel}</span>
-    {#if effortModel}<span class="eff">· {effortLabelOf(copy, effortValue)}</span>{/if}
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
   </button>
+  {#if effortModel}
+    <button
+      bind:this={effortBtn}
+      class="chip chip-effort"
+      type="button"
+      aria-haspopup="menu"
+      aria-expanded={open === 'effort'}
+      title={copy.reasoningEffort}
+      onclick={() => void toggle('effort')}
+    >
+      <span class="nm">{effortLabelOf(copy, effortValue)}</span>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+    </button>
+  {/if}
 
-  {#if open}
+  {#if open === 'model'}
     <div class="pop" role="menu" aria-label={copy.models}>
       <div class="sec">{menu.kind === 'favorites' ? 'Favoritos' : 'Recientes'}</div>
       {#if menu.items.length === 0}
-        <div class="empty">Aún no hay favoritos. Márcalos con la estrella en «Todos los modelos…».</div>
+        <div class="empty">Marca modelos con la estrella en «Todos los modelos…» para tenerlos aquí.</div>
       {/if}
       {#each menu.items as ref (ref.provider + '\u0000' + ref.model)}
         {@const active = activeRef ? sameModel(activeRef, ref) : false}
@@ -157,26 +179,26 @@
           {#if isServerMode}<span class="side">{ref.provider}</span>{/if}
         </button>
       {/each}
-
-      {#if effortModel}
-        <div class="effort">
-          <span class="lbl">{copy.reasoningEffort} · {formatModelLabel(effortModel)}</span>
-          <div class="seg" role="group" aria-label={copy.reasoningEffort}>
-            {#each levels as level (level.value)}
-              <button
-                type="button"
-                aria-pressed={level.value === effortValue}
-                disabled={busy}
-                onclick={() => void pickEffort(level.value)}
-              >{level.label}</button>
-            {/each}
-          </div>
-        </div>
-      {/if}
-
       {#if errorNote}<div class="err" role="alert">{errorNote}</div>{/if}
-
       <button class="all" type="button" role="menuitem" onclick={openAll}>Todos los modelos…</button>
+    </div>
+  {:else if open === 'effort'}
+    <div class="pop pop-effort" role="menu" aria-label={copy.reasoningEffort}>
+      <div class="sec">{copy.reasoningEffort}</div>
+      {#each levels as level (level.value)}
+        <button
+          class="opt"
+          type="button"
+          role="menuitemradio"
+          aria-checked={level.value === effortValue}
+          disabled={busy}
+          onclick={() => void pickEffort(level.value)}
+        >
+          <span class="check">{level.value === effortValue ? '✓' : ''}</span>
+          <span class="name">{level.label}</span>
+        </button>
+      {/each}
+      {#if errorNote}<div class="err" role="alert">{errorNote}</div>{/if}
     </div>
   {/if}
 </div>
@@ -185,18 +207,18 @@
 <ModelSelector tone="chat" showPill={false} />
 
 <style>
-.model-chip { position: relative; }
+.model-chip { position: relative; display: flex; align-items: center; gap: 2px; min-width: 0; }
 .chip {
   display: flex; align-items: center; gap: 6px;
-  min-height: 34px; max-width: 240px; min-width: 0;
+  min-height: 34px; max-width: 220px; min-width: 0;
   padding: 7px 12px; border: 0; border-radius: 999px;
   background: transparent; color: var(--text);
   font: inherit; font-size: 13px; white-space: nowrap; cursor: pointer;
 }
 .chip:hover, .chip[aria-expanded="true"] { background: var(--surface-2); }
-.chip:focus-visible, .opt:focus-visible, .seg button:focus-visible, .all:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.chip:focus-visible, .opt:focus-visible, .all:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 .chip .nm { overflow: hidden; text-overflow: ellipsis; }
-.chip .eff { color: var(--text-3); }
+.chip-effort { color: var(--text-2); padding-left: 10px; padding-right: 10px; }
 .chip svg { width: 12px; height: 12px; flex: none; }
 .dot { width: 6px; height: 6px; border-radius: 999px; flex: none; }
 .dot-ok { background: var(--green); }
@@ -223,14 +245,7 @@
 .opt .check { width: 14px; color: var(--accent); font-size: 13px; flex: none; }
 .opt .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .opt .side { font-size: 12px; color: var(--text-3); white-space: nowrap; }
-.effort { border-top: 1px solid var(--border); margin-top: 4px; padding: 10px 10px 6px; display: flex; flex-direction: column; gap: 8px; }
-.lbl { font-size: 12px; color: var(--text-2); }
-.seg { display: flex; flex-wrap: wrap; gap: 4px; background: var(--bg); border-radius: 10px; padding: 3px; }
-.seg button {
-  flex: 1; min-height: 32px; padding: 7px 8px; border: 0; border-radius: 8px;
-  background: transparent; color: var(--text-2); font: inherit; font-size: 13px; white-space: nowrap; cursor: pointer;
-}
-.seg button[aria-pressed="true"] { background: color-mix(in srgb, var(--accent) 18%, transparent); color: var(--text); }
+.pop-effort { width: 220px; }
 .err { font-size: 12px; color: var(--red); padding: 6px 10px; }
 .all {
   width: 100%; text-align: left; border: 0; border-top: 1px solid var(--border);

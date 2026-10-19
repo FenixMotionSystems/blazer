@@ -124,7 +124,9 @@ export const app = $state({
 
   // UI
   sidebarWidth: 260,
-  sidebarOpen: true,
+  // On a phone the sidebar is a drawer over the chat: opening the app should
+  // show the chat, not the drawer.
+  sidebarOpen: typeof window === 'undefined' || window.innerWidth > 768,
   mobileCanvasView: 'canvas' as 'chat' | 'canvas',
 
   // Chat

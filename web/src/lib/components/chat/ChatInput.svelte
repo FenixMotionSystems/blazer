@@ -516,7 +516,14 @@
       <div class="model-slot">
         {#if design.modelPlacement === 'favorites'}<ModelChip />{/if}
       </div>
+      <!-- Keyboard hint beside the send button, desktop only: on a touch
+           screen Enter is a new line and the button sends, which needs no
+           explaining (and Shift+Enter cannot be typed there). It is the first
+           thing to go when the row runs out of room. -->
       <div class="send-group">
+        {#if !softKeyboard}
+          <span class="hint" title={copy.sendHint}><kbd>↵</kbd> enviar · <kbd>⇧↵</kbd> salto</span>
+        {/if}
         {#if showStop || app.isGenerating}
           <!-- Enter steers while the agent runs, but the only button was Stop, so
                the action existed with nothing to click and read as "typing here
@@ -559,10 +566,6 @@
         {/if}
       </div>
     </div>
-    <!-- The hint has to describe the keyboard in front of the user: promising
-         Shift+Enter on a touch screen names a key combination that cannot be
-         typed there. -->
-    <div class="hint">{softKeyboard ? copy.sendHintTouch : copy.sendHint}</div>
   </div>
 </div>
 
@@ -624,11 +627,13 @@
    selector, and send/stop/steer pushed to the right edge. */
 .composer-row {
   display: flex; align-items: center; gap: 6px;
+  container-type: inline-size;
 }
 .model-slot { flex: none; }
 .send-group {
   display: flex; align-items: center;
   margin-left: auto;
+  min-width: 0;
 }
 .canvas-btn {
   display: flex; align-items: center; gap: 4px;
@@ -838,7 +843,16 @@ textarea::placeholder { color: var(--text-3); }
 }
 .send-btn svg { width: 12px; height: 12px; }
 
-.hint { font-size: 11px; color: var(--text-3); text-align: right; padding: 0 12px 6px; }
+.hint {
+  padding-right: 10px;
+  font-size: 11px;
+  color: var(--text-3);
+  white-space: nowrap;
+  overflow: hidden;
+  min-width: 0;
+}
+.hint kbd { font: inherit; color: var(--text-2); }
+@container (max-width: 620px) { .hint { display: none; } }
 
 @media (max-width: 768px) {
   .input-zone { padding: 8px 12px calc(12px + env(safe-area-inset-bottom, 0px)); }

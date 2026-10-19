@@ -751,7 +751,8 @@
   pointer-events: none;
   transition: right 0.24s ease;
 }
-.topbar > * { pointer-events: auto; }
+/* :global: the pill is ModelSelector's element, which a scoped `*` would not match. */
+.topbar > :global(*) { pointer-events: auto; }
 /* The blur lives on ::before, not on .topbar: backdrop-filter on .topbar
    would make it the containing block of the ModelSelector's fixed modal. */
 .topbar::before {

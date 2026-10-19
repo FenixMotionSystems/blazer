@@ -13,6 +13,16 @@
   let { tone = 'chat', showPill = true }: { tone?: 'chat' | 'coder'; showPill?: boolean } = $props();
 
   let open = $state(false);
+
+  /** The small line under a model's name: its raw id only when the name shown
+   *  differs, the provider in the favourites view, and where its data comes from. */
+  function rowSubtitle(row: { id: string; providerLabel?: string; source?: string | null }): string {
+    return [
+      formatModelLabel(row.id) !== row.id ? row.id : '',
+      showFavs ? row.providerLabel ?? '' : '',
+      row.source ? `datos de ${row.source}` : '',
+    ].filter(Boolean).join(' · ');
+  }
   let busy = $state(false);
   let filter = $state('');
   let manualModel = $state('');
@@ -350,52 +360,12 @@
       <div class="selector-modal">
         <div class="selector-head">
           <div class="selector-title-wrap">
-            <div class="selector-kicker">{tone === 'coder' ? 'blazer-remote' : 'chat core'}</div>
             <h3 class="selector-title">{copy.chooseActiveModel}</h3>
             <p class="selector-subtitle">
               {providerLabel} · {isServerMode ? copy.serverManagedRouting : copy.directProviderMode}
             </p>
           </div>
           <button class="close-btn" type="button" onclick={closePanel}>×</button>
-        </div>
-
-        <div class="effort-row" class:is-visible={!!reasoningEffortModel}>
-          <div class="effort-copy">
-            <span class="effort-label">{copy.reasoningEffort}</span>
-            <span class="effort-hint" title={copy.reasoningEffortHint}>{copy.reasoningEffortHint}</span>
-          </div>
-          <div class="effort-select-wrap">
-            <button
-              class="effort-select"
-              class:is-open={effortMenuOpen}
-              type="button"
-              disabled={effortBusy || !reasoningEffortModel}
-              aria-haspopup="listbox"
-              aria-expanded={effortMenuOpen}
-              onclick={toggleEffortMenu}
-            >
-              <span>{effortLabel(reasoningEffortValue)}</span>
-            </button>
-            <svg viewBox="0 0 16 16" fill="currentColor" class="effort-select-arr">
-              <path d="M7.247 11.14 2.451 5.658C1.885 5.013 2.345 4 3.204 4h9.592a1 1 0 0 1 .753 1.659l-4.796 5.48a1 1 0 0 1-1.506 0z"/>
-            </svg>
-            {#if effortMenuOpen}
-              <div class="effort-dropdown" role="listbox">
-                {#each effortOptions() as option (option.value)}
-                  <button
-                    class="effort-option"
-                    class:is-active={option.value === reasoningEffortValue}
-                    type="button"
-                    role="option"
-                    aria-selected={option.value === reasoningEffortValue}
-                    onclick={() => void applyReasoningEffort(option.value)}
-                  >
-                    {option.label}
-                  </button>
-                {/each}
-              </div>
-            {/if}
-          </div>
         </div>
 
         <div class="selector-body">
@@ -441,7 +411,7 @@
                 <span>Modelo</span>
                 <span>Capacidades</span>
                 <span>Contexto</span>
-                <span>Precio / M (ent. / sal.)</span>
+                <span title="Precio por millón de tokens: entrada / salida">$ / M</span>
                 <span></span>
               </div>
               {#if visibleRows.length > 0}
@@ -460,17 +430,17 @@
                       <button class="name-btn" type="button" disabled={busy} title={row.id} onclick={(e) => { e.stopPropagation(); void applyModel(row.id, row.providerId); }}>
                         {formatModelLabel(row.id)}
                       </button>
-                      <span class="cell-sub">
-                        {row.id}{#if showFavs} · {row.providerLabel}{/if}{#if row.source} · datos de {row.source}{/if}
-                      </span>
+                      {#if rowSubtitle(row)}<span class="cell-sub">{rowSubtitle(row)}</span>{/if}
                     </div>
                     <div class="cell-caps">
                       {#each row.capabilities as cap (cap)}
                         <span class="cap-tag">{CAPABILITY_LABELS[cap]}</span>
+                      {:else}
+                        <span class="cap-none" title="Sin datos de capacidades">—</span>
                       {/each}
                     </div>
                     <div class="cell-ctx" data-label="Contexto">{formatContext(row.context)}</div>
-                    <div class="cell-price" class:is-unknown={!row.price} data-label="Precio">{formatPrice(row.price)}</div>
+                    <div class="cell-price" class:is-unknown={!row.price} data-label="Precio" title={row.price ? 'Entrada / salida por millón de tokens' : 'Precio desconocido'}>{row.price ? formatPrice(row.price) : '—'}</div>
                     <div class="cell-star">
                       {#if favRef}
                         <button
@@ -497,23 +467,63 @@
           </div>
         </div>
 
-        <div class="manual-row">
-          <label class="manual-label" for="manual-model-input">{copy.exactModelId}</label>
-          <div class="manual-controls">
-            <input
-              id="manual-model-input"
-              class="manual-input"
-              bind:value={manualModel}
-              placeholder="google/gemma-4-26b-a4b-it:free"
-              spellcheck="false"
-              onkeydown={onManualKeydown}
-            />
-            <button class="apply-btn" type="button" onclick={() => void applyModel(manualModel)} disabled={busy || !manualModel.trim()}>
-              {copy.apply}
-            </button>
+        <div class="selector-foot">
+          <div class="effort-row" class:is-visible={!!reasoningEffortModel}>
+            <div class="effort-copy">
+              <span class="effort-label">{copy.reasoningEffort}</span>
+                        </div>
+            <div class="effort-select-wrap">
+              <button
+                class="effort-select"
+                class:is-open={effortMenuOpen}
+                type="button"
+                disabled={effortBusy || !reasoningEffortModel}
+                aria-haspopup="listbox"
+                aria-expanded={effortMenuOpen}
+                onclick={toggleEffortMenu}
+              >
+                <span>{effortLabel(reasoningEffortValue)}</span>
+              </button>
+              <svg viewBox="0 0 16 16" fill="currentColor" class="effort-select-arr">
+                <path d="M7.247 11.14 2.451 5.658C1.885 5.013 2.345 4 3.204 4h9.592a1 1 0 0 1 .753 1.659l-4.796 5.48a1 1 0 0 1-1.506 0z"/>
+              </svg>
+              {#if effortMenuOpen}
+                <div class="effort-dropdown" role="listbox">
+                  {#each effortOptions() as option (option.value)}
+                    <button
+                      class="effort-option"
+                      class:is-active={option.value === reasoningEffortValue}
+                      type="button"
+                      role="option"
+                      aria-selected={option.value === reasoningEffortValue}
+                      onclick={() => void applyReasoningEffort(option.value)}
+                    >
+                      {option.label}
+                    </button>
+                  {/each}
+                </div>
+              {/if}
+            </div>
           </div>
-        </div>
 
+          <div class="manual-row">
+            <label class="manual-label" for="manual-model-input">{copy.exactModelId}</label>
+            <div class="manual-controls">
+              <input
+                id="manual-model-input"
+                class="manual-input"
+                bind:value={manualModel}
+                placeholder="google/gemma-4-26b-a4b-it:free"
+                spellcheck="false"
+                onkeydown={onManualKeydown}
+              />
+              <button class="apply-btn" type="button" onclick={() => void applyModel(manualModel)} disabled={busy || !manualModel.trim()}>
+                {copy.apply}
+              </button>
+            </div>
+          </div>
+
+        </div>
         <div
           class="selector-note"
           class:is-visible={!!note}
@@ -613,12 +623,15 @@
 }
 
 .selector-modal {
-  width: min(900px, calc(100vw - 32px));
-  max-height: min(85vh, 720px);
+  /* A fixed height, not a max: the list takes whatever is left and scrolls
+     inside it, so the footer can never be pushed over the rows (it used to
+     be — the body had no min-height:0 and the list kept its own 42vh). */
+  width: min(940px, calc(100vw - 32px));
+  height: min(88vh, 680px);
   display: flex;
   flex-direction: column;
-  gap: 16px;
-  padding: 24px;
+  gap: 14px;
+  padding: 20px 22px 16px;
   border-radius: 20px;
   border: 1px solid var(--border);
   background: var(--surface);
@@ -633,24 +646,18 @@
   justify-content: space-between;
 }
 
-.selector-kicker {
-  font-size: 11px;
-  letter-spacing: 0.12em;
-  text-transform: uppercase;
-  color: color-mix(in srgb, var(--accent) 70%, var(--text-3) 30%);
-  margin-bottom: 6px;
-}
 
 .selector-title {
-  font-size: 22px;
-  line-height: 1.05;
+  font-size: 18px;
+  font-weight: 600;
+  line-height: 1.2;
   color: var(--text);
-  margin-bottom: 5px;
+  margin-bottom: 2px;
 }
 
 .selector-subtitle {
-  color: var(--text-2);
-  font-size: 13px;
+  color: var(--text-3);
+  font-size: 12.5px;
   line-height: 1.5;
 }
 
@@ -669,6 +676,15 @@
 
 .close-btn:hover { background: var(--surface-2); color: var(--text); }
 
+.selector-foot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+}
+
 .effort-row {
   /* Always mounted (never behind an {#if}) so it reserves a stable height —
      same reasoning as .selector-note below: this only becomes populated
@@ -678,20 +694,12 @@
      centering and shifting rows out from under an in-flight click. */
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 14px;
-  padding: 11px 13px;
-  border-radius: 16px;
-  border: 1px solid transparent;
-  background: transparent;
+  gap: 10px;
+  flex: none;
   visibility: hidden;
 }
 
-.effort-row.is-visible {
-  visibility: visible;
-  border-color: var(--border);
-  background: rgba(255,255,255,0.02);
-}
+.effort-row.is-visible { visibility: visible; }
 
 .effort-copy {
   display: flex;
@@ -701,19 +709,10 @@
 }
 
 .effort-label {
-  font-size: 10px;
-  text-transform: uppercase;
-  letter-spacing: 0.1em;
-  color: var(--text-3);
+  font-size: 12.5px;
+  color: var(--text-2);
 }
 
-.effort-hint {
-  font-size: 11px;
-  color: var(--text-2);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
 
 .effort-select-wrap {
   position: relative;
@@ -766,8 +765,9 @@
 }
 
 .effort-dropdown {
+  /* Opens upward: it lives in the modal's footer. */
   position: absolute;
-  top: calc(100% + 8px);
+  bottom: calc(100% + 8px);
   right: 0;
   z-index: 120;
   min-width: 100%;
@@ -856,8 +856,9 @@
 }
 
 .selector-body {
+  flex: 1;
   display: grid;
-  grid-template-columns: 170px minmax(0, 1fr);
+  grid-template-columns: 180px minmax(0, 1fr);
   gap: 14px;
   min-height: 0;
 }
@@ -867,7 +868,6 @@
   flex-direction: column;
   gap: 2px;
   min-width: 0;
-  max-height: 46vh;
   overflow-y: auto;
 }
 
@@ -897,11 +897,11 @@
 .prov-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .prov-count { flex: none; font-size: 11px; color: var(--text-3); }
 
-.models-pane { display: flex; flex-direction: column; gap: 10px; min-width: 0; }
+.models-pane { display: flex; flex-direction: column; gap: 10px; min-width: 0; min-height: 0; }
 
 .selector-list {
-  min-height: 220px;
-  max-height: 42vh;
+  flex: 1;
+  min-height: 0;
   overflow: auto;
   padding: 4px;
   border-radius: 16px;
@@ -911,7 +911,7 @@
 
 .trow {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 150px) 64px 128px 34px;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 170px) 64px 96px 34px;
   align-items: center;
   gap: 10px;
   padding: 8px 8px 8px 12px;
@@ -972,6 +972,7 @@
 }
 .cell-ctx, .cell-price { font-size: 12px; color: var(--text-2); font-variant-numeric: tabular-nums; }
 .cell-price.is-unknown { color: var(--text-3); }
+.cap-none { font-size: 12px; color: var(--text-3); }
 .cell-star { display: flex; justify-content: center; }
 .star-btn {
   flex: none;
@@ -1000,21 +1001,24 @@
 }
 
 .manual-row {
+  flex: 1;
+  min-width: 0;
   display: flex;
-  flex-direction: column;
-  gap: 9px;
+  align-items: center;
+  gap: 10px;
 }
 
 .manual-label {
-  font-size: 11px;
-  text-transform: uppercase;
-  letter-spacing: 0.1em;
-  color: var(--text-3);
+  flex: none;
+  font-size: 12.5px;
+  color: var(--text-2);
 }
 
 .manual-controls {
+  flex: 1;
+  min-width: 0;
   display: flex;
-  gap: 10px;
+  gap: 8px;
 }
 
 .selector-note {
@@ -1024,14 +1028,16 @@
      that recenters the whole thing right as `busy` flips back to false and
      the model buttons re-enable — shifting rows out from under a click that
      was already in flight. */
-  min-height: 20px;
+  flex: none;
+  min-height: 18px;
   box-sizing: border-box;
   display: flex;
   align-items: center;
   justify-content: center;
-  border-radius: 14px;
+  border-radius: 10px;
   border: 1px solid transparent;
-  padding: 10px 12px;
+  padding: 4px 10px;
+  font-size: 12px;
   color: var(--text-2);
   background: transparent;
   visibility: hidden;
@@ -1045,9 +1051,11 @@
 }
 
 .selector-note.note-ok {
-  border-color: rgba(74, 222, 128, 0.26);
-  color: color-mix(in srgb, var(--green) 65%, white 35%);
-  background: rgba(74, 222, 128, 0.08);
+  /* A success is a passing remark, not a banner. */
+  justify-content: flex-end;
+  border-color: transparent;
+  background: transparent;
+  color: var(--text-3);
 }
 
 .selector-note.note-error {
@@ -1068,7 +1076,7 @@
 
 @media (max-width: 840px) {
   .selector-overlay { padding: 14px; }
-  .selector-modal { width: 100%; padding: 14px; border-radius: 18px; max-height: 92vh; }
+  .selector-modal { width: 100%; padding: 14px; border-radius: 18px; height: 92vh; }
   .selector-title { font-size: 18px; }
   .selector-body { grid-template-columns: minmax(0, 1fr); gap: 10px; }
   /* Proveedores como pestañas en una fila que se desplaza dentro de su caja. */
@@ -1087,15 +1095,14 @@
   .cell-ctx { grid-area: ctx; }
   .cell-price { grid-area: price; }
   .cell-ctx::before, .cell-price::before { content: attr(data-label) ' '; color: var(--text-3); }
-  .selector-list { min-height: 160px; max-height: 38vh; }
-  .selector-toolbar,
-  .manual-controls { flex-direction: column; }
+  .cap-none { visibility: hidden; }
+  .selector-body { grid-template-rows: auto minmax(0, 1fr); }
+  .selector-foot { flex-wrap: wrap; gap: 10px; }
+  .manual-row { flex-basis: 100%; }
+  .manual-label { display: none; }
   .refresh-btn,
   .apply-btn { min-height: 42px; }
   .pill-model { max-width: 48vw; }
-  .effort-row { flex-direction: column; align-items: stretch; }
-  .effort-select-wrap,
-  .effort-select { width: 100%; }
-  .effort-dropdown { left: 0; right: 0; }
+  .effort-dropdown { left: 0; right: auto; }
 }
 </style>
