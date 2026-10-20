@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { portal } from '$lib/actions/portal';
   import { formatModelLabel } from '$lib/modelLabel';
   import { copyFor } from '$lib/i18n';
   import { app } from '$lib/stores/app.svelte';
@@ -356,7 +357,7 @@
 
   {#if open}
     <!-- svelte-ignore a11y_click_events_have_key_events a11y_no_static_element_interactions -->
-    <div class="selector-overlay" role="presentation" onclick={onOverlayClick}>
+    <div class="selector-overlay" role="presentation" use:portal onclick={onOverlayClick}>
       <div class="selector-modal">
         <div class="selector-head">
           <div class="selector-title-wrap">

@@ -21,6 +21,10 @@ pub struct TuiSessionState {
     pub input_history: Vec<String>,
     pub input_history_index: Option<usize>,
     pub input_draft: String,
+    /// Undo/redo for THIS session's composer, as (text, cursor). Per session so
+    /// Ctrl+Z in one session can never bring back text typed in another.
+    pub undo_stack: Vec<(String, usize)>,
+    pub redo_stack: Vec<(String, usize)>,
     /// Real token counts reported by the provider for THIS session's last
     /// response. The App-global twins are display-only and are reset on every
     /// session switch, so a swarm member's real numbers used to be thrown away
@@ -110,6 +114,8 @@ impl TuiSessionState {
             input_history: vec![],
             input_history_index: None,
             input_draft: String::new(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
             last_input_tokens: 0,
             last_output_tokens: 0,
             last_response_tokens_used: 0,

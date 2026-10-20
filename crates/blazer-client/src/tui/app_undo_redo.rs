@@ -3,49 +3,45 @@ use super::*;
 impl App {
     /// Push the current input state onto the undo stack and clear redo.
     /// Call before any destructive edit (paste, cut, delete-word).
+    /// The stacks live on the session, not on App: a session's composer history
+    /// must never leak into another session's composer.
     pub(super) fn push_undo(&mut self) {
         const MAX_UNDO: usize = 50;
-        if let Some(s) = self.active_session() {
-            self.undo_stack.push((s.input.clone(), s.input_cursor));
+        if let Some(s) = self.active_session_mut() {
+            s.undo_stack.push((s.input.clone(), s.input_cursor));
+            if s.undo_stack.len() > MAX_UNDO {
+                s.undo_stack.remove(0);
+            }
+            s.redo_stack.clear();
         }
-        if self.undo_stack.len() > MAX_UNDO {
-            self.undo_stack.remove(0);
-        }
-        self.redo_stack.clear();
     }
 
     pub(super) fn undo_input(&mut self) {
-        if let Some((text, cursor)) = self.undo_stack.pop() {
-            let old_input = self
-                .active_session()
-                .map(|s| s.input.clone())
-                .unwrap_or_default();
-            let old_cursor = self.active_session().map(|s| s.input_cursor).unwrap_or(0);
-            self.redo_stack.push((old_input, old_cursor));
-            if let Some(s) = self.active_session_mut() {
-                s.input = text;
-                s.input_cursor = cursor.min(s.input.len());
-            }
-            self.clear_input_selection();
-            self.refresh_command_menu();
-        }
+        let Some(s) = self.active_session_mut() else {
+            return;
+        };
+        let Some((text, cursor)) = s.undo_stack.pop() else {
+            return;
+        };
+        s.redo_stack.push((s.input.clone(), s.input_cursor));
+        s.input = text;
+        s.input_cursor = cursor.min(s.input.len());
+        self.clear_input_selection();
+        self.refresh_command_menu();
     }
 
     pub(super) fn redo_input(&mut self) {
-        if let Some((text, cursor)) = self.redo_stack.pop() {
-            let old_input = self
-                .active_session()
-                .map(|s| s.input.clone())
-                .unwrap_or_default();
-            let old_cursor = self.active_session().map(|s| s.input_cursor).unwrap_or(0);
-            self.undo_stack.push((old_input, old_cursor));
-            if let Some(s) = self.active_session_mut() {
-                s.input = text;
-                s.input_cursor = cursor.min(s.input.len());
-            }
-            self.clear_input_selection();
-            self.refresh_command_menu();
-        }
+        let Some(s) = self.active_session_mut() else {
+            return;
+        };
+        let Some((text, cursor)) = s.redo_stack.pop() else {
+            return;
+        };
+        s.undo_stack.push((s.input.clone(), s.input_cursor));
+        s.input = text;
+        s.input_cursor = cursor.min(s.input.len());
+        self.clear_input_selection();
+        self.refresh_command_menu();
     }
 
     /// Insert text at cursor, replacing any active selection. Used for paste.
@@ -267,5 +263,49 @@ mod attachment_marker_tests {
         let marker = attachment_marker(3);
         assert!(marker.contains('3'), "{marker}");
         assert!(marker.starts_with('[') && marker.ends_with(']'), "{marker}");
+    }
+}
+
+#[cfg(test)]
+mod undo_per_session_tests {
+    use super::*;
+    use crate::tui::session_state::TuiSessionState;
+
+    fn type_into(app: &mut App, text: &str) {
+        app.push_undo();
+        let s = app.active_session_mut().unwrap();
+        s.input = text.to_string();
+        s.input_cursor = text.len();
+    }
+
+    #[test]
+    fn undo_in_one_session_never_restores_text_from_another() {
+        let mut app = App::default();
+        let a = app.active_session_id.clone().unwrap();
+        type_into(&mut app, "draft de A");
+        type_into(&mut app, "draft de A, segunda parte");
+
+        app.sessions.insert("b".into(), TuiSessionState::new("b".into()));
+        app.active_session_id = Some("b".into());
+        app.undo_input();
+
+        assert_eq!(app.active_session().unwrap().input, "");
+        assert!(app.active_session().unwrap().undo_stack.is_empty());
+
+        app.active_session_id = Some(a);
+        assert_eq!(app.active_session().unwrap().input, "draft de A, segunda parte");
+        assert_eq!(app.active_session().unwrap().undo_stack.len(), 2);
+    }
+
+    #[test]
+    fn undo_and_redo_still_work_within_one_session() {
+        let mut app = App::default();
+        type_into(&mut app, "uno");
+        type_into(&mut app, "uno dos");
+
+        app.undo_input();
+        assert_eq!(app.active_session().unwrap().input, "uno");
+        app.redo_input();
+        assert_eq!(app.active_session().unwrap().input, "uno dos");
     }
 }

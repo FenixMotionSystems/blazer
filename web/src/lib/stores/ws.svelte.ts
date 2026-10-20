@@ -15,7 +15,9 @@ import {
   updateActiveChatSession,
   syncResearchCanvas,
   openResearchCanvas,
+  setSettleOpenStream,
 } from './app.svelte';
+import { appendBackgroundDelta } from '$lib/streamResume';
 import { guardedChatStream, settleStreamingMessage } from '$lib/streamGuard';
 import { conn, directBaseUrl, directStreamLimits, isServerMode as isServerConnectionMode, openAiCompatUrl, serverFetch, serverWebSocketUrl, effectiveServerUrl } from './connection.svelte';
 import { buildPromptProfile } from '$lib/promptProfiles';
@@ -23,6 +25,7 @@ import { splitThinkingChunk } from '$lib/thinkStream';
 import { projectSlugFromWorkspace } from '$lib/projectBinding';
 import { copyFor } from '$lib/i18n';
 import { isPlaceholderSessionTitle } from '$lib/sessionTitle';
+import { rememberSessionModelFor } from '$lib/stores/sessionModel.svelte';
 import type { ResearchCardData } from '$lib/types';
 import {
   compactionMarkerFromReport,
@@ -1352,6 +1355,7 @@ export function sendChatMessage(content: string, attachments: Attachment[] = [])
   canvas.userClosed = false;
   const messageId = addUserMessage(content, attachments);
   updateActiveChatSession();
+  rememberSessionModelFor(app.activeChatId);
   _generatingSessionId = app.activeChatId;
   const attachmentIds = attachments
     .map((attachment) => attachment.id?.trim())
@@ -1420,7 +1424,7 @@ function addAssistantMessage(): ChatMessage {
     content: '',
     timestamp: now(),
   };
-  if (_generatingSessionId === ws.builderSessionId) {
+  if (isGeneratingBuilder()) {
     ws.builderMessages.push(message);
   } else {
     app.messages.push(message);
@@ -1428,8 +1432,15 @@ function addAssistantMessage(): ChatMessage {
   return message;
 }
 
+/// Whether the stream in flight is the builder's. Both ids can be null: a plain
+/// `_generatingSessionId === ws.builderSessionId` then matched every chat stream
+/// (null === null) and sent its text into the builder's transcript.
+function isGeneratingBuilder(): boolean {
+  return _generatingSessionId !== null && _generatingSessionId === ws.builderSessionId;
+}
+
 function ensureAssistantStreamMessage(): ChatMessage {
-  const targetMessages = _generatingSessionId === ws.builderSessionId ? ws.builderMessages : app.messages;
+  const targetMessages = isGeneratingBuilder() ? ws.builderMessages : app.messages;
   let message = targetMessages.at(-1);
   if (!message || message.role !== 'assistant' || message.done || _needsAssistantRollover) {
     message = addAssistantMessage();
@@ -1449,6 +1460,7 @@ async function sendDirectChatMessage(content: string, attachments: Attachment[])
 
   addUserMessage(content, attachments);
   updateActiveChatSession();
+  rememberSessionModelFor(app.activeChatId);
 
   const assistant = addAssistantMessage();
   app.isGenerating = true;
@@ -1586,33 +1598,22 @@ function handleMessage(msg: Record<string, unknown>): void {
 
     case 'chunk': {
       if (!isForegroundSession && msgSessionId) {
-        const buf = (app.chatMessages[msgSessionId] ??= []);
-        const last = buf.at(-1);
-        if (last?.role === 'assistant' && !last.done) {
-          last.content = (last.content ?? '') + (msg.content as string);
-        } else {
-          buf.push({
-            id: crypto.randomUUID(),
-            role: 'assistant',
-            content: msg.content as string,
-            timestamp: new Date().toISOString(),
-            done: false,
-          } as any);
-        }
-        app.generatingSessions.add(msgSessionId);
+        appendBackgroundStream(msgSessionId, 'chunk', msg.content as string);
         break;
       }
       // Buffer chunk for batched flush via requestAnimationFrame
-      _chunkBuf += (msg.content as string);
-      scheduleStreamFlush();
+      bufferStream('chunk', msg.content as string, msgSessionId ?? app.activeChatId);
       break;
     }
 
     case 'thinking': {
-      if (!isActiveSession) break;
-      // Buffer thinking content for batched flush
-      _thinkBuf += (msg.content as string);
-      scheduleStreamFlush();
+      // Background thinking used to be dropped here, so returning to a chat that
+      // was thinking while you were in another one showed no thinking box.
+      if (!isForegroundSession && msgSessionId) {
+        appendBackgroundStream(msgSessionId, 'thinking', msg.content as string);
+        break;
+      }
+      bufferStream('thinking', msg.content as string, msgSessionId ?? app.activeChatId);
       break;
     }
 
@@ -2207,6 +2208,12 @@ function handleMessage(msg: Record<string, unknown>): void {
 
 let _chunkBuf = '';
 let _thinkBuf = '';
+// The session the buffered text belongs to: the chat that was open when it
+// arrived. The flush runs a frame later, and the user may have switched chats in
+// between, so the text is checked against the open chat before it is written.
+// Left as a bare global, a flush after a switch wrote one chat's thinking into the
+// other (an empty assistant bubble with a thinking box that stayed there).
+let _bufSid: string | null = null;
 let _flushHandle: number | null = null;
 
 /// Immediately flush any buffered streaming content without waiting for
@@ -2216,23 +2223,50 @@ function flushStreamNow(): void {
     cancelAnimationFrame(_flushHandle);
     _flushHandle = null;
   }
-  if (_thinkBuf) {
-    const content = _thinkBuf;
-    _thinkBuf = '';
+  drainStreamBuffers();
+}
+
+/// Adds streamed text for the open chat to the pending batch. A batch holds one
+/// session: text for another session settles the pending batch first.
+function bufferStream(kind: 'chunk' | 'thinking', content: string, sid: string | null): void {
+  if (_bufSid !== sid && (_chunkBuf || _thinkBuf)) drainStreamBuffers();
+  _bufSid = sid;
+  if (kind === 'chunk') _chunkBuf += content;
+  else _thinkBuf += content;
+  scheduleStreamFlush();
+}
+
+function drainStreamBuffers(): void {
+  const sid = _bufSid;
+  const thinking = _thinkBuf;
+  const chunk = _chunkBuf;
+  _thinkBuf = '';
+  _chunkBuf = '';
+  _bufSid = null;
+  if (!thinking && !chunk) return;
+
+  // The chat that owns this text is no longer the one on screen: a switch raced
+  // the frame. Its text goes to that chat's background buffer, not the open one.
+  if (sid && sid !== ws.builderSessionId && app.activeChatId && sid !== app.activeChatId) {
+    if (thinking) appendBackgroundStream(sid, 'thinking', thinking);
+    if (chunk) appendBackgroundStream(sid, 'chunk', chunk);
+    return;
+  }
+
+  if (thinking) {
     const last = ensureAssistantStreamMessage();
     last.isThinking = true;
-    last.thinkingContent = (last.thinkingContent ?? '') + content;
+    last.thinkingContent = (last.thinkingContent ?? '') + thinking;
     _hadThinkingInTurn = true;
   }
-  if (_chunkBuf) {
-    const content = _chunkBuf;
-    _chunkBuf = '';
+  if (chunk) {
     // Mark thinking as done the first time normal content arrives after thinking
     if (_hadThinkingInTurn) {
       const last = ensureAssistantStreamMessage();
       last.isThinkingDone = true;
     }
-    routeChunk(content);
+    // Chunk content goes through the <think> tag parser
+    routeChunk(chunk);
   }
 }
 
@@ -2240,29 +2274,36 @@ function scheduleStreamFlush(): void {
   if (_flushHandle === null) {
     _flushHandle = requestAnimationFrame(() => {
       _flushHandle = null;
-      // Flush thinking content
-      if (_thinkBuf) {
-        const content = _thinkBuf;
-        _thinkBuf = '';
-        const last = ensureAssistantStreamMessage();
-        last.isThinking = true;
-        last.thinkingContent = (last.thinkingContent ?? '') + content;
-        _hadThinkingInTurn = true;
-      }
-      // Flush chunk content through the <think> tag parser
-      if (_chunkBuf) {
-        const content = _chunkBuf;
-        _chunkBuf = '';
-        // Mark thinking as done the first time normal content arrives after thinking
-        if (_hadThinkingInTurn) {
-          const last = ensureAssistantStreamMessage();
-          last.isThinkingDone = true;
-        }
-        routeChunk(content);
-      }
+      drainStreamBuffers();
     });
   }
 }
+
+/// Streamed text for a chat that is not open. It accumulates in that chat's
+/// buffer and is merged back when the chat is reopened (see hydrateServerChatSession).
+function appendBackgroundStream(sid: string, kind: 'chunk' | 'thinking', content: string): void {
+  const buf = (app.chatMessages[sid] ??= []);
+  appendBackgroundDelta(buf, kind, content, () => ({
+    id: crypto.randomUUID(),
+    role: 'assistant',
+    content: '',
+    timestamp: now(),
+    done: false,
+  }));
+  app.generatingSessions.add(sid);
+}
+
+/// The open chat is about to change. Settle what is buffered for it first, then
+/// stop _generatingSessionId from deciding where the stream goes: left set, it made
+/// routeChunk drop a chat's chunks when you came back to it while another chat was
+/// generating (reproduced). It could also send the chat you left into a new chat
+/// (startNewChat clears activeChatId; read from the code, not reproduced).
+/// The builder keeps its routing: its stream does not follow the chat list.
+function settleOpenStream(): void {
+  flushStreamNow();
+  if (!isGeneratingBuilder()) _generatingSessionId = null;
+}
+setSettleOpenStream(settleOpenStream);
 
 // ── <think> tag stream parser ──────────────────────────────────────────
 // Routes raw chunk text to msg.content or msg.thinkingContent based on
@@ -2275,9 +2316,9 @@ function routeChunk(raw: string): void {
   // chat during generation. A null activeChatId means we're still on the
   // generating session (e.g. incognito chats that aren't tracked in the sidebar),
   // so we must NOT drop — otherwise the streamed answer silently disappears.
-  if (_generatingSessionId && _generatingSessionId !== ws.builderSessionId && app.activeChatId && _generatingSessionId !== app.activeChatId) return;
+  if (_generatingSessionId && !isGeneratingBuilder() && app.activeChatId && _generatingSessionId !== app.activeChatId) return;
 
-  if (_generatingSessionId !== ws.builderSessionId) {
+  if (!isGeneratingBuilder()) {
     // Canvas parser: extract canvas blocks, return chat content
     const chatContent = _canvasParser.feed(raw);
     if (_canvasParser.inCanvas || _canvasParser.hasCanvasContent) {

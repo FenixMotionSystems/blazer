@@ -7,6 +7,7 @@ import { shouldPromptForAgent } from '$lib/agentPicker';
 import { formatModelLabel } from '$lib/modelLabel';
 import { conn, isServerMode as isServerConnectionMode, effectiveServerUrl, serverFetch } from '$lib/stores/connection.svelte';
 import { requestLoadSession, requestDeleteSession } from '$lib/stores/ws.svelte';
+import { restoreSessionModel } from '$lib/stores/modelSelection.svelte';
 import MarqueeText from './ui/MarqueeText.svelte';
 
   let searchInput = $state<HTMLInputElement | null>(null);
@@ -146,6 +147,7 @@ import MarqueeText from './ui/MarqueeText.svelte';
     if (typeof window !== 'undefined' && window.innerWidth < 768) {
       app.sidebarOpen = false;
     }
+    void restoreSessionModel(id);
     if (APP_HOST === 'web' && isServerConnectionMode(conn.config)) {
       requestLoadSession(id);
       return;

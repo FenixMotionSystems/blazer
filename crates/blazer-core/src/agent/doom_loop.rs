@@ -186,8 +186,8 @@ pub(super) fn truncation_note_for_tool_results(
 /// Whether to inject the "continue exactly where you stopped" note and keep
 /// the loop alive: a non-empty reply with NO tool calls that ended because of
 /// the output token limit, up to MAX_TRUNCATION_RETRIES per turn. Distinct
-/// from the announced-action / thinking-only nudge: that one covers
-/// prose-without-action; this covers a response cut by the limit. Pure —
+/// from the thinking-only nudge: that one covers an empty visible turn; this
+/// covers a response cut by the limit. Pure —
 /// unit-tested.
 pub(super) fn should_continue_after_truncation(
     finish_reason: Option<&str>,

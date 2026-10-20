@@ -1,3 +1,5 @@
+import type { ChatMessage } from '$lib/types';
+
 // Level-1 streaming resume (SPA navigation, no F5): when the user returns to a
 // session that is still generating, the server snapshot from session_loaded
 // does not contain the in-flight assistant reply — it only exists in the local
@@ -27,4 +29,33 @@ export function mergeInFlightAssistant<T extends { role: string; done?: boolean 
   const tail = serverMessages.at(-1);
   if (tail && tail.role === 'assistant') return serverMessages;
   return [...serverMessages, partial];
+}
+
+/**
+ * Append one streamed piece to a session's background buffer.
+ *
+ * A buffer's tail is extended only while it is an unfinished assistant reply.
+ * Thinking goes into `thinkingContent` on that same reply, so returning to the
+ * session shows the thinking box the way the open chat does. Before, background
+ * thinking was dropped outright and the thinking box was lost.
+ */
+export function appendBackgroundDelta(
+  buf: ChatMessage[],
+  kind: 'chunk' | 'thinking',
+  text: string,
+  create: () => ChatMessage,
+): ChatMessage {
+  let target = buf.at(-1);
+  if (!target || target.role !== 'assistant' || target.done) {
+    target = create();
+    buf.push(target);
+  }
+  if (kind === 'chunk') {
+    target.content = (target.content ?? '') + text;
+    if (target.isThinking) target.isThinkingDone = true;
+  } else {
+    target.isThinking = true;
+    target.thinkingContent = (target.thinkingContent ?? '') + text;
+  }
+  return target;
 }

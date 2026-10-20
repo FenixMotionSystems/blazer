@@ -1,7 +1,8 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount, tick, untrack } from 'svelte';
   import { fly } from 'svelte/transition';
   import { copyFor } from '$lib/i18n';
+  import { composerDrafts, draftKeyFor, NEW_CHAT_DRAFT_KEY, storeDraft, takeDraft } from '$lib/composerDrafts';
   import ModelChip          from '$lib/components/chat/ModelChip.svelte';
   import { design } from '$lib/stores/design.svelte';
   import AttachPopover      from '$lib/components/ui/AttachPopover.svelte';
@@ -27,9 +28,45 @@
     onstop?: () => void;
   } = $props();
 
-  let text = $state('');
-  let pending: Attachment[] = $state([]);
+  // The draft belongs to the open chat. ChatPane does not key this component by
+  // session, so without this the text typed in one chat stayed in the box after
+  // switching to another. draftKey is the chat `text` and `pending` belong to.
+  let draftKey = draftKeyFor(app.activeChatId);
+  const initialDraft = takeDraft(composerDrafts, draftKey);
+  let text = $state(initialDraft.text);
+  let pending: Attachment[] = $state(initialDraft.pending);
   let taEl = $state<HTMLTextAreaElement | null>(null);
+
+  // Runs when the open chat changes. The outgoing draft is saved here, not in a
+  // teardown: a teardown can run in the middle of a write to `text` and read the
+  // value from before it, which saved a message that had just been sent as a draft.
+  $effect(() => {
+    const key = draftKeyFor(app.activeChatId);
+    untrack(() => {
+      if (key === draftKey) return;
+      storeDraft(composerDrafts, draftKey, { text, pending });
+      const next = takeDraft(composerDrafts, key);
+      draftKey = key;
+      text = next.text;
+      pending = next.pending;
+      void tick().then(autoGrow);
+    });
+  });
+  onDestroy(() => {
+    storeDraft(composerDrafts, draftKey, { text, pending });
+  });
+
+  /** Applies a change to the attachments of the chat an upload started in. When
+   *  that chat is no longer open the change goes to its saved draft, so a finished
+   *  upload never lands in whichever chat is open now. */
+  function changePendingFor(key: string, change: (list: Attachment[]) => Attachment[]) {
+    if (key === draftKey) {
+      pending = change(pending);
+      return;
+    }
+    const saved = takeDraft(composerDrafts, key);
+    storeDraft(composerDrafts, key, { text: saved.text, pending: change(saved.pending) });
+  }
   let uploadError = $state<string | null>(null);
   /** An attachment without a server id yet can't be sent. */
   const uploadInFlight = $derived(pending.some((att) => att.uploading));
@@ -132,8 +169,8 @@
     return () => document.removeEventListener('keydown', onDocKeydown);
   });
 
-  function addAttachment(att: Attachment) {
-    pending = [...pending, att];
+  function addAttachment(key: string, att: Attachment) {
+    changePendingFor(key, (list) => [...list, att]);
   }
   function removeAtt(i: number) {
     pending = pending.filter((_, idx) => idx !== i);
@@ -160,6 +197,13 @@
     if (!app.activeChatId) updateActiveChatSession();
     const sessionId = app.activeChatId ?? ensureActiveChatSessionId();
     if (!sessionId) return;
+    // A new chat gets its id here, before the effect above has seen it. The text
+    // typed so far is for this chat now, so the draft follows the id rather than
+    // being saved away under the new-chat key.
+    if (draftKey === NEW_CHAT_DRAFT_KEY) draftKey = sessionId;
+    // Where the attachments land when the upload finishes. The user may have
+    // switched chats by then.
+    const key = sessionId;
 
     const formData = new FormData();
     for (const file of filesToUpload) {
@@ -178,9 +222,9 @@
       size: formatBytes(file.size),
       uploading: true,
     }));
-    pending = [...pending, ...placeholders];
+    changePendingFor(key, (list) => [...list, ...placeholders]);
     const dropPlaceholders = () => {
-      pending = pending.filter((att) => !att.tempId?.startsWith(batchId));
+      changePendingFor(key, (list) => list.filter((att) => !att.tempId?.startsWith(batchId)));
     };
 
     try {
@@ -193,7 +237,7 @@
       dropPlaceholders();
       for (const f of data.files) {
         const id = f.id;
-        addAttachment({
+        addAttachment(key, {
           id,
           type: classifyToAttachType(f.kind),
           name: f.originalName ?? f.original_name ?? 'upload',
@@ -313,14 +357,19 @@
       if (taEl) taEl.style.height = 'auto';
       return;
     }
-    if (onsend) {
-      onsend(text.trim(), pending);
-    } else {
-      sendChatMessage(text.trim(), pending);
-    }
+    // Cleared before the hand-off, not after. Sending can switch the open chat (a
+    // new chat gets its id here), and the draft effect saves the box's text at
+    // that switch. If the box still held the message, it would come back as a draft.
+    const body = text.trim();
+    const attachments = pending;
     text = '';
     pending = [];
     if (taEl) taEl.style.height = 'auto';
+    if (onsend) {
+      onsend(body, attachments);
+    } else {
+      sendChatMessage(body, attachments);
+    }
   }
 
   const CHIP_COLOR: Record<string, string> = {

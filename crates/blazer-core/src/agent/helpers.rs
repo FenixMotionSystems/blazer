@@ -190,15 +190,13 @@ pub(super) fn is_model_internal_only_response(visible_response: &str) -> bool {
 ///
 /// Observed with deepseek-v4-flash through a relay, which emitted
 /// `<▌▌DSML▌▌tool_call>{...}</▌▌DSML▌▌tool_call>` — its own special-token
-/// wrapper instead of the plain tag. `looks_like_announced_action` does not
-/// catch this: the prose around it ("Primero verifico herramientas básicas y
-/// red:") carries an action verb but no intent phrase, so the turn died
-/// silently with a perfectly good tool call one delimiter away from running.
+/// wrapper instead of the plain tag, so the turn died silently with a perfectly
+/// good tool call one delimiter away from running.
 ///
 /// Evidence, not a guess about intent: a `<` opening something whose name is
 /// `tool_call`/`tool_action` is a model trying to act. Prose that merely
-/// mentions the words does not match, and a false positive costs the same one
-/// round-trip the announced-action nudge already accepts.
+/// mentions the words does not match, and a false positive costs one extra
+/// model round-trip.
 pub(super) fn looks_like_malformed_tool_call(visible_response: &str) -> bool {
     const NAMES: [&str; 2] = ["tool_call", "tool_action"];
     // Whatever sits between `<` and the name is the wrapper the model invented.
@@ -224,99 +222,6 @@ pub(super) fn looks_like_malformed_tool_call(visible_response: &str) -> bool {
             }
         })
     })
-}
-
-/// Detects an assistant reply that ANNOUNCES a tool action in prose instead of
-/// emitting a `<tool_call>` block (observed with chatty models, e.g. "déjame
-/// mirar cómo están montados…" — the turn then ends with nothing executed and
-/// the user has to nudge the model manually).
-/// Deliberately conservative: an intent phrase AND an action verb must both
-/// appear, and questions to the user or conversational closers never match.
-/// A false positive costs one extra model round-trip; a false negative leaves
-/// the turn silently dead.
-pub(super) fn looks_like_announced_action(visible_response: &str) -> bool {
-    static INTENT_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    static FIRST_PERSON_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    static ACTION_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-
-    let text = visible_response.trim();
-    if text.is_empty() || text.ends_with('?') {
-        // Asking the user something is a legitimate final answer.
-        return false;
-    }
-    let lower = text.to_lowercase();
-    if lower.contains("let me know") || lower.contains("let you know") {
-        // Conversational closer, not an announced action.
-        return false;
-    }
-    // An offer that waits for the person is not an announcement: «dime y lo
-    // lanzo de nuevo» promises nothing until they answer. It matched the
-    // first-person rule below (`lanzo de`) and sent the model back twice to say
-    // the same closing sentence — three copies on screen, three model calls.
-    // Sentences that hang on the person's say-so are left out before judging
-    // the rest.
-    const WAITS_FOR_THE_PERSON: [&str; 14] = [
-        "si quieres",
-        "si prefieres",
-        "si lo deseas",
-        "si te parece",
-        "cuando quieras",
-        "dime ",
-        "avísame",
-        "avisame",
-        "if you want",
-        "if you'd like",
-        "if you like",
-        "just say",
-        "tell me",
-        "when you're ready",
-    ];
-    let lower: String = lower
-        .split(|c: char| matches!(c, '.' | '!' | '\n' | ';'))
-        .filter(|sentence| {
-            !WAITS_FOR_THE_PERSON
-                .iter()
-                .any(|marker| sentence.contains(marker))
-        })
-        .collect::<Vec<_>>()
-        .join(". ");
-    if lower.trim().is_empty() {
-        return false;
-    }
-    // Spanish announces an action in the plain present indicative far more
-    // often than with a periphrasis: "leo el README", not "voy a leer el
-    // README". The intent list below only had the periphrastic forms, so the
-    // most natural way to say it in Spanish fell straight through and the turn
-    // died — observed with Kimi: "así que elijo el de blazer".
-    //
-    // The determiner/quote/path that has to follow is what keeps this from
-    // firing on prose: it separates "elijo el de blazer" from "Leo dijo que".
-    //
-    // `listo` is deliberately absent. It is an adjective far more often than a
-    // verb in Spanish ("ya está listo"), and the determiner rule does not save
-    // it — "listo para producción" reads exactly like an announcement.
-    let first_person = FIRST_PERSON_RE.get_or_init(|| {
-        regex::Regex::new(
-            r#"\b(?:leo|miro|reviso|repaso|busco|abro|ejecuto|lanzo|corro|compruebo|verifico|valido|analizo|exploro|consulto|inspecciono|elijo|empiezo|pruebo)\s+(?:el|la|los|las|un|una|unos|unas|mi|su|este|esta|ese|esa|aquel|primero|ahora|en|de|a|con|por|para|["'`./~])"#,
-        )
-        .expect("first-person regex compiles")
-    });
-    if first_person.is_match(&lower) {
-        return true;
-    }
-    let intent = INTENT_RE.get_or_init(|| {
-        regex::Regex::new(
-            r"\b(?:let me|i'll|i will|i'm going to|i am going to|voy a|déjame|dejame|permíteme|permiteme|procedo a|ahora voy|primero voy)(?:\s|$)",
-        )
-        .expect("intent regex compiles")
-    });
-    let action = ACTION_RE.get_or_init(|| {
-        regex::Regex::new(
-            r"\b(?:check|look|inspect|read|search|explor\w*|run|list|open|examin\w*|review|verif\w*|fetch|find|grep|analy\w*|mirar|revis\w*|leer|buscar|ejecut\w*|listar|abrir|comprobar|ver)\b",
-        )
-        .expect("action regex compiles")
-    });
-    intent.is_match(&lower) && action.is_match(&lower)
 }
 
 pub(super) fn strip_named_tag_blocks(content: &str, tag: &str) -> String {
@@ -621,112 +526,6 @@ mod tests {
         // A `<` too far away must not pair with the name.
         assert!(!looks_like_malformed_tool_call(
             "<p>filler filler filler filler filler filler</p> tool_call"
-        ));
-    }
-
-    /// The exact reply Kimi ended a turn on, word for word. It announced a
-    /// read, called nothing, and the turn closed with the user staring at a
-    /// plan — the "se calla al ir a usar una tool" report.
-    ///
-    /// It missed on both halves: no periphrastic intent phrase, and `leo` /
-    /// `elijo` are present indicative where the verb list only had infinitives.
-    #[test]
-    fn spanish_present_indicative_counts_as_an_announced_action() {
-        assert!(looks_like_announced_action(
-            "Hay muchos READMEs. Para un test rápido, leo el principal de la raíz si existe, \
-             o el de uno de los proyectos propios. No hay README en la raíz, así que elijo \
-             el de blazer (parece el proyecto principal del entorno)."
-        ));
-        assert!(looks_like_announced_action(
-            "Reviso el archivo de configuración."
-        ));
-        assert!(looks_like_announced_action(
-            "Primero compruebo la ruta ./src y sigo."
-        ));
-        assert!(looks_like_announced_action("Ejecuto los tests del crate."));
-    }
-
-    /// The determiner that has to follow is the whole reason this can be
-    /// widened safely: it separates an announcement from prose that happens to
-    /// contain one of these words.
-    #[test]
-    fn prose_that_merely_contains_the_verb_is_not_an_announcement() {
-        // A name, not a verb.
-        assert!(!looks_like_announced_action(
-            "Leo dijo que el fichero estaba vacío."
-        ));
-        // An adjective, not a verb.
-        assert!(!looks_like_announced_action(
-            "Ya está listo para producción."
-        ));
-        // Past tense: a report of work done, which is a legitimate final answer.
-        assert!(!looks_like_announced_action(
-            "Revisé el README y no menciona el runner."
-        ));
-        // A question is always a legitimate ending.
-        assert!(!looks_like_announced_action(
-            "¿Reviso el archivo de configuración?"
-        ));
-    }
-
-    /// The report: a rejected video, then «Si quieres probarlo más adelante, dime
-    /// y lo lanzo de nuevo» — an offer, not an announcement. It was nudged twice.
-    #[test]
-    fn an_offer_that_waits_for_the_person_is_not_an_announcement() {
-        assert!(!looks_like_announced_action(
-            "El vídeo no se generó: rechazaste la llamada, así que no hay nada que mostrar. \
-             Si quieres probarlo más adelante, dime y lo lanzo de nuevo (puedo cambiar el \
-             prompt o el tier)."
-        ));
-        assert!(!looks_like_announced_action(
-            "Dime cuándo y lo ejecuto en el entorno de pruebas."
-        ));
-        assert!(!looks_like_announced_action(
-            "If you want, I'll run the tests afterwards."
-        ));
-        // But a real announcement next to a polite closer is still caught.
-        assert!(looks_like_announced_action(
-            "Reviso el archivo de configuración. Si quieres algo más, dime."
-        ));
-    }
-
-    #[test]
-    fn announced_action_detection() {
-        // Real k3-style failures: prose announcing intent, no <tool_call> emitted.
-        assert!(looks_like_announced_action(
-            "déjame mirar cómo están montados los dos proyectos"
-        ));
-        assert!(looks_like_announced_action(
-            "Perfecto, voy a mirar cómo están montados…"
-        ));
-        assert!(looks_like_announced_action(
-            "Let me first check what plan_write accepts and what the plans directory looks like."
-        ));
-        assert!(looks_like_announced_action("I'll run the tests now."));
-        assert!(looks_like_announced_action(
-            "I'm going to inspect the relay handler before changing it."
-        ));
-        assert!(looks_like_announced_action(
-            "Ahora voy a ejecutar los tests."
-        ));
-
-        // Legitimate final answers must NOT be nudged.
-        assert!(!looks_like_announced_action(
-            "Voy a explicarte cómo funciona el sistema."
-        ));
-        assert!(!looks_like_announced_action(
-            "La estructura del proyecto es la siguiente: crates/ y web/."
-        ));
-        assert!(!looks_like_announced_action("¿Quieres que lo revise?"));
-        assert!(!looks_like_announced_action(
-            "Let me know if you need more details."
-        ));
-        assert!(!looks_like_announced_action(
-            "I said I'd look but I didn't include the tool calls."
-        ));
-        assert!(!looks_like_announced_action(""));
-        assert!(!looks_like_announced_action(
-            "The parser lives in crates/blazer-core/src/tools/parser.rs."
         ));
     }
 

@@ -6,6 +6,7 @@ import { copyFor } from '$lib/i18n';
 import { isPlaceholderSessionTitle } from '$lib/sessionTitle';
 import { markSessionDeleted, isSessionDeleted } from '$lib/sessionTombstones';
 import { mergeInFlightAssistant } from '$lib/streamResume';
+import { forgetSessionModelFor } from '$lib/stores/sessionModel.svelte';
 
 export type Locale = 'es' | 'en';
 
@@ -709,6 +710,7 @@ export function replaceChatSessions(sessions: ChatSession[]): void {
 
 export function removeChatSession(id: string): void {
   markSessionDeleted(id);
+  forgetSessionModelFor(id);
   delete app.chatMessages[id];
   app.chatSessions = app.chatSessions.filter((session) => session.id !== id);
   if (app.activeChatId === id) {
@@ -716,6 +718,14 @@ export function removeChatSession(id: string): void {
     app.messages = [];
   }
   persistChatSessions();
+}
+
+// The stream layer (ws.svelte.ts) imports this module, not the reverse, so it
+// hands over how to settle its in-flight buffer. It runs before any switch of
+// the open chat, while app.activeChatId still names the chat being left.
+let _settleOpenStream: (() => void) | null = null;
+export function setSettleOpenStream(fn: (() => void) | null): void {
+  _settleOpenStream = fn;
 }
 
 export function hydrateServerChatSession(session: ChatSession, messages: ChatMessage[]): void {
@@ -729,6 +739,10 @@ export function hydrateServerChatSession(session: ChatSession, messages: ChatMes
     };
   }
 
+  if (app.activeChatId && app.activeChatId !== session.id) {
+    _settleOpenStream?.();
+  }
+
   // If the session we're navigating AWAY from is still generating, its live
   // transcript (including the streamed-so-far reply) exists only in
   // app.messages — stash it in the per-session buffer so background chunks
@@ -736,8 +750,12 @@ export function hydrateServerChatSession(session: ChatSession, messages: ChatMes
   if (
     app.activeChatId
     && app.activeChatId !== session.id
-    && app.generatingSessions.has(app.activeChatId)
+    && (app.isGenerating || app.generatingSessions.has(app.activeChatId))
   ) {
+    // Record it as generating: it is, and the keep-loop below and the merge on
+    // return both read generatingSessions. Only background traffic adds to that
+    // set, so a stream that was never seen in the background was not kept.
+    app.generatingSessions.add(app.activeChatId);
     app.chatMessages[app.activeChatId] = cloneMessages(app.messages);
   }
 
@@ -794,6 +812,7 @@ export function hydrateServerChatSession(session: ChatSession, messages: ChatMes
 
 export function loadChatSession(id: string): void {
   if (app.activeChatId !== id) {
+    _settleOpenStream?.();
     // Switching conversations disarms "Investigar". It belongs to the turn you
     // were about to send, and carrying it into another session turned the next
     // ordinary question there into a research run with no warning.
@@ -835,6 +854,7 @@ export function loadChatSession(id: string): void {
 }
 
 export function startNewChat(): void {
+  _settleOpenStream?.();
   if (app.isGenerating) {
     const last = app.messages.at(-1);
     if (last && last.role === 'assistant') last.done = true;

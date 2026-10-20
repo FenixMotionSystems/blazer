@@ -1047,28 +1047,13 @@ impl Agent {
                 };
                 let visible_response = strip_model_internal_blocks(&full_response);
                 let internal_only = is_model_internal_only_response(&visible_response);
-                // A prose reply that merely ANNOUNCES an action ("déjame mirar…",
-                // "let me check…") ends the turn with nothing executed — nudge the
-                // model exactly like a user would, instead of dying silently.
-                // Only in the text protocol. There the model has to write the
-                // `<tool_call>` tag itself, so narrating the action instead of
-                // writing the tag really does execute nothing (the Kimi k3
-                // failure this net was built for). With native tool calling the
-                // call travels through the API, a plain reply IS the answer, and
-                // opencode and codex both end the turn on it without reading the
-                // text; guessing "intent" from verbs there only produced false
-                // positives ("dime y lo lanzo de nuevo" ran three model calls).
-                let announced_action = !native
-                    && !internal_only
-                    && !self.prompt_tools.is_empty()
-                    && looks_like_announced_action(&visible_response);
                 // Stronger evidence than any guess about intent: the model
                 // wrote a tool call and got the wrapper wrong, so the parser
                 // saw nothing and the attempt is sitting in the visible answer.
                 let malformed_tool_call = !self.prompt_tools.is_empty()
                     && looks_like_malformed_tool_call(&visible_response);
                 if tool_calls.is_empty()
-                    && (internal_only || announced_action || malformed_tool_call)
+                    && (internal_only || malformed_tool_call)
                     && (!full_thinking.trim().is_empty() || !full_response.trim().is_empty())
                     && thinking_only_retries < 2
                     // A reply cut by the output token limit (finish_reason=length)
@@ -1082,18 +1067,6 @@ impl Agent {
                             "[System note: your previous reply contained something shaped like a tool call, but not through the native tool-calling API, so nothing was executed. Call the tool via the native API now, with no surrounding text.]".to_string()
                         } else {
                             "[System note: your previous reply contained a tool call in a wrapper this host does not accept, so nothing was executed. The only accepted form is a literal <tool_call> ... </tool_call> block containing JSON — no special tokens, no prefixes inside the tag. Emit exactly one such block now, with no surrounding text.]".to_string()
-                        }
-                    } else if announced_action {
-                        if native {
-                            format!(
-                                "[System note: your previous reply ANNOUNCED an action in prose (\"{}\") but called no tool, so nothing was executed and the turn would have ended. If you intended to act, call the tool via the native tool-calling API now, with no surrounding text; if no tool is needed, give the complete final answer in natural language.]",
-                                crate::char_safe_prefix(visible_response.trim(), 180)
-                            )
-                        } else {
-                            format!(
-                                "[System note: your previous reply ANNOUNCED an action in prose (\"{}\") but contained no <tool_call>, so nothing was executed and the turn would have ended. If you intended to act, emit exactly one valid <tool_call> block now, with no surrounding text; if no tool is needed, give the complete final answer in natural language.]",
-                                crate::char_safe_prefix(visible_response.trim(), 180)
-                            )
                         }
                     } else if native {
                         "[System note: your previous assistant turn contained only internal reasoning or a no-response placeholder, with no visible answer and no tool call. Continue now. If the user asked for an action, call the tool via the native tool-calling API; otherwise answer visibly in natural language.]".to_string()
@@ -1189,8 +1162,8 @@ impl Agent {
                 // turn on half a response. This runs AFTER persisting the
                 // partial assistant turn above so the model sees exactly where
                 // its own text stopped, and it is a different case from the
-                // announced-action/thinking-only nudge (which yields to this
-                // path when finish_reason=length).
+                // thinking-only nudge (which yields to this path when
+                // finish_reason=length).
                 if will_continue_after_truncation {
                     truncation_retries += 1;
                     self.history
@@ -4124,25 +4097,20 @@ pub(crate) mod native_loop_tests {
         );
     }
 
-    /// The text protocol keeps its net: there, narrating instead of writing the
-    /// tag really executes nothing.
+    /// Text protocol, no tool call: a reply that says "Voy a mirar el README."
+    /// ends the turn after ONE model call and is persisted as the answer. No
+    /// announced-action nudge: the detector was removed because guessing intent
+    /// from verbs produced false positives on finished answers (MiMo, 2026-10-20,
+    /// a full answer discarded and rewritten).
     #[tokio::test]
-    async fn text_mode_still_nudges_a_reply_that_narrates_an_action() {
+    async fn text_mode_reply_that_says_it_will_act_ends_the_turn_as_the_answer() {
         let dir = tempfile::TempDir::new().unwrap();
-        let provider = Arc::new(ScriptedProvider::new(vec![
-            vec![
-                StreamEvent::Token {
-                    content: "Reviso el archivo de configuración.".into(),
-                },
-                done(),
-            ],
-            vec![
-                StreamEvent::Token {
-                    content: "Listo: no hay nada que revisar.".into(),
-                },
-                done(),
-            ],
-        ]));
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: "Voy a mirar el README.".into(),
+            },
+            done(),
+        ]]));
         let (event_tx, _event_rx) = mpsc::channel(64);
         let mut agent = AgentBuilder::new()
             .main_provider(provider.clone())
@@ -4158,8 +4126,22 @@ pub(crate) mod native_loop_tests {
             .expect("turn completes");
         assert_eq!(
             provider.inputs.lock().unwrap().len(),
-            2,
-            "the text protocol sends the nudge"
+            1,
+            "no nudge, no second call"
+        );
+        assert!(
+            agent
+                .history
+                .iter()
+                .any(|m| m.role == "assistant" && m.content == "Voy a mirar el README."),
+            "the reply is persisted as the answer"
+        );
+        assert!(
+            agent
+                .history
+                .iter()
+                .all(|m| !m.content.contains("[System note")),
+            "no system note was injected"
         );
     }
 

@@ -547,10 +547,6 @@ pub struct App {
     // Tool executor for client-side tool execution in server mode
     tool_executor: Arc<blazer_core::ToolExecutor>,
 
-    // Undo/redo stacks for the input field: (text, cursor)
-    undo_stack: Vec<(String, usize)>,
-    redo_stack: Vec<(String, usize)>,
-
     // --- Parallel session management ---
     pub(crate) sessions: std::collections::HashMap<String, session_state::TuiSessionState>,
     pub(crate) active_session_id: Option<String>,
@@ -762,8 +758,6 @@ impl Default for App {
             input_selection_anchor: None,
             last_input_available_width: 0,
             tool_executor: Arc::new(blazer_core::ToolExecutor::new()),
-            undo_stack: Vec::new(),
-            redo_stack: Vec::new(),
             sessions,
             active_session_id: Some(initial_id),
             session_events_tx,
