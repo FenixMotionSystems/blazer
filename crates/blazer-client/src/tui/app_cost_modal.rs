@@ -109,6 +109,51 @@ pub struct CostModal {
     merged_version: u64,
 }
 
+/// Fetch `GET /api/ledger` into a shared `ServerLedger` from places that are
+/// not the cost modal — the session header. Same wire and parsing as
+/// [`CostModal::fetch_server`], with the period supplied by the caller.
+pub fn fetch_server_spend(
+    url: String,
+    state: std::sync::Arc<std::sync::Mutex<ServerLedger>>,
+    since: String,
+) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    handle.spawn(async move {
+        let base = App::server_http_base_url(&url);
+        let answer = async {
+            let response = App::server_http_client()
+                .get(format!("{base}/api/ledger"))
+                .query(&[("since", since.as_str())])
+                .send()
+                .await
+                .map_err(|e| format!("could not reach the server: {e}"))?;
+            if !response.status().is_success() {
+                return Err(format!("the server answered {}", response.status()));
+            }
+            let json: serde_json::Value = response
+                .json()
+                .await
+                .map_err(|e| format!("unreadable answer: {e}"))?;
+            parse_server_ledger(&json)
+        }
+        .await;
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        match answer {
+            Ok((status, entries)) => {
+                guard.status = status;
+                guard.entries = entries;
+                guard.version += 1;
+            }
+            Err(error) => {
+                guard.status = ServerStatus::Failed(error);
+                guard.version += 1;
+            }
+        }
+    });
+}
+
 /// What the server answered to `GET /api/ledger`.
 #[derive(Default)]
 pub struct ServerLedger {

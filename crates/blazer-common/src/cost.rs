@@ -367,7 +367,21 @@ pub fn cost_for_model_using(
     // ...but that merge replaces the catalogue entry wholesale, so a user file
     // pinning one model's price would otherwise blank the prices of every other
     // model on that provider. Fall through to models.dev per model.
-    resolve_cost(manual, catalog_cost(provider, model))
+    let priced = resolve_cost(manual, catalog_cost(provider, model));
+    if priced.is_some() {
+        return priced;
+    }
+    // Last resort: the pair did not resolve, usually because the provider
+    // reached the ledger as "unknown" (a call path that never set one). The
+    // model id usually still carries its origin, and `cost_in_entry` matches
+    // by bare model id, so sweep every catalogue entry for the model. Those
+    // calls price like their twins instead of landing in the unpriced pile
+    // (2026-10-21: 110 calls unpriced in the cost modal).
+    let q = bare_model_id(model);
+    if q.is_empty() {
+        return None;
+    }
+    models_dev_entries().iter().find_map(|entry| cost_in_entry(entry, model))
 }
 
 /// [`cost_for_model_using`] for many models of one provider at once, reading

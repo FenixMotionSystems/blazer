@@ -62,6 +62,13 @@ pub(super) struct SpendCache {
     refreshed: Option<Instant>,
     ids: Vec<String>,
     value: SessionSpend,
+    /// The server's side of the ledger, when the TUI is talking to one.
+    /// /cost merged it since it exists; the header kept reading only this
+    /// computer's files, so a server-side session showed $0.00+ while the
+    /// real spend sat one keypress away (2026-10-21).
+    server: std::sync::Arc<std::sync::Mutex<super::app_cost_modal::ServerLedger>>,
+    /// Last server fetch, so a once-a-second refresh does not hammer it.
+    server_fetched: Option<Instant>,
 }
 
 impl App {
@@ -115,17 +122,40 @@ impl App {
             return;
         }
         let Some(active) = ledger::active() else {
-            self.spend_cache = SpendCache {
-                refreshed: Some(now),
-                ids,
-                value: SessionSpend::default(),
-            };
+            self.spend_cache.refreshed = Some(now);
+            self.spend_cache.ids = ids;
+            self.spend_cache.value = SessionSpend::default();
             return;
         };
         let today = chrono::Utc::now();
         let this_month = today.format("%Y-%m").to_string();
-        let mut value =
-            SessionSpend::from_entries(active.read_month_cached(&this_month).iter(), &ids);
+        // Ask the server for its side now and then; merge whatever it has.
+        if self.resolved_connection_mode_snapshot() == "server" {
+            let url = self.resolved_server_url_snapshot();
+            if !url.trim().is_empty() {
+                let due = self
+                    .spend_cache
+                    .server_fetched
+                    .is_none_or(|at| now.duration_since(at) > Duration::from_secs(60));
+                if due {
+                    self.spend_cache.server_fetched = Some(now);
+                    super::app_cost_modal::fetch_server_spend(
+                        url,
+                        self.spend_cache.server.clone(),
+                        chrono::Utc::now().format("%Y-%m-01").to_string(),
+                    );
+                }
+            }
+        }
+        let local = active.read_month_cached(&this_month);
+        let server = self
+            .spend_cache
+            .server
+            .lock()
+            .map(|g| g.entries.clone())
+            .unwrap_or_default();
+        let merged = super::app_cost_modal::merge_entries(&local, &server);
+        let mut value = SessionSpend::from_entries(merged.iter(), &ids);
         // A conversation that straddles midnight on the 1st.
         if today.format("%d").to_string() == "01" {
             let last_month = (today - chrono::Duration::days(1))
@@ -139,20 +169,16 @@ impl App {
             value.image_usd += earlier.image_usd;
             value.video_usd += earlier.video_usd;
         }
-        self.spend_cache = SpendCache {
-            refreshed: Some(now),
-            ids,
-            value,
-        };
+        self.spend_cache.refreshed = Some(now);
+        self.spend_cache.ids = ids;
+        self.spend_cache.value = value;
     }
 
     #[cfg(test)]
     pub(super) fn set_session_spend_for_tests(&mut self, value: SessionSpend) {
-        self.spend_cache = SpendCache {
-            refreshed: Some(Instant::now()),
-            ids: self.conversation_ledger_ids(),
-            value,
-        };
+        self.spend_cache.refreshed = Some(Instant::now());
+        self.spend_cache.ids = self.conversation_ledger_ids();
+        self.spend_cache.value = value;
     }
 
     pub(super) fn session_spend(&self) -> &SessionSpend {
