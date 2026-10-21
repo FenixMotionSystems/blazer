@@ -1,5 +1,16 @@
 use super::*;
 
+/// A settings change made mid-generation cannot retarget the call in flight —
+/// say so instead of leaving the person guessing when it lands. Quiet when the
+/// agent is idle: then it lands now.
+fn next_turn_note(busy: bool) -> &'static str {
+    if busy {
+        "  ·  se aplica en el siguiente turno (la generación en curso sigue con lo anterior)"
+    } else {
+        ""
+    }
+}
+
 impl App {
     pub(crate) fn handle_command(&mut self, cmd: &str) {
         let parts: Vec<&str> = cmd.split_whitespace().collect();
@@ -876,15 +887,27 @@ impl App {
                         }) {
                             Ok(path) => {
                                 self.clear_server_backend_cache();
-                                self.status = if self.llm_from_env_snapshot().is_ok() {
-                                    AppStatus::Ready
-                                } else {
-                                    AppStatus::Error(
-                                        "Crea blazer-client.toml, ~/.blazer/client.toml o blazer-server.toml"
-                                            .to_string(),
-                                    )
-                                };
-                                format!("Modo directo activado  —  guardado en {}", path)
+                                // The status of a running turn belongs to the
+                                // turn: writing Ready/Error over it made the UI
+                                // think the generation had ended — the reason
+                                // this command used to be queued. The switch
+                                // lands on the next turn instead (the agent is
+                                // rebuilt per turn).
+                                if !self.is_agent_busy() {
+                                    self.status = if self.llm_from_env_snapshot().is_ok() {
+                                        AppStatus::Ready
+                                    } else {
+                                        AppStatus::Error(
+                                            "Crea blazer-client.toml, ~/.blazer/client.toml o blazer-server.toml"
+                                                .to_string(),
+                                        )
+                                    };
+                                }
+                                format!(
+                                    "Modo directo activado  —  guardado en {}{}",
+                                    path,
+                                    next_turn_note(self.is_agent_busy())
+                                )
                             }
                             Err(error) => format!("No se pudo cambiar a modo directo: {}", error),
                         }
@@ -912,11 +935,12 @@ impl App {
                                     }
                                 };
                                 format!(
-                                    "Modo server activado\nserver_url: {}\nconfig: {}\nWS chat: {}{}",
+                                    "Modo server activado\nserver_url: {}\nconfig: {}\nWS chat: {}{}{}",
                                     url.trim(),
                                     path,
                                     Self::server_chat_ws_url(url.trim()),
-                                    refresh_note
+                                    refresh_note,
+                                    next_turn_note(self.is_agent_busy())
                                 )
                             }
                             Err(error) => format!("No se pudo guardar server_url: {}", error),

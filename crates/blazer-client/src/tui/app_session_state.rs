@@ -93,6 +93,40 @@ pub(super) fn slash_command_is_ui_only(command: &str) -> bool {
             | "/th"
             | "/lang"
             | "/language"
+            // Requested 2026-10-21: a slash command answers INSTANTLY and is
+            // launchable mid-generation; its effect lands on the next turn
+            // (the agent is rebuilt per turn). `/server` here is "de server a
+            // directo" — the exact case that used to sit "En cola". Config
+            // writes (/apiformat, /server), independent work with its own
+            // feedback (/recap, /probe, /key), read-only screens (/cost) and
+            // capability toggles are that class. `/goal` and `/ask` answer at
+            // once and queue only their MESSAGE — the message waits its turn,
+            // the command never does.
+            | "/server"
+            | "/srv"
+            | "/apiformat"
+            | "/af"
+            | "/cost"
+            | "/spend"
+            | "/key"
+            | "/k"
+            | "/probe"
+            | "/pb"
+            | "/recap"
+            | "/rc"
+            | "/computer-use"
+            | "/cu"
+            | "/browser"
+            | "/br"
+            | "/exa"
+            | "/new"
+            | "/n"
+            | "/rename"
+            | "/rn"
+            | "/goal"
+            | "/g"
+            | "/ask"
+            | "/a"
     )
 }
 
@@ -1529,12 +1563,31 @@ mod routing_tests {
 
     #[test]
     fn state_mutating_commands_still_queue_while_busy() {
-        // /compact folds the running session and /sync moves session data —
-        // those genuinely have to wait for the turn.
-        for cmd in [
-            "/compact", "/cmp", "/sync", "/login", "/goal", "/revert", "/server",
-        ] {
+        // /compact folds the running session, /sync moves session data and
+        // /revert rewrites the history under the running turn's feet — those
+        // genuinely have to wait for the turn.
+        for cmd in ["/compact", "/cmp", "/sync", "/revert"] {
             assert!(!slash_command_is_ui_only(cmd), "{cmd} must NOT be UI-only");
+        }
+    }
+
+    #[test]
+    fn settings_commands_answer_instantly_while_busy() {
+        // Requested 2026-10-21: a slash command answers INSTANTLY and is
+        // launchable mid-generation; its effect lands on the next turn (the
+        // agent is rebuilt per turn). `/server` here is "de server a directo"
+        // — the exact case that used to sit "En cola". /goal and /ask answer
+        // at once and queue only their MESSAGE: the message waits its turn,
+        // the command never does.
+        for cmd in [
+            "/server", "/srv", "/apiformat", "/af", "/cost", "/spend", "/key", "/k", "/probe",
+            "/pb", "/recap", "/rc", "/computer-use", "/cu", "/browser", "/br", "/exa", "/new",
+            "/n", "/rename", "/rn", "/goal", "/g", "/ask", "/a",
+        ] {
+            assert!(slash_command_is_ui_only(cmd), "{cmd} must be UI-only");
+            // Their arms live in the SYNC handler; flagging them async would
+            // route them to a dispatcher with no arm for them.
+            assert!(!command_needs_async(cmd), "{cmd} must not route to async");
         }
     }
 
