@@ -434,6 +434,13 @@ impl Agent {
                 // said, which is not the same as zero.
                 let mut cache_read: Option<u64> = None;
                 let mut cache_written: Option<u64> = None;
+                // Same reset for what the last call REPORTED: a call cut
+                // mid-stream (steer, pause, cancel) never says, and its partial
+                // turn must not carry the previous call's token counts (seen
+                // 2026-10-21: a "[detenido]" block showing the full tokens of
+                // the call before it).
+                last_call_input_tokens = 0;
+                last_call_output_tokens = 0;
                 // Native tool turns must never route/drop/cut text at a
                 // tool tag: their calls come through the API, so a literal
                 // tag in the stream can only be prose about the format.
