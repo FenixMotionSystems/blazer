@@ -114,7 +114,6 @@ pub fn parse_tool_calls(text: &str, allowed_tools: &[ToolType]) -> Vec<ToolCallR
     let mut calls = Vec::new();
     let mut remaining = text;
     let mut in_fence = false;
-
     while let Some((start, open_len)) = find_next_tool_open(remaining) {
         if remaining[..start].matches("```").count() % 2 == 1 {
             in_fence = !in_fence;
@@ -146,7 +145,16 @@ pub fn parse_tool_calls(text: &str, allowed_tools: &[ToolType]) -> Vec<ToolCallR
                     tracing::debug!(name = %name, "tool_call parsed ok");
                     calls.push(resolve_call(name, args, allowed_tools));
                 }
-                None => calls.push(malformed_call(json_str)),
+                None => match parse_xml_tool_call(json_str) {
+                    Some((name, args)) => {
+                        tracing::warn!(
+                            name = %name,
+                            "tool_call arrived in an XML shape; parsed it instead of failing"
+                        );
+                        calls.push(resolve_call(name, args, allowed_tools));
+                    }
+                    None => calls.push(malformed_call(json_str)),
+                },
             }
             remaining = &after_open[end + close_len..];
         } else {
@@ -158,7 +166,16 @@ pub fn parse_tool_calls(text: &str, allowed_tools: &[ToolType]) -> Vec<ToolCallR
                     tracing::debug!(name = %name, "truncated tool_call parsed ok");
                     calls.push(resolve_call(name, args, allowed_tools));
                 }
-                None => calls.push(malformed_call(json_str)),
+                None => match parse_xml_tool_call(json_str) {
+                    Some((name, args)) => {
+                        tracing::warn!(
+                            name = %name,
+                            "tool_call arrived in an XML shape; parsed it instead of failing"
+                        );
+                        calls.push(resolve_call(name, args, allowed_tools));
+                    }
+                    None => calls.push(malformed_call(json_str)),
+                },
             }
             break;
         }
@@ -540,6 +557,94 @@ pub(crate) fn strip_tool_markup(text: &str) -> String {
     out.push_str(&text[cursor..]);
     out
 }
+
+
+/// Parse a tool call written in one of the XML shapes models drift to when the
+/// JSON block is not what their training produced: the generic function-call
+/// syntax (open tag function=NAME with parameter children) and the invoke
+/// wrapper style (function_calls / invoke with parameter children). Seen on
+/// 2026-10-21 arriving from mimo-v2.6-flash on Windows and Linux inside a
+/// tool-call block: the JSON parse failed, the call was answered as
+/// malformed, and the model burned turns re-explaining formats instead of
+/// working. Returns the tool name and its arguments; None when raw is
+/// neither shape.
+fn parse_xml_tool_call(raw: &str) -> Option<(String, serde_json::Value)> {
+    const GT_CH: char = '>';
+    const FN: &str = "<function=";
+    const FN_END: &str = "</function>";
+    const INVOKE: &str = "<invoke";
+    const INVOKE_END: &str = "</invoke>";
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix(FN) {
+        let name_end = rest.find(GT_CH)?;
+        let name = rest[..name_end].trim().to_string();
+        let body_start = name_end + 1;
+        let body_end = rest[body_start..]
+            .find(FN_END)
+            .map(|i| body_start + i)
+            .unwrap_or(rest.len());
+        let mut args = serde_json::Map::new();
+        insert_xml_params(&rest[body_start..body_end], &mut args);
+        return Some((name, serde_json::Value::Object(args)));
+    }
+    let invoke_at = trimmed.find(INVOKE)?;
+    let after = &trimmed[invoke_at + INVOKE.len()..];
+    let open_end = after.find(GT_CH)?;
+    let name = xml_attr(&after[..open_end], "name")?;
+    let body_start = open_end + 1;
+    let body_end = after[body_start..]
+        .find(INVOKE_END)
+        .map(|i| body_start + i)
+        .unwrap_or(after.len());
+    let mut args = serde_json::Map::new();
+    insert_xml_params(&after[body_start..body_end], &mut args);
+    Some((name, serde_json::Value::Object(args)))
+}
+
+/// Read a key=value attribute out of an XML open tag.
+fn xml_attr(attrs: &str, key: &str) -> Option<String> {
+    let pat = format!("{key}=\"");
+    let at = attrs.find(&pat)?;
+    let rest = &attrs[at + pat.len()..];
+    let end = rest.find(DQ_CH)?;
+    Some(rest[..end].to_string())
+}
+
+/// Collect parameter children into args, whichever spelling arrived:
+/// parameter=VALUE open tags or parameter name=VALUE open tags. Values parse
+/// as JSON scalars when they are one and stay strings otherwise, so numeric
+/// fields (offset, limit) still reach the tools typed as numbers.
+fn insert_xml_params(body: &str, args: &mut serde_json::Map<String, serde_json::Value>) {
+    const GT_CH: char = '>';
+    const PARAM: &str = "<parameter";
+    const PARAM_END: &str = "</parameter>";
+    let mut rest = body;
+    while let Some(start) = rest.find(PARAM) {
+        let after = &rest[start + PARAM.len()..];
+        let Some(open_end) = after.find(GT_CH) else {
+            break;
+        };
+        let attrs = &after[..open_end];
+        let key = match attrs.strip_prefix('=') {
+            Some(bare) => Some(bare.trim().trim_matches(DQ_CH).to_string()),
+            None => xml_attr(attrs, "name"),
+        };
+        let body_start = open_end + 1;
+        let body_end = after[body_start..]
+            .find(PARAM_END)
+            .map(|i| body_start + i)
+            .unwrap_or(after.len());
+        let value = after[body_start..body_end].trim().to_string();
+        if let Some(key) = key.filter(|k| !k.is_empty()) {
+            let parsed = serde_json::from_str::<serde_json::Value>(&value)
+                .unwrap_or_else(|_| serde_json::Value::String(value));
+            args.insert(key, parsed);
+        }
+        rest = &after[body_end..];
+    }
+}
+
+const DQ_CH: char = '"';
 
 fn balanced_json_prefix(s: &str) -> Option<(&str, &str)> {
     let mut start = None;
@@ -1199,10 +1304,19 @@ fn repair_json_strings(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 64);
     let mut in_string = false;
     let mut escaped = false;
-    for ch in s.chars() {
+    let mut chars = s.chars().peekable();
+    while let Some(ch) = chars.next() {
         if escaped {
             escaped = false;
-            out.push(ch);
+            // `C:\Users\…` writes a backslash JSON does not accept (`\U`).
+            // Doubling it keeps the path as written instead of failing the
+            // whole call.
+            if matches!(ch, '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' | 'u') {
+                out.push(ch);
+            } else {
+                out.push('\\');
+                out.push(ch);
+            }
             continue;
         }
         if ch == '\\' && in_string {
@@ -1496,6 +1610,49 @@ mod tests {
     /// The canonical rebuild of a persisted reply keeps the model's prose and
     /// re-renders its calls, so `strip_tool_markup` has to cut exactly what the
     /// parser acts on: not a word more, and not a tag less.
+
+    #[test]
+    fn xml_function_style_call_is_parsed() {
+        let raw = "<function=bash><parameter=command>ls -la</parameter><parameter=description>list</parameter></function>";
+        let (name, args) = parse_xml_tool_call(raw).expect("xml call parses");
+        assert_eq!(name, "bash");
+        assert_eq!(args["command"], "ls -la");
+        assert_eq!(args["description"], "list");
+    }
+
+    #[test]
+    fn xml_invoke_style_call_is_parsed() {
+        let raw = r#"<function_calls><invoke name="read_file"><parameter name="path">src/main.rs</parameter></invoke></function_calls>"#;
+        let (name, args) = parse_xml_tool_call(raw).expect("invoke call parses");
+        assert_eq!(name, "read_file");
+        assert_eq!(args["path"], "src/main.rs");
+    }
+
+    #[test]
+    fn xml_call_numeric_parameters_stay_numbers() {
+        let raw = r#"<function=read_file><parameter=path>f</parameter><parameter=limit>15</parameter></function>"#;
+        let (_, args) = parse_xml_tool_call(raw).expect("parses");
+        assert_eq!(args["limit"], serde_json::json!(15));
+    }
+
+    #[test]
+    fn an_xml_payload_inside_a_tool_block_runs_instead_of_failing() {
+        let xml = "<function=bash><parameter=command>git status</parameter></function>";
+        let text = format!("antes {} despues", json_block(xml));
+        let calls = parse_tool_calls(&text, &[ToolType::Bash]);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "bash");
+        assert_eq!(calls[0].arguments["command"], "git status");
+    }
+
+    #[test]
+    fn windows_path_with_invalid_escapes_survives_json_repair() {
+        let raw = r#"{"name": "read_file", "arguments": {"path": "C:\Users\javi\log.txt"}}"#;
+        let calls = parse_tool_calls(&json_block(raw), &[ToolType::ReadFile]);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].arguments["path"], "C:\\Users\\javi\\log.txt");
+    }
+
     #[test]
     fn strip_tool_markup_cuts_exactly_what_the_parser_reads() {
         let block = json_block(r#"{"name":"read_file","arguments":{"path":"a.rs"}}"#);
