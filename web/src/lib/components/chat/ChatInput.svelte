@@ -7,8 +7,10 @@
   import { design } from '$lib/stores/design.svelte';
   import AttachPopover      from '$lib/components/ui/AttachPopover.svelte';
   import { sendChatMessage, stopGeneration } from '$lib/stores/ws.svelte';
-  import { app, ensureCanvasState, requestChatSearchFocus, ensureActiveChatSessionId, updateActiveChatSession, toggleDeepResearch } from '$lib/stores/app.svelte';
-  import { conn, serverAssetUrl, serverFetch, effectiveServerUrl } from '$lib/stores/connection.svelte';
+  import { app, ensureCanvasState, requestChatSearchFocus, ensureActiveChatSessionId, updateActiveChatSession, toggleDeepResearch, startNewChat } from '$lib/stores/app.svelte';
+  import { conn, serverAssetUrl, serverFetch, effectiveServerUrl, isServerMode as isServerConnectionMode, persistConfig, probeServer, selectBackend } from '$lib/stores/connection.svelte';
+  import { applyModelSelection, applyEffortSelection, openModelModal } from '$lib/stores/modelSelection.svelte';
+  import { runSlash, type SlashDeps } from '$lib/chat/commands';
   import { hasSoftKeyboard, shouldSendOnEnter } from '$lib/softKeyboard';
   import type { AttachType, Attachment } from '$lib/types';
 
@@ -337,7 +339,49 @@
     }
   }
 
-  function send() {
+  function slashDeps(): SlashDeps {
+    return {
+      isServerMode: () => isServerConnectionMode(conn.config),
+      activeProviderId: () => conn.backend?.activeProviderId ?? null,
+      activeModel: () => conn.backend?.activeModel ?? conn.config.model ?? null,
+      setServerModel: (m) => applyModelSelection(m, conn.backend?.activeProviderId ?? null),
+      setServerProvider: (p) => selectBackend(p),
+      setDirectModel: (m) => {
+        conn.config.model = m;
+        persistConfig();
+        void probeServer();
+      },
+      setEffort: (v) =>
+        applyEffortSelection(
+          conn.backend?.activeProviderId ?? '',
+          conn.backend?.activeModel ?? conn.config.model ?? '',
+          v,
+        ),
+      setConnectionMode: (m) => {
+        conn.config.mode = m;
+        // Leave serverUrl empty on purpose: empty means same-origin (talk to
+        // the server that served this page), which is the right default.
+        persistConfig();
+      },
+      clearChat: () => {
+        app.messages = [];
+        updateActiveChatSession();
+      },
+      newChat: () => startNewChat(),
+      isBusy: () => app.isGenerating,
+    };
+  }
+
+  function pushSystemNote(note: string) {
+    app.messages.push({
+      id: crypto.randomUUID(),
+      role: 'system',
+      content: note,
+      timestamp: new Date().toISOString(),
+    });
+  }
+
+  async function send() {
     if (!text.trim() && !pending.length) return;
     // Don't send a chip the server hasn't registered yet — it would arrive with
     // no id and the agent would never see the document.
@@ -356,6 +400,22 @@
       text = '';
       if (taEl) taEl.style.height = 'auto';
       return;
+    }
+    // Slash commands answer INSTANTLY and are launchable mid-generation: they
+    // never become a chat message and never an injection into the running turn
+    // (2026-10-21: "el comando slash responde de forma instantanea, no a la
+    // cola"). Only the chat composer — a caller-supplied `onsend` owns its own
+    // semantics.
+    if (!onsend && text.trim().startsWith('/')) {
+      const result = await runSlash(text.trim(), slashDeps(), app.locale);
+      if (result.kind !== 'passthrough') {
+        if (result.kind === 'answer') pushSystemNote(result.text);
+        else openModelModal();
+        text = '';
+        pending = [];
+        if (taEl) taEl.style.height = 'auto';
+        return;
+      }
     }
     // Cleared before the hand-off, not after. Sending can switch the open chat (a
     // new chat gets its id here), and the draft effect saves the box's text at

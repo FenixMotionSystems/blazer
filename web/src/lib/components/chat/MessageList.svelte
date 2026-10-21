@@ -211,7 +211,11 @@
 </script>
 
 {#each messages as msg (msg.id)}
-  {#if msg.kind === 'compaction'}
+  {#if msg.role === 'system'}
+    <!-- Instant slash-command answers and host notices: a dim note, not a
+         bubble — nobody said it and nobody answered it. -->
+    <div class="system-note">{msg.content}</div>
+  {:else if msg.kind === 'compaction'}
     <!-- Distinct, non-bubble marker overlaid on the background. Expandable
          when there is a summary/report to show (design point D). -->
     <div class="compaction-marker">
@@ -608,6 +612,13 @@
 .compaction-marker {
   display: flex; align-items: center; gap: 10px;
   margin: 16px 6px; user-select: none;
+}
+.system-note {
+  margin: 10px 6px; padding: 6px 10px;
+  font-size: 12px; color: var(--text-3);
+  border-left: 2px solid var(--border);
+  white-space: pre-wrap;
+  user-select: text;
 }
 .compaction-rule {
   flex: 1; height: 1px;

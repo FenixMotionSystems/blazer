@@ -1,0 +1,114 @@
+import { describe, test, expect } from 'bun:test';
+import { parseSlash, runSlash, type SlashDeps } from './commands';
+
+function deps(overrides: Partial<SlashDeps> = {}): SlashDeps & { calls: string[] } {
+  const calls: string[] = [];
+  return {
+    calls,
+    isServerMode: () => true,
+    activeProviderId: () => 'primalabs',
+    activeModel: () => 'mimo-v2.6-pro',
+    setServerModel: async (m) => void calls.push(`setServerModel(${m})`),
+    setServerProvider: async (p) => void calls.push(`setServerProvider(${p})`),
+    setDirectModel: (m) => void calls.push(`setDirectModel(${m})`),
+    setEffort: async (v) => void calls.push(`setEffort(${v})`),
+    setConnectionMode: (m) => void calls.push(`setConnectionMode(${m})`),
+    clearChat: () => void calls.push('clearChat'),
+    newChat: () => void calls.push('newChat'),
+    isBusy: () => false,
+    ...overrides,
+  };
+}
+
+describe('parseSlash', () => {
+  test('splits name and argument', () => {
+    expect(parseSlash('/model  mimo-v2.6-flash')).toEqual({ name: '/model', arg: 'mimo-v2.6-flash' });
+    expect(parseSlash('/help')).toEqual({ name: '/help', arg: '' });
+  });
+
+  test('a message that is not a command is passthrough', () => {
+    expect(parseSlash('hola, ¿qué tal?')).toBeNull();
+    expect(parseSlash('ls /foo')).toBeNull();
+    expect(parseSlash('')).toBeNull();
+  });
+});
+
+describe('runSlash', () => {
+  test('unknown commands answer instantly instead of reaching the model', async () => {
+    const d = deps();
+    const r = await runSlash('/shrug', d);
+    expect(r.kind).toBe('answer');
+    expect((r as { text: string }).text).toContain('/shrug');
+    expect(d.calls).toEqual([]);
+  });
+
+  test('model switches land through the right path for the mode', async () => {
+    const server = deps();
+    const r = await runSlash('/model mimo-v2.6-flash', server);
+    expect(server.calls).toEqual(['setServerModel(mimo-v2.6-flash)']);
+    expect((r as { text: string }).text).toContain('mimo-v2.6-flash');
+
+    const direct = deps({ isServerMode: () => false });
+    await runSlash('/lm qwen3', direct);
+    expect(direct.calls).toEqual(['setDirectModel(qwen3)']);
+  });
+
+  test('model without argument opens the picker instead of answering', async () => {
+    const r = await runSlash('/model', deps());
+    expect(r.kind).toBe('open-model');
+  });
+
+  test('effort validates its level and clears on auto', async () => {
+    const d = deps();
+    await runSlash('/effort xhigh', d);
+    expect(d.calls).toEqual(['setEffort(xhigh)']);
+    await runSlash('/e auto', d);
+    expect(d.calls).toEqual(['setEffort(xhigh)', 'setEffort()']);
+    const bad = await runSlash('/effort turbo', deps());
+    expect((bad as { text: string }).text).toContain('/effort');
+  });
+
+  test('effort in direct mode says the mode has none — and names no tool', async () => {
+    const d = deps({ isServerMode: () => false });
+    const r = await runSlash('/effort high', d);
+    expect((r as { text: string }).text).toContain('directo');
+    expect(d.calls).toEqual([]);
+  });
+
+  test('connection mode switches answer instantly', async () => {
+    const d = deps();
+    await runSlash('/direct', d);
+    await runSlash('/server', d);
+    expect(d.calls).toEqual(['setConnectionMode(direct)', 'setConnectionMode(server)']);
+  });
+
+  test('mid-generation answers say the change lands next turn', async () => {
+    const d = deps({ isBusy: () => true });
+    const r = await runSlash('/model mimo-v2.6-flash', d);
+    const text = (r as { text: string }).text;
+    expect(text).toContain('siguiente turno');
+  });
+
+  test('quiet when idle: the change lands now', async () => {
+    const r = await runSlash('/model mimo-v2.6-flash', deps({ isBusy: () => false }));
+    expect((r as { text: string }).text).not.toContain('siguiente turno');
+  });
+
+  test('help and unknown never go to the model, aliases included', async () => {
+    for (const cmd of ['/help', '/h', '/?', '/clear', '/c', '/new', '/n']) {
+      const d = deps();
+      const r = await runSlash(cmd, d);
+      expect(r.kind).toBe('answer');
+    }
+    const d = deps();
+    await runSlash('/c', d);
+    expect(d.calls).toEqual(['clearChat']);
+    await runSlash('/n', d);
+    expect(d.calls).toEqual(['clearChat', 'newChat']);
+  });
+
+  test('a plain message is passthrough', async () => {
+    const r = await runSlash('explica el IRS2092', deps());
+    expect(r.kind).toBe('passthrough');
+  });
+});

@@ -1,0 +1,179 @@
+/**
+ * Slash commands for the web chat.
+ *
+ * A command answers INSTANTLY and is launchable mid-generation — it never
+ * enters the message queue or the inject path (2026-10-21: "el comando slash
+ * responde de forma instantanea, no a la cola… 100% necesario que se pueda
+ * lanzar en plena generacion"). A settings change cannot retarget the call in
+ * flight: it lands on the next turn (the server rebuilds the agent per turn),
+ * and the reply says so when a generation is running.
+ *
+ * Pure over `SlashDeps` so the routing is unit-testable without stores.
+ */
+
+import type { Locale } from '$lib/stores/app.svelte';
+
+export type SlashResult =
+  | { kind: 'answer'; text: string }
+  | { kind: 'open-model' }
+  | { kind: 'passthrough' };
+
+export interface SlashDeps {
+  isServerMode(): boolean;
+  activeProviderId(): string | null;
+  activeModel(): string | null;
+  /** Server mode: provider + model selection through the backend API. */
+  setServerModel(model: string): Promise<void>;
+  /** Server mode: switch the active provider (keeps its own active model). */
+  setServerProvider(providerId: string): Promise<void>;
+  /** Direct mode: the model id in the local connection config. */
+  setDirectModel(model: string): void;
+  /** '' clears the level (auto). Server mode only. */
+  setEffort(value: string): Promise<void>;
+  setConnectionMode(mode: 'direct' | 'server'): void;
+  clearChat(): void;
+  newChat(): void;
+  isBusy(): boolean;
+}
+
+export function parseSlash(input: string): { name: string; arg: string } | null {
+  const trimmed = input.trim();
+  if (!trimmed.startsWith('/')) return null;
+  const m = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(trimmed);
+  if (!m) return null;
+  return { name: `/${m[1].toLowerCase()}`, arg: (m[2] ?? '').trim() };
+}
+
+const T = {
+  es: {
+    help: [
+      'Comandos (responden al instante, también en plena generación):',
+      '/model <modelo> — cambiar de modelo (siguiente turno)',
+      '/effort <low|medium|high|xhigh|auto> — esfuerzo de razonamiento',
+      '/provider <id> — cambiar de proveedor (modo server)',
+      '/server | /direct — modo de conexión',
+      '/clear — vaciar la conversación · /new — chat nuevo',
+      '/help — esto',
+    ].join('\n'),
+    nextTurn: '  ·  se aplica en el siguiente turno (la generación en curso sigue con lo anterior)',
+    modelOk: (m: string) => `Modelo: ${m}`,
+    modelUsage: 'Uso: /model <modelo>  (sin argumento abre el selector)',
+    effortOk: (v: string) => `Reasoning effort: ${v}`,
+    effortUsage: 'Uso: /effort <low|medium|high|xhigh|auto>',
+    effortDirect: 'El modo directo no expone reasoning effort.',
+    providerOk: (p: string) => `Proveedor: ${p}`,
+    providerUsage: 'Uso: /provider <id>  (sin argumento abre el selector)',
+    providerDirect: 'En modo directo no hay proveedor del server que cambiar.',
+    modeOk: (m: string) => `Modo de conexión: ${m}`,
+    cleared: 'Conversación vaciada.',
+    newChat: 'Chat nuevo listo.',
+    unknown: (c: string) => `Comando desconocido: ${c}  —  /help lista los que hay.`,
+  },
+  en: {
+    help: [
+      'Commands (instant answers, mid-generation included):',
+      '/model <model> — switch model (next turn)',
+      '/effort <low|medium|high|xhigh|auto> — reasoning effort',
+      '/provider <id> — switch provider (server mode)',
+      '/server | /direct — connection mode',
+      '/clear — clear the conversation · /new — new chat',
+      '/help — this',
+    ].join('\n'),
+    nextTurn: '  ·  takes effect next turn (the running generation keeps the old one)',
+    modelOk: (m: string) => `Model: ${m}`,
+    modelUsage: 'Usage: /model <model>  (no argument opens the picker)',
+    effortOk: (v: string) => `Reasoning effort: ${v}`,
+    effortUsage: 'Usage: /effort <low|medium|high|xhigh|auto>',
+    effortDirect: 'Direct mode does not expose reasoning effort.',
+    providerOk: (p: string) => `Provider: ${p}`,
+    providerUsage: 'Usage: /provider <id>  (no argument opens the picker)',
+    providerDirect: 'Direct mode has no server provider to switch.',
+    modeOk: (m: string) => `Connection mode: ${m}`,
+    cleared: 'Conversation cleared.',
+    newChat: 'New chat ready.',
+    unknown: (c: string) => `Unknown command: ${c}  —  /help lists what exists.`,
+  },
+} as const;
+
+const ALIASES: Record<string, string> = {
+  '/lm': '/model',
+  '/e': '/effort',
+  '/p': '/provider',
+  '/srv': '/server',
+  '/c': '/clear',
+  '/n': '/new',
+  '/h': '/help',
+  '/?': '/help',
+};
+
+const EFFORTS = new Set(['low', 'medium', 'high', 'xhigh', 'auto']);
+
+function canonical(name: string): string {
+  return ALIASES[name] ?? name;
+}
+
+function answer(text: string): SlashResult {
+  return { kind: 'answer', text };
+}
+
+/** Run a slash command. `passthrough` means: not a command — send as chat. */
+export async function runSlash(
+  input: string,
+  deps: SlashDeps,
+  locale: Locale = 'es',
+): Promise<SlashResult> {
+  const parsed = parseSlash(input);
+  if (!parsed) return { kind: 'passthrough' };
+  const t = T[locale] ?? T.es;
+  const name = canonical(parsed.name);
+  const busy = deps.isBusy();
+  const whenBusy = (base: string) => (busy ? `${base}${t.nextTurn}` : base);
+
+  switch (name) {
+    case '/help':
+      return answer(t.help);
+
+    case '/model': {
+      if (!parsed.arg) return { kind: 'open-model' };
+      const model = parsed.arg.split(/\s+/)[0];
+      if (deps.isServerMode()) await deps.setServerModel(model);
+      else deps.setDirectModel(model);
+      return answer(whenBusy(t.modelOk(model)));
+    }
+
+    case '/effort': {
+      const value = parsed.arg.toLowerCase();
+      if (value && !EFFORTS.has(value)) return answer(t.effortUsage);
+      if (!deps.isServerMode()) return answer(t.effortDirect);
+      await deps.setEffort(value === 'auto' ? '' : value);
+      return answer(whenBusy(t.effortOk(value || 'auto')));
+    }
+
+    case '/provider': {
+      if (!deps.isServerMode()) return answer(t.providerDirect);
+      if (!parsed.arg) return { kind: 'open-model' };
+      const provider = parsed.arg.split(/\s+/)[0];
+      await deps.setServerProvider(provider);
+      return answer(whenBusy(t.providerOk(provider)));
+    }
+
+    case '/server':
+      deps.setConnectionMode('server');
+      return answer(whenBusy(t.modeOk('server')));
+
+    case '/direct':
+      deps.setConnectionMode('direct');
+      return answer(whenBusy(t.modeOk('direct')));
+
+    case '/clear':
+      deps.clearChat();
+      return answer(t.cleared);
+
+    case '/new':
+      deps.newChat();
+      return answer(t.newChat);
+
+    default:
+      return answer(t.unknown(parsed.name));
+  }
+}
