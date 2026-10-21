@@ -1195,10 +1195,21 @@ impl App {
         }
     }
 
-    fn interrupt_and_queue_steer(&mut self, steer_msg: String) {
+    fn interrupt_and_queue_steer(
+        &mut self,
+        steer_msg: String,
+        images: Vec<blazer_common::llm::ImageAttachment>,
+    ) {
         self.abandon_active_turn();
+        // UserTurn, not UserMessage: the steer text rides with whatever images
+        // were pasted beside it. Queuing the text alone sent the `[Image N]`
+        // markers without the images (the same bug class `UserTurn` was added
+        // for on the normal path).
         self.command_queue.push(
-            QueuedCommand::UserMessage(steer_msg),
+            QueuedCommand::UserTurn {
+                text: steer_msg,
+                images,
+            },
             CommandPriority::Interrupt,
         );
     }
@@ -1300,7 +1311,11 @@ impl App {
                     // like the Ctrl+Shift+Enter keybind — do NOT fall through to the
                     // Normal-priority enqueue below, which merely waited for the turn to
                     // end (the "En cola:[User has steered...]" bug in VSCode/xterm).
-                    self.interrupt_and_queue_steer(steer_msg);
+                    let images = self
+                        .active_session_mut()
+                        .map(|s| std::mem::take(&mut s.pending_images))
+                        .unwrap_or_default();
+                    self.interrupt_and_queue_steer(steer_msg, images);
                     if let Some(s) = self.active_session_mut() {
                         s.input.clear();
                         s.input_cursor = 0;
@@ -2310,7 +2325,7 @@ mod abandon_turn_tests {
             s.is_agent_running = true;
         }
 
-        app.interrupt_and_queue_steer("nueva dirección".into());
+        app.interrupt_and_queue_steer("nueva dirección".into(), Vec::new());
 
         assert_eq!(app.command_queue.len(), 1);
         assert!(
@@ -2418,15 +2433,35 @@ mod is_agent_busy_tests {
             CommandPriority::High,
         );
 
-        app.interrupt_and_queue_steer("STEERED".into());
+        app.interrupt_and_queue_steer("STEERED".into(), Vec::new());
 
         // Agent freed to run the redirect now (not left busy), and the steer preempts
         // even a High-priority item → it went in at Interrupt.
         assert_eq!(app.status, AppStatus::Ready);
         assert_eq!(
             app.command_queue.pop(),
-            Some(QueuedCommand::UserMessage("STEERED".into())),
+            Some(QueuedCommand::UserTurn {
+                text: "STEERED".into(),
+                images: vec![],
+            }),
             "steer must preempt the queue (Interrupt priority), not wait behind it"
+        );
+    }
+
+    /// The steer text rides with the images pasted beside it: queuing the text
+    /// alone sent the `[Image N]` markers without the images (2026-10-21).
+    #[test]
+    fn steer_helper_carries_the_pasted_images() {
+        let mut app = App::default();
+        app.status = AppStatus::Generating;
+        let image = blazer_common::llm::ImageAttachment::from_path("/tmp/mira.png");
+        app.interrupt_and_queue_steer("mira esto [Image 1]".into(), vec![image.clone()]);
+        assert_eq!(
+            app.command_queue.pop(),
+            Some(QueuedCommand::UserTurn {
+                text: "mira esto [Image 1]".into(),
+                images: vec![image],
+            }),
         );
     }
 

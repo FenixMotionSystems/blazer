@@ -1491,7 +1491,14 @@ where
                                     // instead of actually cancelling+redirecting.
                                     let is_busy = app.is_agent_busy();
                                     if is_busy {
-                                        app.interrupt_and_queue_steer(steer_msg);
+                                        // The steer carries the images pasted
+                                        // beside it — not left behind in the box
+                                        // while the model is told "[Image N]".
+                                        let images = app
+                                            .active_session_mut()
+                                            .map(|s| std::mem::take(&mut s.pending_images))
+                                            .unwrap_or_default();
+                                        app.interrupt_and_queue_steer(steer_msg, images);
                                     } else {
                                         if let Some(s) = app.active_session_mut() {
                                             s.input = steer_msg;
