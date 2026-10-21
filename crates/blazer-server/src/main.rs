@@ -2187,6 +2187,16 @@ async fn handle_client_message(
                 let worktrees_root = PathBuf::from(&state.config.storage.worktrees_dir);
                 let mut injected_content = content.clone();
                 if !attachment_ids.is_empty() {
+                    // Confirm the image tool exists before the note names it.
+                    // Unknown → not named: a named tool the model then calls
+                    // gets refused ("image_analysis is not a tool available in
+                    // this turn", 2026-10-21).
+                    let image_analysis_available = state
+                        .backend
+                        .route_handles()
+                        .await
+                        .map(|r| r.image_analysis_available())
+                        .unwrap_or(false);
                     if let Some(note) = attachment_context_note(
                         &worktrees_root,
                         &session_id,
@@ -2194,6 +2204,7 @@ async fn handle_client_message(
                             .as_deref(),
                         &attachment_ids,
                         crate::runner::get_binding(&worktrees_root, &session_id).is_some(),
+                        image_analysis_available,
                     )
                     .await?
                     {
@@ -3443,18 +3454,9 @@ async fn handle_client_message(
             // Enable ImageAnalysis only when the vision route explicitly supports vision
             // AND the main agent model does NOT have native vision (or a dedicated vision
             // provider is configured). If the agent already handles images natively there
-            // is no need for the separate tool endpoint.
-            let dedicated_vision = backend_routes.configured_vision_provider_id.is_some();
-            let agent_has_native_vision = backend_routes
-                .agent
-                .config
-                .vision_supported_for_active_model();
-            if backend_routes
-                .vision
-                .config
-                .vision_supported_for_active_model()
-                && (dedicated_vision || !agent_has_native_vision)
-            {
+            // is no need for the separate tool endpoint. One condition, shared with
+            // the attachment note (files.rs) so the two can never disagree.
+            if backend_routes.image_analysis_available() {
                 builder = builder.image_analysis_runtime(
                     blazer_core::tools::image::ImageAnalysisRuntime {
                         provider: Arc::clone(&backend_routes.vision.client),
@@ -3596,6 +3598,7 @@ async fn handle_client_message(
                     crate::runner::project_scope_for_session(&state.config, &session_id).as_deref(),
                     &effective_attachment_ids,
                     runner_workspace.is_some(),
+                    backend_routes.image_analysis_available(),
                 )
                 .await?
                 {

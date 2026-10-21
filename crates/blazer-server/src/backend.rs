@@ -216,6 +216,20 @@ pub struct BackendRouteHandles {
     pub configured_oracle_provider_id: Option<String>,
 }
 
+impl BackendRouteHandles {
+    /// Same condition the agent builder uses to install the ImageAnalysis
+    /// tool: the vision route must support vision, and either a dedicated
+    /// vision provider is configured or the agent model lacks native vision
+    /// (if the agent already sees images there is no need for the endpoint).
+    /// Shared with the attachment note, which must never NAME the tool when
+    /// it is not installed (the model calls a named tool and gets refused).
+    pub fn image_analysis_available(&self) -> bool {
+        self.vision.config.vision_supported_for_active_model()
+            && (self.configured_vision_provider_id.is_some()
+                || !self.agent.config.vision_supported_for_active_model())
+    }
+}
+
 #[derive(Clone)]
 struct RuntimeProvider {
     config: LlmConfig,

@@ -1056,11 +1056,20 @@ pub async fn attachment_context_note(
     project: Option<&str>,
     attachment_ids: &[String],
     runner_backed: bool,
+    image_analysis_available: bool,
 ) -> Result<Option<String>> {
     if attachment_ids.is_empty() {
         return Ok(None);
     }
 
+    // A capability this turn does not have is never named: the model reads the
+    // note and calls the tool anyway, and gets "image_analysis is not a tool
+    // available in this turn" (2026-10-21). The sentence adapts instead.
+    let image_tool_hint = if image_analysis_available {
+        ", image_analysis for images"
+    } else {
+        ""
+    };
     let mut lines = if runner_backed {
         vec![
             "Attached files for this turn. Their extracted text (when available) is included inline below — read it directly; you usually do NOT need any tool to see a document's text.".to_string(),
@@ -1069,7 +1078,9 @@ pub async fn attachment_context_note(
     } else {
         vec![
             "Attached files are available inside the current session workspace.".to_string(),
-            "Prefer lightweight access first: use ReadFile for text-like files, image_analysis for images, and workspace_exec only when you need conversion, extraction, or other processing inside scratch. Publish user-facing outputs to artifacts.".to_string(),
+            format!(
+                "Prefer lightweight access first: use ReadFile for text-like files{image_tool_hint}, and workspace_exec only when you need conversion, extraction, or other processing inside scratch. Publish user-facing outputs to artifacts."
+            ),
         ]
     };
     let intro_len = lines.len();
@@ -1111,7 +1122,7 @@ pub async fn attachment_context_note(
 
         lines.push(format!(
             "  Suggested handling: {}",
-            suggested_handling(&record.kind, runner_backed)
+            suggested_handling(&record.kind, runner_backed, image_analysis_available)
         ));
     }
 
@@ -1200,9 +1211,16 @@ fn bound_injected_text(text: &str) -> String {
     )
 }
 
-fn suggested_handling(kind: &str, runner_backed: bool) -> &'static str {
+fn suggested_handling(kind: &str, runner_backed: bool, image_analysis_available: bool) -> &'static str {
     match (kind, runner_backed) {
-        ("image", _) => "call image_analysis with this file id, or ask to render/inspect it",
+        ("image", _) if image_analysis_available => {
+            "call image_analysis with this file id, or ask to render/inspect it"
+        }
+        ("image", _) => {
+            // No image tool this turn: point at what exists, and name nothing
+            // unconfigured (the model calls a named tool and gets refused).
+            "describe it if it is visible to you; if not, say you cannot inspect this image and ask the user about its contents"
+        }
         ("pdf" | "docx" | "spreadsheet" | "presentation", true) => {
             "the extracted text is inline above; if you need the raw file (figures, layout, or to regenerate it), pull it with workspace_put_attachment then work in a docs workspace via workspace_manage"
         }
@@ -2442,7 +2460,7 @@ mod tests {
         let body = "LINEA UNO ".repeat(60); // ~600 chars, well over the 400-char preview cap
         let id = write_test_attachment(base, session, "notas.md", "text/markdown", &body).await;
 
-        let note = attachment_context_note(base, session, None, &[id.clone()], true)
+        let note = attachment_context_note(base, session, None, &[id.clone()], true, true)
             .await
             .unwrap()
             .expect("note");
@@ -2468,7 +2486,7 @@ mod tests {
         let session = "22222222-2222-4222-8222-222222222222";
         let id = write_test_attachment(base, session, "a.txt", "text/plain", "hello world").await;
 
-        let note = attachment_context_note(base, session, None, &[id.clone()], false)
+        let note = attachment_context_note(base, session, None, &[id.clone()], false, true)
             .await
             .unwrap()
             .expect("note");
@@ -2477,6 +2495,36 @@ mod tests {
         assert!(
             note.contains(&format!(" at {}", record.absolute_path)),
             "local (non-runner) note must print the absolute path: {note}"
+        );
+    }
+
+    /// A capability this turn does not have is never named — the model reads
+    /// the note and calls the tool anyway (2026-10-21: "image_analysis is not
+    /// a tool available in this turn").
+    #[tokio::test]
+    async fn note_never_names_an_unavailable_image_tool() {
+        let dir = tempdir().unwrap();
+        let base = dir.path();
+        let session = "55555555-5555-4555-8555-555555555555";
+        let id = write_test_attachment(base, session, "foto.png", "image/png", "png").await;
+
+        let note = attachment_context_note(base, session, None, &[id.clone()], false, false)
+            .await
+            .unwrap()
+            .expect("note");
+
+        assert!(
+            !note.contains("image_analysis"),
+            "an unconfigured tool must not appear anywhere in the note: {note}"
+        );
+        // …and the available path still guides it when the tool IS there.
+        let with_tool = attachment_context_note(base, session, None, &[id], false, true)
+            .await
+            .unwrap()
+            .expect("note");
+        assert!(
+            with_tool.contains("image_analysis"),
+            "the available tool is still named when it exists: {with_tool}"
         );
     }
 
@@ -2489,7 +2537,7 @@ mod tests {
         let body: String = (0..500).map(|i| format!("linea-{i}\n")).collect();
         let id = write_test_attachment(base, session, "temario.md", "text/markdown", &body).await;
 
-        let note = attachment_context_note(base, session, None, &[id], true)
+        let note = attachment_context_note(base, session, None, &[id], true, true)
             .await
             .unwrap()
             .expect("note");
@@ -2513,7 +2561,7 @@ mod tests {
         let body = "x".repeat(20_000); // over the 12k cap
         let id = write_test_attachment(base, session, "big.txt", "text/plain", &body).await;
 
-        let note = attachment_context_note(base, session, None, &[id], true)
+        let note = attachment_context_note(base, session, None, &[id], true, true)
             .await
             .unwrap()
             .expect("note");
@@ -2564,7 +2612,7 @@ startxref
             .await
             .unwrap();
 
-        let note = attachment_context_note(base, session, None, &[id], true)
+        let note = attachment_context_note(base, session, None, &[id], true, true)
             .await
             .unwrap()
             .expect("note");
