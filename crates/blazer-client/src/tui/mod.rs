@@ -1611,9 +1611,16 @@ impl App {
             // every provider this host has configured. Without the first, a
             // profile that pins only a model has nothing to inherit from;
             // without the second, a profile naming another configured provider
-            // cannot be built at all. Server mode has set both for a while.
+            // cannot be built at all. Server mode used to hand the agent
+            // nothing here — the relay agent then wrote its ledger rows with
+            // provider "unknown" (9 rows 2026-10-21, unpriced and ungroupable)
+            // — while the server-side state it already holds names the active
+            // provider exactly.
             .provider_id_opt(if connection_mode == "server" {
-                None
+                self.server_backend_state
+                    .as_ref()
+                    .map(|state| state.active_provider_id.clone())
+                    .filter(|id| !id.trim().is_empty())
             } else {
                 self.connection_snapshot
                     .provider

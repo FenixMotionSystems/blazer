@@ -492,6 +492,14 @@ async fn run_coder_job_pipeline(
     if let Some(slug) = project_slug {
         builder = builder.project_slug(slug);
     }
+    // Name the provider and model for the ledger and session metadata, exactly
+    // as the interactive web agent does (main.rs). Without these a coder job's
+    // calls land in the ledger as "unknown"/"unknown", unpriced and
+    // ungroupable (2026-10-21 cost modal).
+    if let Some(mn) = backend_routes.agent.config.model_name.clone() {
+        builder = builder.model_name(mn);
+    }
+    builder = builder.provider_id(backend_routes.agent.id.clone());
     if backend_routes
         .vision
         .config
