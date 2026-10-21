@@ -611,6 +611,14 @@ fn build_artifact_filename(_artifact_id: &str, source_path: &Path, label: Option
         .map(sanitize_filename)
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| sanitize_filename(original_name));
+    // A label's punctuation lands AFTER its extension and sanitizes to `_`:
+    // "Informe tecnico (.md)" published as `....md_`, the MIME guess then
+    // reading `md_` (application/octet-stream, 2026-10-21). Trailing
+    // underscores carry no information in a file name, so drop them before
+    // deciding whether the extension is already there.
+    while base.ends_with('_') {
+        base.pop();
+    }
     // Append the extension unless the name already carries it. The old guard was
     // `!base.contains('.')`, which silently dropped it from any label holding a
     // dot of its own: "informe v1.2" of a PDF published as `informe_v1.2`, and

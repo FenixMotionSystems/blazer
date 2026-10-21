@@ -885,13 +885,21 @@ async fn ensure_session_metadata(
         .find(|message| matches!(message.role, blazer_common::MessageRole::Assistant))
         .map(|message| message.content.trim())
         .filter(|content| !content.is_empty());
-    // Use the LAST user message for context if available, else first.
+    // Use the FIRST substantial user message, not the last: the last one is
+    // how "Quick check in" titled a whole IRS2092 session whose last words
+    // were "." (2026-10-21). One-word nudges and steer wrappers are not
+    // titles either way; fall back to the plain first message when the
+    // session never had anything substantial.
     let last_user = messages
         .iter()
-        .rev()
-        .find(|message| is_human_turn(message))
+        .filter(|message| is_human_turn(message))
         .map(|message| message.content.trim())
         .filter(|content| !content.is_empty())
+        .find(|content| {
+            content.len() >= 12
+                && !content.starts_with("[User has steered")
+                && *content != "."
+        })
         .or(first_user);
 
     let (Some(representative_user), Some(last_assistant)) = (last_user, last_assistant) else {
