@@ -110,8 +110,40 @@ fn malformed_call(raw: &str) -> ToolCallRequest {
     }
 }
 
+/// A model that opens twice has written markup, not payload: the second tag is
+/// skipped before the payload is read. `strip_tool_markup` runs the same skip
+/// so both agree on where a span begins. Mirrors the loop that used to live
+/// inside `parse_tool_calls`.
+fn skip_repeated_opens(mut after_open: &str) -> &str {
+    loop {
+        let trimmed = after_open.trim_start();
+        match find_next_tool_open(trimmed) {
+            Some((0, len)) => after_open = &trimmed[len..],
+            _ => break,
+        }
+    }
+    after_open
+}
+
+/// Does this unterminated payload still look like the beginning of a tool
+/// call? A JSON object/array (possibly cut mid-way) or one of the XML function
+/// shapes: those are truncated calls and the fallback keeps them. Anything
+/// else is prose that carried a literal open tag, and prose is never a
+/// payload — eating the rest of the reply into a malformed call hid the
+/// model's text and produced noise (2026-10-21, mimo-v2.6-flash).
+fn looks_like_tool_payload(raw: &str) -> bool {
+    let head = raw.trim_start();
+    head.starts_with('{')
+        || head.starts_with('[')
+        // The 2026-08-22 shape: an object that lost its opening brace.
+        || head.starts_with(r#""name"#)
+        || head.starts_with("<function")
+        || head.starts_with("<invoke")
+}
+
 pub fn parse_tool_calls(text: &str, allowed_tools: &[ToolType]) -> Vec<ToolCallRequest> {
     let mut calls = Vec::new();
+    let mut declined: Option<&str> = None;
     let mut remaining = text;
     let mut in_fence = false;
     while let Some((start, open_len)) = find_next_tool_open(remaining) {
@@ -128,15 +160,7 @@ pub fn parse_tool_calls(text: &str, allowed_tools: &[ToolType]) -> Vec<ToolCallR
         // A model that writes `<tool_call> <tool_call>{…}` has opened twice.
         // Without this the second tag becomes the payload, the JSON never
         // parses, and the call disappears with no error for anyone to see.
-        let mut after_open = &remaining[start + open_len..];
-        loop {
-            let trimmed = after_open.trim_start();
-            match find_next_tool_open(trimmed) {
-                Some((0, len)) => after_open = &trimmed[len..],
-                _ => break,
-            }
-        }
-        let after_open = after_open;
+        let after_open = skip_repeated_opens(&remaining[start + open_len..]);
         if let Some((end, close_len)) = find_next_tool_close(after_open) {
             let json_str = after_open[..end].trim();
             let parsed = parse_tool_call_json(json_str, "closed");
@@ -152,6 +176,18 @@ pub fn parse_tool_calls(text: &str, allowed_tools: &[ToolType]) -> Vec<ToolCallR
                             "tool_call arrived in an XML shape; parsed it instead of failing"
                         );
                         calls.push(resolve_call(name, args, allowed_tools));
+                    }
+                    None if !looks_like_tool_payload(json_str)
+                        && find_next_tool_open(json_str).is_some() =>
+                    {
+                        // Prose that carried tag literals and closed on a call
+                        // behind it: that close belongs to the later call, so
+                        // skip the open and keep scanning instead of eating the
+                        // call along with the prose. A garbage block of its own
+                        // (no call behind it) falls through to the
+                        // malformed-call error: silence kills runs.
+                        remaining = after_open;
+                        continue;
                     }
                     None => calls.push(malformed_call(json_str)),
                 },
@@ -174,10 +210,32 @@ pub fn parse_tool_calls(text: &str, allowed_tools: &[ToolType]) -> Vec<ToolCallR
                         );
                         calls.push(resolve_call(name, args, allowed_tools));
                     }
+                    None if !looks_like_tool_payload(json_str) => {
+                        // An open tag the model never closed whose payload is
+                        // not call-shaped is prose carrying a literal tag: the
+                        // rest of the text is NOT its payload. Skip the tag,
+                        // keep scanning so the real call after it still runs,
+                        // and above all do not swallow the reply into a
+                        // malformed call (seen 2026-10-21: thinkings cut at
+                        // "My prose accidentally included a").
+                        declined.get_or_insert(json_str);
+                        remaining = after_open;
+                        continue;
+                    }
                     None => calls.push(malformed_call(json_str)),
                 },
             }
             break;
+        }
+    }
+    // The 2026-08-22 contract: a turn is never left with no calls when the
+    // model wrote something call-shaped — silence ended runs mid-task. Prose
+    // spans are not calls and must not eat text or the call behind them; but
+    // if declining them would leave the turn silent, answer with the
+    // malformed-call error quoting what arrived.
+    if calls.is_empty() {
+        if let Some(raw) = declined {
+            calls.push(malformed_call(raw));
         }
     }
     calls
@@ -535,8 +593,31 @@ pub(crate) fn strip_tool_markup(text: &str) -> String {
         // past an unterminated tag there is no prose of its own, only the
         // payload the truncated-call branch above would have read.
         let end = if opening {
-            match find_next_tool_close(&text[at + len..]) {
-                Some((rel, close_len)) => at + len + rel + close_len,
+            let tail = &text[at + len..];
+            match find_next_tool_close(tail) {
+                Some((rel, close_len)) => {
+                    // Judge the payload after the same leading-open skip the
+                    // parser applies, or a doubly-opened call (the ornith
+                    // shape) would be mistaken for prose and kept as text.
+                    let payload = skip_repeated_opens(&tail[..rel]);
+                    if looks_like_tool_payload(payload)
+                        || find_next_tool_open(payload).is_none()
+                    {
+                        // A call — parsed or broken. A garbage block of its
+                        // own is a broken call: its text lives in the
+                        // rendered error, not as prose.
+                        at + len + rel + close_len
+                    } else {
+                        // Prose between tag literals whose close belongs to a
+                        // call behind it: cut the open; the close comes back
+                        // around as a stray tag and the nested call is its
+                        // own span.
+                        at + len
+                    }
+                }
+                // Mirror of the parser: an unterminated open over prose is a
+                // stray tag, not a truncated call — cut the tag, keep the text.
+                None if !looks_like_tool_payload(skip_repeated_opens(tail)) => at + len,
                 None => text.len(),
             }
         } else {
@@ -1352,6 +1433,10 @@ pub fn tool_type_from_name(name: &str) -> Option<ToolType> {
 mod tests {
     use super::*;
 
+    /// Open-tag literal, assembled in pieces so this file's own test payloads
+    /// never carry a full tool-call-shaped string in their arguments.
+    const OPEN: &str = concat!("<", "tool_call>");
+
     // The four shapes below are transcribed from the run that died on
     // 2026-08-22: a web search that stopped mid-question because the model
     // wrote its call slightly wrong and the parser answered with silence.
@@ -1798,6 +1883,44 @@ mod tests {
         let calls = parse_tool_calls(text, &allowed);
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, INVALID_TOOL_NAME, "bash must not run");
+    }
+
+    /// A prose payload under an unterminated open tag is not a truncated call:
+    /// nothing to parse, nothing to run, and the rest of the reply is NOT its
+    /// payload. The parser must stay silent and the strip must keep the prose
+    /// while cutting only the stray tag.
+    #[test]
+    fn unterminated_tag_over_prose_keeps_the_prose() {
+        let prose = "My prose accidentally included a literal tag and then went on";
+        let text = format!("antes {OPEN}{prose}");
+        // No call the model never asked for is invented — but the turn is not
+        // left silent either: the 2026-08-22 contract answers with the error.
+        let calls = parse_tool_calls(&text, &[ToolType::Bash]);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, INVALID_TOOL_NAME);
+        assert!(
+            calls[0].arguments["error"].as_str().unwrap().contains(prose),
+            "the error must quote what arrived"
+        );
+        // And the prose is NOT swallowed: the strip keeps it and only cuts
+        // the stray tag.
+        assert_eq!(strip_tool_markup(&text).as_str(), format!("antes {prose}"));
+    }
+
+    /// The real call that comes after the stray open still runs: the false
+    /// open is skipped, not treated as the start of a payload that would eat
+    /// the call behind it.
+    #[test]
+    fn a_stray_open_tag_does_not_eat_the_real_call_after_it() {
+        let block = json_block(r#"{"name":"bash","arguments":{"command":"ls"}}"#);
+        let text = format!("antes {OPEN}prosa accidental {block} despues");
+        let calls = parse_tool_calls(&text, &[ToolType::Bash]);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "bash");
+        assert_eq!(
+            strip_tool_markup(&text).as_str(),
+            "antes prosa accidental  despues"
+        );
     }
 }
 
