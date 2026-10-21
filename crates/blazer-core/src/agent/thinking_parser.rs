@@ -98,8 +98,19 @@ impl ThinkingParser {
                             .find("<think>")
                             .filter(|&pos| self.pending[..pos].trim().is_empty())
                     };
-                    let cp = self.pending.find("<tool_call>");
-                    let rp = self.pending.find("<tool_result>");
+                    // With `prose_tool_calls` off the tags are prose like any
+                    // other (see `with_prose_tool_calls`): not searched for,
+                    // never routed, never cut.
+                    let cp = if self.prose_tool_calls {
+                        self.pending.find("<tool_call>")
+                    } else {
+                        None
+                    };
+                    let rp = if self.prose_tool_calls {
+                        self.pending.find("<tool_result>")
+                    } else {
+                        None
+                    };
                     let earliest = [
                         tp.map(|p| (p, "<think>", ParseState::InThink)),
                         cp.map(|p| (p, "<tool_call>", ParseState::InToolCall)),
@@ -114,10 +125,13 @@ impl ThinkingParser {
                             // hold a partial <think> while we'd still honor one.
                             // Also hold back a partial ``` fence marker so fence
                             // toggles are always computed on a complete marker.
-                            let tags: &[&str] = if self.answer_started {
-                                &["<tool_call>", "<tool_result>", "```"]
-                            } else {
-                                &["<think>", "<tool_call>", "<tool_result>", "```"]
+                            let tags: &[&str] = match (self.prose_tool_calls, self.answer_started) {
+                                (false, true) => &["```"],
+                                (false, false) => &["<think>", "```"],
+                                (true, true) => &["<tool_call>", "<tool_result>", "```"],
+                                (true, false) => {
+                                    &["<think>", "<tool_call>", "<tool_result>", "```"]
+                                }
                             };
                             let hold = max_suffix_prefix(&self.pending, tags);
                             let safe = self.pending.len() - hold;
@@ -176,8 +190,16 @@ impl ThinkingParser {
                         self.answer_started = true;
                     } else {
                         // Check if the LLM forgot to close </think> but started a tool call
-                        let tc = self.pending.find("<tool_call>");
-                        let ta = self.pending.find("<tool_action>");
+                        let tc = if self.prose_tool_calls {
+                            self.pending.find("<tool_call>")
+                        } else {
+                            None
+                        };
+                        let ta = if self.prose_tool_calls {
+                            self.pending.find("<tool_action>")
+                        } else {
+                            None
+                        };
                         if let Some(pos_tool) = tc.or(ta) {
                             if pos_tool > 0 {
                                 out.push(AgentMessage::ThinkingChunk(
@@ -788,5 +810,37 @@ mod tests {
             })
             .collect();
         assert_eq!(pending, vec!["bash", "edit"]);
+    }
+
+    /// Native tool-calling turns: tool markup in the stream is prose like any
+    /// other — it must not route, drop or cut anything, or the text after a
+    /// tag mention disappears (2026-10-21: thinkings cut mid-sentence).
+    #[test]
+    fn with_prose_tool_calls_off_keeps_the_text_around_a_tag() {
+        let mut p = ThinkingParser::with_prose_tool_calls(false);
+        let mut all = Vec::new();
+        all.extend(p.feed("Antes. <tool_call> y el texto sigue hasta el final"));
+        all.extend(p.flush());
+        let text: String = all
+            .iter()
+            .filter_map(|m| match m {
+                AgentMessage::ResponseChunk(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "Antes. <tool_call> y el texto sigue hasta el final");
+    }
+
+    #[test]
+    fn with_prose_tool_calls_off_never_announces_a_tool() {
+        let mut p = ThinkingParser::with_prose_tool_calls(false);
+        let mut all = Vec::new();
+        all.extend(p.feed("<tool_call>{\"name\":\"bash\"}</tool_call>"));
+        all.extend(p.flush());
+        assert!(
+            all.iter()
+                .all(|m| !matches!(m, AgentMessage::ToolCallPending { .. })),
+            "no announcement for prose: {all:#?}"
+        );
     }
 }
