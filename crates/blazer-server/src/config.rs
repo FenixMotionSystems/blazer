@@ -685,7 +685,11 @@ impl LlmConfig {
         };
         match model_override.or(provider_default) {
             Some(ToolMode::Native) => ToolMode::Native,
-            Some(ToolMode::Auto) if catalog_flag == Some(true) => ToolMode::Native,
+            Some(ToolMode::Text) => ToolMode::Text,
+            // Same rule as `blazer_common::llm::resolve_tool_mode`: native
+            // whenever the catalogue says so, with explicit Text as the only
+            // way back to the prose protocol.
+            _ if catalog_flag == Some(true) => ToolMode::Native,
             _ => ToolMode::Text,
         }
     }

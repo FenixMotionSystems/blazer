@@ -18,6 +18,8 @@ enum ParseState {
 ///   • everything else               → ResponseChunk
 /// Handles tags split across multiple tokens via a pending buffer.
 pub(super) struct ThinkingParser {
+    /// See `with_prose_tool_calls`.
+    prose_tool_calls: bool,
     pending: String,
     state: ParseState,
     /// True once the leading reasoning phase is over — i.e. visible answer
@@ -44,7 +46,19 @@ pub(super) struct ThinkingParser {
 
 impl ThinkingParser {
     pub(super) fn new() -> Self {
+        Self::with_prose_tool_calls(true)
+    }
+
+    /// When false, tool-call markup in the stream is prose like any
+    /// other: nothing is routed, dropped or cut at a tool tag. Native
+    /// tool-calling turns use this — their calls arrive through the
+    /// API, so a literal tag in the text can only be the model
+    /// writing about the format, and swallowing the rest of the reply
+    /// after it (2026-10-21, thinking cut mid-sentence at a tag
+    /// mention) is never right.
+    pub(super) fn with_prose_tool_calls(prose_tool_calls: bool) -> Self {
         Self {
+            prose_tool_calls,
             pending: String::new(),
             state: ParseState::Normal,
             answer_started: false,

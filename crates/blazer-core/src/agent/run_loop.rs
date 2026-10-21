@@ -434,7 +434,10 @@ impl Agent {
                 // said, which is not the same as zero.
                 let mut cache_read: Option<u64> = None;
                 let mut cache_written: Option<u64> = None;
-                let mut parser = ThinkingParser::new();
+                // Native tool turns must never route/drop/cut text at a
+                // tool tag: their calls come through the API, so a literal
+                // tag in the stream can only be prose about the format.
+                let mut parser = ThinkingParser::with_prose_tool_calls(!native);
                 // Take host_rx so we can poll it for Cancel during streaming.
                 let mut host_rx = self.host_rx.take();
                 // Set when the host channel closes mid-stream, consumed at the top of the

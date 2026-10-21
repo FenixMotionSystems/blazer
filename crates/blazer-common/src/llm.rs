@@ -1470,7 +1470,16 @@ pub fn resolve_tool_mode(
         .or(provider_default);
     match resolved {
         Some(ToolMode::Native) => ToolMode::Native,
-        Some(ToolMode::Auto) if catalog_tool_call_flag == Some(true) => ToolMode::Native,
+        Some(ToolMode::Text) => ToolMode::Text,
+        // Auto, or nothing configured at all: when the catalogue says the
+        // model has native tool calling, native wins. A model trained on
+        // native calls drifts to its own function syntax when asked to write
+        // tool markup in prose (2026-10-21, mimo-v2.6-flash emitting
+        // function-style XML inside tool blocks), and the prose parser must
+        // not be what stands between the model and its tools. Explicit Text
+        // above remains the escape hatch for providers whose native path is
+        // broken.
+        _ if catalog_tool_call_flag == Some(true) => ToolMode::Native,
         _ => ToolMode::Text,
     }
 }
@@ -5054,8 +5063,8 @@ mod native_tool_tests {
         // providers' `modelToolCall` flags sat in the cache unread.
         assert_eq!(
             resolve_tool_mode(None, None, Some(true), "m"),
-            ToolMode::Text,
-            "this is what it did before: a supported model still got text"
+            ToolMode::Native,
+            "the flag alone now decides: a supported model gets native"
         );
         assert_eq!(
             resolve_tool_mode(None, Some(ToolMode::Auto), Some(true), "m"),
@@ -5702,7 +5711,7 @@ mod native_tool_tests {
     }
 
     #[test]
-    fn resolve_tool_mode_auto_needs_the_catalog_flag() {
+    fn resolve_tool_mode_prefers_native_when_the_catalog_says_so() {
         // Auto + flag true → Native.
         assert_eq!(
             resolve_tool_mode(None, Some(ToolMode::Auto), Some(true), "m"),
@@ -5717,9 +5726,16 @@ mod native_tool_tests {
             resolve_tool_mode(None, Some(ToolMode::Auto), None, "m"),
             ToolMode::Text
         );
-        // The flag alone never enables native mode without an Auto anywhere.
+        // The flag alone is enough now: a model with native tool calling must
+        // never be dropped into the prose protocol just because nobody wrote
+        // a config line. The prose parser is where 2026-10-21 went wrong.
         assert_eq!(
             resolve_tool_mode(None, None, Some(true), "m"),
+            ToolMode::Native
+        );
+        // An explicit Text pin stays the escape hatch, flag notwithstanding.
+        assert_eq!(
+            resolve_tool_mode(None, Some(ToolMode::Text), Some(true), "m"),
             ToolMode::Text
         );
         // A per-model Auto override also resolves through the flag.
