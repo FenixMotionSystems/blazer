@@ -24,13 +24,13 @@ FROM debian:bookworm-slim
 # Core investigation + coding toolbox.
 #   repo_analysis: git, ripgrep, fd, bat, tree, cloc, jq, less
 #   node:          nodejs, npm (+ bun below)
-#   compile:       build-essential (gcc/g++/make) (+ rust below)
+#   compile:       build-essential (gcc/g++/make), cmake, ninja, pkg-config (+ rust below)
 #   docs:          pandoc + typst (below) + python reportlab/markdown + poppler (vis_pdf)
 #   python/data:   python3 + venv + uv (below) + pandas/duckdb/matplotlib
 #   go:            official toolchain (below)
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bubblewrap git ca-certificates ripgrep python3 python3-venv python3-pip pipx curl unzip xz-utils \
-    tree fd-find jq bat cloc less nodejs npm build-essential pandoc poppler-utils \
+    tree fd-find jq bat cloc less nodejs npm build-essential cmake ninja-build pkg-config pandoc poppler-utils \
     && rm -rf /var/lib/apt/lists/*
 # Debian names these batcat/fdfind — expose the conventional names too.
 RUN ln -s /usr/bin/batcat /usr/local/bin/bat 2>/dev/null || true; \

@@ -335,25 +335,6 @@
           </div>
         {/if}
 
-        {#if msg.role === 'assistant' && msg.attachments?.length}
-          <div class="att-row side-artifacts">
-            {#each msg.attachments as att}
-              <button
-                class="artifact-card {CHIP_COLOR[att.type] ?? 'card-accent'}"
-                onclick={() => clickAtt(att)}
-              >
-                <div class="art-icon">{CHIP_ICON[att.type] ?? '📦'}</div>
-                <div class="art-body">
-                  <div class="art-name">{att.name}</div>
-                  <div class="art-meta">{att.type.toUpperCase()} • Click to view</div>
-                </div>
-                <div class="art-dl">
-                  <svg viewBox="0 0 16 16" fill="currentColor"><path d="M.5 9.9a.5.5 0 0 1 .5.5v2.5a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-2.5a.5.5 0 0 1 1 0v2.5a2 2 0 0 1-2 2H2a2 2 0 0 1-2-2v-2.5a.5.5 0 0 1 .5-.5z"/><path d="M7.646 11.854a.5.5 0 0 0 .708 0l3-3a.5.5 0 0 0-.708-.708L8.5 10.293V1.5a.5.5 0 0 0-1 0v8.793L5.354 8.146a.5.5 0 1 0-.708.708l3 3z"/></svg>
-                </div>
-              </button>
-            {/each}
-          </div>
-        {/if}
 
         {#if msg.kind === 'ask'}
           <div class="ask-card">
@@ -460,6 +441,29 @@
           {/each}
         {/if}
 
+        {#if msg.role === 'assistant' && msg.attachments?.length}
+          <div class="att-row side-artifacts">
+            {#each msg.attachments as att}
+              <button
+                class="artifact-card {CHIP_COLOR[att.type] ?? 'card-accent'}"
+                onclick={() => clickAtt(att)}
+              >
+                <div class="art-icon">{CHIP_ICON[att.type] ?? '📦'}</div>
+                <div class="art-body">
+                  <div class="art-name">{att.name}</div>
+                  <div class="art-meta">{att.type.toUpperCase()} • Click to view</div>
+                </div>
+                <div class="art-dl">
+                  <svg viewBox="0 0 16 16" fill="currentColor"><path d="M.5 9.9a.5.5 0 0 1 .5.5v2.5a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-2.5a.5.5 0 0 1 1 0v2.5a2 2 0 0 1-2 2H2a2 2 0 0 1-2-2v-2.5a.5.5 0 0 1 .5-.5z"/><path d="M7.646 11.854a.5.5 0 0 0 .708 0l3-3a.5.5 0 0 0-.708-.708L8.5 10.293V1.5a.5.5 0 0 0-1 0v8.793L5.354 8.146a.5.5 0 1 0-.708.708l3 3z"/></svg>
+                </div>
+              </button>
+            {/each}
+          </div>
+        {/if}
+
+        <!-- The artifact card sits under the turn's text and tool calls, not above
+             them: the card is the result of the call above it, and the answer
+             is what the reader came for. A long answer would push it out of view. -->
         <!-- Sources last, under everything the turn produced: the answer first,
              then what it rests on. -->
         <Citations citations={extractCitations(msg.toolCalls)} />

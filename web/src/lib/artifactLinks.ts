@@ -25,3 +25,13 @@ export function matchArtifactLink(
   }
   return null;
 }
+
+/// The record's `originalName` is the STORED name: the server writes
+/// `<artifact id>-<label>` (blazer-server files.rs, build_artifact_filename), so a
+/// card that shows it shows the UUID first. The name is the label the agent chose,
+/// the same rule the session reload applies (SessionEntry::Artifact). Without a
+/// label, drop the id prefix from the stored name.
+const ARTIFACT_STORED_PREFIX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-/i;
+export function artifactDisplayName(originalName: string, label?: string): string {
+  return label?.trim() || originalName.replace(ARTIFACT_STORED_PREFIX, '') || originalName;
+}

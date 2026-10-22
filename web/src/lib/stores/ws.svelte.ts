@@ -23,6 +23,7 @@ import { guardedChatStream, settleStreamingMessage } from '$lib/streamGuard';
 import { conn, directBaseUrl, directStreamLimits, isServerMode as isServerConnectionMode, openAiCompatUrl, serverFetch, serverWebSocketUrl, effectiveServerUrl } from './connection.svelte';
 import { buildPromptProfile } from '$lib/promptProfiles';
 import { splitThinkingChunk } from '$lib/thinkStream';
+import { artifactDisplayName } from '$lib/artifactLinks';
 import { projectSlugFromWorkspace } from '$lib/projectBinding';
 import { copyFor } from '$lib/i18n';
 import { isPlaceholderSessionTitle } from '$lib/sessionTitle';
@@ -462,12 +463,13 @@ function parsePublishedArtifact(output: string | undefined): Attachment | null {
     const name = record.originalName as string | undefined;
     const relativePath = record.relativePath as string | undefined;
     if (!id || !name) return null;
+    const label = record.label as string | undefined;
     const mimeType = record.mimeType as string | undefined;
     const kind = record.kind as string | undefined;
     const sizeBytes = record.sizeBytes as number | undefined;
     return {
       id,
-      name,
+      name: artifactDisplayName(name, label),
       type: mapWireAttachmentKind(kind ?? null, mimeType ?? null),
       mimeType,
       kind,
@@ -1722,6 +1724,11 @@ function handleMessage(msg: Record<string, unknown>): void {
 
     case 'tool_request': {
       if (!isActiveSession) break;
+      // The sentence that came before this call may still be in the frame batch
+      // (bufferStream waits for requestAnimationFrame). Write it first: otherwise
+      // the call lands on the previous bubble, the sentence follows its own row,
+      // and calls that arrive within one frame glue every sentence into one bubble.
+      flushStreamNow();
 
       if (isBuilderSession) {
         let last = ws.builderMessages.at(-1);

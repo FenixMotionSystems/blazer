@@ -1,5 +1,5 @@
 import { describe, test, expect } from 'bun:test';
-import { matchArtifactLink } from './artifactLinks';
+import { artifactDisplayName, matchArtifactLink } from './artifactLinks';
 import type { Attachment } from './types';
 
 const artifact = (id: string, name: string): Attachment => ({
@@ -50,5 +50,23 @@ describe('matchArtifactLink', () => {
   test('handles missing href / attachments gracefully', () => {
     expect(matchArtifactLink(undefined, [artifact(ID, 'x.md')])).toBeNull();
     expect(matchArtifactLink('http://host/artifacts/x', undefined)).toBeNull();
+  });
+});
+
+describe('artifactDisplayName', () => {
+  // Real stored name: the server writes `<artifact id>-<label>` as originalName.
+  const id = '346ce689-2543-4b1a-9c3d-0f1e2d3c4b5a';
+
+  test('shows the label the agent chose, as the session reload does', () => {
+    expect(artifactDisplayName(`${id}-revision-fenix-display-sdk.md`, 'revision-fenix-display-sdk.md'))
+      .toBe('revision-fenix-display-sdk.md');
+  });
+
+  test('without a label, drops the id prefix from the stored name', () => {
+    expect(artifactDisplayName(`${id}-informe.pdf`)).toBe('informe.pdf');
+  });
+
+  test('keeps a name that has no id prefix (runner path)', () => {
+    expect(artifactDisplayName('informe.pdf', '  ')).toBe('informe.pdf');
   });
 });

@@ -216,21 +216,32 @@ pub static PROFILES: &[Profile] = &[
                       compilers, headers, or crates on demand.",
         recommended_kind: "ephemeral",
         exec_profile: "general",
-        toolchain: &["gcc", "g++", "make", "cargo", "rustc", "+ fetch-on-demand via network"],
+        toolchain: &["gcc", "g++", "make", "cmake", "ninja", "pkg-config", "cargo", "rustc", "+ fetch-on-demand via network"],
         guidance: "## How to use\n\n\
             **C / C++** (gcc/g++ are baked in):\n\
             ```bash\n\
             gcc scratch/main.c -O2 -o artifacts/app && artifacts/app\n\
             g++ scratch/main.cpp -O2 -std=c++20 -o artifacts/app\n\
             ```\n\n\
+            **CMake / Ninja** (cmake, ninja, pkg-config are baked in). From the project root:\n\
+            ```bash\n\
+            cmake -S . -B build -G Ninja && cmake --build build && ctest --test-dir build --output-on-failure\n\
+            ```\n\n\
             **Rust** (cargo/rustc baked in):\n\
             ```bash\n\
             cargo new scratch/proj && cd scratch/proj && cargo build --release\n\
             cp target/release/proj ../../artifacts/\n\
             ```\n\n\
-            Need a compiler/target/crate that isn't here? The jail has network — fetch it\n\
-            (e.g. `rustup target add ...`, `apt`-less installs via the language's own tool).\n\
-            Because this workspace is **ephemeral** it (and its heavy build dirs) gets\n\
+            **Missing a tool?** There is no apt and no root. Install into the workspace with the\n\
+            ecosystem's own tool (`$HOME` is `scratch/`, so every install lands inside it):\n\
+            - Python-packaged tools (cmake, ninja, meson, ...): `UV_TOOL_BIN_DIR=$HOME/bin uv tool install <pkg>`, or `pip install --user <pkg>` (goes to `$HOME/.local/bin`).\n\
+            - Rust: `cargo install <crate>` (goes to `$HOME/.cargo/bin`); extra targets via `rustup target add <triple>`.\n\
+            - Node: `npm config set prefix $HOME/.npm-global && npm i -g <pkg>`, or `BUN_INSTALL=$HOME/.bun bun add -g <pkg>`.\n\
+            - Go: `go install <module>@<version>` (goes to `$HOME/go/bin`).\n\
+            - Anything else: download a static binary into `scratch/bin/` and `chmod +x` it.\n\
+            - Put the bin dirs you use on PATH by appending an `export PATH=...` line to `scratch/.profile`. Login shells read it, so later commands see it without re-exporting.\n\
+            - **Record** what you installed and how under *Known issues / gotchas* in this file, so the next visit skips the search.\n\n\
+            Network is available for these installs. Because this workspace is **ephemeral** it (and its heavy build dirs) gets\n\
             garbage-collected when idle — copy anything you want to keep into `artifacts/`.",
     },
 ];
@@ -274,6 +285,32 @@ mod tests {
         assert!(guidance.contains("typst compile doc.typ ../artifacts/doc.pdf"));
         assert!(guidance.contains("vis_pdf ../artifacts/out.pdf ../artifacts/preview"));
         assert!(!guidance.contains("md2pdf scratch/in.md artifacts/out.pdf"));
+    }
+
+    #[test]
+    fn compile_profile_ships_cmake_ninja_pkg_config() {
+        let p = lookup("compile").unwrap();
+        for tool in ["cmake", "ninja", "pkg-config"] {
+            assert!(
+                p.toolchain.contains(&tool),
+                "compile toolchain missing {tool}"
+            );
+        }
+        assert!(p.guidance.contains(
+            "cmake -S . -B build -G Ninja && cmake --build build && ctest --test-dir build --output-on-failure"
+        ));
+    }
+
+    #[test]
+    fn compile_guidance_has_missing_tool_recipe() {
+        let md = lookup("compile").unwrap().guidance_markdown();
+        assert!(md.contains("**Missing a tool?**"));
+        assert!(md.contains("UV_TOOL_BIN_DIR=$HOME/bin uv tool install <pkg>"));
+        assert!(md.contains("cargo install <crate>"));
+        assert!(md.contains("npm config set prefix $HOME/.npm-global"));
+        assert!(md.contains("go install <module>@<version>"));
+        assert!(md.contains("scratch/bin/"));
+        assert!(md.contains("*Known issues / gotchas*"));
     }
 
     #[test]
