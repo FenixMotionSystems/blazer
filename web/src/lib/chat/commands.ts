@@ -61,7 +61,7 @@ const T = {
     nextTurn: '  ·  se aplica en el siguiente turno (la generación en curso sigue con lo anterior)',
     modelOk: (m: string) => `Modelo: ${m}`,
     modelUsage: 'Uso: /model <modelo>  (sin argumento abre el selector)',
-    effortOk: (v: string) => `Reasoning effort: ${v}`,
+    effortOk: (v: string) => `Esfuerzo de razonamiento: ${v}`,
     effortUsage: 'Uso: /effort <low|medium|high|xhigh|auto>',
     effortDirect: 'El modo directo no expone reasoning effort.',
     providerOk: (p: string) => `Proveedor: ${p}`,

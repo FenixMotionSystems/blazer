@@ -44,6 +44,21 @@
   };
 
   let expandedThinking = $state(new Set<string>());
+  /** Slash-command answers: a `/cmd … — what it does` line becomes a row of
+   *  the help table; anything else stays a line of text. */
+  function noteLines(content: string): { cmd?: string; desc?: string; text?: string }[] {
+    return content.split('\n').map((line) => {
+      const m = /^(\/\S.*?)\s+—\s+(.*)$/.exec(line);
+      return m ? { cmd: m[1], desc: m[2] } : { text: line };
+    });
+  }
+
+  /** A first line that ends in ":" introduces what follows (the help table);
+   *  any other first line IS the answer and must not be dimmed. */
+  function isNoteHeading(content: string): boolean {
+    return content.split('\n')[0].trim().endsWith(':');
+  }
+
   function toggleThinking(id: string) {
     const s = new Set(expandedThinking);
     s.has(id) ? s.delete(id) : s.add(id);
@@ -214,7 +229,17 @@
   {#if msg.role === 'system'}
     <!-- Instant slash-command answers and host notices: a dim note, not a
          bubble — nobody said it and nobody answered it. -->
-    <div class="system-note">{msg.content}</div>
+    <div class="system-note-wrap">
+      <div class="system-note" class:has-heading={isNoteHeading(msg.content)}>
+        {#each noteLines(msg.content) as line}
+          {#if line.cmd}
+            <code class="note-cmd">{line.cmd}</code><span class="note-desc">{line.desc}</span>
+          {:else}
+            <span class="note-text">{line.text}</span>
+          {/if}
+        {/each}
+      </div>
+    </div>
   {:else if msg.kind === 'compaction'}
     <!-- Distinct, non-bubble marker overlaid on the background. Expandable
          when there is a summary/report to show (design point D). -->
@@ -613,12 +638,34 @@
   display: flex; align-items: center; gap: 10px;
   margin: 16px 6px; user-select: none;
 }
+/* Same column as the messages, and indented past the avatar so the note lines
+   up with the text of the bubbles instead of hugging the left edge. */
+.system-note-wrap {
+  max-width: 920px; width: 100%; align-self: center;
+  padding: 4px 40px 4px calc(40px + 28px + 16px);
+  box-sizing: border-box;
+}
 .system-note {
-  margin: 10px 6px; padding: 6px 10px;
-  font-size: 12px; color: var(--text-3);
+  display: grid; grid-template-columns: max-content 1fr;
+  column-gap: 14px; row-gap: 4px; align-items: baseline;
+  padding: 10px 14px;
+  font-size: 13px; line-height: 1.5; color: var(--text-2);
   border-left: 2px solid var(--border);
-  white-space: pre-wrap;
+  background: color-mix(in srgb, var(--text-3) 6%, transparent);
+  border-radius: 0 8px 8px 0;
   user-select: text;
+}
+.note-text { grid-column: 1 / -1; white-space: pre-wrap; }
+.has-heading .note-text:first-child { color: var(--text-3); margin-bottom: 2px; }
+.note-cmd {
+  font-family: var(--font-mono); font-size: 12px;
+  color: var(--text); white-space: nowrap;
+}
+.note-desc { color: var(--text-2); }
+@media (max-width: 640px) {
+  .system-note-wrap { padding: 4px 12px; }
+  .system-note { grid-template-columns: 1fr; }
+  .note-desc { margin-bottom: 4px; }
 }
 .compaction-rule {
   flex: 1; height: 1px;
