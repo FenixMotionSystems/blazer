@@ -17,7 +17,8 @@
     onapprove,
     onreject,
     oncanvasopen,
-    centered
+    centered,
+    slashCommands = false
   }: {
     controller: ChatController;
     showAttachments?: boolean;
@@ -28,6 +29,9 @@
     /** Opt-in portada layout: undefined = classic bottom input; true = greeting
      *  + input centered as a block; false = input docked at the bottom. */
     centered?: boolean;
+    /** Only the main chat answers slash commands; the coder and the agent
+     *  builder share this pane and must not start a new chat on "/new". */
+    slashCommands?: boolean;
   } = $props();
 
   let paneH = $state(0);
@@ -160,6 +164,7 @@
   {/if}
   <ChatInput
     showAttachments={showAttachments}
+    slashCommands={slashCommands}
     showStop={controller.status === 'running'}
     placeholder={controller.pendingQuestion
       ? copy.answerAgent

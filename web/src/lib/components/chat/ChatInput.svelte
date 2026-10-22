@@ -10,6 +10,7 @@
   import { app, ensureCanvasState, requestChatSearchFocus, ensureActiveChatSessionId, updateActiveChatSession, toggleDeepResearch, startNewChat } from '$lib/stores/app.svelte';
   import { conn, serverAssetUrl, serverFetch, effectiveServerUrl, isServerMode as isServerConnectionMode, persistConfig, probeServer, selectBackend } from '$lib/stores/connection.svelte';
   import { applyModelSelection, applyEffortSelection, openModelModal } from '$lib/stores/modelSelection.svelte';
+  import { storedEffort } from '$lib/modelSelection';
   import { runSlash, type SlashDeps } from '$lib/chat/commands';
   import { hasSoftKeyboard, shouldSendOnEnter } from '$lib/softKeyboard';
   import type { AttachType, Attachment } from '$lib/types';
@@ -19,6 +20,7 @@
     sendLabel,
     showStop = false,
     showAttachments = true,
+    slashCommands = false,
     onsend,
     onstop
   }: {
@@ -26,6 +28,7 @@
     sendLabel?: string;
     showStop?: boolean;
     showAttachments?: boolean;
+    slashCommands?: boolean;
     onsend?: (text: string, attachments: Attachment[]) => void;
     onstop?: () => void;
   } = $props();
@@ -351,6 +354,12 @@
         persistConfig();
         void probeServer();
       },
+      // Same source as the effort chip in ModelChip: the active model's level.
+      currentEffort: () => {
+        const provider = conn.backend?.providers.find((p) => p.id === conn.backend?.activeProviderId);
+        const model = provider?.activeModel || conn.backend?.activeModel || '';
+        return storedEffort(provider?.modelReasoningEfforts, model);
+      },
       setEffort: (v) =>
         applyEffortSelection(
           conn.backend?.activeProviderId ?? '',
@@ -362,10 +371,6 @@
         // Leave serverUrl empty on purpose: empty means same-origin (talk to
         // the server that served this page), which is the right default.
         persistConfig();
-      },
-      clearChat: () => {
-        app.messages = [];
-        updateActiveChatSession();
       },
       newChat: () => startNewChat(),
       isBusy: () => app.isGenerating,
@@ -404,15 +409,15 @@
     // Slash commands answer INSTANTLY and are launchable mid-generation: they
     // never become a chat message and never an injection into the running turn
     // (2026-10-21: "el comando slash responde de forma instantanea, no a la
-    // cola"). Only the chat composer — a caller-supplied `onsend` owns its own
-    // semantics.
-    if (!onsend && text.trim().startsWith('/')) {
+    // cola"). The guard used to be `!onsend`, but every composer passes
+    // `onsend`, so commands never ran anywhere; the main chat opts in instead.
+    if (slashCommands && text.trim().startsWith('/')) {
       const result = await runSlash(text.trim(), slashDeps(), app.locale);
       if (result.kind !== 'passthrough') {
         if (result.kind === 'answer') pushSystemNote(result.text);
         else openModelModal();
+        // Only the command text goes: attachments waiting in the composer stay.
         text = '';
-        pending = [];
         if (taEl) taEl.style.height = 'auto';
         return;
       }

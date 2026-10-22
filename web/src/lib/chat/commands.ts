@@ -28,18 +28,21 @@ export interface SlashDeps {
   setServerProvider(providerId: string): Promise<void>;
   /** Direct mode: the model id in the local connection config. */
   setDirectModel(model: string): void;
+  /** The reasoning effort of the active model ('' = auto). Server mode only. */
+  currentEffort(): string;
   /** '' clears the level (auto). Server mode only. */
   setEffort(value: string): Promise<void>;
   setConnectionMode(mode: 'direct' | 'server'): void;
-  clearChat(): void;
   newChat(): void;
   isBusy(): boolean;
 }
 
+/** A command is a slash followed by letters (dashes inside) or `?`, then the end
+ *  or a space. Anything else that starts with "/" is text: a pasted path such as
+ *  "/etc/hosts" or "/home/x.txt" must reach the model. */
 export function parseSlash(input: string): { name: string; arg: string } | null {
   const trimmed = input.trim();
-  if (!trimmed.startsWith('/')) return null;
-  const m = /^\/(\S+)(?:\s+([\s\S]*))?$/.exec(trimmed);
+  const m = /^\/([a-z][a-z-]*|\?)(?:\s+([\s\S]*))?$/i.exec(trimmed);
   if (!m) return null;
   return { name: `/${m[1].toLowerCase()}`, arg: (m[2] ?? '').trim() };
 }
@@ -52,7 +55,7 @@ const T = {
       '/effort <low|medium|high|xhigh|auto> — esfuerzo de razonamiento',
       '/provider <id> — cambiar de proveedor (modo server)',
       '/server | /direct — modo de conexión',
-      '/clear — vaciar la conversación · /new — chat nuevo',
+      '/clear, /new — chat nuevo',
       '/help — esto',
     ].join('\n'),
     nextTurn: '  ·  se aplica en el siguiente turno (la generación en curso sigue con lo anterior)',
@@ -65,7 +68,6 @@ const T = {
     providerUsage: 'Uso: /provider <id>  (sin argumento abre el selector)',
     providerDirect: 'En modo directo no hay proveedor del server que cambiar.',
     modeOk: (m: string) => `Modo de conexión: ${m}`,
-    cleared: 'Conversación vaciada.',
     newChat: 'Chat nuevo listo.',
     unknown: (c: string) => `Comando desconocido: ${c}  —  /help lista los que hay.`,
   },
@@ -76,7 +78,7 @@ const T = {
       '/effort <low|medium|high|xhigh|auto> — reasoning effort',
       '/provider <id> — switch provider (server mode)',
       '/server | /direct — connection mode',
-      '/clear — clear the conversation · /new — new chat',
+      '/clear, /new — new chat',
       '/help — this',
     ].join('\n'),
     nextTurn: '  ·  takes effect next turn (the running generation keeps the old one)',
@@ -89,7 +91,6 @@ const T = {
     providerUsage: 'Usage: /provider <id>  (no argument opens the picker)',
     providerDirect: 'Direct mode has no server provider to switch.',
     modeOk: (m: string) => `Connection mode: ${m}`,
-    cleared: 'Conversation cleared.',
     newChat: 'New chat ready.',
     unknown: (c: string) => `Unknown command: ${c}  —  /help lists what exists.`,
   },
@@ -145,6 +146,8 @@ export async function runSlash(
       const value = parsed.arg.toLowerCase();
       if (value && !EFFORTS.has(value)) return answer(t.effortUsage);
       if (!deps.isServerMode()) return answer(t.effortDirect);
+      // Without a level this only reports: it must never reset the effort.
+      if (!value) return answer(`${t.effortOk(deps.currentEffort() || 'auto')}\n${t.effortUsage}`);
       await deps.setEffort(value === 'auto' ? '' : value);
       return answer(whenBusy(t.effortOk(value || 'auto')));
     }
@@ -165,10 +168,8 @@ export async function runSlash(
       deps.setConnectionMode('direct');
       return answer(whenBusy(t.modeOk('direct')));
 
+    // /clear used to only empty the screen: the server session kept everything.
     case '/clear':
-      deps.clearChat();
-      return answer(t.cleared);
-
     case '/new':
       deps.newChat();
       return answer(t.newChat);

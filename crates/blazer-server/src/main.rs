@@ -1786,6 +1786,105 @@ async fn cleanup_connection_ephemeral_sessions(
     }
 }
 
+/// Split a mid-turn upload into the images the LIVE agent can see natively and
+/// everything else. The injection channel carries text only, so before this a
+/// picture sent while the agent worked reached it as a note saying vision was
+/// needed, even on a model with vision (2026-10-21, MiMo on PrimaLabs: "No la
+/// recibo de forma nativa"). The answer depends on the model the running agent
+/// was built with, not on whatever the active backend is now.
+async fn split_images_for_live_agent(
+    state: &Arc<AppState>,
+    worktrees_root: &std::path::Path,
+    session_id: &str,
+    handle: &AgentHandle,
+    attachment_ids: &[String],
+) -> (Vec<ImageAttachment>, Vec<String>) {
+    if handle.host_tx.is_none() || attachment_ids.is_empty() {
+        return (Vec::new(), attachment_ids.to_vec());
+    }
+    let (provider_id, model, _) = &handle.built_with;
+    let model = Some(model.as_str()).filter(|m| !m.trim().is_empty());
+    let sees_images = match state.backend.provider_handle_for(provider_id, model).await {
+        Ok(backend) => backend.config.vision_supported_for_active_model(),
+        Err(_) => false,
+    };
+    if !sees_images {
+        return (Vec::new(), attachment_ids.to_vec());
+    }
+    let project = crate::runner::project_scope_for_session(&state.config, session_id);
+    let mut images = Vec::new();
+    let mut rest = Vec::new();
+    for id in attachment_ids {
+        match load_session_file(worktrees_root, session_id, project.as_deref(), id).await {
+            Ok(record) if record.kind == "image" => images.push(ImageAttachment {
+                path: record.absolute_path,
+                mime_type: record.mime_type,
+            }),
+            _ => rest.push(id.clone()),
+        }
+    }
+    (images, rest)
+}
+
+/// The text a live agent receives for a message sent mid-turn, with its
+/// uploads: images the agent can see go ahead on the host channel (the loop
+/// attaches them to this text), the rest are described in the attachment note.
+async fn mid_turn_text_for_live_agent(
+    state: &Arc<AppState>,
+    session_id: &str,
+    handle: &AgentHandle,
+    content: &str,
+    attachment_ids: &[String],
+) -> anyhow::Result<String> {
+    let worktrees_root = PathBuf::from(&state.config.storage.worktrees_dir);
+    let mut injected_content = content.to_string();
+    let (images, attachment_ids) =
+        split_images_for_live_agent(state, &worktrees_root, session_id, handle, attachment_ids)
+            .await;
+    if !images.is_empty() {
+        if injected_content.trim().is_empty() {
+            injected_content = "Look at the attached image(s).".to_string();
+        }
+        // Sent before the text: the loop attaches them to the next human
+        // injection it reads.
+        if let Some(host_tx) = handle.host_tx.as_ref() {
+            let _ =
+                host_tx.send(blazer_core::protocol::HostMessage::InjectionImages { images });
+        }
+    }
+    if !attachment_ids.is_empty() {
+        // Confirm the image tool exists before the note names it. Unknown → not
+        // named: a named tool the model then calls gets refused
+        // ("image_analysis is not a tool available in this turn", 2026-10-21).
+        let image_analysis_available = state
+            .backend
+            .route_handles()
+            .await
+            .map(|r| r.image_analysis_available())
+            .unwrap_or(false);
+        if let Some(note) = attachment_context_note(
+            &worktrees_root,
+            session_id,
+            crate::runner::project_scope_for_session(&state.config, session_id).as_deref(),
+            &attachment_ids,
+            crate::runner::get_binding(&worktrees_root, session_id).is_some(),
+            image_analysis_available,
+        )
+        .await?
+        {
+            injected_content = if injected_content.trim().is_empty() {
+                format!(
+                    "Please inspect the uploaded attachment(s) for this turn.\n\n{}",
+                    note
+                )
+            } else {
+                format!("{}\n\n{}", injected_content, note)
+            };
+        }
+    }
+    Ok(injected_content)
+}
+
 fn prompt_for(
     config: &Config,
     surface: ClientSurface,
@@ -2184,40 +2283,9 @@ async fn handle_client_message(
                         text: runtime_context.to_string(),
                     });
                 }
-                let worktrees_root = PathBuf::from(&state.config.storage.worktrees_dir);
-                let mut injected_content = content.clone();
-                if !attachment_ids.is_empty() {
-                    // Confirm the image tool exists before the note names it.
-                    // Unknown → not named: a named tool the model then calls
-                    // gets refused ("image_analysis is not a tool available in
-                    // this turn", 2026-10-21).
-                    let image_analysis_available = state
-                        .backend
-                        .route_handles()
-                        .await
-                        .map(|r| r.image_analysis_available())
-                        .unwrap_or(false);
-                    if let Some(note) = attachment_context_note(
-                        &worktrees_root,
-                        &session_id,
-                        crate::runner::project_scope_for_session(&state.config, &session_id)
-                            .as_deref(),
-                        &attachment_ids,
-                        crate::runner::get_binding(&worktrees_root, &session_id).is_some(),
-                        image_analysis_available,
-                    )
-                    .await?
-                    {
-                        injected_content = if injected_content.trim().is_empty() {
-                            format!(
-                                "Please inspect the uploaded attachment(s) for this turn.\n\n{}",
-                                note
-                            )
-                        } else {
-                            format!("{}\n\n{}", injected_content, note)
-                        };
-                    }
-                }
+                let injected_content =
+                    mid_turn_text_for_live_agent(state, &session_id, &handle, &content, &attachment_ids)
+                        .await?;
                 if let Err(e) = handle.injection_tx.send(injected_content) {
                     warn!("Failed to send injection: {}", e);
                     let _ = tx.send(WsMessage::Text(
@@ -3045,7 +3113,18 @@ async fn handle_client_message(
             // in flight right now.
             if let Some(live) = state.session_manager.get(&session_id).await {
                 if blazer_core::session_manager::is_agent_live(&live) {
-                    match live.injection_tx.send(content.clone()) {
+                    // Its uploads go with it: this path used to forward the
+                    // text alone, so a picture sent from a tab that thought the
+                    // agent was idle vanished without even a note.
+                    let injected = mid_turn_text_for_live_agent(
+                        state,
+                        &session_id,
+                        &live,
+                        &content,
+                        &attachment_ids,
+                    )
+                    .await?;
+                    match live.injection_tx.send(injected) {
                         Ok(()) => {
                             info!(
                                 session_id = %session_id,

@@ -1391,8 +1391,16 @@ fn repair_json_strings(s: &str) -> String {
             escaped = false;
             // `C:\Users\…` writes a backslash JSON does not accept (`\U`).
             // Doubling it keeps the path as written instead of failing the
-            // whole call.
-            if matches!(ch, '"' | '\\' | '/' | 'b' | 'f' | 'n' | 'r' | 't' | 'u') {
+            // whole call. `\u` only opens an escape when four hex digits follow
+            // (2026-10-22: `C:\users\javi` failed the whole call on `\u`).
+            let unicode_escape = ch == 'u' && {
+                let digits: Vec<char> = chars.clone().take(4).collect();
+                digits.len() == 4 && digits.iter().all(|d| d.is_ascii_hexdigit())
+            };
+            // `\b` and `\f` are valid JSON but nobody means a backspace or a
+            // form feed inside a tool argument; once the strict parse already
+            // failed on a path, `C:\Users\bin\file` means backslashes.
+            if matches!(ch, '"' | '\\' | '/' | 'n' | 'r' | 't') || unicode_escape {
                 out.push(ch);
             } else {
                 out.push('\\');
@@ -1692,10 +1700,6 @@ mod tests {
         assert_eq!(calls[0].arguments["tool"], "bash");
     }
 
-    /// The canonical rebuild of a persisted reply keeps the model's prose and
-    /// re-renders its calls, so `strip_tool_markup` has to cut exactly what the
-    /// parser acts on: not a word more, and not a tag less.
-
     #[test]
     fn xml_function_style_call_is_parsed() {
         let raw = "<function=bash><parameter=command>ls -la</parameter><parameter=description>list</parameter></function>";
@@ -1738,6 +1742,21 @@ mod tests {
         assert_eq!(calls[0].arguments["path"], "C:\\Users\\javi\\log.txt");
     }
 
+    #[test]
+    fn windows_path_with_lowercase_users_survives_json_repair() {
+        // `\u` is only an escape when four hex digits follow it; here `\users`
+        // must be kept as written, not read as a broken unicode escape. The
+        // other segments avoid JSON's valid letters (b f n r t): those still
+        // read as control characters, which is a separate trade-off.
+        let raw = r#"{"name": "read_file", "arguments": {"path": "C:\users\javi\data\log.txt"}}"#;
+        let calls = parse_tool_calls(&json_block(raw), &[ToolType::ReadFile]);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].arguments["path"], "C:\\users\\javi\\data\\log.txt");
+    }
+
+    /// The canonical rebuild of a persisted reply keeps the model's prose and
+    /// re-renders its calls, so `strip_tool_markup` has to cut exactly what the
+    /// parser acts on: not a word more, and not a tag less.
     #[test]
     fn strip_tool_markup_cuts_exactly_what_the_parser_reads() {
         let block = json_block(r#"{"name":"read_file","arguments":{"path":"a.rs"}}"#);

@@ -1043,6 +1043,7 @@ impl AgentBuilder {
             pending_system_reminders: new_day_note.into_iter().collect(),
             generation_tiers_seen,
             pending_user_reminders: Vec::new(),
+            pending_injection_images: Vec::new(),
             steer_pending: None,
             pending_approval_payload: None,
             cancel: cancel_token.unwrap_or_else(CancellationToken::new),

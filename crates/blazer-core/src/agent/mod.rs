@@ -202,6 +202,9 @@ pub struct Agent {
     /// model as a note instead of a rebuilt (cache-breaking) prompt.
     generation_tiers_seen: Option<blazer_common::generation::GenerationTiersConfig>,
     pending_user_reminders: Vec<PendingUserReminder>,
+    /// Images the host sent for the human's next mid-turn injection (see
+    /// `HostMessage::InjectionImages`); attached when that text is appended.
+    pending_injection_images: Vec<blazer_common::llm::ImageAttachment>,
     steer_pending: Option<String>,
 
     // Payload attached to the most recent tool approval (batch approval modal:
@@ -1506,6 +1509,9 @@ impl Agent {
                         Some(HostMessage::Reminder { text, images }) => {
                             self.queue_user_reminder(text, images, "while agent was running");
                         }
+                        Some(HostMessage::InjectionImages { images }) => {
+                            self.absorb_injection_images(images);
+                        }
                         Some(HostMessage::RuntimeContext { text }) => {
                             self.pending_system_reminders.push(format!(
                                 "[Runtime context while agent was running]: {}",
@@ -2086,6 +2092,9 @@ impl Agent {
                     tracing::info!(target: "blazer::reminders", has_images = !images.is_empty(), "received HostMessage::Reminder");
                     self.queue_user_reminder(text, images, "while agent was running");
                 }
+                HostMessage::InjectionImages { images } => {
+                    self.absorb_injection_images(images);
+                }
                 HostMessage::RuntimeContext { text } => {
                     self.pending_system_reminders.push(format!(
                         "[Runtime context while agent was running]: {}",
@@ -2121,6 +2130,9 @@ impl Agent {
             match msg {
                 HostMessage::Reminder { text, images } => {
                     self.queue_user_reminder(text, images, "while agent was running");
+                }
+                HostMessage::InjectionImages { images } => {
+                    self.absorb_injection_images(images);
                 }
                 HostMessage::RuntimeContext { text } => {
                     self.pending_system_reminders.push(format!(
@@ -2192,17 +2204,44 @@ impl Agent {
     /// `[Injected]` prefix stays in the text — it is the readable label, and
     /// the only thing sessions written before the kind existed have to go on.
     fn append_injected_message(&mut self, injected: String, kind: Option<String>) {
+        let from_the_human = kind.is_none();
         let ts = now_ts();
         let _ = self.append_session_entry(&SessionEntry::User {
             content: format!("[Injected] {}", injected),
             ts,
             kind,
         });
-        self.history.push(ChatMessage::text(
-            "user",
-            format!("[Injected mid-session] {}", injected),
-        ));
+        let content = format!("[Injected mid-session] {}", injected);
+        // Only the human's own message carries the pictures they sent with it.
+        let message = if from_the_human && !self.pending_injection_images.is_empty() {
+            let images = std::mem::take(&mut self.pending_injection_images);
+            ChatMessage::with_images("user", content, images)
+        } else {
+            ChatMessage::text("user", content)
+        };
+        self.push_turn_message(message);
         tracing::info!("Injected user message into active agent turn");
+    }
+
+    /// Add a message to the turn in flight. In native mode the wire for this
+    /// turn is `native_turn_tail`, not `history` (see `native_wire_messages`),
+    /// so a message pushed to history alone is persisted and shown but never
+    /// sent: a reply typed while the model wrote its last answer, or a
+    /// sub-agent's result, simply did not reach the model.
+    fn push_turn_message(&mut self, message: ChatMessage) {
+        if matches!(self.tool_mode, blazer_common::llm::ToolMode::Native) {
+            self.native_turn_tail.push(message.clone());
+        }
+        self.history.push(message);
+    }
+
+    fn absorb_injection_images(&mut self, images: Vec<blazer_common::llm::ImageAttachment>) {
+        tracing::info!(
+            target: "blazer::reminders",
+            count = images.len(),
+            "images for the next mid-turn injection"
+        );
+        self.pending_injection_images.extend(images);
     }
 
     fn append_background_event(&mut self, event: BackgroundAgentEvent) {
@@ -2223,7 +2262,7 @@ impl Agent {
                     result: output.clone(),
                     ts: now_ts(),
                 });
-                self.history.push(ChatMessage::text(
+                self.push_turn_message(ChatMessage::text(
                     "user",
                     format!("[Tool: sub_agent_result]\n{output}"),
                 ));
@@ -2314,6 +2353,12 @@ impl Agent {
         }
 
         let had_messages = !messages.is_empty() || !background_events.is_empty();
+        // The host sends a picture just before the text it goes with. At the
+        // top of an iteration the host channel is drained first, but here the
+        // text was read before it: drain now so the images ride on that text.
+        if messages.iter().any(|(_, kind)| kind.is_none()) {
+            self.drain_host_reminders();
+        }
         for (injected, kind) in messages {
             self.append_injected_message(injected, kind);
         }
@@ -2371,6 +2416,9 @@ impl Agent {
                         Some(HostMessage::Reminder { text, images }) => {
                             // Applies to the NEXT turn, whenever one starts.
                             self.queue_user_reminder(text, images, "while agent was idle");
+                        }
+                        Some(HostMessage::InjectionImages { images }) => {
+                            self.absorb_injection_images(images);
                         }
                         Some(HostMessage::RuntimeContext { text }) => {
                             self.pending_system_reminders.push(format!(

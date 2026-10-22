@@ -58,6 +58,16 @@ pub enum HostMessage {
         images: Vec<blazer_common::llm::ImageAttachment>,
     },
 
+    /// Images for the human's NEXT mid-turn injection. The injection channel
+    /// carries text only, so a web user who sent a picture while the agent was
+    /// working had it reach the model as a text note saying vision was needed
+    /// (2026-10-21, MiMo: "No la recibo de forma nativa"). The host sends these
+    /// just before the injected text; the loop attaches them to it. Already
+    /// persisted by the upload, so nothing is copied or recorded here.
+    InjectionImages {
+        images: Vec<blazer_common::llm::ImageAttachment>,
+    },
+
     /// Host/runtime metadata — added to system prompt notes on the next agent turn.
     /// Does not interrupt current generation and is not user-authored content.
     RuntimeContext { text: String },

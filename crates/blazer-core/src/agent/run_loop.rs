@@ -60,6 +60,9 @@ impl Agent {
         let mut total_input_tokens: usize = 0;
         let mut total_duration_ms: u64 = 0;
         let mut last_call_input_tokens: u64 = 0;
+        // Reset again at the start of every call (a cut call must not carry the
+        // previous call's numbers); the compiler only sees this first 0 unread.
+        #[allow(unused_assignments)]
         let mut last_call_output_tokens: u64 = 0;
         let mut last_finish_reason: Option<String> = None;
         // The cache split of `total_input_tokens`, added up over the calls this
@@ -176,20 +179,15 @@ impl Agent {
                     }
                     messages
                 };
+                // The host sends a picture just before the text it goes with,
+                // and the host channel was drained above, before this text was
+                // read: drain again so a picture that landed in between rides
+                // on its text instead of the next one.
+                if injected_messages.iter().any(|(_, kind)| kind.is_none()) {
+                    self.drain_host_reminders();
+                }
                 for (injected, kind) in injected_messages {
-                    let ts = now_ts();
-                    let _ = self.append_session_entry(&SessionEntry::User {
-                        content: format!("[Injected] {}", injected),
-                        ts,
-                        kind,
-                    });
-                    let content = format!("[Injected mid-session] {}", injected);
-                    self.history.push(ChatMessage::text("user", &content));
-                    if native {
-                        self.native_turn_tail
-                            .push(ChatMessage::text("user", &content));
-                    }
-                    tracing::info!("Injected user message into active agent turn");
+                    self.append_injected_message(injected, kind);
                 }
                 self.drain_background_events();
 
@@ -499,6 +497,10 @@ impl Agent {
                                             images,
                                             "while agent was running",
                                         );
+                                        continue;
+                                    }
+                                    Some(HostMessage::InjectionImages { images }) => {
+                                        self.absorb_injection_images(images);
                                         continue;
                                     }
                                     Some(HostMessage::RuntimeContext { text }) => {
@@ -1044,6 +1046,12 @@ impl Agent {
                 } else {
                     Vec::new()
                 };
+                // The stream carried native call(s) and none named an offered
+                // tool (live probe 2026-10-22: `name: null`, finish_reason
+                // "stop"). Filtering empties the batch, and without this flag
+                // the turn would end as if the model had said nothing.
+                let nameless_native_call =
+                    native && !native_calls.is_empty() && effective_native_calls.is_empty();
                 let tool_calls: Vec<crate::tools::parser::ToolCallRequest> = if native {
                     effective_native_calls
                         .iter()
@@ -1053,7 +1061,23 @@ impl Agent {
                         })
                         .collect()
                 } else {
-                    parse_tool_calls(&full_response, &self.prompt_tools)
+                    let parsed = parse_tool_calls(&full_response, &self.prompt_tools);
+                    // Text mode, but the server parsed the model's own tool-call
+                    // tokens and streamed them as native calls (live finding
+                    // 2026-10-22). The request carried no tool schemas, so the
+                    // calls stay in the text protocol: they become text-mode
+                    // calls here and are rendered canonically below.
+                    if parsed.is_empty() && !native_calls.is_empty() {
+                        filter_native_calls(&native_calls, &self.prompt_tools)
+                            .iter()
+                            .map(|call| crate::tools::parser::ToolCallRequest {
+                                name: call.name.clone(),
+                                arguments: call.arguments.clone(),
+                            })
+                            .collect()
+                    } else {
+                        parsed
+                    }
                 };
                 let visible_response = strip_model_internal_blocks(&full_response);
                 let internal_only = is_model_internal_only_response(&visible_response);
@@ -1063,8 +1087,12 @@ impl Agent {
                 let malformed_tool_call = !self.prompt_tools.is_empty()
                     && looks_like_malformed_tool_call(&visible_response);
                 if tool_calls.is_empty()
-                    && (internal_only || malformed_tool_call)
-                    && (!full_thinking.trim().is_empty() || !full_response.trim().is_empty())
+                    && (internal_only || malformed_tool_call || nameless_native_call)
+                    // A nameless call came with no text at all in the live probe,
+                    // so it must not wait for visible content the way prose does.
+                    && (nameless_native_call
+                        || !full_thinking.trim().is_empty()
+                        || !full_response.trim().is_empty())
                     && thinking_only_retries < 2
                     // A reply cut by the output token limit (finish_reason=length)
                     // is NOT prose-without-action: skip this nudge and let the
@@ -1072,7 +1100,9 @@ impl Agent {
                     && last_finish_reason.as_deref() != Some("length")
                 {
                     thinking_only_retries += 1;
-                    let note = if malformed_tool_call {
+                    let note = if nameless_native_call {
+                        "[System note: your previous reply made a native tool call without a valid tool name, so nothing was executed. Call the tool again through the native tool-calling API, using the exact name of one of the offered tools, with no surrounding text.]".to_string()
+                    } else if malformed_tool_call {
                         if native {
                             "[System note: your previous reply contained something shaped like a tool call, but not through the native tool-calling API, so nothing was executed. Call the tool via the native API now, with no surrounding text.]".to_string()
                         } else {
@@ -2601,6 +2631,16 @@ impl Agent {
                 if tool_images.is_empty() {
                     self.history.push(ChatMessage::text("user", clean_block));
                 } else {
+                    // Native mode sends the results as `tool` messages from the
+                    // tail, which carry text only: without this the screenshot a
+                    // tool returned never reached the model at all.
+                    if native {
+                        self.native_turn_tail.push(ChatMessage::with_images(
+                            "user",
+                            "[Images returned by the tool calls above]",
+                            tool_images.clone(),
+                        ));
+                    }
                     self.history
                         .push(ChatMessage::with_images("user", clean_block, tool_images));
                 }
@@ -3194,6 +3234,82 @@ pub(crate) mod native_loop_tests {
             kinds,
             vec![None],
             "the human's own mid-turn message must not be marked as the runtime's"
+        );
+    }
+
+    /// Native mode sends the turn in flight from `native_turn_tail`, so a
+    /// message typed while the model wrote its last answer — read at the close
+    /// of the turn — must land there too, or it is saved, shown, and never sent.
+    #[tokio::test]
+    async fn native_mode_sends_a_message_injected_at_the_close_of_the_turn() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(RecordingProvider::new("live"));
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let (injection_tx, injection_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("native-close-injection".into())
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .injection_receiver(injection_rx)
+            .build(event_tx)
+            .expect("agent builds");
+        // Mid-turn: the turn started here and already made one native call.
+        agent.history_len_at_turn_start = agent.history.len();
+        agent
+            .native_turn_tail
+            .push(ChatMessage::text("assistant", "llamando a la herramienta"));
+
+        injection_tx
+            .send("es la salida, no la entrada".into())
+            .expect("the external channel accepts a message");
+        assert!(agent.wait_for_background_injection(false).await);
+
+        assert!(
+            agent
+                .native_wire_messages()
+                .iter()
+                .any(|m| m.content.contains("es la salida, no la entrada")),
+            "the injected message must be on the native wire"
+        );
+    }
+
+    /// A picture the web user sent while the agent worked arrives on the host
+    /// channel just before its text, and rides on that text to the model
+    /// instead of a note saying vision is needed (2026-10-21).
+    #[tokio::test]
+    async fn a_picture_sent_mid_turn_rides_on_its_injected_text() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(RecordingProvider::new("live"));
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let (injection_tx, injection_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+        let (host_tx, host_rx) = mpsc::unbounded_channel::<HostMessage>();
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("injection-images".into())
+            .injection_receiver(injection_rx)
+            .host_message_receiver(host_rx)
+            .build(event_tx)
+            .expect("agent builds");
+
+        let image = blazer_common::llm::ImageAttachment::from_path("/tmp/esquema.png");
+        host_tx
+            .send(HostMessage::InjectionImages {
+                images: vec![image.clone()],
+            })
+            .expect("host channel open");
+        injection_tx
+            .send("ya te lo enseño yo".into())
+            .expect("injection channel open");
+        assert!(agent.wait_for_background_injection(false).await);
+
+        let last = agent.history.last().expect("the injection was appended");
+        assert!(last.content.contains("ya te lo enseño yo"));
+        assert_eq!(last.images, vec![image], "the picture rides on its text");
+        assert!(
+            agent.pending_injection_images.is_empty(),
+            "a picture is attached once, not again to the next message"
         );
     }
 
@@ -4153,6 +4269,146 @@ pub(crate) mod native_loop_tests {
                 .all(|m| !m.content.contains("[System note")),
             "no system note was injected"
         );
+    }
+
+    /// Live probe 2026-10-22 (Xiaomi endpoint, 1 of 5 identical probes): the
+    /// stream carried a native tool call with no name (`name: null`,
+    /// `arguments: {}`) and finish_reason "stop". No offered tool matched, so
+    /// the call was filtered out and the turn ended as if the model had said
+    /// nothing. The call gets the nudge a malformed call gets, asking for it
+    /// again through the native API.
+    #[tokio::test]
+    async fn native_call_without_a_valid_name_is_nudged_not_silently_dropped() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "call_nameless".into(),
+                    name: String::new(),
+                    arguments: serde_json::json!({}),
+                }]),
+                StreamEvent::Done {
+                    tokens_predicted: 1,
+                    tokens_evaluated: 1,
+                    duration_ms: 1,
+                    finish_reason: Some("stop".into()),
+                },
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "Respondo sin herramienta.".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("native-nameless-call-test".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("agent builds");
+        agent
+            .run_with_images("hola".to_string(), vec![])
+            .await
+            .expect("turn completes");
+
+        let inputs = provider.inputs.lock().unwrap();
+        assert_eq!(
+            inputs.len(),
+            2,
+            "the nameless call earns a retry instead of ending the turn silently"
+        );
+        assert!(
+            inputs[1]
+                .messages
+                .iter()
+                .any(|m| m.content.contains("without a valid tool name")),
+            "the retry says why the call did nothing"
+        );
+        drop(inputs);
+        assert!(
+            agent
+                .history
+                .iter()
+                .any(|m| m.role == "assistant" && m.content == "Respondo sin herramienta."),
+            "the retry's answer is the one persisted"
+        );
+    }
+
+    /// Live finding 2026-10-22: some OpenAI-compatible servers parse the
+    /// model's own tool-call tokens server-side and stream them as native
+    /// `tool_calls`, even in text mode, where the request carried no tool
+    /// schemas. Those calls used to be discarded, so the turn ended on the
+    /// prose. They now run through the same pipeline, and the next request
+    /// stays in the text protocol: no native assistant turn goes on the wire.
+    #[tokio::test]
+    async fn text_mode_runs_native_calls_a_server_parsed_out_of_the_text() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("note.txt");
+        std::fs::write(&target, "file-body").unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::Token {
+                    content: "Leo el archivo.".into(),
+                },
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "call_1".into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": target.display().to_string()}),
+                }]),
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "The file says file-body.".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("text-server-parsed-native-call-test".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Text)
+            .build(event_tx)
+            .expect("agent builds");
+        agent
+            .run_with_images("read note.txt".to_string(), vec![])
+            .await
+            .expect("turn completes");
+
+        let inputs = provider.inputs.lock().unwrap();
+        assert_eq!(inputs.len(), 2, "the call ran and the model saw its result");
+        assert!(inputs[1].tools.is_none(), "still the text protocol");
+        assert!(
+            inputs[1].messages.iter().all(|m| m.tool_calls.is_none()),
+            "no native assistant turn on the wire"
+        );
+        assert!(inputs[1]
+            .messages
+            .iter()
+            .any(|m| m.role == "user" && m.content.contains("file-body")));
+        drop(inputs);
+
+        assert!(
+            agent.history.iter().any(|m| m.role == "assistant"
+                && m.content
+                    .contains(r#"<tool_call>{"name": "read_file", "arguments": {"path":"#)),
+            "persisted as the canonical text rendering, like any text-mode call"
+        );
+        let mut events = Vec::new();
+        while let Ok(msg) = event_rx.try_recv() {
+            events.push(msg);
+        }
+        assert!(events.iter().any(|msg| matches!(
+            msg,
+            AgentMessage::ToolRequest { tool_name, .. } if tool_name == "read_file"
+        )));
     }
 
     /// EXTRA A: an explicit `.permission_mode()` AFTER `.use_builtin_agent()`

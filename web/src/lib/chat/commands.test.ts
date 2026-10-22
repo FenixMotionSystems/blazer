@@ -11,9 +11,9 @@ function deps(overrides: Partial<SlashDeps> = {}): SlashDeps & { calls: string[]
     setServerModel: async (m) => void calls.push(`setServerModel(${m})`),
     setServerProvider: async (p) => void calls.push(`setServerProvider(${p})`),
     setDirectModel: (m) => void calls.push(`setDirectModel(${m})`),
+    currentEffort: () => '',
     setEffort: async (v) => void calls.push(`setEffort(${v})`),
     setConnectionMode: (m) => void calls.push(`setConnectionMode(${m})`),
-    clearChat: () => void calls.push('clearChat'),
     newChat: () => void calls.push('newChat'),
     isBusy: () => false,
     ...overrides,
@@ -24,12 +24,25 @@ describe('parseSlash', () => {
   test('splits name and argument', () => {
     expect(parseSlash('/model  mimo-v2.6-flash')).toEqual({ name: '/model', arg: 'mimo-v2.6-flash' });
     expect(parseSlash('/help')).toEqual({ name: '/help', arg: '' });
+    expect(parseSlash('/?')).toEqual({ name: '/?', arg: '' });
   });
 
   test('a message that is not a command is passthrough', () => {
     expect(parseSlash('hola, ¿qué tal?')).toBeNull();
     expect(parseSlash('ls /foo')).toBeNull();
     expect(parseSlash('')).toBeNull();
+  });
+
+  test('a path pasted at the start of a message is not a command', () => {
+    expect(parseSlash('/etc/hosts no resuelve, ¿por qué?')).toBeNull();
+    expect(parseSlash('/home/user/x.txt')).toBeNull();
+    expect(parseSlash('/etc/hosts?')).toBeNull();
+    expect(parseSlash('/notas.txt se corrompió')).toBeNull();
+    expect(parseSlash('/')).toBeNull();
+  });
+
+  test('command names are letters, with dashes allowed inside', () => {
+    expect(parseSlash('/foo-bar x')).toEqual({ name: '/foo-bar', arg: 'x' });
   });
 });
 
@@ -39,6 +52,15 @@ describe('runSlash', () => {
     const r = await runSlash('/shrug', d);
     expect(r.kind).toBe('answer');
     expect((r as { text: string }).text).toContain('/shrug');
+    expect(d.calls).toEqual([]);
+  });
+
+  test('a path at the start of a message goes to the model as chat', async () => {
+    const d = deps();
+    for (const msg of ['/etc/hosts no resuelve, ¿por qué?', '/home/user/x.txt', '/etc/hosts?']) {
+      const r = await runSlash(msg, d);
+      expect(r.kind).toBe('passthrough');
+    }
     expect(d.calls).toEqual([]);
   });
 
@@ -66,6 +88,22 @@ describe('runSlash', () => {
     expect(d.calls).toEqual(['setEffort(xhigh)', 'setEffort()']);
     const bad = await runSlash('/effort turbo', deps());
     expect((bad as { text: string }).text).toContain('/effort');
+  });
+
+  test('effort without argument reports the current value and changes nothing', async () => {
+    const d = deps({ currentEffort: () => 'high' });
+    const r = await runSlash('/effort', d);
+    const text = (r as { text: string }).text;
+    expect(text).toContain('high');
+    expect(text).toContain('Uso: /effort');
+    expect(d.calls).toEqual([]);
+  });
+
+  test('effort without argument reports auto when no level is set', async () => {
+    const d = deps({ currentEffort: () => '' });
+    const r = await runSlash('/effort', d);
+    expect((r as { text: string }).text).toContain('auto');
+    expect(d.calls).toEqual([]);
   });
 
   test('effort in direct mode says the mode has none — and names no tool', async () => {
@@ -100,11 +138,21 @@ describe('runSlash', () => {
       const r = await runSlash(cmd, d);
       expect(r.kind).toBe('answer');
     }
+  });
+
+  test('/clear starts a new chat, like /new (it does not just empty the screen)', async () => {
     const d = deps();
+    const r = await runSlash('/clear', d);
+    expect(d.calls).toEqual(['newChat']);
+    expect((r as { text: string }).text).toContain('Chat nuevo');
     await runSlash('/c', d);
-    expect(d.calls).toEqual(['clearChat']);
     await runSlash('/n', d);
-    expect(d.calls).toEqual(['clearChat', 'newChat']);
+    expect(d.calls).toEqual(['newChat', 'newChat', 'newChat']);
+  });
+
+  test('help names /clear next to /new', async () => {
+    const r = await runSlash('/help', deps());
+    expect((r as { text: string }).text).toContain('/clear, /new');
   });
 
   test('a plain message is passthrough', async () => {

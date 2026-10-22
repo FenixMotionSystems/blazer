@@ -1515,7 +1515,10 @@ mod tests {
     #[test]
     fn finds_mimo_origin_in_the_real_catalogue() {
         let catalog = baked_snapshot();
-        let origin = find_model_origin("primalabs-ai/MiMo-V2.6-Pro-RL", &catalog)
+        // The plain model, not the `-RL` checkpoint: the catalogue now lists
+        // `mimo-v2.6-pro-rl` verbatim under vultr, and an exact listing rightly
+        // wins over suffix-stripping to xiaomi (2026-10-22).
+        let origin = find_model_origin("primalabs-ai/MiMo-V2.6-Pro", &catalog)
             .expect("MiMo should resolve to its xiaomi origin");
         assert_eq!(origin.provider_id, "xiaomi");
         assert_eq!(origin.model_key, "mimo-v2.6-pro");

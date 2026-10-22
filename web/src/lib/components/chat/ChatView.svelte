@@ -446,6 +446,7 @@
     onreject={rejectTool}
     oncanvasopen={openCanvasFromChatMessage}
     centered={app.messages.length === 0}
+    slashCommands
   >
     <div slot="header">
       {#if app.messages.length === 0}

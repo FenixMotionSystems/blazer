@@ -372,16 +372,17 @@ pub fn cost_for_model_using(
         return priced;
     }
     // Last resort: the pair did not resolve, usually because the provider
-    // reached the ledger as "unknown" (a call path that never set one). The
-    // model id usually still carries its origin, and `cost_in_entry` matches
-    // by bare model id, so sweep every catalogue entry for the model. Those
-    // calls price like their twins instead of landing in the unpriced pile
-    // (2026-10-21: 110 calls unpriced in the cost modal).
-    let q = bare_model_id(model);
-    if q.is_empty() {
-        return None;
-    }
-    models_dev_entries().iter().find_map(|entry| cost_in_entry(entry, model))
+    // reached the ledger as "unknown" (a call path that never set one). Price
+    // the model at its ORIGIN, the first-party entry `find_model_origin` finds,
+    // so those calls price like the lab's own listing instead of landing in the
+    // unpriced pile (2026-10-21: 110 calls unpriced in the cost modal). Not the
+    // first catalogue entry that lists the id: for MiMo that is a reseller
+    // ("above"), about 20% dearer than xiaomi. No origin means no price; a
+    // guessed reseller price is not an honest one.
+    let entries = models_dev_entries();
+    let origin = crate::models_dev::find_model_origin(model, &entries)?;
+    let entry = entries.iter().find(|e| e.id == origin.provider_id)?;
+    cost_in_entry(entry, &origin.model_key)
 }
 
 /// [`cost_for_model_using`] for many models of one provider at once, reading
@@ -910,6 +911,53 @@ mod tests {
                 &TokenUsage::from_totals(1_000, 1_000)
             ),
             None
+        );
+    }
+
+    /// Calls the ledger filed under "unknown" (no provider was ever set) must
+    /// price at the model's origin, not at whichever catalogue entry lists the
+    /// id first. For MiMo that first entry is "above", a reseller about 20%
+    /// dearer than xiaomi's own price.
+    #[test]
+    fn an_unresolved_pair_prices_at_the_models_origin_not_a_reseller() {
+        let snapshot = crate::models_dev::baked_snapshot();
+        let xiaomi = snapshot
+            .iter()
+            .find(|e| e.id == "xiaomi")
+            .and_then(|e| e.model_costs.get("mimo-v2.6-flash").copied())
+            .expect("xiaomi lists mimo-v2.6-flash with a price");
+        let above = snapshot
+            .iter()
+            .find(|e| e.id == "above")
+            .and_then(|e| e.model_costs.get("mimo-v2.6-flash").copied())
+            .expect("above lists mimo-v2.6-flash with a price");
+        assert_ne!(xiaomi, above, "the fixture only means something if they differ");
+        assert_eq!(
+            cost_for_model_using(None, "unknown", "mimo-v2.6-flash", None),
+            Some(xiaomi),
+            "priced like xiaomi's own entry, not the reseller's"
+        );
+    }
+
+    /// A model no catalogue entry carries under any origin id stays unpriced:
+    /// a guessed price is worse than an honest "unknown".
+    #[test]
+    fn an_unresolved_pair_with_no_origin_stays_unpriced() {
+        assert_eq!(
+            cost_for_model_using(None, "unknown", "__no_such_model__", None),
+            None
+        );
+    }
+
+    /// The fallback only runs when the pair does not resolve. A provider that
+    /// lists the model at an explicit zero (xiaomi-token-plan-ams credits) must
+    /// keep pricing at zero, not be replaced by xiaomi's paid price.
+    #[test]
+    fn an_explicit_zero_on_the_provider_beats_the_origin_fallback() {
+        let credits = cost_for_model_using(None, "xiaomi-token-plan-ams", "mimo-v2.6-flash", None);
+        assert!(
+            credits.is_some_and(|c| c.is_free()),
+            "explicit zero must stay zero, got {credits:?}"
         );
     }
 
