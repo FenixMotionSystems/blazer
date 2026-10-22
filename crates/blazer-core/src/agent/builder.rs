@@ -629,9 +629,21 @@ impl AgentBuilder {
         // (`last_compaction_index`); this loader was the one place that did not.
         let conversation_start = crate::session::last_compaction_index(&entries).unwrap_or(0);
         let mut pending_images: Vec<ImageAttachment> = Vec::new();
+        // Where the turn being rebuilt began: its `WireTurn`, when there is
+        // one, replaces everything rebuilt from here (see SessionEntry::WireTurn).
+        let mut wire_turn_mark: Option<usize> = None;
         for entry in &entries[conversation_start..] {
             match entry {
                 SessionEntry::SkillLoaded { .. } => {}
+                SessionEntry::TurnStart { .. } => {
+                    wire_turn_mark = Some(history.len());
+                }
+                SessionEntry::WireTurn { messages, .. } => {
+                    if let Some(mark) = wire_turn_mark.take().filter(|m| *m <= history.len()) {
+                        history.truncate(mark);
+                        history.extend(messages.iter().cloned());
+                    }
+                }
                 SessionEntry::Attachment {
                     stored_path,
                     mime_type,
@@ -696,6 +708,9 @@ impl AgentBuilder {
                     replay_history,
                     ..
                 } => {
+                    // The history is replaced: a turn begun before this has no
+                    // place left to put its wire copy.
+                    wire_turn_mark = None;
                     // Micro/Emergency do not produce prose to replace history
                     // with — they mutated `self.history` directly when they
                     // ran, and `replay_history` is that exact post-rung
@@ -1088,6 +1103,7 @@ impl AgentBuilder {
             native_vision_supported,
             history_len_at_turn_start: 0,
             native_turn_tail: Vec::new(),
+            wire_turn_anchor: None,
             generation,
             user_generation: user_generation.clone().unwrap_or_default(),
             provider_catalog,

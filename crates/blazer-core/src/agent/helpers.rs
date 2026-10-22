@@ -306,6 +306,85 @@ pub(super) fn render_tool_call_block(name: &str, arguments: &serde_json::Value) 
     )
 }
 
+/// The text-protocol view of a history that may hold native messages (turns
+/// kept in their wire form, then a switch to a model in text mode): calls are
+/// written back as `<tool_call>` blocks after the prose, and `tool` results
+/// become the user message the text protocol uses, consecutive ones merged.
+/// A request without tool schemas must not carry native calls.
+pub(super) fn text_protocol_view(messages: Vec<blazer_common::llm::ChatMessage>) -> Vec<blazer_common::llm::ChatMessage> {
+    let mut out: Vec<blazer_common::llm::ChatMessage> = Vec::with_capacity(messages.len());
+    for mut message in messages {
+        if let Some(calls) = message.tool_calls.take().filter(|c| !c.is_empty()) {
+            for call in &calls {
+                message.content.push_str(&render_tool_call_block(&call.name, &call.arguments));
+            }
+        }
+        if message.role == "tool" {
+            message.role = "user".to_string();
+            message.tool_call_id = None;
+            if let Some(last) = out.last_mut() {
+                if last.role == "user" && last.tool_call_id.is_none() && last.content.starts_with("[Tool: ") {
+                    last.content.push_str(&message.content);
+                    continue;
+                }
+            }
+        }
+        out.push(message);
+    }
+    out
+}
+
+/// Keep native call/result pairs whole. Trimming a long history can drop an
+/// assistant message with calls but keep its results, or the reverse, and a
+/// provider refuses a `tool` message with no call before it. Any pair that is
+/// not whole is written back in the text form instead.
+pub(super) fn repair_native_pairs(messages: Vec<blazer_common::llm::ChatMessage>) -> Vec<blazer_common::llm::ChatMessage> {
+    let n = messages.len();
+    let mut keep_native = vec![true; n];
+    let mut i = 0;
+    while i < n {
+        let ids: Vec<String> = messages[i]
+            .tool_calls
+            .as_ref()
+            .map(|calls| calls.iter().map(|c| c.id.clone()).collect())
+            .unwrap_or_default();
+        if !ids.is_empty() {
+            let mut j = i + 1;
+            let mut answered = Vec::new();
+            while j < n && messages[j].role == "tool" {
+                answered.push(messages[j].tool_call_id.clone().unwrap_or_default());
+                j += 1;
+            }
+            let whole = ids.iter().all(|id| answered.contains(id))
+                && answered.iter().all(|id| ids.contains(id));
+            if !whole {
+                for flag in keep_native.iter_mut().take(j).skip(i) {
+                    *flag = false;
+                }
+            }
+            i = j;
+            continue;
+        }
+        if messages[i].role == "tool" {
+            // A result whose call is not right before it.
+            keep_native[i] = false;
+        }
+        i += 1;
+    }
+    let mut out = Vec::with_capacity(n);
+    let mut pending: Vec<blazer_common::llm::ChatMessage> = Vec::new();
+    for (message, native) in messages.into_iter().zip(keep_native) {
+        if native {
+            out.extend(text_protocol_view(std::mem::take(&mut pending)));
+            out.push(message);
+        } else {
+            pending.push(message);
+        }
+    }
+    out.extend(text_protocol_view(pending));
+    out
+}
+
 /// The canonical text form of a TEXT-MODE assistant reply: the prose the user
 /// saw, with every scrap of tool markup gone, plus one
 /// [`render_tool_call_block`] per parsed call — the same shape native mode
@@ -685,6 +764,44 @@ mod tests {
             assert!(!calls.is_empty(), "test input must parse: {spoken:?}");
             assert_reparses_to(&canonical_text_response(spoken, &calls), &calls);
         }
+    }
+
+    fn native_call(id: &str) -> blazer_common::llm::NativeToolCall {
+        blazer_common::llm::NativeToolCall {
+            id: id.into(),
+            name: "read_file".into(),
+            arguments: serde_json::json!({"path": "a.md"}),
+        }
+    }
+
+    #[test]
+    fn text_view_writes_native_calls_back_as_text() {
+        use blazer_common::llm::ChatMessage;
+        let view = text_protocol_view(vec![
+            ChatMessage::assistant_tool_calls("Leo.", vec![native_call("c1"), native_call("c2")]),
+            ChatMessage::tool_result("c1", "[Tool: read_file]\nuno\n\n"),
+            ChatMessage::tool_result("c2", "[Tool: read_file]\ndos\n\n"),
+        ]);
+        assert_eq!(view.len(), 2, "the two results merge into one user message");
+        assert!(view[0].tool_calls.is_none());
+        assert_eq!(view[0].content.matches("<tool_call>").count(), 2);
+        assert_eq!(view[1].role, "user");
+        assert!(view[1].content.contains("uno") && view[1].content.contains("dos"));
+    }
+
+    #[test]
+    fn a_result_whose_call_was_trimmed_away_goes_back_to_text() {
+        use blazer_common::llm::ChatMessage;
+        let repaired = repair_native_pairs(vec![
+            ChatMessage::text("user", "hola"),
+            ChatMessage::tool_result("perdida", "[Tool: read_file]\nhuérfano\n\n"),
+            ChatMessage::assistant_tool_calls("", vec![native_call("ok")]),
+            ChatMessage::tool_result("ok", "[Tool: read_file]\nbien\n\n"),
+        ]);
+        assert_eq!(repaired[1].role, "user", "the orphan became text");
+        assert!(repaired[1].tool_call_id.is_none());
+        assert!(repaired[2].tool_calls.is_some(), "the whole pair stays native");
+        assert_eq!(repaired[3].role, "tool");
     }
 
     #[test]

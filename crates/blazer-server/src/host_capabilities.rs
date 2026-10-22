@@ -185,6 +185,7 @@ fn available_host_tools_json(
             ToolType::WorkspacePersist,
             ToolType::WorkspacePutAttachment,
             ToolType::WorkspaceManage,
+            ToolType::WorkspaceGuide,
             ToolType::ArtifactList,
             ToolType::ArtifactRead,
             ToolType::ArtifactPublish,
@@ -961,35 +962,54 @@ pub fn build_host_capabilities_manifest(
                     "Make a PDF:     workspace_exec command=\"md2pdf in.md ../artifacts/out.pdf\" cwd=\"scratch\" profile=\"docs_lab\"",
                     "Show a result:  render visual/binary output to a PNG in artifacts/ (vis_pdf, matplotlib savefig) so vision can see it."
                 ],
-                "profiles": [
-                    {"id": "repo_analysis", "for": "clone & investigate code", "tools": "git, rg, fd, bat, tree, cloc, jq"},
-                    {"id": "docs", "for": "documents & PDF (no LaTeX)", "tools": "md2pdf, pandoc, typst, reportlab, vis_pdf", "exec_profile": "docs_lab"},
-                    {"id": "node", "for": "JS/TS", "tools": "bun, node, npm"},
-                    {"id": "python", "for": "Python + fast installs", "tools": "python3, uv, pip", "exec_profile": "python_lab"},
-                    {"id": "data", "for": "data & charts", "tools": "pandas, duckdb, matplotlib", "exec_profile": "python_lab"},
-                    {"id": "go", "for": "Go", "tools": "go, gofmt"},
-                    {"id": "compile", "for": "C/C++/Rust (ephemeral)", "tools": "gcc, g++, make, cargo, rustc"}
-                ],
-                "lifecycle": "This workspace is EPHEMERAL — it is garbage-collected when idle. If it turns out reusable (configured repo, installed toolchain, useful state), propose keeping it to the user, then call workspace_persist(name?) — the approval prompt is their accept. When you persist, first bring WORKSPACE.md (the workspace's skill doc) up to date so it reflects the kept state, and also save a short reusable recipe with skill_write(category='workspace') describing what it's for and its setup steps.",
-                "switching": "This is the session's BASIC workspace, for simple stuff. For something more involved, switch with workspace_manage: action='list' shows the cooked templates and any promoted workspaces (with status: idle / in_use / executing); action='attach' template=<id> spins up a fresh cooked workspace and switches to it; action='attach' workspace_id=<id> joins an existing promoted one; action='reset' returns here. Switches take effect on your NEXT turn. Promote a workspace with workspace_persist so other sessions can see and attach it.",
+                "profiles": runner_profiles_json(),
+                "lifecycle": "This workspace is EPHEMERAL — it is garbage-collected when idle. If it turns out reusable (configured repo, installed toolchain, useful state), propose keeping it to the user, then call workspace_persist(name?) — the approval prompt is their accept. When you persist, first bring WORKSPACE.md (the workspace's guide) up to date with workspace_guide so it reflects the kept state, and also save a short reusable recipe with skill_write(category='workspace') describing what it's for and its setup steps.",
+                "switching": "This is the session's BASIC workspace, for simple stuff. For something more involved, switch with workspace_manage: action='list' shows the cooked templates and any promoted workspaces (with status: idle / in_use / executing); action='attach' template=<id> spins up a fresh cooked workspace and switches to it; action='attach' workspace_id=<id> joins an existing promoted one; action='reset' returns here. A switch takes effect immediately: your very next tool call already runs in the new workspace, and the switch result hands you that workspace's guide (WORKSPACE.md) and toolchain. Promote a workspace with workspace_persist so other sessions can see and attach it.",
                 "heavyToolsNote": "Heavy/specialised tools (LaTeX, KiCad/EDA, FreeCAD/OpenSCAD CAD) are not preinstalled; they are separate ephemeral recipes — mention them to the user rather than trying to apt-install inside the jail (the system is read-only there).",
                 "fileTools": "read_file/write_file/edit_file/list_dir/grep/glob operate DIRECTLY on this workspace (it is volume-shared with the host at the same path) and are confined to its dirs. PREFER them over bash heredocs in workspace_exec for creating, patching and searching files — use workspace_exec for running programs (compilers, interpreters, converters). Uploaded attachments are read-only.",
-                // The workspace's own skill document — treat it like a SKILL.md.
-                "skill": {
-                    "file": "WORKSPACE.md",
-                    "summary": "This workspace carries a living skill doc that records what it's for, what's already here (cloned repos, installed toolchains, artifacts), known gotchas and a self-improvement log.",
-                    "howToUse": [
-                        "READ it before acting — it's the workspace's memory of itself, so you don't re-investigate from scratch.",
-                        "KEEP it current: when you set something up, hit a gotcha, or learn a faster path, update WORKSPACE.md (workspace_exec writing the file). On persist, make sure it reflects the kept state.",
-                    ],
-                    "current": runner_doc,
-                },
+                // The workspace's own guide. `current` stays for host_capabilities
+                // readers, but the model does not depend on calling that tool: the
+                // first workspace_exec result carries the guide (see
+                // blazer-core `tools::workspace_guide`).
+                "skill": runner_skill_json(runner_doc),
                 "consolidationHint": runner_consolidation,
             }));
         }
     }
 
     manifest
+}
+
+/// The workspace templates the runner can cook, as the model sees them. `tools`
+/// mirrors each profile's `toolchain` in blazer-runner `profiles.rs` (the runner
+/// image ships them: deploy/Dockerfile.blazer-runner). 2026-10-22: `compile` did
+/// not list cmake/ninja/pkg-config, so a model asked for a C/Rust build only
+/// found out cmake was missing by trying it.
+fn runner_profiles_json() -> Value {
+    json!([
+        {"id": "repo_analysis", "for": "clone & investigate code", "tools": "git, rg, fd, bat, tree, cloc, jq"},
+        {"id": "docs", "for": "documents & PDF (no LaTeX)", "tools": "md2pdf, pandoc, typst, reportlab, vis_pdf", "exec_profile": "docs_lab"},
+        {"id": "node", "for": "JS/TS", "tools": "bun, node, npm"},
+        {"id": "python", "for": "Python + fast installs", "tools": "python3, uv, pip", "exec_profile": "python_lab"},
+        {"id": "data", "for": "data & charts", "tools": "pandas, duckdb, matplotlib", "exec_profile": "python_lab"},
+        {"id": "go", "for": "Go", "tools": "go, gofmt"},
+        {"id": "compile", "for": "C/C++/Rust (ephemeral)", "tools": "gcc, g++, make, cmake, ninja, pkg-config, cargo, rustc"}
+    ])
+}
+
+/// The `skill` block of the runner manifest: how the workspace's guide works.
+fn runner_skill_json(runner_doc: Option<&str>) -> Value {
+    json!({
+        "file": "WORKSPACE.md",
+        "summary": "This workspace carries a living guide that records what it's for, what's already here (cloned repos, installed toolchains, artifacts), known gotchas and a self-improvement log. It is the workspace's own how-to: not memory, not skills, not project docs.",
+        "howToUse": [
+            "You do not have to fetch it: the first workspace_exec result of a session opens with the current guide (and again after it changes), and a workspace switch hands over the new workspace's guide.",
+            "workspace_guide action=read returns it again at any time.",
+            "KEEP it current with workspace_guide action=edit (old_string/new_string, or append + section to add a dated line): when you install a tool, hit a gotcha or learn a faster path. It only ever touches the workspace you are in. On persist, make sure it reflects the kept state.",
+            "A tool is missing? There is no apt/root: install it inside the workspace with uv/pip/cargo/npm/go or a static binary in scratch/bin, then note it with workspace_guide.",
+        ],
+        "current": runner_doc,
+    })
 }
 
 pub fn build_host_capabilities_prompt_hint(manifest: &Value) -> String {
@@ -1314,6 +1334,57 @@ mod tests {
                 .any(|id| id == ToolType::WorkspacePutAttachment.name()),
             "web chat cannot pull its own uploads: {ids:?}"
         );
+    }
+
+    /// The guide tool exists only where a runner workspace does (web chat): a
+    /// TUI has no WORKSPACE.md to read or edit.
+    #[test]
+    fn web_chat_has_workspace_guide_and_the_tui_does_not() {
+        let web = tool_ids(ClientSurface::Web, PromptWorkload::Chat, false, false);
+        assert!(web.iter().any(|id| id == "workspace_guide"), "{web:?}");
+        let tui = tool_ids(ClientSurface::Tui, PromptWorkload::Chat, false, false);
+        assert!(!tui.iter().any(|id| id == "workspace_guide"), "{tui:?}");
+    }
+
+    /// 2026-10-22: MiMo worked a whole C/Rust task in the `compile` workspace and
+    /// only learned cmake was missing by trying it. The manifest must say what each
+    /// profile has, matching the runner image.
+    #[test]
+    fn the_manifest_lists_cmake_ninja_pkg_config_under_compile() {
+        let profiles = runner_profiles_json();
+        let compile = profiles
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["id"] == "compile")
+            .expect("compile profile listed");
+        let tools = compile["tools"].as_str().unwrap();
+        for tool in ["gcc", "g++", "make", "cmake", "ninja", "pkg-config", "cargo", "rustc"] {
+            assert!(tools.contains(tool), "compile tools lack {tool}: {tools}");
+        }
+        // Every template the runner can cook is described.
+        for id in ["repo_analysis", "docs", "node", "python", "data", "go"] {
+            assert!(
+                profiles.as_array().unwrap().iter().any(|p| p["id"] == id),
+                "profile {id} missing"
+            );
+        }
+    }
+
+    #[test]
+    fn the_skill_block_teaches_the_guide_flow_and_the_no_apt_rule() {
+        let skill = runner_skill_json(Some("DOC"));
+        assert_eq!(skill["current"], "DOC");
+        let how = skill["howToUse"].to_string();
+        for needle in [
+            "first workspace_exec result",
+            "workspace_guide",
+            "no apt/root",
+            "scratch/bin",
+        ] {
+            assert!(how.contains(needle), "howToUse lacks {needle:?}: {how}");
+        }
+        assert!(skill["summary"].as_str().unwrap().contains("not memory, not skills, not project docs"));
     }
 
     /// The same restriction is keyed on BOTH surface and workload: a web

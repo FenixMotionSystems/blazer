@@ -550,11 +550,65 @@ pub async fn render_pdf_pages(args: &Value, manifest: Option<&str>) -> Result<St
         .to_string())
 }
 
+/// Rewrite a runner manifest so it points at workspace `new_id`.
+///
+/// The manifest bakes the workspace id AND every path derived from it
+/// (`/workspaces/<id>/...`) when the agent is built, and `workspace_exec`, the
+/// file tools' path policy and the runner-artifact tools all read it. That is why
+/// a `workspace_manage` switch used to land only on the next turn (a new agent,
+/// a new manifest). After a switch the executor swaps in this retargeted copy so
+/// the very next tool call of the same turn already runs in the new workspace.
+///
+/// Only the `workspace` subtree changes. The old workspace's guide embedded under
+/// `runner.skill.current` is replaced by a pointer, since it would now describe
+/// the wrong workspace. `None` when the manifest is not runner-backed.
+pub(crate) fn retarget_manifest(manifest: &str, new_id: &str) -> Option<String> {
+    let mut value: Value = serde_json::from_str(manifest).ok()?;
+    let workspace = value.get_mut("workspace")?;
+    let old_id = workspace
+        .get("runner")?
+        .get("workspaceId")?
+        .as_str()?
+        .to_string();
+    if old_id.is_empty() || new_id.is_empty() || old_id == new_id {
+        return Some(manifest.to_string());
+    }
+
+    fn walk(node: &mut Value, old: &str, new: &str) {
+        match node {
+            Value::String(s) if s.contains(old) => *s = s.replace(old, new),
+            Value::Array(items) => items.iter_mut().for_each(|v| walk(v, old, new)),
+            Value::Object(map) => map.values_mut().for_each(|v| walk(v, old, new)),
+            _ => {}
+        }
+    }
+    walk(workspace, &old_id, new_id);
+
+    if let Some(skill) = workspace
+        .get_mut("runner")
+        .and_then(|r| r.get_mut("skill"))
+        .and_then(|s| s.as_object_mut())
+    {
+        skill.insert(
+            "current".into(),
+            Value::String(
+                "(the workspace changed during this turn; its guide came with the workspace_manage result — workspace_guide action=read returns it again)"
+                    .into(),
+            ),
+        );
+    }
+    serde_json::to_string_pretty(&value).ok()
+}
+
 /// Manage the session's runner workspace (list / attach / reset). Like
 /// `put_attachment`, this is server-coordinated: the active-workspace binding and
 /// the cross-session status live on the server, so the tool forwards to it. Only
 /// meaningful for a runner-backed workspace.
-pub async fn manage(args: &Value, manifest: Option<&str>) -> Result<String> {
+///
+/// Returns the text for the model and, when the action switched the session to
+/// another workspace, that workspace's id (the server names it in a trailer, see
+/// `blazer_common::tools::ACTIVE_WORKSPACE_MARKER`).
+pub async fn manage(args: &Value, manifest: Option<&str>) -> Result<(String, Option<String>)> {
     let Some(runner) = parse_runner(manifest) else {
         bail!("workspace_manage is only available for a runner-backed workspace");
     };
@@ -622,11 +676,11 @@ pub async fn manage(args: &Value, manifest: Option<&str>) -> Result<String> {
             .unwrap_or("unknown server error");
         bail!("workspace_manage failed: {err}");
     }
-    Ok(payload
+    let output = payload
         .get("output")
         .and_then(|v| v.as_str())
-        .unwrap_or("done")
-        .to_string())
+        .unwrap_or("done");
+    Ok(blazer_common::tools::split_active_workspace_marker(output))
 }
 
 fn blocked_workspace_command(command: &str) -> Option<&'static str> {
@@ -1082,6 +1136,56 @@ mod tests {
         ))
         .is_none());
         assert!(parse_runner(None).is_none());
+    }
+
+    fn runner_manifest(id: &str) -> String {
+        serde_json::json!({
+            "runtime": { "surface": "web" },
+            "workspace": {
+                "root": format!("/workspaces/{id}"),
+                "repoDir": format!("/workspaces/{id}/repo"),
+                "scratchDir": format!("/workspaces/{id}/scratch"),
+                "sessionId": "sess-1",
+                "runner": {
+                    "baseUrl": "http://runner:5100",
+                    "workspaceId": id,
+                    "skill": { "file": "WORKSPACE.md", "current": "OLD WORKSPACE GUIDE" }
+                }
+            },
+            "memory": { "note": "mentions nothing of the workspace" }
+        })
+        .to_string()
+    }
+
+    // A switch must retarget every path the executor derives from the manifest,
+    // not just the id, or exec would run in the new workspace while file tools
+    // stayed confined to the old one.
+    #[test]
+    fn retarget_manifest_moves_the_id_and_every_derived_path() {
+        let old = "11111111-1111-1111-1111-111111111111";
+        let new = "22222222-2222-2222-2222-222222222222";
+        let out = retarget_manifest(&runner_manifest(old), new).unwrap();
+        assert!(!out.contains(old), "the old id must not survive: {out}");
+        let runner = parse_runner(Some(&out)).unwrap();
+        assert_eq!(runner.workspace_id, new);
+        assert_eq!(runner.base_url, "http://runner:5100");
+        let v: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["workspace"]["root"], format!("/workspaces/{new}"));
+        assert_eq!(v["workspace"]["repoDir"], format!("/workspaces/{new}/repo"));
+        assert_eq!(v["workspace"]["sessionId"], "sess-1");
+        // The old workspace's guide no longer describes where we are.
+        let current = v["workspace"]["runner"]["skill"]["current"].as_str().unwrap();
+        assert!(!current.contains("OLD WORKSPACE GUIDE") && current.contains("workspace_guide"));
+        assert_eq!(v["memory"]["note"], "mentions nothing of the workspace");
+    }
+
+    #[test]
+    fn retarget_manifest_is_a_noop_for_the_same_id_and_none_without_a_runner() {
+        let id = "11111111-1111-1111-1111-111111111111";
+        let m = runner_manifest(id);
+        assert_eq!(retarget_manifest(&m, id).unwrap(), m);
+        assert!(retarget_manifest(r#"{"workspace":{"root":"/x"}}"#, id).is_none());
+        assert!(retarget_manifest("not json", id).is_none());
     }
 
     fn local_manifest(temp: &tempfile::TempDir) -> String {

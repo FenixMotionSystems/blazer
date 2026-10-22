@@ -1015,7 +1015,7 @@ pub(crate) async fn handle_workspace_manage_tool(
                     "profiles": profiles,
                     "recipes": recipes,
                 },
-                "hint": "attach with action=attach + template=<profile id> (new cooked workspace) or workspace_id=<id> (existing). action=reset returns to the session's basic workspace. Changes take effect next turn. Promote the current one with workspace_persist so others can see/attach it.",
+                "hint": "attach with action=attach + template=<profile id> (new cooked workspace) or workspace_id=<id> (existing). action=reset returns to the session's basic workspace. A switch takes effect immediately, and its result hands you the new workspace's guide (WORKSPACE.md). Promote the current one with workspace_persist so others can see/attach it.",
             });
             ok(serde_json::to_string_pretty(&output).unwrap_or_else(|_| "{}".into()))
         }
@@ -1055,8 +1055,12 @@ pub(crate) async fn handle_workspace_manage_tool(
                             "create_attach",
                             true,
                         );
-                        ok(format!(
-                            "Created a '{template}' workspace ({new_id}) and attached the session to it. It becomes active on your next turn. Promote it with workspace_persist if you want to keep/share it."
+                        let toolchain = crate::runner::toolchain_line_for(base_url, &new_id).await;
+                        ok(blazer_common::tools::with_active_workspace_marker(
+                            &format!(
+                                "Created a '{template}' workspace ({new_id}) and attached the session to it. It is active now: your next tool call already runs in it. Promote it with workspace_persist if you want to keep/share it.{toolchain}"
+                            ),
+                            &new_id,
                         ))
                     }
                     Err(e) => fail(
@@ -1105,8 +1109,12 @@ pub(crate) async fn handle_workspace_manage_tool(
                 } else {
                     String::new()
                 };
-                ok(format!(
-                    "Attached the session to workspace {workspace_id} (active next turn).{note}"
+                let toolchain = crate::runner::toolchain_line_for(base_url, workspace_id).await;
+                ok(blazer_common::tools::with_active_workspace_marker(
+                    &format!(
+                        "Attached the session to workspace {workspace_id}. It is active now: your next tool call already runs in it.{note}{toolchain}"
+                    ),
+                    workspace_id,
                 ))
             } else {
                 fail(
@@ -1122,8 +1130,12 @@ pub(crate) async fn handle_workspace_manage_tool(
             match home {
                 Some(home) if crate::runner::workspace_is_live(base_url, &home).await => {
                     crate::runner::attach_session(&dir, session_id, &home);
-                    ok(format!(
-                        "Reset to the session's basic workspace ({home}); active next turn."
+                    let toolchain = crate::runner::toolchain_line_for(base_url, &home).await;
+                    ok(blazer_common::tools::with_active_workspace_marker(
+                        &format!(
+                            "Reset to the session's basic workspace ({home}). It is active now: your next tool call already runs in it.{toolchain}"
+                        ),
+                        &home,
                     ))
                 }
                 _ => match crate::runner::create_workspace_with_profile_in_scope(
@@ -1136,7 +1148,11 @@ pub(crate) async fn handle_workspace_manage_tool(
                 {
                     Ok(new_id) => {
                         crate::runner::rebind_home(&dir, session_id, &new_id);
-                        ok(format!("The basic workspace was gone; created a fresh one ({new_id}); active next turn."))
+                        let toolchain = crate::runner::toolchain_line_for(base_url, &new_id).await;
+                        ok(blazer_common::tools::with_active_workspace_marker(
+                            &format!("The basic workspace was gone; created a fresh one ({new_id}). It is active now: your next tool call already runs in it.{toolchain}"),
+                            &new_id,
+                        ))
                     }
                     Err(e) => fail(
                         StatusCode::BAD_GATEWAY,

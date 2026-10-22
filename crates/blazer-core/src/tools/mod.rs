@@ -101,6 +101,7 @@ pub mod system_prompt;
 pub mod task_registry;
 pub mod web;
 pub mod workspace;
+pub mod workspace_guide;
 
 pub use ask_user::*;
 pub use bash::*;
@@ -154,6 +155,13 @@ type BrowserSlot = std::sync::Arc<tokio::sync::Mutex<Option<()>>>;
 /// Manages tool execution lifecycle
 pub struct ToolExecutor {
     host_capabilities_manifest: Option<String>,
+    /// The manifest after a `workspace_manage` switch, when the session moved to
+    /// another runner workspace DURING this turn. The manifest above is baked at
+    /// agent build time with the workspace the turn started in; `execute` reads
+    /// this one in preference so the next tool call already lands in the new
+    /// workspace. Dies with the agent: the next turn rebuilds both from the
+    /// server's binding, which the switch has already updated.
+    switched_manifest: std::sync::Mutex<Option<String>>,
     /// The tools this agent was actually given. Only used when there is no
     /// server manifest (TUI, embedded): `host_capabilities` and `tool_search`
     /// then describe THIS list instead of saying nothing / everything.
@@ -666,6 +674,7 @@ impl ToolExecutor {
     pub fn new() -> Self {
         Self {
             host_capabilities_manifest: None,
+            switched_manifest: std::sync::Mutex::new(None),
             offered_tools: None,
             ledger_context: std::sync::Mutex::new(None),
             image_analysis_runtime: None,
@@ -692,6 +701,7 @@ impl ToolExecutor {
     ) -> Self {
         Self {
             host_capabilities_manifest,
+            switched_manifest: std::sync::Mutex::new(None),
             offered_tools: None,
             ledger_context: std::sync::Mutex::new(None),
             image_analysis_runtime,
@@ -973,14 +983,54 @@ impl ToolExecutor {
         Ok(payload.output)
     }
 
+    /// The manifest tool calls run against: the one retargeted by a workspace
+    /// switch earlier in this turn, else the one the agent was built with.
+    fn effective_manifest(&self) -> Option<std::borrow::Cow<'_, str>> {
+        if let Some(switched) = self.switched_manifest.lock().unwrap().clone() {
+            return Some(std::borrow::Cow::Owned(switched));
+        }
+        self.host_capabilities_manifest
+            .as_deref()
+            .map(std::borrow::Cow::Borrowed)
+    }
+
+    /// `workspace_manage`: forward to the server and, when it switched the
+    /// session to another workspace, apply that switch to the rest of this turn
+    /// and hand over the new workspace's guide with the result.
+    async fn run_workspace_manage(
+        &self,
+        args: &serde_json::Value,
+        manifest: Option<&str>,
+    ) -> anyhow::Result<String> {
+        let (mut output, new_id) = workspace::manage(args, manifest).await?;
+        let Some(new_id) = new_id else {
+            return Ok(output);
+        };
+        let Some(retargeted) = manifest.and_then(|m| workspace::retarget_manifest(m, &new_id))
+        else {
+            return Ok(output);
+        };
+        // Retarget first: the guide is read from the NEW workspace's root.
+        let guide = workspace_guide::take_guide_block(Some(&retargeted)).await;
+        *self.switched_manifest.lock().unwrap() = Some(retargeted);
+        if let Some(guide) = guide {
+            output.push_str("\n\n");
+            output.push_str(&guide);
+        }
+        Ok(output)
+    }
+
     pub async fn execute(
         &self,
         tool: ToolType,
         args: serde_json::Value,
     ) -> anyhow::Result<ToolExecutionResult> {
         let start = std::time::Instant::now();
+        // One snapshot for the whole call: a workspace switch lands between
+        // calls, never halfway through one.
+        let effective = self.effective_manifest();
         if let Some(available_tools) =
-            available_tool_names_from_manifest(self.host_capabilities_manifest.as_deref())
+            available_tool_names_from_manifest(effective.as_deref())
         {
             if !available_tools.contains(tool.name()) {
                 return Err(anyhow::anyhow!(
@@ -992,7 +1042,7 @@ impl ToolExecutor {
         let args = sanitize_args_for_host_policy(
             &tool,
             &args,
-            self.host_capabilities_manifest.as_deref(),
+            effective.as_deref(),
         )?;
 
         let result = match tool {
@@ -1020,7 +1070,7 @@ impl ToolExecutor {
                 // inside the runner's bubblewrap jail, never on the host. parse_runner
                 // returning Some takes the jail path; otherwise the host path below runs.
                 if let Some(runner) =
-                    workspace::parse_runner(self.host_capabilities_manifest.as_deref())
+                    workspace::parse_runner(effective.as_deref())
                 {
                     let command = args
                         .get("command")
@@ -1051,7 +1101,7 @@ impl ToolExecutor {
                         });
                     if bash_args.cwd.is_none() {
                         bash_args.cwd = HostPathPolicy::from_manifest(
-                            self.host_capabilities_manifest.as_deref(),
+                            effective.as_deref(),
                         )
                         .and_then(|policy| policy.workspace_root);
                     }
@@ -1062,7 +1112,7 @@ impl ToolExecutor {
             ToolType::Git => {
                 // Security: route git through the jail too when runner-backed.
                 if let Some(runner) =
-                    workspace::parse_runner(self.host_capabilities_manifest.as_deref())
+                    workspace::parse_runner(effective.as_deref())
                 {
                     // Reconstruct the git command the agent intends: `git <subcommand> <args...>`.
                     // Args are single-quote shell-escaped because the runner executes the
@@ -1091,7 +1141,7 @@ impl ToolExecutor {
                     let mut git_args = args.clone();
                     if git_args.get("cwd").is_none() {
                         if let Some(root) = HostPathPolicy::from_manifest(
-                            self.host_capabilities_manifest.as_deref(),
+                            effective.as_deref(),
                         )
                         .and_then(|policy| policy.workspace_root)
                         {
@@ -1107,31 +1157,34 @@ impl ToolExecutor {
                 }
             }
             ToolType::WorkspaceExec => {
-                workspace::execute(&args, self.host_capabilities_manifest.as_deref()).await
+                workspace::execute(&args, effective.as_deref()).await
             }
             ToolType::WorkspacePersist => {
-                workspace::persist(&args, self.host_capabilities_manifest.as_deref()).await
+                workspace::persist(&args, effective.as_deref()).await
             }
             ToolType::WorkspacePutAttachment => {
-                workspace::put_attachment(&args, self.host_capabilities_manifest.as_deref()).await
+                workspace::put_attachment(&args, effective.as_deref()).await
             }
             ToolType::Ocr => {
-                workspace::ocr(&args, self.host_capabilities_manifest.as_deref()).await
+                workspace::ocr(&args, effective.as_deref()).await
             }
             ToolType::RenderPdfPages => {
-                workspace::render_pdf_pages(&args, self.host_capabilities_manifest.as_deref()).await
+                workspace::render_pdf_pages(&args, effective.as_deref()).await
             }
             ToolType::WorkspaceManage => {
-                workspace::manage(&args, self.host_capabilities_manifest.as_deref()).await
+                self.run_workspace_manage(&args, effective.as_deref()).await
+            }
+            ToolType::WorkspaceGuide => {
+                workspace_guide::execute(&args, effective.as_deref()).await
             }
             ToolType::ArtifactList => {
-                artifact::list(&args, self.host_capabilities_manifest.as_deref()).await
+                artifact::list(&args, effective.as_deref()).await
             }
             ToolType::ArtifactRead => {
-                artifact::read(&args, self.host_capabilities_manifest.as_deref()).await
+                artifact::read(&args, effective.as_deref()).await
             }
             ToolType::ArtifactPublish => {
-                artifact::publish(&args, self.host_capabilities_manifest.as_deref()).await
+                artifact::publish(&args, effective.as_deref()).await
             }
 
             // Network tools — executed locally when the runtime allows outbound access
@@ -1217,7 +1270,7 @@ impl ToolExecutor {
             ToolType::ImageAnalysis => {
                 image::analyze(
                     &args,
-                    self.host_capabilities_manifest.as_deref(),
+                    effective.as_deref(),
                     self.image_analysis_runtime.as_ref(),
                 )
                 .await
@@ -1312,23 +1365,23 @@ impl ToolExecutor {
 
             // Memory tools
             ToolType::MemoryIndex => {
-                memory::memory_index(&args, self.host_capabilities_manifest.as_deref()).await
+                memory::memory_index(&args, effective.as_deref()).await
             }
             ToolType::MemoryRead => {
-                memory::memory_read(&args, self.host_capabilities_manifest.as_deref()).await
+                memory::memory_read(&args, effective.as_deref()).await
             }
             ToolType::MemorySave => {
-                memory::memory_save(&args, self.host_capabilities_manifest.as_deref()).await
+                memory::memory_save(&args, effective.as_deref()).await
             }
 
             // Skills tools
             ToolType::SkillIndex => {
-                skills::skill_index(&args, self.host_capabilities_manifest.as_deref()).await
+                skills::skill_index(&args, effective.as_deref()).await
             }
             ToolType::SkillRead => {
                 skills::skill_read_with_options(
                     &args,
-                    self.host_capabilities_manifest.as_deref(),
+                    effective.as_deref(),
                     &skills::SkillDiscoveryOptions {
                         claude_code_skills: self.claude_code_skills,
                         builtin_customize: self.builtin_customize_skill,
@@ -1340,10 +1393,10 @@ impl ToolExecutor {
                 .await
             }
             ToolType::SkillWrite => {
-                skills::skill_write(&args, self.host_capabilities_manifest.as_deref()).await
+                skills::skill_write(&args, effective.as_deref()).await
             }
             ToolType::SkillRefine => {
-                skills::skill_refine(&args, self.host_capabilities_manifest.as_deref()).await
+                skills::skill_refine(&args, effective.as_deref()).await
             }
 
             // Code intelligence
@@ -1447,7 +1500,7 @@ impl ToolExecutor {
                     .get("name")
                     .and_then(|v| v.as_str())
                     .map(str::to_string);
-                let cwd = HostPathPolicy::from_manifest(self.host_capabilities_manifest.as_deref())
+                let cwd = HostPathPolicy::from_manifest(effective.as_deref())
                     .and_then(|policy| policy.workspace_root);
                 supershell::spawn_supershell_in_dir(name, self.injection_tx.clone(), cwd.as_deref())
                     .await
@@ -1688,6 +1741,18 @@ impl ToolExecutor {
             } else {
                 millis
             }
+        };
+
+        // The workspace's own guide rides in front of the first workspace_exec
+        // result of a session (and again after the guide changes). A tool RESULT,
+        // not the system prompt: the prompt is the provider's cached prefix and the
+        // guide is edited all the time. It goes in before the redaction below so
+        // nothing in a guide can leak a credential either.
+        let result = match result {
+            Ok(output) if tool == ToolType::WorkspaceExec => {
+                Ok(workspace_guide::with_first_use_guide(effective.as_deref(), output).await)
+            }
+            other => other,
         };
 
         // Last stop before the model, the session log and the screen: no
@@ -2057,6 +2122,223 @@ mod tool_timeout_tests {
             result.output.contains("Task completed"),
             "the wait reports completion: {}",
             result.output
+        );
+    }
+}
+
+/// The guide + switch flow end to end through `ToolExecutor::execute`, against a
+/// tiny in-process stand-in for the runner (`/exec`) and for the server's
+/// `/api/tools/execute` (`workspace_manage`). The point is what the MODEL
+/// receives and which workspace each call is sent to.
+#[cfg(test)]
+mod workspace_guide_flow_tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// Serves canned JSON by path and records `(path, body)` of every request.
+    async fn mock_http(
+        responses: Vec<(&'static str, String)>,
+    ) -> (String, Arc<Mutex<Vec<(String, String)>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&seen);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    return;
+                };
+                let responses = responses.clone();
+                let log = Arc::clone(&log);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let (head_end, content_len) = loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            let head = String::from_utf8_lossy(&buf[..pos]).to_lowercase();
+                            let len = head
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            break (pos + 4, len);
+                        }
+                    };
+                    while buf.len() < head_end + content_len {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                    let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                    let body = String::from_utf8_lossy(&buf[head_end..]).to_string();
+                    log.lock().unwrap().push((path.clone(), body));
+                    let payload = responses
+                        .iter()
+                        .find(|(p, _)| *p == path)
+                        .map(|(_, b)| b.clone())
+                        .unwrap_or_else(|| "{}".to_string());
+                    let reply = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+                        payload.len(),
+                        payload
+                    );
+                    let _ = sock.write_all(reply.as_bytes()).await;
+                });
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    fn runner_manifest(base: &str, root: &std::path::Path, id: &str) -> String {
+        serde_json::json!({
+            "runtime": { "surface": "web", "workload": "chat" },
+            "workspace": {
+                "root": root,
+                "sessionId": "flow-session",
+                "runner": { "baseUrl": base, "workspaceId": id }
+            }
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn first_exec_carries_the_guide_and_a_switch_applies_to_the_same_turn() {
+        let tmp = tempfile::tempdir().unwrap();
+        // The id is part of the root path, as in production (`/workspaces/<id>`).
+        let (id_a, id_b) = ("ws-flow-a", "ws-flow-b");
+        let (root_a, root_b) = (tmp.path().join(id_a), tmp.path().join(id_b));
+        for (root, text) in [(&root_a, "GUIDE OF A\n"), (&root_b, "GUIDE OF B\n")] {
+            std::fs::create_dir_all(root).unwrap();
+            std::fs::write(root.join("WORKSPACE.md"), text).unwrap();
+        }
+
+        let exec_ok = r#"{"stdout":"hi\n","stderr":"","exit_code":0}"#.to_string();
+        let manage_ok = serde_json::json!({
+            "success": true,
+            "output": blazer_common::tools::with_active_workspace_marker(
+                "Attached the session to workspace ws-flow-b. It is active now.",
+                id_b
+            )
+        })
+        .to_string();
+        let (base, seen) =
+            mock_http(vec![("/exec", exec_ok), ("/api/tools/execute", manage_ok)]).await;
+        // Restored on drop: other tests read this variable and run in parallel.
+        struct RestoreServerUrl(Option<String>);
+        impl Drop for RestoreServerUrl {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(previous) => std::env::set_var("BLAZER_SERVER_URL", previous),
+                    None => std::env::remove_var("BLAZER_SERVER_URL"),
+                }
+            }
+        }
+        let _restore = RestoreServerUrl(std::env::var("BLAZER_SERVER_URL").ok());
+        std::env::set_var("BLAZER_SERVER_URL", &base);
+
+        let executor = ToolExecutor::new_with_host_capabilities(
+            Some(runner_manifest(&base, &root_a, id_a)),
+            None,
+        );
+        let run = |cmd: &'static str| {
+            executor.execute(
+                ToolType::WorkspaceExec,
+                serde_json::json!({"command": cmd, "profile": "general"}),
+            )
+        };
+
+        // 1. First exec of the session: the guide first, then the normal result.
+        let first = run("echo one").await.unwrap().output;
+        assert!(
+            first.starts_with(workspace_guide::GUIDE_HEADER) && first.contains("GUIDE OF A"),
+            "{first}"
+        );
+        assert!(first.contains("\"stdoutPreview\""), "the normal result follows: {first}");
+        // 2. Second exec: just the result.
+        let second = run("echo two").await.unwrap().output;
+        assert!(!second.contains(workspace_guide::GUIDE_HEADER), "{second}");
+
+        // 3. Switch in the middle of the turn: the result hands over B's guide and
+        //    the marker never reaches the model.
+        let switched = executor
+            .execute(
+                ToolType::WorkspaceManage,
+                serde_json::json!({"action": "attach", "workspace_id": id_b}),
+            )
+            .await
+            .unwrap()
+            .output;
+        assert!(switched.contains("GUIDE OF B"), "{switched}");
+        assert!(switched.contains(workspace_guide::GUIDE_HEADER));
+        assert!(
+            !switched.contains(blazer_common::tools::ACTIVE_WORKSPACE_MARKER),
+            "{switched}"
+        );
+
+        // 4. The very next call goes to B, without the guide again.
+        let third = run("echo three").await.unwrap().output;
+        assert!(!third.contains(workspace_guide::GUIDE_HEADER), "{third}");
+        let exec_bodies: Vec<String> = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(p, _)| p == "/exec")
+            .map(|(_, b)| b.clone())
+            .collect();
+        assert_eq!(exec_bodies.len(), 3);
+        assert!(exec_bodies[0].contains(id_a) && exec_bodies[1].contains(id_a));
+        assert!(
+            exec_bodies[2].contains(id_b) && !exec_bodies[2].contains(id_a),
+            "after the switch exec must target B: {}",
+            exec_bodies[2]
+        );
+
+        // 5. workspace_guide now acts on B (the active one), and only B.
+        executor
+            .execute(
+                ToolType::WorkspaceGuide,
+                serde_json::json!({"action": "edit", "old_string": "GUIDE OF B", "new_string": "GUIDE OF B, edited"}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root_b.join("WORKSPACE.md")).unwrap(),
+            "GUIDE OF B, edited\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root_a.join("WORKSPACE.md")).unwrap(),
+            "GUIDE OF A\n"
+        );
+        // The agent's own edit is not echoed back at it.
+        let fourth = run("echo four").await.unwrap().output;
+        assert!(!fourth.contains(workspace_guide::GUIDE_HEADER), "{fourth}");
+
+        // 6. A NEW agent (next turn) starts from the manifest the server rebuilt:
+        //    same session, workspace B, and B's guide was already shown.
+        let next_turn = ToolExecutor::new_with_host_capabilities(
+            Some(runner_manifest(&base, &root_b, id_b)),
+            None,
+        );
+        let out = next_turn
+            .execute(
+                ToolType::WorkspaceExec,
+                serde_json::json!({"command": "echo five", "profile": "general"}),
+            )
+            .await
+            .unwrap()
+            .output;
+        assert!(
+            !out.contains(workspace_guide::GUIDE_HEADER),
+            "the per-turn rebuild must not re-show a guide the session already has: {out}"
         );
     }
 }

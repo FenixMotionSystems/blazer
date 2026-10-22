@@ -352,10 +352,12 @@ impl Agent {
                     // Native mode: canonical text history for old turns + the
                     // per-turn native tail (assistant tool_calls + tool
                     // results) for the in-flight turn.
+                    // Past turns are kept in the form they were sent; a text-mode
+                    // request writes any native ones back as text.
                     messages: if native {
-                        self.native_wire_messages()
+                        repair_native_pairs(self.native_wire_messages())
                     } else {
-                        self.windowed_history()
+                        text_protocol_view(self.windowed_history())
                     },
                     temperature: self.generation.temperature,
                     top_p: self.generation.top_p,
@@ -1198,6 +1200,13 @@ impl Agent {
                 let mut history_msg = ChatMessage::text("assistant", &canonical_response);
                 history_msg.thinking = thinking_opt;
                 history_msg.reasoning_trace = iteration_reasoning.clone();
+                // Native: a reply without calls is part of the turn on the wire
+                // too. Left out of the tail, a reply cut by the output limit was
+                // continued without the model seeing where it stopped, and the
+                // turn's wire copy would lack its answer.
+                if native && effective_native_calls.is_empty() {
+                    self.native_turn_tail.push(history_msg.clone());
+                }
                 self.history.push(history_msg);
                 // Native wire tail: the assistant turn carrying its native calls.
                 // The trace rides on BOTH — the canonical history message is
@@ -4058,6 +4067,118 @@ pub(crate) mod native_loop_tests {
     /// agent runs it through the regular pipeline (ToolRequest/ToolCompleted),
     /// persists the canonical text rendering, and wires the next iteration
     /// with fully native assistant/tool messages.
+    /// The cache invariant across turns: each request begins with exactly the
+    /// messages of the one before, in the same process AND after the session
+    /// is rebuilt from disk (the server does that every turn). On 2026-10-22
+    /// every new turn re-billed the previous one without cache, because the
+    /// rebuilt history differed (display text instead of what the model got,
+    /// results one per tool, native calls as `<tool_call>` text).
+    async fn the_next_request_extends_the_previous_one(tool_mode: blazer_common::llm::ToolMode) {
+        fn same(a: &blazer_common::llm::ChatMessage, b: &blazer_common::llm::ChatMessage) -> bool {
+            a.role == b.role
+                && a.content == b.content
+                && a.tool_call_id == b.tool_call_id
+                && serde_json::to_string(&a.tool_calls).unwrap()
+                    == serde_json::to_string(&b.tool_calls).unwrap()
+        }
+        fn assert_prefix(earlier: &ChatInput, later: &ChatInput, what: &str) {
+            assert!(
+                later.messages.len() > earlier.messages.len(),
+                "{what}: the later request must be longer"
+            );
+            for (i, (a, b)) in earlier.messages.iter().zip(&later.messages).enumerate() {
+                assert!(same(a, b), "{what}: message {i} differs:\n{a:?}\n---\n{b:?}");
+            }
+        }
+        let native = matches!(tool_mode, blazer_common::llm::ToolMode::Native);
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("note.txt");
+        std::fs::write(&target, "file-body").unwrap();
+        let call: Vec<StreamEvent> = if native {
+            vec![
+                StreamEvent::Token { content: "Leo.".into() },
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "call_1".into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": target.display().to_string()}),
+                }]),
+                done(),
+            ]
+        } else {
+            vec![
+                StreamEvent::Token {
+                    content: format!(
+                        "Leo.<tool_call>{{\"name\": \"read_file\", \"arguments\": {{\"path\": \"{}\"}}}}</tool_call>",
+                        target.display()
+                    ),
+                },
+                done(),
+            ]
+        };
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            call,
+            vec![StreamEvent::Token { content: "Dice file-body.".into() }, done()],
+            vec![StreamEvent::Token { content: "Segunda respuesta.".into() }, done()],
+        ]));
+        let build = |provider: Arc<ScriptedProvider>| {
+            let (event_tx, event_rx) = mpsc::channel(256);
+            std::mem::forget(event_rx);
+            AgentBuilder::new()
+                .main_provider(provider)
+                .session_store_dir(dir.path().to_path_buf())
+                .session_id("wire-turn-test".into())
+                .permission_mode(PermissionMode::BypassPermissions)
+                .tool_mode(tool_mode)
+                .build(event_tx)
+                .expect("agent builds")
+        };
+        let mut agent = build(provider.clone());
+        agent
+            .run_with_images("lee note.txt\n\n[nota que solo ve el modelo]".to_string(), vec![])
+            .await
+            .expect("turn 1");
+        agent
+            .run_with_images("¿y ahora?".to_string(), vec![])
+            .await
+            .expect("turn 2 in the same process");
+
+        // A fresh agent from disk, as the server builds one per turn.
+        let reloaded_provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token { content: "Tercera.".into() },
+            done(),
+        ]]));
+        let mut reloaded = build(reloaded_provider.clone());
+        reloaded
+            .run_with_images("¿y tras recargar?".to_string(), vec![])
+            .await
+            .expect("turn 3 after a reload");
+
+        let inputs = provider.inputs.lock().unwrap();
+        assert_eq!(inputs.len(), 3);
+        assert_prefix(&inputs[0], &inputs[1], "within the turn");
+        assert_prefix(&inputs[1], &inputs[2], "next turn, same process");
+        let after_reload = reloaded_provider.inputs.lock().unwrap();
+        assert_prefix(&inputs[2], &after_reload[0], "next turn, rebuilt from disk");
+        if native {
+            for input in inputs.iter().chain(after_reload.iter()) {
+                assert!(
+                    input.messages.iter().all(|m| !m.content.contains("<tool_call>")),
+                    "a native model never sees the text protocol"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn native_turns_keep_the_cached_prefix_across_turns_and_reloads() {
+        the_next_request_extends_the_previous_one(blazer_common::llm::ToolMode::Native).await;
+    }
+
+    #[tokio::test]
+    async fn text_turns_keep_the_cached_prefix_across_turns_and_reloads() {
+        the_next_request_extends_the_previous_one(blazer_common::llm::ToolMode::Text).await;
+    }
+
     #[tokio::test]
     async fn native_mode_runs_native_calls_through_the_same_pipeline() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -4131,20 +4252,25 @@ pub(crate) mod native_loop_tests {
         assert!(!second.iter().any(|m| m.content.contains("<tool_call>")));
         drop(inputs);
 
-        // ── Canonical history: text rendering with <tool_call> + [Tool:] result,
-        //    exactly what the text protocol would have produced.
-        let canonical_assistant = agent
-            .history
-            .iter()
-            .find(|m| m.role == "assistant" && m.content.contains("<tool_call>"))
-            .expect("canonical assistant render");
-        assert!(canonical_assistant
-            .content
-            .contains(r#"<tool_call>{"name": "read_file", "arguments": {"path":"#));
+        // ── The session entries keep the canonical text rendering (what a client
+        //    shows), while the agent's history keeps the turn as it was SENT —
+        //    native calls and results — so the next turn reuses the cached
+        //    prefix and a native model never sees `<tool_call>` text.
+        let entries = agent.session.load().expect("session loads");
+        assert!(entries.iter().any(|entry| matches!(
+            entry,
+            crate::session::SessionEntry::Assistant { content, .. }
+                if content.contains(r#"<tool_call>{"name": "read_file", "arguments": {"path":"#)
+        )));
         assert!(agent
             .history
             .iter()
-            .any(|m| m.role == "user" && m.content.contains("[Tool: read_file]")));
+            .any(|m| m.role == "assistant" && m.tool_calls.is_some()));
+        assert!(agent
+            .history
+            .iter()
+            .any(|m| m.role == "tool" && m.content.contains("[Tool: read_file]")));
+        assert!(!agent.history.iter().any(|m| m.content.contains("<tool_call>")));
 
         // ── Same pipeline: ToolRequest + ToolCompleted + ResponseComplete events.
         let mut events = Vec::new();

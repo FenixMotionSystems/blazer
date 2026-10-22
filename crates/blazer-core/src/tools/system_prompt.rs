@@ -117,6 +117,7 @@ fn should_expose_in_prompt(
                     | ToolType::WorkspacePersist
                     | ToolType::WorkspacePutAttachment
                     | ToolType::WorkspaceManage
+                    | ToolType::WorkspaceGuide
                     | ToolType::ArtifactList
                     | ToolType::ArtifactRead
                     | ToolType::ArtifactPublish
@@ -160,6 +161,7 @@ fn should_expose_in_prompt(
                 | ToolType::WorkspacePersist
                 | ToolType::WorkspacePutAttachment
                 | ToolType::WorkspaceManage
+                | ToolType::WorkspaceGuide
                 | ToolType::ArtifactList
                 | ToolType::ArtifactRead
                 | ToolType::ArtifactPublish
@@ -597,6 +599,7 @@ Tools available here:
         r#"
 ## Server workspace and published files
 - `workspace_exec` runs compilers, interpreters, converters and renderers inside this session's sandbox. Profiles: `git_lab` (Rust/git), `python_lab` (Python), `docs_lab` (Pandoc/LaTeX/documents), `general` (anything else).
+- The first `workspace_exec` result of a session opens with the workspace's own guide (`WORKSPACE.md`: what is installed, how to build and run, known gotchas). Read it before continuing. Keep it current with `workspace_guide` (it edits only the workspace you are in; it is not memory, not skills, not project docs). The sandbox has no apt and no root: a missing tool is installed inside the workspace with uv/pip/cargo/npm/go or a static binary in `scratch/bin`, and then noted with `workspace_guide`.
 - Inside the sandbox, paths are relative to the workspace root. Host paths such as `/opt/blazer/...` do not exist there. Use plain file names in commands; the `workspace_exec` result tells you the `relative_cwd`.
 - An uploaded file is not in the workspace until you pull it with `workspace_put_attachment`; it then appears under `attachments/<name>`.
 - Publish a finished file with `artifact_publish`, passing `relative_cwd` + `/` + file name. It copies the file to the person's downloads itself, so do not move files into `artifacts/` first. It takes one file: to publish a folder, archive it (`tar czf name.tgz name/`) and publish the archive.
@@ -817,7 +820,8 @@ mod tests {
                 {"id": "write_file"}, {"id": "edit_file"},
                 {"id": "grep"}, {"id": "glob"},
                 {"id": "workspace_exec"}, {"id": "workspace_persist"},
-                {"id": "workspace_manage"}, {"id": "artifact_list"},
+                {"id": "workspace_manage"}, {"id": "workspace_guide"},
+                {"id": "artifact_list"},
                 {"id": "artifact_read"}, {"id": "artifact_publish"},
                 {"id": "canvas"}, {"id": "tool_search"},
                 {"id": "host_capabilities"}, {"id": "ask_user"},
@@ -833,6 +837,7 @@ mod tests {
             ToolType::WorkspaceExec,
             ToolType::WorkspacePersist,
             ToolType::WorkspaceManage,
+            ToolType::WorkspaceGuide,
             ToolType::ArtifactList,
             ToolType::ArtifactRead,
             ToolType::ArtifactPublish,

@@ -51,7 +51,8 @@ use helpers::{
     canonical_text_response, elapsed_ms_u64, filter_native_calls, fold_subagent_result,
     is_model_internal_only_response, looks_like_malformed_tool_call,
     mcp_arguments_without_transport_fields, parse_json_string_value, render_tool_call_block,
-    split_mcp_tool_reference, string_field, strip_model_internal_blocks, tool_name_field,
+    repair_native_pairs, split_mcp_tool_reference, string_field, strip_model_internal_blocks,
+    text_protocol_view, tool_name_field,
 };
 pub use helpers::{extract_tool_result_images, strip_thinking_blocks};
 mod builder;
@@ -300,6 +301,10 @@ pub struct Agent {
     // turn's text-rendered suffix on the wire. Reset per turn.
     history_len_at_turn_start: usize,
     native_turn_tail: Vec<ChatMessage>,
+    /// Where the current turn's messages begin in `history` and the message
+    /// that sits there, so the end of the turn can check nothing (a
+    /// compaction) moved it before replacing the turn with its wire copy.
+    wire_turn_anchor: Option<(usize, ChatMessage)>,
 
     // Final merged generation config (builtin + user defaults + user per-type).
     generation: GenerationConfig,
@@ -1940,11 +1945,13 @@ impl Agent {
             });
         }
 
+        let _ = self.append_session_entry(&SessionEntry::TurnStart { ts: ts.clone() });
         let _ = self.append_session_entry(&SessionEntry::User {
             content: display.clone(),
             ts,
             kind: None,
         });
+        let turn_mark = self.history.len();
         if resolved_images.is_empty() {
             self.history.push(ChatMessage::text("user", &model_input));
         } else {
@@ -1959,7 +1966,44 @@ impl Agent {
                 resolved_images,
             ));
         }
-        self.run_loop_from_history(display.as_str()).await
+        self.wire_turn_anchor = self.history.get(turn_mark).map(|m| (turn_mark, m.clone()));
+        let result = self.run_loop_from_history(display.as_str()).await;
+        self.finish_wire_turn();
+        result
+    }
+
+    /// Replace the turn just finished with exactly what the model received,
+    /// and persist it, so the next request — in this process or after a
+    /// reload — begins with the same bytes the provider already cached (see
+    /// `SessionEntry::WireTurn`). Native turns keep their native calls and
+    /// results, so no `<tool_call>` text example reaches a native model.
+    fn finish_wire_turn(&mut self) {
+        let Some((mark, first)) = self.wire_turn_anchor.take() else {
+            return;
+        };
+        let anchored = self
+            .history
+            .get(mark)
+            .is_some_and(|m| m.role == first.role && m.content == first.content);
+        if !anchored {
+            // A compaction rewrote the history mid-turn: the rebuilt form stays.
+            return;
+        }
+        let native = matches!(self.tool_mode, blazer_common::llm::ToolMode::Native);
+        let wire: Vec<ChatMessage> = if native && !self.native_turn_tail.is_empty() {
+            let start = self.history_len_at_turn_start.clamp(mark, self.history.len());
+            let mut wire = self.history[mark..start].to_vec();
+            wire.extend(self.native_turn_tail.iter().cloned());
+            wire
+        } else {
+            self.history[mark..].to_vec()
+        };
+        self.history.truncate(mark);
+        self.history.extend(wire.iter().cloned());
+        let _ = self.append_session_entry(&SessionEntry::WireTurn {
+            messages: wire,
+            ts: now_ts(),
+        });
     }
 
     pub async fn run_autonomous_loop(&mut self, user_input: String) -> anyhow::Result<()> {
@@ -2792,9 +2836,11 @@ impl Agent {
         // tail, and `native_wire_messages` would count the whole history as
         // the in-flight turn and send none of it.
         let mut messages = if native && !self.native_turn_tail.is_empty() {
-            self.native_wire_messages()
+            repair_native_pairs(self.native_wire_messages())
+        } else if native {
+            repair_native_pairs(self.windowed_history())
         } else {
-            self.windowed_history()
+            text_protocol_view(self.windowed_history())
         };
         messages.push(ChatMessage::text(
             "user",

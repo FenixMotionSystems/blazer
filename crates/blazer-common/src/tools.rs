@@ -4,6 +4,48 @@ use serde::{Deserialize, Serialize};
 // Tool Type — Every capability the agent has
 // =============================================================================
 
+/// The three headings of a workspace guide (`WORKSPACE.md`) that
+/// `workspace_guide action=edit append=…` can write under. They are the section
+/// titles the runner seeds into every guide (blazer-runner `profiles.rs`), so a
+/// rename there has to be mirrored here.
+pub const WORKSPACE_GUIDE_SECTIONS: [&str; 3] = [
+    "What's here",
+    "Known issues / gotchas",
+    "Self-improvement log",
+];
+
+/// Trailer the server's `workspace_manage` appends to the result of a successful
+/// `attach`/`reset`, naming the workspace that is now active. blazer-core strips it
+/// before the model sees the result and uses it to retarget the rest of the turn
+/// (the agent's manifest bakes the workspace id at build time, so without this the
+/// switch only landed on the next turn). The response wire struct has no spare
+/// field and ~30 literals build it, so the id rides in the text instead.
+pub const ACTIVE_WORKSPACE_MARKER: &str = "[[blazer:active_workspace=";
+
+/// `output` plus the trailer naming `workspace_id` as the active workspace.
+pub fn with_active_workspace_marker(output: &str, workspace_id: &str) -> String {
+    format!("{output}\n{ACTIVE_WORKSPACE_MARKER}{workspace_id}]]")
+}
+
+/// Split the trailer off a `workspace_manage` result: the text the model should
+/// see, and the workspace id the trailer named (if any).
+pub fn split_active_workspace_marker(output: &str) -> (String, Option<String>) {
+    let Some(start) = output.rfind(ACTIVE_WORKSPACE_MARKER) else {
+        return (output.to_string(), None);
+    };
+    let tail = &output[start + ACTIVE_WORKSPACE_MARKER.len()..];
+    let Some(end) = tail.find("]]") else {
+        return (output.to_string(), None);
+    };
+    let id = tail[..end].trim();
+    let text = output[..start].trim_end_matches('\n').to_string();
+    if id.is_empty() {
+        (text, None)
+    } else {
+        (text, Some(id.to_string()))
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum ToolType {
@@ -78,6 +120,12 @@ pub enum ToolType {
     /// template-based workspace or an existing promoted one, or reset back to the
     /// session's basic workspace. Only meaningful for a runner-backed (web) surface.
     WorkspaceManage,
+
+    /// Read or edit the active workspace's own guide (`WORKSPACE.md`): what is
+    /// installed there, how to build/run, gotchas. Acts ONLY on the workspace the
+    /// session is in right now (no path argument). Not memory, not skills, not
+    /// project docs. Only meaningful for a runner-backed (web) workspace.
+    WorkspaceGuide,
 
     /// List published artifacts available in the current session workspace.
     ArtifactList,
@@ -377,6 +425,7 @@ impl ToolType {
             Self::Ocr => "ocr",
             Self::RenderPdfPages => "render_pdf_pages",
             Self::WorkspaceManage => "workspace_manage",
+            Self::WorkspaceGuide => "workspace_guide",
             Self::ArtifactList => "artifact_list",
             Self::ArtifactRead => "artifact_read",
             Self::ArtifactPublish => "artifact_publish",
@@ -491,6 +540,7 @@ impl ToolType {
             "workspace_manage" | "WorkspaceManage" | "workspace_attach" => {
                 Some(Self::WorkspaceManage)
             }
+            "workspace_guide" | "WorkspaceGuide" | "workspace_doc" => Some(Self::WorkspaceGuide),
             "artifact_list" | "ArtifactList" | "artifacts" => Some(Self::ArtifactList),
             "artifact_read" | "ArtifactRead" | "read_artifact" => Some(Self::ArtifactRead),
             "artifact_publish" | "ArtifactPublish" | "publish_artifact" => {
@@ -613,10 +663,23 @@ impl ToolType {
                 "Renders specific pages of an uploaded PDF attachment to PNG images (poppler pdftoppm at 150 DPI, in the runner) so you can SEE their figures, diagrams, charts or scanned layout. Use when the text layer is not enough and you need to look at the pages. Then view each produced PNG with image_analysis (or, if the chat model has native vision, they are delivered directly). Arguments: attachment_id (from the available_attachments catalog) and pages like \"6-10,13\" (max 20 pages per call)."
             }
             Self::WorkspaceManage => {
-                "Manage the session's runner workspace. action=\"list\": show attachable workspaces (cooked templates + promoted ones, with status: idle / in use by another session / executing). action=\"attach\" with template=\"<id>\" creates a fresh workspace from that template and switches to it (for something more involved); with workspace_id=\"<id>\" attaches to an existing promoted one. action=\"reset\" goes back to the session's basic workspace. attach and reset take effect from the next turn. action=\"clone\" with url=\"https://github.com/owner/name\" clones that repo into repo/<name> right away (or pulls it if already cloned); GitHub repos go through the account connected to Blazer, so the person's private repos work, and plain `git clone` in workspace_exec has no credentials. Use workspace_persist to promote the current one so other sessions can see/attach it."
+                "Manage the session's runner workspace. action=\"list\": show attachable workspaces (cooked templates + promoted ones, with status: idle / in use by another session / executing). action=\"attach\" with template=\"<id>\" creates a fresh workspace from that template and switches to it (for something more involved); with workspace_id=\"<id>\" attaches to an existing promoted one. action=\"reset\" goes back to the session's basic workspace. attach and reset take effect immediately (your next tool call already runs in the new workspace) and their result includes the new workspace's guide (WORKSPACE.md) and toolchain. action=\"clone\" with url=\"https://github.com/owner/name\" clones that repo into repo/<name> right away (or pulls it if already cloned); GitHub repos go through the account connected to Blazer, so the person's private repos work, and plain `git clone` in workspace_exec has no credentials. Use workspace_persist to promote the current one so other sessions can see/attach it."
             }
             Self::WorkspaceExec => {
-                "Execute a command inside the current session workspace with profile-aware directories and persisted logs"
+                "Execute a command inside the active workspace's sandbox (network on; no root, no apt) with profile-aware directories and persisted logs. \
+                 Workspace profiles and what each ships: repo_analysis: git, rg, fd, bat, tree, cloc, jq; docs: md2pdf, pandoc, typst, reportlab, vis_pdf (no LaTeX); \
+                 node: bun, node, npm; python: python3, uv, pip; data: pandas, duckdb, matplotlib; go: go, gofmt; \
+                 compile: gcc, g++, make, cmake, ninja, pkg-config, cargo, rustc. \
+                 If a tool is missing there is no apt/root: install it inside the workspace with uv/pip/cargo/npm/go, or drop a static binary in scratch/bin, \
+                 then note it with workspace_guide so the next visit skips the search. \
+                 The workspace's own guide (WORKSPACE.md) is delivered with the first result of the session — read it before continuing."
+            }
+            Self::WorkspaceGuide => {
+                "The ACTIVE workspace's own how-to (WORKSPACE.md): what is installed there, how to build/run things, gotchas, and a self-improvement log. \
+                 It is neither memory, nor skills, nor project docs: it belongs to this workspace and to nothing else, so it only ever touches the workspace the session is in right now. \
+                 action=\"read\" returns the current guide. action=\"edit\" changes it: either old_string/new_string (exact replace of a single occurrence, like edit_file) \
+                 or append + section (one of \"What's here\", \"Known issues / gotchas\", \"Self-improvement log\") to add a dated line under that heading. \
+                 Keep it current whenever you install something, hit a gotcha, or find a faster path. The guide already arrives with the first workspace_exec result, so you rarely need action=read."
             }
             Self::ArtifactList => {
                 "List published artifacts for the current session workspace"
@@ -742,6 +805,7 @@ impl ToolType {
             Self::Ocr => "🔤",
             Self::RenderPdfPages => "🖼",
             Self::WorkspaceManage => "🗃",
+            Self::WorkspaceGuide => "📒",
             Self::ArtifactList => "🗂",
             Self::ArtifactRead => "📖",
             Self::ArtifactPublish => "📤",
@@ -886,6 +950,7 @@ impl ToolType {
                 | Self::Git
                 | Self::WorkspaceExec
                 | Self::WorkspacePersist // requires user approval — the prompt IS the "keep it?" accept
+                | Self::WorkspaceGuide // action=edit rewrites the workspace's WORKSPACE.md
                 | Self::WorkspacePutAttachment
                 | Self::ArtifactPublish
                 |                 Self::SubAgent
@@ -985,6 +1050,7 @@ impl ToolType {
             Self::Ocr,
             Self::RenderPdfPages,
             Self::WorkspaceManage,
+            Self::WorkspaceGuide,
             Self::ArtifactList,
             Self::ArtifactRead,
             Self::ArtifactPublish,
@@ -1322,6 +1388,35 @@ impl ToolType {
                     "name": {
                         "type": "string",
                         "description": "Optional friendly name when attaching to a freshly created template workspace."
+                    }
+                },
+                "required": ["action"]
+            }),
+
+            Self::WorkspaceGuide => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["read", "edit"],
+                        "description": "read: return the active workspace's guide (WORKSPACE.md). edit: change it with old_string/new_string OR append + section."
+                    },
+                    "old_string": {
+                        "type": "string",
+                        "description": "For action=edit: the exact text to replace. Must occur exactly once in the guide."
+                    },
+                    "new_string": {
+                        "type": "string",
+                        "description": "For action=edit with old_string: the replacement text (may be empty to delete)."
+                    },
+                    "append": {
+                        "type": "string",
+                        "description": "For action=edit: one line to add (a dated bullet is created for you) under the heading named by `section`. Use this instead of old_string/new_string for simple notes."
+                    },
+                    "section": {
+                        "type": "string",
+                        "enum": WORKSPACE_GUIDE_SECTIONS,
+                        "description": "For append: which heading gets the new line."
                     }
                 },
                 "required": ["action"]
@@ -2894,6 +2989,23 @@ impl ToolType {
                     { "name": "rust-monorepo-review" }
                 ]
             }),
+            Self::WorkspaceGuide => serde_json::json!({
+                "summary": "Read or edit the active workspace's own guide (WORKSPACE.md): what is installed, how to build/run, gotchas. Not memory, not skills, not project docs.",
+                "whenToUse": [
+                    "You installed a tool, cloned something, or found the command that builds/runs this workspace's stuff: record it so the next visit skips the search.",
+                    "You hit a gotcha (a flag that is needed, a package that must be pinned) and want the next agent to avoid it.",
+                    "You need to re-read the guide (it already arrives with the first workspace_exec result of the session)."
+                ],
+                "avoidWhen": [
+                    "The note is about the user or their preferences (that is memory_save) or a reusable procedure for any workspace (that is skill_write).",
+                    "The note is documentation of the user's project (put it in the project itself)."
+                ],
+                "examples": [
+                    { "action": "read" },
+                    { "action": "edit", "section": "Known issues / gotchas", "append": "cmake is missing in this workspace: UV_TOOL_BIN_DIR=$HOME/bin uv tool install cmake" },
+                    { "action": "edit", "old_string": "- _(none yet)_", "new_string": "- build with ninja -C build" }
+                ]
+            }),
             Self::WorkspacePutAttachment => serde_json::json!({
                 "summary": "Pull an uploaded file from the session into the workspace so you can process it.",
                 "whenToUse": [
@@ -3236,6 +3348,7 @@ impl ToolType {
             Self::Ocr => "attachment_id: str",
             Self::RenderPdfPages => "attachment_id: str, pages: str",
             Self::WorkspaceManage => "action: list|attach|reset|clone, template?: str, workspace_id?: str, name?: str, url?: str, branch?: str",
+            Self::WorkspaceGuide => "action: read|edit, old_string?: str, new_string?: str, append?: str, section?: str",
             Self::ArtifactList => "path_prefix?: str, kind?: str",
             Self::ArtifactRead => "path: str, offset?: int, limit?: int",
             Self::ArtifactPublish => "source_path: str, label?: str",
@@ -3341,6 +3454,7 @@ impl ToolType {
             Self::Ocr => "attachment_id: str",
             Self::RenderPdfPages => "attachment_id: str, pages: str (e.g. \"6-10,13\", max 20 pages)",
             Self::WorkspaceManage => "action: list|attach|reset|clone, template?: str, workspace_id?: str, name?: str, url?: str, branch?: str",
+            Self::WorkspaceGuide => "action: read|edit, old_string?: str, new_string?: str, append?: str, section?: str",
             Self::ArtifactList => "path_prefix?: str, kind?: str, limit?: int",
             Self::ArtifactRead => "path: str, offset?: int, limit?: int",
             Self::ArtifactPublish => "source_path: str, label?: str, move_source?: bool",
@@ -3625,6 +3739,61 @@ pub fn parse_swarm_spawn_members(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_guide_is_a_registered_tool_with_a_closed_section_list() {
+        assert_eq!(ToolType::WorkspaceGuide.name(), "workspace_guide");
+        assert_eq!(
+            ToolType::from_name("workspace_guide"),
+            Some(ToolType::WorkspaceGuide)
+        );
+        assert!(ToolType::all().contains(&ToolType::WorkspaceGuide));
+        // It rewrites a file, so it is not read-only (plan mode must not run it).
+        assert!(!ToolType::WorkspaceGuide.is_read_only());
+        let schema = ToolType::WorkspaceGuide.parameters_schema();
+        assert_eq!(
+            schema["properties"]["section"]["enum"],
+            serde_json::json!(WORKSPACE_GUIDE_SECTIONS)
+        );
+        // The description must say what the guide is and is not.
+        let desc = ToolType::WorkspaceGuide.description();
+        for needle in ["neither memory", "skills", "project docs", "ACTIVE workspace"] {
+            assert!(desc.contains(needle), "description lacks {needle:?}: {desc}");
+        }
+    }
+
+    #[test]
+    fn workspace_exec_description_lists_profiles_and_the_no_apt_rule() {
+        let desc = ToolType::WorkspaceExec.description();
+        for needle in [
+            "repo_analysis",
+            "compile: gcc, g++, make, cmake, ninja, pkg-config, cargo, rustc",
+            "no apt/root",
+            "uv/pip/cargo/npm/go",
+            "scratch/bin",
+            "workspace_guide",
+            "first result",
+        ] {
+            assert!(desc.contains(needle), "description lacks {needle:?}: {desc}");
+        }
+    }
+
+    #[test]
+    fn active_workspace_marker_round_trips_and_is_stripped_from_the_text() {
+        let wire = with_active_workspace_marker("Attached.\n\nGuide body", "abc-123");
+        let (text, id) = split_active_workspace_marker(&wire);
+        assert_eq!(text, "Attached.\n\nGuide body");
+        assert_eq!(id.as_deref(), Some("abc-123"));
+        // No marker, a torn marker or an empty id all leave the text alone.
+        assert_eq!(
+            split_active_workspace_marker("plain"),
+            ("plain".to_string(), None)
+        );
+        let torn = format!("x\n{ACTIVE_WORKSPACE_MARKER}abc");
+        assert_eq!(split_active_workspace_marker(&torn), (torn.clone(), None));
+        let empty = with_active_workspace_marker("x", "");
+        assert_eq!(split_active_workspace_marker(&empty).1, None);
+    }
 
     // The blocking tools share one timeout rule: the model's timeout_ms wins,
     // clamped to the 600 s cap (asking for more is not an error); with no

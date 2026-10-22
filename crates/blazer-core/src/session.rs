@@ -149,6 +149,20 @@ pub enum SessionEntry {
         result: String,
         ts: String,
     },
+    /// Where a turn's messages begin, for [`SessionEntry::WireTurn`].
+    TurnStart { ts: String },
+    /// The turn exactly as the model received it, from its first message to
+    /// its answer — native tool calls and results included. A reload replaces
+    /// the turn rebuilt from the entries above with this, so the next request
+    /// starts with the same bytes the provider already cached. Rebuilt from
+    /// the entries instead, the user message lost what only the model saw
+    /// (attachment notes), results batched in one message came back one per
+    /// tool, and native calls came back as `<tool_call>` text: every new turn
+    /// re-billed the previous one without cache (2026-10-22).
+    WireTurn {
+        messages: Vec<blazer_common::llm::ChatMessage>,
+        ts: String,
+    },
     Attachment {
         file_id: String,
         original_name: String,
@@ -2299,8 +2313,12 @@ fn protocol_session_from_entries(
 
     for entry in entries {
         match entry {
-            // Bookkeeping, not a message: nothing to show a client.
-            SessionEntry::SkillLoaded { .. } | SessionEntry::Migration { .. } => {}
+            // Bookkeeping, not a message: nothing to show a client. The wire
+            // copy of a turn is for the model; the client reads the entries.
+            SessionEntry::SkillLoaded { .. }
+            | SessionEntry::Migration { .. }
+            | SessionEntry::TurnStart { .. }
+            | SessionEntry::WireTurn { .. } => {}
             SessionEntry::SessionStart {
                 project_dir: session_project_dir,
                 ts,

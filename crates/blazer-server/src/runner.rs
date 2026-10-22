@@ -761,6 +761,45 @@ pub async fn list_runner_templates(base_url: &str) -> (Vec<Value>, Vec<Value>) {
     (profiles, recipes)
 }
 
+/// `"\n\nToolchain (compile): gcc, g++, …"` for profile `profile_id`, from the
+/// runner's `/profiles` listing; empty when the profile is unknown. Pure so the
+/// shape the model reads is testable.
+pub fn toolchain_summary(profiles: &[Value], profile_id: &str) -> String {
+    let Some(profile) = profiles
+        .iter()
+        .find(|p| p.get("id").and_then(Value::as_str) == Some(profile_id))
+    else {
+        return String::new();
+    };
+    let tools: Vec<&str> = profile
+        .get("toolchain")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    if tools.is_empty() {
+        return String::new();
+    }
+    format!("\n\nToolchain ({profile_id}): {}", tools.join(", "))
+}
+
+/// The toolchain line for a workspace, found through its profile on the runner.
+/// Best effort: any failure just means no line — the guide that follows carries
+/// the same list in its header.
+pub async fn toolchain_line_for(base_url: &str, workspace_id: &str) -> String {
+    let Ok((workspaces, _)) = list_runner_workspaces(base_url).await else {
+        return String::new();
+    };
+    let Some(profile) = workspaces
+        .iter()
+        .find(|ws| ws.get("id").and_then(Value::as_str) == Some(workspace_id))
+        .and_then(|ws| ws.get("profile").and_then(Value::as_str))
+    else {
+        return String::new();
+    };
+    let (profiles, _) = list_runner_templates(base_url).await;
+    toolchain_summary(&profiles, profile)
+}
+
 /// Does this workspace still exist on the runner? Public wrapper for the handler.
 pub async fn workspace_is_live(base_url: &str, workspace_id: &str) -> bool {
     workspace_exists(base_url, workspace_id).await
@@ -932,6 +971,21 @@ pub async fn get_file(ws: &RunnerWorkspace, path: &str) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn toolchain_summary_names_the_profile_and_its_tools() {
+        let profiles = vec![
+            json!({"id": "go", "toolchain": ["go", "gofmt"]}),
+            json!({"id": "compile", "toolchain": ["gcc", "cmake", "ninja", "pkg-config"]}),
+        ];
+        assert_eq!(
+            toolchain_summary(&profiles, "compile"),
+            "\n\nToolchain (compile): gcc, cmake, ninja, pkg-config"
+        );
+        // Unknown profile, or one without a list: no line rather than a wrong one.
+        assert_eq!(toolchain_summary(&profiles, "nope"), "");
+        assert_eq!(toolchain_summary(&[json!({"id": "x"})], "x"), "");
+    }
 
     #[test]
     fn document_and_pdf_requests_choose_the_docs_profile() {

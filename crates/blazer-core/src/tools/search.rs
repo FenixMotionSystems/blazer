@@ -250,6 +250,10 @@ const TOOL_SEARCH_CATALOG: &[ToolSearchEntry] = &[
         keywords: &["workspace", "clone", "github", "repo", "git", "private", "pull"],
     },
     ToolSearchEntry {
+        tool: ToolType::WorkspaceGuide,
+        keywords: &["workspace", "guide", "workspace.md", "notes", "gotchas", "installed", "toolchain"],
+    },
+    ToolSearchEntry {
         tool: ToolType::ArtifactList,
         keywords: &["artifact", "list", "published", "output", "download"],
     },
