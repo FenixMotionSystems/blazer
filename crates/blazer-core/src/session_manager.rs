@@ -18,6 +18,9 @@ pub struct AgentHandle {
     /// (provider_id, model, context_window) this agent was built with — to
     /// detect when a new request needs a rebuild.
     pub built_with: (String, String, usize),
+    /// Messages sent mid-turn that may still be edited or withdrawn; the
+    /// agent built for this turn reads the same box.
+    pub injection_box: Arc<crate::injection_box::InjectionBox>,
 }
 
 /// Decide whether a live session agent must be rebuilt because the requested
@@ -121,6 +124,7 @@ mod tests {
             client_executes_tools: false,
             forward_tool_tx: None,
             built_with: (String::new(), String::new(), 0),
+            injection_box: Default::default(),
         }
     }
 
@@ -138,6 +142,7 @@ mod tests {
                 client_executes_tools: false,
                 forward_tool_tx: None,
                 built_with: (String::new(), String::new(), 0),
+                injection_box: Default::default(),
             },
             rx,
         )

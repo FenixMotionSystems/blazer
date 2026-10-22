@@ -121,8 +121,12 @@ fn enrich_provider_metadata_from_origins(
     for model in models {
         // Already described (by its own catalogue entry or by hand): searching
         // the whole catalogue for it again would cost time and add nothing.
+        // The tool-call flag counts too: PrimaLabs publishes context and
+        // modalities but not it, so skipping on those two alone left MiMo in
+        // the text protocol, where the provider mangles its calls (2026-10-22).
         if config.model_context_sizes.contains_key(&model)
             && config.model_input_modalities.contains_key(&model)
+            && config.model_tool_call.contains_key(&model)
         {
             continue;
         }
@@ -2607,6 +2611,27 @@ pub(crate) mod tests {
             .model_context_sizes
             .get("primalabs-ai/DeepSeek-V4.1-Flash")
             .is_some_and(|c| *c >= 1_000_000));
+    }
+
+    /// PrimaLabs publishes context and modalities for MiMo but not whether it
+    /// calls tools natively; that flag must still come from the origin, or the
+    /// tool mode stays Text (2026-10-22: malformed calls in the web).
+    #[test]
+    fn a_described_model_still_learns_it_has_native_tool_calls() {
+        let model = "primalabs-ai/MiMo-V2.6-Pro";
+        let mut cfg = primalabs_config(model);
+        cfg.model_context_sizes.insert(model.into(), 1_048_576);
+        cfg.model_input_modalities
+            .insert(model.into(), vec!["text".into(), "image".into()]);
+
+        let catalog = blazer_common::models_dev::baked_snapshot();
+        fill_metadata_gaps("primalabs", &mut cfg, &catalog);
+
+        assert_eq!(cfg.model_tool_call.get(model), Some(&true));
+        assert_eq!(
+            cfg.tool_mode_for_active_model(),
+            blazer_common::llm::ToolMode::Native
+        );
     }
 
     #[tokio::test]

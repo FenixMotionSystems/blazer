@@ -280,6 +280,15 @@ pub enum AgentMessage {
     /// not appended to the finalized assistant message.
     SkillNotice { text: String },
 
+    /// A message the person sent while the agent worked has just entered the
+    /// model's context — the moment it stops waiting. A client that queues
+    /// such messages moves it into the transcript here, and closes the reply
+    /// in progress so what follows starts a new one instead of being glued to
+    /// it (2026-10-22: mid-turn messages split the streaming reply in two).
+    /// `id` is the client's id when the message came through the
+    /// `InjectionBox`; plain injections carry none and arrive in send order.
+    UserMessageDelivered { id: Option<String> },
+
     /// Session metadata was updated by the server (server mode only).
     /// The TUI should update its local session name/preview accordingly.
     SessionMetadataUpdated {

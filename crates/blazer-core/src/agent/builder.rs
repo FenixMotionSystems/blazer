@@ -71,6 +71,7 @@ pub struct AgentBuilder {
     agent_definition: Option<AgentDefinition>,
     host_rx: Option<mpsc::UnboundedReceiver<HostMessage>>,
     injection_rx: Option<mpsc::UnboundedReceiver<String>>,
+    injection_box: Option<std::sync::Arc<crate::injection_box::InjectionBox>>,
     injection_tx: Option<mpsc::UnboundedSender<String>>,
     cancel_token: Option<CancellationToken>,
     model_name: Option<String>,
@@ -115,6 +116,7 @@ impl AgentBuilder {
             agent_definition: None,
             host_rx: None,
             injection_rx: None,
+            injection_box: None,
             injection_tx: None,
             cancel_token: None,
             model_name: None,
@@ -171,6 +173,13 @@ impl AgentBuilder {
 
     pub fn injection_receiver(mut self, rx: mpsc::UnboundedReceiver<String>) -> Self {
         self.injection_rx = Some(rx);
+        self
+    }
+
+    /// Mid-turn messages the host may still edit or withdraw (see
+    /// `crate::injection_box`). Read at the same points as `injection_rx`.
+    pub fn injection_box(mut self, inbox: std::sync::Arc<crate::injection_box::InjectionBox>) -> Self {
+        self.injection_box = Some(inbox);
         self
     }
 
@@ -504,6 +513,7 @@ impl AgentBuilder {
             agent_definition,
             host_rx,
             injection_rx,
+            injection_box,
             injection_tx: _injection_tx,
             cancel_token,
             model_name,
@@ -1052,6 +1062,7 @@ impl AgentBuilder {
             turn_pause_reason: None,
             turn_aborted_by_lifetime: false,
             injection_rx,
+            injection_box,
             tool_injection_rx: Some(tool_rx),
             tool_injection_tx: tool_tx_for_agent,
             background_event_tx,

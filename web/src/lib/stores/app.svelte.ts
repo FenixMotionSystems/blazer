@@ -140,6 +140,9 @@ export const app = $state({
   isGenerating:  false,
   generatingSessions: new Set<string>(),
   compactingSessions: new Set<string>(),
+  // Messages sent while the agent works, per chat, pinned above the composer
+  // until the model reads them (see $lib/messageQueue).
+  queuedMessages: {} as Record<string, import('$lib/messageQueue').QueuedMessage[]>,
   incognito:     false,
   // Deep Research: per-chat toggle, localStorage-persisted, rides on every
   // message while on (spec §B1). Toggling off mid-run does not kill the run.

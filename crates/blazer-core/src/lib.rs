@@ -87,6 +87,7 @@ pub fn char_safe_prefix(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
+pub mod injection_box;
 pub mod session_manager;
 pub use session_manager::{AgentHandle, SessionManager};
 

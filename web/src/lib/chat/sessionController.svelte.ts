@@ -10,8 +10,8 @@ export function createSessionController(): ChatController {
     mode: 'interactive',
     get canSend() { return !app.isGenerating; },
     pendingQuestion: null,
-    send(text: string, attachments: Attachment[] = []) {
-      sendChatMessage(text, attachments);
+    send(text: string, attachments: Attachment[] = [], opts: { steer?: boolean } = {}) {
+      sendChatMessage(text, attachments, opts);
     },
     stop() { stopGeneration(); },
   };

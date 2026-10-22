@@ -237,6 +237,10 @@ pub struct Agent {
     /// second turn. Persisted with no kind — the user really did say it.
     injection_rx: Option<mpsc::UnboundedReceiver<String>>,
 
+    /// Mid-turn messages the host may still edit or withdraw; the unlocked
+    /// ones are delivered with `injection_rx`'s, each reported by its id.
+    injection_box: Option<std::sync::Arc<crate::injection_box::InjectionBox>>,
+
     /// Mid-session messages the RUNTIME wrote: background task completions,
     /// the automated goal check, and (over
     /// [`Agent::runtime_injection_sender`]) the host's own notes, such as Deep
@@ -2203,7 +2207,7 @@ impl Agent {
     /// [`crate::session::INJECTED_KIND`] for anything the runtime wrote. The
     /// `[Injected]` prefix stays in the text — it is the readable label, and
     /// the only thing sessions written before the kind existed have to go on.
-    fn append_injected_message(&mut self, injected: String, kind: Option<String>) {
+    async fn append_injected_message(&mut self, injected: String, kind: Option<String>) {
         let from_the_human = kind.is_none();
         let ts = now_ts();
         let _ = self.append_session_entry(&SessionEntry::User {
@@ -2220,7 +2224,41 @@ impl Agent {
             ChatMessage::text("user", content)
         };
         self.push_turn_message(message);
+        if from_the_human {
+            let _ = self.event_tx.send(AgentMessage::UserMessageDelivered { id: None }).await;
+        }
         tracing::info!("Injected user message into active agent turn");
+    }
+
+    /// Deliver the mid-turn messages waiting in the injection box that are not
+    /// being edited, in send order, each reported by its id. True when any went.
+    async fn deliver_boxed_injections(&mut self) -> bool {
+        let Some(inbox) = self.injection_box.clone() else {
+            return false;
+        };
+        let ready = inbox.take_ready();
+        let any = !ready.is_empty();
+        for entry in ready {
+            let text = entry.model_text();
+            let _ = self.append_session_entry(&SessionEntry::User {
+                content: format!("[Injected] {}", text),
+                ts: now_ts(),
+                kind: None,
+            });
+            let content = format!("[Injected mid-session] {}", text);
+            let message = if entry.images.is_empty() {
+                ChatMessage::text("user", content)
+            } else {
+                ChatMessage::with_images("user", content, entry.images)
+            };
+            self.push_turn_message(message);
+            let _ = self
+                .event_tx
+                .send(AgentMessage::UserMessageDelivered { id: Some(entry.id) })
+                .await;
+            tracing::info!("Delivered a queued user message into the active agent turn");
+        }
+        any
     }
 
     /// Add a message to the turn in flight. In native mode the wire for this
@@ -2352,7 +2390,8 @@ impl Agent {
             }
         }
 
-        let had_messages = !messages.is_empty() || !background_events.is_empty();
+        let boxed = self.deliver_boxed_injections().await;
+        let had_messages = boxed || !messages.is_empty() || !background_events.is_empty();
         // The host sends a picture just before the text it goes with. At the
         // top of an iteration the host channel is drained first, but here the
         // text was read before it: drain now so the images ride on that text.
@@ -2360,7 +2399,7 @@ impl Agent {
             self.drain_host_reminders();
         }
         for (injected, kind) in messages {
-            self.append_injected_message(injected, kind);
+            self.append_injected_message(injected, kind).await;
         }
         for event in background_events {
             self.append_background_event(event);

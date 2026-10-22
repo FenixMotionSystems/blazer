@@ -138,7 +138,9 @@ impl Agent {
                 self.drain_host_reminders();
 
                 // Handle steer: inject new user message and continue to next iteration
-                if let Some(steer_text) = self.steer_pending.take() {
+                // An empty steer is "send now" from the web: it only cut the
+                // call; the message itself comes out of the injection box below.
+                if let Some(steer_text) = self.steer_pending.take().filter(|t| !t.trim().is_empty()) {
                     let wrapped = format!(
                         "[User has steered the task. This is a direction change, not an error.\nStop the current approach. New instruction follows.]\n{}",
                         steer_text
@@ -149,11 +151,19 @@ impl Agent {
                         ts,
                         kind: None,
                     });
-                    self.history.push(ChatMessage::text("user", &wrapped));
+                    // A steer from the web may carry the pictures sent with it
+                    // (`HostMessage::InjectionImages`, drained just above).
+                    let message = if self.pending_injection_images.is_empty() {
+                        ChatMessage::text("user", &wrapped)
+                    } else {
+                        let images = std::mem::take(&mut self.pending_injection_images);
+                        ChatMessage::with_images("user", &wrapped, images)
+                    };
+                    self.history.push(message.clone());
                     if native {
-                        self.native_turn_tail
-                            .push(ChatMessage::text("user", &wrapped));
+                        self.native_turn_tail.push(message);
                     }
+                    let _ = self.event_tx.send(AgentMessage::UserMessageDelivered { id: None }).await;
                 }
 
                 // Injected user-role turns, each paired with the kind that
@@ -187,8 +197,9 @@ impl Agent {
                     self.drain_host_reminders();
                 }
                 for (injected, kind) in injected_messages {
-                    self.append_injected_message(injected, kind);
+                    self.append_injected_message(injected, kind).await;
                 }
+                self.deliver_boxed_injections().await;
                 self.drain_background_events();
 
                 // The tool-result boundary: the safe point where new work can
@@ -1061,7 +1072,14 @@ impl Agent {
                         })
                         .collect()
                 } else {
-                    let parsed = parse_tool_calls(&full_response, &self.prompt_tools);
+                    // Calls are read in the reply, not in the reasoning that rides
+                    // in front of it as `<think>…</think>`: an odd number of ```
+                    // quoted there made the real call read as an example inside
+                    // a fence, skipped with no error (2026-10-22, MiMo).
+                    let parsed = parse_tool_calls(
+                        &strip_thinking_blocks(&full_response),
+                        &self.prompt_tools,
+                    );
                     // Text mode, but the server parsed the model's own tool-call
                     // tokens and streamed them as native calls (live finding
                     // 2026-10-22). The request carried no tool schemas, so the
@@ -1389,7 +1407,8 @@ impl Agent {
                             self.append_injected_message(
                                 feedback,
                                 Some(crate::session::INJECTED_KIND.to_string()),
-                            );
+                            )
+                            .await;
                             continue;
                         }
                         // Goal met — clear it so the next natural stop
@@ -3313,10 +3332,61 @@ pub(crate) mod native_loop_tests {
         );
     }
 
+    /// The web's queue: a message waiting in the injection box is delivered at
+    /// the next opening with its pictures and reported by its id; one being
+    /// edited (locked) stays behind until it is released.
+    #[tokio::test]
+    async fn the_injection_box_delivers_ready_messages_by_id_and_holds_edited_ones() {
+        use crate::injection_box::{InjectionBox, PendingInjection};
+        let dir = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(RecordingProvider::new("live"));
+        let (event_tx, mut event_rx) = mpsc::channel(8);
+        let inbox = Arc::new(InjectionBox::default());
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("injection-box".into())
+            .injection_box(Arc::clone(&inbox))
+            .build(event_tx)
+            .expect("agent builds");
+
+        let image = blazer_common::llm::ImageAttachment::from_path("/tmp/esquema.png");
+        inbox.push(PendingInjection {
+            id: "en-edicion".into(),
+            text: "a medias".into(),
+            note: None,
+            images: Vec::new(),
+            locked: true,
+        });
+        inbox.push(PendingInjection {
+            id: "listo".into(),
+            text: "mira esto".into(),
+            note: None,
+            images: vec![image.clone()],
+            locked: false,
+        });
+        assert!(agent.wait_for_background_injection(false).await);
+
+        let last = agent.history.last().expect("delivered");
+        assert!(last.content.contains("mira esto"));
+        assert_eq!(last.images, vec![image]);
+        assert!(
+            !agent.history.iter().any(|m| m.content.contains("a medias")),
+            "a message being edited is not delivered"
+        );
+        match event_rx.try_recv() {
+            Ok(AgentMessage::UserMessageDelivered { id }) => {
+                assert_eq!(id.as_deref(), Some("listo"))
+            }
+            other => panic!("expected a delivery report, got {other:?}"),
+        }
+        assert!(!inbox.is_empty(), "the edited one is still waiting");
+    }
+
     /// Generic tool-produced text remains a user-role injection. Swarm wakes
     /// and completions no longer use this untyped path.
-    #[test]
-    fn generic_tool_injection_is_projected_as_user_content() {
+    #[tokio::test]
+    async fn generic_tool_injection_is_projected_as_user_content() {
         let dir = tempfile::TempDir::new().unwrap();
         let provider = Arc::new(RecordingProvider::new("wake"));
         let (event_tx, _event_rx) = mpsc::channel(8);
@@ -3327,10 +3397,12 @@ pub(crate) mod native_loop_tests {
             .build(event_tx)
             .expect("agent builds");
 
-        agent.append_injected_message(
-            "member completion wake".into(),
-            Some(crate::session::INJECTED_KIND.to_string()),
-        );
+        agent
+            .append_injected_message(
+                "member completion wake".into(),
+                Some(crate::session::INJECTED_KIND.to_string()),
+            )
+            .await;
 
         let projected = agent.history.last().expect("wake reaches history");
         assert_eq!(projected.role, "user");
@@ -4228,6 +4300,56 @@ pub(crate) mod native_loop_tests {
     /// announced-action nudge: the detector was removed because guessing intent
     /// from verbs produced false positives on finished answers (MiMo, 2026-10-20,
     /// a full answer discarded and rewritten).
+    #[tokio::test]
+    async fn a_code_fence_left_open_in_the_reasoning_does_not_hide_the_call() {
+        // 2026-10-22, MiMo on PrimaLabs: the reasoning quoted junk lines with an
+        // odd number of ``` and rides in the same text as `<think>…</think>`.
+        // Counted together, the real call after it read as an example inside a
+        // fence: skipped without an error, and the turn just stopped.
+        let dir = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::Token {
+                    content: "<think>".into(),
+                },
+                StreamEvent::Token {
+                    content: "Las líneas sobrantes:\n```\n</parameter>\nborro 212-216".into(),
+                },
+                StreamEvent::Token {
+                    content: "</think>".into(),
+                },
+                StreamEvent::Token {
+                    content: "Leo el fichero.<tool_call>{\"name\": \"read_file\", \"arguments\": {\"path\": \"informe.md\"}}</tool_call>".into(),
+                },
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "Listo.".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("fence-in-thinking".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Text)
+            .build(event_tx)
+            .expect("agent builds");
+        agent
+            .run_with_images("hi".to_string(), vec![])
+            .await
+            .expect("turn completes");
+        assert_eq!(
+            provider.inputs.lock().unwrap().len(),
+            2,
+            "the call ran and the model was called again with its result"
+        );
+    }
+
     #[tokio::test]
     async fn text_mode_reply_that_says_it_will_act_ends_the_turn_as_the_answer() {
         let dir = tempfile::TempDir::new().unwrap();

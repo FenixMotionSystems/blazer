@@ -997,6 +997,9 @@ impl App {
                     self.save_history();
                 }
             }
+            // The TUI keeps its own queue (`command_queue`) and paints a
+            // queued message when it sends it; the web is who needs this.
+            AgentMessage::UserMessageDelivered { .. } => {}
             AgentMessage::SkillNotice { text } => {
                 self.push_system_message(text);
             }

@@ -141,7 +141,38 @@ pub enum ClientMessage {
         attachment_ids: Vec<String>,
         #[serde(default)]
         client_context: Option<ClientContext>,
+        /// "Send now": cut the call in progress so the message is read at
+        /// once. Without it the message waits for the next point where the
+        /// model can take it (a tool result, or the end of the reply).
+        #[serde(default)]
+        steer: bool,
+        /// The client's id for the message. With it the message waits in the
+        /// session's queue, where the messages below can still change it, and
+        /// its delivery is reported with this id.
+        #[serde(default)]
+        client_id: Option<String>,
     },
+
+    /// Replace the words of a message still waiting in the queue.
+    EditQueuedMessage {
+        session_id: String,
+        id: String,
+        content: String,
+    },
+
+    /// Hold a waiting message back while it is being edited, or release it.
+    LockQueuedMessage {
+        session_id: String,
+        id: String,
+        locked: bool,
+    },
+
+    /// Withdraw a waiting message.
+    RemoveQueuedMessage { session_id: String, id: String },
+
+    /// "Send now" for a message already waiting: cut the call in progress so
+    /// it is read at once.
+    SteerQueuedMessage { session_id: String, id: String },
 
     /// Runtime/client metadata for an active agent. This is injected as a system
     /// reminder, not as user-authored chat content.
@@ -283,6 +314,15 @@ pub enum ServerMessage {
     SkillNotice {
         text: String,
         session_id: String,
+    },
+    // A message sent while the agent worked has just reached the model —
+    // { "type": "user_message_delivered", "session_id": "..." }. Deliveries
+    // arrive in the order the messages were sent; `id` is the client's id for
+    // a message that waited in the session's queue (edit/lock/withdraw).
+    UserMessageDelivered {
+        session_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
     },
     // Permission mode changed mid-session via the switch_mode tool —
     // { "type": "permission_mode_changed", "mode": "plan", "previous": "default", "session_id": "..." }

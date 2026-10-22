@@ -6,6 +6,7 @@
   import MessageList from './MessageList.svelte';
   import MessageTimeline from './MessageTimeline.svelte';
   import ChatInput from './ChatInput.svelte';
+  import QueuedMessages from './QueuedMessages.svelte';
   import CodeRunModal from './CodeRunModal.svelte';
   import { codeRunner } from '$lib/codeRunner.svelte';
   import { extractRunnableBlocks, type RunnableLang } from '$lib/codeRunner';
@@ -29,8 +30,9 @@
     /** Opt-in portada layout: undefined = classic bottom input; true = greeting
      *  + input centered as a block; false = input docked at the bottom. */
     centered?: boolean;
-    /** Only the main chat answers slash commands; the coder and the agent
-     *  builder share this pane and must not start a new chat on "/new". */
+    /** The main chat: slash commands and the queue of messages sent while the
+     *  agent works. The coder and the agent builder share this pane and must
+     *  not start a new chat on "/new". */
     slashCommands?: boolean;
   } = $props();
 
@@ -162,6 +164,7 @@
     <div class="dock-halo" aria-hidden="true"><div class="dock-halo-in"></div></div>
     <div class="hero-greet" aria-hidden={centered ? undefined : 'true'}><slot name="hero" /></div>
   {/if}
+  {#if slashCommands}<QueuedMessages />{/if}
   <ChatInput
     showAttachments={showAttachments}
     slashCommands={slashCommands}
@@ -171,7 +174,7 @@
       : controller.mode === 'observe'
         ? copy.sendClarification
         : undefined}
-    onsend={(t, a) => controller.send(t, a)}
+    onsend={(t, a, o) => controller.send(t, a, o)}
     onstop={() => controller.stop()} />
   </div>
   <CodeRunModal />

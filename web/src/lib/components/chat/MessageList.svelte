@@ -44,6 +44,8 @@
   };
 
   let expandedThinking = $state(new Set<string>());
+  /** Image URLs that failed to load: those attachments fall back to the chip. */
+  let thumbFailed: string[] = $state([]);
   /** Slash-command answers: a `/cmd … — what it does` line becomes a row of
    *  the help table; anything else stays a line of text. */
   function noteLines(content: string): { cmd?: string; desc?: string; text?: string }[] {
@@ -277,15 +279,32 @@
         {#if msg.role === 'user' && msg.attachments?.length}
           <div class="att-row">
             {#each msg.attachments as att}
+              {@const thumb = att.type === 'img' ? getAttachmentUrl(att) : '#'}
+              {@const showThumb = thumb !== '#' && !thumbFailed.includes(thumb)}
+              <!-- An image is shown as the same tile the composer shows, so the
+                   bubble matches what was sent. The tile opens the same URL the
+                   chip did. No URL (direct mode) or a failed load keeps the chip. -->
               <button
                 class="att-chip {CHIP_COLOR[att.type] ?? 'chip-accent'}"
+                class:att-chip-img={showThumb}
                 onclick={() => clickAtt(att)}
                 title={att.name}
               >
-                {CHIP_ICON[att.type] ?? '📎'}
-                <span class="att-name-txt">{att.name}</span>
-                {#if att.type !== 'img' && att.type !== 'pdf' && att.type !== 'aud'}
-                  <svg class="dl-icon" viewBox="0 0 16 16" fill="currentColor"><path d="M.5 9.9a.5.5 0 0 1 .5.5v2.5a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-2.5a.5.5 0 0 1 1 0v2.5a2 2 0 0 1-2 2H2a2 2 0 0 1-2-2v-2.5a.5.5 0 0 1 .5-.5z"/><path d="M7.646 11.854a.5.5 0 0 0 .708 0l3-3a.5.5 0 0 0-.708-.708L8.5 10.293V1.5a.5.5 0 0 0-1 0v8.793L5.354 8.146a.5.5 0 1 0-.708.708l3 3z"/></svg>
+                {#if showThumb}
+                  <img
+                    class="att-img"
+                    src={thumb}
+                    alt={att.name}
+                    title={att.name}
+                    loading="lazy"
+                    onerror={() => { thumbFailed = [...thumbFailed, thumb]; }}
+                  />
+                {:else}
+                  {CHIP_ICON[att.type] ?? '📎'}
+                  <span class="att-name-txt">{att.name}</span>
+                  {#if att.type !== 'img' && att.type !== 'pdf' && att.type !== 'aud'}
+                    <svg class="dl-icon" viewBox="0 0 16 16" fill="currentColor"><path d="M.5 9.9a.5.5 0 0 1 .5.5v2.5a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-2.5a.5.5 0 0 1 1 0v2.5a2 2 0 0 1-2 2H2a2 2 0 0 1-2-2v-2.5a.5.5 0 0 1 .5-.5z"/><path d="M7.646 11.854a.5.5 0 0 0 .708 0l3-3a.5.5 0 0 0-.708-.708L8.5 10.293V1.5a.5.5 0 0 0-1 0v8.793L5.354 8.146a.5.5 0 1 0-.708.708l3 3z"/></svg>
+                  {/if}
                 {/if}
               </button>
             {/each}
@@ -709,7 +728,8 @@
 
 /* Attachment chips */
 .att-row { display: flex; flex-wrap: wrap; gap: 5px; margin-bottom: 6px; }
-.msg-wrap.user .att-row { justify-content: flex-end; }
+/* Start-aligned: a chip must not stretch to the height of a thumbnail next to it. */
+.msg-wrap.user .att-row { justify-content: flex-end; align-items: flex-start; }
 
 .att-chip {
   display: inline-flex; align-items: center; gap: 6px;
@@ -721,6 +741,15 @@
   box-shadow: 0 2px 8px rgba(0,0,0,0.15);
 }
 .att-chip:hover { filter: brightness(1.15); transform: translateY(-2px); }
+/* An image is a tile, not a pill: the composer's tile idea, a bit larger because
+   here it is part of the message. The colour classes must not tint it. */
+.att-chip.att-chip-img {
+  width: 120px; height: 120px;
+  padding: 0; border: none; border-radius: 12px;
+  background: transparent;
+  overflow: hidden;
+}
+.att-img { display: block; width: 100%; height: 100%; object-fit: cover; }
 .chip-green  { background: rgba(74,222,128,0.08);  border-color: rgba(74,222,128,0.25);  color: var(--green);  }
 .chip-yellow { background: rgba(251,191,36,0.08);  border-color: rgba(251,191,36,0.25);  color: var(--yellow); }
 .chip-blue   { background: rgba(96,165,250,0.08);  border-color: rgba(96,165,250,0.25);  color: var(--blue);   }

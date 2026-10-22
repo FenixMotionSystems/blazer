@@ -17,7 +17,8 @@ export interface ChatController {
   readonly pendingQuestion: string | null;
   /** interactive: start a new turn. observe: steer/inject (or answer a
    *  pendingQuestion if one is set). */
-  send(text: string, attachments?: Attachment[]): void;
+  /** `steer`: "send now" — cut the call in progress instead of waiting. */
+  send(text: string, attachments?: Attachment[], opts?: { steer?: boolean }): void;
   /** Cancel/stop the running turn or job. */
   stop(): void;
 }

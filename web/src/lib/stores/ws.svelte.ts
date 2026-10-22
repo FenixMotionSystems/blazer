@@ -18,6 +18,7 @@ import {
   setSettleOpenStream,
 } from './app.svelte';
 import { appendBackgroundDelta } from '$lib/streamResume';
+import { enqueue as enqueueMessage, takeById, takeAll, mergeForResend, type QueuedMessage } from '$lib/messageQueue';
 import { guardedChatStream, settleStreamingMessage } from '$lib/streamGuard';
 import { conn, directBaseUrl, directStreamLimits, isServerMode as isServerConnectionMode, openAiCompatUrl, serverFetch, serverWebSocketUrl, effectiveServerUrl } from './connection.svelte';
 import { buildPromptProfile } from '$lib/promptProfiles';
@@ -1271,6 +1272,8 @@ export function stopGeneration(): void {
   // reconnect — a message the user had already cancelled.
   failOutbox('cancelled', ws.builderGenerating ? 'builder' : 'chat');
   if (app.isGenerating || ws.builderGenerating) {
+    // What was queued for this turn stays pinned: stopping must not fire it.
+    if (!ws.builderGenerating && app.activeChatId) _stoppedSessions.add(app.activeChatId);
     if (conn.config.mode === 'server') {
       const activeId = ws.builderGenerating ? ws.builderSessionId : app.activeChatId;
       rawSend({ type: 'stop_generation', session_id: activeId ?? '' });
@@ -1288,7 +1291,11 @@ export function stopGeneration(): void {
   }
 }
 
-export function sendChatMessage(content: string, attachments: Attachment[] = []): void {
+export function sendChatMessage(
+  content: string,
+  attachments: Attachment[] = [],
+  opts: { steer?: boolean } = {},
+): void {
   if (conn.config.mode === 'direct') {
     void sendDirectChatMessage(content, attachments);
     return;
@@ -1320,31 +1327,25 @@ export function sendChatMessage(content: string, attachments: Attachment[] = [])
   _lastSendSignature = sendSignature;
   _lastSendAt = nowMs;
 
-  // If we are already generating/running an agent, send an injection message instead of starting a new turn.
+  // Sent while the agent works: the message waits in this chat's queue, pinned
+  // above the composer, and in the server's injection box, where it can still be
+  // edited or withdrawn. It enters the transcript only when the model reads it
+  // (`user_message_delivered`). Painting it at once split the reply being
+  // streamed in two (2026-10-22).
   if (app.isGenerating && app.activeChatId) {
-    const messageId = addUserMessage(content, attachments);
-    const attachmentIds = attachments
-      .map((attachment) => attachment.id?.trim())
-      .filter((value): value is string => Boolean(value));
-    // No `ownsGenerating`: the turn this injects into is somebody else's, and a
-    // failed injection must not clear a spinner it did not switch on. If the
-    // turn is not running when this lands, the server answers with an explicit
-    // error ("No active agent found for this session") — visible either way.
-    sendUserFrame({
-      payload: {
-        type: 'inject_user_message',
-        session_id: app.activeChatId,
-        content,
-        attachment_ids: attachmentIds,
-        client_context: clientContext(),
-      },
-      messageId,
-      scope: 'chat',
-      sessionId: app.activeChatId,
-    });
+    const item: QueuedMessage = {
+      id: crypto.randomUUID(),
+      content,
+      attachments,
+      steer: Boolean(opts.steer),
+      timestamp: now(),
+    };
+    enqueueMessage(app.queuedMessages, app.activeChatId, item);
+    sendQueuedToServer(app.activeChatId, item);
     return;
   }
 
+  if (app.activeChatId) _stoppedSessions.delete(app.activeChatId);
   _inThinking = false; // reset thinking state for new turn
   _hadThinkingInTurn = false;
   _thinkTagBuffer = '';
@@ -1398,6 +1399,108 @@ export function sendChatMessage(content: string, attachments: Attachment[] = [])
       deep_research: deepResearch || undefined,
     },
   });
+}
+
+// ── Messages queued mid-turn ─────────────────────────────────────────
+
+const _stoppedSessions = new Set<string>();
+
+function sendQueuedToServer(sessionId: string, item: QueuedMessage): void {
+  const attachmentIds = item.attachments
+    .map((attachment) => attachment.id?.trim())
+    .filter((value): value is string => Boolean(value));
+  // No `ownsGenerating`: the turn this joins is already running, and a failed
+  // send must not clear a spinner it did not switch on. If the turn ended
+  // first, the server answers "No active agent found for this session" and the
+  // message goes out as a new turn (see `releaseQueueAfterTurn`).
+  sendUserFrame({
+    payload: {
+      type: 'inject_user_message',
+      session_id: sessionId,
+      content: item.content,
+      attachment_ids: attachmentIds,
+      client_context: clientContext(),
+      steer: item.steer,
+      client_id: item.id,
+    },
+    messageId: item.id,
+    scope: 'chat',
+    sessionId,
+  });
+}
+
+function queuedItem(sessionId: string, id: string): QueuedMessage | undefined {
+  return app.queuedMessages[sessionId]?.find((m) => m.id === id);
+}
+
+/** Start or stop editing a waiting message. While editing, the server holds it. */
+export function setQueuedEditing(sessionId: string, id: string, editing: boolean): void {
+  const item = queuedItem(sessionId, id);
+  if (!item) return;
+  item.editing = editing;
+  if (isSessionRunning(sessionId)) {
+    sendSocketMessage({ type: 'lock_queued_message', session_id: sessionId, id, locked: editing });
+  }
+}
+
+/** Save an edit. If the turn is already over, the message goes out as a new one. */
+export function saveQueuedEdit(sessionId: string, id: string, content: string): void {
+  const item = queuedItem(sessionId, id);
+  if (!item) return;
+  item.content = content;
+  item.editing = false;
+  if (isSessionRunning(sessionId)) {
+    sendSocketMessage({ type: 'edit_queued_message', session_id: sessionId, id, content });
+    sendSocketMessage({ type: 'lock_queued_message', session_id: sessionId, id, locked: false });
+  } else {
+    releaseQueueAfterTurn(sessionId);
+  }
+}
+
+export function removeQueuedMessage(sessionId: string, id: string): void {
+  takeById(app.queuedMessages, sessionId, id);
+  if (isSessionRunning(sessionId)) {
+    sendSocketMessage({ type: 'remove_queued_message', session_id: sessionId, id });
+  }
+}
+
+/** "Send now": cut the call in progress so the model reads this at once. */
+export function steerQueuedMessage(sessionId: string, id: string): void {
+  const item = queuedItem(sessionId, id);
+  if (!item) return;
+  item.steer = true;
+  item.editing = false;
+  if (isSessionRunning(sessionId)) {
+    sendSocketMessage({ type: 'steer_queued_message', session_id: sessionId, id });
+  } else {
+    releaseQueueAfterTurn(sessionId);
+  }
+}
+
+function isSessionRunning(sessionId: string): boolean {
+  return app.generatingSessions.has(sessionId) || (sessionId === app.activeChatId && app.isGenerating);
+}
+
+/**
+ * The turn ended with messages still waiting: they never reached the model.
+ * After a natural end they go out together as the next turn; after the person
+ * pressed Stop they stay pinned, so stopping never fires them by surprise. A
+ * message being edited always waits for its edit.
+ */
+function releaseQueueAfterTurn(sessionId: string): void {
+  if (_stoppedSessions.has(sessionId) || sessionId !== app.activeChatId || app.isGenerating) return;
+  const waiting = app.queuedMessages[sessionId] ?? [];
+  if (!waiting.length || waiting.some((m) => m.editing)) return;
+  const ready = takeAll(app.queuedMessages, sessionId);
+  const merged = mergeForResend(ready);
+  if (!merged.content && !merged.attachments.length) return;
+  sendChatMessage(merged.content, merged.attachments);
+}
+
+/** "Send" on a message pinned after Stop or a reload: it starts the next turn. */
+export function sendQueuedNow(sessionId: string): void {
+  _stoppedSessions.delete(sessionId);
+  releaseQueueAfterTurn(sessionId);
 }
 
 // ── Internal helpers ──────────────────────────────────────────────────
@@ -1812,6 +1915,8 @@ function handleMessage(msg: Record<string, unknown>): void {
         updateActiveChatSession();
         void maybeGenerateSessionMetadata(app.activeChatId);
         refreshProjectsForSessionHierarchy();
+        // Anything still queued never reached the model: next turn.
+        if (msgSessionId) releaseQueueAfterTurn(msgSessionId);
       }
       break;
     }
@@ -2047,6 +2152,16 @@ function handleMessage(msg: Record<string, unknown>): void {
     }
 
     case 'error': {
+      // A queued message reached the server after the turn had ended. Not an
+      // error the person needs to see: the message goes out as the next turn.
+      if (
+        msgSessionId
+        && msg.message === 'No active agent found for this session'
+        && app.queuedMessages[msgSessionId]?.length
+      ) {
+        releaseQueueAfterTurn(msgSessionId);
+        break;
+      }
       flushStreamNow();
       if (msgSessionId) {
         app.generatingSessions.delete(msgSessionId);
@@ -2099,6 +2214,36 @@ function handleMessage(msg: Record<string, unknown>): void {
     }
 
     // --- Mid-session injection ---
+    // A message sent mid-turn has just reached the model: it leaves the queue
+    // and enters the transcript HERE, after what the model wrote so far, and
+    // the reply in progress is closed so what follows starts its own bubble
+    // instead of being glued to it (2026-10-22: "…cerramos el punto 2.Sí, la
+    // veo"). Without an id it was a plain injection, already painted.
+    case 'user_message_delivered': {
+      if (!msgSessionId) break;
+      const deliveredId = msg.id as string | undefined;
+      const item = deliveredId ? takeById(app.queuedMessages, msgSessionId, deliveredId) : undefined;
+      const userMessage: ChatMessage | undefined = item && {
+        id: item.id,
+        role: 'user',
+        content: item.content,
+        timestamp: now(),
+        attachments: item.attachments.length ? item.attachments : undefined,
+      };
+      if (msgSessionId === app.activeChatId) {
+        flushStreamNow();
+        settleStreamingMessage(app.messages.at(-1));
+        if (userMessage) app.messages.push(userMessage);
+        _needsAssistantRollover = true;
+        _inThinking = false;
+      } else {
+        const buf = (app.chatMessages[msgSessionId] ??= []);
+        settleStreamingMessage(buf.at(-1));
+        if (userMessage) buf.push(userMessage);
+      }
+      break;
+    }
+
     case 'user_message_injected': {
        // Optionally show a confirmation in the message list
        const last = app.messages.at(-1);

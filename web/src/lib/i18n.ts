@@ -101,7 +101,7 @@ export const I18N = {
     sendHint: 'Enter para enviar · Shift+Enter para nueva línea',
     // Shown instead of sendHint on a touch keyboard, where Shift+Enter does not exist.
     sendHintTouch: 'Enter para nueva línea · pulsa el botón para enviar',
-    sendSteer: 'Enviar sin parar la generación (steer)',
+    sendSteer: 'Mandar ya: corta la llamada en curso para que lo lea ahora (Enter lo deja en cola)',
     stopGenerating: 'Parar la generación',
     sessionSearchFocused: 'Búsqueda de sesiones lista',
     newAgentJob: 'Nuevo trabajo autónomo',
@@ -620,7 +620,7 @@ export const I18N = {
     askAnything: 'Ask anything…',
     sendHint: 'Enter to send · Shift+Enter for a new line',
     sendHintTouch: 'Enter for a new line · tap the button to send',
-    sendSteer: 'Send without stopping the run (steer)',
+    sendSteer: 'Send now: cut the current call so it reads this now (Enter queues it)',
     stopGenerating: 'Stop generating',
     sessionSearchFocused: 'Session search ready',
     newAgentJob: 'New autonomous job',

@@ -1826,9 +1826,45 @@ async fn split_images_for_live_agent(
     (images, rest)
 }
 
-/// The text a live agent receives for a message sent mid-turn, with its
-/// uploads: images the agent can see go ahead on the host channel (the loop
-/// attaches them to this text), the rest are described in the attachment note.
+/// The attachments of a message sent mid-turn, split for the LIVE agent: the
+/// images its model can see natively, and a note describing everything else.
+async fn mid_turn_attachments(
+    state: &Arc<AppState>,
+    session_id: &str,
+    handle: &AgentHandle,
+    attachment_ids: &[String],
+) -> anyhow::Result<(Vec<ImageAttachment>, Option<String>)> {
+    let worktrees_root = PathBuf::from(&state.config.storage.worktrees_dir);
+    let (images, attachment_ids) =
+        split_images_for_live_agent(state, &worktrees_root, session_id, handle, attachment_ids)
+            .await;
+    if attachment_ids.is_empty() {
+        return Ok((images, None));
+    }
+    // Confirm the image tool exists before the note names it. Unknown → not
+    // named: a named tool the model then calls gets refused
+    // ("image_analysis is not a tool available in this turn", 2026-10-21).
+    let image_analysis_available = state
+        .backend
+        .route_handles()
+        .await
+        .map(|r| r.image_analysis_available())
+        .unwrap_or(false);
+    let note = attachment_context_note(
+        &worktrees_root,
+        session_id,
+        crate::runner::project_scope_for_session(&state.config, session_id).as_deref(),
+        &attachment_ids,
+        crate::runner::get_binding(&worktrees_root, session_id).is_some(),
+        image_analysis_available,
+    )
+    .await?;
+    Ok((images, note))
+}
+
+/// The text a live agent receives through the plain injection channel for a
+/// message sent mid-turn. Images it can see go ahead on the host channel (the
+/// loop attaches them to this text); the rest are described in the note.
 async fn mid_turn_text_for_live_agent(
     state: &Arc<AppState>,
     session_id: &str,
@@ -1836,53 +1872,39 @@ async fn mid_turn_text_for_live_agent(
     content: &str,
     attachment_ids: &[String],
 ) -> anyhow::Result<String> {
-    let worktrees_root = PathBuf::from(&state.config.storage.worktrees_dir);
-    let mut injected_content = content.to_string();
-    let (images, attachment_ids) =
-        split_images_for_live_agent(state, &worktrees_root, session_id, handle, attachment_ids)
-            .await;
+    let (images, note) = mid_turn_attachments(state, session_id, handle, attachment_ids).await?;
+    let entry = blazer_core::injection_box::PendingInjection {
+        id: String::new(),
+        text: content.to_string(),
+        note,
+        images: Vec::new(),
+        locked: false,
+    };
+    let mut text = entry.model_text();
     if !images.is_empty() {
-        if injected_content.trim().is_empty() {
-            injected_content = "Look at the attached image(s).".to_string();
+        if text.trim().is_empty() {
+            text = "Look at the attached image(s).".to_string();
         }
         // Sent before the text: the loop attaches them to the next human
         // injection it reads.
         if let Some(host_tx) = handle.host_tx.as_ref() {
-            let _ =
-                host_tx.send(blazer_core::protocol::HostMessage::InjectionImages { images });
+            let _ = host_tx.send(blazer_core::protocol::HostMessage::InjectionImages { images });
         }
     }
-    if !attachment_ids.is_empty() {
-        // Confirm the image tool exists before the note names it. Unknown → not
-        // named: a named tool the model then calls gets refused
-        // ("image_analysis is not a tool available in this turn", 2026-10-21).
-        let image_analysis_available = state
-            .backend
-            .route_handles()
-            .await
-            .map(|r| r.image_analysis_available())
-            .unwrap_or(false);
-        if let Some(note) = attachment_context_note(
-            &worktrees_root,
-            session_id,
-            crate::runner::project_scope_for_session(&state.config, session_id).as_deref(),
-            &attachment_ids,
-            crate::runner::get_binding(&worktrees_root, session_id).is_some(),
-            image_analysis_available,
-        )
-        .await?
-        {
-            injected_content = if injected_content.trim().is_empty() {
-                format!(
-                    "Please inspect the uploaded attachment(s) for this turn.\n\n{}",
-                    note
-                )
-            } else {
-                format!("{}\n\n{}", injected_content, note)
-            };
-        }
+    Ok(text)
+}
+
+/// "Cut the call in progress": an empty steer only interrupts, and the loop
+/// then delivers what is waiting in the injection box at once.
+fn hurry_live_agent(handle: &AgentHandle) -> bool {
+    match handle.host_tx.as_ref() {
+        Some(host_tx) => host_tx
+            .send(blazer_core::protocol::HostMessage::Steer {
+                text: String::new(),
+            })
+            .is_ok(),
+        None => false,
     }
-    Ok(injected_content)
 }
 
 fn prompt_for(
@@ -2273,45 +2295,122 @@ async fn handle_client_message(
             content,
             attachment_ids,
             client_context,
+            steer,
+            client_id,
         } => {
-            if let Some(handle) = state.session_manager.get(&session_id).await {
-                if let (Some(runtime_context), Some(host_tx)) = (
-                    canvas_runtime_context(client_context.as_ref()),
-                    handle.host_tx.as_ref(),
-                ) {
-                    let _ = host_tx.send(blazer_core::protocol::HostMessage::RuntimeContext {
-                        text: runtime_context.to_string(),
-                    });
-                }
-                let injected_content =
-                    mid_turn_text_for_live_agent(state, &session_id, &handle, &content, &attachment_ids)
-                        .await?;
-                if let Err(e) = handle.injection_tx.send(injected_content) {
-                    warn!("Failed to send injection: {}", e);
-                    let _ = tx.send(WsMessage::Text(
-                        serde_json::to_string(&ServerMessage::Error {
-                            message: "Agent session ended or channel closed".into(),
-                            session_id: String::new(),
-                        })?
-                        .into(),
-                    ));
-                } else {
-                    let _ = tx.send(WsMessage::Text(
-                        serde_json::to_string(&ServerMessage::UserMessageInjected {
-                            session_id,
-                            content,
-                        })?
-                        .into(),
-                    ));
-                }
-            } else {
-                let _ = tx.send(WsMessage::Text(
+            let no_agent = |session_id: String| -> anyhow::Result<WsMessage> {
+                Ok(WsMessage::Text(
                     serde_json::to_string(&ServerMessage::Error {
                         message: "No active agent found for this session".into(),
-                        session_id: String::new(),
+                        // Named, so a client holding the message in a queue
+                        // knows the turn is over and can send it as a new one.
+                        session_id,
+                    })?
+                    .into(),
+                ))
+            };
+            let Some(handle) = state.session_manager.get(&session_id).await else {
+                let _ = tx.send(no_agent(session_id.clone())?);
+                return Ok(());
+            };
+            if let (Some(runtime_context), Some(host_tx)) = (
+                canvas_runtime_context(client_context.as_ref()),
+                handle.host_tx.as_ref(),
+            ) {
+                let _ = host_tx.send(blazer_core::protocol::HostMessage::RuntimeContext {
+                    text: runtime_context.to_string(),
+                });
+            }
+            let sent = if let Some(id) = client_id.filter(|id| !id.trim().is_empty()) {
+                // The web's queue: the message waits in the injection box,
+                // where it can still be edited, held or withdrawn, and its
+                // delivery is reported by this id.
+                let (images, note) =
+                    mid_turn_attachments(state, &session_id, &handle, &attachment_ids).await?;
+                handle
+                    .injection_box
+                    .push(blazer_core::injection_box::PendingInjection {
+                        id,
+                        text: content.clone(),
+                        note,
+                        images,
+                        locked: false,
+                    });
+                if steer {
+                    hurry_live_agent(&handle);
+                }
+                Ok(())
+            } else {
+                let injected_content = mid_turn_text_for_live_agent(
+                    state,
+                    &session_id,
+                    &handle,
+                    &content,
+                    &attachment_ids,
+                )
+                .await?;
+                match handle.host_tx.as_ref().filter(|_| steer) {
+                    Some(host_tx) => host_tx
+                        .send(blazer_core::protocol::HostMessage::Steer {
+                            text: injected_content,
+                        })
+                        .map_err(|e| e.to_string()),
+                    None => handle
+                        .injection_tx
+                        .send(injected_content)
+                        .map_err(|e| e.to_string()),
+                }
+            };
+            if let Err(e) = sent {
+                warn!("Failed to send injection: {}", e);
+                let _ = tx.send(no_agent(session_id.clone())?);
+            } else {
+                let _ = tx.send(WsMessage::Text(
+                    serde_json::to_string(&ServerMessage::UserMessageInjected {
+                        session_id,
+                        content,
                     })?
                     .into(),
                 ));
+            }
+        }
+
+        // The web's queue of messages sent mid-turn (see `InjectionBox`). A
+        // message that already left — delivered, or the turn ended — is simply
+        // not found: the client learns that from `user_message_delivered` or
+        // from the turn's end, so these stay quiet.
+        ClientMessage::EditQueuedMessage {
+            session_id,
+            id,
+            content,
+        } => {
+            if let Some(handle) = state.session_manager.get(&session_id).await {
+                handle.injection_box.edit(&id, content);
+            }
+        }
+
+        ClientMessage::LockQueuedMessage {
+            session_id,
+            id,
+            locked,
+        } => {
+            if let Some(handle) = state.session_manager.get(&session_id).await {
+                handle.injection_box.set_locked(&id, locked);
+            }
+        }
+
+        ClientMessage::RemoveQueuedMessage { session_id, id } => {
+            if let Some(handle) = state.session_manager.get(&session_id).await {
+                handle.injection_box.remove(&id);
+            }
+        }
+
+        ClientMessage::SteerQueuedMessage { session_id, id } => {
+            if let Some(handle) = state.session_manager.get(&session_id).await {
+                // Released first: "send now" on a message being edited means
+                // the edit is done.
+                handle.injection_box.set_locked(&id, false);
+                hurry_live_agent(&handle);
             }
         }
 
@@ -3416,6 +3515,9 @@ async fn handle_client_message(
             let host_manifest_str = serde_json::to_string_pretty(&host_capabilities_manifest)?;
 
             let (injection_tx, injection_rx) = mpsc::unbounded_channel::<String>();
+            // Messages the web queues mid-turn; shared by this turn's agent and
+            // its handle, through which the web edits, holds or withdraws them.
+            let injection_box = Arc::new(blazer_core::injection_box::InjectionBox::default());
             let (host_tx, host_rx) =
                 mpsc::unbounded_channel::<blazer_core::protocol::HostMessage>();
             let workspace_dir = if restrict_web_chat {
@@ -3459,6 +3561,7 @@ async fn handle_client_message(
                     ),
                 )
                 .injection_receiver(injection_rx)
+                .injection_box(Arc::clone(&injection_box))
                 .injection_sender(injection_tx.clone())
                 .host_message_receiver(host_rx)
                 .permission_mode(permission_mode_for_client_mode(&resolved_mode))
@@ -3610,6 +3713,7 @@ async fn handle_client_message(
                 .session_manager
                 .insert(AgentHandle {
                     injection_tx: injection_tx.clone(),
+                    injection_box: Arc::clone(&injection_box),
                     cancel: agent_cancel.clone(),
                     session_id: session_id.clone(),
                     host_tx: Some(host_tx),
@@ -4033,6 +4137,9 @@ async fn handle_client_message(
                             text,
                             session_id: sid,
                         }),
+                        AgentMessage::UserMessageDelivered { id } => {
+                            Some(ServerMessage::UserMessageDelivered { session_id: sid, id })
+                        }
                         AgentMessage::PermissionModeChanged { mode, previous } => {
                             Some(ServerMessage::PermissionModeChanged {
                                 mode,

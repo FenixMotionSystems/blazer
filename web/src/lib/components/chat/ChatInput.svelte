@@ -29,7 +29,7 @@
     showStop?: boolean;
     showAttachments?: boolean;
     slashCommands?: boolean;
-    onsend?: (text: string, attachments: Attachment[]) => void;
+    onsend?: (text: string, attachments: Attachment[], opts?: { steer?: boolean }) => void;
     onstop?: () => void;
   } = $props();
 
@@ -386,7 +386,8 @@
     });
   }
 
-  async function send() {
+  /** `steer`: the composer's "send now" while the agent works. Enter queues. */
+  async function send(steer = false) {
     if (!text.trim() && !pending.length) return;
     // Don't send a chip the server hasn't registered yet — it would arrive with
     // no id and the agent would never see the document.
@@ -431,9 +432,9 @@
     pending = [];
     if (taEl) taEl.style.height = 'auto';
     if (onsend) {
-      onsend(body, attachments);
+      onsend(body, attachments, { steer });
     } else {
-      sendChatMessage(body, attachments);
+      sendChatMessage(body, attachments, { steer });
     }
   }
 
@@ -653,7 +654,7 @@
               class="send-btn steer"
               aria-label={copy.sendSteer}
               title={copy.sendSteer}
-              onclick={send}
+              onclick={() => send(true)}
               disabled={uploadInFlight}
             >
               <svg viewBox="0 0 16 16" fill="white">
@@ -665,7 +666,7 @@
           <button
             class="send-btn"
             aria-label="Send"
-            onclick={send}
+            onclick={() => send()}
             title={uploadInFlight ? 'Esperando a que termine de subirse el archivo…' : undefined}
             disabled={(!text.trim() && !pending.length) || uploadInFlight}
           >
