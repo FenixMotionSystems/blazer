@@ -1354,6 +1354,22 @@ impl Agent {
         self.permission_mode = mode;
     }
 
+    /// `HostMessage::SetPermissionMode`: the person's `/mode`, applied to the
+    /// next call. Swarm belongs to the coordinator alone — the host can neither
+    /// take it away nor hand it out this way.
+    pub(crate) fn apply_host_permission_mode(&mut self, mode: PermissionMode) {
+        if self.permission_mode == PermissionMode::Swarm || mode == PermissionMode::Swarm {
+            return;
+        }
+        tracing::info!(
+            target: "blazer::agent",
+            from = self.permission_mode.as_str(),
+            to = mode.as_str(),
+            "permission mode changed by the host"
+        );
+        self.permission_mode = mode;
+    }
+
     pub fn state(&self) -> &AgentState {
         &self.state
     }
@@ -1527,6 +1543,9 @@ impl Agent {
                                 text
                             ));
                         }
+                        Some(HostMessage::SetPermissionMode { mode }) => {
+                            self.apply_host_permission_mode(mode);
+                        }
                         Some(HostMessage::Steer { text }) => {
                             self.steer_pending = Some(text);
                             self.cancel.cancel();
@@ -1587,6 +1606,9 @@ impl Agent {
                 msg = host_rx.recv() => {
                     match msg {
                         Some(HostMessage::UserInputResponse(response)) => break Ok(response),
+                        Some(HostMessage::SetPermissionMode { mode }) => {
+                            self.apply_host_permission_mode(mode);
+                        }
                         Some(HostMessage::Cancel) => {
                             self.cancel.cancel();
                             break Err(anyhow::anyhow!(
@@ -2149,6 +2171,9 @@ impl Agent {
                         text
                     ));
                 }
+                HostMessage::SetPermissionMode { mode } => {
+                    self.apply_host_permission_mode(mode);
+                }
                 HostMessage::Steer { text } => {
                     self.steer_pending = Some(text);
                 }
@@ -2187,6 +2212,9 @@ impl Agent {
                         "[Runtime context while agent was running]: {}",
                         text
                     ));
+                }
+                HostMessage::SetPermissionMode { mode } => {
+                    self.apply_host_permission_mode(mode);
                 }
                 HostMessage::Steer { text } => {
                     self.steer_pending = Some(text);
@@ -2508,6 +2536,9 @@ impl Agent {
                                 "[Runtime context while agent was idle]: {}",
                                 text
                             ));
+                        }
+                        Some(HostMessage::SetPermissionMode { mode }) => {
+                            self.apply_host_permission_mode(mode);
                         }
                         Some(_) => {}
                     }
@@ -7381,6 +7412,42 @@ mod host_reminder_tests {
             "human reminders must not be reduced to text-only runtime context"
         );
         assert_eq!(agent.steer_pending.as_deref(), Some("cambia de plan"));
+    }
+
+    // 2026-10-26: `/mode yolo` typed while a turn ran only relabelled the TUI.
+    // The agent kept the mode it was built with, so bash and todo_create still
+    // stopped for approval under a "yolo" status bar. The new mode has to
+    // reach the running agent and decide its very next call.
+    #[tokio::test]
+    async fn permission_mode_change_reaches_a_running_agent() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let (host_tx, host_rx) = mpsc::unbounded_channel();
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let mut agent = AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("mode-change-test".into())
+            .permission_mode(PermissionMode::Ask)
+            .host_message_receiver(host_rx)
+            .build(event_tx)
+            .expect("agent builds");
+        assert!(agent.tool_requires_approval(&ToolType::WriteFile));
+
+        host_tx
+            .send(HostMessage::SetPermissionMode {
+                mode: PermissionMode::Yolo,
+            })
+            .unwrap();
+        agent.drain_host_reminders();
+
+        assert_eq!(agent.permission_mode, PermissionMode::Yolo);
+        assert!(!agent.tool_requires_approval(&ToolType::WriteFile));
+        assert!(
+            agent.tool_requires_approval(&ToolType::GenerateImage),
+            "money still asks in yolo"
+        );
     }
 
     #[tokio::test]

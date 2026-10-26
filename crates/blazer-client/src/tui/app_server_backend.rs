@@ -389,6 +389,24 @@ impl App {
         .map(|_| ())
     }
 
+    /// Tool-calling mode for a server-mode turn on `model`: what the server
+    /// resolved for its active model, and text for anything it did not
+    /// describe (another model, or a server too old to say).
+    pub(super) fn server_tool_mode(
+        state: Option<&ServerBackendStateView>,
+        model: &str,
+    ) -> blazer_common::llm::ToolMode {
+        use blazer_common::llm::ToolMode;
+        let Some(state) = state else {
+            return ToolMode::Text;
+        };
+        let same_model = state.active_model.as_deref().map(str::trim) == Some(model.trim());
+        match state.active_tool_mode.as_deref() {
+            Some("native") if same_model => ToolMode::Native,
+            _ => ToolMode::Text,
+        }
+    }
+
     pub(super) fn current_server_provider_kind(state: &ServerBackendStateView) -> String {
         state
             .providers
@@ -969,5 +987,49 @@ impl App {
                 out
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod server_tool_mode_tests {
+    use super::*;
+    use blazer_common::llm::ToolMode;
+
+    fn state(tool_mode: Option<&str>) -> ServerBackendStateView {
+        serde_json::from_value(serde_json::json!({
+            "activeProviderId": "xiaomi-token-plan-ams",
+            "activeProviderLabel": "Xiaomi",
+            "activeModel": "mimo-v2.6-pro",
+            "activeToolMode": tool_mode,
+            "providers": [],
+        }))
+        .expect("state parses")
+    }
+
+    // 2026-10-26: server-mode TUI agents always ran the text protocol, and
+    // MiMo wrote half of its calls in a shape nobody could read.
+    #[test]
+    fn the_server_mode_agent_follows_the_servers_tool_mode() {
+        let native = state(Some("native"));
+        assert_eq!(
+            App::server_tool_mode(Some(&native), "mimo-v2.6-pro"),
+            ToolMode::Native
+        );
+        // The relay may serve another model than the active one: only the
+        // active model's mode is known.
+        assert_eq!(
+            App::server_tool_mode(Some(&native), "glm-5.2"),
+            ToolMode::Text
+        );
+        assert_eq!(
+            App::server_tool_mode(Some(&state(Some("text"))), "mimo-v2.6-pro"),
+            ToolMode::Text
+        );
+        // An older server says nothing: text, as before.
+        assert_eq!(
+            App::server_tool_mode(Some(&state(None)), "mimo-v2.6-pro"),
+            ToolMode::Text
+        );
+        assert_eq!(App::server_tool_mode(None, "mimo-v2.6-pro"), ToolMode::Text);
     }
 }

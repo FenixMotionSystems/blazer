@@ -349,6 +349,11 @@ pub struct BackendStateView {
     pub active_provider_label: String,
     pub active_provider_kind: String,
     pub active_model: Option<String>,
+    /// "native" or "text": how the active model calls tools. A TUI in server
+    /// mode runs its agent locally through the relay and has no catalogue of
+    /// its own, so without this it fell back to text and MiMo wrote its calls
+    /// by hand (2026-10-26: half of them malformed).
+    pub active_tool_mode: &'static str,
     pub allow_outbound_api: bool,
     pub configured_fim_provider_id: Option<String>,
     pub configured_vision_provider_id: Option<String>,
@@ -1113,6 +1118,9 @@ impl BackendManager {
             active_provider_label: routes.agent.config.display_name(&active_id),
             active_provider_kind: routes.agent.config.provider.clone(),
             active_model: routes.agent.config.model_name.clone(),
+            active_tool_mode: crate::config::tool_mode_str(
+                routes.agent.config.tool_mode_for_active_model(),
+            ),
             allow_outbound_api: self.allow_outbound_api,
             configured_fim_provider_id: routes.configured_fim_provider_id.clone(),
             configured_vision_provider_id: routes.configured_vision_provider_id.clone(),

@@ -21,6 +21,23 @@ impl App {
         }
     }
 
+    /// The one way to change a session's mode. The agent of a running turn was
+    /// built with the old mode and decides approvals itself, so it is told too:
+    /// relabelling only the TUI left a "yolo" session asking for every bash
+    /// call until the next message (2026-10-26).
+    pub(super) fn set_active_session_mode(&mut self, new_mode: &str) {
+        let is_coordinator = self.active_session_id.is_some()
+            && self.swarm_coordinator_id == self.active_session_id;
+        if let Some(s) = self.active_session_mut() {
+            s.mode = new_mode.to_string();
+            if let Some(tx) = s.agent_host_tx.as_ref().filter(|_| !is_coordinator) {
+                let _ = tx.send(blazer_core::protocol::HostMessage::SetPermissionMode {
+                    mode: super::session_mode::permission_mode_for(new_mode),
+                });
+            }
+        }
+    }
+
     pub(super) fn is_chat_mode(&self) -> bool {
         self.active_session()
             .map_or(false, |s| matches!(s.mode.as_str(), "chat" | "question"))

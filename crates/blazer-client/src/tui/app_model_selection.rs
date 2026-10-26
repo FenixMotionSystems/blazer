@@ -613,9 +613,7 @@ impl App {
 
     pub(super) fn apply_mode_selection(&mut self, idx: usize) {
         if let Some(&new_mode) = super::session_mode::PICKER_MODES.get(idx) {
-            if let Some(s) = self.active_session_mut() {
-                s.mode = new_mode.to_string();
-            }
+            self.set_active_session_mode(new_mode);
             let msg = tr!(self, "mode-changed-to", mode = self.display_mode_name()).into_owned();
             self.push_system_message(msg);
         }

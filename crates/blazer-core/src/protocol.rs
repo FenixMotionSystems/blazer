@@ -87,6 +87,13 @@ pub enum HostMessage {
     /// turn. The reason records who asked and why.
     Pause { reason: crate::AgentStopReason },
 
+    /// The person changed the session's permission mode (`/mode`) while this
+    /// agent was alive. The agent is built with the mode of the moment, so
+    /// without this a mid-turn switch to yolo kept asking as before.
+    SetPermissionMode {
+        mode: crate::agent_profile::PermissionMode,
+    },
+
     /// Manual `/compact` trigger. Sent to a dedicated compaction-only agent
     /// run (see `Agent::run_manual_compaction`), which performs the same
     /// core `force_compaction` used by automatic mid-turn compaction — with

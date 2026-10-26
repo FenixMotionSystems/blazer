@@ -42,9 +42,7 @@ impl App {
                     .map(|m| (*m, super::session_mode::canonical_mode(m)))
                 {
                     Some((_, Some(new_mode))) => {
-                        if let Some(s) = self.active_session_mut() {
-                            s.mode = new_mode.to_string();
-                        }
+                        self.set_active_session_mode(new_mode);
                         let desc = match new_mode {
                             "chat" => crate::tr!(self, "cmd-mode-desc-chat").to_string(),
                             "ask" => crate::tr!(self, "cmd-mode-desc-ask").to_string(),

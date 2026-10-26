@@ -523,6 +523,10 @@ impl Agent {
                                         ));
                                         continue;
                                     }
+                                    Some(HostMessage::SetPermissionMode { mode }) => {
+                                        self.apply_host_permission_mode(mode);
+                                        continue;
+                                    }
                                     Some(HostMessage::Steer { text }) => {
                                         // Cut only the CURRENT call: the turn
                                         // survives and re-enters the loop, where

@@ -351,6 +351,10 @@ pub struct ServerBackendStateView {
     #[serde(default)]
     pub active_provider_kind: String,
     pub active_model: Option<String>,
+    /// "native" / "text" for `active_model`; absent on servers older than
+    /// 2026-10-26, which keeps the text protocol.
+    #[serde(default)]
+    pub active_tool_mode: Option<String>,
     #[serde(default)]
     pub configured_fim_provider_id: Option<String>,
     #[serde(default)]

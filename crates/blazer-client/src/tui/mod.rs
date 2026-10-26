@@ -1491,11 +1491,11 @@ impl App {
         let native_vision_supported = config.vision_supported;
         let provider = create_provider(config);
         // Direct mode: resolve the tool-calling mode for (provider, model) from
-        // the direct-provider catalog (k3 → native). In server mode the server
-        // resolves the mode for its active provider — the text protocol is the
-        // safe default here.
+        // the direct-provider catalog (k3 → native). Server mode asks the
+        // server, which resolved it for its active model; the relay carries
+        // native tools both ways.
         let tool_mode = if connection_mode == "server" {
-            blazer_common::llm::ToolMode::Text
+            Self::server_tool_mode(self.server_backend_state.as_ref(), &llm.model)
         } else {
             self.resolved_tool_mode_snapshot(&llm.model)
         };

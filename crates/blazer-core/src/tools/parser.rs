@@ -656,7 +656,14 @@ fn parse_xml_tool_call(raw: &str) -> Option<(String, serde_json::Value)> {
     const INVOKE: &str = "<invoke";
     const INVOKE_END: &str = "</invoke>";
     let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix(FN) {
+    // MiMo sometimes glues a JSON opener onto its XML shape and drops the `<`:
+    // `{"function=bash>…`. What precedes `function=` there is only noise.
+    let xml_fn = trimmed.strip_prefix(FN).or_else(|| {
+        trimmed
+            .trim_start_matches(['{', '"', '<', ' '])
+            .strip_prefix(&FN[1..])
+    });
+    if let Some(rest) = xml_fn {
         let name_end = rest.find(GT_CH)?;
         let name = rest[..name_end].trim().to_string();
         let body_start = name_end + 1;
@@ -1732,6 +1739,23 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "bash");
         assert_eq!(calls[0].arguments["command"], "git status");
+    }
+
+    // 2026-10-26, MiMo V2.6 Pro in text mode: one of two parallel calls came
+    // as `{"function=bash>…` — a JSON opener glued onto its native XML shape,
+    // without the `<`. It failed as malformed while its twin ran, so every
+    // turn showed one call that worked and one red "(malformed tool_call)".
+    #[test]
+    fn xml_call_behind_a_stray_json_opener_is_parsed() {
+        let xml = r#"{"function=bash><parameter=command>cd /tmp && for d in a b; do echo "== $d"; done</parameter><parameter=description>Look around</parameter></function>"#;
+        let calls = parse_tool_calls(&json_block(xml), &[ToolType::Bash]);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "bash");
+        assert_eq!(
+            calls[0].arguments["command"],
+            r#"cd /tmp && for d in a b; do echo "== $d"; done"#
+        );
+        assert_eq!(calls[0].arguments["description"], "Look around");
     }
 
     #[test]
