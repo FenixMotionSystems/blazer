@@ -898,6 +898,7 @@ impl AgentBuilder {
             });
         }
 
+        let mut skills_note = None;
         let system_prompt = if config.skills_enabled {
             if let Some(skills_prompt) = crate::tools::skills::build_skills_prompt_with_options(
                 host_capabilities_manifest.as_deref(),
@@ -913,6 +914,11 @@ impl AgentBuilder {
                     swarm_tools: permission_mode == PermissionMode::Swarm,
                 },
             ) {
+                let (skills_prompt, note) = session_skills_listing(
+                    &crate::session::session_state_dir(&base_dir, &sid).join("skills_prompt.md"),
+                    &skills_prompt,
+                );
+                skills_note = note;
                 format!("{}\n\n{}", system_prompt, skills_prompt)
             } else {
                 system_prompt
@@ -990,6 +996,9 @@ impl AgentBuilder {
         // behind it.
         if let Some(plans_note) = plans_note {
             history.push(ChatMessage::text("user", plans_note));
+        }
+        if let Some(skills_note) = skills_note {
+            history.push(ChatMessage::text("user", skills_note));
         }
         let current_tokens = estimate_context_window_tokens(
             &persisted_entries,
@@ -1174,6 +1183,42 @@ impl Default for AgentBuilder {
 /// A session still running on a later day is told the real date at the tail of
 /// the turn, where it costs a few tokens instead of the whole cache. A new
 /// session, or one whose start cannot be read, simply states today.
+/// The skills listing a session keeps for its whole life, like its date.
+///
+/// The listing sits in the system prompt, the head of the provider's cache
+/// prefix. Skill reflection saves skills after ordinary turns, so the listing
+/// changed under a running session and the next call re-read everything
+/// behind it: 375,964 tokens at 0% cached, $0.17, for a `/compact` on
+/// 2026-10-26 (and a model at $4/M would have made it ~$1.50). The first
+/// build of a session stores the listing; later builds reuse it and say
+/// what changed in a note at the tail, which costs only its own tokens.
+pub(crate) fn session_skills_listing(stored: &std::path::Path, current: &str) -> (String, Option<String>) {
+    let frozen = match std::fs::read_to_string(stored) {
+        Ok(text) => text,
+        Err(_) => {
+            if let Some(parent) = stored.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let _ = std::fs::write(stored, current);
+            return (current.to_string(), None);
+        }
+    };
+    if frozen == current {
+        return (frozen, None);
+    }
+    let added: Vec<&str> = current
+        .lines()
+        .filter(|line| line.trim_start().starts_with("- ") && !frozen.lines().any(|f| f == *line))
+        .collect();
+    let note = (!added.is_empty()).then(|| {
+        format!(
+            "Skills saved or updated since this conversation began (read one with skill_read before relying on it):\n{}",
+            added.join("\n")
+        )
+    });
+    (frozen, note)
+}
+
 pub(crate) fn session_prompt_date(
     entries: &[SessionEntry],
     today: chrono::NaiveDate,
@@ -1200,6 +1245,21 @@ pub(crate) fn session_prompt_date(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_session_keeps_the_skills_listing_it_started_with() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let stored = dir.path().join("state").join("skills_prompt.md");
+        let first = "## Skills\n- design — layouts\n";
+        assert_eq!(session_skills_listing(&stored, first), (first.to_string(), None));
+
+        let later = "## Skills\n- design — layouts\n- rollout — new language\n";
+        let (listing, note) = session_skills_listing(&stored, later);
+        assert_eq!(listing, first, "the prompt head does not move");
+        let note = note.expect("the new skill is announced at the tail");
+        assert!(note.contains("- rollout — new language"));
+        assert!(!note.contains("design"));
+    }
 
     fn start_entry(ts: &str) -> SessionEntry {
         SessionEntry::SessionStart {
