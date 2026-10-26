@@ -3118,6 +3118,52 @@ pub(crate) mod native_loop_tests {
         assert!(ended, "and the turn said it was over");
     }
 
+    /// 2026-10-26: a prose compaction kept the summary AND the latest turns
+    /// live, but stored only the summary. The TUI rebuilds the agent from disk
+    /// for every message, so the next turn began with a third-person summary
+    /// and none of the model's own last words — it talked about "the Fenix
+    /// Deck session" as if it were someone else's.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_turns_kept_by_a_compaction_survive_a_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let answer = |text: &str| vec![StreamEvent::Token { content: text.into() }, done()];
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            answer("a1"),
+            answer("a2"),
+            answer("a3"),
+            answer("informe final del deck"),
+            answer("<BRIEF>deck</BRIEF><EVENTS>four turns</EVENTS><CURRENT_STATE>idle</CURRENT_STATE>"),
+        ]));
+        let build = |provider: Arc<ScriptedProvider>| {
+            let (event_tx, mut event_rx) = mpsc::channel(256);
+            tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+            AgentBuilder::new()
+                .main_provider(provider)
+                .session_store_dir(dir.path().to_path_buf())
+                .session_id("compaction-reload".into())
+                .permission_mode(PermissionMode::BypassPermissions)
+                .build(event_tx)
+                .expect("agent builds")
+        };
+        let mut agent = build(provider.clone());
+        for turn in ["one", "two", "three", "four"] {
+            agent.run_with_images(turn.into(), vec![]).await.unwrap();
+        }
+        assert!(agent
+            .force_compaction(CompactionReason::Manual, crate::session::CompactionTrigger::Manual)
+            .await
+            .unwrap());
+        let live = agent.history.clone();
+        drop(agent);
+
+        let reloaded = build(Arc::new(ScriptedProvider::new(vec![])));
+        assert!(
+            reloaded.history.iter().any(|m| m.content.contains("informe final del deck")),
+            "the last reply is still there after a reload"
+        );
+        assert_eq!(reloaded.history.len(), live.len(), "reload sees what the live agent saw");
+    }
+
     /// Compaction used to send its own system prompt and the history pasted
     /// into one text: nothing in common with the conversation's cached prefix,
     /// 492k tokens at 0% cache ($0.22) on 2026-10-07. It now asks on that same

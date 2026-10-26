@@ -3287,7 +3287,11 @@ impl Agent {
             rung: Some(crate::context_metrics::CompactionLevel::Auto),
             trigger: Some(trigger),
             report: Some(report.clone()),
-            replay_history: None,
+            // Summary AND the turns kept live. Storing only the summary
+            // dropped those turns at the next message (the TUI rebuilds the
+            // agent from disk every time): the model woke up to a
+            // third-person report and none of its own last words.
+            replay_history: Some(self.history.clone()),
         })?;
 
         let session_id = self.session.session_id().to_string();
