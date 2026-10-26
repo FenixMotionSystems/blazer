@@ -80,7 +80,7 @@ use crate::protocol::{AgentMessage, HostMessage, ToolResult};
 use types::ToolApprovalDecision;
 
 use crate::session::{
-    now_ts, session_plans_dir, session_todos_path, workspace_plans_dir,
+    now_ts, session_plans_dir, session_todos_path, workspace_plans_dir, workspace_todos_path,
     SessionEntry, SessionStore,
 };
 use crate::swarm_event::{AgentEventEnvelope, AgentSessionId};

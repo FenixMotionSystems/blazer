@@ -559,22 +559,29 @@ impl AgentBuilder {
         //
         // An explicit scope (set by a server) wins over the workspace root, so
         // neither plans nor todos leak between the chats sharing that root.
-        let plans_dir = match (&plans_scope, workspace_root) {
-            (PlansScope::Dir(_), _) | (PlansScope::Workspace, Some(_))
-                if research_plans_are_private =>
-            {
-                super::session_plans_dir(&base_dir, &sid)
-            }
-            (PlansScope::Dir(dir), _) => dir.join("plans"),
-            (PlansScope::Workspace, Some(ref ws_root)) => super::workspace_plans_dir(ws_root),
-            (PlansScope::Session, _) | (PlansScope::Workspace, None) => {
-                super::session_plans_dir(&base_dir, &sid)
-            }
+        let (todo_path, plans_dir) = match (&plans_scope, workspace_root) {
+            (PlansScope::Session, _) => (
+                super::session_todos_path(&base_dir, &sid),
+                super::session_plans_dir(&base_dir, &sid),
+            ),
+            (PlansScope::Dir(dir), _) if research_plans_are_private => (
+                dir.join("todos.json"),
+                super::session_plans_dir(&base_dir, &sid),
+            ),
+            (PlansScope::Dir(dir), _) => (dir.join("todos.json"), dir.join("plans")),
+            (PlansScope::Workspace, Some(ref ws_root)) if !research_plans_are_private => (
+                super::workspace_todos_path(ws_root),
+                super::workspace_plans_dir(ws_root),
+            ),
+            (PlansScope::Workspace, Some(ref ws_root)) => (
+                super::workspace_todos_path(ws_root),
+                super::session_plans_dir(&base_dir, &sid),
+            ),
+            (PlansScope::Workspace, None) => (
+                super::session_todos_path(&base_dir, &sid),
+                super::session_plans_dir(&base_dir, &sid),
+            ),
         };
-        // Plans are the project's; a todo list is this run's. Shared per
-        // workspace, every session in ~/proyectos appended to one list months
-        // long (2026-10-26: a fresh task opened on "20/48").
-        let todo_path = super::session_todos_path(&base_dir, &sid);
         std::fs::create_dir_all(&plans_dir)?;
         let mut session =
             SessionStore::new_in_dir_with_project(&base_dir, &sid, workspace_dir.as_deref())?;
@@ -1752,7 +1759,7 @@ mod tests {
         // The shared workspace root is untouched: nothing landed there.
         assert!(!shared.path().join("plans").exists());
         assert!(!shared.path().join("todos.json").exists());
-        assert!(other.todo_path.starts_with(store.path()));
+        assert!(other.todo_path.starts_with(projects.path()));
         assert!(!sibling.todo_path.starts_with(shared.path()));
     }
 
@@ -1812,33 +1819,6 @@ mod tests {
         assert!(!agent.plans_dir.starts_with(project.path()));
     }
 
-    /// 2026-10-26: one todos.json per workspace meant every session in
-    /// ~/proyectos appended to a list months old — a new task opened on "20/48"
-    /// and the agent had to work out which items were its own. A todo list is
-    /// the plan of one run; plans stay shared.
-    #[test]
-    fn two_sessions_in_one_workspace_keep_separate_todo_lists() {
-        let store = tempfile::TempDir::new().unwrap();
-        let workspace = tempfile::TempDir::new().unwrap();
-        let build = |sid: &str| {
-            let (event_tx, _event_rx) = mpsc::channel(8);
-            AgentBuilder::new()
-                .main_provider(Arc::new(FakeLlmProvider {
-                    response: "ok".into(),
-                }))
-                .session_store_dir(store.path().to_path_buf())
-                .session_id(sid.into())
-                .workspace_root(workspace.path().to_path_buf())
-                .build(event_tx)
-                .expect("agent builds")
-        };
-        let first = build("deck");
-        let second = build("blazer");
-        assert_ne!(first.todo_path, second.todo_path);
-        assert!(first.todo_path.starts_with(store.path()));
-        assert_eq!(first.plans_dir, second.plans_dir, "plans stay shared");
-    }
-
     /// Without the option nothing changes: the local workspace keeps its plans.
     #[test]
     fn the_default_scope_is_still_the_local_workspace() {
@@ -1855,7 +1835,7 @@ mod tests {
             .build(event_tx)
             .expect("agent builds");
         assert!(agent.plans_dir.starts_with(workspace.path()));
-        assert!(agent.todo_path.starts_with(store.path()));
+        assert!(agent.todo_path.starts_with(workspace.path()));
     }
 
     /// A research run must write its own plan, so it is never shown the plans
