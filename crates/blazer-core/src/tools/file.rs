@@ -185,7 +185,7 @@ pub async fn edit_file(args: &Value) -> anyhow::Result<String> {
         .and_then(|v| v.as_str())
         .ok_or_else(|| {
             anyhow::anyhow!(
-                "Missing 'path' argument. Usage: edit_file(path, old_string, new_string, [replace_all]) or edit_file(path, edits=[{{start_line, end_line, new_content}}, ...])"
+                "Missing 'path' argument. Usage: edit_file(path, old_string, new_string, [replace_all])"
             )
         })?;
 
@@ -277,6 +277,38 @@ pub async fn edit_file(args: &Value) -> anyhow::Result<String> {
     Ok(edit_summary_with_diff(path, &content, &updated))
 }
 
+/// Byte spans of `content` whose lines equal `find`'s lines once each is
+/// trimmed. Spans cover whole lines, without the final newline.
+fn line_trimmed_spans(content: &str, find: &str) -> Vec<(usize, usize)> {
+    let mut wanted: Vec<&str> = find.split('\n').map(str::trim).collect();
+    if wanted.last() == Some(&"") {
+        wanted.pop();
+    }
+    if wanted.is_empty() || wanted.iter().all(|line| line.is_empty()) {
+        return Vec::new();
+    }
+    let mut starts = Vec::new();
+    let mut offset = 0;
+    for line in content.split('\n') {
+        starts.push((offset, line));
+        offset += line.len() + 1;
+    }
+    let mut spans = Vec::new();
+    let mut i = 0;
+    while i + wanted.len() <= starts.len() {
+        let window = &starts[i..i + wanted.len()];
+        if window.iter().zip(&wanted).all(|((_, line), w)| line.trim() == *w) {
+            let (start, _) = window[0];
+            let (last_start, last_line) = window[window.len() - 1];
+            spans.push((start, last_start + last_line.len()));
+            i += wanted.len();
+        } else {
+            i += 1;
+        }
+    }
+    spans
+}
+
 /// One exact replacement: `old_string` must match once, or `replace_all`.
 fn replace_string(
     content: &str,
@@ -293,7 +325,37 @@ fn replace_string(
 
     let occurrences = content.matches(old_string).count();
     if occurrences == 0 {
-        anyhow::bail!("Exact target string not found in file");
+        // Same text, other indentation or trailing spaces (opencode's
+        // LineTrimmedReplacer): replace the file's own span, once.
+        // The first line keeps the indentation it has in the file; the
+        // model's own leading spaces on it are dropped instead.
+        let spans: Vec<(usize, usize)> = line_trimmed_spans(content, old_string)
+            .into_iter()
+            .map(|(start, end)| {
+                let indent = content[start..end].len() - content[start..end].trim_start().len();
+                (start + indent, end)
+            })
+            .collect();
+        let new_string = new_string.trim_start_matches([' ', '\t']);
+        return match spans.as_slice() {
+            [] => anyhow::bail!("Exact target string not found in file"),
+            [(start, end)] => Ok(format!("{}{}{}", &content[..*start], new_string, &content[*end..])),
+            _ if replace_all => {
+                let mut out = String::with_capacity(content.len());
+                let mut last = 0;
+                for (start, end) in &spans {
+                    out.push_str(&content[last..*start]);
+                    out.push_str(new_string);
+                    last = *end;
+                }
+                out.push_str(&content[last..]);
+                Ok(out)
+            }
+            _ => anyhow::bail!(
+                "Target string not found exactly, and matches {} places once spaces at the ends of lines are ignored. Extend old_string with surrounding lines so it is unique, or set replace_all=true.",
+                spans.len()
+            ),
+        };
     }
     if occurrences > 1 && !replace_all {
         anyhow::bail!(
@@ -499,6 +561,23 @@ mod tests {
             std::fs::read_to_string(&path).unwrap().contains("38px"),
             "nothing written when one edit fails"
         );
+    }
+
+    // Like opencode's replacers (from Cline / Gemini CLI): a model that copies
+    // the target with other indentation or trailing spaces still edits the one
+    // place it meant, and an ambiguous loose match is refused, not guessed.
+    #[test]
+    fn a_target_copied_with_other_indentation_still_matches_once() {
+        let content = "fn a() {\n        let x = 1;   \n        let y = 2;\n}\n";
+        let out = replace_string(content, "let x = 1;\n  let y = 2;", "let x = 3;\n        let y = 4;", false)
+            .unwrap();
+        assert_eq!(out, "fn a() {\n        let x = 3;\n        let y = 4;\n}\n");
+
+        let twice = "  a\n  b\n    a\n    b\n";
+        let err = replace_string(twice, "a\nb", "c", false).unwrap_err().to_string();
+        assert!(err.contains("2"), "{err}");
+
+        assert!(replace_string("x\n", "y", "z", false).is_err());
     }
 
     #[tokio::test]

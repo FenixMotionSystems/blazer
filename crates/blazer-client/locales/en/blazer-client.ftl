@@ -1362,3 +1362,4 @@ todo-cmd-released = { $id } is free: it stays in the project for whichever sessi
 todo-cmd-deleted = { $id } deleted.
 todo-cmd-no-own = This session holds no list. `/todo` shows the project's.
 todo-cmd-usage = Usage: `/todo`, `/todo release [Lx]`, `/todo delete Lx`.
+queue-already-empty = The queue was already empty.

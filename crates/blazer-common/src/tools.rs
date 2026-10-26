@@ -653,7 +653,7 @@ impl ToolType {
             Self::ReadFile => "Read file contents with optional offset/limit for large files",
             Self::WriteFile => "Create or overwrite a file with full content",
             Self::EditFile => {
-                "Edit a file precisely using exact string replacement (old_string must match exactly one place — add surrounding context to disambiguate, or replace_all) or explicit line ranges"
+                "Edit a file by replacing old_string with new_string (old_string must match exactly one place — add surrounding context to disambiguate, or replace_all)"
             }
             Self::ListDir => "List directory contents with name, size, modified date, and type",
             Self::MoveFile => "Move or rename a file or directory (src → dst)",
@@ -1200,63 +1200,27 @@ impl ToolType {
             }),
 
             Self::EditFile => serde_json::json!({
-                "oneOf": [
-                    {
-                        "type": "object",
-                        "properties": {
-                            "path": {
-                                "type": "string",
-                                "description": "Path to the file to edit"
-                            },
-                            "old_string": {
-                                "type": "string",
-                                "description": "Exact string to find and replace. Copy it verbatim from a prior read_file result. Must match EXACTLY ONE place in the file: if the bare text repeats, include enough surrounding lines (context above and/or below) so old_string is unique — otherwise the edit is refused. Use replace_all to change every occurrence instead."
-                            },
-                            "new_string": {
-                                "type": "string",
-                                "description": "Replacement string. Must be different from old_string."
-                            },
-                            "replace_all": {
-                                "type": "boolean",
-                                "description": "Replace all occurrences (default false, only first match).",
-                                "default": false
-                            }
-                        },
-                        "required": ["path", "old_string", "new_string"]
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "Path to the file to edit"
                     },
-                    {
-                        "type": "object",
-                        "properties": {
-                            "path": {
-                                "type": "string",
-                                "description": "Path to the file to edit"
-                            },
-                            "edits": {
-                                "type": "array",
-                                "description": "Precise line-range edits. Line numbers are 1-indexed and inclusive. A list of {old_string, new_string, replace_all?} also works: applied in order, written only if all apply.",
-                                "items": {
-                                    "type": "object",
-                                    "properties": {
-                                        "start_line": {
-                                            "type": "integer",
-                                            "description": "First line to replace (1-indexed)."
-                                        },
-                                        "end_line": {
-                                            "type": "integer",
-                                            "description": "Last line to replace (1-indexed, inclusive)."
-                                        },
-                                        "new_content": {
-                                            "type": "string",
-                                            "description": "Replacement content for that range."
-                                        }
-                                    },
-                                    "required": ["start_line", "end_line", "new_content"]
-                                }
-                            }
-                        },
-                        "required": ["path", "edits"]
+                    "old_string": {
+                        "type": "string",
+                        "description": "Exact string to find and replace. Copy it verbatim from a prior read_file result. Must match EXACTLY ONE place in the file: if the bare text repeats, include enough surrounding lines (context above and/or below) so old_string is unique — otherwise the edit is refused. Use replace_all to change every occurrence instead."
+                    },
+                    "new_string": {
+                        "type": "string",
+                        "description": "Replacement string. Must be different from old_string."
+                    },
+                    "replace_all": {
+                        "type": "boolean",
+                        "description": "Replace all occurrences (default false, only first match).",
+                        "default": false
                     }
-                ]
+                },
+                "required": ["path", "old_string", "new_string"]
             }),
 
             Self::Grep | Self::Search => serde_json::json!({
@@ -2973,8 +2937,7 @@ impl ToolType {
                 "disambiguation": "old_string must match EXACTLY ONE location. If the text repeats, include surrounding lines so the match is unique (the edit is refused otherwise); or set replace_all to change every occurrence.",
                 "examples": [
                     { "path": "src/main.rs", "old_string": "fn old()", "new_string": "fn new()" },
-                    { "path": "src/main.rs", "old_string": "    let x = 1;\n    return x;", "new_string": "    let x = 2;\n    return x;" },
-                    { "path": "src/main.rs", "edits": [{ "start_line": 12, "end_line": 14, "new_content": "let answer = 42;" }] }
+                    { "path": "src/main.rs", "old_string": "    let x = 1;\n    return x;", "new_string": "    let x = 2;\n    return x;" }
                 ]
             }),
             Self::ListDir => serde_json::json!({
@@ -3487,7 +3450,7 @@ impl ToolType {
         let params = match self {
             Self::ReadFile => "path: str, offset?: int, limit?: int=250",
             Self::WriteFile => "path: str, content: str",
-            Self::EditFile => "path: str, old_string: str, new_string: str, replace_all?: bool OR edits: [{start_line: int, end_line: int, new_content: str}]",
+            Self::EditFile => "path: str, old_string: str, new_string: str, replace_all?: bool",
             Self::Grep | Self::Search => {
                 "pattern: str, path?: str, glob?: str, case_sensitive?: bool"
             }
@@ -5339,8 +5302,9 @@ mod shipped_example_configs {
 /// Arguments a model sent JSON-encoded where the schema wants structure:
 /// `"edits": "[{…}]"` for an array (MiMo V2.6 Pro, native mode, 2026-10-26).
 /// A top-level string becomes the array or object the schema declares for it
-/// (in any `oneOf`/`anyOf` branch) when it parses as exactly that; anything
-/// else is left as sent, for the tool to reject with its own message.
+/// (in any `oneOf`/`anyOf` branch), or that it parses as when the schema does
+/// not declare it at all; anything else is left as sent, for the tool to
+/// reject with its own message.
 pub fn coerce_arguments_to_schema(schema: &serde_json::Value, args: &mut serde_json::Value) {
     fn declared_types<'a>(schema: &'a serde_json::Value, key: &str, out: &mut Vec<&'a str>) {
         if let Some(t) = schema
@@ -5373,8 +5337,11 @@ pub fn coerce_arguments_to_schema(schema: &serde_json::Value, args: &mut serde_j
             Ok(parsed) => parsed,
             Err(_) => continue,
         };
-        let fits = (parsed.is_array() && types.contains(&"array"))
-            || (parsed.is_object() && types.contains(&"object"));
+        // An argument the schema does not declare is no string field either:
+        // `edits` stays accepted by edit_file after leaving its schema.
+        let undeclared = types.is_empty();
+        let fits = (parsed.is_array() && (undeclared || types.contains(&"array")))
+            || (parsed.is_object() && (undeclared || types.contains(&"object")));
         if fits {
             *value = parsed;
         }

@@ -2078,7 +2078,7 @@ impl Agent {
                     // user's answer, so they are left alone.
                     let tool_cancel = self.turn_token.child_token();
                     self.current_tool_cancel = Some(tool_cancel.clone());
-                    let host_watch = if precomputed_result.is_none()
+                    let mut host_watch = if precomputed_result.is_none()
                         && !matches!(tool_type, ToolType::AskUser | ToolType::ProposePlan)
                     {
                         self.host_rx.take().map(|host_rx| {
@@ -2383,10 +2383,18 @@ impl Agent {
                                             &format!("Error: {message}"),
                                             native_call_id.as_deref(),
                                         );
+                                        // Hand the host channel back first:
+                                        // skipping it left the rest of the
+                                        // turn deaf to reminders and steers.
+                                        if let Some(watch) = host_watch.take() {
+                                            let (host_rx, received) = watch.finish().await;
+                                            self.host_rx = host_rx;
+                                            self.apply_host_messages_from_tool(received);
+                                        }
                                         continue;
                                     } else if !self.files_read_this_session.contains(path) {
                                         let message = format!(
-                                            "edit_file on '{}' requires inspecting the exact target first. Call read_file for the relevant range, then retry with the exact text or explicit line edits.",
+                                            "edit_file on '{}' requires inspecting the exact target first. Call read_file for the relevant range, then retry with the exact text.",
                                             path
                                         );
                                         let _ = self
@@ -2406,6 +2414,14 @@ impl Agent {
                                             &format!("Error: {message}"),
                                             native_call_id.as_deref(),
                                         );
+                                        // Hand the host channel back first:
+                                        // skipping it left the rest of the
+                                        // turn deaf to reminders and steers.
+                                        if let Some(watch) = host_watch.take() {
+                                            let (host_rx, received) = watch.finish().await;
+                                            self.host_rx = host_rx;
+                                            self.apply_host_messages_from_tool(received);
+                                        }
                                         continue;
                                     }
                                 }
@@ -2887,6 +2903,49 @@ pub(crate) mod native_loop_tests {
                 .iter()
                 .any(|m| m.role == "user" && m.content.contains("WORKSPACE-CHANGED-NOTE")),
             "the event must still reach the model, at the tail"
+        );
+    }
+
+    /// 2026-10-26: an edit_file refused because its file was not read yet
+    /// skipped handing the host channel back from the tool watch. The turn ran
+    /// on deaf: every Ctrl+Enter reminder failed to send and fell back to the
+    /// queue, like a plain Enter.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_refused_edit_keeps_the_host_channel() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("unread.txt");
+        std::fs::write(&target, "a\n").unwrap();
+        let call = format!(
+            "<tool_call>{{\"name\": \"edit_file\", \"arguments\": {{\"path\": \"{}\", \"old_string\": \"a\", \"new_string\": \"b\"}}}}</tool_call>",
+            target.display()
+        );
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![StreamEvent::Token { content: call }, done()],
+            vec![StreamEvent::Token { content: "listo".into() }, done()],
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+        let (host_tx, host_rx) = mpsc::unbounded_channel();
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("refused-edit-host".into())
+            .permission_mode(PermissionMode::Yolo)
+            .host_message_receiver(host_rx)
+            .build(event_tx)
+            .expect("agent builds");
+        agent.run_with_images("edita".into(), vec![]).await.unwrap();
+
+        assert_eq!(provider.inputs.lock().unwrap().len(), 2, "the refusal was answered");
+        assert!(agent.host_rx.is_some(), "the agent still listens to its host");
+        assert!(
+            host_tx
+                .send(HostMessage::Reminder {
+                    text: "recordatorio".into(),
+                    images: vec![],
+                })
+                .is_ok(),
+            "a reminder can still be sent"
         );
     }
 

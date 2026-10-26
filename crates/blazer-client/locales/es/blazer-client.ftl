@@ -1362,3 +1362,4 @@ todo-cmd-released = { $id } queda libre: sigue en el proyecto para la sesión qu
 todo-cmd-deleted = { $id } borrada.
 todo-cmd-no-own = Esta sesión no tiene lista. `/todo` enseña las del proyecto.
 todo-cmd-usage = Uso: `/todo`, `/todo release [Lx]`, `/todo delete Lx`.
+queue-already-empty = La cola ya estaba vacía.

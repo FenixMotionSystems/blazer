@@ -1277,7 +1277,11 @@ where
                                     if is_clear_queue_shortcut(code, modifiers)
                                         && app.modal.is_none() =>
                                 {
-                                    if !app.command_queue.is_empty() {
+                                    // Always answer: a silent no-op on an empty
+                                    // queue read as "the shortcut is broken".
+                                    if app.command_queue.is_empty() {
+                                        app.push_system_message(tr!(app, "queue-already-empty"));
+                                    } else {
                                         app.command_queue.clear();
                                         app.push_system_message(tr!(app, "queue-emptied"));
                                     }
