@@ -1914,7 +1914,7 @@ fn prompt_for(
     execution_mode: PromptExecutionMode,
     workspace_root: Option<&std::path::Path>,
     include_memory_prompt: bool,
-) -> String {
+) -> (String, Option<String>) {
     let profile = PromptProfile {
         assistant_name: config.agent.assistant_name.clone(),
         surface,
@@ -1926,7 +1926,7 @@ fn prompt_for(
     let prompt =
         build_system_prompt_with_options(&profile, workspace_root.or(cwd.as_deref()), false);
     if !include_memory_prompt {
-        return prompt;
+        return (prompt, None);
     }
 
     let storage_root = PathBuf::from(&config.storage.worktrees_dir);
@@ -1963,10 +1963,12 @@ fn prompt_for(
         &[],
         config.agent.claude_code_skills_enabled,
     );
+    // Apart, for the agent to keep the block the session started with: a
+    // memory saved mid-session would otherwise move the cached prefix head.
     if memory_prompt.trim().is_empty() {
-        prompt
+        (prompt, None)
     } else {
-        format!("{}\n\nProject memory:\n{}", prompt, memory_prompt.trim())
+        (prompt, Some(format!("Project memory:\n{}", memory_prompt.trim())))
     }
 }
 
@@ -3369,15 +3371,16 @@ async fn handle_client_message(
                     .or_else(|| current_project_root.as_deref())
             };
 
+            let (base_prompt, memory_prompt) = prompt_for(
+                &state.config,
+                resolved_surface,
+                resolved_workload,
+                PromptExecutionMode::Server,
+                prompt_workspace_root,
+                !restrict_web_chat,
+            );
             let mut system_prompt = append_runtime_context(
-                prompt_for(
-                    &state.config,
-                    resolved_surface,
-                    resolved_workload,
-                    PromptExecutionMode::Server,
-                    prompt_workspace_root,
-                    !restrict_web_chat,
-                ),
+                base_prompt,
                 canvas_runtime_context(client_context.as_ref()),
             );
             if let Some(ref agent) = project_agent {
@@ -3578,6 +3581,9 @@ async fn handle_client_message(
                         .map(|(pid, llm_cfg)| (pid.clone(), llm_cfg.to_provider_config_for(pid)))
                         .collect(),
                 );
+            if let Some(memory_prompt) = memory_prompt {
+                builder = builder.memory_prompt(memory_prompt);
+            }
             builder = match resolved_mode.as_str() {
                 "auto" => builder.use_builtin_agent("build"),
                 "plan" => builder.use_builtin_agent("plan"),

@@ -1546,11 +1546,10 @@ impl App {
             &self.memory_entries,
             claude_code_skills,
         );
-        let system_prompt = if memory_prompt.is_empty() {
-            base_system_prompt
-        } else {
-            format!("{}\n\n{}", base_system_prompt, memory_prompt)
-        };
+        // Memory goes to the agent apart: it keeps the block the session
+        // started with, so a memory saved mid-session does not move the head
+        // of the cached prefix.
+        let system_prompt = base_system_prompt;
 
         let server_tool_base_url = (connection_mode == "server")
             .then(|| self.resolved_server_url_snapshot())
@@ -1618,6 +1617,7 @@ impl App {
             .main_provider(provider)
             .context_window_tokens(agent_context_window)
             .system_prompt(system_prompt)
+            .memory_prompt(memory_prompt)
             .host_capabilities_manifest(local_host_manifest)
             .session_id(session_id.clone())
             .durable_event_root_opt(self.mailbox_hub.as_ref().map(|hub| hub.runtime_root()))

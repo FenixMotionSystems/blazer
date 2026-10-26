@@ -52,6 +52,7 @@ pub struct AgentBuilder {
     main_provider: Option<Arc<dyn LlmProvider>>,
     oracle_provider: Option<Arc<dyn LlmProvider>>,
     system_prompt: String,
+    memory_prompt: Option<String>,
     tool_runtime_hint: Option<String>,
     workspace_dir: Option<PathBuf>,
     host_capabilities_manifest: Option<String>,
@@ -96,6 +97,7 @@ impl AgentBuilder {
             main_provider: None,
             oracle_provider: None,
             system_prompt: "You are a helpful coding assistant.".into(),
+            memory_prompt: None,
             tool_runtime_hint: None,
             workspace_dir: None,
             host_capabilities_manifest: None,
@@ -208,6 +210,15 @@ impl AgentBuilder {
 
     pub fn system_prompt(mut self, prompt: String) -> Self {
         self.system_prompt = prompt;
+        self
+    }
+
+    /// The host's memory block, kept apart from the system prompt so a
+    /// session can keep the one it started with (memory saved mid-session
+    /// would otherwise move the head of the cached prefix). Placed right
+    /// after the system prompt, where hosts used to append it.
+    pub fn memory_prompt(mut self, prompt: String) -> Self {
+        self.memory_prompt = Some(prompt);
         self
     }
 
@@ -496,6 +507,7 @@ impl AgentBuilder {
             main_provider,
             oracle_provider,
             system_prompt,
+            memory_prompt,
             tool_runtime_hint,
             workspace_dir,
             host_capabilities_manifest,
@@ -781,6 +793,21 @@ impl AgentBuilder {
         // agent plays, then what it may do. The tool block goes after all of it
         // (below). It used to be the reverse — the model met ~170 lines of tools
         // before learning who it was.
+        // Memory as the session first saw it; what was saved since rides the
+        // tail as a system reminder (same as skills, below).
+        let mut memory_note = None;
+        let system_prompt = match memory_prompt.filter(|m| !m.trim().is_empty()) {
+            Some(memory) => {
+                let (memory, note) = session_frozen_block(
+                    &crate::session::session_state_dir(&base_dir, &sid).join("memory_prompt.md"),
+                    &memory,
+                    "Memory saved or updated since this conversation began:",
+                );
+                memory_note = note;
+                format!("{}\n\n{}", system_prompt, memory)
+            }
+            None => system_prompt,
+        };
         let system_prompt = match &agent_definition {
             Some(definition) if !definition.system_prompt.trim().is_empty() => {
                 format!(
@@ -1106,6 +1133,7 @@ impl AgentBuilder {
             pending_system_reminders: new_day_note
                 .into_iter()
                 .chain(free_lists_note)
+                .chain(memory_note)
                 .chain(skills_note)
                 .collect(),
             generation_tiers_seen,
@@ -1195,6 +1223,21 @@ impl Default for AgentBuilder {
 /// build of a session stores the listing; later builds reuse it and say
 /// what changed in a note at the tail, which costs only its own tokens.
 pub(crate) fn session_skills_listing(stored: &std::path::Path, current: &str) -> (String, Option<String>) {
+    session_frozen_block(
+        stored,
+        current,
+        "Skills saved or updated since this conversation began (read one with skill_read before relying on it):",
+    )
+}
+
+/// A prompt block that may change under a running session (skills, memory)
+/// kept as it was at the session's first build; what was added since comes
+/// back as a note for the tail. See `session_skills_listing`.
+pub(crate) fn session_frozen_block(
+    stored: &std::path::Path,
+    current: &str,
+    heading: &str,
+) -> (String, Option<String>) {
     let frozen = match std::fs::read_to_string(stored) {
         Ok(text) => text,
         Err(_) => {
@@ -1210,14 +1253,9 @@ pub(crate) fn session_skills_listing(stored: &std::path::Path, current: &str) ->
     }
     let added: Vec<&str> = current
         .lines()
-        .filter(|line| line.trim_start().starts_with("- ") && !frozen.lines().any(|f| f == *line))
+        .filter(|line| !line.trim().is_empty() && !frozen.lines().any(|f| f == *line))
         .collect();
-    let note = (!added.is_empty()).then(|| {
-        format!(
-            "Skills saved or updated since this conversation began (read one with skill_read before relying on it):\n{}",
-            added.join("\n")
-        )
-    });
+    let note = (!added.is_empty()).then(|| format!("{heading}\n{}", added.join("\n")));
     (frozen, note)
 }
 
@@ -1247,6 +1285,34 @@ pub(crate) fn session_prompt_date(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Memory saved mid-session moved the head of the cached prefix, so the
+    // next call re-read the whole conversation (same as skills, 2026-10-26).
+    #[test]
+    fn a_session_keeps_the_memory_it_started_with() {
+        let store = tempfile::TempDir::new().unwrap();
+        let build = |memory: &str| {
+            let (event_tx, _event_rx) = mpsc::channel(8);
+            AgentBuilder::new()
+                .main_provider(Arc::new(FakeLlmProvider {
+                    response: "ok".into(),
+                }))
+                .session_store_dir(store.path().to_path_buf())
+                .session_id("memory-freeze".into())
+                .memory_prompt(memory.into())
+                .build(event_tx)
+                .expect("agent builds")
+        };
+        let first = build("## Memory\n- usa jobs=4");
+        let second = build("## Memory\n- usa jobs=4\n- nunca push sin validar");
+        assert_eq!(first.combined_system_prompt(), second.combined_system_prompt());
+        assert!(second.combined_system_prompt().contains("usa jobs=4"));
+        assert!(!second.combined_system_prompt().contains("nunca push"));
+        assert!(second
+            .pending_system_reminders
+            .iter()
+            .any(|note| note.contains("nunca push sin validar")));
+    }
 
     #[test]
     fn a_session_keeps_the_skills_listing_it_started_with() {
