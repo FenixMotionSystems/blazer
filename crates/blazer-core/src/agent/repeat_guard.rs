@@ -284,7 +284,9 @@ impl RepeatGuard {
         // one read repeated. A shell command has no such anchor: there the
         // output is the whole identity, which is what catches a re-run with a
         // cosmetic change.
-        for key in ["path", "file_path", "url"] {
+        // Same for waiting on two different background tasks: "Task
+        // completed" five times for five builds stopped a turn (2026-10-26).
+        for key in ["path", "file_path", "url", "task_id"] {
             if let Some(target) = arguments.get(key).and_then(|v| v.as_str()) {
                 target.hash(&mut hasher);
             }
@@ -688,7 +690,20 @@ mod tests {
         (0..n).map(|_| block).collect::<Vec<_>>().join("\n") + "\n"
     }
 
-    #[test]
+        #[test]
+    fn waiting_on_different_tasks_is_not_one_result_repeated() {
+        let mut guard = RepeatGuard::default();
+        for i in 0..6 {
+            guard.observe_output(
+                "wait_task",
+                &json!({"task_id": format!("task-{i}"), "timeout_ms": 600000}),
+                "Task completed. Status: {\"completed\":0}",
+            );
+        }
+        assert!(!guard.output_loop(), "five builds that each finished are not a loop");
+    }
+
+#[test]
     fn trailing_spaces_do_not_disguise_the_streak() {
         let padded = (0..DEGENERATE_REPEAT_LINES)
             .map(|_| "<tool_call>  ")
