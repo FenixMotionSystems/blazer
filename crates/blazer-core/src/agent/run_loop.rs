@@ -148,7 +148,8 @@ impl Agent {
                 // Handle steer: inject new user message and continue to next iteration
                 // An empty steer is "send now" from the web: it only cut the
                 // call; the message itself comes out of the injection box below.
-                if let Some(steer_text) = self.steer_pending.take().filter(|t| !t.trim().is_empty()) {
+                if let Some(steer_text) = self.steer_pending.take().filter(|t| !t.trim().is_empty())
+                {
                     let wrapped = format!(
                         "[User has steered the task. This is a direction change, not an error.\nStop the current approach. New instruction follows.]\n{}",
                         steer_text
@@ -171,7 +172,10 @@ impl Agent {
                     if native {
                         self.native_turn_tail.push(message);
                     }
-                    let _ = self.event_tx.send(AgentMessage::UserMessageDelivered { id: None }).await;
+                    let _ = self
+                        .event_tx
+                        .send(AgentMessage::UserMessageDelivered { id: None })
+                        .await;
                 }
 
                 // Injected user-role turns, each paired with the kind that
@@ -801,7 +805,9 @@ impl Agent {
                                                 &blazer_common::retry::RetryConfig::default(),
                                             )
                                         });
-                                if kind == blazer_common::provider_error::ProviderErrorKind::RateLimit {
+                                if kind
+                                    == blazer_common::provider_error::ProviderErrorKind::RateLimit
+                                {
                                     blazer_common::retry::hold_off(
                                         self.provider_id.as_deref().unwrap_or_default(),
                                         wait,
@@ -2306,10 +2312,21 @@ impl Agent {
                                     "limit": 250
                                 });
 
+                                // Only edits by line number need the lines
+                                // first: an exact-text replacement proves its
+                                // own target, as in opencode. "Read this
+                                // session" is empty every turn (the agent is
+                                // rebuilt per message), so requiring it
+                                // refused the first text edit of each file.
+                                let line_range_edits = call
+                                    .arguments
+                                    .get("edits")
+                                    .and_then(|v| v.as_array())
+                                    .filter(|edits| {
+                                        edits.iter().any(|edit| edit.get("start_line").is_some())
+                                    });
                                 if tool_type == ToolType::EditFile {
-                                    if let Some(edits) =
-                                        call.arguments.get("edits").and_then(|v| v.as_array())
-                                    {
+                                    if let Some(edits) = line_range_edits {
                                         let min_line = edits
                                             .iter()
                                             .filter_map(|edit| {
@@ -2335,94 +2352,56 @@ impl Agent {
                                             "offset": offset,
                                             "limit": limit
                                         });
-                                        if let Ok(read_result) = self
-                                            .tool_executor
-                                            .execute(ToolType::ReadFile, read_args)
-                                            .await
-                                        {
-                                            self.files_read_this_session.insert(path.to_string());
-                                            tracing::debug!(
+                                        // Once per range: the retry after the
+                                        // lines were shown is the edit itself.
+                                        let preview_key = format!("{path}#{offset}:{limit}");
+                                        if self.line_edit_previews.insert(preview_key) {
+                                            let mut shown_lines = String::new();
+                                            if let Ok(read_result) = self
+                                                .tool_executor
+                                                .execute(ToolType::ReadFile, read_args)
+                                                .await
+                                            {
+                                                self.files_read_this_session
+                                                    .insert(path.to_string());
+                                                tracing::debug!(
                                                 "auto-read targeted range in '{}' before edit_file; forcing a second model pass",
                                                 path
                                             );
-                                            let silent_id = format!(
-                                                "auto-read-{}",
-                                                crate::char_safe_prefix(&tool_id, 8)
-                                            );
+                                                shown_lines = read_result.output;
+                                            }
+
+                                            let message = format!(
+                                            "edit_file on '{}' paused: edits by line number are checked against the current lines first. Here they are:\n{}\n\nIf the ranges are right, send the same edit again and it runs; otherwise correct them, or replace exact text with old_string/new_string.",
+                                            path, shown_lines
+                                        );
                                             let _ = self
                                                 .event_tx
                                                 .send(AgentMessage::ToolCompleted {
-                                                    tool_id: silent_id,
+                                                    tool_id: tool_id.clone(),
                                                     result: ToolResult {
-                                                        success: true,
-                                                        output: read_result.output,
-                                                        error: None,
+                                                        success: false,
+                                                        output: String::new(),
+                                                        error: Some(message.clone()),
                                                     },
                                                 })
                                                 .await;
+                                            self.record_tool_outcome(
+                                                &mut tool_results_block,
+                                                &call.name,
+                                                &format!("Error: {message}"),
+                                                native_call_id.as_deref(),
+                                            );
+                                            // Hand the host channel back first:
+                                            // skipping it left the rest of the
+                                            // turn deaf to reminders and steers.
+                                            if let Some(watch) = host_watch.take() {
+                                                let (host_rx, received) = watch.finish().await;
+                                                self.host_rx = host_rx;
+                                                self.apply_host_messages_from_tool(received);
+                                            }
+                                            continue;
                                         }
-
-                                        let message = format!(
-                                            "edit_file on '{}' paused after targeted inspection. Review the freshly read lines and retry in a second step with the exact replacement or corrected ranges.",
-                                            path
-                                        );
-                                        let _ = self
-                                            .event_tx
-                                            .send(AgentMessage::ToolCompleted {
-                                                tool_id: tool_id.clone(),
-                                                result: ToolResult {
-                                                    success: false,
-                                                    output: String::new(),
-                                                    error: Some(message.clone()),
-                                                },
-                                            })
-                                            .await;
-                                        self.record_tool_outcome(
-                                            &mut tool_results_block,
-                                            &call.name,
-                                            &format!("Error: {message}"),
-                                            native_call_id.as_deref(),
-                                        );
-                                        // Hand the host channel back first:
-                                        // skipping it left the rest of the
-                                        // turn deaf to reminders and steers.
-                                        if let Some(watch) = host_watch.take() {
-                                            let (host_rx, received) = watch.finish().await;
-                                            self.host_rx = host_rx;
-                                            self.apply_host_messages_from_tool(received);
-                                        }
-                                        continue;
-                                    } else if !self.files_read_this_session.contains(path) {
-                                        let message = format!(
-                                            "edit_file on '{}' requires inspecting the exact target first. Call read_file for the relevant range, then retry with the exact text.",
-                                            path
-                                        );
-                                        let _ = self
-                                            .event_tx
-                                            .send(AgentMessage::ToolCompleted {
-                                                tool_id: tool_id.clone(),
-                                                result: ToolResult {
-                                                    success: false,
-                                                    output: String::new(),
-                                                    error: Some(message.clone()),
-                                                },
-                                            })
-                                            .await;
-                                        self.record_tool_outcome(
-                                            &mut tool_results_block,
-                                            &call.name,
-                                            &format!("Error: {message}"),
-                                            native_call_id.as_deref(),
-                                        );
-                                        // Hand the host channel back first:
-                                        // skipping it left the rest of the
-                                        // turn deaf to reminders and steers.
-                                        if let Some(watch) = host_watch.take() {
-                                            let (host_rx, received) = watch.finish().await;
-                                            self.host_rx = host_rx;
-                                            self.apply_host_messages_from_tool(received);
-                                        }
-                                        continue;
                                     }
                                 }
 
@@ -2748,10 +2727,9 @@ impl Agent {
                 self.estimated_context_tokens_now(None)
             };
             if should_auto_continue_after_cap(
-                    current_context_tokens,
-                    self.compaction_config.max_context_tokens,
-                )
-            {
+                current_context_tokens,
+                self.compaction_config.max_context_tokens,
+            ) {
                 // Auto-continue: reset per-batch state and run another batch.
                 thinking_only_retries = 0;
                 continue;
@@ -2860,8 +2838,10 @@ pub(crate) mod native_loop_tests {
             "one_shot_event"
         }
         fn pre_turn(&self, _: Option<&std::path::Path>) -> anyhow::Result<Option<String>> {
-            Ok((!self.fired.swap(true, std::sync::atomic::Ordering::SeqCst))
-                .then(|| "WORKSPACE-CHANGED-NOTE".to_string()))
+            Ok(
+                (!self.fired.swap(true, std::sync::atomic::Ordering::SeqCst))
+                    .then(|| "WORKSPACE-CHANGED-NOTE".to_string()),
+            )
         }
         fn pre_turn_is_event(&self) -> bool {
             true
@@ -2876,8 +2856,18 @@ pub(crate) mod native_loop_tests {
     async fn an_event_hook_reaches_the_tail_and_leaves_the_system_prompt_alone() {
         let dir = tempfile::tempdir().unwrap();
         let provider = Arc::new(ScriptedProvider::new(vec![
-            vec![StreamEvent::Token { content: "one".into() }, done()],
-            vec![StreamEvent::Token { content: "two".into() }, done()],
+            vec![
+                StreamEvent::Token {
+                    content: "one".into(),
+                },
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "two".into(),
+                },
+                done(),
+            ],
         ]));
         let (event_tx, _event_rx) = mpsc::channel(64);
         let mut agent = AgentBuilder::new()
@@ -2891,11 +2881,17 @@ pub(crate) mod native_loop_tests {
             .build(event_tx)
             .expect("agent builds");
         agent.run_with_images("first".into(), vec![]).await.unwrap();
-        agent.run_with_images("second".into(), vec![]).await.unwrap();
+        agent
+            .run_with_images("second".into(), vec![])
+            .await
+            .unwrap();
 
         let inputs = provider.inputs.lock().unwrap();
         assert_eq!(inputs.len(), 2);
-        assert_eq!(inputs[0].system, inputs[1].system, "the system prompt must not move");
+        assert_eq!(
+            inputs[0].system, inputs[1].system,
+            "the system prompt must not move"
+        );
         assert!(!inputs[0].system.contains("WORKSPACE-CHANGED-NOTE"));
         assert!(
             inputs[0]
@@ -2916,12 +2912,17 @@ pub(crate) mod native_loop_tests {
         let target = dir.path().join("unread.txt");
         std::fs::write(&target, "a\n").unwrap();
         let call = format!(
-            "<tool_call>{{\"name\": \"edit_file\", \"arguments\": {{\"path\": \"{}\", \"old_string\": \"a\", \"new_string\": \"b\"}}}}</tool_call>",
+            "<tool_call>{{\"name\": \"edit_file\", \"arguments\": {{\"path\": \"{}\", \"edits\": [{{\"start_line\": 1, \"end_line\": 1, \"new_content\": \"b\"}}]}}}}</tool_call>",
             target.display()
         );
         let provider = Arc::new(ScriptedProvider::new(vec![
             vec![StreamEvent::Token { content: call }, done()],
-            vec![StreamEvent::Token { content: "listo".into() }, done()],
+            vec![
+                StreamEvent::Token {
+                    content: "listo".into(),
+                },
+                done(),
+            ],
         ]));
         let (event_tx, mut event_rx) = mpsc::channel(256);
         tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
@@ -2936,8 +2937,15 @@ pub(crate) mod native_loop_tests {
             .expect("agent builds");
         agent.run_with_images("edita".into(), vec![]).await.unwrap();
 
-        assert_eq!(provider.inputs.lock().unwrap().len(), 2, "the refusal was answered");
-        assert!(agent.host_rx.is_some(), "the agent still listens to its host");
+        assert_eq!(
+            provider.inputs.lock().unwrap().len(),
+            2,
+            "the refusal was answered"
+        );
+        assert!(
+            agent.host_rx.is_some(),
+            "the agent still listens to its host"
+        );
         assert!(
             host_tx
                 .send(HostMessage::Reminder {
@@ -2949,6 +2957,99 @@ pub(crate) mod native_loop_tests {
         );
     }
 
+    fn edit_call(path: &std::path::Path, args: &str) -> Vec<StreamEvent> {
+        vec![
+            StreamEvent::Token {
+                content: format!(
+                    "<tool_call>{{\"name\": \"edit_file\", \"arguments\": {{\"path\": \"{}\", {args}}}}}</tool_call>",
+                    path.display()
+                ),
+            },
+            done(),
+        ]
+    }
+
+    async fn run_edit_turn(
+        dir: &std::path::Path,
+        scripts: Vec<Vec<StreamEvent>>,
+    ) -> Arc<ScriptedProvider> {
+        let provider = Arc::new(ScriptedProvider::new(scripts));
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.to_path_buf())
+            .session_id("edit-guard".into())
+            .permission_mode(PermissionMode::Yolo)
+            .build(event_tx)
+            .expect("agent builds");
+        agent.run_with_images("edita".into(), vec![]).await.unwrap();
+        provider
+    }
+
+    /// 2026-10-26: the agent is rebuilt per message, so "read this session"
+    /// was empty every turn and the first exact-text edit of each file was
+    /// refused. An exact match proves the target; it runs (as in opencode).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_exact_text_edit_runs_without_a_prior_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("f.txt");
+        std::fs::write(&target, "a\n").unwrap();
+        run_edit_turn(
+            dir.path(),
+            vec![
+                edit_call(&target, "\"old_string\": \"a\", \"new_string\": \"b\""),
+                vec![
+                    StreamEvent::Token {
+                        content: "listo".into(),
+                    },
+                    done(),
+                ],
+            ],
+        )
+        .await;
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "b\n");
+    }
+
+    /// 2026-10-26: a line-range edit paused "to review the freshly read lines"
+    /// but never gave the model those lines, and paused again on the retry:
+    /// MiMo looped on it. The pause now carries the lines, once per range.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_line_range_edit_shows_the_lines_once_then_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("f.txt");
+        std::fs::write(&target, "uno\ndos\ntres\n").unwrap();
+        let range = "\"edits\": [{\"start_line\": 2, \"end_line\": 2, \"new_content\": \"DOS\"}]";
+        let provider = run_edit_turn(
+            dir.path(),
+            vec![
+                edit_call(&target, range),
+                edit_call(&target, range),
+                vec![
+                    StreamEvent::Token {
+                        content: "listo".into(),
+                    },
+                    done(),
+                ],
+            ],
+        )
+        .await;
+        let inputs = provider.inputs.lock().unwrap();
+        let second = &inputs[1];
+        assert!(
+            second
+                .messages
+                .iter()
+                .any(|m| m.content.contains("dos") && m.content.contains("paused")),
+            "the pause shows the lines to the model"
+        );
+        drop(inputs);
+        assert_eq!(
+            std::fs::read_to_string(&target).unwrap(),
+            "uno\nDOS\ntres\n"
+        );
+    }
+
     /// Compaction used to send its own system prompt and the history pasted
     /// into one text: nothing in common with the conversation's cached prefix,
     /// 492k tokens at 0% cache ($0.22) on 2026-10-07. It now asks on that same
@@ -2956,7 +3057,14 @@ pub(crate) mod native_loop_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn compaction_asks_on_the_conversations_own_prefix() {
         let dir = tempfile::tempdir().unwrap();
-        let answer = |text: &str| vec![StreamEvent::Token { content: text.into() }, done()];
+        let answer = |text: &str| {
+            vec![
+                StreamEvent::Token {
+                    content: text.into(),
+                },
+                done(),
+            ]
+        };
         let provider = Arc::new(ScriptedProvider::new(vec![
             answer("a1"),
             answer("a2"),
@@ -2976,7 +3084,10 @@ pub(crate) mod native_loop_tests {
             agent.run_with_images(turn.into(), vec![]).await.unwrap();
         }
         let compacted = agent
-            .force_compaction(CompactionReason::Manual, crate::session::CompactionTrigger::Manual)
+            .force_compaction(
+                CompactionReason::Manual,
+                crate::session::CompactionTrigger::Manual,
+            )
             .await
             .unwrap();
         assert!(compacted, "the summary was accepted");
@@ -2984,18 +3095,28 @@ pub(crate) mod native_loop_tests {
         let inputs = provider.inputs.lock().unwrap();
         assert_eq!(inputs.len(), 5, "four turns and ONE summary call");
         let (last_turn, summary) = (&inputs[3], &inputs[4]);
-        assert_eq!(summary.system, last_turn.system, "same system prompt as the last call");
+        assert_eq!(
+            summary.system, last_turn.system,
+            "same system prompt as the last call"
+        );
         assert!(
             summary.messages.len() > last_turn.messages.len(),
             "the conversation, then the request"
         );
         for (sent, again) in last_turn.messages.iter().zip(&summary.messages) {
             assert_eq!(sent.role, again.role);
-            assert_eq!(sent.content, again.content, "the cached prefix must be byte-identical");
+            assert_eq!(
+                sent.content, again.content,
+                "the cached prefix must be byte-identical"
+            );
         }
         let request = summary.messages.last().unwrap();
         assert_eq!(request.role, "user");
-        assert!(request.content.contains("[Compaction request]"), "{}", request.content);
+        assert!(
+            request.content.contains("[Compaction request]"),
+            "{}",
+            request.content
+        );
     }
 
     /// In yolo nobody can answer an approval, so a repeated batch ends the
@@ -3018,7 +3139,11 @@ pub(crate) mod native_loop_tests {
                 done(),
             ]
         };
-        let provider = Arc::new(ScriptedProvider::new(vec![same_call(), same_call(), same_call()]));
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            same_call(),
+            same_call(),
+            same_call(),
+        ]));
         let (event_tx, mut event_rx) = mpsc::channel(256);
         let mut agent = AgentBuilder::new()
             .main_provider(provider.clone())
@@ -3035,17 +3160,24 @@ pub(crate) mod native_loop_tests {
             }
             seen
         });
-        agent.run_with_images("read it".into(), vec![]).await.unwrap();
+        agent
+            .run_with_images("read it".into(), vec![])
+            .await
+            .unwrap();
         drop(agent);
         let seen = collector.await.unwrap();
         assert!(
-            seen.iter().any(|m| matches!(m, AgentMessage::SkillNotice { .. })),
+            seen.iter()
+                .any(|m| matches!(m, AgentMessage::SkillNotice { .. })),
             "the repetition notice is what the person sees"
         );
         let full_context = seen.iter().any(|m| {
             matches!(m, AgentMessage::Error { message } if message.contains("context nearly full"))
         });
-        assert!(!full_context, "a repetition stop must not claim the context is full");
+        assert!(
+            !full_context,
+            "a repetition stop must not claim the context is full"
+        );
     }
 
     /// A rate-limit retry is the same request again. It runs as another pass
@@ -3057,9 +3189,16 @@ pub(crate) mod native_loop_tests {
         let dir = tempfile::tempdir().unwrap();
         let provider = Arc::new(ScriptedProvider::new(vec![
             vec![StreamEvent::Error {
-                message: "HTTP 429 (rate limit / quota): per-user rate limit exceeded. Retry in 1s.".into(),
+                message:
+                    "HTTP 429 (rate limit / quota): per-user rate limit exceeded. Retry in 1s."
+                        .into(),
             }],
-            vec![StreamEvent::Token { content: "done".into() }, done()],
+            vec![
+                StreamEvent::Token {
+                    content: "done".into(),
+                },
+                done(),
+            ],
         ]));
         let (event_tx, mut event_rx) = mpsc::channel(256);
         let mut agent = AgentBuilder::new()
@@ -3080,7 +3219,11 @@ pub(crate) mod native_loop_tests {
         agent.run_with_images("go".into(), vec![]).await.unwrap();
         drop(agent);
         let seen = collector.await.unwrap();
-        assert_eq!(provider.inputs.lock().unwrap().len(), 2, "the request was sent again");
+        assert_eq!(
+            provider.inputs.lock().unwrap().len(),
+            2,
+            "the request was sent again"
+        );
         assert!(
             !seen.iter().any(|m| matches!(m, AgentMessage::Error { .. })),
             "the turn must end on the answer, not an error"
@@ -3095,7 +3238,9 @@ pub(crate) mod native_loop_tests {
         let provider_name = format!("gate-test-{}", std::process::id());
         blazer_common::retry::hold_off(&provider_name, Duration::from_millis(1200));
         let provider = Arc::new(ScriptedProvider::new(vec![vec![
-            StreamEvent::Token { content: "ok".into() },
+            StreamEvent::Token {
+                content: "ok".into(),
+            },
             done(),
         ]]));
         let (event_tx, mut event_rx) = mpsc::channel(256);
@@ -3120,7 +3265,9 @@ pub(crate) mod native_loop_tests {
         drop(agent);
         let seen = collector.await.unwrap();
         assert!(
-            seen.iter().any(|m| matches!(m, AgentMessage::SkillNotice { text } if text.contains("esperar"))),
+            seen.iter().any(
+                |m| matches!(m, AgentMessage::SkillNotice { text } if text.contains("esperar"))
+            ),
             "and said why"
         );
         assert_eq!(provider.inputs.lock().unwrap().len(), 1);
@@ -4176,7 +4323,10 @@ pub(crate) mod native_loop_tests {
                 "{what}: the later request must be longer"
             );
             for (i, (a, b)) in earlier.messages.iter().zip(&later.messages).enumerate() {
-                assert!(same(a, b), "{what}: message {i} differs:\n{a:?}\n---\n{b:?}");
+                assert!(
+                    same(a, b),
+                    "{what}: message {i} differs:\n{a:?}\n---\n{b:?}"
+                );
             }
         }
         let native = matches!(tool_mode, blazer_common::llm::ToolMode::Native);
@@ -4185,7 +4335,9 @@ pub(crate) mod native_loop_tests {
         std::fs::write(&target, "file-body").unwrap();
         let call: Vec<StreamEvent> = if native {
             vec![
-                StreamEvent::Token { content: "Leo.".into() },
+                StreamEvent::Token {
+                    content: "Leo.".into(),
+                },
                 StreamEvent::ToolCalls(vec![NativeToolCall {
                     id: "call_1".into(),
                     name: "read_file".into(),
@@ -4206,8 +4358,18 @@ pub(crate) mod native_loop_tests {
         };
         let provider = Arc::new(ScriptedProvider::new(vec![
             call,
-            vec![StreamEvent::Token { content: "Dice file-body.".into() }, done()],
-            vec![StreamEvent::Token { content: "Segunda respuesta.".into() }, done()],
+            vec![
+                StreamEvent::Token {
+                    content: "Dice file-body.".into(),
+                },
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "Segunda respuesta.".into(),
+                },
+                done(),
+            ],
         ]));
         let build = |provider: Arc<ScriptedProvider>| {
             let (event_tx, event_rx) = mpsc::channel(256);
@@ -4223,7 +4385,10 @@ pub(crate) mod native_loop_tests {
         };
         let mut agent = build(provider.clone());
         agent
-            .run_with_images("lee note.txt\n\n[nota que solo ve el modelo]".to_string(), vec![])
+            .run_with_images(
+                "lee note.txt\n\n[nota que solo ve el modelo]".to_string(),
+                vec![],
+            )
             .await
             .expect("turn 1");
         agent
@@ -4233,7 +4398,9 @@ pub(crate) mod native_loop_tests {
 
         // A fresh agent from disk, as the server builds one per turn.
         let reloaded_provider = Arc::new(ScriptedProvider::new(vec![vec![
-            StreamEvent::Token { content: "Tercera.".into() },
+            StreamEvent::Token {
+                content: "Tercera.".into(),
+            },
             done(),
         ]]));
         let mut reloaded = build(reloaded_provider.clone());
@@ -4251,7 +4418,10 @@ pub(crate) mod native_loop_tests {
         if native {
             for input in inputs.iter().chain(after_reload.iter()) {
                 assert!(
-                    input.messages.iter().all(|m| !m.content.contains("<tool_call>")),
+                    input
+                        .messages
+                        .iter()
+                        .all(|m| !m.content.contains("<tool_call>")),
                     "a native model never sees the text protocol"
                 );
             }
@@ -4359,7 +4529,10 @@ pub(crate) mod native_loop_tests {
             .history
             .iter()
             .any(|m| m.role == "tool" && m.content.contains("[Tool: read_file]")));
-        assert!(!agent.history.iter().any(|m| m.content.contains("<tool_call>")));
+        assert!(!agent
+            .history
+            .iter()
+            .any(|m| m.content.contains("<tool_call>")));
 
         // ── Same pipeline: ToolRequest + ToolCompleted + ResponseComplete events.
         let mut events = Vec::new();
@@ -11316,8 +11489,14 @@ mod tool_result_status_tests {
 
     #[test]
     fn a_tool_error_is_reported_as_a_failure() {
-        assert!(tool_result_failed(false, "Error: Missing 'edits' or 'old_string' argument"));
+        assert!(tool_result_failed(
+            false,
+            "Error: Missing 'edits' or 'old_string' argument"
+        ));
         assert!(tool_result_failed(true, "lo que sea"));
-        assert!(!tool_result_failed(false, "Edited ui/titlebar.slint (+1 -0)"));
+        assert!(!tool_result_failed(
+            false,
+            "Edited ui/titlebar.slint (+1 -0)"
+        ));
     }
 }

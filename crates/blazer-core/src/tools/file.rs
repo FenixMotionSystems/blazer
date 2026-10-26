@@ -254,7 +254,11 @@ pub async fn edit_file(args: &Value) -> anyhow::Result<String> {
             }
         }
 
-        let new_content = new_lines.join("\n");
+        let mut new_content = new_lines.join("\n");
+        // `lines()` drops the final newline; a file that had one keeps it.
+        if content.ends_with('\n') {
+            new_content.push('\n');
+        }
         write_atomic(path, &new_content).await?;
         return Ok(edit_summary_with_diff(path, &content, &new_content));
     }

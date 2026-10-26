@@ -178,7 +178,10 @@ impl AgentBuilder {
 
     /// Mid-turn messages the host may still edit or withdraw (see
     /// `crate::injection_box`). Read at the same points as `injection_rx`.
-    pub fn injection_box(mut self, inbox: std::sync::Arc<crate::injection_box::InjectionBox>) -> Self {
+    pub fn injection_box(
+        mut self,
+        inbox: std::sync::Arc<crate::injection_box::InjectionBox>,
+    ) -> Self {
         self.injection_box = Some(inbox);
         self
     }
@@ -1111,6 +1114,7 @@ impl AgentBuilder {
             background_event_tx,
             background_event_rx,
             files_read_this_session: std::collections::HashSet::new(),
+            line_edit_previews: std::collections::HashSet::new(),
             oracle_call_count: 0,
             rewind_store: crate::tools::rewind::RewindStore::new(),
             coordinator_session_id,
@@ -1161,7 +1165,6 @@ impl Default for AgentBuilder {
         Self::new()
     }
 }
-
 
 /// The date a session's prompt states, and the note to give it when that is
 /// no longer today.
@@ -1230,7 +1233,10 @@ mod tests {
         assert!(note.is_none());
 
         let (date, _) = session_prompt_date(&[start_entry("not a date")], today);
-        assert_eq!(date, "2026-10-08", "an unreadable start falls back to today");
+        assert_eq!(
+            date, "2026-10-08",
+            "an unreadable start falls back to today"
+        );
     }
     use crate::agent::goal_judge_test_support::FakeLlmProvider;
 

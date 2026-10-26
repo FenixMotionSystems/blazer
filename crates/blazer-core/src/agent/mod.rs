@@ -36,9 +36,10 @@ mod goal_judge_test_support;
 mod repeat_guard;
 use doom_loop::{
     assistant_message_kind, batch_signature, is_doom_loop, is_turn_paused_notice,
-    loop_needs_human_gate, push_signature, repeat_count, repetition_notice, output_repetition_notice, runner_backed,
-    should_auto_continue_after_cap, should_continue_after_truncation,
-    truncation_note_for_tool_results, turn_paused_notice, TRUNCATED_OUTPUT_CONTINUE_NOTE,
+    loop_needs_human_gate, output_repetition_notice, push_signature, repeat_count,
+    repetition_notice, runner_backed, should_auto_continue_after_cap,
+    should_continue_after_truncation, truncation_note_for_tool_results, turn_paused_notice,
+    TRUNCATED_OUTPUT_CONTINUE_NOTE,
 };
 use repeat_guard::{is_degenerate_repetition, DEGENERATE_REPEAT_LINES};
 mod thinking_parser;
@@ -261,6 +262,9 @@ pub struct Agent {
 
     // Tracks paths read this session so EditFile can auto-read before editing
     files_read_this_session: std::collections::HashSet<String>,
+    /// Line ranges whose current lines a paused line-number edit already
+    /// showed the model (`path#offset:limit`); the retry then runs.
+    line_edit_previews: std::collections::HashSet<String>,
 
     // Oracle escalation tracking
     oracle_call_count: u32,
@@ -1647,7 +1651,11 @@ impl Agent {
     /// The list a todo call works on: this session's, or a new one named
     /// `list_name` (or after `fallback`) when it holds none or asks for a
     /// fresh one.
-    fn todo_list_for_create(&mut self, list_name: Option<&str>, fallback: &str) -> anyhow::Result<()> {
+    fn todo_list_for_create(
+        &mut self,
+        list_name: Option<&str>,
+        fallback: &str,
+    ) -> anyhow::Result<()> {
         if self.todo_list.list_id().is_empty() || list_name.is_some() {
             let name = list_name.unwrap_or(fallback);
             self.todo_list = self.todo_store.create(self.session.session_id(), name)?;
@@ -2113,7 +2121,9 @@ impl Agent {
         }
         let native = matches!(self.tool_mode, blazer_common::llm::ToolMode::Native);
         let wire: Vec<ChatMessage> = if native && !self.native_turn_tail.is_empty() {
-            let start = self.history_len_at_turn_start.clamp(mark, self.history.len());
+            let start = self
+                .history_len_at_turn_start
+                .clamp(mark, self.history.len());
             let mut wire = self.history[mark..start].to_vec();
             wire.extend(self.native_turn_tail.iter().cloned());
             wire
@@ -2397,7 +2407,10 @@ impl Agent {
         };
         self.push_turn_message(message);
         if from_the_human {
-            let _ = self.event_tx.send(AgentMessage::UserMessageDelivered { id: None }).await;
+            let _ = self
+                .event_tx
+                .send(AgentMessage::UserMessageDelivered { id: None })
+                .await;
         }
         tracing::info!("Injected user message into active agent turn");
     }
@@ -3176,14 +3189,14 @@ impl Agent {
                 .filter(|text| {
                     !strip_reasoning_tags(text).is_empty()
                         && parse_compaction_output(
-                        &strip_reasoning_tags(text),
-                        compacted.len(),
-                        original_tokens,
-                        part,
-                        &self.session.path().display().to_string(),
-                        todo_snapshot.clone(),
-                    )
-                    .is_ok()
+                            &strip_reasoning_tags(text),
+                            compacted.len(),
+                            original_tokens,
+                            part,
+                            &self.session.path().display().to_string(),
+                            todo_snapshot.clone(),
+                        )
+                        .is_ok()
                 });
         }
         let summary_xml = match summary_xml {
@@ -3196,7 +3209,10 @@ impl Agent {
                     session_id: Some(self.session.session_id().to_string()),
                     ..Default::default()
                 };
-                match self.run_compaction_call(request, reason.clone(), trigger).await {
+                match self
+                    .run_compaction_call(request, reason.clone(), trigger)
+                    .await
+                {
                     Some(text) => text,
                     None => return Ok(false),
                 }
@@ -3390,7 +3406,9 @@ impl Agent {
         self.todo_list.clear_items();
         for item in new_list {
             let created_id = self.todo_list.create(item.title, item.priority).id;
-            let _ = self.todo_list.edit(created_id, None, None, Some(item.status));
+            let _ = self
+                .todo_list
+                .edit(created_id, None, None, Some(item.status));
         }
         self.persist_todos()?;
         Ok(())
@@ -7578,9 +7596,15 @@ mod host_reminder_tests {
         )
         .unwrap();
         let mut blazer = build("blazer");
-        assert!(blazer.todo_list.is_empty(), "another session's list is not mine");
+        assert!(
+            blazer.todo_list.is_empty(),
+            "another session's list is not mine"
+        );
         assert!(blazer
-            .execute_todo_tool(ToolType::TodoComplete, &serde_json::json!({"item_ids": [1]}))
+            .execute_todo_tool(
+                ToolType::TodoComplete,
+                &serde_json::json!({"item_ids": [1]})
+            )
             .is_err());
         blazer
             .execute_todo_tool(
