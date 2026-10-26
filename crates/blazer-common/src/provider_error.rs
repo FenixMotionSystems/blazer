@@ -55,6 +55,22 @@ const RATE_LIMIT_PATTERNS: &[&str] = &[
     "throttled",
 ];
 
+/// A connection that dropped mid-answer, wherever the drop happened: between
+/// a gateway and its model (LiteLLM's "APIConnectionError", aiohttp's
+/// "Response payload is not completed") or between Blazer and the provider.
+/// Transient by nature, whatever status the text happens to carry.
+const CONNECTION_DROP_PATTERNS: &[&str] = &[
+    "apiconnectionerror",
+    "response payload is not completed",
+    "transferencodingerror",
+    "error decoding response body",
+    "connection reset",
+    "connection closed before message completed",
+    "incomplete message",
+    "unexpected eof",
+    "broken pipe",
+];
+
 const AUTH_PATTERNS: &[&str] = &[
     "invalid api key",
     "invalid_api_key",
@@ -118,6 +134,9 @@ pub fn classify(http_status: Option<u16>, message: &str) -> ProviderErrorKind {
     }
     if matches_any(&lower, RATE_LIMIT_PATTERNS) {
         return ProviderErrorKind::RateLimit;
+    }
+    if matches_any(&lower, CONNECTION_DROP_PATTERNS) {
+        return ProviderErrorKind::ServerError;
     }
 
     // 403 from a gateway is a throttle as often as it is a refusal, and the
@@ -210,6 +229,22 @@ mod tests {
         assert_eq!(classify(None, "responses HTTP 502: bad gateway"), ProviderErrorKind::ServerError);
         assert_eq!(classify(None, "HTTP 429: slow down"), ProviderErrorKind::RateLimit);
         assert_eq!(classify(None, "something odd happened"), ProviderErrorKind::Other);
+    }
+
+    /// 2026-10-26: a connection the provider dropped mid-answer killed the
+    /// turn. PrimaLabs' gateway reported its own lost upstream with a "400" in
+    /// the text, read as a bad request; a Blazer server restarting mid-stream
+    /// read as nothing at all. Both are worth the same retry as a 503.
+    #[test]
+    fn a_dropped_connection_is_retried_like_a_server_error() {
+        for body in [
+            "the provider sent an error inside the stream: APIConnectionError: OpenAIException - Response payload is not completed: <TransferEncodingError: 400, message='Not enough data to satisfy transfer length header.'>",
+            "stream chunk error: error decoding response body",
+            "connection reset by peer",
+        ] {
+            assert_eq!(classify(None, body), ProviderErrorKind::ServerError, "{body}");
+            assert!(is_retryable(classify(None, body)));
+        }
     }
 
     /// Found reviewing the 403 change (2026-10-08): a credential refusal
