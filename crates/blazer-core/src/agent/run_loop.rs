@@ -2710,6 +2710,34 @@ impl Agent {
             // below and reported "context nearly full" as an error with 13%
             // of the window used (2026-10-08).
             if stopped_for_repetition {
+                // The turn is over and must say so: without this the TUI kept
+                // "Razonando…" and the half reply on screen, nothing running
+                // (2026-10-26).
+                let _ = self
+                    .event_tx
+                    .send(AgentMessage::ResponseComplete {
+                        tokens_used: total_input_tokens + total_output_tokens,
+                        duration_ms: total_duration_ms.max(elapsed_ms_u64(loop_started)),
+                        estimated_context_tokens: self.estimated_context_tokens_now(None),
+                        max_context_tokens: self.compaction_config.max_context_tokens,
+                        compaction_trigger_tokens: self.compaction_config.trigger_threshold(),
+                        last_input_tokens: last_call_input_tokens,
+                        last_output_tokens: last_call_output_tokens,
+                        turn_input_tokens: total_input_tokens as u64,
+                        turn_output_tokens: total_output_tokens as u64,
+                        turn_cached_input_tokens: if cache_split_missing {
+                            None
+                        } else {
+                            turn_cached_input_tokens
+                        },
+                        turn_cache_write_input_tokens: if cache_write_missing {
+                            None
+                        } else {
+                            turn_cache_write_input_tokens
+                        },
+                        finish_reason: last_finish_reason.clone(),
+                    })
+                    .await;
                 return Ok(());
             }
 
@@ -3048,6 +3076,46 @@ pub(crate) mod native_loop_tests {
             std::fs::read_to_string(&target).unwrap(),
             "uno\nDOS\ntres\n"
         );
+    }
+
+    /// 2026-10-26: a turn ended by the repetition brake never said it ended.
+    /// The TUI kept "Razonando…" and the half-written reply on screen with
+    /// nothing running, until the person typed again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_turn_stopped_for_repetition_still_announces_its_end() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("f.txt");
+        std::fs::write(&target, "x\n").unwrap();
+        let read = format!(
+            "<tool_call>{{\"name\": \"read_file\", \"arguments\": {{\"path\": \"{}\"}}}}</tool_call>",
+            target.display()
+        );
+        let provider = Arc::new(ScriptedProvider::new(
+            (0..4)
+                .map(|_| vec![StreamEvent::Token { content: read.clone() }, done()])
+                .collect(),
+        ));
+        let (event_tx, mut event_rx) = mpsc::channel(512);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("repeat-end".into())
+            .permission_mode(PermissionMode::Yolo)
+            .build(event_tx)
+            .expect("agent builds");
+        agent.run_with_images("lee".into(), vec![]).await.unwrap();
+        drop(agent);
+        let mut ended = false;
+        let mut stopped = false;
+        while let Some(event) = event_rx.recv().await {
+            match event {
+                AgentMessage::SkillNotice { text } if text.contains("Turno detenido") => stopped = true,
+                AgentMessage::ResponseComplete { .. } => ended = true,
+                _ => {}
+            }
+        }
+        assert!(stopped, "the brake fired");
+        assert!(ended, "and the turn said it was over");
     }
 
     /// Compaction used to send its own system prompt and the history pasted
