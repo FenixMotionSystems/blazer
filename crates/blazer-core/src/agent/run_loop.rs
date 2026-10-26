@@ -3,6 +3,14 @@ use super::skill_reflection::{
 };
 use super::*;
 
+/// Whether a finished call failed. Every branch above turns a tool's `Err`
+/// into "Error: …" text for the model; reporting those as success painted a
+/// green ✓ on calls that did nothing (2026-10-26: nine edit_file calls in a
+/// row, each "Missing 'edits'", each shown ok).
+pub(crate) fn tool_result_failed(precomputed_is_error: bool, result: &str) -> bool {
+    precomputed_is_error || result.starts_with("Error: ")
+}
+
 #[cfg(test)]
 async fn receive_background_completion(agent: &mut Agent) -> (String, String, bool) {
     let event = tokio::time::timeout(
@@ -1103,6 +1111,20 @@ impl Agent {
                         parsed
                     }
                 };
+                // Structure the model sent JSON-encoded (`"edits": "[…]"`)
+                // reaches the tool as the structure the schema declares.
+                let tool_calls: Vec<crate::tools::parser::ToolCallRequest> = tool_calls
+                    .into_iter()
+                    .map(|mut call| {
+                        if let Some(tool) = tool_type_from_name(&call.name) {
+                            blazer_common::tools::coerce_arguments_to_schema(
+                                &tool.parameters_schema(),
+                                &mut call.arguments,
+                            );
+                        }
+                        call
+                    })
+                    .collect();
                 let visible_response = strip_model_internal_blocks(&full_response);
                 let internal_only = is_model_internal_only_response(&visible_response);
                 // Stronger evidence than any guess about intent: the model
@@ -2506,14 +2528,15 @@ impl Agent {
                     }
 
                     // Notify host of completion
+                    let failed = tool_result_failed(precomputed_is_error, &result_str);
                     let _ = self
                         .event_tx
                         .send(AgentMessage::ToolCompleted {
                             tool_id: tool_id.clone(),
                             result: ToolResult {
-                                success: !precomputed_is_error,
+                                success: !failed,
                                 output: result_str.clone(),
-                                error: precomputed_is_error.then(|| result_str.clone()),
+                                error: failed.then(|| result_str.clone()),
                             },
                         })
                         .await;
@@ -11225,5 +11248,17 @@ mod swarm_scope_tests {
             crate::swarm_store::SwarmStatus::Active,
             "the source swarm stays open"
         );
+    }
+}
+
+#[cfg(test)]
+mod tool_result_status_tests {
+    use super::tool_result_failed;
+
+    #[test]
+    fn a_tool_error_is_reported_as_a_failure() {
+        assert!(tool_result_failed(false, "Error: Missing 'edits' or 'old_string' argument"));
+        assert!(tool_result_failed(true, "lo que sea"));
+        assert!(!tool_result_failed(false, "Edited ui/titlebar.slint (+1 -0)"));
     }
 }

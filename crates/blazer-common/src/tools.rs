@@ -1233,7 +1233,7 @@ impl ToolType {
                             },
                             "edits": {
                                 "type": "array",
-                                "description": "Precise line-range edits. Line numbers are 1-indexed and inclusive.",
+                                "description": "Precise line-range edits. Line numbers are 1-indexed and inclusive. A list of {old_string, new_string, replace_all?} also works: applied in order, written only if all apply.",
                                 "items": {
                                     "type": "object",
                                     "properties": {
@@ -5333,5 +5333,76 @@ mod shipped_example_configs {
                 entry.id
             );
         }
+    }
+}
+
+/// Arguments a model sent JSON-encoded where the schema wants structure:
+/// `"edits": "[{…}]"` for an array (MiMo V2.6 Pro, native mode, 2026-10-26).
+/// A top-level string becomes the array or object the schema declares for it
+/// (in any `oneOf`/`anyOf` branch) when it parses as exactly that; anything
+/// else is left as sent, for the tool to reject with its own message.
+pub fn coerce_arguments_to_schema(schema: &serde_json::Value, args: &mut serde_json::Value) {
+    fn declared_types<'a>(schema: &'a serde_json::Value, key: &str, out: &mut Vec<&'a str>) {
+        if let Some(t) = schema
+            .get("properties")
+            .and_then(|p| p.get(key))
+            .and_then(|p| p.get("type"))
+            .and_then(|t| t.as_str())
+        {
+            out.push(t);
+        }
+        for branch_key in ["oneOf", "anyOf", "allOf"] {
+            if let Some(branches) = schema.get(branch_key).and_then(|b| b.as_array()) {
+                for branch in branches {
+                    declared_types(branch, key, out);
+                }
+            }
+        }
+    }
+    let Some(object) = args.as_object_mut() else {
+        return;
+    };
+    for (key, value) in object.iter_mut() {
+        let Some(raw) = value.as_str() else {
+            continue;
+        };
+        let mut types = Vec::new();
+        declared_types(schema, key, &mut types);
+        let trimmed = raw.trim();
+        let parsed = match serde_json::from_str::<serde_json::Value>(trimmed) {
+            Ok(parsed) => parsed,
+            Err(_) => continue,
+        };
+        let fits = (parsed.is_array() && types.contains(&"array"))
+            || (parsed.is_object() && types.contains(&"object"));
+        if fits {
+            *value = parsed;
+        }
+    }
+}
+
+#[cfg(test)]
+mod argument_coercion_tests {
+    use super::*;
+
+    // 2026-10-26, MiMo V2.6 Pro in native mode: edit_file's `edits` arrived as
+    // a JSON-encoded string, "[{…}]". The tool wants an array, answered
+    // "Missing 'edits'", and the agent looped on it until the repeat brake.
+    #[test]
+    fn a_stringified_array_argument_becomes_the_array() {
+        let mut args = serde_json::json!({
+            "path": "ui/titlebar.slint",
+            "edits": "[{\"old_string\": \"a\", \"new_string\": \"b\"}]"
+        });
+        coerce_arguments_to_schema(&ToolType::EditFile.parameters_schema(), &mut args);
+        assert_eq!(args["edits"][0]["old_string"], "a");
+        assert_eq!(args["path"], "ui/titlebar.slint", "strings stay strings");
+    }
+
+    #[test]
+    fn a_string_that_is_not_the_declared_shape_is_left_alone() {
+        let mut args = serde_json::json!({"path": "x", "edits": "no es json"});
+        coerce_arguments_to_schema(&ToolType::EditFile.parameters_schema(), &mut args);
+        assert_eq!(args["edits"], "no es json");
     }
 }

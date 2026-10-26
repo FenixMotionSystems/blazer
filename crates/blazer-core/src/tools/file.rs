@@ -195,6 +195,31 @@ pub async fn edit_file(args: &Value) -> anyhow::Result<String> {
     let _lock_guard = acquire_edit_lock(path).await;
 
     let content = fs::read_to_string(path).await?;
+    // The multi-edit shape models reach for: a list of string replacements,
+    // applied in order to one file, written only when every one applies.
+    if let Some(edits) = args
+        .get("edits")
+        .and_then(|v| v.as_array())
+        .filter(|edits| !edits.is_empty() && edits.iter().all(|e| e.get("old_string").is_some()))
+    {
+        let mut updated = content.clone();
+        for (index, edit) in edits.iter().enumerate() {
+            let old_string = edit.get("old_string").and_then(|v| v.as_str()).unwrap_or("");
+            let new_string = edit
+                .get("new_string")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("Edit {}: missing 'new_string'", index + 1))?;
+            let replace_all = edit
+                .get("replace_all")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            updated = replace_string(&updated, old_string, new_string, replace_all).map_err(
+                |e| anyhow::anyhow!("Edit {} of {}: {e}. Nothing was written.", index + 1, edits.len()),
+            )?;
+        }
+        write_atomic(path, &updated).await?;
+        return Ok(edit_summary_with_diff(path, &content, &updated));
+    }
     if let Some(edits) = args.get("edits").and_then(|v| v.as_array()) {
         let lines: Vec<&str> = content.lines().collect();
         let mut new_lines = lines.clone();
@@ -247,8 +272,23 @@ pub async fn edit_file(args: &Value) -> anyhow::Result<String> {
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
+    let updated = replace_string(&content, old_string, new_string, replace_all)?;
+    write_atomic(path, &updated).await?;
+    Ok(edit_summary_with_diff(path, &content, &updated))
+}
+
+/// One exact replacement: `old_string` must match once, or `replace_all`.
+fn replace_string(
+    content: &str,
+    old_string: &str,
+    new_string: &str,
+    replace_all: bool,
+) -> anyhow::Result<String> {
     if old_string == new_string {
         anyhow::bail!("'new_string' must be different from 'old_string'");
+    }
+    if old_string.is_empty() {
+        anyhow::bail!("'old_string' is empty");
     }
 
     let occurrences = content.matches(old_string).count();
@@ -262,14 +302,11 @@ pub async fn edit_file(args: &Value) -> anyhow::Result<String> {
         );
     }
 
-    let updated = if replace_all {
+    Ok(if replace_all {
         content.replace(old_string, new_string)
     } else {
         content.replacen(old_string, new_string, 1)
-    };
-
-    write_atomic(path, &updated).await?;
-    Ok(edit_summary_with_diff(path, &content, &updated))
+    })
 }
 
 /// List directory contents with metadata.
@@ -420,6 +457,47 @@ mod tests {
         assert!(
             !out.contains("Lines 11-3"),
             "must not emit a nonsensical start>end range header, got:\n{out}"
+        );
+    }
+
+    // 2026-10-26, MiMo: `edits` as a list of {old_string, new_string} — the
+    // multi-edit shape models expect — fell into the line-range branch and
+    // failed. Each one applies in order, and nothing is written unless all do.
+    #[tokio::test]
+    async fn edits_of_string_replacements_apply_in_order_or_not_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.slint");
+        std::fs::write(&path, "import A;\nwidth: 32px;\n").unwrap();
+        let path_str = path.to_string_lossy().to_string();
+
+        edit_file(&json!({
+            "path": path_str,
+            "edits": [
+                {"old_string": "import A;", "new_string": "import A;\nimport B;"},
+                {"old_string": "32px", "new_string": "38px"}
+            ]
+        }))
+        .await
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "import A;\nimport B;\nwidth: 38px;\n"
+        );
+
+        let err = edit_file(&json!({
+            "path": path_str,
+            "edits": [
+                {"old_string": "38px", "new_string": "40px"},
+                {"old_string": "no existe", "new_string": "x"}
+            ]
+        }))
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("2"), "names the failing edit: {err}");
+        assert!(
+            std::fs::read_to_string(&path).unwrap().contains("38px"),
+            "nothing written when one edit fails"
         );
     }
 
