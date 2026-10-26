@@ -997,9 +997,7 @@ impl AgentBuilder {
         if let Some(plans_note) = plans_note {
             history.push(ChatMessage::text("user", plans_note));
         }
-        if let Some(skills_note) = skills_note {
-            history.push(ChatMessage::text("user", skills_note));
-        }
+
         let current_tokens = estimate_context_window_tokens(
             &persisted_entries,
             None,
@@ -1105,7 +1103,11 @@ impl AgentBuilder {
             compaction_config,
             current_tokens,
             hooks,
-            pending_system_reminders: new_day_note.into_iter().chain(free_lists_note).collect(),
+            pending_system_reminders: new_day_note
+                .into_iter()
+                .chain(free_lists_note)
+                .chain(skills_note)
+                .collect(),
             generation_tiers_seen,
             pending_user_reminders: Vec::new(),
             pending_injection_images: Vec::new(),
