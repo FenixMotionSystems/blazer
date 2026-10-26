@@ -2004,7 +2004,7 @@ impl ToolType {
                     "quality": { "type": "string", "description": "\"low\", \"medium\", \"high\" — where the model offers it; higher costs more." },
                     "count": { "type": "integer", "description": "How many images (default 1). Each one costs." },
                     "output_format": { "type": "string", "description": "\"png\", \"jpeg\" or \"webp\"." },
-                    "background": { "type": "string", "description": "\"transparent\", \"opaque\" or \"auto\", where supported." },
+                    "background": { "type": "string", "description": "\"transparent\", \"opaque\" or \"auto\", where supported. For a cut-out (product, icon, sticker) use \"transparent\" instead of asking for a plain backdrop in the prompt." },
                     "seed": { "type": "integer" },
                     "model_options": { "type": "object", "description": "Switches particular to the chosen model, by name (for example {\"enable_prompt_expansion\": false}). Usually left out: the person sets them on the approval card." },
                     "description": { "type": "string", "description": "One sentence for the person: what this image is for." }

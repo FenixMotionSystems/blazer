@@ -109,7 +109,6 @@ const NOT_SWITCHES: &[&str] = &[
     "seed",
     "negative_prompt",
     "output_format",
-    "background",
     "enable_safety_checker",
     "safety_tolerance",
     "sync_mode",

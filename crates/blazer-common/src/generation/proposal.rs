@@ -102,6 +102,10 @@ const OWNED: &[&str] = &[
     "count",
 ];
 
+/// Switches on the card that are also arguments of the call, so the model can
+/// set them too: they live in the call, not in `model_options`.
+const CALL_SWITCHES: &[&str] = &["background"];
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct GenerationProposal {
     pub kind: GenerationKind,
@@ -400,11 +404,21 @@ impl GenerationProposal {
 
     /// What the person (or the model) set for one of those switches.
     pub fn option_setting(&self, name: &str) -> Option<&Value> {
+        if CALL_SWITCHES.contains(&name) {
+            return self.extras.get(name);
+        }
         self.extras.get("model_options")?.as_object()?.get(name)
     }
 
     /// Set one switch, or put it back to the model's own default with `None`.
     pub fn set_option_setting(&mut self, name: &str, value: Option<Value>) {
+        if CALL_SWITCHES.contains(&name) {
+            match value {
+                Some(value) => self.extras.insert(name.to_string(), value),
+                None => self.extras.remove(name),
+            };
+            return;
+        }
         let mut options = self
             .extras
             .get("model_options")
@@ -442,6 +456,11 @@ impl GenerationProposal {
             .unwrap_or_default();
         for name in stale {
             self.set_option_setting(&name, None);
+        }
+        for name in CALL_SWITCHES {
+            if !offered.iter().any(|m| m.name == *name) {
+                self.set_option_setting(name, None);
+            }
         }
     }
 
@@ -648,6 +667,34 @@ mod tests {
             !proposal.option_values(&sunburst).efforts.is_empty(),
             "GPT Image 2.5 takes a quality setting"
         );
+    }
+
+    // 2026-10-27: GPT Image can cut the background out, but the card had no
+    // row for it; only the model could ask, through the call's `background`.
+    #[test]
+    fn the_card_offers_the_background_and_writes_it_to_the_call() {
+        let mut call = image_call();
+        call["model"] = json!("sunburst");
+        call["background"] = json!("opaque");
+        let mut proposal = GenerationProposal::from_args(GenerationKind::Image, &call).unwrap();
+        let sunburst = proposal.resolve(&tiers(), &catalog()).unwrap();
+        let background = proposal
+            .extra_options(&sunburst)
+            .into_iter()
+            .find(|o| o.name == "background")
+            .expect("GPT Image offers a background row");
+        assert!(background.choices.contains(&"transparent".to_string()));
+        assert_eq!(proposal.option_setting("background"), Some(&json!("opaque")));
+
+        proposal.set_option_setting("background", Some(json!("transparent")));
+        let args = proposal.to_args();
+        assert_eq!(args["background"], "transparent");
+        assert!(args.get("model_options").is_none(), "{args}");
+
+        proposal.model = "muse".into();
+        let muse = proposal.resolve(&tiers(), &catalog()).unwrap();
+        proposal.keep_only_options(&proposal.extra_options(&muse));
+        assert!(proposal.to_args().get("background").is_none());
     }
 
     #[test]
