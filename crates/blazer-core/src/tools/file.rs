@@ -60,6 +60,18 @@ async fn write_atomic(path: &str, content: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Image types `ImageAttachment::from_path` gives the right MIME type.
+fn is_viewable_image(path: &str) -> bool {
+    matches!(
+        Path::new(path)
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("png" | "jpg" | "jpeg" | "webp" | "gif")
+    )
+}
+
 /// Read a file's contents, with optional line offset and limit.
 ///
 /// - `offset`: 1-indexed line to start from (default: 1)
@@ -85,7 +97,23 @@ pub async fn read_file(args: &Value) -> anyhow::Result<String> {
         .map(|v| v as usize)
         .or(Some(DEFAULT_READ_FILE_LINE_LIMIT));
 
-    let content = fs::read_to_string(path).await?;
+    // An image comes back as the `path:` line that `extract_tool_result_images`
+    // lifts into an image block, the way generate_image hands over its output.
+    if is_viewable_image(path) {
+        let size_kb = fs::metadata(path).await?.len().div_ceil(1024);
+        let absolute = std::path::absolute(path)?;
+        return Ok(format!(
+            "[Image file, {size_kb} KB: attached below so you can see it]\npath: {}",
+            absolute.display()
+        ));
+    }
+
+    let bytes = fs::read(path).await?;
+    let content = String::from_utf8(bytes).map_err(|_| {
+        anyhow::anyhow!(
+            "'{path}' is a binary file, not text: read_file shows text files and images (png, jpg, webp, gif) only."
+        )
+    })?;
     let total_lines: Vec<&str> = content.lines().collect();
     let total = total_lines.len();
 
@@ -524,6 +552,41 @@ mod tests {
             !out.contains("Lines 11-3"),
             "must not emit a nonsensical start>end range header, got:\n{out}"
         );
+    }
+
+    // 2026-10-27, studio-deck: asked to look at a reference photo, MiMo called
+    // read_file on the .jpg and got "stream did not contain valid UTF-8", so
+    // it concluded it could not see files on disk. An image is handed back as
+    // the `path:` line that lifts it to the model, like generate_image does.
+    #[tokio::test]
+    async fn reading_an_image_hands_it_to_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ref.JPG");
+        std::fs::write(&path, [0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10]).unwrap();
+
+        let out = read_file(&json!({ "path": path.to_string_lossy() }))
+            .await
+            .unwrap();
+
+        let (_, images) = crate::agent::extract_tool_result_images(&out);
+        assert_eq!(images.len(), 1, "got:\n{out}");
+        assert_eq!(images[0].path, path.to_string_lossy());
+        assert_eq!(images[0].mime_type, "image/jpeg");
+    }
+
+    #[tokio::test]
+    async fn a_binary_file_says_so_instead_of_a_utf8_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("firmware.bin");
+        std::fs::write(&path, [0x00, 0xFF, 0xFE, 0x80]).unwrap();
+
+        let err = read_file(&json!({ "path": path.to_string_lossy() }))
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("binary"), "got: {err}");
+        assert!(!err.contains("UTF-8"), "got: {err}");
     }
 
     // 2026-10-26, MiMo: `edits` as a list of {old_string, new_string} — the

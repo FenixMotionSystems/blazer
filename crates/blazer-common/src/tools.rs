@@ -650,7 +650,7 @@ impl ToolType {
 
     pub fn description(&self) -> &str {
         match self {
-            Self::ReadFile => "Read file contents with optional offset/limit for large files",
+            Self::ReadFile => "Read a text file with optional offset/limit for large files; an image (png, jpg, webp, gif) is shown to you",
             Self::WriteFile => "Create or overwrite a file with full content",
             Self::EditFile => {
                 "Edit a file by replacing old_string with new_string (old_string must match exactly one place — add surrounding context to disambiguate, or replace_all)"

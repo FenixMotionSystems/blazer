@@ -2068,6 +2068,7 @@ fn build_local_host_manifest(
             "imageAnalysisTool": advertise_image_analysis,
             "notes": [
                 "When nativeVisionInput is true, attached images are in the prompt as image content blocks.",
+                "To look at an image file on disk (png, jpg, webp, gif), call read_file on it.",
                 if advertise_image_analysis {
                     "The image_analysis tool is available for images the main model cannot see natively."
                 } else {
