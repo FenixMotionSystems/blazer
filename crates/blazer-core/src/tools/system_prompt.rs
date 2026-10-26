@@ -219,6 +219,9 @@ fn should_expose_in_prompt(
             | ToolType::TodoComplete
             | ToolType::TodoReorder
             | ToolType::TodoRead
+            | ToolType::TodoLists
+            | ToolType::TodoTake
+            | ToolType::TodoRelease
             | ToolType::PlanList
             | ToolType::PlanRead
             | ToolType::PlanWrite
@@ -496,6 +499,9 @@ You are the parent agent — work subagent-first to keep your own context small.
                 | ToolType::TodoComplete
                 | ToolType::TodoReorder
                 | ToolType::TodoRead
+                | ToolType::TodoLists
+                | ToolType::TodoTake
+                | ToolType::TodoRelease
         )
     });
     let todo_rules = if has_todo_tools {
@@ -506,6 +512,7 @@ You are the parent agent — work subagent-first to keep your own context small.
 - While any work remains, one item MUST be in_progress. No item is in_progress only when everything is finished. If you are working and nothing is marked, the list has gone stale — fix it before continuing.
 - The list is the only progress anyone else can see. Your reasoning is not visible and your tool calls do not say which step they serve, so an unmarked list means the person watching has no idea where you are.
 - Re-plan when scope changes: add/edit items instead of silently drifting.
+- Lists belong to the project and each has an id (L1, L2…). You hold at most one. Your first todo_create names it (list_name); later calls add to it. Other sessions' lists are not yours: todo_lists shows them, and you take a free one (todo_take) only when your task continues it — ask the person first. todo_release lets yours go when you stop working on it.
 "#
     } else {
         ""

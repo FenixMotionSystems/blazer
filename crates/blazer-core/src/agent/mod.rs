@@ -85,7 +85,7 @@ use crate::session::{
 };
 use crate::swarm_event::{AgentEventEnvelope, AgentSessionId};
 use crate::swarm_runtime::{DrainReport, MailboxHub};
-use crate::todo::{TodoItem, TodoList, TodoPriority, TodoStatus};
+use crate::todo::{TodoItem, TodoList, TodoPriority, TodoStatus, TodoStore};
 use crate::tools::{
     is_read_only, parse_tool_calls, tool_type_from_name, McpToolEntry, ToolExecutor, ToolType,
 };
@@ -187,8 +187,10 @@ pub struct Agent {
     is_subagent: bool,
 
     // Todo list
+    /// The list hooked to this session; unstored (empty id) until the first
+    /// todo_create or todo_take.
     todo_list: TodoList,
-    todo_path: PathBuf,
+    todo_store: TodoStore,
     plans_dir: PathBuf,
 
     // Compaction
@@ -435,6 +437,9 @@ fn allows_tool_without_host_approval_pure(
                 | ToolType::TodoComplete
                 | ToolType::TodoReorder
                 | ToolType::TodoRead
+                | ToolType::TodoLists
+                | ToolType::TodoTake
+                | ToolType::TodoRelease
                 | ToolType::WriteFile
                 | ToolType::EditFile
                 | ToolType::MoveFile
@@ -1632,7 +1637,32 @@ impl Agent {
     }
 
     fn persist_todos(&self) -> anyhow::Result<()> {
-        self.todo_list.save_to_path(&self.todo_path)
+        if self.todo_list.list_id().is_empty() {
+            return Ok(());
+        }
+        self.todo_store
+            .save(&self.todo_list, self.session.session_id())
+    }
+
+    /// The list a todo call works on: this session's, or a new one named
+    /// `list_name` (or after `fallback`) when it holds none or asks for a
+    /// fresh one.
+    fn todo_list_for_create(&mut self, list_name: Option<&str>, fallback: &str) -> anyhow::Result<()> {
+        if self.todo_list.list_id().is_empty() || list_name.is_some() {
+            let name = list_name.unwrap_or(fallback);
+            self.todo_list = self.todo_store.create(self.session.session_id(), name)?;
+        }
+        Ok(())
+    }
+
+    fn require_todo_list(&self) -> anyhow::Result<()> {
+        if self.todo_list.list_id().is_empty() {
+            anyhow::bail!(
+                "You hold no todo list. Start one with todo_create (give it a list_name), \
+                 or see the project's lists with todo_lists."
+            );
+        }
+        Ok(())
     }
 
     fn persist_plan_markdown(
@@ -1683,7 +1713,12 @@ impl Agent {
         if self.todo_list.is_empty() {
             summary.to_string()
         } else {
-            format!("{}\n\n{}", summary, self.todo_list.render_for_humans())
+            format!(
+                "{}\n\n{}\n{}",
+                summary,
+                self.todo_list.headline(),
+                self.todo_list.render_for_humans()
+            )
         }
     }
 
@@ -1698,6 +1733,18 @@ impl Agent {
                     .get("items")
                     .and_then(|value| value.as_array())
                     .ok_or_else(|| anyhow::anyhow!("todo_create requires an 'items' array"))?;
+                let list_name = args
+                    .get("list_name")
+                    .and_then(|value| value.as_str())
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty());
+                let first_title = items
+                    .first()
+                    .and_then(|item| item.get("title"))
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("Tareas")
+                    .to_string();
+                self.todo_list_for_create(list_name, &first_title)?;
                 let mut created = Vec::new();
                 for item in items {
                     let title = item
@@ -1718,6 +1765,7 @@ impl Agent {
                 self.render_todo_tool_output(&format!("Created {} todo item(s).", created.len()))
             }
             ToolType::TodoEdit => {
+                self.require_todo_list()?;
                 let item_id = args
                     .get("item_id")
                     .and_then(|value| value.as_u64())
@@ -1745,6 +1793,7 @@ impl Agent {
                 self.render_todo_tool_output(&format!("Updated todo #{}.", updated_id))
             }
             ToolType::TodoDelete => {
+                self.require_todo_list()?;
                 let item_ids = args
                     .get("item_ids")
                     .and_then(|value| value.as_array())
@@ -1760,6 +1809,7 @@ impl Agent {
                 self.render_todo_tool_output(&format!("Deleted {} todo item(s).", deleted.len()))
             }
             ToolType::TodoComplete => {
+                self.require_todo_list()?;
                 let item_ids = args
                     .get("item_ids")
                     .and_then(|value| value.as_array())
@@ -1778,6 +1828,7 @@ impl Agent {
                 ))
             }
             ToolType::TodoReorder => {
+                self.require_todo_list()?;
                 let order = args
                     .get("order")
                     .and_then(|value| value.as_array())
@@ -1789,7 +1840,56 @@ impl Agent {
                 self.persist_todos()?;
                 self.render_todo_tool_output("Reordered todo list.")
             }
-            ToolType::TodoRead => self.todo_list.render_for_humans(),
+            ToolType::TodoRead if self.todo_list.list_id().is_empty() => {
+                "You hold no todo list. todo_create starts one; todo_lists shows the project's."
+                    .to_string()
+            }
+            ToolType::TodoRead => format!(
+                "{}\n{}",
+                self.todo_list.headline(),
+                self.todo_list.render_for_humans()
+            ),
+            ToolType::TodoLists => {
+                let me = self.session.session_id();
+                let lists = self.todo_store.all();
+                if lists.is_empty() {
+                    "This project has no todo lists.".to_string()
+                } else {
+                    lists
+                        .iter()
+                        .map(|list| {
+                            let holder = match list.owner() {
+                                Some(o) if o.session_id == me => "yours".to_string(),
+                                Some(o) if o.is_live() => {
+                                    format!("held by session {}", o.session_id)
+                                }
+                                _ => "free".to_string(),
+                            };
+                            format!("{} [{}]", list.headline(), holder)
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                }
+            }
+            ToolType::TodoTake => {
+                let list_id = args
+                    .get("list_id")
+                    .and_then(|value| value.as_str())
+                    .map(str::trim)
+                    .ok_or_else(|| anyhow::anyhow!("todo_take requires list_id"))?;
+                self.todo_list = self
+                    .todo_store
+                    .take(self.session.session_id(), list_id)
+                    .map_err(anyhow::Error::msg)?;
+                self.render_todo_tool_output(&format!("{list_id} is now your list."))
+            }
+            ToolType::TodoRelease => {
+                self.require_todo_list()?;
+                let id = self.todo_list.list_id().to_string();
+                self.todo_store.release(&id).map_err(anyhow::Error::msg)?;
+                self.todo_list = TodoList::new();
+                format!("Released {id}: it stays in the project, free for any session.")
+            }
             _ => {
                 return Err(anyhow::anyhow!(
                     "Unsupported todo tool {}",
@@ -3286,12 +3386,12 @@ impl Agent {
     }
 
     pub async fn update_todo_list(&mut self, new_list: Vec<TodoItem>) -> anyhow::Result<()> {
-        let mut todo_list = TodoList::new();
+        self.todo_list_for_create(None, "Tareas")?;
+        self.todo_list.clear_items();
         for item in new_list {
-            let created_id = todo_list.create(item.title, item.priority).id;
-            let _ = todo_list.edit(created_id, None, None, Some(item.status));
+            let created_id = self.todo_list.create(item.title, item.priority).id;
+            let _ = self.todo_list.edit(created_id, None, None, Some(item.status));
         }
-        self.todo_list = todo_list;
         self.persist_todos()?;
         Ok(())
     }
@@ -7049,7 +7149,9 @@ impl Agent {
                 .and_then(|value| value.as_array())
                 .cloned()
                 .unwrap_or_default();
-            let mut list = TodoList::new();
+            self.todo_list_for_create(None, "Tareas")?;
+            let mut list = std::mem::take(&mut self.todo_list);
+            list.clear_items();
             for item in items {
                 let title = item
                     .get("title")
@@ -7448,6 +7550,59 @@ mod host_reminder_tests {
             agent.tool_requires_approval(&ToolType::GenerateImage),
             "money still asks in yolo"
         );
+    }
+
+    // Design 2026-09-18 / decided 2026-10-26: two sessions in one project each
+    // work their own list; the next session is told about free ones and only
+    // reads them until it takes one.
+    #[tokio::test]
+    async fn sessions_of_one_project_keep_their_own_todo_lists() {
+        let store_dir = tempfile::TempDir::new().unwrap();
+        let workspace = tempfile::TempDir::new().unwrap();
+        let build = |sid: &str| {
+            let (event_tx, _event_rx) = mpsc::channel(8);
+            AgentBuilder::new()
+                .main_provider(Arc::new(FakeLlmProvider {
+                    response: "ok".into(),
+                }))
+                .session_store_dir(store_dir.path().to_path_buf())
+                .session_id(sid.into())
+                .workspace_root(workspace.path().to_path_buf())
+                .build(event_tx)
+                .expect("agent builds")
+        };
+        let mut deck = build("deck");
+        deck.execute_todo_tool(
+            ToolType::TodoCreate,
+            &serde_json::json!({"list_name": "Deck: estilo", "items": [{"title": "tema"}]}),
+        )
+        .unwrap();
+        let mut blazer = build("blazer");
+        assert!(blazer.todo_list.is_empty(), "another session's list is not mine");
+        assert!(blazer
+            .execute_todo_tool(ToolType::TodoComplete, &serde_json::json!({"item_ids": [1]}))
+            .is_err());
+        blazer
+            .execute_todo_tool(
+                ToolType::TodoCreate,
+                &serde_json::json!({"items": [{"title": "permisos"}]}),
+            )
+            .unwrap();
+        assert_eq!(blazer.todo_list.list_id(), "L2");
+
+        // The deck session comes back to its own list.
+        let deck_again = build("deck");
+        assert_eq!(deck_again.todo_list.list_id(), "L1");
+        assert_eq!(deck_again.todo_list.read()[0].title, "tema");
+
+        // Released, a new session is told about it but does not hold it.
+        deck_again.todo_store.release("L1").unwrap();
+        let fresh = build("fresh");
+        assert!(fresh.todo_list.list_id().is_empty());
+        assert!(fresh
+            .pending_system_reminders
+            .iter()
+            .any(|note| note.contains("L1") && note.contains("todo_take")));
     }
 
     #[tokio::test]

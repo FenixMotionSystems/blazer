@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 // =============================================================================
@@ -81,16 +81,74 @@ pub struct TodoItem {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TodoList {
+    /// `L<n>`, made by [`TodoStore`]. Empty only for a list never stored.
+    #[serde(default)]
+    list_id: String,
+    /// What the list is for, in words; given by the agent.
+    #[serde(default)]
+    name: String,
+    /// The session the list is hooked to; `None` is free.
+    #[serde(default)]
+    owner: Option<TodoOwner>,
     items: Vec<TodoItem>,
     next_id: u32,
+}
+
+/// Who holds a list. The process fields tell a live hook from one left behind
+/// by a run that ended: when Blazer starts again every list is free.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct TodoOwner {
+    pub session_id: String,
+    pub pid: u32,
+    /// Random per process: a restarted container reuses pid 1.
+    pub instance: String,
 }
 
 impl TodoList {
     pub fn new() -> Self {
         Self {
+            list_id: String::new(),
+            name: String::new(),
+            owner: None,
             items: Vec::new(),
             next_id: 1,
         }
+    }
+
+    /// Drop every item, keeping the list's identity (a "replace all").
+    pub fn clear_items(&mut self) {
+        self.items.clear();
+        self.next_id = 1;
+    }
+
+    pub fn list_id(&self) -> &str {
+        &self.list_id
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn owner(&self) -> Option<&TodoOwner> {
+        self.owner.as_ref()
+    }
+
+    /// Nothing left to do: empty, or every item done.
+    pub fn is_finished(&self) -> bool {
+        self.items.iter().all(|i| i.status == TodoStatus::Done)
+    }
+
+    /// One line for listings: `L3 «name» — 2 pending, 1 in progress, 4 done`.
+    pub fn headline(&self) -> String {
+        let count = |status: TodoStatus| self.items.iter().filter(|i| i.status == status).count();
+        format!(
+            "{} «{}» — {} pending, {} in progress, {} done",
+            self.list_id,
+            self.name,
+            count(TodoStatus::Pending),
+            count(TodoStatus::InProgress),
+            count(TodoStatus::Done)
+        )
     }
 
     /// Get current unix timestamp in seconds.
@@ -395,6 +453,257 @@ impl Default for TodoList {
 }
 
 // =============================================================================
+// TodoStore — the lists of one project, one file each
+// =============================================================================
+
+/// The todo lists of one project (design 2026-09-18, decided 2026-10-26):
+/// `<scope>/todos/L<n>.json`. A list is free or hooked to one session; hooked
+/// is exclusive. A session that had a list gets it back; a new one only reads
+/// the free, unfinished lists and takes one on purpose.
+#[derive(Clone, Debug)]
+pub struct TodoStore {
+    dir: PathBuf,
+}
+
+fn process_instance() -> &'static str {
+    static INSTANCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    INSTANCE.get_or_init(|| uuid::Uuid::new_v4().to_string())
+}
+
+fn this_owner(session_id: &str) -> TodoOwner {
+    TodoOwner {
+        session_id: session_id.to_string(),
+        pid: std::process::id(),
+        instance: process_instance().to_string(),
+    }
+}
+
+#[cfg(unix)]
+fn pid_alive(pid: u32) -> bool {
+    // Signal 0 checks existence only. EPERM means it exists under another user.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(not(unix))]
+fn pid_alive(_pid: u32) -> bool {
+    true
+}
+
+impl TodoOwner {
+    /// Held by a run that is still going.
+    pub fn is_live(&self) -> bool {
+        if self.pid == std::process::id() {
+            self.instance == process_instance()
+        } else {
+            pid_alive(self.pid)
+        }
+    }
+}
+
+impl TodoStore {
+    /// `scope` is the project directory (where plans live). A `todos.json`
+    /// left there by the single shared list of before is imported as a free
+    /// list, so nothing is lost.
+    pub fn new(scope: &Path) -> Self {
+        let store = Self {
+            dir: scope.join("todos"),
+        };
+        let legacy = scope.join("todos.json");
+        if legacy.exists() {
+            if let Ok(mut old) = TodoList::load_from_path(&legacy) {
+                if !old.is_empty() {
+                    old.name = "Lista anterior (todos.json)".into();
+                    old.owner = None;
+                    if store.insert_new(old).is_err() {
+                        return store;
+                    }
+                }
+            }
+            let _ = std::fs::rename(&legacy, scope.join("todos.json.imported"));
+        }
+        store
+    }
+
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    fn path_of(&self, list_id: &str) -> PathBuf {
+        self.dir.join(format!("{list_id}.json"))
+    }
+
+    fn load(&self, list_id: &str) -> Option<TodoList> {
+        let raw = std::fs::read_to_string(self.path_of(list_id)).ok()?;
+        let mut list: TodoList = serde_json::from_str(&raw).ok()?;
+        list.list_id = list_id.to_string();
+        Some(list)
+    }
+
+    /// Every list of the project, by id.
+    pub fn all(&self) -> Vec<TodoList> {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else {
+            return Vec::new();
+        };
+        let mut lists: Vec<TodoList> = entries
+            .flatten()
+            .filter_map(|entry| {
+                let name = entry.file_name().to_string_lossy().to_string();
+                let id = name.strip_suffix(".json")?;
+                id.strip_prefix('L')?.parse::<u32>().ok()?;
+                self.load(id)
+            })
+            .collect();
+        lists.sort_by_key(|list| list.list_id[1..].parse::<u32>().unwrap_or(0));
+        lists
+    }
+
+    /// Store `list` under the next free id. `create_new` makes two sessions
+    /// racing for the same number take different ones.
+    fn insert_new(&self, mut list: TodoList) -> anyhow::Result<TodoList> {
+        std::fs::create_dir_all(&self.dir)?;
+        let mut n = self
+            .all()
+            .iter()
+            .filter_map(|l| l.list_id[1..].parse::<u32>().ok())
+            .max()
+            .unwrap_or(0)
+            + 1;
+        loop {
+            let id = format!("L{n}");
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(self.path_of(&id))
+            {
+                Ok(_) => {
+                    list.list_id = id;
+                    list.save_to_path(&self.path_of(&list.list_id))?;
+                    return Ok(list);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => n += 1,
+                Err(e) => return Err(e.into()),
+            }
+        }
+    }
+
+    /// The list hooked to `session_id`, re-hooked to this run: a session gets
+    /// its own back as if the harness had never stopped.
+    pub fn hooked_by(&self, session_id: &str) -> Option<TodoList> {
+        let mut list = self
+            .all()
+            .into_iter()
+            .find(|l| l.owner.as_ref().is_some_and(|o| o.session_id == session_id))?;
+        let me = this_owner(session_id);
+        if list.owner.as_ref() != Some(&me) {
+            list.owner = Some(me);
+            let _ = list.save_to_path(&self.path_of(&list.list_id));
+        }
+        Some(list)
+    }
+
+    /// Free lists with work left that `session_id` could take. Free finished
+    /// lists are removed on the way: a list done end to end is not offered.
+    pub fn free_unfinished(&self, session_id: &str) -> Vec<TodoList> {
+        self.all()
+            .into_iter()
+            .filter(|l| match &l.owner {
+                Some(o) if o.session_id == session_id => false,
+                Some(o) => !o.is_live(),
+                None => true,
+            })
+            .filter(|l| {
+                if l.is_finished() {
+                    let _ = std::fs::remove_file(self.path_of(&l.list_id));
+                    false
+                } else {
+                    true
+                }
+            })
+            .collect()
+    }
+
+    /// Unhook whatever `session_id` holds (a session has one list).
+    fn release_session(&self, session_id: &str) {
+        for mut list in self.all() {
+            if list.owner.as_ref().is_some_and(|o| o.session_id == session_id) {
+                list.owner = None;
+                let _ = list.save_to_path(&self.path_of(&list.list_id));
+            }
+        }
+    }
+
+    /// A new list hooked to `session_id`, which lets go of the one it had.
+    pub fn create(&self, session_id: &str, name: &str) -> anyhow::Result<TodoList> {
+        self.release_session(session_id);
+        let mut list = TodoList::new();
+        list.name = name.trim().to_string();
+        list.owner = Some(this_owner(session_id));
+        self.insert_new(list)
+    }
+
+    /// Hook a free list to `session_id`. A list held by a live session is
+    /// refused: releasing it is the person's call (`/todo release`).
+    pub fn take(&self, session_id: &str, list_id: &str) -> Result<TodoList, String> {
+        let mut list = self
+            .load(list_id)
+            .ok_or_else(|| format!("No hay ninguna lista {list_id} en este proyecto."))?;
+        if let Some(owner) = &list.owner {
+            if owner.session_id != session_id && owner.is_live() {
+                return Err(format!(
+                    "La lista {list_id} está enganchada a otra sesión activa ({}). \
+                     Solo la persona puede soltarla, con /todo release {list_id}.",
+                    owner.session_id
+                ));
+            }
+        }
+        self.release_session(session_id);
+        list.owner = Some(this_owner(session_id));
+        list.save_to_path(&self.path_of(list_id))
+            .map_err(|e| e.to_string())?;
+        Ok(list)
+    }
+
+    /// Set a list free, whoever holds it. Kept on disk with its items.
+    pub fn release(&self, list_id: &str) -> Result<TodoList, String> {
+        let mut list = self
+            .load(list_id)
+            .ok_or_else(|| format!("No hay ninguna lista {list_id} en este proyecto."))?;
+        list.owner = None;
+        list.save_to_path(&self.path_of(list_id))
+            .map_err(|e| e.to_string())?;
+        Ok(list)
+    }
+
+    /// Remove a list for good.
+    pub fn delete(&self, list_id: &str) -> Result<(), String> {
+        std::fs::remove_file(self.path_of(list_id))
+            .map_err(|_| format!("No hay ninguna lista {list_id} en este proyecto."))
+    }
+
+    /// Write `list` back, only while it is still `session_id`'s: after a
+    /// `/todo release` or a take by someone else, the old holder must not
+    /// write over it.
+    pub fn save(&self, list: &TodoList, session_id: &str) -> anyhow::Result<()> {
+        let on_disk = self.load(&list.list_id);
+        let still_mine = on_disk
+            .as_ref()
+            .and_then(|l| l.owner.as_ref())
+            .is_some_and(|o| o.session_id == session_id);
+        if !still_mine {
+            anyhow::bail!(
+                "La lista {} ya no está enganchada a esta sesión (la soltaron o la tomó otra). \
+                 Crea una nueva con todo_create o mira las libres con todo_lists.",
+                list.list_id
+            );
+        }
+        let mut list = list.clone();
+        list.owner = on_disk.and_then(|l| l.owner);
+        list.save_to_path(&self.path_of(&list.list_id))
+    }
+}
+
+// =============================================================================
 // Tests
 // =============================================================================
 
@@ -503,5 +812,114 @@ mod tests {
     fn test_empty_summary() {
         let list = TodoList::new();
         assert_eq!(list.summary_for_compaction(), "TODO LIST: (empty)");
+    }
+}
+
+#[cfg(test)]
+mod store_tests {
+    use super::*;
+
+    fn store() -> (tempfile::TempDir, TodoStore) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = TodoStore::new(dir.path());
+        (dir, store)
+    }
+
+    // Design 2026-09-18 (design-notes, modos-swarm-y-listas): lists have an id
+    // of their own, made by Blazer; the session that made one owns it.
+    #[test]
+    fn a_new_list_gets_its_own_id_and_is_hooked_to_its_creator() {
+        let (_dir, store) = store();
+        let first = store.create("s1", "Deck: estilo").unwrap();
+        let second = store.create("s2", "Blazer: permisos").unwrap();
+        assert_eq!(first.list_id(), "L1");
+        assert_eq!(second.list_id(), "L2");
+        assert_eq!(first.name(), "Deck: estilo");
+        assert_eq!(store.hooked_by("s1").unwrap().list_id(), "L1");
+        assert!(store.hooked_by("s3").is_none());
+    }
+
+    // A session that already had a list finds it again, as if the harness had
+    // never stopped.
+    #[test]
+    fn a_session_gets_its_own_list_back() {
+        let (dir, store) = store();
+        let mut list = store.create("s1", "tarea").unwrap();
+        list.create("paso uno".into(), TodoPriority::High);
+        store.save(&list, "s1").unwrap();
+        let reopened = TodoStore::new(dir.path());
+        let back = reopened.hooked_by("s1").unwrap();
+        assert_eq!(back.read().len(), 1);
+        assert_eq!(back.read()[0].title, "paso uno");
+    }
+
+    // Hooked is exclusive; a new session only reads the free, unfinished ones
+    // and takes one on purpose.
+    #[test]
+    fn hooked_lists_are_exclusive_and_free_ones_are_taken_on_purpose() {
+        let (_dir, store) = store();
+        let mut held = store.create("s1", "mía").unwrap();
+        held.create("a".into(), TodoPriority::Low);
+        store.save(&held, "s1").unwrap();
+        assert!(store.take("s2", "L1").is_err(), "held by a live session");
+        assert!(store.free_unfinished("s2").is_empty());
+
+        store.release("L1").unwrap();
+        let free = store.free_unfinished("s2");
+        assert_eq!(free.len(), 1);
+        assert!(store.hooked_by("s2").is_none(), "reading is not taking");
+        let taken = store.take("s2", "L1").unwrap();
+        assert_eq!(taken.read().len(), 1);
+        assert_eq!(store.hooked_by("s2").unwrap().list_id(), "L1");
+        assert!(store.hooked_by("s1").is_none());
+        // The old owner can no longer write over it.
+        assert!(store.save(&held, "s1").is_err());
+    }
+
+    // When Blazer starts again, every list is free: the owner recorded on disk
+    // belongs to a process that is gone.
+    #[test]
+    fn lists_of_a_finished_process_are_free() {
+        let (dir, store) = store();
+        let mut list = store.create("s1", "vieja").unwrap();
+        list.create("pendiente".into(), TodoPriority::Low);
+        store.save(&list, "s1").unwrap();
+        let path = dir.path().join("todos").join("L1.json");
+        let mut raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        raw["owner"]["instance"] = serde_json::json!("another-run");
+        std::fs::write(&path, raw.to_string()).unwrap();
+
+        assert_eq!(store.free_unfinished("s2").len(), 1);
+        // Its own session still gets it back by default.
+        assert_eq!(store.hooked_by("s1").unwrap().list_id(), "L1");
+    }
+
+    // A list finished end to end is not offered; it is removed.
+    #[test]
+    fn a_free_finished_list_is_removed() {
+        let (dir, store) = store();
+        let mut list = store.create("s1", "hecha").unwrap();
+        list.create("único".into(), TodoPriority::Low);
+        list.complete(&[1]).unwrap();
+        store.save(&list, "s1").unwrap();
+        store.release("L1").unwrap();
+        assert!(store.free_unfinished("s2").is_empty());
+        assert!(!dir.path().join("todos").join("L1.json").exists());
+    }
+
+    // The single todos.json of before becomes one free list, nothing lost.
+    #[test]
+    fn the_old_shared_file_is_imported_as_a_free_list() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut old = TodoList::new();
+        old.create("de antes".into(), TodoPriority::Medium);
+        old.save_to_path(&dir.path().join("todos.json")).unwrap();
+
+        let store = TodoStore::new(dir.path());
+        let free = store.free_unfinished("s1");
+        assert_eq!(free.len(), 1);
+        assert_eq!(free[0].read()[0].title, "de antes");
+        assert!(!dir.path().join("todos.json").exists());
     }
 }

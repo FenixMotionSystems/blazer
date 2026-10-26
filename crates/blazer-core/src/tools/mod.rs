@@ -1352,7 +1352,10 @@ impl ToolExecutor {
             | ToolType::TodoDelete
             | ToolType::TodoComplete
             | ToolType::TodoReorder
-            | ToolType::TodoRead => Err(anyhow::anyhow!(
+            | ToolType::TodoRead
+            | ToolType::TodoLists
+            | ToolType::TodoTake
+            | ToolType::TodoRelease => Err(anyhow::anyhow!(
                 "Todo tools must be handled by the agent orchestrator"
             )),
 

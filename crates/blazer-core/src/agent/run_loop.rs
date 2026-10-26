@@ -2082,6 +2082,9 @@ impl Agent {
                             | ToolType::TodoComplete
                             | ToolType::TodoReorder
                             | ToolType::TodoRead
+                            | ToolType::TodoLists
+                            | ToolType::TodoTake
+                            | ToolType::TodoRelease
                     ) {
                         let outcome = self.execute_todo_tool(tool_type.clone(), &call.arguments);
                         // A list nobody can see is a list nobody is following.

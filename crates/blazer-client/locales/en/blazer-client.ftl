@@ -1349,3 +1349,16 @@ cache-lost-reopened = ⚠ cache lost on the first call after the session was reo
 costm-fal-needs-admin = fal publishes the balance only to an admin key. Set FAL_ADMIN_KEY, or store one with /gen key fal-admin.
 genapp-on = on
 genapp-off = off
+
+cmddesc-todo = The project's todo lists: see, release and delete them
+help-cmd-todo-title = /todo, /todos
+help-cmd-todo-summary = The project's todo lists.
+help-cmd-todo-detail = Each list has its id (L1, L2…) and is free or hooked to one session. `/todo` shows them and who holds each. `/todo release` lets go of this session's list and `/todo release L3` of any list, e.g. one a hung session still holds; the list stays, free for another session. `/todo delete L3` removes it for good. When Blazer starts every list is free, but each session gets its own back.
+todo-cmd-none = This project has no todo lists.
+todo-cmd-holder-this = this session
+todo-cmd-holder-other = session { $session }
+todo-cmd-holder-free = free
+todo-cmd-released = { $id } is free: it stays in the project for whichever session takes it.
+todo-cmd-deleted = { $id } deleted.
+todo-cmd-no-own = This session holds no list. `/todo` shows the project's.
+todo-cmd-usage = Usage: `/todo`, `/todo release [Lx]`, `/todo delete Lx`.

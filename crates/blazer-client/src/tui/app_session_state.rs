@@ -108,6 +108,8 @@ pub(super) fn slash_command_is_ui_only(command: &str) -> bool {
             | "/af"
             | "/cost"
             | "/spend"
+            | "/todo"
+            | "/todos"
             | "/key"
             | "/k"
             | "/probe"
@@ -1580,7 +1582,7 @@ mod routing_tests {
         // at once and queue only their MESSAGE: the message waits its turn,
         // the command never does.
         for cmd in [
-            "/server", "/srv", "/apiformat", "/af", "/cost", "/spend", "/key", "/k", "/probe",
+            "/server", "/srv", "/apiformat", "/af", "/cost", "/spend", "/todo", "/todos", "/key", "/k", "/probe",
             "/pb", "/recap", "/rc", "/computer-use", "/cu", "/browser", "/br", "/exa", "/new",
             "/n", "/rename", "/rn", "/goal", "/g", "/ask", "/a",
         ] {

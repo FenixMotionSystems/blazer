@@ -338,6 +338,18 @@ const TOOL_SEARCH_CATALOG: &[ToolSearchEntry] = &[
         keywords: &["todo", "task", "list", "read"],
     },
     ToolSearchEntry {
+        tool: ToolType::TodoLists,
+        keywords: &["todo", "task", "lists", "project", "free"],
+    },
+    ToolSearchEntry {
+        tool: ToolType::TodoTake,
+        keywords: &["todo", "task", "list", "take", "continue", "resume"],
+    },
+    ToolSearchEntry {
+        tool: ToolType::TodoRelease,
+        keywords: &["todo", "task", "list", "release", "free"],
+    },
+    ToolSearchEntry {
         tool: ToolType::MemoryIndex,
         keywords: &["memory", "index", "scope", "notes", "context"],
     },

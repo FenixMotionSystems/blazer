@@ -230,6 +230,12 @@ pub enum ToolType {
     TodoReorder,
     /// Read the current todo list state (read-only).
     TodoRead,
+    /// List the project's todo lists: id, name, who holds each, progress.
+    TodoLists,
+    /// Hook a free todo list of the project to this session.
+    TodoTake,
+    /// Let go of this session's todo list; it stays, free for others.
+    TodoRelease,
 
     // --- Plans — workspace plan .md files ---
     /// List all plan files in the workspace plans directory.
@@ -457,6 +463,9 @@ impl ToolType {
             Self::TodoComplete => "todo_complete",
             Self::TodoReorder => "todo_reorder",
             Self::TodoRead => "todo_read",
+            Self::TodoLists => "todo_lists",
+            Self::TodoTake => "todo_take",
+            Self::TodoRelease => "todo_release",
             Self::PlanList => "plan_list",
             Self::PlanRead => "plan_read",
             Self::PlanWrite => "plan_write",
@@ -578,6 +587,9 @@ impl ToolType {
             "todo_complete" | "TodoComplete" => Some(Self::TodoComplete),
             "todo_reorder" | "TodoReorder" => Some(Self::TodoReorder),
             "todo_read" | "TodoRead" | "todo" | "Todo" => Some(Self::TodoRead),
+            "todo_lists" | "TodoLists" => Some(Self::TodoLists),
+            "todo_take" | "TodoTake" => Some(Self::TodoTake),
+            "todo_release" | "TodoRelease" => Some(Self::TodoRelease),
             "plan_list" | "PlanList" => Some(Self::PlanList),
             "plan_read" | "PlanRead" => Some(Self::PlanRead),
             "plan_write" | "PlanWrite" => Some(Self::PlanWrite),
@@ -729,6 +741,9 @@ impl ToolType {
             Self::TodoComplete => "Mark specific items as completed",
             Self::TodoReorder => "Reorganize todo items by providing a new ordering of IDs",
             Self::TodoRead => "Read the current todo list state",
+            Self::TodoLists => "List this project's todo lists: id, name, holder and progress",
+            Self::TodoTake => "Hook a free todo list of this project to your session, to continue it",
+            Self::TodoRelease => "Let go of your todo list; it stays in the project, free for others",
             Self::PlanList => "List all plan files in the workspace plans directory",
             Self::PlanRead => "Read the full content of a specific plan file by filename",
             Self::PlanWrite => "Create or overwrite a plan file (upsert by title slug). Only available in plan mode.",
@@ -837,6 +852,9 @@ impl ToolType {
             Self::TodoComplete => "✅",
             Self::TodoReorder => "✅",
             Self::TodoRead => "✅",
+            Self::TodoLists => "✅",
+            Self::TodoTake => "✅",
+            Self::TodoRelease => "✅",
             Self::PlanList => "📋",
             Self::PlanRead => "📄",
             Self::PlanWrite => "📝",
@@ -910,6 +928,7 @@ impl ToolType {
                 | Self::AskUser
                 | Self::ProposePlan
                 | Self::TodoRead
+                | Self::TodoLists
                 | Self::PlanList
                 | Self::PlanRead
                 | Self::HostCapabilities
@@ -1082,6 +1101,9 @@ impl ToolType {
             Self::TodoComplete,
             Self::TodoReorder,
             Self::TodoRead,
+            Self::TodoLists,
+            Self::TodoTake,
+            Self::TodoRelease,
             Self::PlanList,
             Self::PlanRead,
             Self::PlanWrite,
@@ -2078,7 +2100,8 @@ impl ToolType {
                             "required": ["title"]
                         },
                         "description": "List of items to add to the todo list"
-                    }
+                    },
+                    "list_name": { "type": "string", "description": "Starts a NEW list with this name (lets go of the one you hold). Give one when you have no list yet; omit it to add to your current list." }
                 },
                 "required": ["items"]
             }),
@@ -2131,6 +2154,26 @@ impl ToolType {
             }),
 
             Self::TodoRead => serde_json::json!({
+                "type": "object",
+                "properties": {},
+                "required": []
+            }),
+
+            Self::TodoLists => serde_json::json!({
+                "type": "object",
+                "properties": {},
+                "required": []
+            }),
+
+            Self::TodoTake => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "list_id": { "type": "string", "description": "Id of a free list, e.g. L3 (see todo_lists)" }
+                },
+                "required": ["list_id"]
+            }),
+
+            Self::TodoRelease => serde_json::json!({
                 "type": "object",
                 "properties": {},
                 "required": []
@@ -3364,12 +3407,15 @@ impl ToolType {
             Self::OracleCall => "stuck_on: str, question: str",
             Self::GenerateImage => "prompt: str, output_path: str, model?: str, image?: str",
             Self::GenerateVideo => "prompt: str, output_path: str, model?: str, first_frame?: str",
-            Self::TodoCreate => "items: [{title: str}]",
+            Self::TodoCreate => "items: [{title: str}], list_name?: str",
             Self::TodoEdit => "item_id: int, title?: str, status?: str",
             Self::TodoDelete => "item_ids: [int]",
             Self::TodoComplete => "item_ids: [int]",
             Self::TodoReorder => "order: [int]",
             Self::TodoRead => "",
+            Self::TodoLists => "",
+            Self::TodoTake => "list_id: str",
+            Self::TodoRelease => "",
             Self::PlanList => "",
             Self::PlanRead => "filename: str",
             Self::PlanWrite => "title: str, content: str",
@@ -3476,12 +3522,15 @@ impl ToolType {
             Self::GenerateVideo => {
                 "prompt: str, output_path: str, model?: str, first_frame?: str, last_frame?: str, reference_images?: [str], reference_videos?: [str], reference_audios?: [str], lipsync_audio?: str, video?: str (to edit), duration?: int (s), resolution?: str, aspect_ratio?: str, audio?: bool, negative_prompt?: str, seed?: int, description?: str"
             }
-            Self::TodoCreate => "items: [{title: str, priority?: str}]",
+            Self::TodoCreate => "items: [{title: str, priority?: str}], list_name?: str",
             Self::TodoEdit => "item_id: int, title?: str, priority?: str, status?: str",
             Self::TodoDelete => "item_ids: [int]",
             Self::TodoComplete => "item_ids: [int]",
             Self::TodoReorder => "order: [int]",
             Self::TodoRead => "(no params)",
+            Self::TodoLists => "(no params)",
+            Self::TodoTake => "list_id: str",
+            Self::TodoRelease => "(no params)",
             Self::PlanList => "(no params)",
             Self::PlanRead => "filename: str",
             Self::PlanWrite => "title: str, content: str",
@@ -4713,6 +4762,9 @@ impl AppToolConfig {
                 ToolType::TodoComplete,
                 ToolType::TodoReorder,
                 ToolType::TodoRead,
+                ToolType::TodoLists,
+                ToolType::TodoTake,
+                ToolType::TodoRelease,
                 ToolType::PlanList,
                 ToolType::PlanRead,
                 ToolType::PlanWrite,
@@ -4735,6 +4787,7 @@ impl AppToolConfig {
                 ToolType::Glob,
                 ToolType::Lsp,
                 ToolType::TodoRead,
+                ToolType::TodoLists,
                 ToolType::PlanList,
                 ToolType::PlanRead,
                 ToolType::ArtifactList,
@@ -4796,6 +4849,9 @@ impl AppToolConfig {
                 ToolType::TodoComplete,
                 ToolType::TodoReorder,
                 ToolType::TodoRead,
+                ToolType::TodoLists,
+                ToolType::TodoTake,
+                ToolType::TodoRelease,
                 ToolType::PlanList,
                 ToolType::PlanRead,
                 ToolType::PlanWrite,
@@ -4809,6 +4865,7 @@ impl AppToolConfig {
                 ToolType::Lsp,
                 ToolType::EditFile, // Editor auto-applies edits
                 ToolType::TodoRead,
+                ToolType::TodoLists,
                 ToolType::ArtifactList,
                 ToolType::ArtifactRead,
                 ToolType::HostCapabilities,
@@ -4848,6 +4905,9 @@ impl AppToolConfig {
                 ToolType::TodoComplete,
                 ToolType::TodoReorder,
                 ToolType::TodoRead,
+                ToolType::TodoLists,
+                ToolType::TodoTake,
+                ToolType::TodoRelease,
                 ToolType::PlanList,
                 ToolType::PlanRead,
                 ToolType::PlanWrite,
@@ -4866,6 +4926,7 @@ impl AppToolConfig {
                 ToolType::Glob,
                 ToolType::Lsp,
                 ToolType::TodoRead,
+                ToolType::TodoLists,
                 ToolType::PlanList,
                 ToolType::PlanRead,
                 ToolType::ArtifactList,
@@ -4921,6 +4982,9 @@ impl AppToolConfig {
                 ToolType::TodoComplete,
                 ToolType::TodoReorder,
                 ToolType::TodoRead,
+                ToolType::TodoLists,
+                ToolType::TodoTake,
+                ToolType::TodoRelease,
                 ToolType::PlanList,
                 ToolType::PlanRead,
                 ToolType::PlanWrite,
@@ -4939,6 +5003,7 @@ impl AppToolConfig {
                 ToolType::Glob,
                 ToolType::Lsp,
                 ToolType::TodoRead,
+                ToolType::TodoLists,
                 ToolType::PlanList,
                 ToolType::PlanRead,
                 ToolType::ArtifactList,

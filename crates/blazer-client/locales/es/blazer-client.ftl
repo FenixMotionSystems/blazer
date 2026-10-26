@@ -1349,3 +1349,16 @@ cache-lost-reopened = ⚠ caché perdida en la primera llamada tras reabrir la s
 costm-fal-needs-admin = fal solo da el saldo a una clave de administrador. Pon FAL_ADMIN_KEY, o guarda una con /gen key fal-admin.
 genapp-on = sí
 genapp-off = no
+
+cmddesc-todo = Listas de tareas del proyecto: verlas, soltar y borrar
+help-cmd-todo-title = /todo, /todos
+help-cmd-todo-summary = Las listas de tareas del proyecto.
+help-cmd-todo-detail = Cada lista tiene su id (L1, L2…) y está libre o enganchada a una sesión. `/todo` las enseña con quién tiene cada una. `/todo release` suelta la de esta sesión y `/todo release L3` suelta cualquiera, por ejemplo la de una sesión que se quedó colgada; la lista se queda, libre para otra sesión. `/todo delete L3` la borra del todo. Al arrancar Blazer todas salen libres, pero cada sesión recupera la suya.
+todo-cmd-none = Este proyecto no tiene listas de tareas.
+todo-cmd-holder-this = esta sesión
+todo-cmd-holder-other = sesión { $session }
+todo-cmd-holder-free = libre
+todo-cmd-released = { $id } queda libre: sigue en el proyecto para la sesión que la tome.
+todo-cmd-deleted = { $id } borrada.
+todo-cmd-no-own = Esta sesión no tiene lista. `/todo` enseña las del proyecto.
+todo-cmd-usage = Uso: `/todo`, `/todo release [Lx]`, `/todo delete Lx`.

@@ -14,7 +14,7 @@ use crate::protocol::{AgentMessage, HostMessage};
 use crate::session::{SessionEntry, SessionStore};
 use crate::swarm_event::AgentSessionId;
 use crate::swarm_runtime::MailboxHub;
-use crate::todo::TodoList;
+use crate::todo::TodoStore;
 use crate::tools::search::McpToolEntry;
 use crate::tools::system_prompt::{
     build_tool_definitions_for_mode_on, prompt_tools_from_host_manifest,
@@ -740,7 +740,35 @@ impl AgentBuilder {
             }
         }
         let persisted_entries = session.load()?;
-        let todo_list = TodoList::load_from_path(&todo_path).unwrap_or_default();
+        // The project's lists (design 2026-09-18): this session's own comes
+        // back hooked; a session without one is told which free lists are
+        // there, and takes one only on purpose.
+        let todo_store = TodoStore::new(todo_path.parent().unwrap_or(&base_dir));
+        let todo_list = todo_store.hooked_by(&sid).unwrap_or_default();
+        let free_lists_note = if todo_list.list_id().is_empty() {
+            let free = todo_store.free_unfinished(&sid);
+            (!free.is_empty()).then(|| {
+                let lines = free
+                    .iter()
+                    .map(|list| format!("- {}", list.headline()))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                format!(
+                    "This project has todo lists that no session holds, with work left:\n{lines}\n\
+                     None of them is yours. If your task continues one, ask the person before \
+                     taking it with todo_take; otherwise todo_create starts your own."
+                )
+            })
+        } else {
+            None
+        };
+        if !todo_list.is_empty() {
+            // The panel shows the list from the start, not from the first
+            // todo call: a session reopened with pending work shows it.
+            let _ = event_tx.try_send(AgentMessage::TodoUpdated {
+                items: todo_list.read().to_vec(),
+            });
+        }
         let permission_mode = agent_definition
             .as_ref()
             .map(|definition| definition.permission_mode.clone())
@@ -1060,12 +1088,12 @@ impl AgentBuilder {
             agent_definition,
             is_subagent,
             todo_list,
-            todo_path,
+            todo_store,
             plans_dir,
             compaction_config,
             current_tokens,
             hooks,
-            pending_system_reminders: new_day_note.into_iter().collect(),
+            pending_system_reminders: new_day_note.into_iter().chain(free_lists_note).collect(),
             generation_tiers_seen,
             pending_user_reminders: Vec::new(),
             pending_injection_images: Vec::new(),
@@ -1759,8 +1787,8 @@ mod tests {
         // The shared workspace root is untouched: nothing landed there.
         assert!(!shared.path().join("plans").exists());
         assert!(!shared.path().join("todos.json").exists());
-        assert!(other.todo_path.starts_with(projects.path()));
-        assert!(!sibling.todo_path.starts_with(shared.path()));
+        assert!(other.todo_store.dir().starts_with(projects.path()));
+        assert!(!sibling.todo_store.dir().starts_with(shared.path()));
     }
 
     /// A chat outside any project gets a plans dir of its own, and its todos.
@@ -1783,9 +1811,9 @@ mod tests {
             "build",
         );
         assert_ne!(first.plans_dir, second.plans_dir);
-        assert_ne!(first.todo_path, second.todo_path);
+        assert_ne!(first.todo_store.dir(), second.todo_store.dir());
         assert!(first.plans_dir.starts_with(store.path()));
-        assert!(first.todo_path.starts_with(store.path()));
+        assert!(first.todo_store.dir().starts_with(store.path()));
         first
             .execute_plan_tool(
                 ToolType::PlanWrite,
@@ -1835,7 +1863,7 @@ mod tests {
             .build(event_tx)
             .expect("agent builds");
         assert!(agent.plans_dir.starts_with(workspace.path()));
-        assert!(agent.todo_path.starts_with(workspace.path()));
+        assert!(agent.todo_store.dir().starts_with(workspace.path()));
     }
 
     /// A research run must write its own plan, so it is never shown the plans
