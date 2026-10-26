@@ -3107,9 +3107,16 @@ impl Agent {
             .map(|message| (message.role.clone(), message.content.clone()))
             .collect::<Vec<_>>();
 
-        let messages_to_compact = pairs
-            .len()
-            .saturating_sub(self.compaction_config.keep_recent_messages);
+        // The kept tail is measured in tokens and opens where a turn can
+        // (design 2026-10-26): "the last 5 messages" kept one tool result in a
+        // long agentic turn, or a whole file dump in a short one.
+        let window = self.compaction_config.max_context_tokens;
+        let messages_to_compact = compaction_tail_start(
+            &self.history,
+            crate::compaction::compaction_tail_budget(window),
+            &Self::history_message_tokens,
+        )
+        .min(pairs.len());
         tracing::debug!(
             ?reason,
             ?trigger,
@@ -3170,9 +3177,12 @@ impl Agent {
             )
         };
 
-        let max_tokens = Some(crate::compaction::compaction_budget(Some(
-            self.compaction_config.max_output_tokens as u32,
-        )));
+        // The configured "max_output_tokens" is a reserve for replies (4096 by
+        // default in the TUI), not the model's limit: borrowing it held a
+        // 370k-token session to a 1.3k summary (2026-10-26). Ask for the full
+        // summary budget; a provider that refuses it gets asked again below
+        // with no limit at all.
+        let max_tokens = Some(crate::compaction::compaction_budget(None));
         // First on the conversation's own prefix: same system prompt, tools and
         // messages as the last call, with the summary request appended, so the
         // provider serves nearly all of it from cache. Built as a separate
@@ -3202,19 +3212,24 @@ impl Agent {
         let summary_xml = match summary_xml {
             Some(text) => text,
             None => {
-                let request = ChatInput {
+                let session_id = self.session.session_id().to_string();
+                let request = |max_tokens| ChatInput {
                     system: COMPACTION_PROMPT.to_string(),
-                    messages: vec![ChatMessage::text("user", prompt)],
+                    messages: vec![ChatMessage::text("user", prompt.clone())],
                     max_tokens,
-                    session_id: Some(self.session.session_id().to_string()),
+                    session_id: Some(session_id.clone()),
                     ..Default::default()
                 };
-                match self
-                    .run_compaction_call(request, reason.clone(), trigger)
-                    .await
-                {
+                let first = request(max_tokens);
+                match self.run_compaction_call(first, reason.clone(), trigger).await {
                     Some(text) => text,
-                    None => return Ok(false),
+                    None => match self
+                        .run_compaction_call(request(None), reason.clone(), trigger)
+                        .await
+                    {
+                        Some(text) => text,
+                        None => return Ok(false),
+                    },
                 }
             }
         };
@@ -3259,7 +3274,12 @@ impl Agent {
         };
 
         // Compact the model-facing history in place — SAME session.
-        self.history = compacted_history(&summary, &recent);
+        let person_messages = person_messages_verbatim(
+            &compacted,
+            crate::compaction::compaction_person_messages_budget(window),
+            &Self::history_message_tokens,
+        );
+        self.history = compacted_history(&summary, person_messages.as_deref(), &recent);
         self.current_tokens = self.estimated_context_tokens_now(None);
         // Invalidate the real baseline: it was measured against the
         // pre-compaction history, which no longer exists.
@@ -7850,16 +7870,106 @@ mod compaction_should_continue_turn_tests {
     }
 }
 
-/// Model-facing history after a compaction: the summary as a system message,
+/// Model-facing history after a compaction: the summary as a system message
+/// (with the person's own earlier messages, verbatim, when there are any),
 /// followed by the recent (uncompacted) turns. Pure — unit-tested.
 pub(crate) fn compacted_history(
     summary: &crate::compaction::CompactionSummary,
+    person_messages: Option<&str>,
     recent: &[ChatMessage],
 ) -> Vec<ChatMessage> {
-    let compacted_message = crate::compaction::session_summary_message(&summary.to_system_message());
+    let mut text = summary.to_system_message();
+    if let Some(quotes) = person_messages {
+        text.push_str(
+            "\n\n## What the person wrote earlier in this conversation, word for word (oldest first)\n",
+        );
+        text.push_str(quotes);
+    }
+    let compacted_message = crate::compaction::session_summary_message(&text);
     let mut history = vec![ChatMessage::text("system", compacted_message)];
     history.extend(recent.iter().cloned());
     history
+}
+
+/// A message the person typed: not a tool result, not a note Blazer injected.
+fn is_person_message(message: &ChatMessage) -> bool {
+    const NOT_THE_PERSON: &[&str] = &[
+        "[Tool:",
+        "<system_reminder>",
+        "[Injected]",
+        "[Runtime context",
+        "[Session summary",
+        "[System note",
+        "[Goal check]",
+        "[Rolling context summary",
+    ];
+    message.role == "user"
+        && message.tool_call_id.is_none()
+        && !NOT_THE_PERSON
+            .iter()
+            .any(|prefix| message.content.trim_start().starts_with(prefix))
+}
+
+/// Where the kept tail of a compaction starts: as many tokens from the end as
+/// `budget` allows, opening on a message a turn can start on (the person's,
+/// or an assistant message) — never on a tool result cut from its call. When
+/// not even the last message fits, the last such message still opens it.
+pub(crate) fn compaction_tail_start(
+    history: &[ChatMessage],
+    budget: usize,
+    tokens: &dyn Fn(&ChatMessage) -> usize,
+) -> usize {
+    let opens_a_turn = |m: &ChatMessage| m.role == "assistant" || is_person_message(m);
+    let mut used = 0usize;
+    let mut start = history.len();
+    for index in (0..history.len()).rev() {
+        used += tokens(&history[index]);
+        if used > budget {
+            break;
+        }
+        if opens_a_turn(&history[index]) {
+            start = index;
+        }
+    }
+    // Nothing fits, or everything does: either way the tail is just the last
+    // message a turn can start on (as opencode does when its tail would be
+    // the whole conversation — a compaction that keeps all keeps nothing).
+    if start == history.len() || start == 0 {
+        start = history
+            .iter()
+            .rposition(opens_a_turn)
+            .unwrap_or(history.len());
+    }
+    start
+}
+
+/// The person's messages from the part being summarised, word for word, as
+/// Codex keeps them: newest first until `budget` runs out, shown oldest first.
+/// `None` when the person said nothing there.
+pub(crate) fn person_messages_verbatim(
+    compacted: &[ChatMessage],
+    budget: usize,
+    tokens: &dyn Fn(&ChatMessage) -> usize,
+) -> Option<String> {
+    let mut kept = Vec::new();
+    let mut used = 0usize;
+    for message in compacted.iter().rev().filter(|m| is_person_message(m)) {
+        used += tokens(message);
+        if used > budget {
+            break;
+        }
+        kept.push(message.content.trim());
+    }
+    if kept.is_empty() {
+        return None;
+    }
+    kept.reverse();
+    Some(
+        kept.iter()
+            .map(|text| format!("> {}", text.replace('\n', "\n> ")))
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+    )
 }
 
 impl Agent {
@@ -8731,17 +8841,82 @@ mod compacted_history_tests {
             ChatMessage::text("user", "hello"),
             ChatMessage::text("assistant", "world"),
         ];
-        let h = compacted_history(&summary, &recent);
+        let h = compacted_history(&summary, None, &recent);
         assert_eq!(h.first().unwrap().role, "system");
         assert_eq!(h.len(), 1 + recent.len());
         assert_eq!(h[1].content, "hello");
         assert_eq!(h[2].content, "world");
     }
 
+    fn len_tokens(m: &ChatMessage) -> usize {
+        m.content.len()
+    }
+
+    // Design 2026-10-26 (compactación con hilo): the kept tail is measured in
+    // tokens, not "5 messages", and starts where a turn can start — never on
+    // a tool result cut from the call that asked for it.
+    #[test]
+    fn the_tail_is_cut_by_tokens_at_a_message_a_turn_can_start_on() {
+        let mut call = ChatMessage::text("assistant", "aaaa");
+        call.tool_calls = Some(vec![]);
+        let mut result = ChatMessage::text("tool", "rrrrrrrr");
+        result.tool_call_id = Some("c1".into());
+        let history = vec![
+            ChatMessage::text("user", "uuuu"),
+            ChatMessage::text("assistant", "bbbb"),
+            ChatMessage::text("user", "vvvv"),
+            call,
+            result,
+            ChatMessage::text("assistant", "zzzz"),
+        ];
+        // Fits the tool result and the reply, not the call: the tool result
+        // cannot open the tail, so the reply alone does.
+        assert_eq!(compaction_tail_start(&history, 12, &len_tokens), 5);
+        // Fits the call too: the tail starts at the call.
+        assert_eq!(compaction_tail_start(&history, 16, &len_tokens), 3);
+        // Room for everything from the second person message on.
+        assert_eq!(compaction_tail_start(&history, 20, &len_tokens), 2);
+        // Nothing fits: still the last message a turn can start on.
+        assert_eq!(compaction_tail_start(&history, 1, &len_tokens), 5);
+        // Everything fits: a compaction that keeps all would keep nothing.
+        assert_eq!(compaction_tail_start(&history, 10_000, &len_tokens), 5);
+    }
+
+    // Like Codex: what the person wrote is never summarised. Their messages
+    // from the compacted part stay word for word, newest kept first when the
+    // budget runs out, shown oldest first. Tool results and injected notes
+    // are not the person.
+    #[test]
+    fn the_persons_own_messages_are_kept_verbatim() {
+        let compacted = vec![
+            ChatMessage::text("user", "primero: tema de relieve en el deck"),
+            ChatMessage::text("assistant", "vale"),
+            ChatMessage::text("user", "[Tool: bash]\nsalida"),
+            ChatMessage::text("user", "<system_reminder>\nnota</system_reminder>"),
+            ChatMessage::text("user", "[Injected] [Sistema] Tarea completada"),
+            ChatMessage::text("user", "segundo: sin tocar los temas clásicos"),
+        ];
+        let all = person_messages_verbatim(&compacted, 1000, &len_tokens).unwrap();
+        let first = all.find("primero").unwrap();
+        let second = all.find("segundo").unwrap();
+        assert!(first < second, "oldest first");
+        assert!(!all.contains("salida") && !all.contains("nota") && !all.contains("Tarea"));
+        let newest_only = person_messages_verbatim(&compacted, 45, &len_tokens).unwrap();
+        assert!(newest_only.contains("segundo") && !newest_only.contains("primero"));
+        assert!(person_messages_verbatim(&compacted[1..2], 1000, &len_tokens).is_none());
+    }
+
+    #[test]
+    fn the_persons_messages_ride_inside_the_summary() {
+        let h = compacted_history(&make_summary(), Some("> hola"), &[]);
+        assert_eq!(h.len(), 1);
+        assert!(h[0].content.contains("> hola"));
+    }
+
     #[test]
     fn compacted_history_empty_recent() {
         let summary = make_summary();
-        let h = compacted_history(&summary, &[]);
+        let h = compacted_history(&summary, None, &[]);
         assert_eq!(h.len(), 1);
         assert_eq!(h[0].role, "system");
         assert!(h[0].content.contains("Session summary"));

@@ -229,7 +229,22 @@ impl SessionFileInfo {
 /// with the model. Lives in core so every surface (TUI server+direct, web,
 /// coder, FenixPad) shares one budget. TODO: once per-model output limits are
 /// available, make this `min(model_output, this)`.
-pub const COMPACTION_RESPONSE_MAX_TOKENS: u32 = 8_192;
+pub const COMPACTION_RESPONSE_MAX_TOKENS: u32 = 16_384;
+
+/// What a compaction keeps word for word (design 2026-10-26, «compactación
+/// con hilo»): the latest turns, measured in tokens like opencode (2k–15k,
+/// a quarter of the window), and the person's own messages like Codex (up to
+/// 20k). Scaled down with the window so a small local model still has room.
+pub const COMPACTION_TAIL_MAX_TOKENS: usize = 15_000;
+pub const COMPACTION_PERSON_MESSAGES_MAX_TOKENS: usize = 20_000;
+
+pub fn compaction_tail_budget(window_tokens: usize) -> usize {
+    (window_tokens / 4).clamp(2_000, COMPACTION_TAIL_MAX_TOKENS)
+}
+
+pub fn compaction_person_messages_budget(window_tokens: usize) -> usize {
+    (window_tokens / 6).clamp(1_000, COMPACTION_PERSON_MESSAGES_MAX_TOKENS)
+}
 
 /// The summary budget: the model's own max output, capped so a summary never
 /// needs more than COMPACTION_RESPONSE_MAX_TOKENS. Unknown output → the cap.
@@ -239,32 +254,28 @@ pub fn compaction_budget(model_output_tokens: Option<u32>) -> u32 {
         .min(COMPACTION_RESPONSE_MAX_TOKENS)
 }
 
-pub const COMPACTION_PROMPT: &str = r#"You are a conversation compactor. Compress the conversation into a dense, faithful summary that lets the assistant resume with NO loss of critical context. You MUST output EXACTLY this XML format:
+pub const COMPACTION_PROMPT: &str = r#"You are performing a CONTEXT CHECKPOINT. Write a handoff for the assistant that will continue this same conversation with the person: it keeps the latest turns and the person's own messages word for word, and everything else it knows comes from what you write here. Losing the thread costs far more than a long summary — be thorough. You MUST output EXACTLY this XML format:
 
 <COMPACTION>
 <BRIEF>
-2-5 sentences: the user's overall goal and what has been accomplished so far. Capture the user's intent and any explicit requirements, preferences, or constraints they stated — quote short key phrases verbatim when they matter (e.g. exact names, versions, "must not", "always"). Under ~120 words.
-Example: "User wants JWT auth for the API, insisting tokens live in httpOnly cookies (not localStorage). Implemented the middleware and login/register; now adding rate limiting."
+One or two paragraphs: what the person wants overall, in what project(s) (exact paths and repo names), and what has been accomplished. Include the requirements, preferences and constraints they stated — quote key phrases verbatim (names, versions, "must not", "always").
 </BRIEF>
 <EVENTS>
-Detailed chronological record. For EACH significant step give:
-- the request/problem,
-- the files / functions / components / commands touched (names only, NO code),
-- the outcome — and for any bug, the ROOT CAUSE and the fix.
-Also capture key technical DECISIONS (and why) and any constraints / gotchas discovered (things that must not be repeated, or that limit the approach). Numbered list.
-Example: "1. Added JWT auth: auth/middleware.rs::verify_token(), wired routes in main.rs. 2. Token-refresh bug — root cause: expiry compared in ms not s; fixed auth/token.rs::refresh(). 3. Decided cookie-based sessions over headers (user requirement). Gotcha: the test DB resets between runs."
+The work in chronological order, as a numbered list. For EACH significant step:
+- what was asked or found,
+- the files / functions / components / commands / commits involved (names, paths and hashes exactly; NO code),
+- the outcome — for a bug, the ROOT CAUSE and the fix; for a measurement, the numbers.
+Also record every DECISION and why, corrections the person made ("no, not that — …"), approaches that were tried and failed (so they are not repeated), and gotchas discovered. Keep detail for recent work; older resolved work can be shorter but must still be there.
 </EVENTS>
 <CURRENT_STATE>
-What was being worked on right before compaction; what is verified DONE; and what is still PENDING with the concrete next step. Explicitly call out anything that must NOT be redone (already tried/failed or already complete). Reference the todo list if items exist instead of repeating them.
-Example: "Rate-limit middleware written and compiling; tests incomplete — next: write the 429 test. JWT + refresh already done, do not reimplement. See todo list. For full conversation: {jsonl_path}"
+Exactly where things stand: what was being worked on at the moment of the checkpoint, what is verified DONE (and how it was verified), what is PENDING with the concrete next step, and anything that must NOT be redone. Branches, uncommitted changes, background tasks still running. Reference the todo list if items exist instead of repeating them. For the full conversation: {jsonl_path}
 </CURRENT_STATE>
 </COMPACTION>
 
 RULES:
 - NEVER include code snippets — only names of files, functions, types, commands.
-- Be faithful and specific: preserve names, IDs, paths, versions, and decisions exactly.
-- Give MORE weight to recent and pending work than to old, already-resolved detail.
-- Dense but complete; omit pleasantries and meta-commentary.
+- Be faithful and specific: preserve names, IDs, paths, versions, commit hashes and decisions exactly. Write only what happened in THIS conversation.
+- A long session deserves a long handoff: several thousand tokens is normal. Omit only pleasantries and meta-commentary.
 - If there's a todo list, reference it instead of repeating its items.
 - Replace {jsonl_path} with the actual path provided.
 "#;
