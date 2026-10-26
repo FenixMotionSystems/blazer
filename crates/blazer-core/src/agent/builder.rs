@@ -729,7 +729,7 @@ impl AgentBuilder {
                         None => {
                             history.push(ChatMessage::text(
                                 "user",
-                                format!("[Session summary]\n{}", summary),
+                                crate::compaction::session_summary_message(summary),
                             ));
                         }
                     }

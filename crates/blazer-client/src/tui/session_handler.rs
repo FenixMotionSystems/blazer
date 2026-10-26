@@ -245,11 +245,16 @@ impl App {
                 );
                 let tt = ToolType::from_name(&tool_name).unwrap_or(ToolType::Bash);
                 let is_chat_mode = matches!(mode.as_str(), "chat" | "question");
-                // Money is spent by a generation, so it asks in every mode,
-                // "auto" and a remembered "always allow" included.
+                // What the agent asks a human for in every mode — money (a
+                // generation, an oracle) and the skills that steer every
+                // future session — asks here too, "auto" and a remembered
+                // "always allow" included. The list is the agent's own: a
+                // copy here held only the generations, and skill_write ran
+                // unasked in auto (2026-10-26).
+                let always_asks = blazer_core::agent::always_requires_approval(&tt);
                 let is_generation = matches!(tt, ToolType::GenerateImage | ToolType::GenerateVideo);
                 let needs_approval = match mode.as_str() {
-                    _ if is_generation => true,
+                    _ if always_asks => true,
                     _ if matches!(tt, ToolType::Bash) => requires_approval,
                     "ask" => !matches!(tt, ToolType::AskUser),
                     "auto" => false,
@@ -1266,6 +1271,36 @@ mod tool_call_pending_tests {
         let s = app.sessions.get(&sid).unwrap();
         let stream = s.streaming_response.as_ref().expect("stream created");
         assert_eq!(stream.partial_tool.as_deref(), Some("swarm_spawn"));
+    }
+
+    // 2026-10-26: in auto, skill_write ran unasked. The agent marks it
+    // "ask in every mode" (skills steer every future session) and the TUI
+    // only honoured that for image/video generation.
+    #[test]
+    fn a_tool_that_always_asks_waits_for_approval_in_auto() {
+        let mut app = App::default();
+        let sid = app.active_session_id.clone().expect("default session");
+        app.sessions.get_mut(&sid).unwrap().mode = "auto".into();
+        app.handle_session_agent_message(
+            &sid,
+            AgentMessage::ToolCallPending {
+                name: "skill_write".into(),
+            },
+        );
+        app.handle_session_agent_message(
+            &sid,
+            AgentMessage::ToolRequest {
+                tool_id: "t-skill".into(),
+                tool_name: "skill_write".into(),
+                args: serde_json::json!({}),
+                requires_approval: true,
+                risk_warning: None,
+            },
+        );
+        let s = app.sessions.get(&sid).unwrap();
+        let stream = s.streaming_response.as_ref().expect("stream alive");
+        let tool = stream.tool_results.iter().find(|t| t.id == "t-skill").expect("card");
+        assert!(matches!(tool.status, ToolStatus::AwaitingApproval), "{:?}", tool.status);
     }
 
     // P11 — the matching ToolRequest clears partial_tool so the

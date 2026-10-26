@@ -872,6 +872,23 @@ pub fn emergency_compact_entries(
     result
 }
 
+/// How a compaction summary reaches the model, live and on reload alike (one
+/// text, or the cached prefix breaks between the two).
+///
+/// The bare "[Session summary]" label left it one message among many. On
+/// 2026-10-26 MiMo, with this summary in front of it, took a skill from
+/// September in the skills list for work done "in this conversation",
+/// invented its details, and then quoted a summary that did not exist. The
+/// header says what the summary is, and what it is not.
+pub fn session_summary_message(summary: &str) -> String {
+    format!(
+        "[Session summary — what happened earlier in THIS conversation, condensed. It is the \
+         only record of that work: what is not in it did not happen in this session. Skills, \
+         memories and plans listed elsewhere may come from other sessions; do not attribute \
+         them to this one. Asked what this summary says, quote it from here.]\n{summary}"
+    )
+}
+
 // =============================================================================
 // Tests
 // =============================================================================
@@ -1661,5 +1678,18 @@ mod agent_history_ladder_tests {
             1,
             "one real section"
         );
+    }
+}
+
+#[cfg(test)]
+mod summary_message_tests {
+    use super::session_summary_message;
+
+    #[test]
+    fn the_summary_says_it_is_this_sessions_only_record() {
+        let text = session_summary_message("## Overview\nFenix Deck");
+        assert!(text.contains("THIS conversation"));
+        assert!(text.contains("other sessions"));
+        assert!(text.ends_with("## Overview\nFenix Deck"));
     }
 }

@@ -388,7 +388,7 @@ impl ResolvedMcpCall {
 /// included). Money-spending calls, and changes to the skills that steer every
 /// future session (PENDING_FIXES 30). A subagent cannot ask anyone, so for it
 /// these are refused (see `run_loop`).
-pub(crate) fn always_requires_approval(tool_type: &ToolType) -> bool {
+pub fn always_requires_approval(tool_type: &ToolType) -> bool {
     matches!(
         tool_type,
         ToolType::OracleCall
@@ -7852,7 +7852,7 @@ pub(crate) fn compacted_history(
     summary: &crate::compaction::CompactionSummary,
     recent: &[ChatMessage],
 ) -> Vec<ChatMessage> {
-    let compacted_message = format!("[Session summary]\n{}", summary.to_system_message());
+    let compacted_message = crate::compaction::session_summary_message(&summary.to_system_message());
     let mut history = vec![ChatMessage::text("system", compacted_message)];
     history.extend(recent.iter().cloned());
     history

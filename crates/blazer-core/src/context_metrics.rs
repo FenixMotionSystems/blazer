@@ -69,7 +69,7 @@ pub fn session_entries_to_context_pairs(entries: &[SessionEntry]) -> Vec<(String
             }
             SessionEntry::Compaction { summary, .. } => vec![(
                 "user".to_string(),
-                format!("[Session summary]\n{}", summary),
+                crate::compaction::session_summary_message(summary),
             )],
             SessionEntry::ToolCall {
                 name, args, result, ..
@@ -1009,7 +1009,7 @@ mod tests {
         assert_eq!(pairs.len(), 5);
         assert_eq!(pairs[0].0, "user");
         assert_eq!(pairs[1].0, "assistant");
-        assert!(pairs[2].1.contains("[Session summary]"));
+        assert!(pairs[2].1.contains("[Session summary — "));
         assert!(pairs[3].1.contains("[tool_call:read_file]"));
         assert!(pairs[4].1.contains("[tool_result:read_file]"));
     }
