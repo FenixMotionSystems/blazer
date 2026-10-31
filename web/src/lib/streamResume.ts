@@ -1,4 +1,4 @@
-import type { ChatMessage } from '$lib/types';
+import type { ChatMessage, ToolCall } from '$lib/types';
 
 // Level-1 streaming resume (SPA navigation, no F5): when the user returns to a
 // session that is still generating, the server snapshot from session_loaded
@@ -18,7 +18,9 @@ import type { ChatMessage } from '$lib/types';
  * in an assistant message it is at least as fresh as the buffer (e.g. a
  * partial persist on cancel), so it wins to avoid duplicating the reply.
  */
-export function mergeInFlightAssistant<T extends { role: string; done?: boolean }>(
+export function mergeInFlightAssistant<
+  T extends { role: string; done?: boolean; toolCalls?: ToolCall[] },
+>(
   serverMessages: T[],
   localMessages: T[],
   generating: boolean,
@@ -27,8 +29,54 @@ export function mergeInFlightAssistant<T extends { role: string; done?: boolean 
   const partial = localMessages.at(-1);
   if (!partial || partial.role !== 'assistant' || partial.done) return serverMessages;
   const tail = serverMessages.at(-1);
-  if (tail && tail.role === 'assistant') return serverMessages;
+  if (tail && tail.role === 'assistant') {
+    // The server saved the sentence before the call, not the call still
+    // running: hang that call on its reply so it shows until it finishes.
+    const known = new Set((tail.toolCalls ?? []).map((call) => call.id));
+    const running = (partial.toolCalls ?? []).filter(
+      (call) => call.status === 'running' && !known.has(call.id),
+    );
+    if (!running.length) return serverMessages;
+    return [
+      ...serverMessages.slice(0, -1),
+      { ...tail, done: false, toolCalls: [...(tail.toolCalls ?? []), ...running] },
+    ];
+  }
   return [...serverMessages, partial];
+}
+
+/** A tool call made while its chat was in the background, on the reply in progress. */
+export function appendBackgroundToolCall(
+  buf: ChatMessage[],
+  call: ToolCall,
+  create: () => ChatMessage,
+): void {
+  let target = buf.at(-1);
+  if (!target || target.role !== 'assistant' || target.done) {
+    target = create();
+    buf.push(target);
+  }
+  // Assigned, not pushed: `(x ??= []).push()` pushes into the plain array the
+  // assignment returns, not the one the Svelte state proxy keeps, and the
+  // page never sees the call.
+  target.toolCalls = [...(target.toolCalls ?? []), call];
+}
+
+/** The result of a background tool call: mark its row finished. */
+export function settleBackgroundToolCall(
+  buf: ChatMessage[],
+  id: string,
+  status: 'done' | 'error',
+  output?: string,
+): void {
+  for (const message of [...buf].reverse()) {
+    const call = message.toolCalls?.find((entry) => entry.id === id);
+    if (call) {
+      call.status = status;
+      if (output) call.output = output;
+      return;
+    }
+  }
 }
 
 /**

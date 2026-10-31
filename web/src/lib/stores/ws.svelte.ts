@@ -17,7 +17,7 @@ import {
   openResearchCanvas,
   setSettleOpenStream,
 } from './app.svelte';
-import { appendBackgroundDelta } from '$lib/streamResume';
+import { appendBackgroundDelta, appendBackgroundToolCall, settleBackgroundToolCall } from '$lib/streamResume';
 import { forgetIfMissingTemporaryChat, temporaryChatToReopen } from '$lib/temporaryChatResume';
 import { questionFromWire } from '$lib/askUser';
 import { enqueue as enqueueMessage, takeById, takeAll, mergeForResend, type QueuedMessage } from '$lib/messageQueue';
@@ -1736,7 +1736,24 @@ function handleMessage(msg: Record<string, unknown>): void {
     }
 
     case 'tool_request': {
-      if (!isActiveSession) break;
+      if (!isActiveSession) {
+        // Kept for when the person comes back while it still runs.
+        if (msgSessionId && !isBuilderSession) {
+          appendBackgroundToolCall(
+            (app.chatMessages[msgSessionId] ??= []),
+            {
+              id: msg.id as string,
+              name: msg.name as string,
+              args: JSON.stringify(msg.args),
+              status: 'running',
+              requires_approval: (msg.requires_approval as boolean) ?? false,
+            },
+            () => ({ id: crypto.randomUUID(), role: 'assistant', content: '', timestamp: now(), done: false }),
+          );
+          app.generatingSessions.add(msgSessionId);
+        }
+        break;
+      }
       // The sentence that came before this call may still be in the frame batch
       // (bufferStream waits for requestAnimationFrame). Write it first: otherwise
       // the call lands on the previous bubble, the sentence follows its own row,
@@ -1859,7 +1876,17 @@ function handleMessage(msg: Record<string, unknown>): void {
     }
 
     case 'tool_result': {
-      if (!isActiveSession) break;
+      if (!isActiveSession) {
+        if (msgSessionId && app.chatMessages[msgSessionId]) {
+          settleBackgroundToolCall(
+            app.chatMessages[msgSessionId],
+            msg.id as string,
+            msg.error ? 'error' : 'done',
+            msg.output as string | undefined,
+          );
+        }
+        break;
+      }
       const targetMessages = isBuilderSession ? ws.builderMessages : app.messages;
       const targetMessage = [...targetMessages]
         .reverse()

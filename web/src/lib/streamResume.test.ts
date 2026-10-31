@@ -1,5 +1,10 @@
 import { describe, test, expect } from 'bun:test';
-import { appendBackgroundDelta, mergeInFlightAssistant } from './streamResume';
+import {
+  appendBackgroundDelta,
+  appendBackgroundToolCall,
+  mergeInFlightAssistant,
+  settleBackgroundToolCall,
+} from './streamResume';
 import type { ChatMessage } from '$lib/types';
 
 type Msg = { id: string; role: string; content: string; done?: boolean };
@@ -98,5 +103,40 @@ describe('appendBackgroundDelta', () => {
     appendBackgroundDelta(buf, 'chunk', 'respuesta', fresh);
     expect(buf[0].isThinkingDone).toBe(true);
     expect(buf[0].content).toBe('respuesta');
+  });
+});
+
+// 2026-10-31: back on a chat that was mid-tool, only the sentence before the
+// call showed ("déjame ver en experimentos…"); the call that was running did
+// not appear until it finished, because background tool traffic was dropped
+// and the server copy (already ending on that sentence) won the merge.
+describe('tool calls made while the chat was in the background', () => {
+  const fresh = (): ChatMessage => ({ id: 'new', role: 'assistant', content: '', timestamp: 't', done: false });
+  const running = { id: 't1', name: 'workspace_exec', args: '{}', status: 'running' as const };
+
+  test('a call lands on the unfinished reply in the buffer and its result settles it', () => {
+    const buf: ChatMessage[] = [];
+    appendBackgroundDelta(buf, 'chunk', 'Déjame ver en experimentos…', fresh);
+    appendBackgroundToolCall(buf, { ...running }, fresh);
+    expect(buf).toHaveLength(1);
+    expect(buf[0].toolCalls?.[0].status).toBe('running');
+    settleBackgroundToolCall(buf, 't1', 'done', 'ok');
+    expect(buf[0].toolCalls?.[0]).toMatchObject({ status: 'done', output: 'ok' });
+  });
+
+  test('the running call joins the server copy that already ends on the reply', () => {
+    const server = [user('u1', 'mira esto'), assistant('a1', 'Déjame ver en experimentos…', true)];
+    const local = [{ ...assistant('a-local', 'Déjame ver en experimentos…', false), toolCalls: [{ ...running }] }];
+    const merged = mergeInFlightAssistant(server, local, true);
+    expect(merged).toHaveLength(2);
+    expect(merged[1].content).toBe('Déjame ver en experimentos…');
+    expect((merged[1] as { toolCalls?: unknown[] }).toolCalls).toEqual([running]);
+    expect(server[1]).not.toHaveProperty('toolCalls');
+  });
+
+  test('a call that already finished is left to the server copy', () => {
+    const server = [user('u1', 'mira esto'), assistant('a1', 'Hecho.', true)];
+    const local = [{ ...assistant('a-local', 'Hecho.', false), toolCalls: [{ ...running, status: 'done' as const }] }];
+    expect(mergeInFlightAssistant(server, local, true)).toEqual(server);
   });
 });
