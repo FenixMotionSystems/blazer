@@ -459,7 +459,14 @@ impl McpToolExecutor for McpConnectionManager {
         match client.call_tool(tool_name, Some(arguments)).await {
             Ok(res) => {
                 if res.is_error {
-                    Err(anyhow::anyhow!("Tool returned an error."))
+                    // Keep what the tool said: a CAD validate → repair loop
+                    // needs the error text, not just that it failed.
+                    let detail = mcp_result_to_string(&res);
+                    if detail.trim().is_empty() {
+                        Err(anyhow::anyhow!("Tool returned an error."))
+                    } else {
+                        Err(anyhow::anyhow!("Tool returned an error: {detail}"))
+                    }
                 } else {
                     Ok(mcp_result_to_string(&res))
                 }
