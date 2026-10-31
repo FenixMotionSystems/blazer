@@ -72,6 +72,23 @@ fn is_viewable_image(path: &str) -> bool {
     )
 }
 
+/// Largest audio or video file read_file hands over: it travels base64-encoded
+/// (+33%) and MiMo caps an encoded attachment at 50 MB. Same as `/attach`.
+const MAX_MEDIA_BYTES: u64 = 36 * 1024 * 1024;
+
+/// "Audio" or "Video" for the extensions `ImageAttachment::from_path` knows.
+fn media_kind(path: &str) -> Option<&'static str> {
+    let ext = Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
+    let mime = blazer_common::llm::ImageAttachment::from_path(format!("x.{ext}")).mime_type;
+    if mime.starts_with("audio/") {
+        Some("Audio")
+    } else if mime.starts_with("video/") {
+        Some("Video")
+    } else {
+        None
+    }
+}
+
 /// Read a file's contents, with optional line offset and limit.
 ///
 /// - `offset`: 1-indexed line to start from (default: 1)
@@ -108,10 +125,31 @@ pub async fn read_file(args: &Value) -> anyhow::Result<String> {
         ));
     }
 
+    // Audio and video ride a `media:` line, not `path:`, so only an explicit
+    // read sends one whole to the model — not every tool that names a video.
+    // Whether the model can hear or watch it is decided when the request is
+    // built: one that cannot gets a note saying so instead.
+    if let Some(kind) = media_kind(path) {
+        let size = fs::metadata(path).await?.len();
+        if size > MAX_MEDIA_BYTES {
+            anyhow::bail!(
+                "'{path}' is {} MB: {kind} goes to the model whole, and the limit is {} MB.",
+                size / 1_048_576,
+                MAX_MEDIA_BYTES / 1_048_576
+            );
+        }
+        let absolute = std::path::absolute(path)?;
+        return Ok(format!(
+            "[{kind} file, {} KB: attached below for the model to take in]\nmedia: {}",
+            size.div_ceil(1024),
+            absolute.display()
+        ));
+    }
+
     let bytes = fs::read(path).await?;
     let content = String::from_utf8(bytes).map_err(|_| {
         anyhow::anyhow!(
-            "'{path}' is a binary file, not text: read_file shows text files and images (png, jpg, webp, gif) only."
+            "'{path}' is a binary file, not text: read_file shows text files, images (png, jpg, webp, gif), audio and video only."
         )
     })?;
     let total_lines: Vec<&str> = content.lines().collect();
@@ -572,6 +610,34 @@ mod tests {
         assert_eq!(images.len(), 1, "got:\n{out}");
         assert_eq!(images[0].path, path.to_string_lossy());
         assert_eq!(images[0].mime_type, "image/jpeg");
+    }
+
+    #[tokio::test]
+    async fn reading_audio_or_video_hands_it_to_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, mime) in [("nota.mp3", "audio/mpeg"), ("prueba.mp4", "video/mp4")] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, b"ftyp").unwrap();
+            let out = read_file(&json!({ "path": path.to_string_lossy() }))
+                .await
+                .unwrap();
+            let (_, media) = crate::agent::extract_tool_result_images(&out);
+            assert_eq!(media.len(), 1, "{name}:\n{out}");
+            assert_eq!(media[0].mime_type, mime);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_video_too_big_to_send_is_refused_with_its_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("largo.mp4");
+        let file = std::fs::File::create(&path).unwrap();
+        file.set_len(40 * 1024 * 1024).unwrap();
+        let err = read_file(&json!({ "path": path.to_string_lossy() }))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("40 MB") && err.contains("36"), "{err}");
     }
 
     #[tokio::test]

@@ -114,6 +114,13 @@ pub fn extract_tool_result_images(block: &str) -> (String, Vec<ImageAttachment>)
             i += 1;
             continue;
         }
+        // Audio or video read_file handed over on purpose.
+        if let Some(path) = line.strip_prefix("media: ") {
+            images.push(ImageAttachment::from_path(path.trim()));
+            cleaned_lines.push(line);
+            i += 1;
+            continue;
+        }
         if let Some(path) = line.strip_prefix("path: ") {
             let path = path.trim();
             // Peek ahead: if the next line is a data URL, consume it as an image

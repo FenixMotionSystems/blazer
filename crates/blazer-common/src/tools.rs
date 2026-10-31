@@ -658,7 +658,7 @@ impl ToolType {
 
     pub fn description(&self) -> &str {
         match self {
-            Self::ReadFile => "Read a text file with optional offset/limit for large files; an image (png, jpg, webp, gif) is shown to you",
+            Self::ReadFile => "Read a text file with optional offset/limit for large files; an image (png, jpg, webp, gif) is shown to you, and audio or video (mp3, wav, ogg, flac, m4a, mp4, mov, webm…) is passed to you whole if your model takes it in",
             Self::WriteFile => "Create or overwrite a file with full content",
             Self::EditFile => {
                 "Edit a file by replacing old_string with new_string (old_string must match exactly one place — add surrounding context to disambiguate, or replace_all)"
