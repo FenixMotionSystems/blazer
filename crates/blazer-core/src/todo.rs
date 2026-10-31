@@ -151,6 +151,14 @@ impl TodoList {
         )
     }
 
+    /// When anything in the list last happened (an item made or finished).
+    pub fn last_activity(&self) -> Option<u64> {
+        self.items
+            .iter()
+            .map(|item| item.completed_at.unwrap_or(0).max(item.created_at))
+            .max()
+    }
+
     /// Get current unix timestamp in seconds.
     fn now() -> u64 {
         SystemTime::now()

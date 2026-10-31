@@ -1860,6 +1860,15 @@ impl Agent {
             ToolType::TodoLists => {
                 let me = self.session.session_id();
                 let lists = self.todo_store.all();
+                // One list, items and all: to find the one with a given task
+                // before taking it.
+                if let Some(id) = args.get("list_id").and_then(|v| v.as_str()).map(str::trim) {
+                    let list = lists
+                        .iter()
+                        .find(|list| list.list_id() == id)
+                        .ok_or_else(|| anyhow::anyhow!("No todo list {id} in this project"))?;
+                    return Ok(format!("{}\n{}", list.headline(), list.render_for_humans()));
+                }
                 if lists.is_empty() {
                     "This project has no todo lists.".to_string()
                 } else {
@@ -1873,7 +1882,17 @@ impl Agent {
                                 }
                                 _ => "free".to_string(),
                             };
-                            format!("{} [{}]", list.headline(), holder)
+                            let changed = list
+                                .last_activity()
+                                .and_then(|secs| chrono::DateTime::from_timestamp(secs as i64, 0))
+                                .map(|at| {
+                                    format!(
+                                        ", last change {}",
+                                        at.with_timezone(&chrono::Local).format("%Y-%m-%d")
+                                    )
+                                })
+                                .unwrap_or_default();
+                            format!("{} [{holder}{changed}]", list.headline())
                         })
                         .collect::<Vec<_>>()
                         .join("\n")
@@ -7599,6 +7618,46 @@ mod host_reminder_tests {
             agent.tool_requires_approval(&ToolType::GenerateImage),
             "money still asks in yolo"
         );
+    }
+
+    #[tokio::test]
+    async fn an_agent_can_look_inside_a_list_before_taking_it() {
+        // 2026-10-31, Javiju: «mira una lista de hace unos días, debería tener
+        // una tarea que es la de…, ¿la enganchas?». The listing gave only names
+        // and counts, so the agent could not find the task to know which list.
+        let store_dir = tempfile::TempDir::new().unwrap();
+        let workspace = tempfile::TempDir::new().unwrap();
+        let build = |sid: &str| {
+            let (event_tx, _event_rx) = mpsc::channel(8);
+            AgentBuilder::new()
+                .main_provider(Arc::new(FakeLlmProvider {
+                    response: "ok".into(),
+                }))
+                .session_store_dir(store_dir.path().to_path_buf())
+                .session_id(sid.into())
+                .workspace_root(workspace.path().to_path_buf())
+                .build(event_tx)
+                .expect("agent builds")
+        };
+        let mut old = build("old");
+        old.execute_todo_tool(
+            ToolType::TodoCreate,
+            &serde_json::json!({"list_name": "Deck: estilo", "items": [{"title": "paleta deep"}]}),
+        )
+        .unwrap();
+        old.todo_store.release("L1").unwrap();
+
+        let mut now = build("now");
+        let listing = now
+            .execute_todo_tool(ToolType::TodoLists, &serde_json::json!({}))
+            .unwrap();
+        let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+        assert!(listing.contains(&today), "{listing}");
+        let inside = now
+            .execute_todo_tool(ToolType::TodoLists, &serde_json::json!({"list_id": "L1"}))
+            .unwrap();
+        assert!(inside.contains("paleta deep"), "{inside}");
+        assert!(now.todo_list.list_id().is_empty(), "looking does not take it");
     }
 
     // Design 2026-09-18 / decided 2026-10-26: two sessions in one project each

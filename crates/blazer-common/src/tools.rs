@@ -741,7 +741,7 @@ impl ToolType {
             Self::TodoComplete => "Mark specific items as completed",
             Self::TodoReorder => "Reorganize todo items by providing a new ordering of IDs",
             Self::TodoRead => "Read the current todo list state",
-            Self::TodoLists => "List this project's todo lists: id, name, holder and progress",
+            Self::TodoLists => "List this project's todo lists (id, name, holder, progress, last change), or pass list_id to see one list's tasks before taking it",
             Self::TodoTake => "Hook a free todo list of this project to your session, to continue it",
             Self::TodoRelease => "Let go of your todo list; it stays in the project, free for others",
             Self::PlanList => "List all plan files in the workspace plans directory",
@@ -2125,7 +2125,9 @@ impl ToolType {
 
             Self::TodoLists => serde_json::json!({
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "list_id": { "type": "string", "description": "Show this list's tasks (e.g. L3) instead of all lists" }
+                },
                 "required": []
             }),
 
@@ -3376,7 +3378,7 @@ impl ToolType {
             Self::TodoComplete => "item_ids: [int]",
             Self::TodoReorder => "order: [int]",
             Self::TodoRead => "",
-            Self::TodoLists => "",
+            Self::TodoLists => "list_id?: str",
             Self::TodoTake => "list_id: str",
             Self::TodoRelease => "",
             Self::PlanList => "",
@@ -3491,7 +3493,7 @@ impl ToolType {
             Self::TodoComplete => "item_ids: [int]",
             Self::TodoReorder => "order: [int]",
             Self::TodoRead => "(no params)",
-            Self::TodoLists => "(no params)",
+            Self::TodoLists => "list_id?: str",
             Self::TodoTake => "list_id: str",
             Self::TodoRelease => "(no params)",
             Self::PlanList => "(no params)",
