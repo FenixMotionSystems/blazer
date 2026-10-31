@@ -1016,6 +1016,10 @@ impl App {
                 let message = self.todo_command(&parts[1..]);
                 self.push_system_message(message);
             }
+            "/skill" | "/skills" => {
+                let message = self.skill_command(&parts[1..]);
+                self.push_system_message(message);
+            }
             "/cost" | "/spend" => match parts.get(1).copied() {
                 // The export stays a one-line answer; everything else is the
                 // screen.

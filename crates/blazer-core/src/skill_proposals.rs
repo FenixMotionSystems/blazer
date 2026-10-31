@@ -1,0 +1,203 @@
+//! Skills the agent proposed in one session, kept with that session.
+//!
+//! After a turn with real work, the skill reflection writes a complete skill
+//! and leaves it here as a proposal: nothing reaches the skill library until
+//! the person accepts it (Javiju, 2026-10-31; before, yolo mode saved them on
+//! its own). The next turn the agent is told about it once; if the person
+//! accepts — with a button or in words — it is saved as written. If not, it
+//! stays listed in this session only, to be revisited ("¿recuerdas aquella
+//! skill? reformúlala") but never offered again. Another session never sees it.
+//! Design: design-notes `diseno/2026-10-31-skills-solo-si-acepto.md`.
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProposalStatus {
+    /// Just proposed; the agent has not been told yet.
+    Pending,
+    /// The agent was told on the next turn and nothing came of it.
+    Offered,
+    Saved,
+    Rejected,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SkillProposal {
+    /// `P<n>`, in proposal order.
+    pub id: String,
+    pub name: String,
+    pub category: String,
+    pub description: String,
+    pub body: String,
+    pub status: ProposalStatus,
+    pub created_at: String,
+}
+
+/// The proposals of one session, in `<state>/skill_proposals.json`.
+pub struct SkillProposals {
+    path: PathBuf,
+}
+
+impl SkillProposals {
+    pub fn in_state_dir(state_dir: &Path) -> Self {
+        Self {
+            path: state_dir.join("skill_proposals.json"),
+        }
+    }
+
+    pub fn all(&self) -> Vec<SkillProposal> {
+        std::fs::read_to_string(&self.path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    fn write(&self, proposals: &[SkillProposal]) -> Result<()> {
+        if let Some(parent) = self.path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&self.path, serde_json::to_string_pretty(proposals)?)
+            .with_context(|| format!("write {}", self.path.display()))
+    }
+
+    pub fn add(
+        &self,
+        name: &str,
+        category: &str,
+        description: &str,
+        body: &str,
+    ) -> Result<SkillProposal> {
+        let mut proposals = self.all();
+        let proposal = SkillProposal {
+            id: format!("P{}", proposals.len() + 1),
+            name: name.to_string(),
+            category: category.to_string(),
+            description: description.to_string(),
+            body: body.to_string(),
+            status: ProposalStatus::Pending,
+            created_at: chrono::Utc::now().to_rfc3339(),
+        };
+        proposals.push(proposal.clone());
+        self.write(&proposals)?;
+        Ok(proposal)
+    }
+
+    /// By id (`P2`) or by skill name.
+    pub fn find(&self, id_or_name: &str) -> Option<SkillProposal> {
+        let wanted = id_or_name.trim();
+        self.all()
+            .into_iter()
+            .rev()
+            .find(|p| p.id.eq_ignore_ascii_case(wanted) || p.name == wanted)
+    }
+
+    pub fn set_status(&self, id: &str, status: ProposalStatus) -> Result<SkillProposal> {
+        let mut proposals = self.all();
+        let proposal = proposals
+            .iter_mut()
+            .find(|p| p.id == id)
+            .ok_or_else(|| anyhow::anyhow!("no skill proposal {id} in this session"))?;
+        proposal.status = status;
+        let updated = proposal.clone();
+        self.write(&proposals)?;
+        Ok(updated)
+    }
+
+    /// The proposals the agent has not been told about, marked as told: each
+    /// is offered on exactly one turn.
+    pub fn take_pending(&self) -> Vec<SkillProposal> {
+        let mut proposals = self.all();
+        let pending: Vec<SkillProposal> = proposals
+            .iter()
+            .filter(|p| p.status == ProposalStatus::Pending)
+            .cloned()
+            .collect();
+        if !pending.is_empty() {
+            for p in proposals.iter_mut().filter(|p| p.status == ProposalStatus::Pending) {
+                p.status = ProposalStatus::Offered;
+            }
+            let _ = self.write(&proposals);
+        }
+        pending
+    }
+
+    /// Write the proposal into the skill library under `base`, as proposed.
+    pub fn save(&self, id_or_name: &str, base: &Path) -> Result<(SkillProposal, PathBuf)> {
+        let proposal = self
+            .find(id_or_name)
+            .ok_or_else(|| anyhow::anyhow!("no skill proposal '{id_or_name}' in this session"))?;
+        if proposal.status == ProposalStatus::Saved {
+            anyhow::bail!("{} ({}) is already saved", proposal.id, proposal.name);
+        }
+        let dir = crate::tools::skills::write_skill_at(
+            base,
+            &proposal.category,
+            &proposal.name,
+            &proposal.description,
+            &proposal.body,
+        )?;
+        let saved = self.set_status(&proposal.id, ProposalStatus::Saved)?;
+        Ok((saved, dir))
+    }
+}
+
+/// What the agent reads on the turn after a proposal, once.
+pub fn proposal_note(proposals: &[SkillProposal]) -> Option<String> {
+    if proposals.is_empty() {
+        return None;
+    }
+    let lines: Vec<String> = proposals
+        .iter()
+        .map(|p| format!("- {} `{}` — {}", p.id, p.name, p.description))
+        .collect();
+    Some(format!(
+        "At the end of your last turn Blazer proposed saving a skill from your work:\n{}\n\
+It is saved ONLY if the person accepts it. If their message accepts it, call \
+skill_proposals with action \"save\" and its id, then go on with what they asked. \
+If their message does not mention it, ignore it and do not bring it up: it stays \
+listed for this session (skill_proposals action \"list\") in case they ask for it later.",
+        lines.join("\n")
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_proposal_is_offered_once_and_saved_only_when_accepted() {
+        let state = tempfile::tempdir().unwrap();
+        let library = tempfile::tempdir().unwrap();
+        let store = SkillProposals::in_state_dir(state.path());
+        let p = store
+            .add("deploy-server", "ops", "Push the server to aura.", "## Steps\n1. git push")
+            .unwrap();
+        assert_eq!(p.id, "P1");
+        assert!(!library.path().join("skills/ops/deploy-server").exists());
+
+        let offered = store.take_pending();
+        assert_eq!(offered.len(), 1);
+        assert!(proposal_note(&offered).unwrap().contains("deploy-server"));
+        assert!(store.take_pending().is_empty(), "offered on one turn only");
+        assert_eq!(store.all()[0].status, ProposalStatus::Offered);
+
+        let (saved, dir) = store.save("deploy-server", library.path()).unwrap();
+        assert_eq!(saved.status, ProposalStatus::Saved);
+        assert!(dir.join("SKILL.md").is_file());
+        assert!(store.save("P1", library.path()).is_err(), "not twice");
+    }
+
+    #[test]
+    fn a_rejected_proposal_stays_listed_in_the_session() {
+        let state = tempfile::tempdir().unwrap();
+        let store = SkillProposals::in_state_dir(state.path());
+        store.add("a", "general", "A.", "## Steps\n1. a").unwrap();
+        store.set_status("P1", ProposalStatus::Rejected).unwrap();
+        assert_eq!(store.all().len(), 1);
+        assert!(store.take_pending().is_empty());
+        assert!(proposal_note(&[]).is_none());
+    }
+}

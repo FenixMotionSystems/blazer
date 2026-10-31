@@ -1412,9 +1412,9 @@ impl Agent {
                             used_now: self.skills_used_this_turn.clone(),
                             oracle_used: self.oracle_used_this_turn,
                             propose_keep,
-                            autonomous: matches!(
-                                self.permission_mode,
-                                PermissionMode::BypassPermissions
+                            state_dir: crate::session::session_state_dir(
+                                self.session.base_dir(),
+                                self.session.session_id(),
                             ),
                             manifest: self.host_capabilities_manifest.clone(),
                             provider: std::sync::Arc::clone(&self.main_provider),
@@ -2132,6 +2132,11 @@ impl Agent {
                     // Execute — or use client-provided result if the client already ran the tool.
                     let result_str = if let Some(precomputed) = precomputed_result {
                         precomputed
+                    } else if tool_type == ToolType::SkillProposals {
+                        match self.execute_skill_proposals(&call.arguments) {
+                            Ok(res) => res,
+                            Err(error) => format!("Error: {}", error),
+                        }
                     } else if matches!(
                         tool_type,
                         ToolType::TodoCreate

@@ -1363,3 +1363,17 @@ todo-cmd-deleted = { $id } deleted.
 todo-cmd-no-own = This session holds no list. `/todo` shows the project's.
 todo-cmd-usage = Usage: `/todo`, `/todo release [Lx]`, `/todo delete Lx`.
 queue-already-empty = The queue was already empty.
+
+cmddesc-skill = Skills proposed in this session: save or drop them
+help-cmd-skill-title = /skill, /skills
+help-cmd-skill-summary = The skills Blazer proposes in this session.
+help-cmd-skill-detail = After a turn with real work, Blazer may propose saving what it learned as a skill. Nothing is saved until you accept: `/skill yes` saves the latest proposal as written, `/skill no` drops it and `/skill` lists them with their id (`/skill yes P2` for a given one). You can also tell the agent ("yes, save it"). If you go on without mentioning it, it is not saved, but it stays listed in this session.
+skill-proposal-notice = 💡 Skill proposal { $id }: **{ $name }** — { $description }. Saved only if you accept: `/skill yes` · `/skill no`, or tell the agent.
+skill-cmd-none = No skills were proposed in this session.
+skill-cmd-nothing-open = No proposal is waiting. `/skill` lists them.
+skill-cmd-saved = Skill { $name } saved.
+skill-cmd-rejected = Proposal { $name } dropped; it stays listed in this session.
+skill-cmd-status-saved = saved
+skill-cmd-status-rejected = dropped
+skill-cmd-status-open = not saved
+skill-cmd-usage = Usage: `/skill`, `/skill yes [Pn]`, `/skill no [Pn]`.

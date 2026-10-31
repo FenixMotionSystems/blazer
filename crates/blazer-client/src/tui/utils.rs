@@ -58,6 +58,7 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("recap", "rc", "cmddesc-recap"),
     ("cost", "spend", "cmddesc-cost"),
     ("todo", "todos", "cmddesc-todo"),
+    ("skill", "skills", "cmddesc-skill"),
     ("probe", "pb", "cmddesc-probe"),
     ("key", "k", "cmddesc-key"),
     ("maxoutput", "mo", "cmddesc-maxoutput"),

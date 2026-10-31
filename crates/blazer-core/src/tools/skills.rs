@@ -433,7 +433,7 @@ const SKILL_BODY_MAX: usize = 8000;
 
 /// Lowercase kebab-case slug: alphanumerics kept, everything else collapses to a
 /// single `-`. Also keeps `name`/`category` safe as path segments (no traversal).
-fn slugify(input: &str) -> String {
+pub(crate) fn slugify(input: &str) -> String {
     let mut out = String::new();
     let mut prev_dash = false;
     for ch in input.trim().to_lowercase().chars() {
@@ -492,7 +492,7 @@ fn truncate_skill_description(description: &str) -> String {
 /// placeholders, empty fields and over-long content so a weak model can't flood
 /// the store with junk or turn a "one line" description into 200 lines. Returns
 /// the normalized `(name_slug, description)`.
-fn validate_skill_fields(name: &str, description: &str, body: &str) -> Result<(String, String)> {
+pub(crate) fn validate_skill_fields(name: &str, description: &str, body: &str) -> Result<(String, String)> {
     let slug = slugify(name);
     if slug.is_empty() || slug == "kebab-case-name" {
         anyhow::bail!("invalid skill name '{name}' (empty or the template placeholder)");
@@ -556,6 +556,36 @@ pub async fn skill_write(args: &Value, manifest: Option<&str>) -> Result<String>
         "Saved skill '{name}' at {} and updated SKILLS.md",
         dir.display()
     ))
+}
+
+/// Remove the skill `name` under `base` and rewrite `SKILLS.md`.
+pub fn delete_skill_at(base: &Path, name: &str) -> Result<PathBuf> {
+    let dir = find_skill_dir(base, name)
+        .ok_or_else(|| anyhow::anyhow!("no skill named '{name}' here"))?;
+    std::fs::remove_dir_all(&dir).with_context(|| format!("rm {}", dir.display()))?;
+    regenerate_index(base)?;
+    Ok(dir)
+}
+
+pub async fn skill_delete(args: &Value, manifest: Option<&str>) -> Result<String> {
+    let name = args
+        .get("name")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| anyhow::anyhow!("skill_delete requires 'name'"))?;
+    // The scope that holds it: workspace first, as everywhere else.
+    let scopes: Vec<String> = match args.get("scope").and_then(|v| v.as_str()) {
+        Some(scope) => vec![scope.to_string()],
+        None => vec!["workspace".into(), "global".into()],
+    };
+    for scope in scopes {
+        if let Ok(base) = resolve_skills_base(&scope, manifest) {
+            if find_skill_dir(&base, name).is_some() {
+                let dir = delete_skill_at(&base, name)?;
+                return Ok(format!("Deleted skill '{name}' ({}) and updated SKILLS.md", dir.display()));
+            }
+        }
+    }
+    anyhow::bail!("No skill named '{name}'. Use skill_index to see the names.")
 }
 
 pub async fn skill_refine(args: &Value, manifest: Option<&str>) -> Result<String> {
@@ -1056,6 +1086,24 @@ mod tests {
     use super::*;
     use crate::test_support::blazer_home_guard;
     use tempfile::tempdir;
+
+    // 2026-10-31: with no way to delete a skill, agents ran `rm` on its folder
+    // and left the SKILLS.md index pointing at it.
+    #[test]
+    fn deleting_a_skill_removes_its_folder_and_index_line() {
+        let dir = tempdir().unwrap();
+        write_skill_at(dir.path(), "cad", "render-step", "Render a .step.", "## Steps\n1. x").unwrap();
+        write_skill_at(dir.path(), "cad", "keep-me", "Stays.", "## Steps\n1. y").unwrap();
+
+        delete_skill_at(dir.path(), "render-step").unwrap();
+
+        assert!(!dir.path().join("skills/cad/render-step").exists());
+        let index = std::fs::read_to_string(dir.path().join("SKILLS.md")).unwrap();
+        assert!(!index.contains("render-step"), "{index}");
+        assert!(index.contains("keep-me"));
+        assert!(delete_skill_at(dir.path(), "render-step").is_err(), "gone already");
+        assert!(delete_skill_at(dir.path(), "../keep-me").is_err());
+    }
 
     #[test]
     fn write_creates_skill_dir_and_index_line() {

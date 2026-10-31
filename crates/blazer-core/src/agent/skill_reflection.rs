@@ -1,5 +1,5 @@
 use crate::protocol::AgentMessage;
-use crate::tools::skills::{build_skills_prompt, bump_skill_stats, skill_write};
+use crate::tools::skills::{build_skills_prompt, bump_skill_stats};
 use crate::PermissionMode;
 use blazer_common::llm::{ChatInput, ChatMessage, LlmProvider, StreamEvent};
 use std::sync::Arc;
@@ -34,11 +34,9 @@ pub(super) enum ReflectionOutcome {
     Unparseable { missing: &'static str },
     /// The model echoed the prompt's own template instead of filling it in.
     TemplatePlaceholder,
-    /// Offered to the user as a proposal (any non-bypass mode).
+    /// Kept as a proposal and offered to the person; nothing saved yet.
     Proposed,
-    /// Written to the skill store and announced (bypass mode only).
-    Saved,
-    /// Bypass mode found a skill but `skill_write` refused it.
+    /// The skill did not pass validation, or the proposal could not be kept.
     WriteFailed(String),
 }
 
@@ -65,26 +63,24 @@ pub(super) fn skill_used_verdict(
 }
 
 /// Builds the system prompt for the post-turn skill reflection. Pure (no `self`)
-/// so the BODY/non-BODY branch is unit-testable. `autonomous` = BypassPermissions:
-/// only that mode writes the skill and therefore needs the full `<BODY>`.
+/// so it is unit-testable. The skill is always written in full: it is only a
+/// proposal, and accepting it saves exactly this text (2026-10-31).
 pub(super) fn build_reflection_system(
     existing_skills: &str,
     used_now: &[String],
     propose_keep: bool,
     oracle_used: bool,
-    autonomous: bool,
 ) -> String {
     let _ = oracle_used; // oracle only changes the user-prompt hint, not the system text
-    let skill_shape = if autonomous {
-        "<SKILL><NAME>kebab-case-name</NAME><CATEGORY>one-word</CATEGORY><DESC>one line: when to use it</DESC><BODY>## When to use\n...\n## Steps\n1. ...</BODY></SKILL>"
-    } else {
-        "<SKILL><NAME>kebab-case-name</NAME><CATEGORY>one-word</CATEGORY><DESC>one line: when to use it</DESC></SKILL>"
-    };
+    let skill_shape = "<SKILL><NAME>kebab-case-name</NAME><CATEGORY>one-word</CATEGORY><DESC>one line: when to use it</DESC><BODY>## When to use\n...\n## Steps\n1. ...</BODY></SKILL>";
+    // How to write one, after Codex's skill-creator: the skills an agent saved
+    // on its own were often one stumble turned into a rule for every session.
     let mut system = format!(
-        "/no_think You decide if the just-finished task produced a REUSABLE, generalizable procedure worth saving as a skill (not a one-off answer).\n\
-If NOT worth saving, reply exactly: NONE\n\
-If worth saving, reply ONLY with this XML and nothing else:\n\
+        "/no_think You decide if the just-finished task produced a REUSABLE, generalizable procedure worth proposing as a skill (not a one-off answer). The person decides whether to keep it.\n\
+If NOT worth it, reply exactly: NONE\n\
+If worth it, reply ONLY with this XML and nothing else:\n\
 {}\n\
+Writing it: include only what a capable agent would not know or decide on its own; no generic advice. Do not turn one past failure, example or preference into a rule for every task. Describe in DESC the actual capability and when it applies. Keep the body short: steps, commands, paths and the pitfalls that matter.\n\
 Do not duplicate an existing skill from this list:\n{}",
         skill_shape, existing_skills
     );
@@ -132,14 +128,6 @@ pub(super) fn skill_reflection_should_run(
     did_work && *mode != PermissionMode::Plan && !is_subagent
 }
 
-pub(super) fn skill_proposal_notice(name: &str, desc: &str) -> String {
-    format!("💡 Aprendí algo reutilizable que podría guardar como skill: **{name}** — {desc}. ¿La guardo? Dímelo y la añado.")
-}
-
-pub(super) fn skill_saved_notice(name: &str, desc: &str) -> String {
-    format!("📎 Skill guardada (modo auto): **{name}** — {desc}. Si no te sirve, dime «quita la skill {name}» y la borro.")
-}
-
 pub(super) fn workspace_keep_notice(reason: &str) -> String {
     format!("💾 Este workspace es efímero y se limpiará cuando esté inactivo, pero ahora contiene algo que vale la pena conservar: {reason}. ¿Quieres que lo mantenga? Dilo y lo persisto — y lo guardo como receta de workspace reutilizable.")
 }
@@ -150,8 +138,8 @@ pub(crate) struct SkillReflectionInput {
     pub used_now: Vec<String>,
     pub oracle_used: bool,
     pub propose_keep: bool,
-    /// permission_mode == BypassPermissions: the only mode that writes the skill.
-    pub autonomous: bool,
+    /// The session's state folder, where the proposal is kept.
+    pub state_dir: std::path::PathBuf,
     pub manifest: Option<String>,
     pub provider: Arc<dyn LlmProvider>,
     pub event_tx: mpsc::Sender<AgentMessage>,
@@ -214,8 +202,7 @@ pub(crate) async fn run_skill_reflection(input: SkillReflectionInput) {
         // Working-as-intended endings: debug, so a `blazer_core=debug` run can
         // still tell "the model said no" apart from "it never ran".
         ReflectionOutcome::NothingToSave
-        | ReflectionOutcome::Proposed
-        | ReflectionOutcome::Saved => {
+        | ReflectionOutcome::Proposed => {
             tracing::debug!(
                 target: "blazer::skills",
                 outcome = ?outcome,
@@ -242,7 +229,6 @@ async fn reflect(input: SkillReflectionInput) -> ReflectionOutcome {
         &input.used_now,
         input.propose_keep,
         input.oracle_used,
-        input.autonomous,
     );
     let oracle_hint = if input.oracle_used {
         " If the oracle was consulted, capture its fix as the skill body."
@@ -355,38 +341,36 @@ async fn reflect(input: SkillReflectionInput) -> ReflectionOutcome {
     }
     let category = extract_xml_tag(&cleaned, "CATEGORY").unwrap_or_else(|| "general".into());
 
-    // Autonomous (bypass) is the only mode that writes, and the only mode that
-    // asked for a `<BODY>`. Without a usable one there is nothing to save — but
-    // the finding itself is still real, so fall back to proposing it rather
-    // than dropping it. Losing the body used to lose the whole notice too.
-    let body = if input.autonomous {
-        extract_xml_tag(&cleaned, "BODY").filter(|b| !is_template_body(b))
-    } else {
-        None
+    // Nothing is saved here, in any mode: the skill is kept as a proposal and
+    // reaches the library only if the person accepts it. Before 2026-10-31
+    // yolo mode saved it on its own.
+    let Some(body) = extract_xml_tag(&cleaned, "BODY").filter(|b| !is_template_body(b)) else {
+        return ReflectionOutcome::Unparseable { missing: "BODY" };
     };
-
-    let Some(body) = body else {
-        let _ = input
-            .event_tx
-            .send(AgentMessage::SkillNotice {
-                text: skill_proposal_notice(&name, &desc),
-            })
-            .await;
-        return ReflectionOutcome::Proposed;
+    let (name, desc) = match crate::tools::skills::validate_skill_fields(&name, &desc, &body) {
+        Ok(fields) => fields,
+        Err(e) => return ReflectionOutcome::WriteFailed(e.to_string()),
     };
-
-    let args = serde_json::json!({
-        "name": name, "category": category, "description": desc, "body": body, "scope": "global"
-    });
-    match skill_write(&args, input.manifest.as_deref()).await {
-        Ok(_) => {
+    let category = {
+        let slug = crate::tools::skills::slugify(&category);
+        if slug.is_empty() {
+            "general".to_string()
+        } else {
+            slug
+        }
+    };
+    let store = crate::skill_proposals::SkillProposals::in_state_dir(&input.state_dir);
+    match store.add(&name, &category, &desc, body.trim()) {
+        Ok(proposal) => {
             let _ = input
                 .event_tx
-                .send(AgentMessage::SkillNotice {
-                    text: skill_saved_notice(&name, &desc),
+                .send(AgentMessage::SkillProposal {
+                    id: proposal.id,
+                    name: proposal.name,
+                    description: proposal.description,
                 })
                 .await;
-            ReflectionOutcome::Saved
+            ReflectionOutcome::Proposed
         }
         Err(e) => ReflectionOutcome::WriteFailed(e.to_string()),
     }
@@ -421,55 +405,23 @@ mod tests {
     }
 
     #[test]
-    fn reflection_system_includes_body_only_when_autonomous() {
-        let with_body = build_reflection_system("", &[], false, false, /*autonomous=*/ true);
-        assert!(
-            with_body.contains("<BODY>"),
-            "bypass mode must request the full skill body"
-        );
-
-        let no_body = build_reflection_system("", &[], false, false, /*autonomous=*/ false);
-        assert!(
-            !no_body.contains("<BODY>"),
-            "non-bypass must NOT request a body (wasted tokens)"
-        );
-        assert!(
-            no_body.contains("<NAME>") && no_body.contains("<DESC>"),
-            "still needs name + desc"
-        );
+    fn the_reflection_always_asks_for_the_whole_skill() {
+        // Only a proposal, in every mode: accepting it saves this text as is.
+        let system = build_reflection_system("", &[], false, false);
+        assert!(system.contains("<BODY>") && system.contains("<NAME>") && system.contains("<DESC>"));
+        assert!(system.contains("one past failure"), "writing guidance");
     }
 
     #[test]
     fn reflection_system_adds_used_and_keepws_blocks_when_flagged() {
         let used = vec!["alpha".to_string(), "beta".to_string()];
         let s = build_reflection_system(
-            "", &used, /*propose_keep=*/ true, /*oracle=*/ false, false,
+            "", &used, /*propose_keep=*/ true, /*oracle=*/ false,
         );
         assert!(s.contains("<USED>"), "must ask which loaded skills helped");
         assert!(
             s.contains("<KEEPWS>"),
             "must offer the workspace-keep block"
-        );
-    }
-
-    #[test]
-    fn proposal_notice_text_names_the_skill_and_asks_permission() {
-        let text = skill_proposal_notice("deploy-server", "push the server image to aura");
-        assert!(text.contains("deploy-server"));
-        assert!(text.contains("push the server image to aura"));
-        assert!(
-            text.contains("¿La guardo?"),
-            "must ask the user to authorize"
-        );
-    }
-
-    #[test]
-    fn saved_notice_text_announces_and_offers_removal() {
-        let text = skill_saved_notice("deploy-server", "push the server image to aura");
-        assert!(text.contains("deploy-server"));
-        assert!(
-            text.to_lowercase().contains("quita la skill"),
-            "must tell the user how to remove it"
         );
     }
 
@@ -610,9 +562,10 @@ mod reflection_run_tests {
         }
     }
 
-    /// Run one reflection over a scripted stream; returns the outcome and every
-    /// notice it emitted.
-    async fn run(events: Vec<StreamEvent>, autonomous: bool) -> (ReflectionOutcome, Vec<String>) {
+    /// Run one reflection over a scripted stream; returns the outcome and the
+    /// name of every skill it proposed.
+    async fn run(events: Vec<StreamEvent>) -> (ReflectionOutcome, Vec<String>) {
+        let state = tempfile::tempdir().unwrap();
         let (event_tx, mut event_rx) = mpsc::channel(8);
         let outcome = reflect(SkillReflectionInput {
             user_input: "arregla el jack de auriculares".into(),
@@ -620,7 +573,7 @@ mod reflection_run_tests {
             used_now: vec![],
             oracle_used: false,
             propose_keep: false,
-            autonomous,
+            state_dir: state.path().to_path_buf(),
             manifest: None,
             provider: Arc::new(ScriptedReflectionProvider::new(events)),
             event_tx,
@@ -628,8 +581,8 @@ mod reflection_run_tests {
         })
         .await;
         let mut notices = Vec::new();
-        while let Ok(AgentMessage::SkillNotice { text }) = event_rx.try_recv() {
-            notices.push(text);
+        while let Ok(AgentMessage::SkillProposal { name, .. }) = event_rx.try_recv() {
+            notices.push(name);
         }
         (outcome, notices)
     }
@@ -646,22 +599,18 @@ mod reflection_run_tests {
                 token("```xml\n<SKILL>\n  <NAME>fix-alsa-auto-mute</NAME>\n"),
                 token("  <CATEGORY>troubleshooting</CATEGORY>\n"),
                 token("  <DESC>persist the ALSA mixer state with alsactl store</DESC>\n"),
+                token("  <BODY>## Steps\n1. `alsactl store` after fixing the mixer</BODY>\n"),
                 token("</SKILL>\n```\n"),
                 StreamEvent::Reasoning(ReasoningTrace::Plain {
                     text: "thought".into(),
                 }),
                 done(),
             ],
-            false,
         )
         .await;
         assert_eq!(outcome, ReflectionOutcome::Proposed);
         assert_eq!(notices.len(), 1, "exactly one proposal notice");
-        assert!(
-            notices[0].contains("fix-alsa-auto-mute") && notices[0].contains("¿La guardo?"),
-            "the notice must name the skill and ask permission: {}",
-            notices[0]
-        );
+        assert_eq!(notices[0], "fix-alsa-auto-mute");
     }
 
     /// A reasoning model's plain "no" arrives as `<think>…</think>NONE`, which
@@ -674,7 +623,6 @@ mod reflection_run_tests {
                 token("<think>Trivial, un comando suelto.</think>\nNONE"),
                 done(),
             ],
-            false,
         )
         .await;
         assert_eq!(outcome, ReflectionOutcome::NothingToSave);
@@ -689,7 +637,6 @@ mod reflection_run_tests {
             vec![StreamEvent::Error {
                 message: "502 from the backend".into(),
             }],
-            false,
         )
         .await;
         assert_eq!(
@@ -708,10 +655,9 @@ mod reflection_run_tests {
                 StreamEvent::Reasoning(ReasoningTrace::Plain {
                     text: "leading trace".into(),
                 }),
-                token("<SKILL><NAME>deploy-server</NAME><CATEGORY>ops</CATEGORY><DESC>push the image</DESC></SKILL>"),
+                token("<SKILL><NAME>deploy-server</NAME><CATEGORY>ops</CATEGORY><DESC>push the image</DESC><BODY>## Steps\n1. git push to main</BODY></SKILL>"),
                 done(),
             ],
-            false,
         )
         .await;
         assert_eq!(outcome, ReflectionOutcome::Proposed);
@@ -721,54 +667,43 @@ mod reflection_run_tests {
     /// not be filed under "the model said no".
     #[tokio::test]
     async fn an_empty_stream_is_not_reported_as_nothing_to_save() {
-        let (outcome, _) = run(vec![done()], false).await;
+        let (outcome, _) = run(vec![done()]).await;
         assert_eq!(outcome, ReflectionOutcome::EmptyResponse);
     }
 
-    /// Bypass mode with a real body: written and announced.
+    /// A real body that opens with the stub's heading is kept as a proposal,
+    /// and nothing reaches the skill library: not even in yolo, since
+    /// 2026-10-31.
     #[tokio::test]
-    async fn bypass_mode_saves_a_body_that_only_reflowed_the_template_headings() {
-        let _home = crate::test_support::blazer_home_guard();
-        let (outcome, notices) = run(
-            vec![
-                token("<think>vale la pena</think>\n<SKILL><NAME>fix-alsa-auto-mute</NAME>"),
-                token("<CATEGORY>troubleshooting</CATEGORY><DESC>persist ALSA state</DESC>"),
-                // Opens with the same heading the prompt's stub used. The old
-                // exact-prefix check made this a coin flip on formatting.
-                token("<BODY>## When to use\n\nWhen the headphone jack auto-mute resets on boot.\n\n## Steps\n1. `alsactl store`</BODY></SKILL>"),
-                done(),
-            ],
-            true,
-        )
-        .await;
-        assert_eq!(outcome, ReflectionOutcome::Saved);
-        assert_eq!(notices.len(), 1);
-        assert!(
-            notices[0].contains("quita la skill"),
-            "the saved notice must say how to remove it: {}",
-            notices[0]
-        );
-    }
-
-    /// Bypass mode with the prompt's stub echoed back: still rejected as a
-    /// template, but the finding is no longer thrown away — it falls back to a
-    /// proposal instead of vanishing.
-    #[tokio::test]
-    async fn bypass_mode_falls_back_to_a_proposal_when_the_body_is_the_template() {
-        let _home = crate::test_support::blazer_home_guard();
-        let (outcome, notices) = run(
-            vec![
-                token("<SKILL><NAME>fix-alsa-auto-mute</NAME><CATEGORY>ops</CATEGORY>"),
-                token("<DESC>persist ALSA state</DESC>"),
-                token("<BODY>## When to use ...\n## Steps\n1. ...</BODY></SKILL>"),
-                done(),
-            ],
-            true,
-        )
+    async fn a_skill_is_proposed_and_never_saved_by_the_reflection() {
+        let home = crate::test_support::blazer_home_guard();
+        let (outcome, notices) = run(vec![
+            token("<think>vale la pena</think>\n<SKILL><NAME>fix-alsa-auto-mute</NAME>"),
+            token("<CATEGORY>troubleshooting</CATEGORY><DESC>persist ALSA state</DESC>"),
+            // Opens with the same heading the prompt's stub used. The old
+            // exact-prefix check made this a coin flip on formatting.
+            token("<BODY>## When to use\n\nWhen the headphone jack auto-mute resets on boot.\n\n## Steps\n1. `alsactl store`</BODY></SKILL>"),
+            done(),
+        ])
         .await;
         assert_eq!(outcome, ReflectionOutcome::Proposed);
-        assert_eq!(notices.len(), 1);
-        assert!(notices[0].contains("¿La guardo?"));
+        assert_eq!(notices, vec!["fix-alsa-auto-mute".to_string()]);
+        drop(home);
+        assert!(!crate::session::blazer_dir().join("skills/troubleshooting/fix-alsa-auto-mute").exists());
+    }
+
+    /// The prompt's stub echoed back as the body is not a skill to propose.
+    #[tokio::test]
+    async fn a_template_body_is_not_proposed() {
+        let (outcome, notices) = run(vec![
+            token("<SKILL><NAME>fix-alsa-auto-mute</NAME><CATEGORY>ops</CATEGORY>"),
+            token("<DESC>persist ALSA state</DESC>"),
+            token("<BODY>## When to use ...\n## Steps\n1. ...</BODY></SKILL>"),
+            done(),
+        ])
+        .await;
+        assert_eq!(outcome, ReflectionOutcome::Unparseable { missing: "BODY" });
+        assert!(notices.is_empty());
     }
 
     /// The placeholder guard still holds: a model echoing the whole template
@@ -780,7 +715,6 @@ mod reflection_run_tests {
                 token("<SKILL><NAME>kebab-case-name</NAME><CATEGORY>one-word</CATEGORY><DESC>one line: when to use it</DESC></SKILL>"),
                 done(),
             ],
-            false,
         )
         .await;
         assert_eq!(outcome, ReflectionOutcome::TemplatePlaceholder);
@@ -796,7 +730,6 @@ mod reflection_run_tests {
                 token("Sí, creo que se aprendió algo reutilizable sobre ALSA."),
                 done(),
             ],
-            false,
         )
         .await;
         assert_eq!(outcome, ReflectionOutcome::Unparseable { missing: "NAME" });
@@ -839,7 +772,7 @@ mod reflection_run_tests {
             used_now: vec![],
             oracle_used: false,
             propose_keep: false,
-            autonomous: false,
+            state_dir: std::env::temp_dir(),
             manifest: None,
             provider: Arc::new(StallingProvider),
             event_tx,

@@ -287,6 +287,16 @@ pub enum AgentMessage {
     /// not appended to the finalized assistant message.
     SkillNotice { text: String },
 
+    /// The post-turn reflection proposes saving a skill. Nothing is saved
+    /// until the person accepts it (a button, or saying so to the agent); the
+    /// proposal lives in the session's `skill_proposals.json`. Renderers offer
+    /// accept / reject while it is the last thing in the chat.
+    SkillProposal {
+        id: String,
+        name: String,
+        description: String,
+    },
+
     /// A message the person sent while the agent worked has just entered the
     /// model's context — the moment it stops waiting. A client that queues
     /// such messages moves it into the transcript here, and closes the reply

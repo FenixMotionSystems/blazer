@@ -760,6 +760,19 @@ impl AgentBuilder {
         // there, and takes one only on purpose.
         let todo_store = TodoStore::new(todo_path.parent().unwrap_or(&base_dir));
         let todo_list = todo_store.hooked_by(&sid).unwrap_or_default();
+        // A skill the reflection proposed after the last turn: the agent is
+        // told on this one turn only, so "sí, guárdala" can be acted on and an
+        // unrelated reply lets it lapse (design 2026-10-31).
+        let skill_proposal_note = if is_subagent {
+            None
+        } else {
+            crate::skill_proposals::proposal_note(
+                &crate::skill_proposals::SkillProposals::in_state_dir(
+                    &crate::session::session_state_dir(&base_dir, &sid),
+                )
+                .take_pending(),
+            )
+        };
         let free_lists_note = if todo_list.list_id().is_empty() {
             let free = todo_store.free_unfinished(&sid);
             (!free.is_empty()).then(|| {
@@ -849,6 +862,8 @@ impl AgentBuilder {
                         | ToolType::SkillRead
                         | ToolType::SkillWrite
                         | ToolType::SkillRefine
+                        | ToolType::SkillDelete
+                        | ToolType::SkillProposals
                 )
             });
         }
@@ -1135,6 +1150,7 @@ impl AgentBuilder {
                 .chain(free_lists_note)
                 .chain(memory_note)
                 .chain(skills_note)
+                .chain(skill_proposal_note)
                 .collect(),
             generation_tiers_seen,
             pending_user_reminders: Vec::new(),

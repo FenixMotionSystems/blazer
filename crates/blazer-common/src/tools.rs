@@ -267,6 +267,10 @@ pub enum ToolType {
     SkillWrite,
     /// Refine an existing skill markdown file by appending a learned note.
     SkillRefine,
+    /// Delete a skill (asks the person).
+    SkillDelete,
+    /// The skills proposed in this session: list them, or save one the person accepted.
+    SkillProposals,
 
     // --- Model Context Protocol ---
     /// Call an external tool provided by an MCP server.
@@ -478,6 +482,8 @@ impl ToolType {
             Self::SkillRead => "skill_read",
             Self::SkillWrite => "skill_write",
             Self::SkillRefine => "skill_refine",
+            Self::SkillDelete => "skill_delete",
+            Self::SkillProposals => "skill_proposals",
             Self::McpCall => "mcp_call",
             Self::HostCapabilities => "host_capabilities",
             Self::ToolSearch => "tool_search",
@@ -602,6 +608,8 @@ impl ToolType {
             "skill_read" | "SkillRead" => Some(Self::SkillRead),
             "skill_write" | "SkillWrite" => Some(Self::SkillWrite),
             "skill_refine" | "SkillRefine" => Some(Self::SkillRefine),
+            "skill_delete" | "SkillDelete" => Some(Self::SkillDelete),
+            "skill_proposals" | "SkillProposals" => Some(Self::SkillProposals),
             "mcp_call" | "McpCall" | "mcp" => Some(Self::McpCall),
             "host_capabilities"
             | "HostCapabilities"
@@ -756,6 +764,8 @@ impl ToolType {
             Self::SkillRead => "Read the full contents of a skill by name",
             Self::SkillWrite => "Write or overwrite a skill procedural markdown file",
             Self::SkillRefine => "Refine an existing skill by appending a learned note",
+            Self::SkillDelete => "Delete a skill by name (asks the person first). Use it instead of removing skill folders by hand",
+            Self::SkillProposals => "Skills Blazer proposed in this session from your work. action \"list\" shows them; action \"save\" with an id saves one exactly as proposed, only after the person accepted it",
             Self::McpCall => {
                 "Execute a tool provided by an active Model Context Protocol (MCP) server"
             }
@@ -867,6 +877,8 @@ impl ToolType {
             Self::SkillRead => "📖",
             Self::SkillWrite => "✏️",
             Self::SkillRefine => "📝",
+            Self::SkillDelete => "🗑",
+            Self::SkillProposals => "💡",
             Self::McpCall => "🔌",
             Self::HostCapabilities => "🧭",
             Self::ToolSearch => "🧰",
@@ -965,6 +977,8 @@ impl ToolType {
                 | Self::CopyFile
                 | Self::SkillWrite
                 | Self::SkillRefine
+                | Self::SkillDelete
+                | Self::SkillProposals
                 | Self::Bash
                 | Self::Git
                 | Self::WorkspaceExec
@@ -1118,6 +1132,8 @@ impl ToolType {
             Self::SkillRead,
             Self::SkillWrite,
             Self::SkillRefine,
+            Self::SkillDelete,
+            Self::SkillProposals,
             Self::McpCall,
             Self::ReadTaskOutput,
             Self::WaitTask,
@@ -2380,6 +2396,24 @@ impl ToolType {
                 "required": ["name", "description", "body"]
             }),
 
+            Self::SkillDelete => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Name of the skill to delete" },
+                    "scope": { "type": "string", "enum": ["global", "workspace"], "description": "Where it lives; found automatically when omitted" }
+                },
+                "required": ["name"]
+            }),
+
+            Self::SkillProposals => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "enum": ["list", "save"], "description": "list the session's proposals, or save one the person accepted" },
+                    "id": { "type": "string", "description": "Proposal id (e.g. P2) or skill name; required for save" }
+                },
+                "required": ["action"]
+            }),
+
             Self::SkillRefine => serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -3398,6 +3432,8 @@ impl ToolType {
             Self::SkillRead => "name: str, scope?: str",
             Self::SkillWrite => "name: str, description: str, body: str, category?: str, scope?: str",
             Self::SkillRefine => "name: str, notes: str, scope?: str",
+            Self::SkillDelete => "name: str, scope?: str",
+            Self::SkillProposals => "action: \"list\"|\"save\", id?: str",
             Self::ReadTaskOutput => "task_id: str, offset?: int",
             Self::WaitTask => "task_id: str, timeout_ms?: int",
             Self::KillTask => "task_id: str",
@@ -3513,6 +3549,8 @@ impl ToolType {
             Self::SkillRead => "name: str, scope?: str",
             Self::SkillWrite => "name: str, description: str, body: str, category?: str, scope?: str",
             Self::SkillRefine => "name: str, notes: str, scope?: str",
+            Self::SkillDelete => "name: str, scope?: str",
+            Self::SkillProposals => "action: \"list\"|\"save\", id?: str",
             Self::ReadTaskOutput => "task_id: str, offset?: int",
             Self::WaitTask => "task_id: str, timeout_ms?: int",
             Self::KillTask => "task_id: str",
@@ -4741,6 +4779,8 @@ impl AppToolConfig {
                 ToolType::SkillRead,
                 ToolType::SkillWrite,
                 ToolType::SkillRefine,
+                ToolType::SkillDelete,
+                ToolType::SkillProposals,
                 ToolType::ReadTaskOutput,
                 ToolType::WaitTask,
                 ToolType::KillTask,
@@ -4883,6 +4923,8 @@ impl AppToolConfig {
                 ToolType::SkillRead,
                 ToolType::SkillWrite,
                 ToolType::SkillRefine,
+                ToolType::SkillDelete,
+                ToolType::SkillProposals,
                 // NO: WriteFile, EditFile, Bash, Git (security), OracleCall (agentic mode only)
             ],
             auto_approve: vec![
@@ -4960,6 +5002,8 @@ impl AppToolConfig {
                 ToolType::SkillRead,
                 ToolType::SkillWrite,
                 ToolType::SkillRefine,
+                ToolType::SkillDelete,
+                ToolType::SkillProposals,
                 // NO: AskUser (nobody to ask), ImageAnalysis (no vision in remote)
             ],
             auto_approve: vec![

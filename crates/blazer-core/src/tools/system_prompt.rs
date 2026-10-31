@@ -129,6 +129,8 @@ fn should_expose_in_prompt(
                     | ToolType::SkillRead
                     | ToolType::SkillWrite
                     | ToolType::SkillRefine
+                    | ToolType::SkillDelete
+                    | ToolType::SkillProposals
                     | ToolType::KnowledgeSearch
                     | ToolType::KnowledgeRead
                     | ToolType::Ocr
@@ -173,6 +175,8 @@ fn should_expose_in_prompt(
                 | ToolType::SkillRead
                 | ToolType::SkillWrite
                 | ToolType::SkillRefine
+                | ToolType::SkillDelete
+                | ToolType::SkillProposals
                 | ToolType::KnowledgeSearch
                 | ToolType::KnowledgeRead
                 | ToolType::Ocr
@@ -213,6 +217,8 @@ fn should_expose_in_prompt(
             | ToolType::SkillRead
             | ToolType::SkillWrite
             | ToolType::SkillRefine
+            | ToolType::SkillDelete
+            | ToolType::SkillProposals
             | ToolType::TodoCreate
             | ToolType::TodoEdit
             | ToolType::TodoDelete

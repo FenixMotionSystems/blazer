@@ -1008,6 +1008,19 @@ impl App {
             AgentMessage::SkillNotice { text } => {
                 self.push_system_message(text);
             }
+            AgentMessage::SkillProposal {
+                id,
+                name,
+                description,
+            } => {
+                let text = i18n::t(
+                    &self.lang,
+                    "skill-proposal-notice",
+                    &[("id", &id), ("name", &name), ("description", &description)],
+                )
+                .into_owned();
+                self.push_system_message(text);
+            }
             AgentMessage::TodoUpdated { items } => {
                 if let Some(s) = self.active_session_mut() {
                     s.todos = items;

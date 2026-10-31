@@ -81,6 +81,7 @@ mod app_session_spend;
 mod app_session_state;
 mod app_spend;
 mod app_todo;
+mod app_skill;
 mod app_status_modal;
 mod app_sync_modal;
 mod app_task_models_modal;

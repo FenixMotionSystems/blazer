@@ -1401,6 +1401,12 @@ impl ToolExecutor {
             ToolType::SkillRefine => {
                 skills::skill_refine(&args, effective.as_deref()).await
             }
+            ToolType::SkillDelete => {
+                skills::skill_delete(&args, effective.as_deref()).await
+            }
+            ToolType::SkillProposals => Err(anyhow::anyhow!(
+                "skill_proposals is handled by the agent orchestrator (it reads the session's proposals)"
+            )),
 
             // Code intelligence
             ToolType::Lsp => Err(anyhow::anyhow!("LSP tool not yet implemented")),

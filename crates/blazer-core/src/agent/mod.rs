@@ -394,6 +394,7 @@ pub fn always_requires_approval(tool_type: &ToolType) -> bool {
         ToolType::OracleCall
             | ToolType::SkillWrite
             | ToolType::SkillRefine
+            | ToolType::SkillDelete
             | ToolType::GenerateImage
             | ToolType::GenerateVideo
     )
@@ -444,6 +445,8 @@ fn allows_tool_without_host_approval_pure(
                 | ToolType::TodoLists
                 | ToolType::TodoTake
                 | ToolType::TodoRelease
+                // Saving a proposal is carrying out what the person accepted.
+                | ToolType::SkillProposals
                 | ToolType::WriteFile
                 | ToolType::EditFile
                 | ToolType::MoveFile
@@ -1715,6 +1718,51 @@ impl Agent {
         markdown.push('\n');
         std::fs::write(&path, markdown)?;
         Ok(path)
+    }
+
+    /// `skill_proposals`: the skills Blazer proposed in this session.
+    pub(crate) fn execute_skill_proposals(&self, args: &serde_json::Value) -> anyhow::Result<String> {
+        use crate::skill_proposals::{ProposalStatus, SkillProposals};
+        let store = SkillProposals::in_state_dir(&crate::session::session_state_dir(
+            self.session.base_dir(),
+            self.session.session_id(),
+        ));
+        match args.get("action").and_then(|v| v.as_str()).unwrap_or("list") {
+            "list" => {
+                let proposals = store.all();
+                if proposals.is_empty() {
+                    return Ok("No skills were proposed in this session.".into());
+                }
+                Ok(proposals
+                    .iter()
+                    .map(|p| {
+                        let status = match p.status {
+                            ProposalStatus::Saved => "saved",
+                            ProposalStatus::Rejected => "rejected",
+                            ProposalStatus::Pending | ProposalStatus::Offered => "not saved",
+                        };
+                        format!(
+                            "{} `{}` [{status}] ({}) — {}\n{}",
+                            p.id, p.name, p.category, p.description, p.body
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n\n"))
+            }
+            "save" => {
+                let id = args
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("skill_proposals save needs the proposal id"))?;
+                let (saved, dir) = store.save(id, &crate::session::blazer_dir())?;
+                Ok(format!(
+                    "Saved skill '{}' at {} as proposed.",
+                    saved.name,
+                    dir.display()
+                ))
+            }
+            other => anyhow::bail!("Unknown action '{other}': use \"list\" or \"save\""),
+        }
     }
 
     fn render_todo_tool_output(&self, summary: &str) -> String {
@@ -7618,6 +7666,50 @@ mod host_reminder_tests {
             agent.tool_requires_approval(&ToolType::GenerateImage),
             "money still asks in yolo"
         );
+    }
+
+    // Design 2026-10-31 (skills solo si acepto): a proposal reaches the agent
+    // once, on the next turn, and is saved as written only when told to.
+    #[tokio::test]
+    async fn a_proposed_skill_is_offered_once_and_saved_on_request() {
+        let _home = crate::test_support::blazer_home_guard();
+        let store_dir = tempfile::TempDir::new().unwrap();
+        let state = crate::session::session_state_dir(store_dir.path(), "s");
+        crate::skill_proposals::SkillProposals::in_state_dir(&state)
+            .add("deploy-server", "ops", "Push the server to aura.", "## Steps\n1. git push")
+            .unwrap();
+        let build = || {
+            let (event_tx, _event_rx) = mpsc::channel(8);
+            AgentBuilder::new()
+                .main_provider(Arc::new(FakeLlmProvider {
+                    response: "ok".into(),
+                }))
+                .session_store_dir(store_dir.path().to_path_buf())
+                .session_id("s".into())
+                .build(event_tx)
+                .expect("agent builds")
+        };
+        let next_turn = build();
+        assert!(next_turn
+            .pending_system_reminders
+            .iter()
+            .any(|note| note.contains("deploy-server") && note.contains("ONLY if the person accepts")));
+        let mut later = build();
+        assert!(
+            !later.pending_system_reminders.iter().any(|n| n.contains("deploy-server")),
+            "told on one turn only"
+        );
+
+        let listing = later
+            .execute_skill_proposals(&serde_json::json!({"action": "list"}))
+            .unwrap();
+        assert!(listing.contains("P1") && listing.contains("git push"), "{listing}");
+        later
+            .execute_skill_proposals(&serde_json::json!({"action": "save", "id": "P1"}))
+            .unwrap();
+        assert!(crate::session::blazer_dir()
+            .join("skills/ops/deploy-server/SKILL.md")
+            .is_file());
     }
 
     #[tokio::test]

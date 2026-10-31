@@ -1363,3 +1363,17 @@ todo-cmd-deleted = { $id } borrada.
 todo-cmd-no-own = Esta sesión no tiene lista. `/todo` enseña las del proyecto.
 todo-cmd-usage = Uso: `/todo`, `/todo release [Lx]`, `/todo delete Lx`.
 queue-already-empty = La cola ya estaba vacía.
+
+cmddesc-skill = Skills propuestas en esta sesión: guardar o descartar
+help-cmd-skill-title = /skill, /skills
+help-cmd-skill-summary = Las skills que Blazer propone en esta sesión.
+help-cmd-skill-detail = Al acabar un turno con trabajo, Blazer puede proponer guardar lo aprendido como skill. No se guarda nada hasta que aceptas: `/skill si` guarda la última propuesta tal cual, `/skill no` la descarta y `/skill` las lista con su id (`/skill si P2` para una concreta). También puedes decírselo al agente («sí, guárdala»). Si sigues sin mencionarla, no se guarda, pero queda en la lista de esta sesión.
+skill-proposal-notice = 💡 Propuesta de skill { $id }: **{ $name }** — { $description }. Solo se guarda si aceptas: `/skill si` · `/skill no`, o díselo al agente.
+skill-cmd-none = No hay skills propuestas en esta sesión.
+skill-cmd-nothing-open = No hay ninguna propuesta pendiente. `/skill` las lista.
+skill-cmd-saved = Skill { $name } guardada.
+skill-cmd-rejected = Propuesta { $name } descartada; sigue en la lista de esta sesión.
+skill-cmd-status-saved = guardada
+skill-cmd-status-rejected = descartada
+skill-cmd-status-open = sin guardar
+skill-cmd-usage = Uso: `/skill`, `/skill si [Pn]`, `/skill no [Pn]`.
