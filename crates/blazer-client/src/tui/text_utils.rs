@@ -28,6 +28,7 @@ pub fn agent_message_kind(msg: &AgentMessage) -> &'static str {
         AgentMessage::SwarmModeActivated { .. } => "SwarmModeActivated",
         AgentMessage::PermissionModeChanged { .. } => "PermissionModeChanged",
         AgentMessage::GoalActivated { .. } => "GoalActivated",
+        AgentMessage::GoalFinished { .. } => "GoalFinished",
         AgentMessage::SwarmMemberAdded { .. } => "SwarmMemberAdded",
         AgentMessage::SwarmModeDeactivated => "SwarmModeDeactivated",
         AgentMessage::SkillNotice { .. } => "SkillNotice",

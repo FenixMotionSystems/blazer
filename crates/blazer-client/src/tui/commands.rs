@@ -1100,6 +1100,16 @@ impl App {
                 }
                 Err(error) => self.push_system_message(error),
             },
+            "/goal" | "/g" if parts.len() == 1 => {
+                let m = self.goal_status_command(false);
+                self.push_system_message(m);
+            }
+            "/goal" | "/g"
+                if parts.len() == 2 && matches!(parts[1], "clear" | "stop" | "off" | "cancel") =>
+            {
+                let m = self.goal_status_command(true);
+                self.push_system_message(m);
+            }
             "/goal" | "/g" => match parse_goal_command(cmd) {
                 Ok(objective) => {
                     if self.active_goal_objective.is_some() {

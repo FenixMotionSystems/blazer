@@ -1101,6 +1101,20 @@ impl App {
                 let msg = tr!(self, "goal-activated", objective = objective).into_owned();
                 self.push_system_message(msg);
             }
+            AgentMessage::GoalFinished {
+                objective,
+                achieved,
+                reason,
+            } => {
+                self.active_goal_objective = None;
+                let msg = if achieved {
+                    tr!(self, "goal-finished-met", objective = objective, reason = reason)
+                } else {
+                    tr!(self, "goal-finished-impossible", objective = objective, reason = reason)
+                }
+                .into_owned();
+                self.push_system_message(msg);
+            }
             AgentMessage::SwarmMemberAdded {
                 session_id: child_session_id,
                 agent_type,

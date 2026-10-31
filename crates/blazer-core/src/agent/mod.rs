@@ -1,7 +1,7 @@
 pub mod types;
 pub use types::*;
 mod doom_loop;
-mod goal;
+pub mod goal;
 
 /// Strip `<think>`/`<thinking>` blocks, which local models put before the
 /// structured summary.
@@ -349,6 +349,16 @@ pub struct Agent {
     /// `recent_toolcall_signatures`, one window per signal.
     recent_goal_diffs: std::collections::VecDeque<String>,
     recent_goal_errors: std::collections::VecDeque<String>,
+    /// Goal Mode: the newest tool results, for the judge and the review.
+    pub(crate) goal_evidence: std::collections::VecDeque<String>,
+    /// Tool rounds since the goal started, to space out the reviews.
+    pub(crate) goal_rounds: u32,
+    /// The review running beside the work, if one is.
+    pub(crate) goal_review: Option<tokio::task::JoinHandle<Option<String>>>,
+    /// `goal_rounds` at the last check, and how many checks in a row found
+    /// no new tool round since the one before.
+    pub(crate) goal_rounds_at_check: u32,
+    pub(crate) goal_idle_checks: u32,
 
     // Skills self-improvement tracking (per turn)
     /// Names of skills read via skill_read during this turn (for stat bumping).
@@ -4985,7 +4995,25 @@ impl Agent {
             objective,
             hard_conditions,
             soft_criteria,
+            started_at: chrono::Utc::now().to_rfc3339(),
+            ..Default::default()
         }
+    }
+
+    /// Where this session keeps its active goal.
+    pub(crate) fn goal_store(&self) -> goal::GoalStore {
+        goal::GoalStore::in_state_dir(&crate::session::session_state_dir(
+            self.session.base_dir(),
+            self.session.session_id(),
+        ))
+    }
+
+    /// The goal judge: the oracle when one is configured, else the session's
+    /// own model (Javiju, 2026-10-31: configurable, the session's by default).
+    pub(crate) fn goal_judge(&self) -> Arc<dyn LlmProvider> {
+        self.oracle_provider
+            .clone()
+            .unwrap_or_else(|| self.main_provider.clone())
     }
 
     async fn handle_activate_goal(&mut self, args: &serde_json::Value) -> String {
@@ -4993,7 +5021,10 @@ impl Agent {
         let objective = new_goal.objective.clone();
 
         let replacing = self.active_goal.is_some();
+        self.goal_store().save(&new_goal);
         self.active_goal = Some(new_goal);
+        self.goal_evidence.clear();
+        self.goal_rounds = 0;
 
         let _ = self
             .event_tx
@@ -5012,6 +5043,10 @@ impl Agent {
     /// Clear the active goal (called from Esc handler).
     pub(crate) fn clear_active_goal(&mut self) {
         self.active_goal = None;
+        self.goal_store().clear();
+        if let Some(review) = self.goal_review.take() {
+            review.abort();
+        }
     }
 
     // -------------------------------------------------------------------------

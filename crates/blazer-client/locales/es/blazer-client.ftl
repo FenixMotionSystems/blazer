@@ -735,6 +735,18 @@ maxoutput-command-usage = Uso: /maxoutput <tokens>  |  /maxoutput clear
 effort-none-match-filter = No hay efforts que coincidan con el filtro actual.
 mode-changed-to = Modo cambiado a: { $mode }
 goal-activated = 🎯 Goal activado: { $objective }
+goal-finished-met = Objetivo cumplido: { $objective } — { $reason }
+goal-finished-impossible = El objetivo no se puede cumplir tal como está: { $objective } — { $reason }
+goal-status-objective = Objetivo activo: { $objective }
+goal-status-running = En marcha desde hace { $elapsed }
+goal-status-checks = Comprobaciones: { $checks }
+goal-status-conditions = Condiciones duras:
+goal-status-condition-item = - { $command }
+goal-status-reason = Último motivo: { $reason }
+goal-elapsed-min = { $n } min
+goal-elapsed-hm = { $h } h { $m } min
+goal-none = No hay ningún objetivo activo.
+goal-cleared = Objetivo quitado: { $objective }
 server-routes-header = Rutas de workloads del server:
 route-not-configured = no configurada
 server-routes-unavailable = El server no expone las rutas (versión antigua) — actualiza blazer-server.
@@ -942,7 +954,7 @@ help-cmd-computer-use-detail = Habilita o deshabilita herramientas de automatiza
 
 help-cmd-goal-title = /goal, /g
 help-cmd-goal-summary = Fija un objetivo en el que el agente trabaja hasta cumplirlo de forma verificable.
-help-cmd-goal-detail = Da un objetivo en texto libre. El agente inspecciona el proyecto y propone condiciones duras (comandos reales, verificados por exit code) y criterios blandos (juzgados). Tú confirmas en un mensaje normal; entonces llama a la tool activate_goal y trabaja sin supervisión hasta cumplir el contrato o atascarse. Goal Mode es independiente de /mode: cambia qué significa "terminado", no los permisos de tools.
+help-cmd-goal-detail = Da un objetivo en texto libre. El agente inspecciona el proyecto y propone condiciones duras (comandos reales, verificados por exit code) y criterios blandos (juzgados). Tú confirmas en un mensaje normal; entonces llama a la tool activate_goal y trabaja sin supervisión hasta cumplir el contrato o atascarse. Goal Mode es independiente de /mode: cambia qué significa "terminado", no los permisos de tools. Con /goal sin nada ves el estado del objetivo activo; /goal clear lo quita.
 
 help-cmd-browser-title = /browser, /br
 help-cmd-browser-summary = Toggle de herramientas de browser (automatización Chromium headed).

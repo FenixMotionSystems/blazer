@@ -1200,7 +1200,20 @@ impl AgentBuilder {
             // one reports usage.
             real_input_token_baseline: None,
             recent_toolcall_signatures: std::collections::VecDeque::with_capacity(3),
-            active_goal: None,
+            // A goal outlives the Agent: the TUI builds one per message.
+            active_goal: if is_subagent {
+                None
+            } else {
+                super::goal::GoalStore::in_state_dir(&crate::session::session_state_dir(
+                    &base_dir, &sid,
+                ))
+                .load()
+            },
+            goal_evidence: std::collections::VecDeque::new(),
+            goal_rounds: 0,
+            goal_review: None,
+            goal_rounds_at_check: 0,
+            goal_idle_checks: 0,
             recent_goal_diffs: std::collections::VecDeque::with_capacity(
                 super::goal::STAGNATION_WINDOW,
             ),

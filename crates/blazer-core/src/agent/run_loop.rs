@@ -1456,35 +1456,92 @@ impl Agent {
                         continue;
                     }
 
-                    if let Some(goal) = self.active_goal.clone() {
+                    // `/goal clear` from the TUI removes the file while this
+                    // Agent still holds the goal: the file decides.
+                    if self.active_goal.is_some() && self.goal_store().load().is_none() {
+                        self.active_goal = None;
+                    }
+                    // Background work still running: judge once it is back,
+                    // not on half the evidence (Claude Code does the same).
+                    if let Some(goal) = self
+                        .active_goal
+                        .clone()
+                        .filter(|_| !self.has_running_subagents())
+                    {
                         let workspace_dir = self
                             .workspace_dir
                             .clone()
                             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
-                        let result = super::goal::check_goal_completion(
+                        let evidence = super::goal::evidence_text(&self.goal_evidence);
+                        let verdict = super::goal::check_goal_completion(
                             &goal,
                             &workspace_dir,
-                            self.oracle_provider.as_ref(),
+                            &self.goal_judge(),
+                            &evidence,
                             &visible_response,
                             self.cancel.clone(),
                         )
                         .await;
-                        if !result.passed {
-                            let feedback = format!(
-                                "[Goal check] Not yet complete:\n\n{}\n\nKeep working — this is not a new instruction from the user, it's the automated goal check.",
-                                result.feedback
-                            );
-                            // The automated goal check, not the user.
-                            self.append_injected_message(
-                                feedback,
-                                Some(crate::session::INJECTED_KIND.to_string()),
-                            )
-                            .await;
-                            continue;
+                        match verdict {
+                            super::goal::Verdict::NotYet(reason) => {
+                                let mut goal = goal;
+                                goal.checks += 1;
+                                goal.last_reason = Some(reason.clone());
+                                self.goal_store().save(&goal);
+                                // Answering the check without doing anything,
+                                // three times running: pause, keep the goal.
+                                if self.goal_rounds == self.goal_rounds_at_check {
+                                    self.goal_idle_checks += 1;
+                                } else {
+                                    self.goal_idle_checks = 0;
+                                }
+                                self.goal_rounds_at_check = self.goal_rounds;
+                                let paused = self.goal_idle_checks >= 3;
+                                let note = super::goal::continuation_note(&goal, &reason);
+                                self.active_goal = Some(goal);
+                                if paused {
+                                    let _ = self
+                                        .event_tx
+                                        .send(AgentMessage::Error {
+                                            message: "Goal paused: the agent answered the goal \
+                                                check three times without doing any work. \
+                                                The goal is still set; your next message resumes it."
+                                                .to_string(),
+                                        })
+                                        .await;
+                                } else {
+                                    // The automated goal check, not the user.
+                                    self.append_injected_message(
+                                        note,
+                                        Some(crate::session::INJECTED_KIND.to_string()),
+                                    )
+                                    .await;
+                                    continue;
+                                }
+                            }
+                            super::goal::Verdict::Met(reason) => {
+                                self.clear_active_goal();
+                                let _ = self
+                                    .event_tx
+                                    .send(AgentMessage::GoalFinished {
+                                        objective: goal.objective.clone(),
+                                        achieved: true,
+                                        reason,
+                                    })
+                                    .await;
+                            }
+                            super::goal::Verdict::Impossible(reason) => {
+                                self.clear_active_goal();
+                                let _ = self
+                                    .event_tx
+                                    .send(AgentMessage::GoalFinished {
+                                        objective: goal.objective.clone(),
+                                        achieved: false,
+                                        reason,
+                                    })
+                                    .await;
+                            }
                         }
-                        // Goal met — clear it so the next natural stop
-                        // doesn't re-run the check against a completed goal.
-                        self.active_goal = None;
                     }
 
                     // The drain above ran before compaction and the goal check,
@@ -2665,7 +2722,41 @@ impl Agent {
                     );
                 }
 
-                if self.active_goal.is_some() {
+                if self.active_goal.is_some() && self.goal_store().load().is_none() {
+                    self.active_goal = None;
+                }
+                if let Some(goal) = self.active_goal.clone() {
+                    super::goal::push_evidence(&mut self.goal_evidence, &tool_results_block);
+                    self.goal_rounds += 1;
+                    // The review that runs beside the work: read it when it is
+                    // done, start the next every few rounds. It never blocks.
+                    if self.goal_review.as_ref().is_some_and(|h| h.is_finished()) {
+                        if let Some(Ok(Some(reason))) = match self.goal_review.take() {
+                            Some(handle) => Some(handle.await),
+                            None => None,
+                        } {
+                            tool_results_block.push_str(&format!(
+                                "\n\n[Goal review] Stop and rethink: {reason}\n\
+                                 This comes from the automated review that runs beside a goal, \
+                                 not from the person. Before your next step, say in a line or two \
+                                 what you will do differently, then go on."
+                            ));
+                            let mut goal = goal.clone();
+                            goal.last_reason = Some(format!("review: {reason}"));
+                            self.goal_store().save(&goal);
+                            self.active_goal = Some(goal);
+                        }
+                    }
+                    if self.goal_review.is_none()
+                        && self.goal_rounds.is_multiple_of(super::goal::GOAL_REVIEW_EVERY)
+                    {
+                        self.goal_review = Some(tokio::spawn(super::goal::run_goal_review(
+                            self.goal_judge(),
+                            goal.objective.clone(),
+                            super::goal::evidence_text(&self.goal_evidence),
+                            self.cancel.clone(),
+                        )));
+                    }
                     let workspace_dir = self
                         .workspace_dir
                         .clone()
@@ -3234,6 +3325,51 @@ pub(crate) mod native_loop_tests {
             .unwrap());
         assert!(!state.join("skills_prompt.md").exists());
         assert!(!state.join("memory_prompt.md").exists());
+    }
+
+    // The goal a previous Agent left in the session's state is picked up by
+    // the next one (the TUI builds one per message), judged with the
+    // session's own model when no oracle is set, and cleared once met.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_saved_goal_is_judged_by_the_session_model_until_met() {
+        let dir = tempfile::tempdir().unwrap();
+        let answer = |text: &str| vec![StreamEvent::Token { content: text.into() }, done()];
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            answer("done, I think"),
+            answer("FAIL: nothing shows the server answering"),
+            answer("curl says 200 OK"),
+            answer("PASS: the curl output shows 200"),
+        ]));
+        let state = crate::session::session_state_dir(dir.path(), "goal-resume");
+        super::super::goal::GoalStore::in_state_dir(&state).save(&super::super::goal::Goal {
+            objective: "the server answers on :8080".into(),
+            ..Default::default()
+        });
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("goal-resume".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .build(event_tx)
+            .expect("agent builds");
+        agent.run_with_images("go on".into(), vec![]).await.unwrap();
+
+        let mut finished = None;
+        while let Ok(event) = event_rx.try_recv() {
+            if let AgentMessage::GoalFinished { achieved, reason, .. } = event {
+                finished = Some((achieved, reason));
+            }
+        }
+        assert_eq!(
+            finished,
+            Some((true, "the curl output shows 200".to_string()))
+        );
+        assert!(agent
+            .history
+            .iter()
+            .any(|m| m.content.contains("[Goal check]") && m.content.contains(":8080")));
+        assert!(super::super::goal::GoalStore::in_state_dir(&state).load().is_none());
     }
 
     /// Compaction used to send its own system prompt and the history pasted

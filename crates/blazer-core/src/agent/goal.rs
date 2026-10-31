@@ -1,13 +1,70 @@
-use std::collections::VecDeque;
+//! Goal Mode: the agent keeps working until an objective is verifiably met.
+//!
+//! Compared with Codex and Claude Code on 2026-10-31 (design-notes
+//! `diseno/2026-10-31-goal-blazer-vs-codex-claude-code.md`). Kept from Blazer:
+//! hard conditions, real commands whose exit code proves the work. Taken from
+//! them: a judge that can answer "impossible", a continuation note that asks
+//! for evidence instead of a bare "keep working" (Codex), and a goal that
+//! survives a restart. No token budget (Javiju: nobody knows in advance how
+//! many a model needs); instead a review runs beside the work every few
+//! rounds and can say "stop and rethink".
 
-#[derive(Debug, Clone)]
+use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Goal {
     pub objective: String,
+    #[serde(default)]
     pub hard_conditions: Vec<HardCondition>,
+    #[serde(default)]
     pub soft_criteria: Vec<String>,
+    /// RFC 3339; when the goal was activated.
+    #[serde(default)]
+    pub started_at: String,
+    /// Completion checks that came back "not yet".
+    #[serde(default)]
+    pub checks: u32,
+    /// What the last check or review said.
+    #[serde(default)]
+    pub last_reason: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+/// The active goal of one session, in `<state>/goal.json`. The TUI builds a
+/// new Agent for every message: without this, writing to the agent while a
+/// goal ran dropped the goal.
+pub struct GoalStore {
+    path: PathBuf,
+}
+
+impl GoalStore {
+    pub fn in_state_dir(state_dir: &Path) -> Self {
+        Self {
+            path: state_dir.join("goal.json"),
+        }
+    }
+
+    pub fn load(&self) -> Option<Goal> {
+        let text = std::fs::read_to_string(&self.path).ok()?;
+        serde_json::from_str(&text).ok()
+    }
+
+    pub fn save(&self, goal: &Goal) {
+        if let Some(parent) = self.path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(text) = serde_json::to_string_pretty(goal) {
+            let _ = std::fs::write(&self.path, text);
+        }
+    }
+
+    pub fn clear(&self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HardCondition {
     pub command: String,
 }
@@ -112,112 +169,138 @@ fn all_same_and_full(window: &VecDeque<String>) -> bool {
     window.len() >= STAGNATION_WINDOW && window.iter().all(|v| v == window.front().unwrap())
 }
 
-#[derive(Debug, Clone)]
-pub struct JudgeVerdict {
-    pub passed: bool,
-    pub feedback: String,
+/// What the judge decided.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Verdict {
+    Met(String),
+    NotYet(String),
+    /// It can never be met as stated: the goal stops and says why.
+    Impossible(String),
 }
 
-/// A system-triggered bounded-context call — NOT the `OracleCall` tool
-/// (that always requires human approval, even in BypassPermissions; this
-/// call must never surface an approval prompt mid-unattended-goal-run).
-/// Mirrors `handle_oracle_call`'s single-synthetic-message ChatInput shape
-/// (crates/blazer-core/src/agent/mod.rs:1454-1621) but built fresh here
-/// since that function is tool-dispatch-specific (reads tool args, bumps
-/// oracle_call_count/escalation state) and none of that applies to judging.
-pub async fn run_goal_judge(
-    oracle: &std::sync::Arc<dyn blazer_common::llm::LlmProvider>,
-    objective: &str,
-    diff: &str,
-    agent_claim: &str,
+/// Largest slice of recent tool output the judge and the review read.
+pub const GOAL_EVIDENCE_MAX_CHARS: usize = 12_000;
+
+/// Keep the newest tool results, up to `GOAL_EVIDENCE_MAX_CHARS` in all.
+pub fn push_evidence(evidence: &mut VecDeque<String>, block: &str) {
+    evidence.push_back(block.to_string());
+    while evidence.iter().map(|b| b.len()).sum::<usize>() > GOAL_EVIDENCE_MAX_CHARS
+        && evidence.len() > 1
+    {
+        evidence.pop_front();
+    }
+}
+
+pub fn evidence_text(evidence: &VecDeque<String>) -> String {
+    let joined = evidence.iter().cloned().collect::<Vec<_>>().join("\n---\n");
+    if joined.len() <= GOAL_EVIDENCE_MAX_CHARS {
+        return joined;
+    }
+    let cut = joined.len() - GOAL_EVIDENCE_MAX_CHARS;
+    let cut = (cut..joined.len()).find(|i| joined.is_char_boundary(*i)).unwrap_or(cut);
+    format!("[… older output cut]\n{}", &joined[cut..])
+}
+
+/// One call to a provider, the whole answer as text. A system-triggered call,
+/// not the `oracle_call` tool: it must never ask for approval mid-goal.
+async fn ask(
+    provider: &std::sync::Arc<dyn blazer_common::llm::LlmProvider>,
+    system: &str,
+    prompt: String,
     cancel: tokio_util::sync::CancellationToken,
-) -> JudgeVerdict {
-    let diff_section = if diff.trim().is_empty() {
-        "(no changes yet)".to_string()
-    } else {
-        format!("```diff\n{}\n```", diff)
-    };
-
-    let prompt = format!(
-        "## Objective\n{}\n\n## Diff so far\n{}\n\n## What the agent claims it did\n{}\n\n\
-        Judge ONLY whether the objective is genuinely met. Reply with exactly one of:\n\
-        - \"PASS: <one line why>\" if it's fully done\n\
-        - \"FAIL: <specific, actionable list of what's missing>\" if not",
-        objective, diff_section, agent_claim
-    );
-
+) -> Result<String, String> {
     let input = blazer_common::llm::ChatInput {
-        system: "You are a strict reviewer judging whether a coding task is genuinely complete. \
-                 Be specific about gaps. Do not guess at things not shown to you."
-            .to_string(),
+        system: system.to_string(),
         messages: vec![blazer_common::llm::ChatMessage::text("user", &prompt)],
         ..Default::default()
     };
-
-    let mut rx = oracle.stream_completion(input, cancel);
+    let mut rx = provider.stream_completion(input, cancel);
     let mut response = String::new();
     while let Some(event) = rx.recv().await {
         match event {
             blazer_common::llm::StreamEvent::Token { content } => response.push_str(&content),
             blazer_common::llm::StreamEvent::Done { .. } => break,
-            blazer_common::llm::StreamEvent::Error { message } => {
-                return JudgeVerdict {
-                    passed: false,
-                    feedback: format!("judge call failed: {message}"),
-                };
-            }
-            // Text protocol here — the judge never requests native tool calls.
-            blazer_common::llm::StreamEvent::ToolCalls(_) => {}
-            // One-shot call: there is no next turn to replay reasoning into, so
-            // there is nothing to preserve it for. Same for the subscription
-            // windows — the surface that shows those reads them from the main
-            // turn, not from the judge.
-            // Same for the cache split: the judge's spend is not on the
-            // main turn's bill, so nothing here prices it.
-            blazer_common::llm::StreamEvent::Reasoning(_)
+            blazer_common::llm::StreamEvent::Error { message } => return Err(message),
+            // A one-shot text call: no tool calls, no next turn to replay
+            // reasoning into, and its spend is not the main turn's bill.
+            blazer_common::llm::StreamEvent::ToolCalls(_)
+            | blazer_common::llm::StreamEvent::Reasoning(_)
             | blazer_common::llm::StreamEvent::Usage(_)
             | blazer_common::llm::StreamEvent::CacheUsage { .. } => {}
         }
     }
-
-    parse_judge_verdict(&response)
+    Ok(response)
 }
 
-fn parse_judge_verdict(response: &str) -> JudgeVerdict {
-    let trimmed = response.trim();
-    if let Some(rest) = trimmed.strip_prefix("PASS:") {
-        JudgeVerdict {
-            passed: true,
-            feedback: rest.trim().to_string(),
-        }
-    } else if let Some(rest) = trimmed.strip_prefix("FAIL:") {
-        JudgeVerdict {
-            passed: false,
-            feedback: rest.trim().to_string(),
-        }
+/// The judge, asked whether the objective is met.
+pub async fn run_goal_judge(
+    judge: &std::sync::Arc<dyn blazer_common::llm::LlmProvider>,
+    objective: &str,
+    diff: &str,
+    evidence: &str,
+    agent_claim: &str,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Verdict {
+    let diff_section = if diff.trim().is_empty() {
+        "(no file changes)".to_string()
     } else {
-        // Didn't follow the expected format — fail closed rather than
-        // silently declaring success on an unparseable response.
-        JudgeVerdict {
-            passed: false,
-            feedback: format!("judge response did not follow the PASS:/FAIL: format: {trimmed}"),
-        }
+        format!("```diff\n{}\n```", diff)
+    };
+    let evidence_section = if evidence.trim().is_empty() {
+        "(none)".to_string()
+    } else {
+        evidence.to_string()
+    };
+    let prompt = format!(
+        "## Objective\n{objective}\n\n## Diff so far\n{diff_section}\n\n\
+         ## Recent tool results (newest last)\n{evidence_section}\n\n\
+         ## What the agent says it did\n{agent_claim}\n\n\
+         Judge ONLY whether the objective is genuinely met, from the evidence above. \
+         A claim with no evidence behind it is not proof. Reply with exactly one line:\n\
+         - \"PASS: <why>\" if every requirement is shown to be done\n\
+         - \"FAIL: <specific, actionable list of what is missing or unproven>\" if not\n\
+         - \"IMPOSSIBLE: <why>\" only if it can never be met as stated"
+    );
+    let system = "You are a strict reviewer judging whether a task is genuinely complete. \
+                  Be specific about gaps. Do not guess at things not shown to you.";
+    match ask(judge, system, prompt, cancel).await {
+        Ok(response) => parse_judge_verdict(&response),
+        Err(message) => Verdict::NotYet(format!("judge call failed: {message}")),
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct CompletionCheckResult {
-    pub passed: bool,
-    pub feedback: String,
+fn parse_judge_verdict(response: &str) -> Verdict {
+    // The first line that carries a verdict: a model may say a word first.
+    for line in response.lines() {
+        let line = line.trim().trim_start_matches(['*', '-', ' ']).trim();
+        if let Some(rest) = line.strip_prefix("PASS:") {
+            return Verdict::Met(rest.trim().to_string());
+        }
+        if let Some(rest) = line.strip_prefix("FAIL:") {
+            return Verdict::NotYet(rest.trim().to_string());
+        }
+        if let Some(rest) = line.strip_prefix("IMPOSSIBLE:") {
+            return Verdict::Impossible(rest.trim().to_string());
+        }
+    }
+    // Fail closed: an unreadable answer never declares success.
+    Verdict::NotYet(format!(
+        "judge response did not follow the PASS:/FAIL:/IMPOSSIBLE: format: {}",
+        response.trim()
+    ))
 }
 
+/// Run the hard conditions, then the judge when there is something only a
+/// judge can decide: soft criteria, or no conditions at all (before, a goal
+/// with neither passed at the first stop).
 pub async fn check_goal_completion(
     goal: &Goal,
     workspace_root: &std::path::Path,
-    oracle: Option<&std::sync::Arc<dyn blazer_common::llm::LlmProvider>>,
+    judge: &std::sync::Arc<dyn blazer_common::llm::LlmProvider>,
+    evidence: &str,
     agent_claim: &str,
     cancel: tokio_util::sync::CancellationToken,
-) -> CompletionCheckResult {
+) -> Verdict {
     let mut failing_hard: Vec<HardConditionResult> = Vec::new();
     for condition in &goal.hard_conditions {
         let result = condition.run(workspace_root).await;
@@ -225,47 +308,76 @@ pub async fn check_goal_completion(
             failing_hard.push(result);
         }
     }
-
     if !failing_hard.is_empty() {
-        let feedback = failing_hard
-            .iter()
-            .map(|r| format!("- `{}` failed:\n{}", r.command, r.output.trim()))
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        return CompletionCheckResult {
-            passed: false,
-            feedback,
-        };
+        return Verdict::NotYet(
+            failing_hard
+                .iter()
+                .map(|r| format!("- `{}` failed:\n{}", r.command, r.output.trim()))
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+        );
     }
-
-    if goal.soft_criteria.is_empty() {
-        return CompletionCheckResult {
-            passed: true,
-            feedback: String::new(),
-        };
+    if goal.soft_criteria.is_empty() && !goal.hard_conditions.is_empty() {
+        return Verdict::Met("every hard condition passed".to_string());
     }
-
-    let Some(oracle) = oracle else {
-        return CompletionCheckResult {
-            passed: false,
-            feedback: "cannot judge soft criteria: no oracle provider configured".to_string(),
-        };
+    let objective = if goal.soft_criteria.is_empty() {
+        goal.objective.clone()
+    } else {
+        format!(
+            "{}\n\nCriteria to verify:\n- {}",
+            goal.objective,
+            goal.soft_criteria.join("\n- ")
+        )
     };
-
     let diff = current_git_diff(workspace_root).await;
-    let criteria_text = goal.soft_criteria.join("\n- ");
-    let objective_with_criteria = format!(
-        "{}\n\nSoft criteria to verify:\n- {}",
-        goal.objective, criteria_text
-    );
-
-    let verdict =
-        run_goal_judge(oracle, &objective_with_criteria, &diff, agent_claim, cancel).await;
-    CompletionCheckResult {
-        passed: verdict.passed,
-        feedback: verdict.feedback,
-    }
+    run_goal_judge(judge, &objective, &diff, evidence, agent_claim, cancel).await
 }
+
+/// What the agent reads when a check says "not yet": the objective whole, and
+/// what proving it takes (ideas from Codex's goal continuation, our words).
+pub fn continuation_note(goal: &Goal, reason: &str) -> String {
+    format!(
+        "[Goal check] Not yet complete:\n\n{reason}\n\n\
+         This is the automated goal check, not a new message from the person. The objective:\n\
+         <objective>\n{}\n</objective>\n\n\
+         - Keep the whole objective. Do not shrink it to what is easy or already done.\n\
+         - Work from the current state (files, command output), not from what you remember doing.\n\
+         - Before you stop again, check every requirement against real evidence: run the tests, \
+           read the result. Stopping without that evidence only brings you back here.\n\
+         - If something outside your reach blocks you, say exactly what and stop; the check will \
+           see it.",
+        goal.objective
+    )
+}
+
+/// The review that runs beside the work: is the agent still heading toward
+/// the objective, or should it stop and rethink?
+pub async fn run_goal_review(
+    reviewer: std::sync::Arc<dyn blazer_common::llm::LlmProvider>,
+    objective: String,
+    evidence: String,
+    cancel: tokio_util::sync::CancellationToken,
+) -> Option<String> {
+    let prompt = format!(
+        "## Objective\n{objective}\n\n## The agent's latest tool results (newest last)\n{evidence}\n\n\
+         Is the agent still making real progress toward the objective? Answer with one line:\n\
+         - \"CONTINUE\" if it is\n\
+         - \"RETHINK: <what is going wrong and what to try instead>\" if it is going in circles, \
+           working on the wrong thing, or its approach cannot reach the objective"
+    );
+    let system = "You watch an agent's work and say when it should stop and rethink. \
+                  Say RETHINK only with a concrete reason.";
+    let response = ask(&reviewer, system, prompt, cancel).await.ok()?;
+    response.lines().find_map(|line| {
+        line.trim()
+            .trim_start_matches(['*', '-', ' '])
+            .strip_prefix("RETHINK:")
+            .map(|r| r.trim().to_string())
+    })
+}
+
+/// How many tool rounds between two reviews.
+pub const GOAL_REVIEW_EVERY: u32 = 6;
 
 #[cfg(test)]
 mod tests {
@@ -470,17 +582,65 @@ mod tests {
     }
 
     #[test]
-    fn parse_judge_verdict_recognizes_pass() {
-        let v = parse_judge_verdict("PASS: looks complete");
-        assert!(v.passed);
-        assert_eq!(v.feedback, "looks complete");
+    fn the_judge_can_pass_fail_or_call_it_impossible() {
+        assert_eq!(
+            parse_judge_verdict("PASS: looks complete"),
+            Verdict::Met("looks complete".into())
+        );
+        assert_eq!(
+            parse_judge_verdict("FAIL: missing the logout button"),
+            Verdict::NotYet("missing the logout button".into())
+        );
+        assert_eq!(
+            parse_judge_verdict("IMPOSSIBLE: the API was removed"),
+            Verdict::Impossible("the API was removed".into())
+        );
     }
 
     #[test]
-    fn parse_judge_verdict_recognizes_fail_with_feedback() {
-        let v = parse_judge_verdict("FAIL: missing the logout button");
-        assert!(!v.passed);
-        assert_eq!(v.feedback, "missing the logout button");
+    fn a_verdict_after_a_word_of_preamble_is_still_read() {
+        assert_eq!(
+            parse_judge_verdict("Looking at the evidence:\n**PASS: tests ran green"),
+            Verdict::Met("tests ran green".into())
+        );
+    }
+
+    #[test]
+    fn an_active_goal_survives_a_new_agent() {
+        let state = tempfile::TempDir::new().unwrap();
+        let store = GoalStore::in_state_dir(state.path());
+        assert!(store.load().is_none());
+        store.save(&Goal {
+            objective: "ship it".into(),
+            checks: 2,
+            ..Default::default()
+        });
+        let loaded = GoalStore::in_state_dir(state.path()).load().unwrap();
+        assert_eq!(loaded.objective, "ship it");
+        assert_eq!(loaded.checks, 2);
+        store.clear();
+        assert!(store.load().is_none());
+    }
+
+    #[test]
+    fn the_evidence_keeps_the_newest_output_within_its_cap() {
+        let mut evidence = VecDeque::new();
+        push_evidence(&mut evidence, &"a".repeat(GOAL_EVIDENCE_MAX_CHARS));
+        push_evidence(&mut evidence, "cargo test: ok");
+        let text = evidence_text(&evidence);
+        assert!(text.ends_with("cargo test: ok"), "{}", &text[text.len() - 40..]);
+        assert!(text.len() <= GOAL_EVIDENCE_MAX_CHARS + 30);
+    }
+
+    #[test]
+    fn the_continuation_note_carries_the_objective_and_asks_for_evidence() {
+        let goal = Goal {
+            objective: "all tests pass".into(),
+            ..Default::default()
+        };
+        let note = continuation_note(&goal, "`cargo test` failed");
+        assert!(note.contains("all tests pass") && note.contains("cargo test"));
+        assert!(note.contains("evidence"));
     }
 }
 
@@ -490,53 +650,53 @@ mod judge_tests {
     use crate::agent::goal_judge_test_support::FakeLlmProvider;
     use std::sync::Arc;
 
-    #[tokio::test]
-    async fn pass_when_the_model_says_pass() {
-        let oracle: Arc<dyn blazer_common::llm::LlmProvider> = Arc::new(FakeLlmProvider {
-            response: "PASS: all good".to_string(),
-        });
-        let verdict = run_goal_judge(
-            &oracle,
-            "Add OAuth login",
-            "+ fn login() {}",
-            "I added the login function",
-            tokio_util::sync::CancellationToken::new(),
-        )
-        .await;
-        assert!(verdict.passed);
+    fn judge(response: &str) -> Arc<dyn blazer_common::llm::LlmProvider> {
+        Arc::new(FakeLlmProvider {
+            response: response.to_string(),
+        })
     }
 
     #[tokio::test]
-    async fn fail_with_feedback_when_the_model_says_fail() {
-        let oracle: Arc<dyn blazer_common::llm::LlmProvider> = Arc::new(FakeLlmProvider {
-            response: "FAIL: has añadido login pero falta logout".to_string(),
-        });
+    async fn the_judge_answer_becomes_the_verdict() {
         let verdict = run_goal_judge(
-            &oracle,
+            &judge("FAIL: has añadido login pero falta logout"),
             "Add OAuth login and logout",
             "+ fn login() {}",
+            "",
             "I added login",
             tokio_util::sync::CancellationToken::new(),
         )
         .await;
-        assert!(!verdict.passed);
-        assert!(verdict.feedback.contains("logout"));
+        assert!(matches!(verdict, Verdict::NotYet(ref r) if r.contains("logout")));
     }
 
     #[tokio::test]
-    async fn treats_an_unparseable_response_as_a_fail_not_a_panic() {
-        let oracle: Arc<dyn blazer_common::llm::LlmProvider> = Arc::new(FakeLlmProvider {
-            response: "the weather is nice today".to_string(),
-        });
+    async fn an_unparseable_answer_is_not_yet_never_met() {
         let verdict = run_goal_judge(
-            &oracle,
+            &judge("the weather is nice today"),
             "Add OAuth login",
+            "",
             "",
             "done",
             tokio_util::sync::CancellationToken::new(),
         )
         .await;
-        assert!(!verdict.passed);
+        assert!(matches!(verdict, Verdict::NotYet(_)));
+    }
+
+    #[tokio::test]
+    async fn the_review_says_rethink_only_when_it_means_it() {
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let rethink = run_goal_review(
+            judge("RETHINK: you keep editing the wrong file"),
+            "fix login".into(),
+            "edit a.rs".into(),
+            cancel.clone(),
+        )
+        .await;
+        assert_eq!(rethink.as_deref(), Some("you keep editing the wrong file"));
+        let fine = run_goal_review(judge("CONTINUE"), "fix login".into(), "".into(), cancel).await;
+        assert!(fine.is_none());
     }
 }
 
@@ -546,102 +706,81 @@ mod completion_check_tests {
     use crate::agent::goal_judge_test_support::FakeLlmProvider;
     use std::sync::Arc;
 
-    #[tokio::test]
-    async fn fails_immediately_on_a_failing_hard_condition_without_calling_the_judge() {
-        let dir = tempfile::TempDir::new().unwrap();
-        let goal = Goal {
-            objective: "test".to_string(),
-            hard_conditions: vec![HardCondition {
-                command: "false".to_string(),
-            }],
-            soft_criteria: vec!["docs updated".to_string()],
-        };
-        // A judge that would always PASS — if it got called, this test
-        // would still pass, which is exactly the bug this test catches.
-        let oracle: Arc<dyn blazer_common::llm::LlmProvider> = Arc::new(FakeLlmProvider {
-            response: "PASS: fine".to_string(),
-        });
+    fn judge(response: &str) -> Arc<dyn blazer_common::llm::LlmProvider> {
+        Arc::new(FakeLlmProvider {
+            response: response.to_string(),
+        })
+    }
 
-        let result = check_goal_completion(
-            &goal,
+    async fn check(goal: &Goal, judge_says: &str) -> Verdict {
+        let dir = tempfile::TempDir::new().unwrap();
+        check_goal_completion(
+            goal,
             dir.path(),
-            Some(&oracle),
+            &judge(judge_says),
+            "",
             "done",
             tokio_util::sync::CancellationToken::new(),
         )
-        .await;
-
-        assert!(!result.passed);
-        assert!(result.feedback.contains("false"));
+        .await
     }
 
     #[tokio::test]
-    async fn passes_when_hard_conditions_pass_and_there_are_no_soft_criteria() {
-        let dir = tempfile::TempDir::new().unwrap();
+    async fn a_failing_hard_condition_fails_without_asking_the_judge() {
         let goal = Goal {
-            objective: "test".to_string(),
+            objective: "test".into(),
             hard_conditions: vec![HardCondition {
-                command: "true".to_string(),
+                command: "false".into(),
             }],
-            soft_criteria: vec![],
+            soft_criteria: vec!["docs updated".into()],
+            ..Default::default()
         };
-        let result = check_goal_completion(
-            &goal,
-            dir.path(),
-            None,
-            "done",
-            tokio_util::sync::CancellationToken::new(),
-        )
-        .await;
-        assert!(result.passed);
+        // A judge that would PASS: if it were asked, this would be Met.
+        let verdict = check(&goal, "PASS: fine").await;
+        assert!(matches!(verdict, Verdict::NotYet(ref r) if r.contains("false")));
     }
 
     #[tokio::test]
-    async fn runs_the_judge_when_hard_conditions_pass_and_soft_criteria_exist() {
-        let dir = tempfile::TempDir::new().unwrap();
+    async fn passing_hard_conditions_alone_are_proof_enough() {
         let goal = Goal {
-            objective: "Add login and logout".to_string(),
+            objective: "test".into(),
             hard_conditions: vec![HardCondition {
-                command: "true".to_string(),
+                command: "true".into(),
             }],
-            soft_criteria: vec!["both login and logout exist".to_string()],
+            ..Default::default()
         };
-        let oracle: Arc<dyn blazer_common::llm::LlmProvider> = Arc::new(FakeLlmProvider {
-            response: "FAIL: falta logout".to_string(),
-        });
-
-        let result = check_goal_completion(
-            &goal,
-            dir.path(),
-            Some(&oracle),
-            "added login",
-            tokio_util::sync::CancellationToken::new(),
-        )
-        .await;
-
-        assert!(!result.passed);
-        assert!(result.feedback.contains("logout"));
+        assert!(matches!(check(&goal, "FAIL: no").await, Verdict::Met(_)));
     }
 
     #[tokio::test]
-    async fn no_oracle_configured_with_soft_criteria_fails_closed() {
-        // Soft criteria exist but there's no oracle_provider configured —
-        // must not silently skip judging and declare success.
-        let dir = tempfile::TempDir::new().unwrap();
+    async fn soft_criteria_go_to_the_judge_after_the_commands_pass() {
         let goal = Goal {
-            objective: "test".to_string(),
-            hard_conditions: vec![],
-            soft_criteria: vec!["docs updated".to_string()],
+            objective: "Add login and logout".into(),
+            hard_conditions: vec![HardCondition {
+                command: "true".into(),
+            }],
+            soft_criteria: vec!["both login and logout exist".into()],
+            ..Default::default()
         };
-        let result = check_goal_completion(
-            &goal,
-            dir.path(),
-            None,
-            "done",
-            tokio_util::sync::CancellationToken::new(),
-        )
-        .await;
-        assert!(!result.passed);
-        assert!(result.feedback.to_lowercase().contains("oracle"));
+        let verdict = check(&goal, "FAIL: falta logout").await;
+        assert!(matches!(verdict, Verdict::NotYet(ref r) if r.contains("logout")));
+    }
+
+    // Before 2026-10-31 a goal with only an objective passed at the first
+    // stop, so `activate_goal` with no conditions did nothing.
+    #[tokio::test]
+    async fn a_goal_with_no_conditions_is_judged_not_waved_through() {
+        let goal = Goal {
+            objective: "the server answers on :8080".into(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            check(&goal, "FAIL: nothing shows it answering").await,
+            Verdict::NotYet(_)
+        ));
+        assert!(matches!(
+            check(&goal, "IMPOSSIBLE: port 8080 is reserved").await,
+            Verdict::Impossible(_)
+        ));
     }
 }

@@ -735,6 +735,18 @@ maxoutput-command-usage = Usage: /maxoutput <tokens>  |  /maxoutput clear
 effort-none-match-filter = No efforts match the current filter.
 mode-changed-to = Mode changed to: { $mode }
 goal-activated = 🎯 Goal set: { $objective }
+goal-finished-met = Goal met: { $objective } — { $reason }
+goal-finished-impossible = The goal cannot be met as it stands: { $objective } — { $reason }
+goal-status-objective = Active goal: { $objective }
+goal-status-running = Running for { $elapsed }
+goal-status-checks = Checks: { $checks }
+goal-status-conditions = Hard conditions:
+goal-status-condition-item = - { $command }
+goal-status-reason = Last reason: { $reason }
+goal-elapsed-min = { $n } min
+goal-elapsed-hm = { $h } h { $m } min
+goal-none = There is no active goal.
+goal-cleared = Goal removed: { $objective }
 server-routes-header = Server workload routes:
 route-not-configured = not configured
 server-routes-unavailable = The server does not expose routes (old version) — update blazer-server.
@@ -942,7 +954,7 @@ help-cmd-computer-use-detail = Enables or disables desktop automation tools. Als
 
 help-cmd-goal-title = /goal, /g
 help-cmd-goal-summary = Set an objective the agent works toward until it's verifiably met.
-help-cmd-goal-detail = Give a goal in free text. The agent inspects the project and proposes hard conditions (real shell commands, checked by exit code) and soft criteria (judged). You confirm in a normal chat reply; it then calls the activate_goal tool and works unattended until the contract is met or it gets stuck. Goal Mode is independent of /mode: it changes what "done" means, not tool-approval permissiveness.
+help-cmd-goal-detail = Give a goal in free text. The agent inspects the project and proposes hard conditions (real shell commands, checked by exit code) and soft criteria (judged). You confirm in a normal chat reply; it then calls the activate_goal tool and works unattended until the contract is met or it gets stuck. Goal Mode is independent of /mode: it changes what "done" means, not tool-approval permissiveness. Run /goal with no argument to see the active goal's status; /goal clear removes it.
 
 help-cmd-browser-title = /browser, /br
 help-cmd-browser-summary = Toggle browser tools (headed Chromium automation).

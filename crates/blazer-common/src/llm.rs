@@ -2647,9 +2647,6 @@ pub(crate) struct MediaInputs {
     pub vision: bool,
     pub audio: bool,
     pub video: bool,
-    /// Xiaomi's API wants audio as a whole `data:` URI with no `format`;
-    /// OpenAI, OpenRouter and Gemini want bare base64 plus `format`.
-    pub audio_as_data_uri: bool,
 }
 
 // pub(crate): the Anthropic and Responses paths (different modules) need this
@@ -2758,10 +2755,10 @@ fn media_part(
     let data = B64.encode(&bytes);
     let data_uri = format!("data:{};base64,{}", att.mime_type, data);
     let part = match kind {
-        MediaKind::Audio if media.audio_as_data_uri => serde_json::json!({
-            "type": "input_audio",
-            "input_audio": { "data": data_uri },
-        }),
+        // Bare base64 plus `format` for every provider: measured to work on
+        // PrimaLabs and on Xiaomi's own API (Javiju's MULTIMODAL.md,
+        // 2026-10-20). The data URI Xiaomi documents is refused by PrimaLabs
+        // and was never shown to work anywhere.
         MediaKind::Audio => serde_json::json!({
             "type": "input_audio",
             "input_audio": { "data": data, "format": audio_format(&att.mime_type) },
@@ -2859,7 +2856,6 @@ impl LlmProvider for OpenAiCompatClient {
         let vision_flag = Arc::clone(&self.vision_supported);
         let audio_supported = self.config.audio_supported;
         let video_supported = self.config.video_supported;
-        let audio_as_data_uri = self.config.base_url.contains("xiaomimimo.com");
         let temperature_flag = Arc::clone(&self.temperature_supported);
         let url = self.chat_completions_url();
         let http = self.http.clone();
@@ -2939,7 +2935,6 @@ impl LlmProvider for OpenAiCompatClient {
                             vision,
                             audio: audio_supported,
                             video: video_supported,
-                            audio_as_data_uri,
                         },
                     );
                     let mut builder = CreateChatCompletionRequestArgs::default();
@@ -7550,7 +7545,6 @@ mod media_input_tests {
         vision: true,
         audio: true,
         video: true,
-        audio_as_data_uri: false,
     };
 
     #[test]
@@ -7570,7 +7564,8 @@ mod media_input_tests {
         assert_eq!(ImageAttachment::from_path("a.png").mime_type, "image/png");
     }
 
-    // OpenAI, OpenRouter and Gemini take audio as bare base64 plus a format.
+    // Every provider takes audio as bare base64 plus a format — Xiaomi too,
+    // which documents a data URI (measured 2026-10-20, MULTIMODAL.md).
     #[test]
     fn audio_goes_out_as_input_audio_with_its_format() {
         let dir = tempfile::tempdir().unwrap();
@@ -7581,23 +7576,6 @@ mod media_input_tests {
             .expect("an input_audio part");
         assert_eq!(audio["input_audio"]["format"], "wav");
         assert_eq!(audio["input_audio"]["data"], B64.encode(b"RIFF"));
-    }
-
-    // Xiaomi's own API wants the whole data URI and no format field.
-    #[test]
-    fn xiaomi_takes_audio_as_a_data_uri() {
-        let dir = tempfile::tempdir().unwrap();
-        let media = MediaInputs {
-            audio_as_data_uri: true,
-            ..ALL
-        };
-        let parts = sent_parts(&input_with(attachment(&dir, "nota.mp3", b"ID3")), media);
-        let audio = parts.iter().find(|p| p["type"] == "input_audio").unwrap();
-        assert_eq!(
-            audio["input_audio"]["data"],
-            format!("data:audio/mpeg;base64,{}", B64.encode(b"ID3"))
-        );
-        assert!(audio["input_audio"].get("format").is_none());
     }
 
     #[test]
@@ -7622,7 +7600,6 @@ mod media_input_tests {
             vision: false,
             audio: false,
             video: false,
-            audio_as_data_uri: false,
         };
         for (name, word) in [("nota.wav", "audio"), ("clip.mp4", "video")] {
             let parts = sent_parts(&input_with(attachment(&dir, name, b"x")), text_only);

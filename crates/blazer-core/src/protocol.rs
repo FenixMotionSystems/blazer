@@ -325,6 +325,14 @@ pub enum AgentMessage {
     /// Goal Mode activated — agent has a new active goal.
     GoalActivated { objective: String },
 
+    /// Goal Mode ended on its own: met (`achieved`), or judged impossible.
+    /// Stopping by hand (Esc) or pausing does not send this.
+    GoalFinished {
+        objective: String,
+        achieved: bool,
+        reason: String,
+    },
+
     /// A new swarm sub-agent has been spawned and its events will arrive on this channel.
     SwarmMemberAdded {
         session_id: String,
