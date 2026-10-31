@@ -19,6 +19,7 @@ import {
 } from './app.svelte';
 import { appendBackgroundDelta } from '$lib/streamResume';
 import { forgetIfMissingTemporaryChat, temporaryChatToReopen } from '$lib/temporaryChatResume';
+import { questionFromWire } from '$lib/askUser';
 import { enqueue as enqueueMessage, takeById, takeAll, mergeForResend, type QueuedMessage } from '$lib/messageQueue';
 import { guardedChatStream, settleStreamingMessage } from '$lib/streamGuard';
 import { conn, directBaseUrl, directStreamLimits, isServerMode as isServerConnectionMode, openAiCompatUrl, serverFetch, serverWebSocketUrl, effectiveServerUrl } from './connection.svelte';
@@ -666,6 +667,17 @@ export function steerCoderJob(sessionId: string, text: string): void {
 }
 
 /** Answer a question the agent asked (AskUserQuestion). */
+/** Answer the question the agent asked with ask_user, and take it off screen. */
+export function answerAgentQuestion(sessionId: string, answer: string): void {
+  const question = app.pendingQuestions[sessionId];
+  if (!question || !answer.trim()) return;
+  delete app.pendingQuestions[sessionId];
+  sendSocketMessage(
+    { type: 'answer_user_question', session_id: sessionId, id: question.id, answer: answer.trim() },
+    { queue: true },
+  );
+}
+
 export function answerCoderQuestion(sessionId: string, answer: string): void {
   if (!answer.trim()) return;
   sendSocketMessage({ type: 'answer_coder_question', session_id: sessionId, answer }, { queue: true });
@@ -1870,10 +1882,18 @@ function handleMessage(msg: Record<string, unknown>): void {
       break;
     }
 
+    case 'ask_user_question': {
+      const asked = questionFromWire(msg);
+      if (asked) app.pendingQuestions[asked.sessionId] = asked.question;
+      break;
+    }
+
     case 'done': {
       // Flush any remaining buffered content before marking stream complete
       flushStreamNow();
       if (msgSessionId) {
+        // A turn that ended no longer waits on its question.
+        delete app.pendingQuestions[msgSessionId];
         app.generatingSessions.delete(msgSessionId);
         // Defensive: if a compaction started but never reported completion
         // (e.g. it failed), clear the affordance when the turn ends.
@@ -2186,6 +2206,7 @@ function handleMessage(msg: Record<string, unknown>): void {
       }
       flushStreamNow();
       if (msgSessionId) {
+        delete app.pendingQuestions[msgSessionId];
         app.generatingSessions.delete(msgSessionId);
         app.compactingSessions.delete(msgSessionId);
       }
