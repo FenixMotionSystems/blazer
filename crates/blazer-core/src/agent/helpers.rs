@@ -408,7 +408,13 @@ pub(super) fn canonical_text_response(
         return spoken.to_string();
     }
     let mut rendered = crate::tools::parser::strip_tool_markup(spoken);
-    for call in calls {
+    // A call that could not be read stays out: written back as the model's own
+    // call, its broken fragment came back escaped and was copied one level
+    // deeper each round. Its result already quotes the fragment, once.
+    for call in calls
+        .iter()
+        .filter(|call| call.name != crate::tools::parser::INVALID_TOOL_NAME)
+    {
         rendered.push_str(&render_tool_call_block(&call.name, &call.arguments));
     }
     rendered
@@ -653,6 +659,22 @@ mod tests {
             assert_eq!(got.name, want.name);
             assert_eq!(got.arguments, want.arguments);
         }
+    }
+
+    // 2026-10-20 and 10-27, MiMo on the web: a broken call was stored as the
+    // model's own call to `__invalid_tool_call`, its fragment escaped inside
+    // the arguments twice. Next round MiMo copied that, one escape deeper,
+    // until the same line repeated 40 times and the turn was stopped.
+    #[test]
+    fn a_call_that_could_not_be_read_is_not_written_back_as_the_models_own() {
+        let spoken = "Leo los documentos.\n<tool_call><function=workspace_exec\", \"arguments\": {\"command\": \"cat README.md\"}}</tool_call>";
+        let calls = bash_calls(spoken);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, crate::tools::parser::INVALID_TOOL_NAME);
+        let canonical = canonical_text_response(spoken, &calls);
+        assert!(!canonical.contains("__invalid_tool_call"), "{canonical}");
+        assert!(!canonical.contains("function="), "{canonical}");
+        assert!(canonical.starts_with("Leo los documentos."), "{canonical}");
     }
 
     #[test]

@@ -659,13 +659,35 @@ fn parse_xml_tool_call(raw: &str) -> Option<(String, serde_json::Value)> {
     // MiMo sometimes glues a JSON opener onto its XML shape and drops the `<`:
     // `{"function=bash>…`. What precedes `function=` there is only noise.
     let xml_fn = trimmed.strip_prefix(FN).or_else(|| {
-        trimmed
-            .trim_start_matches(['{', '"', '<', ' '])
-            .strip_prefix(&FN[1..])
+        let bare = trimmed.trim_start_matches(['{', '"', '<', ' ']);
+        // `<function bash>`: the name after a space instead of `=`.
+        bare.strip_prefix(&FN[1..])
+            .or_else(|| bare.strip_prefix("function "))
     });
     if let Some(rest) = xml_fn {
-        let name_end = rest.find(GT_CH)?;
-        let name = rest[..name_end].trim().to_string();
+        let rest = rest.trim_start();
+        let name_len = rest
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+            .unwrap_or(rest.len());
+        let name = rest[..name_len].to_string();
+        if name.is_empty() {
+            return None;
+        }
+        // `<function=bash", "arguments": {…}}`: JSON arguments after the name.
+        let after_name = &rest[name_len..];
+        let after_name = after_name
+            .strip_prefix('"')
+            .unwrap_or(after_name)
+            .trim_start_matches([' ', ',']);
+        if let Some(json) = after_name.strip_prefix("\"arguments\"") {
+            let json = json.trim_start().strip_prefix(':')?.trim_start();
+            let args = serde_json::Deserializer::from_str(json)
+                .into_iter::<serde_json::Value>()
+                .next()?
+                .ok()?;
+            return args.is_object().then_some((name, args));
+        }
+        let name_end = name_len + rest[name_len..].find(GT_CH)?;
         let body_start = name_end + 1;
         let body_end = rest[body_start..]
             .find(FN_END)
@@ -1756,6 +1778,30 @@ mod tests {
             r#"cd /tmp && for d in a b; do echo "== $d"; done"#
         );
         assert_eq!(calls[0].arguments["description"], "Look around");
+    }
+
+    // Two more MiMo spellings from the web sessions of 2026-10-20 and 10-27,
+    // both turned into "could not be read" although name and arguments were
+    // all there: the XML name after a space, and JSON arguments after it.
+    #[test]
+    fn xml_function_named_after_a_space_is_parsed() {
+        let xml = "<function bash>\n<parameter name=\"command\">ls -la 2>&1 | head</parameter>\n</function>";
+        let calls = parse_tool_calls(&json_block(xml), &[ToolType::Bash]);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "bash");
+        assert_eq!(calls[0].arguments["command"], "ls -la 2>&1 | head");
+    }
+
+    #[test]
+    fn function_name_followed_by_json_arguments_is_parsed() {
+        let raw = r#"<function=bash", "arguments": {"command": "cat README.md 2>&1 && echo \"done\""}}"#;
+        let calls = parse_tool_calls(&json_block(raw), &[ToolType::Bash]);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].name, "bash");
+        assert_eq!(
+            calls[0].arguments["command"],
+            r#"cat README.md 2>&1 && echo "done""#
+        );
     }
 
     #[test]

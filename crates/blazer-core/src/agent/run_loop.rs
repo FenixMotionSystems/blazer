@@ -1072,11 +1072,34 @@ impl Agent {
                 // of <tool_call> text. Filter them through the same prompt
                 // allowlist the text parser applies, then enter the SAME
                 // pipeline below (approval, hooks, dispatch) unchanged.
-                let effective_native_calls: Vec<blazer_common::llm::NativeToolCall> = if native {
+                let mut effective_native_calls: Vec<blazer_common::llm::NativeToolCall> = if native {
                     filter_native_calls(&native_calls, &self.prompt_tools)
                 } else {
                     Vec::new()
                 };
+                // Native tools offered, yet the model wrote its call as text
+                // (2026-10-28, MiMo: nothing ran, two nudges, and the turn ended
+                // on "Verifico…"). A call that parses to an offered tool is the
+                // model's own request, read exactly: it runs as a native call
+                // with an id of ours, through the same pipeline.
+                let calls_written_as_text = native
+                    && native_calls.is_empty()
+                    && !self.prompt_tools.is_empty()
+                    && {
+                        effective_native_calls = parse_tool_calls(
+                            &strip_thinking_blocks(&full_response),
+                            &self.prompt_tools,
+                        )
+                        .into_iter()
+                        .filter(|call| call.name != crate::tools::parser::INVALID_TOOL_NAME)
+                        .map(|call| blazer_common::llm::NativeToolCall {
+                            id: format!("call_text_{}", uuid::Uuid::new_v4().simple()),
+                            name: call.name,
+                            arguments: call.arguments,
+                        })
+                        .collect();
+                        !effective_native_calls.is_empty()
+                    };
                 // The stream carried native call(s) and none named an offered
                 // tool (live probe 2026-10-22: `name: null`, finish_reason
                 // "stop"). Filtering empties the batch, and without this flag
@@ -1183,6 +1206,13 @@ impl Agent {
                 // reasoning twice, and made the next turn re-process a
                 // transcript that was double the size it needed to be.
                 let spoken = strip_thinking_blocks(&full_response);
+                let spoken = if calls_written_as_text {
+                    crate::tools::parser::strip_tool_markup(&spoken)
+                        .trim_end()
+                        .to_string()
+                } else {
+                    spoken
+                };
                 let canonical_response = if native && !effective_native_calls.is_empty() {
                     let mut rendered = spoken.clone();
                     for call in &effective_native_calls {
@@ -4550,6 +4580,62 @@ pub(crate) mod native_loop_tests {
     #[tokio::test]
     async fn text_turns_keep_the_cached_prefix_across_turns_and_reloads() {
         the_next_request_extends_the_previous_one(blazer_common::llm::ToolMode::Text).await;
+    }
+
+    #[tokio::test]
+    async fn native_mode_runs_a_call_the_model_wrote_as_text() {
+        // 2026-10-28, MiMo on PrimaLabs (web): with native tools offered it
+        // wrote its call as text. Nothing ran, it was nudged twice, and the
+        // turn ended on "Verifico…" — Javiju had to send "." to get it going.
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("note.txt");
+        std::fs::write(&target, "file-body").unwrap();
+        let text_call = format!(
+            "Lo verifico.\n<tool_call>{{\"name\": \"read_file\", \"arguments\": {{\"path\": \"{}\"}}}}</tool_call>",
+            target.display()
+        );
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![StreamEvent::Token { content: text_call }, done()],
+            vec![
+                StreamEvent::Token {
+                    content: "The file says file-body.".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("native-text-call".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("agent builds");
+
+        agent
+            .run_with_images("read note.txt".to_string(), vec![])
+            .await
+            .expect("turn completes");
+
+        let inputs = provider.inputs.lock().unwrap();
+        assert_eq!(inputs.len(), 2, "the call ran once, no nudges");
+        let second = &inputs[1].messages;
+        let assistant = second
+            .iter()
+            .find(|m| m.role == "assistant" && m.tool_calls.is_some())
+            .expect("the text call travels back as a native call");
+        assert_eq!(assistant.content, "Lo verifico.");
+        let call = &assistant.tool_calls.as_ref().unwrap()[0];
+        assert_eq!(call.name, "read_file");
+        let result = second
+            .iter()
+            .find(|m| m.role == "tool")
+            .expect("native tool result");
+        assert_eq!(result.tool_call_id.as_deref(), Some(call.id.as_str()));
+        assert!(result.content.contains("file-body"));
+        assert!(!second.iter().any(|m| m.content.contains("System note")));
     }
 
     #[tokio::test]
