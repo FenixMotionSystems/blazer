@@ -265,17 +265,18 @@ The work in chronological order, as a numbered list. For EACH significant step:
 - what was asked or found,
 - the files / functions / components / commands / commits involved (names, paths and hashes exactly; NO code),
 - the outcome — for a bug, the ROOT CAUSE and the fix; for a measurement, the numbers.
-Also record every DECISION and why, corrections the person made ("no, not that — …"), approaches that were tried and failed (so they are not repeated), and gotchas discovered. Keep detail for recent work; older resolved work can be shorter but must still be there.
+Also record every DECISION with its WHY (the reason changes how the next step is approached: "a re-placement, not an animation"), corrections the person made ("no, not that — …"), approaches that were tried and failed (so they are not repeated), and gotchas discovered. Keep detail for recent work; older resolved work can be shorter but must still be there.
 </EVENTS>
 <CURRENT_STATE>
-Exactly where things stand: what was being worked on at the moment of the checkpoint, what is verified DONE (and how it was verified), what is PENDING with the concrete next step, and anything that must NOT be redone. Branches, uncommitted changes, background tasks still running. Reference the todo list if items exist instead of repeating them. For the full conversation: {jsonl_path}
+Exactly where things stand: what was being worked on at the moment of the checkpoint, what is verified DONE (and how it was verified), what is UNVERIFIED and why, what is PENDING with the concrete next step, and anything that must NOT be redone. The state of every artifact: branches and their tips, uncommitted changes, files and screenshots produced and where they are, background tasks still running. Reference the todo list if items exist instead of repeating them. For the full conversation: {jsonl_path}
 </CURRENT_STATE>
 </COMPACTION>
 
 RULES:
 - NEVER include code snippets — only names of files, functions, types, commands.
 - Be faithful and specific: preserve names, IDs, paths, versions, commit hashes and decisions exactly. Write only what happened in THIS conversation.
-- A long session deserves a long handoff: several thousand tokens is normal. Omit only pleasantries and meta-commentary.
+- Size follows the conversation: a few hundred thousand tokens of work needs a 6,000–12,000 token handoff; 2,000–3,000 tokens loses the thread. Omit only pleasantries and meta-commentary.
+- The person's standing preferences and rules (what to always or never do, how they want things done) go in BRIEF in their exact words, even when stated only once.
 - If there's a todo list, reference it instead of repeating its items.
 - Replace {jsonl_path} with the actual path provided.
 "#;

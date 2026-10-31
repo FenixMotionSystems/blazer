@@ -7902,7 +7902,22 @@ fn is_person_message(message: &ChatMessage) -> bool {
         "[System note",
         "[Goal check]",
         "[Rolling context summary",
+        "[Images returned by the tool calls",
+        "<agent_event",
     ];
+    // What the runtime injects mid-turn rides the same prefix as the person's
+    // own mid-turn message; what follows it says who wrote it.
+    const RUNTIME_INJECTIONS: &[&str] = &["[Sistema]", "[Goal check]", "<agent_event"];
+    let text = message.content.trim_start();
+    if let Some(injected) = text.strip_prefix("[Injected mid-session]") {
+        let injected = injected.trim_start();
+        if RUNTIME_INJECTIONS
+            .iter()
+            .any(|prefix| injected.starts_with(prefix))
+        {
+            return false;
+        }
+    }
     message.role == "user"
         && message.tool_call_id.is_none()
         && !NOT_THE_PERSON
@@ -8099,8 +8114,34 @@ impl Agent {
         Some(self.todo_list.summary_for_compaction())
     }
 
+    /// Everything the message puts on the wire: the text, the arguments of
+    /// its native tool calls and the reasoning that rides back with it. With
+    /// native tools and a thinking model those outweigh the text (2026-10-27:
+    /// 77k counted, 350k billed).
     fn history_message_tokens(message: &ChatMessage) -> usize {
-        4 + estimate_tokens(&message.role) + estimate_tokens(&message.content)
+        use blazer_common::llm::ReasoningTrace;
+        // A rough size for one image block; providers bill 1–2k for a photo.
+        const IMAGE_TOKENS: usize = 1_000;
+        let calls = message.tool_calls.iter().flatten().map(|call| {
+            8 + estimate_tokens(&call.name) + estimate_tokens(&call.arguments.to_string())
+        });
+        let reasoning = match &message.reasoning_trace {
+            Some(ReasoningTrace::Plain { text }) => estimate_tokens(text),
+            Some(ReasoningTrace::Signed { blocks }) => blocks
+                .iter()
+                .map(|block| estimate_tokens(&serde_json::to_string(block).unwrap_or_default()))
+                .sum(),
+            Some(ReasoningTrace::Encrypted { items }) => items
+                .iter()
+                .map(|item| estimate_tokens(&item.to_string()))
+                .sum(),
+            None => 0,
+        };
+        4 + estimate_tokens(&message.role)
+            + estimate_tokens(&message.content)
+            + calls.sum::<usize>()
+            + reasoning
+            + message.images.len() * IMAGE_TOKENS
     }
 
     fn rolling_summary_message(omitted: &[ChatMessage]) -> Option<ChatMessage> {
@@ -8850,6 +8891,52 @@ mod compacted_history_tests {
 
     fn len_tokens(m: &ChatMessage) -> usize {
         m.content.len()
+    }
+
+    // 2026-10-27, studio-deck: Blazer measured 77k tokens where the provider
+    // billed 350k, so the "15k" tail kept 112 messages (~60k real). MiMo's
+    // reasoning rides back as `reasoning_content` and native tool calls carry
+    // their arguments apart from the text: neither was counted.
+    #[test]
+    fn a_message_weighs_its_tool_call_arguments_and_reasoning() {
+        let bare = ChatMessage::text("assistant", "Escribo el archivo.");
+        let mut full = bare.clone();
+        full.tool_calls = Some(vec![blazer_common::llm::NativeToolCall {
+            id: "c1".into(),
+            name: "write_file".into(),
+            arguments: serde_json::json!({ "path": "a.rs", "content": "x ".repeat(4000) }),
+        }]);
+        let with_call = Agent::history_message_tokens(&full);
+        assert!(
+            with_call > Agent::history_message_tokens(&bare) + 1000,
+            "{with_call}"
+        );
+        full.reasoning_trace = Some(blazer_common::llm::ReasoningTrace::Plain {
+            text: "pienso ".repeat(2000),
+        });
+        assert!(Agent::history_message_tokens(&full) > with_call + 1000);
+    }
+
+    // Same session: the "word for word" section was mostly background-task
+    // notices, image carriers and sub-agent events, not the person.
+    #[test]
+    fn notices_the_runtime_wrote_are_not_the_persons_words() {
+        for notice in [
+            "[Injected mid-session] [Sistema] Tarea en background 'cargo test' completada.",
+            "[Injected mid-session] [Goal check] Not yet complete",
+            "[Injected mid-session] <agent_event kind=\"completion\">done</agent_event>",
+            "<agent_event kind=\"completion\">done</agent_event>",
+            "[Images returned by the tool calls above]",
+        ] {
+            assert!(
+                !is_person_message(&ChatMessage::text("user", notice)),
+                "{notice}"
+            );
+        }
+        assert!(is_person_message(&ChatMessage::text(
+            "user",
+            "[Injected mid-session] no, mejor no guardes esa skill"
+        )));
     }
 
     // Design 2026-10-26 (compactación con hilo): the kept tail is measured in
