@@ -275,7 +275,7 @@ Exactly where things stand: what was being worked on at the moment of the checkp
 RULES:
 - NEVER include code snippets — only names of files, functions, types, commands.
 - Be faithful and specific: preserve names, IDs, paths, versions, commit hashes and decisions exactly. Write only what happened in THIS conversation.
-- Size follows the conversation: a few hundred thousand tokens of work needs a 6,000–12,000 token handoff; 2,000–3,000 tokens loses the thread. Omit only pleasantries and meta-commentary.
+- Omit only pleasantries and meta-commentary: every decision, correction, failed approach and open item stays, however long that makes it.
 - The person's standing preferences and rules (what to always or never do, how they want things done) go in BRIEF in their exact words, even when stated only once.
 - If there's a todo list, reference it instead of repeating its items.
 - Replace {jsonl_path} with the actual path provided.
