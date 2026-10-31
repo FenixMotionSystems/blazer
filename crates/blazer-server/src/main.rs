@@ -37,7 +37,6 @@ use blazer_core::{
     SessionStore, WorkspaceChangeHook, Worktree, WorktreeManager, WorktreeStatus,
 };
 use futures::{SinkExt, StreamExt};
-use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{mpsc, RwLock};
@@ -1294,6 +1293,7 @@ async fn main() -> Result<()> {
         .not_found_service(ServeFile::new(format!("{}/index.html", web_dir)));
 
     let state = Arc::new(state);
+    spawn_ephemeral_session_sweep(Arc::clone(&state));
 
     // Self-heal knowledge that was uploaded before an embeddings provider was
     // configured (its ingestion was silently skipped). Runs in the background so
@@ -1685,7 +1685,6 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
 
     // Per-connection state for server relay architecture
     let mut client_executes_tools = false;
-    let mut ephemeral_sessions = HashSet::<(PathBuf, String)>::new();
     let (forward_tool_tx, mut forward_tool_rx): (
         tokio::sync::mpsc::UnboundedSender<String>,
         tokio::sync::mpsc::UnboundedReceiver<String>,
@@ -1726,7 +1725,6 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
                         &tx,
                         &mut client_executes_tools,
                         &forward_tool_tx,
-                        &mut ephemeral_sessions,
                     )
                     .await
                     {
@@ -1754,36 +1752,70 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     }
 
     run_snippets::shutdown(run_registry).await;
-    cleanup_connection_ephemeral_sessions(&state, ephemeral_sessions).await;
 }
 
-async fn cleanup_connection_ephemeral_sessions(
-    state: &Arc<AppState>,
-    sessions: HashSet<(PathBuf, String)>,
-) {
-    for (dir, id) in sessions {
-        if let Some(handle) = state.session_manager.get(&id).await {
-            handle.cancel.cancel();
-        }
-        for _ in 0..40 {
-            if state.session_manager.get(&id).await.is_none() {
-                break;
+/// A temporary chat outlives the connection that opened it: closing the tab,
+/// refreshing or a dropped socket used to cancel it mid-work and delete it
+/// (2026-10-31). It goes after this long without activity.
+fn ephemeral_session_max_idle() -> chrono::Duration {
+    chrono::Duration::hours(24)
+}
+
+/// Temporary chats in `dir` idle for longer than [`ephemeral_session_max_idle`].
+fn stale_ephemeral_sessions(dir: &std::path::Path, now: chrono::DateTime<chrono::Utc>) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut stale: Vec<String> = entries
+        .flatten()
+        .filter(|entry| entry.path().is_dir())
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .filter(|id| {
+            matches!(
+                load_protocol_session(dir, id),
+                Ok(Some((session, _)))
+                    if session.ephemeral && now - session.updated_at > ephemeral_session_max_idle()
+            )
+        })
+        .collect();
+    stale.sort();
+    stale
+}
+
+/// Hourly: delete the temporary chats nobody touched for a day, never one
+/// whose agent is still running.
+fn spawn_ephemeral_session_sweep(state: Arc<AppState>) {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(60 * 60));
+        loop {
+            tick.tick().await;
+            for surface in [
+                ClientSurface::Web,
+                ClientSurface::Tauri,
+                ClientSurface::Tui,
+                ClientSurface::FenixPad,
+                ClientSurface::BlazerRemote,
+            ] {
+                let dir = sessions_dir_for_surface(&state.config, Some(surface));
+                for id in stale_ephemeral_sessions(&dir, chrono::Utc::now()) {
+                    if state.session_manager.get(&id).await.is_some() {
+                        continue;
+                    }
+                    remove_ephemeral_session(&state, &dir, &id);
+                    info!(session_id = %id, "temporary chat removed after a day idle");
+                }
             }
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
-        let _ = std::fs::remove_dir_all(blazer_core::session_dir(&dir, &id));
-        let _ = blazer_core::remove_from_session_index_in_dir(&dir, &id);
-        let _ = std::fs::remove_dir_all(
-            PathBuf::from(&state.config.storage.worktrees_dir)
-                .join("sessions")
-                .join(&id),
-        );
-        let _ = std::fs::remove_dir_all(session_workspace_dir(
-            &PathBuf::from(&state.config.storage.worktrees_dir),
-            &id,
-        ));
-        let _ = blazer_core::cleanup_tool_output_session(&id);
-    }
+    });
+}
+
+fn remove_ephemeral_session(state: &AppState, dir: &std::path::Path, id: &str) {
+    let worktrees = PathBuf::from(&state.config.storage.worktrees_dir);
+    let _ = std::fs::remove_dir_all(blazer_core::session_dir(dir, id));
+    let _ = blazer_core::remove_from_session_index_in_dir(dir, id);
+    let _ = std::fs::remove_dir_all(worktrees.join("sessions").join(id));
+    let _ = std::fs::remove_dir_all(session_workspace_dir(&worktrees, id));
+    let _ = blazer_core::cleanup_tool_output_session(id);
 }
 
 /// Split a mid-turn upload into the images the LIVE agent can see natively and
@@ -2029,7 +2061,6 @@ async fn handle_client_message(
     tx: &tokio::sync::mpsc::UnboundedSender<WsMessage>,
     client_executes_tools: &mut bool,
     forward_tool_tx: &tokio::sync::mpsc::UnboundedSender<String>,
-    ephemeral_sessions: &mut HashSet<(PathBuf, String)>,
 ) -> Result<()> {
     match msg {
         ClientMessage::Hello { capabilities } => {
@@ -2175,7 +2206,6 @@ async fn handle_client_message(
             let mut store = SessionStore::new_in_dir(&dir, &id)?;
 
             if let Some(false) = ephemeral {
-                ephemeral_sessions.remove(&(dir.clone(), id.clone()));
                 let outcome = promote_ephemeral_session(state, &dir, &id)?;
                 // Title generation is skipped while a chat is temporary, so
                 // saving it is the moment to give it a real title. It runs in
@@ -3259,7 +3289,6 @@ async fn handle_client_message(
                 let _ = store.append_ephemeral_metadata(true);
                 let _ =
                     blazer_core::remove_from_session_index_in_dir(&session_store_dir, &session_id);
-                ephemeral_sessions.insert((session_store_dir.clone(), session_id.clone()));
             } else if let Some(slug) = valid_existing_project_slug(state, project.as_deref()) {
                 // The web client often creates the session UUID before the first
                 // turn, so the server does not enter the "generated session id"
@@ -4768,6 +4797,31 @@ mod project_root_tests {
         assert_eq!(
             super::resolve_turn_project(&state, dir.path(), Some("s1"), None),
             None
+        );
+    }
+
+    // 2026-10-31: a page refresh closed the socket and the server cancelled a
+    // temporary chat mid-work and deleted it. It now outlives its connection
+    // and goes after a day without activity.
+    #[test]
+    fn a_temporary_chat_is_swept_only_after_a_day_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut temp = seed_chat(dir.path(), "temp", None);
+        temp.append_ephemeral_metadata(true).unwrap();
+        seed_chat(dir.path(), "saved", None);
+        let (session, _) = super::load_protocol_session(dir.path(), "temp")
+            .unwrap()
+            .unwrap();
+        let after = |hours| session.updated_at + chrono::Duration::hours(hours);
+
+        assert!(
+            super::stale_ephemeral_sessions(dir.path(), after(23)).is_empty(),
+            "23 hours idle: still there"
+        );
+        assert_eq!(
+            super::stale_ephemeral_sessions(dir.path(), after(25)),
+            vec!["temp".to_string()],
+            "a saved chat is never swept"
         );
     }
 

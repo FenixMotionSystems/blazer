@@ -18,6 +18,7 @@ import {
   setSettleOpenStream,
 } from './app.svelte';
 import { appendBackgroundDelta } from '$lib/streamResume';
+import { forgetIfMissingTemporaryChat, temporaryChatToReopen } from '$lib/temporaryChatResume';
 import { enqueue as enqueueMessage, takeById, takeAll, mergeForResend, type QueuedMessage } from '$lib/messageQueue';
 import { guardedChatStream, settleStreamingMessage } from '$lib/streamGuard';
 import { conn, directBaseUrl, directStreamLimits, isServerMode as isServerConnectionMode, openAiCompatUrl, serverFetch, serverWebSocketUrl, effectiveServerUrl } from './connection.svelte';
@@ -1933,12 +1934,19 @@ function handleMessage(msg: Record<string, unknown>): void {
         ? (msg.sessions as WireSession[]).map(mapWireSession)
         : [];
       replaceChatSessions(sessions);
-      if (
-        _pendingInitialSessionLoad
-        && app.activeChatId
-        && sessions.some((session) => session.id === app.activeChatId)
-      ) {
-        requestLoadSession(app.activeChatId);
+      if (_pendingInitialSessionLoad) {
+        // A temporary chat is never listed: reopen it by id if one was open.
+        const temporary = typeof localStorage === 'undefined'
+          ? null
+          : temporaryChatToReopen(localStorage, sessions.map((session) => session.id));
+        if (temporary) {
+          requestLoadSession(temporary);
+        } else if (
+          app.activeChatId
+          && sessions.some((session) => session.id === app.activeChatId)
+        ) {
+          requestLoadSession(app.activeChatId);
+        }
       }
       _pendingInitialSessionLoad = false;
       break;
@@ -2159,6 +2167,13 @@ function handleMessage(msg: Record<string, unknown>): void {
     }
 
     case 'error': {
+      // The temporary chat remembered across a reload was swept by the server.
+      if (
+        typeof localStorage !== 'undefined'
+        && forgetIfMissingTemporaryChat(localStorage, (msg.message as string) ?? '')
+      ) {
+        break;
+      }
       // A queued message reached the server after the turn had ended. Not an
       // error the person needs to see: the message goes out as the next turn.
       if (

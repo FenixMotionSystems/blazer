@@ -7,6 +7,7 @@ import { isPlaceholderSessionTitle } from '$lib/sessionTitle';
 import { markSessionDeleted, isSessionDeleted } from '$lib/sessionTombstones';
 import { mergeInFlightAssistant } from '$lib/streamResume';
 import { forgetSessionModelFor } from '$lib/stores/sessionModel.svelte';
+import { rememberTemporaryChat } from '$lib/temporaryChatResume';
 
 export type Locale = 'es' | 'en';
 
@@ -513,6 +514,7 @@ export function reportFromMessages(): string | null {
 
 function persistActiveChatId(): void {
   if (typeof localStorage === 'undefined') return;
+  rememberTemporaryChat(localStorage, app.incognito ? app.activeChatId : null);
   if (app.incognito) {
     localStorage.removeItem(ACTIVE_CHAT_STORAGE_KEY);
   } else if (app.activeChatId) {
