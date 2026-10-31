@@ -3194,6 +3194,43 @@ pub(crate) mod native_loop_tests {
         assert_eq!(reloaded.history.len(), live.len(), "reload sees what the live agent saw");
     }
 
+    // 2026-10-31, Javiju: skills and memory saved mid-session were only ever
+    // a note added to every turn, forever. A compaction rewrites the prefix
+    // anyway, so it is the moment to freeze them again: the next turn starts
+    // with them in its system prompt and the note stops.
+    #[tokio::test]
+    async fn a_compaction_freezes_skills_and_memory_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let answer = |text: &str| vec![StreamEvent::Token { content: text.into() }, done()];
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            answer("a1"),
+            answer("a2"),
+            answer("<BRIEF>b</BRIEF><EVENTS>e</EVENTS><CURRENT_STATE>s</CURRENT_STATE>"),
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("refreeze".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .memory_prompt("Project memory:\nold fact".into())
+            .build(event_tx)
+            .expect("agent builds");
+        let state = crate::session::session_state_dir(dir.path(), "refreeze");
+        std::fs::write(state.join("skills_prompt.md"), "old listing").unwrap();
+        assert!(state.join("memory_prompt.md").exists());
+        for turn in ["one", "two"] {
+            agent.run_with_images(turn.into(), vec![]).await.unwrap();
+        }
+        assert!(agent
+            .force_compaction(CompactionReason::Manual, crate::session::CompactionTrigger::Manual)
+            .await
+            .unwrap());
+        assert!(!state.join("skills_prompt.md").exists());
+        assert!(!state.join("memory_prompt.md").exists());
+    }
+
     /// Compaction used to send its own system prompt and the history pasted
     /// into one text: nothing in common with the conversation's cached prefix,
     /// 492k tokens at 0% cache ($0.22) on 2026-10-07. It now asks on that same

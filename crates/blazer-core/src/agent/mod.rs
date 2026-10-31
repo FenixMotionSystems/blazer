@@ -3280,6 +3280,13 @@ impl Agent {
             &Self::history_message_tokens,
         );
         self.history = compacted_history(&summary, person_messages.as_deref(), &recent);
+        // The prefix is rewritten anyway: the next build freezes the skills
+        // and memory as they are now, instead of a note on every turn about
+        // what changed since the session began.
+        let state = crate::session::session_state_dir(self.session.base_dir(), self.session.session_id());
+        for frozen in ["skills_prompt.md", "memory_prompt.md"] {
+            let _ = std::fs::remove_file(state.join(frozen));
+        }
         self.current_tokens = self.estimated_context_tokens_now(None);
         // Invalidate the real baseline: it was measured against the
         // pre-compaction history, which no longer exists.
