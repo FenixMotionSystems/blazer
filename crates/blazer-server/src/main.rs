@@ -1754,6 +1754,30 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     run_snippets::shutdown(run_registry).await;
 }
 
+/// The person accepted or dropped a skill proposal from the web: done here,
+/// whether or not the session's agent is running. Returns the line to show.
+fn answer_skill_proposal(
+    sessions_dir: &std::path::Path,
+    session_id: &str,
+    id: &str,
+    accept: bool,
+    library: &std::path::Path,
+) -> String {
+    use blazer_core::skill_proposals::{ProposalStatus, SkillProposals};
+    let store = SkillProposals::in_state_dir(&blazer_core::session_state_dir(sessions_dir, session_id));
+    if accept {
+        match store.save(id, library) {
+            Ok((saved, _)) => format!("📎 Skill {} guardada.", saved.name),
+            Err(e) => format!("No se pudo guardar la skill: {e}"),
+        }
+    } else {
+        match store.set_status(id, ProposalStatus::Rejected) {
+            Ok(p) => format!("Propuesta {} descartada; sigue en la lista de esta sesión.", p.name),
+            Err(e) => format!("No se pudo descartar: {e}"),
+        }
+    }
+}
+
 /// A temporary chat outlives the connection that opened it: closing the tab,
 /// refreshing or a dropped socket used to cancel it mid-work and delete it
 /// (2026-10-31). It goes after this long without activity.
@@ -2507,6 +2531,27 @@ async fn handle_client_message(
                     ));
                 }
             }
+        }
+
+        ClientMessage::AnswerSkillProposal {
+            session_id,
+            id,
+            accept,
+            surface,
+        } => {
+            if !blazer_core::is_safe_session_id(&session_id) {
+                return Ok(());
+            }
+            let text = answer_skill_proposal(
+                &sessions_dir_for_surface(&state.config, surface),
+                &session_id,
+                &id,
+                accept,
+                &blazer_core::blazer_dir(),
+            );
+            let _ = tx.send(WsMessage::Text(
+                serde_json::to_string(&ServerMessage::SkillNotice { text, session_id })?.into(),
+            ));
         }
 
         ClientMessage::AnswerUserQuestion {
@@ -4172,6 +4217,16 @@ async fn handle_client_message(
                             text,
                             session_id: sid,
                         }),
+                        AgentMessage::SkillProposal {
+                            id,
+                            name,
+                            description,
+                        } => Some(ServerMessage::SkillProposal {
+                            session_id: sid,
+                            id,
+                            name,
+                            description,
+                        }),
                         AgentMessage::UserMessageDelivered { id } => {
                             Some(ServerMessage::UserMessageDelivered { session_id: sid, id })
                         }
@@ -4797,6 +4852,30 @@ mod project_root_tests {
         assert_eq!(
             super::resolve_turn_project(&state, dir.path(), Some("s1"), None),
             None
+        );
+    }
+
+    // Design 2026-10-31: accepting a proposal from the web saves it as
+    // written; dropping it leaves it listed in the session, never saved.
+    #[test]
+    fn a_skill_proposal_answered_from_the_web_is_saved_or_dropped() {
+        let sessions = tempfile::tempdir().unwrap();
+        let library = tempfile::tempdir().unwrap();
+        let store = blazer_core::skill_proposals::SkillProposals::in_state_dir(
+            &blazer_core::session_state_dir(sessions.path(), "s1"),
+        );
+        store.add("deploy-server", "ops", "Push the server.", "## Steps\n1. push").unwrap();
+        store.add("probe-gpu", "ops", "Probe the GPU.", "## Steps\n1. probe").unwrap();
+
+        let saved = super::answer_skill_proposal(sessions.path(), "s1", "P1", true, library.path());
+        assert!(saved.contains("deploy-server"), "{saved}");
+        assert!(library.path().join("skills/ops/deploy-server/SKILL.md").is_file());
+
+        super::answer_skill_proposal(sessions.path(), "s1", "P2", false, library.path());
+        assert!(!library.path().join("skills/ops/probe-gpu").exists());
+        assert_eq!(
+            store.find("P2").unwrap().status,
+            blazer_core::skill_proposals::ProposalStatus::Rejected
         );
     }
 

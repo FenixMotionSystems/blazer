@@ -17,6 +17,8 @@ export function createSessionController(): ChatController {
         answerAgentQuestion(app.activeChatId, text);
         return;
       }
+      // Going on without answering lets the skill proposal lapse.
+      if (app.activeChatId) delete app.skillProposals[app.activeChatId];
       sendChatMessage(text, attachments, opts);
     },
     stop() { stopGeneration(); },

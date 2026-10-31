@@ -667,6 +667,17 @@ export function steerCoderJob(sessionId: string, text: string): void {
 }
 
 /** Answer a question the agent asked (AskUserQuestion). */
+/** Save (`accept`) or drop the skill proposed in this session. */
+export function answerSkillProposal(sessionId: string, accept: boolean): void {
+  const proposal = app.skillProposals[sessionId];
+  if (!proposal) return;
+  delete app.skillProposals[sessionId];
+  sendSocketMessage(
+    { type: 'answer_skill_proposal', session_id: sessionId, id: proposal.id, accept, surface: 'web' },
+    { queue: true },
+  );
+}
+
 /** Answer the question the agent asked with ask_user, and take it off screen. */
 export function answerAgentQuestion(sessionId: string, answer: string): void {
   const question = app.pendingQuestions[sessionId];
@@ -1909,6 +1920,18 @@ function handleMessage(msg: Record<string, unknown>): void {
       break;
     }
 
+    case 'skill_proposal': {
+      const sid = msg.session_id as string | undefined;
+      if (sid && typeof msg.id === 'string' && typeof msg.name === 'string') {
+        app.skillProposals[sid] = {
+          id: msg.id,
+          name: msg.name,
+          description: (msg.description as string) ?? '',
+        };
+      }
+      break;
+    }
+
     case 'ask_user_question': {
       const asked = questionFromWire(msg);
       if (asked) app.pendingQuestions[asked.sessionId] = asked.question;
@@ -2044,15 +2067,21 @@ function handleMessage(msg: Record<string, unknown>): void {
     case 'skill_notice': {
       const sid = msgSessionId;
       if (!sid) break;
-      const buf = (app.chatMessages[sid] ??= []);
-      buf.push({
+      const notice = {
         id: crypto.randomUUID(),
         role: 'assistant',
         content: msg.text as string,
-        timestamp: new Date().toISOString(),
+        timestamp: now(),
         done: true,
         kind: 'skill_notice',
-      } as any);
+      } as any;
+      // The open chat shows it now; it used to go only to the background
+      // buffer, so a notice for the chat on screen never appeared.
+      if (sid === app.activeChatId) {
+        app.messages.push(notice);
+      } else {
+        app.chatMessages[sid] = [...(app.chatMessages[sid] ?? []), notice];
+      }
       break;
     }
 

@@ -264,6 +264,16 @@ pub enum ClientMessage {
     // Heartbeat
     Ping,
 
+    /// Accept or drop a skill the agent proposed (`skill_proposal`). Handled
+    /// by the server on its own: the agent need not be running.
+    AnswerSkillProposal {
+        session_id: String,
+        id: String,
+        accept: bool,
+        #[serde(default)]
+        surface: Option<crate::prompting::ClientSurface>,
+    },
+
     /// Respond to a question from the agent.
     AnswerUserQuestion {
         session_id: String,
@@ -314,6 +324,14 @@ pub enum ServerMessage {
     SkillNotice {
         text: String,
         session_id: String,
+    },
+    // The post-turn reflection proposes a skill; saved only if the person
+    // accepts — { "type": "skill_proposal", "session_id", "id", "name", "description" }.
+    SkillProposal {
+        session_id: String,
+        id: String,
+        name: String,
+        description: String,
     },
     // A message sent while the agent worked has just reached the model —
     // { "type": "user_message_delivered", "session_id": "..." }. Deliveries

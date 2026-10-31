@@ -8,6 +8,7 @@
   import ChatInput from './ChatInput.svelte';
   import QueuedMessages from './QueuedMessages.svelte';
   import AgentQuestion from './AgentQuestion.svelte';
+  import SkillProposal from './SkillProposal.svelte';
   import CodeRunModal from './CodeRunModal.svelte';
   import { codeRunner } from '$lib/codeRunner.svelte';
   import { extractRunnableBlocks, type RunnableLang } from '$lib/codeRunner';
@@ -165,7 +166,7 @@
     <div class="dock-halo" aria-hidden="true"><div class="dock-halo-in"></div></div>
     <div class="hero-greet" aria-hidden={centered ? undefined : 'true'}><slot name="hero" /></div>
   {/if}
-  {#if slashCommands}<AgentQuestion /><QueuedMessages />{/if}
+  {#if slashCommands}<SkillProposal /><AgentQuestion /><QueuedMessages />{/if}
   <ChatInput
     showAttachments={showAttachments}
     slashCommands={slashCommands}
