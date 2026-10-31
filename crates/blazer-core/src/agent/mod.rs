@@ -1720,6 +1720,42 @@ impl Agent {
         Ok(path)
     }
 
+    /// The current text of every skill loaded in `compacted` and not again in
+    /// `recent`, for the compacted history. Bounded: past the budget a skill is
+    /// named only, to be loaded again with skill_read.
+    async fn loaded_skills_block(
+        &self,
+        compacted: &[ChatMessage],
+        recent: &[ChatMessage],
+    ) -> Option<String> {
+        const BUDGET_CHARS: usize = 24_000;
+        let still_there = skills_loaded_in(recent);
+        let mut used = 0usize;
+        let mut parts = Vec::new();
+        for name in skills_loaded_in(compacted)
+            .into_iter()
+            .filter(|name| !still_there.contains(name))
+        {
+            let body = self
+                .tool_executor
+                .execute(ToolType::SkillRead, serde_json::json!({ "name": name }))
+                .await
+                .ok()
+                .filter(|result| result.success)
+                .and_then(|result| serde_json::from_str::<serde_json::Value>(&result.output).ok())
+                .and_then(|value| value.get("body")?.as_str().map(str::to_string));
+            match body {
+                Some(body) if used + body.len() <= BUDGET_CHARS => {
+                    used += body.len();
+                    parts.push(format!("### {name}\n{}", body.trim()));
+                }
+                // Gone since, or over budget: named, to reload if needed.
+                _ => parts.push(format!("### {name}\n(load it again with skill_read if you still need it)")),
+            }
+        }
+        (!parts.is_empty()).then(|| parts.join("\n\n"))
+    }
+
     /// `skill_proposals`: the skills Blazer proposed in this session.
     pub(crate) fn execute_skill_proposals(&self, args: &serde_json::Value) -> anyhow::Result<String> {
         use crate::skill_proposals::{ProposalStatus, SkillProposals};
@@ -3346,7 +3382,17 @@ impl Agent {
             crate::compaction::compaction_person_messages_budget(window),
             &Self::history_message_tokens,
         );
-        self.history = compacted_history(&summary, person_messages.as_deref(), &recent);
+        // Skills loaded in the part now summarized come back whole, read as
+        // they are now: summarized, the procedure they carry was lost
+        // (opencode never prunes its `skill` output). Skills loaded in the kept
+        // turns are still there and need nothing.
+        let loaded_skills = self.loaded_skills_block(&compacted, &recent).await;
+        self.history = compacted_history(
+            &summary,
+            person_messages.as_deref(),
+            loaded_skills.as_deref(),
+            &recent,
+        );
         // The prefix is rewritten anyway: the next build freezes the skills
         // and memory as they are now, instead of a note on every turn about
         // what changed since the session began.
@@ -8034,6 +8080,7 @@ mod compaction_should_continue_turn_tests {
 pub(crate) fn compacted_history(
     summary: &crate::compaction::CompactionSummary,
     person_messages: Option<&str>,
+    loaded_skills: Option<&str>,
     recent: &[ChatMessage],
 ) -> Vec<ChatMessage> {
     let mut text = summary.to_system_message();
@@ -8043,10 +8090,39 @@ pub(crate) fn compacted_history(
         );
         text.push_str(quotes);
     }
+    if let Some(skills) = loaded_skills {
+        text.push_str(
+            "\n\n## Skills you had loaded, as they are now (kept whole, not summarized; still in force)\n",
+        );
+        text.push_str(skills);
+    }
     let compacted_message = crate::compaction::session_summary_message(&text);
     let mut history = vec![ChatMessage::text("system", compacted_message)];
     history.extend(recent.iter().cloned());
     history
+}
+
+/// The skills `skill_read` loaded in `messages`, in first-load order, each once.
+pub(crate) fn skills_loaded_in(messages: &[ChatMessage]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for message in messages.iter().filter(|m| m.role == "assistant") {
+        let native = message
+            .tool_calls
+            .iter()
+            .flatten()
+            .filter(|call| call.name == ToolType::SkillRead.name())
+            .filter_map(|call| call.arguments.get("name")?.as_str().map(str::to_string));
+        let text = crate::tools::parser::parse_tool_calls(&message.content, &[ToolType::SkillRead])
+            .into_iter()
+            .filter(|call| call.name == ToolType::SkillRead.name())
+            .filter_map(|call| call.arguments.get("name")?.as_str().map(str::to_string));
+        for name in native.chain(text) {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names
 }
 
 /// A message the person typed: not a tool result, not a note Blazer injected.
@@ -9034,13 +9110,43 @@ mod compacted_history_tests {
     }
 
     #[test]
+    fn the_skills_loaded_before_a_compaction_are_found_in_both_tool_modes() {
+        // 2026-10-31, Javiju: a skill loaded earlier must survive a
+        // compaction whole, as opencode protects its `skill` tool output.
+        let mut native = ChatMessage::text("assistant", "La cargo.");
+        native.tool_calls = Some(vec![blazer_common::llm::NativeToolCall {
+            id: "c1".into(),
+            name: "skill_read".into(),
+            arguments: serde_json::json!({ "name": "deploy-server" }),
+        }]);
+        let text = ChatMessage::text(
+            "assistant",
+            "Y esta.<tool_call>{\"name\": \"skill_read\", \"arguments\": {\"name\": \"probe-gpu\"}}</tool_call>",
+        );
+        let again = native.clone();
+        let names = skills_loaded_in(&[native, ChatMessage::text("user", "hola"), text, again]);
+        assert_eq!(names, vec!["deploy-server".to_string(), "probe-gpu".to_string()]);
+    }
+
+    #[test]
+    fn loaded_skills_ride_whole_beside_the_summary() {
+        let h = compacted_history(
+            &make_summary(),
+            None,
+            Some("### deploy-server\n## Steps\n1. push"),
+            &[],
+        );
+        assert!(h[0].content.contains("## Steps\n1. push"), "{}", h[0].content);
+    }
+
+    #[test]
     fn compacted_history_is_summary_then_recent() {
         let summary = make_summary();
         let recent = vec![
             ChatMessage::text("user", "hello"),
             ChatMessage::text("assistant", "world"),
         ];
-        let h = compacted_history(&summary, None, &recent);
+        let h = compacted_history(&summary, None, None, &recent);
         assert_eq!(h.first().unwrap().role, "system");
         assert_eq!(h.len(), 1 + recent.len());
         assert_eq!(h[1].content, "hello");
@@ -9153,7 +9259,7 @@ mod compacted_history_tests {
 
     #[test]
     fn the_persons_messages_ride_inside_the_summary() {
-        let h = compacted_history(&make_summary(), Some("> hola"), &[]);
+        let h = compacted_history(&make_summary(), Some("> hola"), None, &[]);
         assert_eq!(h.len(), 1);
         assert!(h[0].content.contains("> hola"));
     }
@@ -9161,7 +9267,7 @@ mod compacted_history_tests {
     #[test]
     fn compacted_history_empty_recent() {
         let summary = make_summary();
-        let h = compacted_history(&summary, None, &[]);
+        let h = compacted_history(&summary, None, None, &[]);
         assert_eq!(h.len(), 1);
         assert_eq!(h[0].role, "system");
         assert!(h[0].content.contains("Session summary"));

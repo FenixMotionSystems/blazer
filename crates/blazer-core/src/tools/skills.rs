@@ -61,6 +61,33 @@ fn claude_skills_base() -> Option<PathBuf> {
     base.is_dir().then_some(base)
 }
 
+/// Folders that hold skills in the common `<base>/skills/<name>/SKILL.md`
+/// layout other agents use, highest precedence first: the project's
+/// `.agents` and `.claude`, then the user's `~/.agents` and `~/.claude`.
+/// Read-only: what Blazer writes still goes to `.blazer` (2026-10-31).
+/// The `.claude` ones follow the Claude Code switch.
+fn external_skill_bases(manifest: Option<&str>, claude_code_skills: bool) -> Vec<PathBuf> {
+    let mut bases = Vec::new();
+    if let Some(root) = crate::tools::memory::project_root_from_manifest(manifest) {
+        bases.push(root.join(".agents"));
+        if claude_code_skills {
+            bases.push(root.join(".claude"));
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+        bases.push(PathBuf::from(home).join(".agents"));
+    }
+    if claude_code_skills {
+        bases.extend(claude_skills_base());
+    }
+    let mut seen = std::collections::HashSet::new();
+    bases
+        .into_iter()
+        .filter(|base| base.join("skills").is_dir())
+        .filter(|base| seen.insert(base.canonicalize().unwrap_or_else(|_| base.clone())))
+        .collect()
+}
+
 /// Find an existing Claude skill dir by name (`<base>/skills/<name>/` —
 /// Claude has no category level). Same traversal guard as `find_skill_dir`:
 /// `name` can come straight from LLM tool-call args.
@@ -272,11 +299,9 @@ pub async fn skill_read_with_options(
 
     let dir = find_skill_dir(&base, name)
         .or_else(|| {
-            if opts.claude_code_skills {
-                claude_skills_base().and_then(|base| find_claude_skill_dir(&base, name))
-            } else {
-                None
-            }
+            external_skill_bases(manifest, opts.claude_code_skills)
+                .iter()
+                .find_map(|base| find_claude_skill_dir(base, name))
         })
         // Last on disk, so every installed copy shadows the shipped one.
         .or_else(|| bundled_skills_base().and_then(|base| find_skill_dir(&base, name)));
@@ -427,6 +452,12 @@ fn collect_skill_files(root: &Path, dir: &Path, found: &mut Vec<String>) {
 
 /// Description must stay a one-liner — don't let it balloon into an essay.
 const SKILL_DESC_MAX: usize = 200;
+/// Longest description the prompt listing shows: the Agent Skills limit.
+/// Raised from 200 on 2026-10-31 at Javiju's request: opencode lists them in
+/// full on purpose ("the agents seem to ingest the information about skills a
+/// bit better" verbose). Costs ~2.5k tokens per session with 43 long Claude
+/// skills, nearly all of it cached.
+const SKILL_LISTING_DESC_MAX: usize = 1024;
 /// A skill is a concise recipe, not a document. Cap the body to keep the store
 /// lean and reject weak-model output that dumps a whole transcript as a "skill".
 const SKILL_BODY_MAX: usize = 8000;
@@ -467,11 +498,11 @@ pub(crate) fn slugify(input: &str) -> String {
 /// mid-word reads as corruption rather than as an elision.
 fn truncate_skill_description(description: &str) -> String {
     let description = description.trim();
-    if description.chars().count() <= SKILL_DESC_MAX {
+    if description.chars().count() <= SKILL_LISTING_DESC_MAX {
         return description.to_string();
     }
     // One char of the budget pays for the ellipsis, so the result still fits.
-    let Some((cut, _)) = description.char_indices().nth(SKILL_DESC_MAX - 1) else {
+    let Some((cut, _)) = description.char_indices().nth(SKILL_LISTING_DESC_MAX - 1) else {
         return description.to_string();
     };
     let head = &description[..cut];
@@ -904,11 +935,10 @@ pub fn build_skills_prompt_with_options(
         }
     }
 
-    if opts.claude_code_skills {
-        if let Some(claude_base) = claude_skills_base() {
-            for skill in list_claude_skills_in(&claude_base) {
-                skills_map.insert(skill.name, skill.description);
-            }
+    // Lowest precedence first: later inserts win.
+    for base in external_skill_bases(manifest, opts.claude_code_skills).iter().rev() {
+        for skill in list_claude_skills_in(base) {
+            skills_map.insert(skill.name, skill.description);
         }
     }
 
@@ -934,7 +964,7 @@ pub fn build_skills_prompt_with_options(
 
     let mut lines = vec![
         "# Available skills".to_string(),
-        "Call skill_read to load one before using it.".to_string(),
+        "Skills hold specialized instructions and workflows for specific tasks. When a task matches a skill's description, load it with skill_read before starting, and follow it.".to_string(),
         "".to_string(),
     ];
     // Truncate HERE and not in `list_claude_skills_in` / `list_skills_in`: this
@@ -1271,6 +1301,38 @@ mod tests {
         let prompt = build_skills_prompt(Some(&manifest)).unwrap();
         assert!(prompt.starts_with("# Available skills"));
         assert!(prompt.contains("- x — X skill."));
+    }
+
+    #[test]
+    fn skills_in_the_standard_agent_folders_are_listed_and_read() {
+        // 2026-10-31, Javiju: «estandarizar y compatibilizar con lo que es
+        // estándar en agentes». opencode and Codex read `.agents/skills` and
+        // `.claude/skills` in the project; Blazer only read ~/.claude/skills.
+        let _home = blazer_home_guard();
+        let project = tempdir().unwrap();
+        for (folder, name) in [(".agents", "from-agents"), (".claude", "from-claude")] {
+            let dir = project.path().join(folder).join("skills").join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("SKILL.md"),
+                format!("---\nname: {name}\ndescription: A {name} skill.\n---\n\n## Steps\n1. go"),
+            )
+            .unwrap();
+        }
+        let manifest = serde_json::json!({
+            "memory": { "project_root": project.path() }
+        })
+        .to_string();
+
+        let prompt = build_skills_prompt(Some(&manifest)).unwrap();
+        assert!(prompt.contains("from-agents"), "{prompt}");
+        assert!(prompt.contains("from-claude"), "{prompt}");
+
+        let read = tokio::runtime::Runtime::new().unwrap().block_on(skill_read(
+            &serde_json::json!({ "name": "from-agents" }),
+            Some(&manifest),
+        ));
+        assert!(read.unwrap().contains("## Steps"));
     }
 
     #[test]
@@ -1638,9 +1700,9 @@ mod tests {
         let claude = tempdir().unwrap();
         let long = format!(
             "Draw diagrams. Supports {}and finally the SECRET TAIL.",
-            "flowchart sequence class state entity gantt pie journey mindmap ".repeat(12),
+            "flowchart sequence class state entity gantt pie journey mindmap ".repeat(20),
         );
-        assert!(long.chars().count() > 700, "the fixture must be oversized");
+        assert!(long.chars().count() > SKILL_LISTING_DESC_MAX, "the fixture must be oversized");
         write_claude_skill(claude.path(), "diagram-design", &long, "body");
         let prev = set_claude_config_dir(claude.path());
         let manifest = serde_json::json!({ "memory": {} }).to_string();
@@ -1653,7 +1715,7 @@ mod tests {
             .expect("the skill must still be listed");
         let desc = line.split_once(" — ").unwrap().1;
         assert!(
-            desc.chars().count() <= SKILL_DESC_MAX,
+            desc.chars().count() <= SKILL_LISTING_DESC_MAX,
             "{} chars still in every system prompt: {desc}",
             desc.chars().count()
         );
@@ -1670,13 +1732,13 @@ mod tests {
     /// process down. Same bug already fixed in the server's research summary.
     #[test]
     fn truncating_an_accented_description_is_not_a_panic() {
-        let accented = "Diseña diagramas de flujo, secuencia y estado. ".repeat(20);
+        let accented = "Diseña diagramas de flujo, secuencia y estado. ".repeat(60);
         assert!(
             accented.len() > accented.chars().count(),
             "must be multi-byte"
         );
         let cut = truncate_skill_description(&accented);
-        assert!(cut.chars().count() <= SKILL_DESC_MAX);
+        assert!(cut.chars().count() <= SKILL_LISTING_DESC_MAX);
         assert!(cut.ends_with('…'));
         // Round-trips as valid UTF-8 with no replacement character.
         assert!(!cut.contains('\u{fffd}'));
@@ -1686,16 +1748,16 @@ mod tests {
     fn a_description_within_the_cap_is_left_exactly_alone() {
         let short = "Extract PDF text.";
         assert_eq!(truncate_skill_description(short), short);
-        let exact = "x".repeat(SKILL_DESC_MAX);
+        let exact = "x".repeat(SKILL_LISTING_DESC_MAX);
         assert_eq!(truncate_skill_description(&exact), exact);
     }
 
     /// A hard cut mid-word reads as corruption; back up to the last space.
     #[test]
     fn truncation_prefers_a_word_boundary() {
-        let long = format!("{}supercalifragilistic", "palabra ".repeat(30));
+        let long = format!("{}supercalifragilistic", "palabra ".repeat(140));
         let cut = truncate_skill_description(&long);
-        assert!(cut.chars().count() <= SKILL_DESC_MAX);
+        assert!(cut.chars().count() <= SKILL_LISTING_DESC_MAX);
         assert!(
             cut.ends_with("palabra…"),
             "should end on a whole word: {cut}"
@@ -1706,9 +1768,9 @@ mod tests {
     /// character boundary, still under the cap.
     #[test]
     fn truncation_falls_back_to_a_hard_cut_without_a_word_boundary() {
-        let unbroken = "字".repeat(400);
+        let unbroken = "字".repeat(2 * SKILL_LISTING_DESC_MAX);
         let cut = truncate_skill_description(&unbroken);
-        assert_eq!(cut.chars().count(), SKILL_DESC_MAX);
+        assert_eq!(cut.chars().count(), SKILL_LISTING_DESC_MAX);
         assert!(cut.ends_with('…'));
     }
 

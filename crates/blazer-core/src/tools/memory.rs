@@ -84,6 +84,11 @@ fn has_remote_scopes(manifest: Option<&str>) -> bool {
     ws.is_some() || plat.is_some() || global.is_some()
 }
 
+/// The project root the host manifest names, if any.
+pub(crate) fn project_root_from_manifest(manifest: Option<&str>) -> Option<PathBuf> {
+    memory_dirs_from_manifest(manifest).3
+}
+
 fn memory_dirs_from_manifest(
     manifest: Option<&str>,
 ) -> (

@@ -278,6 +278,7 @@ RULES:
 - Omit only pleasantries and meta-commentary: every decision, correction, failed approach and open item stays, however long that makes it.
 - The person's standing preferences and rules (what to always or never do, how they want things done) go in BRIEF in their exact words, even when stated only once.
 - If there's a todo list, reference it instead of repeating its items.
+- Leave skills out: no skill proposals, skills saved or dropped, or the content of skills that were loaded. Blazer puts the loaded ones back beside this summary, whole.
 - Replace {jsonl_path} with the actual path provided.
 "#;
 

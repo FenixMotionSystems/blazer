@@ -72,8 +72,52 @@ pub fn build_memory_prompt_with_options(
     claude_memory: bool,
 ) -> String {
     let files = load_all_memory_files_with_options(anchor, extra_roots, claude_memory);
+    render_memory_prompt(files, remote_entries)
+}
+
+/// Longest an instruction file goes into the prompt; the rest is read on demand.
+pub const INSTRUCTION_FILE_MAX_CHARS: usize = 20_000;
+
+/// AGENTS.md, CLAUDE.md and the managed rules are instructions: they go into
+/// the prompt whole, as Codex, opencode and Claude Code do. Listed only, an
+/// agent followed them when it chose to open them (2026-10-31).
+fn is_instruction_file(file: &MemoryFileInfo) -> bool {
+    file.scope == MemoryScope::Managed
+        || matches!(
+            file.path.file_name().and_then(|name| name.to_str()),
+            Some("AGENTS.md" | "CLAUDE.md")
+        )
+}
+
+pub(crate) fn render_memory_prompt(
+    files: Vec<MemoryFileInfo>,
+    remote_entries: &[RemoteMemoryEntry],
+) -> String {
     if files.is_empty() && remote_entries.is_empty() {
         return String::new();
+    }
+    let (instructions, notes): (Vec<_>, Vec<_>) = files.into_iter().partition(is_instruction_file);
+
+    let mut sections = Vec::new();
+    for file in &instructions {
+        let body = file.content.trim();
+        let body = match body.char_indices().nth(INSTRUCTION_FILE_MAX_CHARS) {
+            Some((cut, _)) => format!(
+                "{}\n[… cut here; read the rest with memory_read {}]",
+                &body[..cut],
+                file.path.display()
+            ),
+            None => body.to_string(),
+        };
+        sections.push(format!(
+            "Instructions from {} ({}):\n{}",
+            file.path.display(),
+            memory_scope_label(file.scope),
+            body
+        ));
+    }
+    if notes.is_empty() && remote_entries.is_empty() {
+        return sections.join("\n\n");
     }
 
     let mut lines = vec![
@@ -81,7 +125,7 @@ pub fn build_memory_prompt_with_options(
     ];
 
     // Local files
-    for file in files {
+    for file in notes {
         lines.push(format!(
             "- [{}] {} — {}",
             memory_scope_label(file.scope),
@@ -99,7 +143,8 @@ pub fn build_memory_prompt_with_options(
         ));
     }
 
-    lines.join("\n")
+    sections.push(lines.join("\n"));
+    sections.join("\n\n")
 }
 
 pub fn load_all_memory_files(anchor: Option<&Path>) -> Vec<MemoryFileInfo> {
@@ -451,6 +496,46 @@ mod tests {
             .collect::<Vec<_>>();
 
         assert_eq!(combined, vec!["managed", "user", "project", "local"]);
+    }
+
+    // 2026-10-31, Javiju: AGENTS.md and CLAUDE.md were only listed, so an
+    // agent followed them only if it chose to open them. Codex, opencode and
+    // Claude Code put them in the prompt: they are instructions, not notes.
+    #[test]
+    fn instruction_files_go_in_whole_and_notes_stay_an_index() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        let notes = temp.path().join("notes");
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        std::fs::create_dir_all(&notes).unwrap();
+        std::fs::write(project.join("AGENTS.md"), "# Reglas\nNunca hagas push sin preguntar.").unwrap();
+        std::fs::write(notes.join("deploy.md"), "# Despliegue\nEl push a main despliega aura.").unwrap();
+        let files = load_all_memory_files_from(
+            Some(&project),
+            None,
+            &[MemoryRoot { path: notes.clone(), scope: MemoryScope::Workspace }],
+            true,
+        );
+
+        let prompt = render_memory_prompt(files, &[]);
+
+        assert!(prompt.contains("Nunca hagas push sin preguntar."), "{prompt}");
+        assert!(prompt.contains("Despliegue"), "notes are listed: {prompt}");
+        assert!(!prompt.contains("El push a main despliega aura."), "{prompt}");
+    }
+
+    #[test]
+    fn a_huge_instruction_file_is_cut_and_says_where_the_rest_is() {
+        let temp = tempfile::tempdir().unwrap();
+        let project = temp.path().join("project");
+        std::fs::create_dir_all(project.join(".git")).unwrap();
+        std::fs::write(project.join("CLAUDE.md"), "x".repeat(INSTRUCTION_FILE_MAX_CHARS * 2)).unwrap();
+        let files = load_all_memory_files_from(Some(&project), None, &[], true);
+
+        let prompt = render_memory_prompt(files, &[]);
+
+        assert!(prompt.len() < INSTRUCTION_FILE_MAX_CHARS + 2_000);
+        assert!(prompt.contains("memory_read"), "{prompt}");
     }
 
     #[test]
