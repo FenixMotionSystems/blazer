@@ -195,6 +195,9 @@ fn available_host_tools_json(
             ToolType::AskUser,
             ToolType::WebFetch,
             ToolType::WebSearch,
+            ToolType::YoutubeSearch,
+            ToolType::YoutubeInspect,
+            ToolType::YoutubeFrames,
             ToolType::ImageAnalysis,
             ToolType::MemoryIndex,
             ToolType::MemoryRead,
@@ -248,6 +251,9 @@ fn available_host_tools_json(
             ToolType::AskUser,
             ToolType::WebFetch,
             ToolType::WebSearch,
+            ToolType::YoutubeSearch,
+            ToolType::YoutubeInspect,
+            ToolType::YoutubeFrames,
             ToolType::ImageAnalysis,
             ToolType::OracleCall,
             ToolType::McpCall,
@@ -288,7 +294,11 @@ fn available_host_tools_json(
     tools
         .into_iter()
         .filter(|tool| match tool {
-            ToolType::WebFetch | ToolType::WebSearch => allow_outbound_api,
+            ToolType::WebFetch
+            | ToolType::WebSearch
+            | ToolType::YoutubeSearch
+            | ToolType::YoutubeInspect => allow_outbound_api,
+            ToolType::YoutubeFrames => allow_outbound_api && vision_supported,
             ToolType::ImageAnalysis => vision_supported,
             // Rendering PDF pages to images is only useful if the pages can then
             // be *seen*: gate it on the same vision signal as image_analysis.

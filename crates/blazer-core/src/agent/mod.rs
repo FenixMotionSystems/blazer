@@ -6713,7 +6713,16 @@ impl Agent {
     /// taken early is answered with the step that was missed. The refusal is
     /// visible to the user as a failed call, not just explained to the model.
     pub(super) fn research_step_out_of_order(&self, tool: ToolType) -> Option<String> {
-        if !self.is_research_turn() || !matches!(tool, ToolType::WebSearch | ToolType::WebFetch) {
+        if !self.is_research_turn()
+            || !matches!(
+                tool,
+                ToolType::WebSearch
+                    | ToolType::WebFetch
+                    | ToolType::YoutubeSearch
+                    | ToolType::YoutubeInspect
+                    | ToolType::YoutubeFrames
+            )
+        {
             return None;
         }
         if !self.research_plan_written {
@@ -6777,7 +6786,14 @@ impl Agent {
             self.research_searches_since_tick = 0;
             return None;
         }
-        if !matches!(tool, ToolType::WebSearch | ToolType::WebFetch) {
+        if !matches!(
+            tool,
+            ToolType::WebSearch
+                | ToolType::WebFetch
+                | ToolType::YoutubeSearch
+                | ToolType::YoutubeInspect
+                | ToolType::YoutubeFrames
+        ) {
             return None;
         }
         self.research_searches_since_tick += 1;

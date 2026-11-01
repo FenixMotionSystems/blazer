@@ -586,6 +586,9 @@ pub(crate) async fn available_server_tools(state: &AppState) -> Vec<ToolType> {
         ToolType::CanvasEdit,
         ToolType::WebFetch,
         ToolType::WebSearch,
+        ToolType::YoutubeSearch,
+        ToolType::YoutubeInspect,
+        ToolType::YoutubeFrames,
         ToolType::ImageAnalysis,
         ToolType::HostCapabilities,
         ToolType::ToolSearch,
@@ -602,7 +605,13 @@ pub(crate) async fn available_server_tools(state: &AppState) -> Vec<ToolType> {
         // it when a vision path exists (dedicated route or a native-vision chat
         // model). Otherwise the model is steered to `ocr`.
         ToolType::RenderPdfPages => vision_supported || agent_has_native_vision,
-        ToolType::WebFetch | ToolType::WebSearch => allow_outbound_api,
+        ToolType::WebFetch
+        | ToolType::WebSearch
+        | ToolType::YoutubeSearch
+        | ToolType::YoutubeInspect => allow_outbound_api,
+        ToolType::YoutubeFrames => {
+            allow_outbound_api && (vision_supported || agent_has_native_vision)
+        }
         ToolType::McpCall => has_mcp,
         _ => true,
     })

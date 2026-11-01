@@ -274,6 +274,42 @@ const TOOL_SEARCH_CATALOG: &[ToolSearchEntry] = &[
         keywords: &["web", "search", "internet", "research", "current"],
     },
     ToolSearchEntry {
+        tool: ToolType::YoutubeSearch,
+        keywords: &[
+            "youtube", "video", "search", "review", "talk", "tutorial", "channel", "yt",
+        ],
+    },
+    ToolSearchEntry {
+        tool: ToolType::YoutubeInspect,
+        keywords: &[
+            "youtube",
+            "video",
+            "inspect",
+            "transcript",
+            "subtitles",
+            "captions",
+            "chapters",
+            "description",
+            "timestamps",
+            "yt",
+        ],
+    },
+    ToolSearchEntry {
+        tool: ToolType::YoutubeFrames,
+        keywords: &[
+            "youtube",
+            "video",
+            "frames",
+            "screenshot",
+            "timestamp",
+            "chart",
+            "benchmark",
+            "visual",
+            "ffmpeg",
+            "yt",
+        ],
+    },
+    ToolSearchEntry {
         tool: ToolType::ImageAnalysis,
         keywords: &["image", "vision", "screenshot", "analyze"],
     },

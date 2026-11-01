@@ -1362,13 +1362,19 @@ pub(crate) async fn remote_tool_execute_handler(
     // Research web_fetch: per-URL numbered pages + evidence cards at fetch
     // time (spec §B3) — bypasses the generic executor path so citation
     // numbering stays fixed at first touch even for batched calls.
-    if tool_type == ToolType::WebFetch {
-        if let Some((_session_id, _run_id, run_dir)) = &research_ctx {
-            return research_web_fetch(&state, &request, run_dir).await;
+    if matches!(
+        tool_type,
+        ToolType::WebFetch | ToolType::YoutubeInspect | ToolType::YoutubeFrames
+    ) {
+        if tool_type == ToolType::WebFetch {
+            if let Some((_session_id, _run_id, run_dir)) = &research_ctx {
+                return research_web_fetch(&state, &request, run_dir).await;
+            }
         }
-        // Non-research server fetch: `[tools.web] fetch_mode` (live-editable)
-        // from config; pages land in the session's web_cache/ (Zone A
-        // write-location matrix). No session context → direct-mode default.
+        // Non-research server fetch / YouTube spill: `[tools.web] fetch_mode`
+        // (live-editable) from config; pages/transcripts land in the session's
+        // web_cache/ (Zone A write-location matrix). No session context →
+        // direct-mode default.
         let web = state.tools_web_config.read().await.clone();
         if let Some(mode) = blazer_core::tools::web::WebFetchMode::parse(&web.fetch_mode) {
             executor.set_web_fetch_mode(mode);
@@ -1399,7 +1405,14 @@ pub(crate) async fn remote_tool_execute_handler(
     // args before they move into the executor.
     // Both web tools are logged, not just search: a fetched page is evidence,
     // and the curator reads this file rather than the context.
-    let is_web_tool = matches!(tool_type, ToolType::WebSearch | ToolType::WebFetch);
+    let is_web_tool = matches!(
+        tool_type,
+        ToolType::WebSearch
+            | ToolType::WebFetch
+            | ToolType::YoutubeSearch
+            | ToolType::YoutubeInspect
+            | ToolType::YoutubeFrames
+    );
     let search_log_args = (is_web_tool && research_ctx.is_some())
         .then(|| {
             request
@@ -1416,15 +1429,12 @@ pub(crate) async fn remote_tool_execute_handler(
             request
                 .args
                 .get("goal")
+                .or(request.args.get("reason"))
                 .and_then(|g| g.as_str())
                 .map(str::to_string)
         })
         .flatten();
-    let log_tool_name = if tool_type == ToolType::WebFetch {
-        "web_fetch"
-    } else {
-        "web_search"
-    };
+    let log_tool_name = tool_type.name().to_string();
 
     match executor.execute(tool_type, request.args).await {
         Ok(result) => {
@@ -1434,7 +1444,7 @@ pub(crate) async fn remote_tool_execute_handler(
                 crate::research::append_log(
                     run_dir,
                     &crate::research::web_log_entry(
-                        log_tool_name,
+                        &log_tool_name,
                         Some(args),
                         search_log_goal.as_deref(),
                         &result.output,

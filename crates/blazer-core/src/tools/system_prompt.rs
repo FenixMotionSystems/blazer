@@ -18,7 +18,20 @@ fn is_computer_use_tool(tool: &ToolType) -> bool {
 
 /// Tools that hand back URLs, and therefore make link formatting relevant.
 fn is_web_tool(tool: &ToolType) -> bool {
-    matches!(tool, ToolType::WebSearch | ToolType::WebFetch)
+    matches!(
+        tool,
+        ToolType::WebSearch
+            | ToolType::WebFetch
+            | ToolType::YoutubeSearch
+            | ToolType::YoutubeInspect
+    )
+}
+
+fn is_youtube_tool(tool: &ToolType) -> bool {
+    matches!(
+        tool,
+        ToolType::YoutubeSearch | ToolType::YoutubeInspect | ToolType::YoutubeFrames
+    )
 }
 
 fn is_browser_tool(tool: &ToolType) -> bool {
@@ -49,6 +62,7 @@ const ACTING_FOR_THE_PERSON: &str = include_str!("prompts/acting-for-the-person.
 const COMPUTER_USE_SKILL: &str = include_str!("prompts/computer-use.md");
 const BROWSER_USE_SKILL: &str = include_str!("prompts/browser-use.md");
 const WEB_LINKS_SKILL: &str = include_str!("prompts/web-links.md");
+const YOUTUBE_SKILL: &str = include_str!("prompts/youtube.md");
 
 fn default_prompt_tools(surface: Option<&str>, workload: Option<PromptWorkload>) -> Vec<ToolType> {
     ToolType::all()
@@ -103,6 +117,9 @@ fn should_expose_in_prompt(
                     | ToolType::ToolSearch
                     | ToolType::WebFetch
                     | ToolType::WebSearch
+                    | ToolType::YoutubeSearch
+                    | ToolType::YoutubeInspect
+                    | ToolType::YoutubeFrames
                     | ToolType::ImageAnalysis
                     | ToolType::Canvas
                     | ToolType::CanvasEdit
@@ -149,6 +166,9 @@ fn should_expose_in_prompt(
                 | ToolType::ToolSearch
                 | ToolType::WebFetch
                 | ToolType::WebSearch
+                | ToolType::YoutubeSearch
+                | ToolType::YoutubeInspect
+                | ToolType::YoutubeFrames
                 | ToolType::ImageAnalysis
                 | ToolType::Canvas
                 | ToolType::CanvasEdit
@@ -201,6 +221,9 @@ fn should_expose_in_prompt(
             | ToolType::KillTask
             | ToolType::WebFetch
             | ToolType::WebSearch
+            | ToolType::YoutubeSearch
+            | ToolType::YoutubeInspect
+            | ToolType::YoutubeFrames
             | ToolType::ImageAnalysis
             | ToolType::AskUser
             | ToolType::HostCapabilities
@@ -675,6 +698,9 @@ fn specialized_tool_guides(tool_list: &[ToolType]) -> String {
     // this is about the text being readable, not about it being clickable.
     if tool_list.iter().any(is_web_tool) {
         guides.push(WEB_LINKS_SKILL.trim());
+    }
+    if tool_list.iter().any(is_youtube_tool) {
+        guides.push(YOUTUBE_SKILL.trim());
     }
     // The tiers as they are when the session starts. A change later arrives
     // as a note (Agent::note_generation_tier_changes), not as a new prompt.
@@ -1365,5 +1391,22 @@ mod tests {
         let mut tools = vec![ToolType::Bash, ToolType::ImageAnalysis, ToolType::Grep];
         filter_image_analysis_tool(&mut tools, false, true);
         assert!(!tools.contains(&ToolType::ImageAnalysis));
+    }
+
+    #[test]
+    fn youtube_tools_exposed_across_surfaces_and_inject_guide() {
+        let web_tools = default_prompt_tools(Some("web"), Some(PromptWorkload::Chat));
+        let tui_tools = default_prompt_tools(Some("tui"), Some(PromptWorkload::Coding));
+        for expected in [
+            ToolType::YoutubeSearch,
+            ToolType::YoutubeInspect,
+            ToolType::YoutubeFrames,
+        ] {
+            assert!(web_tools.contains(&expected), "missing {expected:?} in web");
+            assert!(tui_tools.contains(&expected), "missing {expected:?} in tui");
+        }
+        let guide = specialized_tool_guides(&[ToolType::YoutubeInspect]);
+        assert!(guide.contains("Using YouTube for technical reviews"));
+        assert!(guide.contains("Sharing links"));
     }
 }

@@ -102,6 +102,7 @@ pub mod task_registry;
 pub mod web;
 pub mod workspace;
 pub mod workspace_guide;
+pub mod youtube;
 
 pub use ask_user::*;
 pub use bash::*;
@@ -1249,6 +1250,76 @@ impl ToolExecutor {
                 } else {
                     Err(anyhow::anyhow!(
                         "WebSearch is disabled in this runtime because outbound API/network tools are not allowed"
+                    ))
+                }
+            }
+            ToolType::YoutubeSearch => {
+                let remote_url = self.server_tool_base_url.lock().unwrap().clone();
+                if remote_url.is_some() {
+                    self.execute_server_side_via_remote(&tool, &args).await
+                } else if self.outbound_api_allowed() {
+                    youtube::youtube_search(&args).await
+                } else {
+                    Err(anyhow::anyhow!(
+                        "YoutubeSearch is disabled in this runtime because outbound API/network tools are not allowed"
+                    ))
+                }
+            }
+            ToolType::YoutubeInspect => {
+                let remote_url = self.server_tool_base_url.lock().unwrap().clone();
+                if remote_url.is_some() {
+                    self.execute_server_side_via_remote(&tool, &args).await
+                } else if self.outbound_api_allowed() {
+                    let policy = HostPathPolicy::from_manifest(effective.as_deref());
+                    let spill_dir = self
+                        .web_fetch_dir
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .or_else(|| {
+                            policy
+                                .as_ref()
+                                .and_then(|p| p.scratch_dir.clone())
+                                .map(|d| d.join("youtube"))
+                        });
+                    youtube::youtube_inspect(&args, spill_dir.as_deref()).await
+                } else {
+                    Err(anyhow::anyhow!(
+                        "YoutubeInspect is disabled in this runtime because outbound API/network tools are not allowed"
+                    ))
+                }
+            }
+            ToolType::YoutubeFrames => {
+                let remote_url = self.server_tool_base_url.lock().unwrap().clone();
+                // Prefer local extraction when yt-dlp + ffmpeg are installed on this
+                // machine so the returned `path: ...` PNGs live on the same filesystem
+                // as `extract_tool_result_images`. Fall back to remote blazer-server
+                // when local binaries are absent.
+                if remote_url.is_some() && !youtube::has_local_yt_dlp_and_ffmpeg() {
+                    self.execute_server_side_via_remote(&tool, &args).await
+                } else if self.outbound_api_allowed() || remote_url.is_some() {
+                    let policy = HostPathPolicy::from_manifest(effective.as_deref());
+                    let workspace_root = policy.as_ref().and_then(|p| p.workspace_root.clone());
+                    let output_dir = policy
+                        .as_ref()
+                        .and_then(|p| p.scratch_dir.clone())
+                        .map(|d| d.join("youtube_frames"))
+                        .or_else(|| {
+                            self.web_fetch_dir
+                                .lock()
+                                .unwrap()
+                                .clone()
+                                .map(|d| d.join("youtube_frames"))
+                        });
+                    youtube::youtube_frames(
+                        &args,
+                        output_dir.as_deref(),
+                        workspace_root.as_deref(),
+                    )
+                    .await
+                } else {
+                    Err(anyhow::anyhow!(
+                        "YoutubeFrames is disabled in this runtime because outbound API/network tools are not allowed"
                     ))
                 }
             }

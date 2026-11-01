@@ -145,6 +145,18 @@ pub enum ToolType {
     /// Executed by the current runtime when outbound network access is allowed.
     WebSearch,
 
+    /// Search YouTube videos via yt-dlp (no OAuth/API key required).
+    /// Read-only, executed when outbound network access is allowed.
+    YoutubeSearch,
+
+    /// Inspect a YouTube video (metadata, chapters, description links, and timestamped transcript).
+    /// Read-only, executed when outbound network access is allowed.
+    YoutubeInspect,
+
+    /// Extract PNG still frames from a YouTube video at specific timestamps via HTTP range seek.
+    /// Read-only, executed when outbound network access is allowed.
+    YoutubeFrames,
+
     // --- Vision ---
     /// Analyze an image using a vision model (loaded on-demand).
     /// Sends image to vision model with a descriptive prompt.
@@ -441,6 +453,9 @@ impl ToolType {
             Self::ArtifactPublish => "artifact_publish",
             Self::WebFetch => "web_fetch",
             Self::WebSearch => "web_search",
+            Self::YoutubeSearch => "youtube_search",
+            Self::YoutubeInspect => "youtube_inspect",
+            Self::YoutubeFrames => "youtube_frames",
             Self::ImageAnalysis => "image_analysis",
             Self::SubAgent => "sub_agent",
             Self::SubAgentInject => "sub_agent_inject",
@@ -563,6 +578,11 @@ impl ToolType {
             }
             "web_fetch" | "fetch" | "WebFetch" => Some(Self::WebFetch),
             "web_search" | "WebSearch" => Some(Self::WebSearch),
+            "youtube_search" | "YoutubeSearch" | "yt_search" => Some(Self::YoutubeSearch),
+            "youtube_inspect" | "YoutubeInspect" | "yt_inspect" | "youtube_transcript" => {
+                Some(Self::YoutubeInspect)
+            }
+            "youtube_frames" | "YoutubeFrames" | "yt_frames" => Some(Self::YoutubeFrames),
             "image_analysis" | "vision" | "ImageAnalysis" => Some(Self::ImageAnalysis),
             "sub_agent" | "SubAgent" | "agent" => Some(Self::SubAgent),
             "sub_agent_inject" | "SubAgentInject" => Some(Self::SubAgentInject),
@@ -715,6 +735,9 @@ impl ToolType {
             }
             Self::WebFetch => "Fetch content from a URL. Uses Exa for clean extraction when available, falls back to direct HTTP. Returns page text.",
             Self::WebSearch => "Search the web using Exa. Returns titles, URLs, and relevant highlights.",
+            Self::YoutubeSearch => "Search YouTube videos via yt-dlp (no API key needed). Returns video titles, watch URLs, channel names, durations, view counts, and snippet descriptions. Supports batching up to 4 queries.",
+            Self::YoutubeInspect => "Inspect a YouTube video via yt-dlp without downloading media: extracts metadata, chapters ([start - end] title), URLs cited in the description (repos, datasheets, blogs), and the timestamped transcript ([mm:ss] text). Long transcripts automatically spill to a file with a chapter/preview summary.",
+            Self::YoutubeFrames => "Extract 1 to 6 PNG still frames from a YouTube video at exact timestamps (e.g. [\"04:12\", \"08:45\"]) via HTTP range seek (yt-dlp + ffmpeg) without downloading the full video. Use when the speaker references a chart, benchmark table, schematic, PCB, or code on screen.",
             Self::ImageAnalysis => {
                 "Analyze an image with a vision model and a descriptive prompt: an attachment the \
                  user uploaded (`file_id`) or an image you generated yourself in the workspace \
@@ -836,6 +859,9 @@ impl ToolType {
             Self::ArtifactPublish => "📤",
             Self::WebFetch => "🌐",
             Self::WebSearch => "🔎",
+            Self::YoutubeSearch => "▶️",
+            Self::YoutubeInspect => "📼",
+            Self::YoutubeFrames => "🎞",
             Self::ImageAnalysis => "👁",
             Self::SubAgent => "🤖",
             Self::SubAgentInject => "📨",
@@ -936,6 +962,9 @@ impl ToolType {
                 | Self::Search
                 | Self::WebFetch
                 | Self::WebSearch
+                | Self::YoutubeSearch
+                | Self::YoutubeInspect
+                | Self::YoutubeFrames
                 | Self::ImageAnalysis
                 | Self::AskUser
                 | Self::ProposePlan
@@ -1030,6 +1059,9 @@ impl ToolType {
             self,
             Self::WebFetch
                 | Self::WebSearch
+                | Self::YoutubeSearch
+                | Self::YoutubeInspect
+                | Self::YoutubeFrames
                 | Self::ImageAnalysis
                 | Self::GenerateImage
                 | Self::GenerateVideo
@@ -1061,7 +1093,14 @@ impl ToolType {
 
     /// Tools that are always executed server-side (even when client has `executes_tools = true`).
     pub fn is_server_side(&self) -> bool {
-        matches!(self, Self::WebSearch | Self::WebFetch)
+        matches!(
+            self,
+            Self::WebSearch
+                | Self::WebFetch
+                | Self::YoutubeSearch
+                | Self::YoutubeInspect
+                | Self::YoutubeFrames
+        )
     }
 
     /// All tool types in canonical order (for schema generation, UI, etc.)
@@ -1089,6 +1128,9 @@ impl ToolType {
             Self::ArtifactPublish,
             Self::WebFetch,
             Self::WebSearch,
+            Self::YoutubeSearch,
+            Self::YoutubeInspect,
+            Self::YoutubeFrames,
             Self::ImageAnalysis,
             Self::SubAgent,
             Self::SubAgentInject,
@@ -1548,6 +1590,103 @@ impl ToolType {
                     { "required": ["query"] },
                     { "required": ["queries"] }
                 ]
+            }),
+
+            Self::YoutubeSearch => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "YouTube search query (e.g. 'Framework 13 AMD Linux battery review')"
+                    },
+                    "queries": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "maxItems": 4,
+                        "description": "Batch up to 4 YouTube search queries in one call; results are deduplicated by video_id"
+                    },
+                    "max_results": {
+                        "type": "integer",
+                        "description": "Maximum results per query (default 5, max 10)",
+                        "default": 5,
+                        "minimum": 1,
+                        "maximum": 10
+                    },
+                    "sort": {
+                        "type": "string",
+                        "enum": ["relevance", "date"],
+                        "description": "Sort order: relevance (default) or date (newest first)",
+                        "default": "relevance"
+                    },
+                    "goal": {
+                        "type": "string",
+                        "description": "Optional research goal describing what technical information you are looking for"
+                    }
+                },
+                "anyOf": [
+                    { "required": ["query"] },
+                    { "required": ["queries"] }
+                ]
+            }),
+
+            Self::YoutubeInspect => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "url": {
+                        "type": "string",
+                        "description": "YouTube video URL or 11-char video_id (e.g. 'https://www.youtube.com/watch?v=dQw4w9WgXcQ' or 'dQw4w9WgXcQ')"
+                    },
+                    "lang": {
+                        "type": "string",
+                        "description": "Comma-separated preferred subtitle languages (default 'es,en')",
+                        "default": "es,en"
+                    },
+                    "include_transcript": {
+                        "type": "boolean",
+                        "description": "Whether to fetch and parse the timestamped transcript (default true)",
+                        "default": true
+                    },
+                    "start_time": {
+                        "type": "string",
+                        "description": "Optional start timestamp filter for the transcript (e.g. '04:30' or '01:02:15')"
+                    },
+                    "end_time": {
+                        "type": "string",
+                        "description": "Optional end timestamp filter for the transcript (e.g. '12:00' or '01:15:00')"
+                    },
+                    "max_chars": {
+                        "type": "integer",
+                        "description": "Maximum transcript characters to return inline before spilling the full transcript to a file (default 12000)",
+                        "default": 12000
+                    },
+                    "goal": {
+                        "type": "string",
+                        "description": "Optional research goal logged when inspecting the video"
+                    }
+                },
+                "required": ["url"]
+            }),
+
+            Self::YoutubeFrames => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "url": {
+                        "type": "string",
+                        "description": "YouTube video URL or 11-char video_id"
+                    },
+                    "timestamps": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "minItems": 1,
+                        "maxItems": 6,
+                        "description": "1 to 6 timestamps to capture as PNG frames (e.g. ['03:14', '07:42', '12:05'])"
+                    },
+                    "reason": {
+                        "type": "string",
+                        "description": "What visual element (chart, benchmark table, schematic, PCB, code) you expect to see at these timestamps"
+                    }
+                },
+                "required": ["url", "timestamps"]
             }),
 
             Self::ImageAnalysis => serde_json::json!({
@@ -3149,6 +3288,46 @@ impl ToolType {
                     { "queries": ["rust async runtime comparison", "tokio vs async-std benchmarks"], "goal": "which async runtime to pick" }
                 ]
             }),
+            Self::YoutubeSearch => serde_json::json!({
+                "summary": "Search YouTube videos via yt-dlp without OAuth or API keys.",
+                "whenToUse": [
+                    "Find technical reviews, hardware teardowns, conference talks, benchmarks, or tutorials on YouTube.",
+                    "Batch up to 4 search queries with 'queries' in one call to compare multiple channels or reviews."
+                ],
+                "avoidWhen": [
+                    "You already have the YouTube video URL or ID — call youtube_inspect directly."
+                ],
+                "examples": [
+                    { "query": "Framework 13 AMD Ryzen Linux battery review", "max_results": 5 },
+                    { "queries": ["ESP32-S3 power consumption deep sleep measurement", "nRF52840 vs ESP32-S3 current draw"], "sort": "relevance" }
+                ]
+            }),
+            Self::YoutubeInspect => serde_json::json!({
+                "summary": "Extract metadata, chapters, description links, and timestamped transcript ([mm:ss]) from a YouTube video.",
+                "whenToUse": [
+                    "Read a video's timestamped transcript, chapters, and description links (GitHub repos, datasheets, blog posts) without downloading media.",
+                    "Use start_time and end_time to inspect a specific chapter or segment of a long talk or review."
+                ],
+                "avoidWhen": [
+                    "You need to see a visual chart, PCB, schematic, or benchmark table shown on screen — call youtube_frames with the timestamps you found in the transcript."
+                ],
+                "examples": [
+                    { "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "lang": "es,en" },
+                    { "url": "dQw4w9WgXcQ", "start_time": "04:00", "end_time": "09:30" }
+                ]
+            }),
+            Self::YoutubeFrames => serde_json::json!({
+                "summary": "Extract 1 to 6 PNG still frames from a YouTube video at exact timestamps via HTTP range seek.",
+                "whenToUse": [
+                    "The transcript or chapter title mentions a chart, benchmark graph, thermal camera shot, PCB layout, schematic, or code on screen and you need to inspect it visually."
+                ],
+                "avoidWhen": [
+                    "You have not inspected the transcript/chapters first to know which exact timestamps (mm:ss) matter."
+                ],
+                "examples": [
+                    { "url": "https://www.youtube.com/watch?v=dQw4w9WgXcQ", "timestamps": ["03:12", "07:45"], "reason": "Inspect thermal camera and power consumption table" }
+                ]
+            }),
             Self::AskUser => serde_json::json!({
                 "summary": "Pause and ask the user a direct question only when you genuinely need clarification or a decision.",
                 "whenToUse": [
@@ -3396,6 +3575,9 @@ impl ToolType {
             Self::ArtifactPublish => "source_path: str, label?: str",
             Self::WebFetch => "url?: str, urls?: str[], format?: str, max_chars?: int, goal?: str",
             Self::WebSearch => "query?: str, queries?: str[], max_results?: int, goal?: str",
+            Self::YoutubeSearch => "query?: str, queries?: str[], max_results?: int, sort?: relevance|date, goal?: str",
+            Self::YoutubeInspect => "url: str, lang?: str, include_transcript?: bool, start_time?: str, end_time?: str, max_chars?: int",
+            Self::YoutubeFrames => "url: str, timestamps: [str] (1..6 'mm:ss'), reason?: str",
             Self::ImageAnalysis => "prompt: str, file_id?: str, path?: str (your own image, in the workspace)",
            Self::SubAgent => "type: str, task: str, mode: str, profile?: str, context?: str",
             Self::SubAgentInject => "session_id: str, message: str, method?: message|reminder|steer, wake?: auto|never|if_idle|always",
@@ -3507,6 +3689,9 @@ impl ToolType {
             Self::ArtifactPublish => "source_path: str, label?: str, move_source?: bool",
               Self::WebFetch => "url?: str, urls?: str[], max_chars?: int, goal?: str",
             Self::WebSearch => "query?: str, queries?: str[], max_results?: int, goal?: str",
+            Self::YoutubeSearch => "query?: str, queries?: str[], max_results?: int, sort?: relevance|date, goal?: str",
+            Self::YoutubeInspect => "url: str, lang?: str, include_transcript?: bool, start_time?: str, end_time?: str, max_chars?: int",
+            Self::YoutubeFrames => "url: str, timestamps: [str] (1..6 'mm:ss'), reason?: str",
             Self::ImageAnalysis => "prompt: str, file_id?: str, path?: str, image_path?: str",
           Self::SubAgent => "type: plan|investigate|explore|review|execute, task: str, mode: blocking|async, profile?: str, context?: str",
             Self::SubAgentInject => "session_id: str, message: str, method?: message|reminder|steer (steer interrupts the in-flight generation), wake?: auto|never|if_idle|always",
@@ -3882,6 +4067,29 @@ mod tests {
         assert_eq!(ToolType::MouseClick.name(), "mouse_click");
         assert_eq!(ToolType::KeyPress.name(), "key_press");
         assert_eq!(ToolType::TypeText.name(), "type_text");
+    }
+
+    #[test]
+    fn youtube_tools_roundtrip_and_flags() {
+        for (tool, expected_name) in [
+            (ToolType::YoutubeSearch, "youtube_search"),
+            (ToolType::YoutubeInspect, "youtube_inspect"),
+            (ToolType::YoutubeFrames, "youtube_frames"),
+        ] {
+            assert_eq!(tool.name(), expected_name);
+            assert_eq!(ToolType::from_name(expected_name), Some(tool.clone()));
+            assert!(ToolType::all().contains(&tool));
+            assert!(tool.is_read_only());
+            assert!(tool.is_network());
+            assert!(tool.is_server_side());
+            assert!(!tool.is_destructive());
+            let schema = tool.parameters_schema();
+            assert_eq!(schema["type"], "object");
+        }
+        assert_eq!(
+            ToolType::from_name("youtube_transcript"),
+            Some(ToolType::YoutubeInspect)
+        );
     }
 
     #[test]
@@ -4576,10 +4784,12 @@ impl SecurityRules {
                     Some(PermissionResult::RequiresApproval)
                 }
             }
-            ToolType::WebSearch => {
-                // WebSearch has no URL — the query goes to the configured search
-                // engine (a trusted service). Auto-approve in both modes.
-                // The results may link to any domain but the request itself is safe.
+            ToolType::WebSearch
+            | ToolType::YoutubeSearch
+            | ToolType::YoutubeInspect
+            | ToolType::YoutubeFrames => {
+                // WebSearch and YouTube tools only query trusted services/extractors
+                // (read-only metadata, subtitles, and still frames). Auto-approve in both modes.
                 Some(PermissionResult::AutoExecute)
             }
             _ => None, // Not a network tool
@@ -4746,6 +4956,9 @@ impl AppToolConfig {
                 ToolType::ArtifactPublish,
                 ToolType::WebFetch,
                 ToolType::WebSearch,
+                ToolType::YoutubeSearch,
+                ToolType::YoutubeInspect,
+                ToolType::YoutubeFrames,
                 ToolType::HostCapabilities,
                 ToolType::ToolSearch,
                 ToolType::SubAgent,
@@ -4835,6 +5048,9 @@ impl AppToolConfig {
                 ToolType::ArtifactPublish,
                 ToolType::WebFetch,
                 ToolType::WebSearch,
+                ToolType::YoutubeSearch,
+                ToolType::YoutubeInspect,
+                ToolType::YoutubeFrames,
                 ToolType::HostCapabilities,
                 ToolType::ToolSearch,
                 ToolType::SubAgent,
@@ -4896,6 +5112,9 @@ impl AppToolConfig {
                 ToolType::Glob,
                 ToolType::WebFetch,
                 ToolType::WebSearch,
+                ToolType::YoutubeSearch,
+                ToolType::YoutubeInspect,
+                ToolType::YoutubeFrames,
                 ToolType::WorkspaceExec,
                 ToolType::ArtifactList,
                 ToolType::ArtifactRead,
@@ -4979,6 +5198,9 @@ impl AppToolConfig {
                 ToolType::ArtifactPublish,
                 ToolType::WebFetch,
                 ToolType::WebSearch,
+                ToolType::YoutubeSearch,
+                ToolType::YoutubeInspect,
+                ToolType::YoutubeFrames,
                 ToolType::HostCapabilities,
                 ToolType::ToolSearch,
                 ToolType::SubAgent,
