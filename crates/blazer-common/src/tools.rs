@@ -1790,20 +1790,28 @@ impl ToolType {
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["mounts", "list", "search", "stat", "read", "stage"],
-                        "description": "Operation: 'mounts' (list configured storage mounts), 'list' (directory listing), 'search' (find files by name/pattern), 'stat' (metadata), 'read' (read UTF-8 text file), 'stage' (copy binary/PDF/image into session scratch dir for OCR or vision)."
+                        "enum": ["remotes", "mounts", "list", "search", "stat", "read", "stage"],
+                        "description": "Operation: 'remotes'/'mounts' (list configured storage remotes), 'list' (directory listing), 'search' (find files by name/glob or content), 'stat' (metadata), 'read' (read UTF-8 text file), 'stage' (copy binary/PDF/image into session scratch dir for OCR or vision)."
+                    },
+                    "remote": {
+                        "type": "string",
+                        "description": "Remote identifier from `storage_read(action='remotes')` (defaults to the default remote when omitted)."
                     },
                     "mount": {
                         "type": "string",
-                        "description": "Mount identifier from `storage_read(action='mounts')` (defaults to the first configured mount when omitted)."
+                        "description": "Alias for `remote`."
                     },
                     "path": {
                         "type": "string",
-                        "description": "Relative path inside the mount (e.g. 'datasheets/esp32-p4.pdf')."
+                        "description": "Relative path inside the remote (e.g. 'datasheets/esp32-p4.pdf')."
                     },
                     "query": {
                         "type": "string",
                         "description": "Substring or glob pattern when `action='search'`."
+                    },
+                    "content_query": {
+                        "type": "string",
+                        "description": "Optional text substring to grep inside matching text files when `action='search'`."
                     },
                     "offset": {
                         "type": "integer",
@@ -1811,7 +1819,11 @@ impl ToolType {
                     },
                     "limit": {
                         "type": "integer",
-                        "description": "Maximum lines (`read`) or entries (`list`/`search`) to return."
+                        "description": "Maximum lines (`read`) to return."
+                    },
+                    "max_results": {
+                        "type": "integer",
+                        "description": "Maximum search results to return when `action='search'` (default 30)."
                     }
                 },
                 "required": ["action"]
@@ -1822,28 +1834,48 @@ impl ToolType {
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["write", "upload", "mkdir", "move", "copy", "delete"],
-                        "description": "Mutating operation on a writable storage mount."
+                        "enum": ["save", "write", "upload", "mkdir", "move", "copy", "delete"],
+                        "description": "Mutating operation on a writable storage remote (requires user approval)."
+                    },
+                    "remote": {
+                        "type": "string",
+                        "description": "Target remote identifier."
                     },
                     "mount": {
                         "type": "string",
-                        "description": "Target mount identifier."
+                        "description": "Alias for `remote`."
                     },
                     "path": {
                         "type": "string",
-                        "description": "Target relative path inside the mount."
+                        "description": "Target relative path inside the remote."
+                    },
+                    "dest_path": {
+                        "type": "string",
+                        "description": "Destination relative path inside the remote for `move` or `copy`."
                     },
                     "to_path": {
                         "type": "string",
-                        "description": "Destination relative path inside the mount for `move` or `copy`."
+                        "description": "Alias for `dest_path`."
+                    },
+                    "source_path": {
+                        "type": "string",
+                        "description": "Local workspace file path to upload when `action='save'`/`'upload'`."
                     },
                     "local_path": {
                         "type": "string",
-                        "description": "Local workspace file path to upload when `action='upload'`."
+                        "description": "Alias for `source_path`."
                     },
                     "content": {
                         "type": "string",
-                        "description": "UTF-8 text content when `action='write'`."
+                        "description": "UTF-8 text content when `action='save'`/`'write'`."
+                    },
+                    "overwrite": {
+                        "type": "boolean",
+                        "description": "Whether to overwrite an existing file at the destination (default false)."
+                    },
+                    "recursive": {
+                        "type": "boolean",
+                        "description": "Whether to recursively delete a non-empty directory when `action='delete'` (default false)."
                     }
                 },
                 "required": ["action", "path"]
@@ -2059,8 +2091,8 @@ impl ToolType {
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["accounts", "list", "search", "read", "thread"],
-                        "description": "Read-only mail operation: 'accounts', 'list', 'search', 'read' (single message by id), or 'thread'."
+                        "enum": ["accounts", "list", "search", "priority", "read", "thread", "digests", "attachments"],
+                        "description": "Read-only mail operation: 'accounts', 'list', 'search', 'priority' (mail-hub priority inbox), 'read' (single message by id), 'thread', 'digests', or 'attachments'."
                     },
                     "account": {
                         "type": "string",
@@ -2068,7 +2100,7 @@ impl ToolType {
                     },
                     "folder": {
                         "type": "string",
-                        "description": "Folder name filter (e.g. 'INBOX', 'SENT', 'DRAFTS')."
+                        "description": "Folder name or triage filter (e.g. 'INBOX', 'PRIORITY', 'notify', 'digest', 'SENT', 'DRAFTS')."
                     },
                     "query": {
                         "type": "string",
@@ -2095,7 +2127,7 @@ impl ToolType {
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["draft", "send", "reply", "archive", "mark_read", "mark_unread"],
+                        "enum": ["draft", "send", "reply", "archive", "mark_read", "mark_unread", "pin", "unpin", "poll", "digest"],
                         "description": "Mutating mail operation (requires user approval)."
                     },
                     "account": {
@@ -2122,7 +2154,7 @@ impl ToolType {
                     },
                     "id": {
                         "type": "string",
-                        "description": "Target message ID for `reply`, `archive`, `mark_read`, or `mark_unread`."
+                        "description": "Target message ID for `reply`, `archive`, `mark_read`, `mark_unread`, `pin`, or `unpin`."
                     }
                 },
                 "required": ["action"]

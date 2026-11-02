@@ -484,11 +484,15 @@ pub async fn figma_export_with(
             .with_context(|| format!("Failed to download rendered Figma image for `{nid}`"))?
             .bytes()
             .await?;
+        let safe_key: String = file_key
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
         let safe_nid: String = nid
             .chars()
             .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
             .collect();
-        let filename = format!("figma_{file_key}_{safe_nid}.{format}");
+        let filename = format!("figma_{safe_key}_{safe_nid}.{format}");
         let file_path = dest_dir.join(&filename);
         std::fs::write(&file_path, &bytes)
             .with_context(|| format!("Failed to save Figma export to {}", file_path.display()))?;
@@ -558,5 +562,88 @@ mod tests {
         assert!(summary.contains("#1A3366"));
         assert!(summary.contains("Conectores Nativos"));
         assert!(summary.contains("font=\"Inter\" 600 18px"));
+    }
+
+    #[tokio::test]
+    async fn figma_inspect_and_export_roundtrip_over_http() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+
+                if first_line.starts_with("GET /v1/files/AbCdEf12345/nodes") {
+                    let body = r#"{"name":"Blazer UI","nodes":{"42:108":{"document":{"id":"42:108","name":"Connectors Tab","type":"FRAME","absoluteBoundingBox":{"width":640.0,"height":480.0}}}}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else if first_line.starts_with("GET /v1/images/AbCdEf12345") {
+                    let body = format!(
+                        r#"{{"images":{{"42:108":"http://{addr}/rendered/42_108.png"}}}}"#
+                    );
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                } else if first_line.starts_with("GET /rendered/42_108.png") {
+                    let png_bytes: &[u8] = b"\x89PNG\r\n\x1a\nfake_png_payload";
+                    let header = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        png_bytes.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(png_bytes).await;
+                }
+            }
+        });
+
+        let base_url = format!("http://{addr}/v1");
+
+        // 1. figma_inspect on URL with ?node-id=42-108
+        let inspect_res = figma_inspect_with(
+            &json!({
+                "url": "https://www.figma.com/design/AbCdEf12345/Blazer-UI?node-id=42-108"
+            }),
+            &base_url,
+            "figd_test",
+        )
+        .await
+        .unwrap();
+        assert!(inspect_res.output.contains("Connectors Tab"));
+        assert!(inspect_res.output.contains("640×480px"));
+
+        // 2. figma_export downloads the PNG into output_dir and emits `path: ...`
+        let out_dir = tempfile::tempdir().unwrap();
+        let export_res = figma_export_with(
+            &json!({
+                "url": "https://www.figma.com/design/AbCdEf12345/Blazer-UI?node-id=42-108",
+                "format": "png"
+            }),
+            Some(out_dir.path()),
+            &base_url,
+            "figd_test",
+        )
+        .await
+        .unwrap();
+        assert!(export_res.output.contains("path: "));
+        assert!(out_dir
+            .path()
+            .join("figma_AbCdEf12345_42_108.png")
+            .exists());
+
+        server.abort();
     }
 }

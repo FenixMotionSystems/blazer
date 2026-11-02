@@ -702,8 +702,24 @@ pub fn contacts_write_at(args: &Value, store_path: &Path) -> Result<ToolResult> 
             } else if let Some(path_str) = args
                 .get("path")
                 .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
             {
+                let security = blazer_common::tools::SecurityRules::default();
+                if security.is_path_blocked(path_str) || path_str.contains(".blazer/auth.json") {
+                    return Err(anyhow!("Blocked sensitive file path `{path_str}`"));
+                }
+                let ext_ok = Path::new(path_str)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| {
+                        e.eq_ignore_ascii_case("vcf") || e.eq_ignore_ascii_case("vcard")
+                    });
+                if !ext_ok {
+                    return Err(anyhow!(
+                        "contacts_write(action='import_vcf') only accepts `.vcf` or `.vcard` files"
+                    ));
+                }
                 std::fs::read_to_string(path_str)
                     .with_context(|| format!("Failed to read vCard file {path_str}"))?
             } else {

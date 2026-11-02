@@ -445,11 +445,17 @@ pub async fn github_read_with(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| anyhow!("github_read(action='file') requires `path`"))?;
+            if path.split('/').any(|seg| seg == "..") || path.contains('\0') {
+                return Err(anyhow!(
+                    "Invalid repository file path `{path}`: parent traversal (`..`) is not allowed"
+                ));
+            }
             let git_ref = args.get("git_ref").and_then(|v| v.as_str()).map(str::trim);
             let url = match git_ref.filter(|s| !s.is_empty()) {
                 Some(r) => format!(
-                    "{base_url}/repos/{owner}/{repo}/contents/{}?ref={r}",
-                    path.trim_start_matches('/')
+                    "{base_url}/repos/{owner}/{repo}/contents/{}?ref={}",
+                    path.trim_start_matches('/'),
+                    urlencoding::encode(r)
                 ),
                 None => format!(
                     "{base_url}/repos/{owner}/{repo}/contents/{}",
@@ -708,5 +714,124 @@ mod tests {
             parse_repo_slug("git@github.com:FenixMotionSystems/blazer.git"),
             Some(("FenixMotionSystems".into(), "blazer".into()))
         );
+    }
+
+    #[tokio::test]
+    async fn github_read_and_write_roundtrip_over_http() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+
+                let (status, body) = if first_line.starts_with("GET /repos/FenixMotionSystems/blazer ") {
+                    (
+                        "200 OK",
+                        r#"{"full_name":"FenixMotionSystems/blazer","description":"Blazer AI coding agent","default_branch":"main","stargazers_count":42,"forks_count":3,"open_issues_count":2,"language":"Rust","html_url":"https://github.com/FenixMotionSystems/blazer"}"#,
+                    )
+                } else if first_line.starts_with("GET /repos/FenixMotionSystems/blazer/contents/README.md") {
+                    (
+                        "200 OK",
+                        r#"{"type":"file","name":"README.md","size":16,"content":"IyBCbGF6ZXIgQWdlbnQK"}"#,
+                    )
+                } else if first_line.starts_with("POST /repos/FenixMotionSystems/blazer/issues ") {
+                    (
+                        "201 Created",
+                        r#"{"number":77,"html_url":"https://github.com/FenixMotionSystems/blazer/issues/77"}"#,
+                    )
+                } else {
+                    ("404 Not Found", r#"{"message":"Not Found"}"#)
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let base_url = format!("http://{addr}");
+
+        // 1. repo info
+        let repo_res = github_read_with(
+            &json!({"action": "repo", "repo": "FenixMotionSystems/blazer"}),
+            None,
+            &base_url,
+            Some("ghp_test"),
+        )
+        .await
+        .unwrap();
+        assert!(repo_res.output.contains("FenixMotionSystems/blazer"));
+        assert!(repo_res.output.contains("Blazer AI coding agent"));
+
+        // 2. file content (base64 decoded)
+        let file_res = github_read_with(
+            &json!({"action": "file", "repo": "FenixMotionSystems/blazer", "path": "README.md"}),
+            None,
+            &base_url,
+            Some("ghp_test"),
+        )
+        .await
+        .unwrap();
+        assert!(file_res.output.contains("# Blazer Agent"));
+
+        // 3. traversal in file path is rejected before hitting HTTP
+        let bad_path = github_read_with(
+            &json!({"action": "file", "repo": "FenixMotionSystems/blazer", "path": "../secret"}),
+            None,
+            &base_url,
+            Some("ghp_test"),
+        )
+        .await;
+        assert!(bad_path.is_err());
+
+        // 4. create_issue
+        let issue_res = github_write_with(
+            &json!({
+                "action": "create_issue",
+                "repo": "FenixMotionSystems/blazer",
+                "title": "Test native connector",
+                "body": "Body"
+            }),
+            None,
+            &base_url,
+            Some("ghp_test"),
+        )
+        .await
+        .unwrap();
+        assert!(issue_res.output.contains("#77"));
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    #[ignore]
+    async fn live_github_read_on_javiju_blazer_repo() {
+        let cwd = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let repo_res = github_read(&json!({"action": "repo"}), Some(cwd))
+            .await
+            .expect("live github_read(action='repo') failed");
+        println!("LIVE REPO:\n{}", repo_res.output);
+        assert!(repo_res.output.contains("FenixMotionSystems/blazer"));
+
+        let file_res = github_read(
+            &json!({"action": "file", "path": "Cargo.toml", "max_chars": 400}),
+            Some(cwd),
+        )
+        .await
+        .expect("live github_read(action='file') failed");
+        println!("LIVE FILE:\n{}", file_res.output);
+        assert!(file_res.output.contains("[workspace]"));
     }
 }

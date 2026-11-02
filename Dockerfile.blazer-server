@@ -87,6 +87,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     bubblewrap \
     # Media & YouTube connector tools (youtube_search, youtube_inspect, youtube_frames)
     ffmpeg \
+    # Cloud & remote storage driver for the Storage / NAS connector (storage_read, storage_write)
+    rclone \
     # Dev tools available inside workspace_exec sandboxes
     python3 \
     python3-pip \

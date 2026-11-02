@@ -394,11 +394,14 @@ pub async fn storage_read_with_config(
         .unwrap_or("list")
         .to_ascii_lowercase();
 
-    if action == "remotes" || action == "status" {
+    if matches!(action.as_str(), "remotes" | "mounts" | "status") {
         return Ok(format_remotes_status(config));
     }
 
-    let requested_remote = args.get("remote").and_then(|v| v.as_str());
+    let requested_remote = args
+        .get("remote")
+        .or_else(|| args.get("mount"))
+        .and_then(|v| v.as_str());
     let (remote_name, remote_cfg) = resolve_remote(config, requested_remote)?;
     let raw_path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
 
@@ -407,6 +410,7 @@ pub async fn storage_read_with_config(
             let entries = list_entries(remote_cfg, raw_path).await?;
             Ok(format_list_output(remote_name, raw_path, &entries))
         }
+        "stat" | "info" => stat_remote_entry(remote_name, remote_cfg, raw_path).await,
         "search" | "find" => {
             let query = args
                 .get("query")
@@ -481,7 +485,7 @@ pub async fn storage_read_with_config(
             .await
         }
         other => bail!(
-            "Unsupported storage_read action '{other}'. Expected one of: 'remotes', 'list', 'search', 'read', 'stage'."
+            "Unsupported storage_read action '{other}'. Expected one of: 'remotes', 'mounts', 'list', 'stat', 'search', 'read', 'stage'."
         ),
     }
 }
@@ -512,7 +516,10 @@ pub async fn storage_write_with_config(
         })?
         .to_ascii_lowercase();
 
-    let requested_remote = args.get("remote").and_then(|v| v.as_str());
+    let requested_remote = args
+        .get("remote")
+        .or_else(|| args.get("mount"))
+        .and_then(|v| v.as_str());
     let (remote_name, remote_cfg) = resolve_remote(config, requested_remote)?;
 
     if remote_cfg.read_only {
@@ -537,6 +544,7 @@ pub async fn storage_write_with_config(
         "save" | "upload" | "write" => {
             let source_path = args
                 .get("source_path")
+                .or_else(|| args.get("local_path"))
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
@@ -551,7 +559,7 @@ pub async fn storage_write_with_config(
                 text.as_bytes().to_vec()
             } else {
                 bail!(
-                    "storage_write(action=\"save\") requires either 'source_path' (local file) or 'content' (inline text)"
+                    "storage_write(action=\"save\") requires either 'source_path'/'local_path' (local file) or 'content' (inline text)"
                 );
             };
 
@@ -561,22 +569,24 @@ pub async fn storage_write_with_config(
         "move" | "rename" | "mv" => {
             let dest_path = args
                 .get("dest_path")
+                .or_else(|| args.get("to_path"))
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
-                    anyhow::anyhow!("storage_write(action=\"move\") requires 'dest_path'")
+                    anyhow::anyhow!("storage_write(action=\"move\") requires 'dest_path' or 'to_path'")
                 })?;
             move_on_remote(remote_name, remote_cfg, raw_path, dest_path, overwrite).await
         }
         "copy" | "cp" => {
             let dest_path = args
                 .get("dest_path")
+                .or_else(|| args.get("to_path"))
                 .and_then(|v| v.as_str())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(|| {
-                    anyhow::anyhow!("storage_write(action=\"copy\") requires 'dest_path'")
+                    anyhow::anyhow!("storage_write(action=\"copy\") requires 'dest_path' or 'to_path'")
                 })?;
             copy_on_remote(remote_name, remote_cfg, raw_path, dest_path, overwrite).await
         }
@@ -588,20 +598,112 @@ pub async fn storage_write_with_config(
             delete_on_remote(remote_name, remote_cfg, raw_path, recursive).await
         }
         other => bail!(
-            "Unsupported storage_write action '{other}'. Expected one of: 'save', 'mkdir', 'move', 'copy', 'delete'."
+            "Unsupported storage_write action '{other}'. Expected one of: 'save', 'write', 'upload', 'mkdir', 'move', 'copy', 'delete'."
         ),
     }
 }
 
 fn resolve_workspace_source_path(raw: &str, workspace_root: Option<&Path>) -> Result<PathBuf> {
-    let p = expand_tilde(Path::new(raw.trim()));
-    if p.is_absolute() {
-        return Ok(p);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        bail!("Invalid source_path '{raw}'");
     }
+
+    let security = blazer_common::tools::SecurityRules::default();
+    if security.is_path_blocked(trimmed) || trimmed.contains(".blazer/auth.json") {
+        bail!("Blocked sensitive source_path '{raw}'");
+    }
+
+    let expanded = expand_tilde(Path::new(trimmed));
+    let candidate = if expanded.is_absolute() {
+        expanded
+    } else if let Some(root) = workspace_root {
+        root.join(expanded)
+    } else {
+        std::env::current_dir()?.join(expanded)
+    };
+
+    let candidate_str = candidate.to_string_lossy();
+    if security.is_path_blocked(&candidate_str) || candidate_str.contains(".blazer/auth.json") {
+        bail!("Blocked sensitive source_path '{}'", candidate.display());
+    }
+
+    let canonical_src = std::fs::canonicalize(&candidate)
+        .with_context(|| format!("source_path '{}' does not exist", candidate.display()))?;
+    let canonical_str = canonical_src.to_string_lossy();
+    if security.is_path_blocked(&canonical_str) || canonical_str.contains(".blazer/auth.json") {
+        bail!("Blocked sensitive source_path '{}'", canonical_src.display());
+    }
+
     if let Some(root) = workspace_root {
-        return Ok(root.join(p));
+        let canonical_root = std::fs::canonicalize(root)
+            .with_context(|| format!("Invalid workspace_root '{}'", root.display()))?;
+        if !canonical_src.starts_with(&canonical_root) {
+            bail!(
+                "Security error: source_path '{}' escapes workspace root '{}'",
+                canonical_src.display(),
+                canonical_root.display()
+            );
+        }
     }
-    Ok(std::env::current_dir()?.join(p))
+
+    Ok(canonical_src)
+}
+
+async fn stat_remote_entry(
+    remote_name: &str,
+    remote: &StorageRemoteConfig,
+    raw_path: &str,
+) -> Result<String> {
+    let clean_rel = normalize_remote_rel_path(raw_path)?;
+    match &remote.driver {
+        StorageDriverConfig::Local { path } => {
+            let (target, _) = resolve_safe_local_path(path, raw_path)?;
+            let meta = tokio::fs::metadata(&target)
+                .await
+                .with_context(|| format!("Path '/{clean_rel}' does not exist on '{remote_name}'"))?;
+            let kind = if meta.is_dir() { "directory" } else { "file" };
+            let size = if meta.is_dir() {
+                "-".to_string()
+            } else {
+                format!("{} ({} B)", format_bytes(meta.len()), meta.len())
+            };
+            let modified = meta
+                .modified()
+                .ok()
+                .map(|t| DateTime::<Local>::from(t).format("%Y-%m-%d %H:%M:%S").to_string())
+                .unwrap_or_else(|| "unknown".to_string());
+            Ok(format!(
+                "### Stat `{remote_name}:/{clean_rel}`\n- **Type**: {kind}\n- **Size**: {size}\n- **Modified**: {modified}"
+            ))
+        }
+        _ => {
+            let parent = clean_rel
+                .rsplit_once('/')
+                .map(|(p, _)| p)
+                .unwrap_or("");
+            let entries = list_entries(remote, parent).await?;
+            if clean_rel.is_empty() {
+                return Ok(format!(
+                    "### Stat `{remote_name}:/`\n- **Type**: directory\n- **Entries**: {}",
+                    entries.len()
+                ));
+            }
+            if let Some(entry) = entries.iter().find(|e| e.rel_path == clean_rel) {
+                let kind = if entry.is_dir { "directory" } else { "file" };
+                let size = entry
+                    .size_bytes
+                    .map(|b| format!("{} ({b} B)", format_bytes(b)))
+                    .unwrap_or_else(|| "-".to_string());
+                let modified = entry.modified.as_deref().unwrap_or("unknown");
+                Ok(format!(
+                    "### Stat `{remote_name}:/{clean_rel}`\n- **Type**: {kind}\n- **Size**: {size}\n- **Modified**: {modified}"
+                ))
+            } else {
+                bail!("Path '/{clean_rel}' not found on remote '{remote_name}'")
+            }
+        }
+    }
 }
 
 // =============================================================================
@@ -2010,5 +2112,211 @@ mod tests {
         assert_eq!(entries[0].size_bytes, Some(4_194_304));
         assert_eq!(entries[1].name, "schematics");
         assert!(entries[1].is_dir);
+    }
+
+    #[tokio::test]
+    async fn blocks_sensitive_or_outside_workspace_source_path() {
+        let nas_dir = tempfile::tempdir().unwrap();
+        let workspace_dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let cfg = test_config_with_local_root(nas_dir.path(), false);
+
+        let outside_file = outside_dir.path().join("outside.txt");
+        std::fs::write(&outside_file, "secret outside workspace").unwrap();
+
+        let env_file = workspace_dir.path().join(".env");
+        std::fs::write(&env_file, "API_KEY=secret").unwrap();
+
+        let safe_file = workspace_dir.path().join("report.md");
+        std::fs::write(&safe_file, "# Safe Report\n").unwrap();
+
+        // 1. Sensitive .env file inside workspace is blocked
+        let err_env = storage_write_with_config(
+            &cfg,
+            &serde_json::json!({
+                "action": "upload",
+                "mount": "nas",
+                "path": "/report.env",
+                "local_path": ".env"
+            }),
+            Some(workspace_dir.path()),
+        )
+        .await;
+        assert!(err_env.is_err());
+
+        // 2. File outside workspace_root is blocked
+        let err_outside = storage_write_with_config(
+            &cfg,
+            &serde_json::json!({
+                "action": "upload",
+                "mount": "nas",
+                "path": "/outside.txt",
+                "local_path": outside_file.to_string_lossy()
+            }),
+            Some(workspace_dir.path()),
+        )
+        .await;
+        assert!(err_outside.is_err());
+
+        // 3. Safe file inside workspace_root succeeds
+        let ok_res = storage_write_with_config(
+            &cfg,
+            &serde_json::json!({
+                "action": "upload",
+                "mount": "nas",
+                "path": "/report.md",
+                "local_path": "report.md"
+            }),
+            Some(workspace_dir.path()),
+        )
+        .await
+        .unwrap();
+        assert!(ok_res.contains("Saved 14 (14 B) to `nas:/report.md`"));
+    }
+
+    #[tokio::test]
+    async fn webdav_driver_full_roundtrip_over_http() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..5 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+
+                let resp = if first_line.starts_with("PROPFIND ") {
+                    let body = r#"<?xml version="1.0" encoding="utf-8"?>
+<d:multistatus xmlns:d="DAV:">
+  <d:response>
+    <d:href>/dav/docs/</d:href>
+    <d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat>
+  </d:response>
+  <d:response>
+    <d:href>/dav/docs/pinout.txt</d:href>
+    <d:propstat><d:prop>
+      <d:resourcetype/>
+      <d:getcontentlength>25</d:getcontentlength>
+      <d:getlastmodified>Sun, 02 Nov 2026 01:00:00 GMT</d:getlastmodified>
+    </d:prop></d:propstat>
+  </d:response>
+</d:multistatus>"#;
+                    format!(
+                        "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else if first_line.starts_with("GET /dav/docs/pinout.txt") {
+                    let body = "GPIO0 -> BOOT\nGPIO1 -> TX";
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else if first_line.starts_with("HEAD /dav/docs/new.txt") {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                } else if first_line.starts_with("PUT /dav/docs/new.txt") {
+                    "HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                } else if first_line.starts_with("DELETE /dav/docs/new.txt") {
+                    "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                } else {
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                };
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let mut remotes = BTreeMap::new();
+        remotes.insert(
+            "nextcloud".to_string(),
+            StorageRemoteConfig {
+                label: Some("Test WebDAV".to_string()),
+                read_only: false,
+                driver: StorageDriverConfig::Webdav {
+                    url: format!("http://{addr}/dav"),
+                    username: Some("javi".to_string()),
+                    password: Some("testpass".to_string()),
+                    password_env: None,
+                    password_file: None,
+                    bearer_token_env: None,
+                },
+            },
+        );
+        let cfg = StorageConnectorConfig {
+            default_remote: Some("nextcloud".to_string()),
+            remotes,
+        };
+
+        // 1. list via WebDAV PROPFIND
+        let list_out = storage_read_with_config(
+            &cfg,
+            &serde_json::json!({
+                "action": "list",
+                "mount": "nextcloud",
+                "path": "/docs"
+            }),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(list_out.contains("pinout.txt"));
+
+        // 2. read via WebDAV GET
+        let read_out = storage_read_with_config(
+            &cfg,
+            &serde_json::json!({
+                "action": "read",
+                "mount": "nextcloud",
+                "path": "/docs/pinout.txt"
+            }),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(read_out.contains("GPIO0 -> BOOT"));
+
+        // 3. write via WebDAV HEAD + PUT
+        let save_out = storage_write_with_config(
+            &cfg,
+            &serde_json::json!({
+                "action": "write",
+                "mount": "nextcloud",
+                "path": "/docs/new.txt",
+                "content": "hello webdav"
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(save_out.contains("nextcloud:/docs/new.txt"));
+
+        // 4. delete via WebDAV DELETE
+        let del_out = storage_write_with_config(
+            &cfg,
+            &serde_json::json!({
+                "action": "delete",
+                "mount": "nextcloud",
+                "path": "/docs/new.txt"
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(del_out.contains("Deleted"));
+
+        server.abort();
     }
 }
