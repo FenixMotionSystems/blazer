@@ -671,6 +671,27 @@ impl BackendManager {
         Ok(RuntimeProvider { config, client })
     }
 
+    /// A configured role provider that still exists, or `None`.
+    ///
+    /// A route can outlive its provider: removing `kimi-for-coding` left
+    /// `oracle_provider_id` pointing at it, and every lookup that resolved the
+    /// oracle failed, so `/api/backend` returned an error and the whole web app
+    /// lost its providers and models (2026-11-02). A dangling role now behaves
+    /// as unset: it falls back like any unconfigured role, and says so in the log.
+    fn live_role(
+        providers: &BTreeMap<String, RuntimeProvider>,
+        role: &str,
+        configured: Option<String>,
+    ) -> Option<String> {
+        let id = configured?;
+        if providers.contains_key(&id) {
+            Some(id)
+        } else {
+            tracing::warn!(role, provider = %id, "route points at a provider that no longer exists; using the default");
+            None
+        }
+    }
+
     fn provider_handle_from_map(
         providers: &BTreeMap<String, RuntimeProvider>,
         provider_id: &str,
@@ -767,6 +788,17 @@ impl BackendManager {
         let vision_model = self.vision_model.read().await.clone();
         let oracle_model = self.oracle_model.read().await.clone();
         let providers = self.providers.read().await;
+        // A dangling role also drops its model override: the model belonged to
+        // the provider that is gone.
+        let configured_fim_provider_id =
+            Self::live_role(&providers, "fim", configured_fim_provider_id);
+        let fim_model = fim_model.filter(|_| configured_fim_provider_id.is_some());
+        let configured_vision_provider_id =
+            Self::live_role(&providers, "vision", configured_vision_provider_id);
+        let vision_model = vision_model.filter(|_| configured_vision_provider_id.is_some());
+        let configured_oracle_provider_id =
+            Self::live_role(&providers, "oracle", configured_oracle_provider_id);
+        let oracle_model = oracle_model.filter(|_| configured_oracle_provider_id.is_some());
 
         let agent = Self::provider_handle_from_map(&providers, &active_id)?;
         let resolved_fim_id = configured_fim_provider_id
@@ -1088,8 +1120,24 @@ impl BackendManager {
             })
             .collect();
 
-        let ocr_handle = self.ocr_provider_handle().await?;
-        let title_handle = self.title_provider_handle().await?;
+        // A broken OCR or title route (a provider that no longer exists) must
+        // not take the whole state view down with it: show the active provider
+        // for that row and keep the error for the diagnostics panel, which
+        // resolves these on its own and reports them as failing.
+        let ocr_handle = match self.ocr_provider_handle().await {
+            Ok(handle) => handle,
+            Err(error) => {
+                tracing::warn!(%error, "ocr route unresolved; showing the active provider");
+                routes.agent.clone()
+            }
+        };
+        let title_handle = match self.title_provider_handle().await {
+            Ok(handle) => handle,
+            Err(error) => {
+                tracing::warn!(%error, "title route unresolved; showing the active provider");
+                routes.agent.clone()
+            }
+        };
         // Embeddings has no chat fallback: absent when unconfigured.
         let configured_embeddings_provider_id = self.embeddings_provider_id.read().await.clone();
         let embeddings_handle = self.embeddings_provider_handle().await.ok();
@@ -1498,6 +1546,13 @@ impl BackendManager {
         }
 
         // Persist the updated routes to the writable store so they survive restarts.
+        self.persist_routes().await;
+
+        self.snapshot().await
+    }
+
+    /// Write the current routes to the writable store so they survive restarts.
+    async fn persist_routes(&self) {
         if let Some(ref routes_path) = self.routes_path {
             let file = blazer_common::routes_store::RoutesStoreFile {
                 active_provider_id: Some(self.active_provider_id.read().await.clone()),
@@ -1518,8 +1573,6 @@ impl BackendManager {
             };
             let _ = blazer_common::routes_store::save_at(routes_path, &file);
         }
-
-        self.snapshot().await
     }
 
     pub fn allow_outbound_api(&self) -> bool {
@@ -1872,17 +1925,26 @@ impl BackendManager {
             if *active == id {
                 *active = fallback.clone();
             }
-            for role in [
-                &self.fim_provider_id,
-                &self.vision_provider_id,
-                &self.oracle_provider_id,
+            // Every role that pointed at it, with its model: the model was that
+            // provider's. Embeddings has no fallback, so it simply goes unset.
+            for (role, model) in [
+                (&self.fim_provider_id, &self.fim_model),
+                (&self.vision_provider_id, &self.vision_model),
+                (&self.oracle_provider_id, &self.oracle_model),
+                (&self.ocr_provider_id, &self.ocr_model),
+                (&self.title_provider_id, &self.title_model),
+                (&self.web_filter_provider_id, &self.web_filter_model),
+                (&self.embeddings_provider_id, &self.embeddings_model),
             ] {
                 let mut r = role.write().await;
                 if r.as_deref() == Some(id.as_str()) {
                     *r = None; // role falls back to active
+                    *model.write().await = None;
                 }
             }
         }
+        // Saved, so the next restart does not load the dangling route again.
+        self.persist_routes().await;
 
         self.snapshot().await
     }
@@ -3162,6 +3224,71 @@ pub(crate) mod tests {
             .await
             .is_err());
         assert!(manager.provider_handle_for_model("  ").await.is_err());
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    /// 2026-11-02: removing `kimi-for-coding` left `oracle_provider_id`
+    /// pointing at it, and `/api/backend` failed for the whole web app. A route
+    /// to a provider that no longer exists now falls back like an unset one,
+    /// and removing a provider clears the routes (and models) that used it,
+    /// on disk too, so a restart does not bring the dangling route back.
+    #[tokio::test]
+    async fn a_route_to_a_missing_provider_falls_back_and_removal_cleans_routes() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers.json");
+        let auth_path = unique_temp_path("auth.json");
+        let routes_path = unique_temp_path("routes.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        // A routes file that already points at a provider that is gone.
+        std::fs::write(
+            &routes_path,
+            r#"{"active_provider_id":"alpha","oracle_provider_id":"ghost","oracle_model":"k3","vision_provider_id":"ghost","title_provider_id":"ghost"}"#,
+        )
+        .unwrap();
+        let mut config = Config::default();
+        config.backend.active_provider = Some("alpha".into());
+        config
+            .providers
+            .insert("alpha".into(), local_provider("Alpha", "alpha-model"));
+        config
+            .providers
+            .insert("beta".into(), local_provider("Beta", "beta-model"));
+        let manager = BackendManager::new(&config).unwrap();
+        assert!(
+            manager.snapshot().await.is_ok(),
+            "a dangling route must not break the state"
+        );
+        let handles = manager.route_handles().await.unwrap();
+        assert_eq!(handles.oracle.id, "alpha");
+        assert_eq!(
+            handles.oracle.config.model_name.as_deref(),
+            Some("alpha-model")
+        );
+        // The dedicated resolvers keep their error, which the diagnostics
+        // panel reports as «failing»; the state view already tolerates it.
+        assert!(manager.title_provider_handle().await.is_err());
+
+        // Point the oracle at beta, then remove beta: the route goes with it.
+        std::fs::write(
+            &routes_path,
+            r#"{"active_provider_id":"alpha","oracle_provider_id":"beta","oracle_model":"beta-model"}"#,
+        )
+        .unwrap();
+        let manager = BackendManager::new(&config).unwrap();
+        assert_eq!(manager.route_handles().await.unwrap().oracle.id, "beta");
+        manager.remove_provider("beta").await.unwrap();
+        let on_disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&routes_path).unwrap()).unwrap();
+        assert!(on_disk["oracle_provider_id"].is_null(), "{on_disk}");
+        assert!(on_disk["oracle_model"].is_null(), "{on_disk}");
+        let restarted = BackendManager::new(&config).unwrap();
+        assert!(restarted.snapshot().await.is_ok());
 
         let _ = std::fs::remove_file(providers_path);
         let _ = std::fs::remove_file(auth_path);
