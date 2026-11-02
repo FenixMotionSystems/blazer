@@ -192,6 +192,11 @@ fn persist_jobs_snapshot_blocking(
     }
 }
 
+/// The job's error, naming the provider it ran on.
+fn agent_error_text(provider_label: &str, message: &str) -> String {
+    format!("Agent error (provider: {provider_label}): {message}")
+}
+
 pub async fn launch_coder_job(
     state: Arc<AppState>,
     session_id: String,
@@ -394,11 +399,19 @@ async fn run_coder_job_pipeline(
         warn!("failed to persist coder job {} running state: {e}", job_id);
     }
 
-    let provider = if let Some(cfg) = provider_override {
-        create_provider(cfg)
+    // Which provider and model run the job, named in its error: a bare
+    // "HTTP 401 Missing API key" (2026-11-02) left no way to tell which one.
+    let (provider, provider_label) = if let Some(cfg) = provider_override {
+        let label = format!(
+            "{} · {}",
+            cfg.base_url,
+            cfg.model_name.as_deref().unwrap_or("default model")
+        );
+        (create_provider(cfg), label)
     } else {
         let backend_routes = state.backend.route_handles().await?;
-        Arc::clone(&backend_routes.agent.client)
+        let label = format!("server default «{}»", backend_routes.agent.id);
+        (Arc::clone(&backend_routes.agent.client), label)
     };
     // Still need backend_routes for vision — fetch separately if override was used
     let backend_routes = state.backend.route_handles().await?;
@@ -597,7 +610,7 @@ async fn run_coder_job_pipeline(
                 break;
             }
             blazer_core::AgentMessage::Error { message } => {
-                anyhow::bail!("Agent error: {}", message);
+                anyhow::bail!("{}", agent_error_text(&provider_label, &message));
             }
             // Design point 7 (2026-09-28): the coder used to drop these into
             // `_ => {}` entirely — a job that hit the compaction ladder just
@@ -983,5 +996,18 @@ mod tests {
         let result = manager.delete_job("job-run").await;
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("Cancel"));
+    }
+}
+
+#[cfg(test)]
+mod agent_error_text_tests {
+    #[test]
+    fn a_job_error_names_the_provider_it_ran_on() {
+        let text = super::agent_error_text(
+            "server default «opencode-go»",
+            "HTTP 401 (authentication failed): Missing API key.",
+        );
+        assert!(text.contains("opencode-go"), "{text}");
+        assert!(text.contains("Missing API key"), "{text}");
     }
 }
