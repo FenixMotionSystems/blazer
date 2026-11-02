@@ -1475,6 +1475,17 @@ mod tests {
     // 2026-08-22: a web search that stopped mid-question because the model
     // wrote its call slightly wrong and the parser answered with silence.
 
+    /// MiMo in the web chat, 2026-11-02: named by `function`, with a stray
+    /// `</function>` before the real close. It showed up as text and never ran.
+    #[test]
+    fn parse_mimo_call_with_a_stray_function_close() {
+        let text = "Voy a comprobarlo.<tool_call>{\"function\": \"web_fetch\", \"arguments\": {\"max_chars\": 8000, \"prompt\": \"What is the license?\", \"url\": \"https://github.com/giantorth/AZOM\"}}</function></tool_call>Sigo.";
+        let calls = parse_tool_calls(text, ToolType::all());
+        assert_eq!(calls.len(), 1, "{calls:?}");
+        assert_eq!(calls[0].name, "web_fetch");
+        assert_eq!(calls[0].arguments["url"], "https://github.com/giantorth/AZOM");
+    }
+
     #[test]
     fn parse_call_missing_its_opening_brace() {
         let text = "<tool_call>\"name\": \"web_search\", \"arguments\": {\"query\": \"JST XHP50 datasheet\"}}</tool_call>";

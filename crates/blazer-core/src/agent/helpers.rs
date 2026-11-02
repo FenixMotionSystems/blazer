@@ -288,17 +288,28 @@ pub(super) fn filter_native_calls(
     calls: &[blazer_common::llm::NativeToolCall],
     prompt_tools: &[crate::tools::ToolType],
 ) -> Vec<blazer_common::llm::NativeToolCall> {
+    let offered = |name: &str| prompt_tools.iter().any(|tool| tool.name() == name);
     calls
         .iter()
-        .filter(|call| {
+        .filter_map(|call| {
             let name = call.name.trim();
-            let allowed = prompt_tools.iter().any(|tool| tool.name() == name);
-            if !allowed {
-                tracing::warn!("native tool call '{name}' not in prompt allowlist — dropped");
+            if offered(name) {
+                return Some(call.clone());
             }
-            allowed
+            // The provider parsed the model's own tool tokens and left the
+            // closing markup glued to the name ("web_search</parameter>\n
+            // </invoke", aura 2026-11-02). A tool name never holds `<` or
+            // whitespace, so the part before them is the name the model wrote.
+            let head = name.split(|c: char| c == '<' || c.is_whitespace()).next().unwrap_or("");
+            if !head.is_empty() && offered(head) {
+                tracing::warn!("native tool call '{name}' had markup glued on; ran as '{head}'");
+                let mut repaired = call.clone();
+                repaired.name = head.to_string();
+                return Some(repaired);
+            }
+            tracing::warn!("native tool call '{name}' not in prompt allowlist — dropped");
+            None
         })
-        .cloned()
         .collect()
 }
 
@@ -648,6 +659,22 @@ mod tests {
         assert_eq!(allowed.len(), 1);
         assert_eq!(allowed[0].id, "c1");
         assert_eq!(allowed[0].name, "read_file");
+    }
+
+    #[test]
+    fn a_native_call_name_with_markup_glued_on_is_repaired() {
+        // aura, 2026-11-02 (MiMo on PrimaLabs, web): the provider parsed the
+        // model's tokens into a call named "web_search</parameter>\n</invoke"
+        // and it was dropped, so the search never ran.
+        let calls = vec![blazer_common::llm::NativeToolCall {
+            id: "c1".into(),
+            name: "web_search</parameter>\n</invoke".into(),
+            arguments: serde_json::json!({"query": "AZOM license"}),
+        }];
+        let allowed = filter_native_calls(&calls, &[crate::tools::ToolType::WebSearch]);
+        assert_eq!(allowed.len(), 1);
+        assert_eq!(allowed[0].name, "web_search");
+        assert_eq!(allowed[0].id, "c1");
     }
 
     // =====================================================================

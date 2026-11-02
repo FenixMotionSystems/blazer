@@ -1119,8 +1119,13 @@ impl Agent {
                 // on "Verifico…"). A call that parses to an offered tool is the
                 // model's own request, read exactly: it runs as a native call
                 // with an id of ours, through the same pipeline.
-                let calls_written_as_text =
-                    native && native_calls.is_empty() && !self.callable_tools.is_empty() && {
+                // Also when native calls came but none survived the filter
+                // (a garbage name next to a call written as text, aura
+                // 2026-11-02): the text call is still the model's request.
+                let calls_written_as_text = native
+                    && effective_native_calls.is_empty()
+                    && !self.callable_tools.is_empty()
+                    && {
                         effective_native_calls = parse_tool_calls(
                             &strip_thinking_blocks(&full_response),
                             &self.callable_tools,
@@ -5023,6 +5028,59 @@ pub(crate) mod native_loop_tests {
         assert_eq!(result.tool_call_id.as_deref(), Some(call.id.as_str()));
         assert!(result.content.contains("file-body"));
         assert!(!second.iter().any(|m| m.content.contains("System note")));
+    }
+
+    #[tokio::test]
+    async fn a_text_call_runs_even_when_a_broken_native_call_came_with_it() {
+        // aura, 2026-11-02 (MiMo on PrimaLabs, web): the reply carried a call
+        // written as text AND a native call with a name no tool has. The
+        // native one was dropped and, because one had arrived, the text one
+        // was never read: it showed up raw in the chat and nothing ran.
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("note.txt");
+        std::fs::write(&target, "file-body").unwrap();
+        let text_call = format!(
+            "Lo verifico.<tool_call>{{\"function\": \"read_file\", \"arguments\": {{\"path\": \"{}\"}}}}</function></tool_call>",
+            target.display()
+        );
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::Token { content: text_call },
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "call_garbage".into(),
+                    name: "</parameter>".into(),
+                    arguments: serde_json::json!({}),
+                }]),
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "The file says file-body.".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, _event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("native-text-call-with-garbage".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("agent builds");
+        agent
+            .run_with_images("read note.txt".to_string(), vec![])
+            .await
+            .expect("turn completes");
+        let inputs = provider.inputs.lock().unwrap();
+        assert_eq!(inputs.len(), 2, "the text call ran, no nudge");
+        let second = &inputs[1].messages;
+        let result = second
+            .iter()
+            .find(|m| m.role == "tool")
+            .expect("the text call ran as a native call");
+        assert!(result.content.contains("file-body"));
     }
 
     #[tokio::test]
