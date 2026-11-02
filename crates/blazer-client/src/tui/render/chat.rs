@@ -8,7 +8,9 @@ use crate::tui::models::*;
 use crate::tui::render::height_cache::{
     collapsed_tools_hash_for_msg, tools_state_hash_for_msg, MessageRenderKey,
 };
-use crate::tui::render::utils::{format_tool_args_summary, skill_load_name, tool_card_summary};
+use crate::tui::render::utils::{
+    format_tool_args_summary, skill_load_name, tool_card_parts, tool_card_summary,
+};
 use crate::tui::theme::{lerp_rgb, Theme};
 use crate::tui::utils::*;
 use crate::tui::{animation, App};
@@ -449,7 +451,7 @@ fn build_message_lines(
         for tool in &msg.tools {
             let is_collapsed = collapsed_tools.contains(&tool.id);
             let actual_path = tool.args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            let path_or_summary = tool_card_summary(&tool.tool_name, &tool.args);
+            let (card_lead, card_rest) = tool_card_parts(&tool.tool_name, &tool.args);
             let is_read_only = tool.tool_name == "read_file";
             // A skill load is a NOTE, not a call: it says where the agent's
             // instructions just came from. There is no result worth inspecting
@@ -495,7 +497,21 @@ fn build_message_lines(
                         Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
                     ),
                     Span::raw(" "),
-                    Span::styled(path_or_summary, Style::default().fg(theme.fg_dim)),
+                    // The model's sentence in the theme's bright text, the
+                    // command after it dim: the sentence is what the person
+                    // reads, the command is the detail (Javiju, 02-11).
+                    Span::styled(
+                        match (&card_lead, card_rest.is_empty()) {
+                            (Some(lead), true) => lead.clone(),
+                            (Some(lead), false) if tool.args.get("command").is_some() => {
+                                format!("{lead} — ")
+                            }
+                            (Some(lead), false) => format!("{lead} · "),
+                            (None, _) => String::new(),
+                        },
+                        Style::default().fg(theme.fg),
+                    ),
+                    Span::styled(card_rest, Style::default().fg(theme.fg_dim)),
                     Span::raw("  "),
                     Span::styled(status_icon, Style::default().fg(status_color)),
                 ]
