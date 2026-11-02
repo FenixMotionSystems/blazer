@@ -1012,7 +1012,9 @@ pub fn mail_write_local(args: &Value, store_path: &Path, from_email: &str) -> Re
                 .unwrap_or("")
                 .to_string();
 
-            let folder = if action == "draft" { "DRAFTS" } else { "SENT" };
+            // The local store has no way to send: what was meant to go out
+            // waits in OUTBOX and the answer says plainly it did not leave.
+            let folder = if action == "draft" { "DRAFTS" } else { "OUTBOX" };
             let next_id = format!("msg-{}", store.messages.len() + 1);
             let msg = MailMessage {
                 id: next_id.clone(),
@@ -1032,10 +1034,15 @@ pub fn mail_write_local(args: &Value, store_path: &Path, from_email: &str) -> Re
             let verb = if action == "draft" {
                 "Saved draft"
             } else {
-                "Queued/sent message"
+                "NOT sent: no outgoing mail is configured here, so the message was saved"
+            };
+            let note = if action == "draft" {
+                ""
+            } else {
+                "\nTell the person it was not sent and is waiting in the local outbox."
             };
             Ok(ToolResult::ok(format!(
-                "{verb} `{next_id}` in `{folder}` -> To: {} | Subject: \"{}\"",
+                "{verb} `{next_id}` in `{folder}` -> To: {} | Subject: \"{}\"{note}",
                 to.join(", "),
                 subject
             )))
@@ -1119,6 +1126,19 @@ mod tests {
         .unwrap();
         assert!(reply.output.contains("Re: Revisión PCB ESP32-P4"));
         assert!(reply.output.contains("ana@example.com"));
+        // The local store cannot send. Saying "sent" made the model tell the
+        // person a mail had gone out when nothing left the machine.
+        assert!(reply.output.contains("NOT sent"), "{}", reply.output);
+        assert!(!reply.output.to_lowercase().contains("queued/sent"));
+
+        let sent = mail_write_local(
+            &json!({"action": "send", "to": "ana@example.com", "subject": "Hola", "body": "x"}),
+            &store_path,
+            "javiju@blazer.local",
+        )
+        .unwrap();
+        assert!(sent.output.contains("NOT sent"), "{}", sent.output);
+        assert!(sent.output.contains("OUTBOX"), "{}", sent.output);
     }
 
     #[tokio::test]
