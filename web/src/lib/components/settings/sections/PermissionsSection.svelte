@@ -147,11 +147,12 @@
   .pm-title { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-2); }
   .pm-title.pm-deny { color: var(--red); }
   .pm-empty { font-size: 12.5px; color: var(--text-3); font-style: italic; margin-top: 4px; }
-  .pm-list { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+  .pm-list { list-style: none; margin: 2px 0 0; padding: 0; display: flex; flex-direction: column; }
   .pm-row {
-    display: flex; align-items: center; gap: 10px; padding: 7px 11px;
-    border: 1px solid var(--border); border-radius: 8px; background: var(--surface);
+    display: flex; align-items: center; gap: 10px; padding: 7px 0;
+    border-bottom: 1px solid var(--border);
   }
+  .pm-row:last-child { border-bottom: none; }
   .pm-row code { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: 12.5px; color: var(--text); }
   .pm-remove {
     font: inherit; font-size: 12px; padding: 3px 9px; border-radius: 6px; cursor: pointer;

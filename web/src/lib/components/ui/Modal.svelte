@@ -27,16 +27,16 @@
     <div class="modal" class:img-modal={app.modal.type === 'img' && !!app.modal.url} class:pdf-modal={app.modal.type === 'pdf' && !!app.modal.url} class:confirm-modal={app.modal.type === 'confirm'} class:agent-project-modal={app.modal.type === 'agentProject'} class:settings-modal={app.modal.type === 'settings'}>
       <div class="modal-head">
         <span class="modal-title">
-          {#if app.modal.type === 'img'}  🖼 {app.modal.name}
-          {:else if app.modal.type === 'pdf'}  📄 {app.modal.name}
-          {:else if app.modal.type === 'aud'}  🎤 {app.modal.name}
-          {:else if app.modal.type === 'code'} 💻 {app.modal.name}
-          {:else if app.modal.type === 'newProject'} 📂 {copy.newProject}
-          {:else if app.modal.type === 'confirm'} ⚠️ {copy.confirmTitle}
-          {:else if app.modal.type === 'agentProject'} ⚙️ Proyecto y agente
-          {:else if app.modal.type === 'moveSessionToProject'} 📂 {copy.moveToProject ?? 'Mover a proyecto'}
-          {:else if app.modal.type === 'newAgentUnbound'} 🤖 {copy.newAgent ?? 'Nuevo agente'}
-          {:else if app.modal.type === 'settings'} ⚙️ {copy.settings}
+          {#if app.modal.type === 'img'} {app.modal.name}
+          {:else if app.modal.type === 'pdf'} {app.modal.name}
+          {:else if app.modal.type === 'aud'} {app.modal.name}
+          {:else if app.modal.type === 'code'} {app.modal.name}
+          {:else if app.modal.type === 'newProject'} {copy.newProject}
+          {:else if app.modal.type === 'confirm'} {copy.confirmTitle}
+          {:else if app.modal.type === 'agentProject'} Proyecto y agente
+          {:else if app.modal.type === 'moveSessionToProject'} {copy.moveToProject ?? 'Mover a proyecto'}
+          {:else if app.modal.type === 'newAgentUnbound'} {copy.newAgent ?? 'Nuevo agente'}
+          {:else if app.modal.type === 'settings'} {copy.settings}
           {/if}
         </span>
         <button class="close-btn" onclick={close}>×</button>

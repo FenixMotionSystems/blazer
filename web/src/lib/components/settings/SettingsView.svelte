@@ -250,21 +250,24 @@
   let activeSection = $state<SettingsSection>('connection');
 
   const NAV_SECTIONS = $derived(
+    // Grouped like the 2026-11-02 settings note: what is yours, what Blazer
+    // connects to, the models, and the account. A heading is drawn when the
+    // group changes (see the nav markup).
     [
-      { id: 'general'     as SettingsSection, label: 'General' },
-      { id: 'design'      as SettingsSection, label: 'Diseño' },
-      { id: 'connection'  as SettingsSection, label: copy.connection },
-      { id: 'account'     as SettingsSection, label: copy.account },
-      { id: 'providers'   as SettingsSection, label: copy.providers },
-      { id: 'routing'     as SettingsSection, label: copy.routing },
-      { id: 'research'    as SettingsSection, label: copy.researchSettingsTitle },
-      { id: 'capabilities' as SettingsSection, label: copy.capabilities },
-      { id: 'assets'      as SettingsSection, label: 'Archivos' },
-      { id: 'memory'      as SettingsSection, label: 'Memoria' },
-      { id: 'skills'      as SettingsSection, label: 'Skills' },
-      { id: 'connectors' as SettingsSection, label: copy.connectorsTab },
-      { id: 'permissions' as SettingsSection, label: copy.permissionsTab },
-      { id: 'mcp'         as SettingsSection, label: 'MCP' },
+      { id: 'general'     as SettingsSection, label: 'General', group: 'Personal' },
+      { id: 'design'      as SettingsSection, label: 'Diseño', group: 'Personal' },
+      { id: 'memory'      as SettingsSection, label: 'Memoria', group: 'Personal' },
+      { id: 'skills'      as SettingsSection, label: 'Skills', group: 'Personal' },
+      { id: 'assets'      as SettingsSection, label: 'Archivos', group: 'Personal' },
+      { id: 'connectors'  as SettingsSection, label: copy.connectorsTab, group: 'Integraciones' },
+      { id: 'permissions' as SettingsSection, label: copy.permissionsTab, group: 'Integraciones' },
+      { id: 'mcp'         as SettingsSection, label: 'MCP', group: 'Integraciones' },
+      { id: 'providers'   as SettingsSection, label: copy.providers, group: 'Modelos' },
+      { id: 'routing'     as SettingsSection, label: copy.routing, group: 'Modelos' },
+      { id: 'research'    as SettingsSection, label: copy.researchSettingsTitle, group: 'Modelos' },
+      { id: 'capabilities' as SettingsSection, label: copy.capabilities, group: 'Modelos' },
+      { id: 'connection'  as SettingsSection, label: copy.connection, group: 'Cuenta' },
+      { id: 'account'     as SettingsSection, label: copy.account, group: 'Cuenta' },
     ].filter((s) => s.id === 'general' || s.id === 'design' || s.id === 'connection' || isServerMode)
   );
 
@@ -321,7 +324,10 @@
 
   <div class="s-layout">
     <nav class="s-nav">
-      {#each NAV_SECTIONS as s}
+      {#each NAV_SECTIONS as s, i}
+        {#if i === 0 || NAV_SECTIONS[i - 1].group !== s.group}
+          <div class="s-nav-group">{s.group}</div>
+        {/if}
         <button
           class="s-nav-item"
           class:active={activeSection === s.id}
@@ -760,6 +766,11 @@
   background: transparent; border: none; color: var(--text-dim);
   font-size: 13px; cursor: pointer;
 }
+.s-nav-group {
+  font-size: 11px; font-weight: 600; color: var(--text-3);
+  padding: 14px 12px 4px;
+}
+.s-nav-group:first-child { padding-top: 2px; }
 .s-nav-item:hover { background: var(--bg-hover); color: var(--text); }
 .s-nav-item.active { background: var(--accent-soft, var(--bg-hover)); color: var(--text); font-weight: 600; }
 .s-panel {
@@ -790,16 +801,25 @@
    are wrapped in `.s-panel :global(...)` to reach the children without
    globalizing generic names like .card (which JobForm/SwarmAgentPanel also
    define locally). .s-panel is unique to settings, so there is no leakage. */
+/* A section is a title and its rows, not a box: the panel is already the
+   surface, and a bordered card inside it, holding bordered hint boxes, made
+   three nested frames (Javiju 02-11: «cajas dentro de cajas, feotes»).
+   Sections are separated by one hairline instead. */
 .s-panel :global(.card) {
-  background: var(--surface); border: 1px solid var(--border);
-  border-radius: 12px; padding: 18px 20px;
+  background: transparent; border: none; border-radius: 0;
+  padding: 0;
   display: flex; flex-direction: column; gap: 14px;
-  transition: border-color 0.2s;
+  /* Rows read better at a sane width than stretched across a wide screen. */
+  max-width: 760px;
 }
-.s-panel :global(.card:hover) { border-color: var(--border-2); }
+.s-panel :global(.card + .card) {
+  border-top: 1px solid var(--border);
+  padding-top: 22px;
+  margin-top: 6px;
+}
 .s-panel :global(.card-label) {
-  font-size: 10px; font-weight: 600; letter-spacing: 0.08em;
-  text-transform: uppercase; color: var(--text-3);
+  font-size: 14px; font-weight: 600; letter-spacing: 0;
+  text-transform: none; color: var(--text);
 }
 
 /* Connection mode grid */
@@ -812,7 +832,7 @@
   text-align: left; cursor: pointer; transition: all 0.18s;
   font-family: inherit;
 }
-.s-panel :global(.mode-card:hover) { border-color: color-mix(in srgb, var(--accent) 35%, transparent); transform: translateY(-1px); }
+.s-panel :global(.mode-card:hover) { border-color: color-mix(in srgb, var(--accent) 35%, transparent); }
 .s-panel :global(.mode-card.active) {
   border-color: var(--accent); background: var(--accent-soft);
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 6%, transparent);
@@ -883,7 +903,6 @@
 .s-panel :global(.preset-btn:hover) {
   border-color: var(--accent);
   color: var(--accent);
-  transform: translateY(-1px);
 }
 .s-panel :global(.preset-btn.active-pill) {
   border-color: var(--accent);
@@ -906,7 +925,6 @@
 }
 .s-panel :global(.test-btn:hover:not(:disabled)) {
   border-color: var(--accent); color: var(--accent);
-  transform: translateY(-1px);
 }
 .s-panel :global(.test-btn:disabled) { opacity: .4; cursor: default; }
 .s-panel :global(.icon-btn) {
@@ -926,13 +944,13 @@
 .s-panel :global(.s-err) { color: var(--red); }
 .s-panel :global(.s-busy) { color: var(--yellow); }
 .s-panel :global(.hint-box) {
-  font-size: 11.5px;
+  /* Plain explanatory text: the line under a title or a field, not a box. */
+  font-size: 12px;
   color: var(--text-3);
   line-height: 1.5;
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: var(--r-sm);
-  padding: 10px 12px;
+  background: none;
+  border: none;
+  padding: 0;
 }
 
 /* Capabilities */
@@ -941,16 +959,13 @@
 }
 .s-panel :global(.cap-item) {
   display: flex; align-items: center; gap: 6px;
-  font-size: 12px; padding: 6px 8px;
-  background: var(--bg); border-radius: var(--r-sm);
-  border: 1px solid var(--border);
-  transition: all 0.15s;
+  font-size: 12px; padding: 4px 0;
 }
 .s-panel :global(.cap-dot) {
   width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0;
   transition: all 0.2s;
 }
-.s-panel :global(.cap-on .cap-dot) { background: var(--green); box-shadow: 0 0 6px rgba(74,222,128,0.5); }
+.s-panel :global(.cap-on .cap-dot) { background: var(--green); }
 .s-panel :global(.cap-off .cap-dot) { background: var(--text-3); }
 .s-panel :global(.cap-on)  { color: var(--text-2); }
 .s-panel :global(.cap-off) { color: var(--text-3); }
@@ -985,24 +1000,26 @@
   gap: 6px;
 }
 .s-panel :global(.backend-chip) {
+  /* A key/value row, not a box: name on the left, value on the right. */
   display: flex;
-  flex-direction: column;
-  gap: 2px;
-  padding: 8px 10px;
-  background: var(--bg);
-  border: 1px solid var(--border);
-  border-radius: var(--r-sm);
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 16px;
+  padding: 7px 0;
+  border-bottom: 1px solid var(--border);
 }
+.s-panel :global(.backend-chip:last-child) { border-bottom: none; }
 .s-panel :global(.chip-k) {
   color: var(--text-3);
-  font-size: 10.5px;
-  text-transform: uppercase;
-  letter-spacing: 0.06em;
+  font-size: 12px;
+  flex-shrink: 0;
 }
 .s-panel :global(.chip-v) {
   color: var(--text-2);
   font-size: 12px;
   word-break: break-word;
+  text-align: right;
+  min-width: 0;
 }
 
 /* Model info */
@@ -1083,6 +1100,8 @@
     grid-template-columns: 1fr;
     grid-template-rows: auto 1fr;
   }
+  /* One horizontal row of tabs on a phone: group headings would sit in it. */
+  .s-nav-group { display: none; }
   .s-nav {
     flex-direction: row;
     overflow-x: auto;

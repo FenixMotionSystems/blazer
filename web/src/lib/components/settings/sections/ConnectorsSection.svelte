@@ -117,12 +117,14 @@
 </section>
 
 <style>
-  .cx-list { list-style: none; margin: 12px 0 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+  .cx-list { list-style: none; margin: 4px 0 0; padding: 0; display: flex; flex-direction: column; }
+  /* Rows with a hairline between them, like every other setting. */
   .cx-row {
     display: flex; align-items: center; gap: 14px;
-    padding: 11px 13px; border: 1px solid var(--border); border-radius: 10px;
-    background: var(--surface);
+    padding: 12px 0;
+    border-bottom: 1px solid var(--border);
   }
+  .cx-row:last-child { border-bottom: none; }
   .cx-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
   .cx-name { font-size: 13.5px; font-weight: 600; color: var(--text); }
   .cx-desc { font-size: 12.5px; color: var(--text-2); line-height: 1.4; }
