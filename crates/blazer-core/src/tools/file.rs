@@ -117,7 +117,17 @@ pub async fn read_file(args: &Value) -> anyhow::Result<String> {
     // An image comes back as the `path:` line that `extract_tool_result_images`
     // lifts into an image block, the way generate_image hands over its output.
     if is_viewable_image(path) {
-        let size_kb = fs::metadata(path).await?.len().div_ceil(1024);
+        // Refuse a broken image up front (empty screenshot, truncated PNG...):
+        // the model gets a tool error it can act on — retake it — instead of
+        // an attachment the provider rejects. The request builder discards
+        // such images too; this just tells the model why.
+        let bytes = fs::read(path).await?;
+        if let Err(reason) = blazer_common::llm::sniff_image_mime(&bytes) {
+            anyhow::bail!(
+                "'{path}' is not a usable image: {reason}. Nothing was attached; regenerate it (e.g. retake the screenshot) and read it again."
+            );
+        }
+        let size_kb = (bytes.len() as u64).div_ceil(1024);
         let absolute = std::path::absolute(path)?;
         return Ok(format!(
             "[Image file, {size_kb} KB: attached below so you can see it]\npath: {}",

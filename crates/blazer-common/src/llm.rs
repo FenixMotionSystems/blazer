@@ -2365,6 +2365,11 @@ pub struct OpenAiCompatClient {
     /// this model". Cleared on that rejection and remembered for the session,
     /// so the cost is one silent retry rather than a dead turn.
     temperature_supported: Arc<AtomicBool>,
+    /// Fingerprints of images the provider refused to decode ("cannot identify
+    /// image file"). Those images stay in the history and would be re-sent on
+    /// every turn, so once refused they are left out for good — by content,
+    /// not path, so a new screenshot written to the same path still goes.
+    rejected_images: Arc<std::sync::Mutex<std::collections::HashSet<u64>>>,
     /// Lazily-probed reasoning caps for this endpoint (one `/props` call).
     reasoning_caps: Arc<tokio::sync::OnceCell<crate::reasoning::ReasoningCaps>>,
 }
@@ -2390,6 +2395,7 @@ impl OpenAiCompatClient {
             http: build_llm_http_client(),
             vision_supported: vision,
             temperature_supported,
+            rejected_images: Arc::default(),
             reasoning_caps: Arc::new(tokio::sync::OnceCell::new()),
         }
     }
@@ -2483,6 +2489,35 @@ impl OpenAiCompatClient {
                 || body.contains("multimodal"))
     }
 
+    /// Whether a 400 is the provider failing to decode an image we sent (an
+    /// empty or corrupt file), as opposed to refusing images altogether.
+    /// LiteLLM/vLLM: "Failed to load image: cannot identify image file";
+    /// OpenAI: "The image data you provided does not represent a valid image".
+    fn is_bad_image_error(status: u16, body: &str) -> bool {
+        if status != 400 && status != 422 {
+            return false;
+        }
+        let body = body.to_ascii_lowercase();
+        body.contains("image")
+            && [
+                "cannot identify image",
+                "failed to load image",
+                "invalid image",
+                "valid image",
+                "could not process image",
+                "unable to process image",
+                "failed to decode",
+                "could not decode",
+                "cannot decode",
+                "corrupt",
+                "truncated",
+                "invalid base64",
+                "unsupported image format",
+            ]
+            .iter()
+            .any(|needle| body.contains(needle))
+    }
+
     /// Whether a 400 is the provider refusing the temperature we asked for.
     ///
     /// Two shapes are covered because two things are going on in the wild: a
@@ -2509,9 +2544,13 @@ impl OpenAiCompatClient {
     /// cannot express (it has no video at all, and only OpenAI's WAV/MP3 audio).
     /// Those travel as placeholder text parts; `splice_media_parts` swaps them
     /// in once the request is plain JSON.
+    ///
+    /// `rejected` holds fingerprints of images the provider already refused to
+    /// decode; those go out as a note instead (see `is_bad_image_error`).
     fn build_messages(
         input: &ChatInput,
         media: MediaInputs,
+        rejected: &std::collections::HashSet<u64>,
     ) -> (Vec<ChatCompletionRequestMessage>, Vec<serde_json::Value>) {
         let vision_supported = media.vision;
         let mut media_parts: Vec<serde_json::Value> = Vec::new();
@@ -2584,25 +2623,17 @@ impl OpenAiCompatClient {
                                 continue;
                             }
                             if vision_supported {
-                                let data_url_result: Result<String, String> =
-                                    if img.path.starts_with("data:") {
-                                        Ok(img.path.clone())
-                                    } else {
-                                        std::fs::read(&img.path)
-                                            .map(|bytes| {
-                                                format!(
-                                                    "data:{};base64,{}",
-                                                    img.mime_type,
-                                                    B64.encode(&bytes)
-                                                )
-                                            })
-                                            .map_err(|e| {
-                                                format!(
-                                                    "[Image '{}' could not be read: {}]",
-                                                    img.path, e
-                                                )
-                                            })
-                                    };
+                                // `image_base64` validates the bytes, so a
+                                // broken image becomes a note, not a 400 that
+                                // would poison every later turn.
+                                let data_url_result: Result<String, String> = image_base64(img)
+                                    .and_then(|(mime, data)| {
+                                        if rejected.contains(&image_fingerprint(&data)) {
+                                            Err(rejected_image_note(img))
+                                        } else {
+                                            Ok(format!("data:{mime};base64,{data}"))
+                                        }
+                                    });
                                 match data_url_result {
                                     Ok(data_url) => {
                                         parts.push(
@@ -2721,21 +2752,106 @@ pub(crate) fn vision_unsupported_note(img: &ImageAttachment) -> String {
 /// normally, or unpacked from an inline `data:<mime>;base64,<data>` path. The
 /// same fallible shape the Chat Completions path uses, so a missing/unreadable
 /// file becomes a text note here too, never a panic.
+///
+/// The bytes are also checked with [`sniff_image_mime`] before they go out. A
+/// broken image (an empty file left by a failed `adb screencap`, a truncated
+/// PNG, HTML saved as `.png`...) is refused by the provider with a 400
+/// ("cannot identify image file"), and since the attachment stays in the
+/// history every later turn is refused too: the session is dead. Discarding
+/// it here as a text note keeps the session alive, and it heals sessions that
+/// were already broken, because the attachment is re-read on every request.
 pub(crate) fn image_base64(img: &ImageAttachment) -> Result<(String, String), String> {
     if let Some(rest) = img.path.strip_prefix("data:") {
-        return rest
-            .split_once(";base64,")
-            .map(|(mime, data)| (mime.to_string(), data.to_string()))
-            .ok_or_else(|| {
-                format!(
-                    "[Image '{}' could not be read: not a base64 data URI]",
-                    img.path
-                )
-            });
+        let (_, data) = rest.split_once(";base64,").ok_or_else(|| {
+            "[Inline image could not be read: not a base64 data URI. It was discarded and not sent to the model.]"
+                .to_string()
+        })?;
+        let bytes = B64.decode(data.trim()).map_err(|e| {
+            format!("[Inline image was discarded: invalid base64 ({e}). It was not sent to the model.]")
+        })?;
+        let mime = sniff_image_mime(&bytes).map_err(|reason| {
+            format!("[Inline image was discarded: {reason}. It was not sent to the model.]")
+        })?;
+        return Ok((mime.to_string(), data.trim().to_string()));
     }
-    std::fs::read(&img.path)
-        .map(|bytes| (img.mime_type.clone(), B64.encode(&bytes)))
-        .map_err(|e| format!("[Image '{}' could not be read: {}]", img.path, e))
+    let bytes = std::fs::read(&img.path)
+        .map_err(|e| format!("[Image '{}' could not be read: {}]", img.path, e))?;
+    let mime = sniff_image_mime(&bytes).map_err(|reason| {
+        format!(
+            "[Image '{}' was discarded: {reason}. It was not sent to the model.]",
+            img.path
+        )
+    })?;
+    Ok((mime.to_string(), B64.encode(&bytes)))
+}
+
+/// The real MIME type of image bytes, from their signature, or why they are
+/// not an image a provider will accept. Cheap (no decoding): it catches the
+/// cases that actually happen — empty files, non-image content, PNGs cut off
+/// mid-write — without decoding every image in the history on every turn.
+///
+/// The sniffed type wins over the extension, so a JPEG saved as `.png` goes
+/// out labelled correctly instead of being refused.
+pub fn sniff_image_mime(bytes: &[u8]) -> Result<&'static str, String> {
+    const PNG_SIG: &[u8] = b"\x89PNG\r\n\x1a\n";
+    if bytes.is_empty() {
+        return Err("the file is empty (0 bytes)".into());
+    }
+    if bytes.starts_with(PNG_SIG) {
+        // A complete PNG ends with the IEND chunk; look in a small tail
+        // window to tolerate the odd trailing byte some encoders append.
+        let tail = &bytes[bytes.len().saturating_sub(64)..];
+        if bytes.len() <= PNG_SIG.len() || !tail.windows(4).any(|w| w == b"IEND") {
+            return Err(format!(
+                "the PNG is truncated ({} bytes, no IEND chunk)",
+                bytes.len()
+            ));
+        }
+        return Ok("image/png");
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return Ok("image/jpeg");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return Ok("image/gif");
+    }
+    if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Ok("image/webp");
+    }
+    Err(format!(
+        "not a PNG, JPEG, GIF or WebP image ({} bytes of unrecognised content)",
+        bytes.len()
+    ))
+}
+
+/// Content identity of an image's base64 data, for `rejected_images`.
+fn image_fingerprint(data: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    data.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Fingerprints of every image in `input` that would go out as image data.
+fn sent_image_fingerprints(input: &ChatInput) -> Vec<u64> {
+    input
+        .messages
+        .iter()
+        .flat_map(|m| m.images.iter())
+        .filter(|img| MediaKind::of(&img.mime_type).is_none())
+        .filter_map(|img| image_base64(img).ok())
+        .map(|(_, data)| image_fingerprint(&data))
+        .collect()
+}
+
+/// The note for an image the provider already refused to decode.
+fn rejected_image_note(img: &ImageAttachment) -> String {
+    let label = if img.path.starts_with("data:") {
+        "inline image"
+    } else {
+        img.path.as_str()
+    };
+    format!("[Image '{label}' was discarded: the provider could not decode it. It was not sent to the model.]")
 }
 
 /// Marks where a media part goes, inside a text part `async-openai` can carry.
@@ -2878,6 +2994,7 @@ impl LlmProvider for OpenAiCompatClient {
         let audio_supported = self.config.audio_supported;
         let video_supported = self.config.video_supported;
         let temperature_flag = Arc::clone(&self.temperature_supported);
+        let rejected_images = Arc::clone(&self.rejected_images);
         let url = self.chat_completions_url();
         let http = self.http.clone();
         let api_key = self.config.api_key.clone().unwrap_or_default();
@@ -2947,9 +3064,15 @@ impl LlmProvider for OpenAiCompatClient {
                 let mut vision_retry = false; // set true to rebuild body without images
                 let mut temperature_active = temperature_flag.load(Ordering::Relaxed);
                 let mut temperature_retry = false; // set true to rebuild without temperature
+                let mut bad_image_retry = false; // set true to rebuild without refused images
+                let mut bad_image_retried = false; // only once per request
 
                 let build_body =
                     |vision: bool, send_temperature: bool| -> Result<serde_json::Value, String> {
+                    let rejected = rejected_images
+                        .lock()
+                        .map(|set| set.clone())
+                        .unwrap_or_default();
                     let (messages, media_parts) = Self::build_messages(
                         &input,
                         MediaInputs {
@@ -2957,6 +3080,7 @@ impl LlmProvider for OpenAiCompatClient {
                             audio: audio_supported,
                             video: video_supported,
                         },
+                        &rejected,
                     );
                     let mut builder = CreateChatCompletionRequestArgs::default();
                     builder.model(&model).messages(messages).stream(true);
@@ -3105,9 +3229,10 @@ impl LlmProvider for OpenAiCompatClient {
                 let (resp, mut clock) = {
                     let mut send_attempt: usize = 0;
                     loop {
-                        if vision_retry || temperature_retry {
+                        if vision_retry || temperature_retry || bad_image_retry {
                             vision_retry = false;
                             temperature_retry = false;
+                            bad_image_retry = false;
                             body = build_body(vision_active, temperature_active)?;
                         }
 
@@ -3152,6 +3277,35 @@ impl LlmProvider for OpenAiCompatClient {
                                 let hint = retry_hint_prefix(resp.headers());
                                 let body = resp.text().await.unwrap_or_default();
                                 let snippet: String = body.chars().take(500).collect();
+
+                                // The provider could not decode an image (empty or
+                                // corrupt file). It sits in the history, so without
+                                // this every later turn fails the same way and the
+                                // session is dead. Leave out the images this request
+                                // carried — vision stays on, new images still go —
+                                // and retry once. Checked before the vision test so a
+                                // decode error never switches vision off.
+                                if vision_active
+                                    && !bad_image_retried
+                                    && Self::is_bad_image_error(status, &body)
+                                {
+                                    let fingerprints = sent_image_fingerprints(&input);
+                                    let added = rejected_images
+                                        .lock()
+                                        .map(|mut set| {
+                                            fingerprints.into_iter().filter(|f| set.insert(*f)).count()
+                                        })
+                                        .unwrap_or(0);
+                                    if added > 0 {
+                                        warn!(
+                                            "Backend could not decode an image ({}); retrying without the {} image(s) this request carried",
+                                            status, added
+                                        );
+                                        bad_image_retried = true;
+                                        bad_image_retry = true;
+                                        continue;
+                                    }
+                                }
 
                                 // Auto-detect vision rejection: retry once without images
                                 // and remember the flag for the rest of this session.
@@ -5499,7 +5653,7 @@ mod native_tool_tests {
         // image to send, or the attachment silently never reaches the model.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("foto.png");
-        std::fs::write(&path, b"PNG").unwrap();
+        std::fs::write(&path, b"\x89PNG\r\n\x1a\n\0\0\0\0IEND\xaeB`\x82").unwrap();
         let msg = ChatMessage::with_images(
             "user",
             "mira esto",
@@ -5517,7 +5671,7 @@ mod native_tool_tests {
         assert_eq!(blocks[1]["type"], "image");
         assert_eq!(blocks[1]["source"]["type"], "base64");
         assert_eq!(blocks[1]["source"]["media_type"], "image/png");
-        assert_eq!(blocks[1]["source"]["data"], B64.encode(b"PNG"));
+        assert_eq!(blocks[1]["source"]["data"], B64.encode(b"\x89PNG\r\n\x1a\n\0\0\0\0IEND\xaeB`\x82"));
     }
 
     #[test]
@@ -7488,6 +7642,20 @@ mod direct_provider_config_tests {
     }
 
     #[test]
+    fn an_undecodable_image_is_told_apart_from_no_vision() {
+        let litellm = r#"{"error":{"message":"OpenAIException - Failed to load image: cannot identify image file <_io.BytesIO object>","type":"BadRequestError","param":null,"code":"400"}}"#;
+        assert!(OpenAiCompatClient::is_bad_image_error(400, litellm));
+        assert!(!OpenAiCompatClient::is_vision_not_supported_error(400, litellm));
+        let openai = r#"{"error":{"message":"The image data you provided does not represent a valid image."}}"#;
+        assert!(OpenAiCompatClient::is_bad_image_error(400, openai));
+        assert!(!OpenAiCompatClient::is_bad_image_error(500, litellm));
+        assert!(!OpenAiCompatClient::is_bad_image_error(
+            400,
+            r#"{"error":"model does not support image input"}"#
+        ));
+    }
+
+    #[test]
     fn a_litellm_not_multimodal_refusal_is_recognised_without_the_word_image() {
         let body = r#"{"error":{"message":"litellm.BadRequestError: OpenAIException - deepseek-ai/DeepSeek-V4-Flash-0731 is not a multimodal model. Received Model Group=primalabs-ai/DeepSeek-V4-Flash-0731"}}"#;
         assert!(OpenAiCompatClient::is_vision_not_supported_error(400, body));
@@ -7604,7 +7772,7 @@ mod media_input_tests {
 
     /// The user message's content parts, as the provider will receive them.
     fn sent_parts(input: &ChatInput, media: MediaInputs) -> Vec<serde_json::Value> {
-        let (messages, media_parts) = OpenAiCompatClient::build_messages(input, media);
+        let (messages, media_parts) = OpenAiCompatClient::build_messages(input, media, &Default::default());
         let mut body = serde_json::json!({ "messages": messages });
         splice_media_parts(&mut body, &media_parts);
         body["messages"][0]["content"]
@@ -7688,18 +7856,86 @@ mod media_input_tests {
         }
     }
 
+    /// Smallest byte string `sniff_image_mime` accepts as a whole PNG.
+    const TINY_PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\0IEND\xaeB`\x82";
+
     #[test]
     fn images_still_go_out_as_image_url() {
         let dir = tempfile::tempdir().unwrap();
-        let parts = sent_parts(&input_with(attachment(&dir, "foto.png", b"PNG")), ALL);
+        let parts = sent_parts(&input_with(attachment(&dir, "foto.png", TINY_PNG)), ALL);
         let image = parts
             .iter()
             .find(|p| p["type"] == "image_url")
             .expect("image_url");
         assert_eq!(
             image["image_url"]["url"],
-            format!("data:image/png;base64,{}", B64.encode(b"PNG"))
+            format!("data:image/png;base64,{}", B64.encode(TINY_PNG))
         );
+    }
+
+    /// An empty screenshot used to go out as an image, get a 400 ("cannot
+    /// identify image file") and, since it stays in the history, break every
+    /// later turn. It must become a note instead.
+    #[test]
+    fn a_broken_image_is_discarded_as_a_note() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, bytes) in [
+            ("empty.png", &b""[..]),
+            ("cut.png", &TINY_PNG[..12]),
+            ("html.png", &b"<html>404</html>"[..]),
+        ] {
+            let parts = sent_parts(&input_with(attachment(&dir, name, bytes)), ALL);
+            assert!(
+                !parts.iter().any(|p| p["type"] == "image_url"),
+                "{name} was sent as an image"
+            );
+            assert!(
+                parts
+                    .iter()
+                    .any(|p| p["text"].as_str().is_some_and(|t| t.contains("discarded"))),
+                "{name} left no note"
+            );
+        }
+    }
+
+    /// Once the provider refused an image, that image (by content) goes out
+    /// as a note from then on; other images are untouched.
+    #[test]
+    fn an_image_the_provider_refused_is_left_out_by_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let input = input_with(attachment(&dir, "foto.png", TINY_PNG));
+        let rejected: std::collections::HashSet<u64> =
+            sent_image_fingerprints(&input).into_iter().collect();
+        assert_eq!(rejected.len(), 1);
+        let (messages, _) = OpenAiCompatClient::build_messages(&input, ALL, &rejected);
+        let body = serde_json::to_value(&messages).unwrap();
+        let parts = body[0]["content"].as_array().unwrap();
+        assert!(!parts.iter().any(|p| p["type"] == "image_url"));
+        assert!(parts
+            .iter()
+            .any(|p| p["text"].as_str().is_some_and(|t| t.contains("could not decode"))));
+
+        // A different image is still sent.
+        let other = input_with(attachment(&dir, "otra.jpg", b"\xFF\xD8\xFF\xE0x"));
+        let (messages, _) = OpenAiCompatClient::build_messages(&other, ALL, &rejected);
+        let body = serde_json::to_value(&messages).unwrap();
+        assert!(body[0]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["type"] == "image_url"));
+    }
+
+    #[test]
+    fn the_sniffed_type_wins_over_the_extension() {
+        let dir = tempfile::tempdir().unwrap();
+        let jpeg = b"\xFF\xD8\xFF\xE0rest";
+        let parts = sent_parts(&input_with(attachment(&dir, "foto.png", jpeg)), ALL);
+        let image = parts.iter().find(|p| p["type"] == "image_url").unwrap();
+        assert!(image["image_url"]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/jpeg;base64,"));
     }
 }
 

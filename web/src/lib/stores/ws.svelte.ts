@@ -2113,14 +2113,24 @@ function handleMessage(msg: Record<string, unknown>): void {
     case 'skill_notice': {
       const sid = msgSessionId;
       if (!sid) break;
+      // A host notice ("el proveedor pidió esperar 2 s; reintento 1 de 5…"),
+      // not something the assistant said: it renders as a system note and is
+      // never persisted, so it is gone once the turn reloads (Javiju, 02-11:
+      // it only explains why this moment is slow).
       const notice = {
         id: crypto.randomUUID(),
-        role: 'assistant',
+        role: 'system',
         content: msg.text as string,
         timestamp: now(),
         done: true,
         kind: 'skill_notice',
       } as any;
+      // The answer in flight above it is over: what follows the notice starts
+      // a new message. Left open, its "Thinking" spinner kept turning until
+      // the end of the turn (2026-11-02).
+      const target = sid === app.activeChatId ? app.messages : (app.chatMessages[sid] ?? []);
+      const inFlight = target.at(-1);
+      if (inFlight?.role === 'assistant' && !inFlight.done) settleStreamingMessage(inFlight);
       // The open chat shows it now; it used to go only to the background
       // buffer, so a notice for the chat on screen never appeared.
       if (sid === app.activeChatId) {
@@ -2212,7 +2222,7 @@ function handleMessage(msg: Record<string, unknown>): void {
       const buf = (app.chatMessages[sid] ??= []);
       buf.push({
         id: crypto.randomUUID(),
-        role: 'assistant',
+        role: 'system',
         content: `${copyFor(app.locale).modeChangedTo} ${mode}`,
         timestamp: new Date().toISOString(),
         done: true,

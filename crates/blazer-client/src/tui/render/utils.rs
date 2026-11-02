@@ -462,23 +462,35 @@ pub fn skill_load_name(tool: &ToolExecution) -> Option<&str> {
 /// that came without one gets a phrase made from its arguments for the tools
 /// where the bare name says nothing (a paid generation above all).
 pub fn tool_card_summary(tool_name: &str, args: &serde_json::Value) -> String {
-    let specifics = format_tool_args_summary(args);
-    // `bash` already folds its description into the summary.
-    if args.get("command").is_some() {
-        return specifics;
+    let (lead, rest) = tool_card_parts(tool_name, args);
+    match (lead, rest.is_empty()) {
+        (Some(lead), true) => lead,
+        (Some(lead), false) if args.get("command").is_some() => format!("{lead} — {rest}"),
+        (Some(lead), false) => format!("{lead} · {rest}"),
+        (None, _) => rest,
     }
+}
+
+/// The same line in two halves, so the chat row can paint them apart: the
+/// sentence for the person (bright, it is what they read) and the specifics
+/// (dim: the command, the path, the query).
+pub fn tool_card_parts(tool_name: &str, args: &serde_json::Value) -> (Option<String>, String) {
     let described = args
         .get("description")
         .and_then(|v| v.as_str())
         .map(|d| d.lines().next().unwrap_or("").trim())
         .filter(|d| !d.is_empty());
+    if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
+        return (described.map(str::to_string), cmd.to_string());
+    }
+    let specifics = format_tool_args_summary(args);
     let generated = generation_phrase(tool_name, args);
     match (described, generated) {
-        (Some(d), Some(g)) => format!("{d} · {g}"),
-        (Some(d), None) if specifics.is_empty() || specifics == d => d.to_string(),
-        (Some(d), None) => format!("{d} · {specifics}"),
-        (None, Some(g)) => g,
-        (None, None) => specifics,
+        (Some(d), Some(g)) => (Some(d.to_string()), g),
+        (Some(d), None) if specifics.is_empty() || specifics == d => (Some(d.to_string()), String::new()),
+        (Some(d), None) => (Some(d.to_string()), specifics),
+        (None, Some(g)) => (None, g),
+        (None, None) => (None, specifics),
     }
 }
 
@@ -855,5 +867,17 @@ mod tool_card_summary_tests {
     #[test]
     fn a_call_with_nothing_to_say_stays_empty_rather_than_inventing_words() {
         assert_eq!(tool_card_summary("todo_read", &json!({})), "");
+    }
+
+    #[test]
+    fn the_sentence_and_the_specifics_come_apart_for_painting() {
+        assert_eq!(
+            super::tool_card_parts("bash", &json!({"command": "ls -la", "description": "List files"})),
+            (Some("List files".to_string()), "ls -la".to_string())
+        );
+        assert_eq!(
+            super::tool_card_parts("bash", &json!({"command": "ls"})),
+            (None, "ls".to_string())
+        );
     }
 }
