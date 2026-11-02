@@ -52,5 +52,5 @@ not contracts.
 ## Entry points
 
 - `README.md` (repo root)
-- `QUICKSTART.md`, `WINDOWS.md`, `PROMPTING.md` (this folder)
+- `QUICKSTART.md`, `PROMPTING.md` (this folder)
 - `../examples/` — every example config (`server.example.toml`, `client.example.toml`, the `*.example.json` files)

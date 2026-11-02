@@ -5,9 +5,11 @@
 | Path | Purpose |
 |------|---------|
 | `Dockerfile.blazer-server` | Multi-stage Docker image (Rust binary + SvelteKit SPA) |
-| `blazer-server.toml` | Default config fallback baked into the image |
-| `docker-compose.yml` | Minimal single-container compose for local testing |
-| `server/` | Production deployment example (persistent volumes, config) |
+| `Dockerfile.blazer-runner` | Sandbox runner image for the Coder |
+| `recipes/` | Optional tool images (FreeCAD, KiCad, OpenSCAD, TeX Live) |
+| `server/` | Production deployment example: compose, example config, `.env.example`, auto-deploy notes. `server/blazer-server.toml` is also baked into the image as the last-resort default |
+
+Your real config (models, keys, ports) lives on your server, not in this repo.
 
 ## Local testing
 

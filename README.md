@@ -80,6 +80,21 @@ cp examples/client.example.toml blazer-client.toml # mode = "direct" or "server"
 ./target/release/blazer
 ```
 
+## Where things are
+
+| Folder | What's inside | Go there to… |
+|--------|---------------|--------------|
+| `crates/` | The Rust code: `blazer-core` (the agent), `blazer-server`, `blazer-client` (the terminal UI), `blazer-common`, `blazer-extras` (optional connectors: YouTube, GitHub, mail…), `blazer-rag`, `blazer-mcp`, `blazer-mcp-server`, `blazer-runner` (the Coder sandbox) | read or change how Blazer works |
+| `web/` | The web app (SvelteKit) | change the browser UI |
+| `examples/` | Every example config, ready to copy | set Blazer up |
+| `docs/` | Guides and design notes — start at [docs/README.md](docs/README.md) | learn how something works |
+| `deploy/` | Docker images and a production compose — see [deploy/README.md](deploy/README.md) | run Blazer on a server |
+| `prompts/` | The system prompts per mode and profile | tune what the agent is told |
+| `skills/` | Skills shipped with Blazer | see or add built-in skills |
+| `themes/` | Terminal UI color themes | add a theme |
+
+Your own config (models, keys, server addresses) never goes in the repo: it lives in `~/.blazer/` or on your server.
+
 ## Configuration
 
 - **`blazer-server.toml`** — `[server]` host/port + `web_dir`; `[providers.*]` (local llama.cpp, OpenRouter, MiniMax, …); `[storage]` data dirs; `[agent]` behaviour. Secrets come from `api_key_env` or `~/.blazer/auth.json`, never the file.

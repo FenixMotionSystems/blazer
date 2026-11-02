@@ -1,7 +1,8 @@
 # =============================================================================
-# Dockerfile.blazer-server — para server
+# Dockerfile.blazer-server
 #
-# Build context: raíz del repositorio (deploy/docker-compose.yml usa `context: ..`)
+# Build context: raíz del repositorio
+#   docker build -f deploy/Dockerfile.blazer-server .
 #
 # Etapas:
 #   1. builder  — compila el binario Rust en release
@@ -168,7 +169,7 @@ RUN mkdir -p \
 # volume), and blazer reads them at lowest precedence, so anything the
 # user installs shadows them instead of being overwritten on deploy.
 COPY skills/ ./skills/
-COPY deploy/blazer-server.toml ./config/blazer-server.toml
+COPY deploy/server/blazer-server.toml ./config/blazer-server.toml
 
 EXPOSE 3000
 

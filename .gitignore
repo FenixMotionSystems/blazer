@@ -89,3 +89,6 @@ test/
 # Local dev config (use deploy/server/blazer-server.toml as template)
 blazer-server.toml
 tool_permissions.json
+
+# Local Claude Code settings: personal, never in the repo.
+/.claude/
