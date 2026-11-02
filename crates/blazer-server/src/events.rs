@@ -22,6 +22,9 @@ pub(crate) const MAX_EVENT_BYTES: usize = 64 * 1024;
 /// Retention: the newest of these survive, whichever limit comes first.
 const MAX_EVENTS: usize = 5_000;
 const MAX_AGE_DAYS: i64 = 30;
+/// Pruned rows tolerated on file before one rewrite brings it back to the
+/// retained set: keeps a mailbox at capacity at one line per POST.
+const COMPACT_AFTER: usize = 256;
 
 /// How many events a read returns when the caller does not say.
 const DEFAULT_LIMIT: usize = 100;
@@ -143,6 +146,9 @@ struct Inner {
     /// Last id handed out, as its UUIDv7 integer. Keeps ids strictly
     /// increasing even within the same millisecond, so "posterior a id" holds.
     last_id: u128,
+    /// Pruned rows still on file since the last rewrite: the slack that keeps
+    /// appends cheap (see `COMPACT_AFTER`).
+    retired: usize,
 }
 
 impl EventStore {
@@ -152,11 +158,19 @@ impl EventStore {
         if prune(&mut events) {
             rewrite_file(&path, &events);
         }
-        let last_id = events.iter().filter_map(|e| id_number(&e.id)).max().unwrap_or(0);
+        let last_id = events
+            .iter()
+            .filter_map(|e| id_number(&e.id))
+            .max()
+            .unwrap_or(0);
         let (tx, _) = tokio::sync::broadcast::channel(256);
         Self {
             path,
-            inner: Mutex::new(Inner { events, last_id }),
+            inner: Mutex::new(Inner {
+                events,
+                last_id,
+                retired: 0,
+            }),
             tx,
         }
     }
@@ -176,11 +190,16 @@ impl EventStore {
             (stored.ts.as_str(), stored.id.as_str()) <= (event.ts.as_str(), event.id.as_str())
         });
         inner.events.insert(idx, Arc::clone(&event));
-        if prune(&mut inner.events) {
-            // The pruned log differs from the file: rewrite it whole.
+        let before = inner.events.len();
+        prune(&mut inner.events);
+        append_line(&self.path, &event);
+        // The file keeps pruned rows as slack instead of being rewritten on
+        // every POST: at capacity that would rewrite the whole 5.000-line log
+        // per event. When the slack piles up, one rewrite brings it back.
+        inner.retired += before - inner.events.len();
+        if inner.retired >= COMPACT_AFTER {
             rewrite_file(&self.path, &inner.events);
-        } else {
-            append_line(&self.path, &event);
+            inner.retired = 0;
         }
         // To the live streams while still holding the lock: broadcast delivery
         // order must match id order, or a slower writer's event is dropped by
@@ -276,11 +295,7 @@ pub(crate) fn router<S>(store: Arc<EventStore>) -> axum::Router<S> {
 
 fn error(status: axum::http::StatusCode, message: &str) -> axum::response::Response {
     use axum::response::IntoResponse;
-    (
-        status,
-        axum::Json(serde_json::json!({ "error": message })),
-    )
-        .into_response()
+    (status, axum::Json(serde_json::json!({ "error": message }))).into_response()
 }
 
 /// `POST /api/events` — validate the Nexus envelope, store it (the server
@@ -315,7 +330,10 @@ pub(crate) async fn list_events_handler(
         Ok(limit) => limit,
         Err(message) => return error(axum::http::StatusCode::BAD_REQUEST, &message),
     };
-    let since = query.get("since").map(String::as_str).filter(|s| !s.is_empty());
+    let since = query
+        .get("since")
+        .map(String::as_str)
+        .filter(|s| !s.is_empty());
     let stored = store.events_after(since, limit);
     let events: Vec<&Event> = stored.iter().map(|e| e.as_ref()).collect();
     axum::Json(serde_json::json!({ "events": events })).into_response()
@@ -347,8 +365,9 @@ pub(crate) fn event_stream(
     store: Arc<EventStore>,
     last_id: Option<String>,
     heartbeat: std::time::Duration,
-) -> impl futures::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>> + Send + 'static
-{
+) -> impl futures::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>>
+       + Send
+       + 'static {
     // Subscribe before taking the pending snapshot: an event that lands in
     // between shows up in both and the `id <= last` filter drops the overlap.
     // The other order would leave a hole that nothing ever fills.
@@ -356,39 +375,38 @@ pub(crate) fn event_stream(
     let pending: std::collections::VecDeque<Arc<Event>> =
         store.events_after(last_id.as_deref(), usize::MAX).into();
     // The first tick of an interval fires at once; start one beat out instead.
-    let beats = tokio::time::interval_at(
-        tokio::time::Instant::now() + heartbeat,
-        heartbeat,
-    );
+    let beats = tokio::time::interval_at(tokio::time::Instant::now() + heartbeat, heartbeat);
     futures::stream::unfold(
-        (store, pending, rx, beats, last_id),
-        |(store, mut pending, mut rx, mut beats, mut last_id)| async move {
+        // The dedupe cursor tracks what THIS connection has sent, never the
+        // client's Last-Event-ID: a bogus id must not mute the stream forever.
+        (store, pending, rx, beats, None::<String>),
+        |(store, mut pending, mut rx, mut beats, mut sent)| async move {
             loop {
                 if let Some(event) = pending.pop_front() {
-                    last_id = Some(event.id.clone());
-                    return Some((Ok(sse_frame(&event)), (store, pending, rx, beats, last_id)));
+                    sent = Some(event.id.clone());
+                    return Some((Ok(sse_frame(&event)), (store, pending, rx, beats, sent)));
                 }
                 tokio::select! {
                     item = rx.recv() => match item {
                         Ok(event) => {
                             // A frame replayed just now must not go out twice.
-                            if last_id.as_deref().is_some_and(|last| event.id.as_str() <= last) {
+                            if sent.as_deref().is_some_and(|last| event.id.as_str() <= last) {
                                 continue;
                             }
-                            last_id = Some(event.id.clone());
-                            return Some((Ok(sse_frame(&event)), (store, pending, rx, beats, last_id)));
+                            sent = Some(event.id.clone());
+                            return Some((Ok(sse_frame(&event)), (store, pending, rx, beats, sent)));
                         }
                         // Fell behind the channel: refill from the mailbox, so
                         // the client sees a gap only if it is not listening.
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                            pending = store.events_after(last_id.as_deref(), usize::MAX).into();
+                            pending = store.events_after(sent.as_deref(), usize::MAX).into();
                             continue;
                         }
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
                     },
                     _ = beats.tick() => {
                         let beat = axum::response::sse::Event::default().comment("heartbeat");
-                        return Some((Ok(beat), (store, pending, rx, beats, last_id)));
+                        return Some((Ok(beat), (store, pending, rx, beats, sent)));
                     }
                 }
             }
@@ -399,7 +417,9 @@ pub(crate) fn event_stream(
 /// One event as one SSE frame: `id: <id>` plus `data: <json>`.
 fn sse_frame(event: &Event) -> axum::response::sse::Event {
     let json = serde_json::to_string(event).unwrap_or_default();
-    axum::response::sse::Event::default().id(event.id.clone()).data(json)
+    axum::response::sse::Event::default()
+        .id(event.id.clone())
+        .data(json)
 }
 
 fn append_line(path: &std::path::Path, event: &Event) {
@@ -407,11 +427,20 @@ fn append_line(path: &std::path::Path, event: &Event) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    match std::fs::OpenOptions::new().create(true).append(true).open(path) {
+    match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
         Ok(mut file) => {
             let line = serde_json::to_string(event).unwrap_or_default();
             if let Err(e) = writeln!(file, "{line}") {
-                warn!("cannot append event {} to {}: {}", event.id, path.display(), e);
+                warn!(
+                    "cannot append event {} to {}: {}",
+                    event.id,
+                    path.display(),
+                    e
+                );
             }
         }
         Err(e) => warn!("cannot open {}: {}", path.display(), e),
@@ -513,10 +542,7 @@ mod tests {
         assert_eq!(event.event_type, "github.pr.opened");
         assert_eq!(event.severity, "info");
         assert_eq!(event.title, "PR nueva");
-        assert_eq!(
-            event.entity.unwrap().id,
-            "FenixMotionSystems/blazer#12"
-        );
+        assert_eq!(event.entity.unwrap().id, "FenixMotionSystems/blazer#12");
         assert_eq!(
             event.payload["url"],
             "https://github.com/FenixMotionSystems/blazer/pull/12"
@@ -630,7 +656,10 @@ mod tests {
         drop(store);
 
         // A crash mid-write tears the next line inside a multibyte character.
-        let mut file = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
         std::io::Write::write_all(&mut file, b"{\"title\": \"cortado \xc3").unwrap();
         drop(file);
 
@@ -681,6 +710,45 @@ mod tests {
             delivered, stored,
             "the stream must deliver every event, in id order"
         );
+    }
+
+    #[tokio::test]
+    async fn a_bogus_last_event_id_does_not_mute_the_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(EventStore::open(dir.path().join("events.jsonl")));
+        // A hostile or foreign Last-Event-ID sorts above every real id: the
+        // stream must still deliver, or the connection is silently dead.
+        let stream = event_stream(
+            Arc::clone(&store),
+            Some("zzz".to_string()),
+            std::time::Duration::from_secs(60),
+        );
+        let response = axum::response::sse::Sse::new(stream).into_response();
+        store.append(parse_event(envelope().to_string().as_bytes()).unwrap());
+        let frames = stream_frames(response, 1).await;
+        assert!(
+            frames[0].contains("\"title\""),
+            "a bogus Last-Event-ID must not drop live events: {:?}",
+            frames[0]
+        );
+    }
+
+    #[test]
+    fn the_file_keeps_slack_and_compacts_when_it_piles_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("events.jsonl");
+        let store = store_in(dir.path());
+        let lines = |path: &std::path::Path| std::fs::read_to_string(path).unwrap().lines().count();
+        for _ in 0..MAX_EVENTS + COMPACT_AFTER - 1 {
+            store.append(parse_event(envelope().to_string().as_bytes()).unwrap());
+        }
+        // Slack is tolerated instead of rewriting the file on every POST...
+        assert_eq!(lines(&path), MAX_EVENTS + COMPACT_AFTER - 1);
+        assert_eq!(store.events_after(None, usize::MAX).len(), MAX_EVENTS);
+        // ...and one more retired row trips the compaction.
+        store.append(parse_event(envelope().to_string().as_bytes()).unwrap());
+        assert_eq!(lines(&path), MAX_EVENTS);
+        assert_eq!(store.events_after(None, usize::MAX).len(), MAX_EVENTS);
     }
 
     #[test]
@@ -850,10 +918,7 @@ mod tests {
         let (status, body) = call(&app, post_request(envelope().to_string())).await;
         assert_eq!(status, StatusCode::CREATED);
         let saved: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert!(
-            saved["id"].as_str().unwrap().starts_with("evt_"),
-            "{saved}"
-        );
+        assert!(saved["id"].as_str().unwrap().starts_with("evt_"), "{saved}");
         assert_eq!(saved["title"], "PR nueva");
         assert_eq!(saved["type"], "github.pr.opened");
     }
@@ -1055,7 +1120,11 @@ mod tests {
         let id = saved["id"].as_str().unwrap();
 
         let frames = stream_frames(response, 1).await;
-        assert!(frames[0].starts_with(&format!("id: {id}\n")), "{}", frames[0]);
+        assert!(
+            frames[0].starts_with(&format!("id: {id}\n")),
+            "{}",
+            frames[0]
+        );
         assert!(
             frames[0].contains(r#""title":"PR nueva""#),
             "the frame carries the event: {}",
