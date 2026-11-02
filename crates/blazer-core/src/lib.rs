@@ -94,3 +94,8 @@ pub use session_manager::{AgentHandle, SessionManager};
 
 pub mod user_hooks;
 pub use user_hooks::UserConfigurableHook;
+
+/// Whether this build carries the connectors (`blazer-extras`, the `extras`
+/// feature). Without them the connectors show as unavailable and their tools
+/// are never offered.
+pub const EXTRAS_COMPILED: bool = cfg!(feature = "extras");

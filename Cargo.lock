@@ -758,6 +758,7 @@ dependencies = [
  "async-trait",
  "base64",
  "blazer-common",
+ "blazer-extras",
  "chromiumoxide",
  "chrono",
  "dirs",
@@ -784,6 +785,28 @@ dependencies = [
  "uuid",
  "walkdir",
  "which",
+]
+
+[[package]]
+name = "blazer-extras"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "blazer-common",
+ "chrono",
+ "dirs",
+ "futures",
+ "glob",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "urlencoding",
+ "uuid",
+ "walkdir",
 ]
 
 [[package]]

@@ -24,6 +24,7 @@ WORKDIR /build
 COPY Cargo.toml Cargo.lock ./
 COPY crates/blazer-common/Cargo.toml   crates/blazer-common/Cargo.toml
 COPY crates/blazer-core/Cargo.toml     crates/blazer-core/Cargo.toml
+COPY crates/blazer-extras/Cargo.toml   crates/blazer-extras/Cargo.toml
 COPY crates/blazer-server/Cargo.toml   crates/blazer-server/Cargo.toml
 COPY crates/blazer-client/Cargo.toml   crates/blazer-client/Cargo.toml
 COPY crates/blazer-mcp/Cargo.toml      crates/blazer-mcp/Cargo.toml
@@ -33,6 +34,7 @@ COPY crates/blazer-rag/Cargo.toml      crates/blazer-rag/Cargo.toml
 RUN mkdir -p \
     crates/blazer-common/src \
     crates/blazer-core/src \
+    crates/blazer-extras/src \
     crates/blazer-server/src \
     crates/blazer-client/src \
     crates/blazer-mcp/src \
@@ -42,6 +44,7 @@ RUN mkdir -p \
     && echo 'fn main() {}' > crates/blazer-runner/src/main.rs \
     && echo '' > crates/blazer-common/src/lib.rs \
     && echo '' > crates/blazer-core/src/lib.rs \
+    && echo '' > crates/blazer-extras/src/lib.rs \
     && echo '' > crates/blazer-mcp/src/lib.rs \
     && echo '' > crates/blazer-rag/src/lib.rs \
     && echo 'fn main() {}' > crates/blazer-client/src/main.rs

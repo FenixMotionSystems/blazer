@@ -98,6 +98,9 @@ fn list_text(lang: &LanguageIdentifier, config: &ConnectorsConfig) -> String {
         };
         lines.push(format!("  {description}"));
     }
+    if !blazer_core::EXTRAS_COMPILED {
+        lines.push(i18n::t_simple(lang, "extras-unavailable").into_owned());
+    }
     lines.push(i18n::t_simple(lang, "extras-hint").into_owned());
     lines.join("\n")
 }

@@ -25,6 +25,8 @@ pub(crate) fn connectors_json(config: &ConnectorsConfig) -> serde_json::Value {
                 "description": connector.description,
                 "tools": connector.tools.iter().map(|t| t.name()).collect::<Vec<_>>(),
                 "enabled": config.is_enabled(connector.id),
+                // False when this server was built without `blazer-extras`.
+                "available": blazer_core::EXTRAS_COMPILED,
             })
         })
         .collect();
@@ -85,6 +87,7 @@ mod tests {
             .expect("youtube is listed");
         assert_eq!(youtube["name"], "YouTube");
         assert_eq!(youtube["enabled"], false);
+        assert_eq!(youtube["available"], blazer_core::EXTRAS_COMPILED);
         assert!(
             youtube["tools"]
                 .as_array()

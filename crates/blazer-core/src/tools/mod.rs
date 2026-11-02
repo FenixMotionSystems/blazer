@@ -102,12 +102,8 @@ pub mod task_registry;
 pub mod web;
 pub mod workspace;
 pub mod workspace_guide;
-pub mod youtube;
-pub mod storage;
-pub mod contacts;
-pub mod github;
-pub mod figma;
-pub mod mail;
+#[cfg(feature = "extras")]
+use blazer_extras::{contacts, figma, github, mail, storage, youtube};
 
 pub use ask_user::*;
 pub use bash::*;
@@ -1258,6 +1254,7 @@ impl ToolExecutor {
                     ))
                 }
             }
+            #[cfg(feature = "extras")]
             ToolType::YoutubeSearch => {
                 let remote_url = self.server_tool_base_url.lock().unwrap().clone();
                 if remote_url.is_some() {
@@ -1270,6 +1267,7 @@ impl ToolExecutor {
                     ))
                 }
             }
+            #[cfg(feature = "extras")]
             ToolType::YoutubeInspect => {
                 let remote_url = self.server_tool_base_url.lock().unwrap().clone();
                 if remote_url.is_some() {
@@ -1294,6 +1292,7 @@ impl ToolExecutor {
                     ))
                 }
             }
+            #[cfg(feature = "extras")]
             ToolType::YoutubeFrames => {
                 let remote_url = self.server_tool_base_url.lock().unwrap().clone();
                 // Prefer local extraction when yt-dlp + ffmpeg are installed on this
@@ -1329,6 +1328,7 @@ impl ToolExecutor {
                 }
             }
 
+            #[cfg(feature = "extras")]
             ToolType::StorageRead => {
                 let remote_url = self.server_tool_base_url.lock().unwrap().clone();
                 if remote_url.is_some() {
@@ -1348,6 +1348,7 @@ impl ToolExecutor {
                 }
             }
 
+            #[cfg(feature = "extras")]
             ToolType::StorageWrite => {
                 let remote_url = self.server_tool_base_url.lock().unwrap().clone();
                 if remote_url.is_some() {
@@ -1362,6 +1363,7 @@ impl ToolExecutor {
                 }
             }
 
+            #[cfg(feature = "extras")]
             ToolType::ContactsRead => {
                 let remote_url = self.server_tool_base_url.lock().unwrap().clone();
                 if remote_url.is_some() {
@@ -1371,6 +1373,7 @@ impl ToolExecutor {
                 }
             }
 
+            #[cfg(feature = "extras")]
             ToolType::ContactsWrite => {
                 let remote_url = self.server_tool_base_url.lock().unwrap().clone();
                 if remote_url.is_some() {
@@ -1380,6 +1383,7 @@ impl ToolExecutor {
                 }
             }
 
+            #[cfg(feature = "extras")]
             ToolType::GithubRead => {
                 let remote_url = self.server_tool_base_url.lock().unwrap().clone();
                 if remote_url.is_some() {
@@ -1400,6 +1404,7 @@ impl ToolExecutor {
                 }
             }
 
+            #[cfg(feature = "extras")]
             ToolType::GithubWrite => {
                 let remote_url = self.server_tool_base_url.lock().unwrap().clone();
                 if remote_url.is_some() {
@@ -1420,6 +1425,7 @@ impl ToolExecutor {
                 }
             }
 
+            #[cfg(feature = "extras")]
             ToolType::FigmaInspect => {
                 let remote_url = self.server_tool_base_url.lock().unwrap().clone();
                 if remote_url.is_some() {
@@ -1433,6 +1439,7 @@ impl ToolExecutor {
                 }
             }
 
+            #[cfg(feature = "extras")]
             ToolType::FigmaExport => {
                 let remote_url = self.server_tool_base_url.lock().unwrap().clone();
                 if remote_url.is_some() {
@@ -1460,6 +1467,7 @@ impl ToolExecutor {
                 }
             }
 
+            #[cfg(feature = "extras")]
             ToolType::MailRead => {
                 let remote_url = self.server_tool_base_url.lock().unwrap().clone();
                 if remote_url.is_some() {
@@ -1469,6 +1477,7 @@ impl ToolExecutor {
                 }
             }
 
+            #[cfg(feature = "extras")]
             ToolType::MailWrite => {
                 let remote_url = self.server_tool_base_url.lock().unwrap().clone();
                 if remote_url.is_some() {
@@ -1477,6 +1486,24 @@ impl ToolExecutor {
                     mail::mail_write(&args).await.map(|r| r.output)
                 }
             }
+
+            #[cfg(not(feature = "extras"))]
+            ToolType::YoutubeSearch
+            | ToolType::YoutubeInspect
+            | ToolType::YoutubeFrames
+            | ToolType::StorageRead
+            | ToolType::StorageWrite
+            | ToolType::ContactsRead
+            | ToolType::ContactsWrite
+            | ToolType::GithubRead
+            | ToolType::GithubWrite
+            | ToolType::FigmaInspect
+            | ToolType::FigmaExport
+            | ToolType::MailRead
+            | ToolType::MailWrite => Err(anyhow::anyhow!(
+                "`{}` is a connector, and this Blazer was built without extras (the `extras` feature).",
+                tool.name()
+            )),
 
             ToolType::GenerateImage => {
                 let receipt =

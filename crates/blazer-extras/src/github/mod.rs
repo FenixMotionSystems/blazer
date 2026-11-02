@@ -835,3 +835,6 @@ mod tests {
         assert!(file_res.output.contains("[workspace]"));
     }
 }
+
+/// What this connector teaches the model when it is on.
+pub const GUIDE: &str = include_str!("guide.md");

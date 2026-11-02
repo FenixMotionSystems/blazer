@@ -760,6 +760,7 @@ extras-desc-contacts = Address book resolving names, aliases, roles and organiza
 extras-desc-github = Inspect repositories, issues, pull requests, diffs and GitHub Actions checks, or create issues, PRs and comments.
 extras-desc-figma = Inspect Figma designs (node trees, auto-layout, hex color tokens, typography) and export PNG/SVG frames into vision.
 extras-desc-mail = List, search and read emails and threads (mail-hub or local/JMAP store) with untrusted-content isolation, and draft or send replies.
+extras-unavailable = This TUI was built without extras: connectors cannot be used even when switched on.
 extras-usage = usage: /extras | /extras <id> on|off
 extras-no-home = There is no user folder to keep the connectors in.
 extras-save-failed = Could not save { $path }: { $error }

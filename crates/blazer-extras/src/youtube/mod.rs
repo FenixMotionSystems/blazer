@@ -21,7 +21,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio::process::Command;
 
-use super::bash::blazer_tmp_dir;
+use crate::blazer_tmp_dir;
 
 const DEFAULT_SEARCH_RESULTS: usize = 5;
 const MAX_SEARCH_RESULTS: usize = 10;
@@ -1840,3 +1840,6 @@ And here is the benchmark chart.
         assert!(frames_out.contains("dimensions:"));
     }
 }
+
+/// What this connector teaches the model when it is on.
+pub const GUIDE: &str = include_str!("guide.md");

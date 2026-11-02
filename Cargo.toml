@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/blazer-common",
     "crates/blazer-core",
+    "crates/blazer-extras",
     "crates/blazer-server",
     "crates/blazer-client",
     "crates/blazer-mcp",

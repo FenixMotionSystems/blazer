@@ -1233,3 +1233,6 @@ mod tests {
         server.abort();
     }
 }
+
+/// What this connector teaches the model when it is on.
+pub const GUIDE: &str = include_str!("guide.md");

@@ -10,6 +10,7 @@
     description: string;
     tools: string[];
     enabled: boolean;
+    available?: boolean;
   };
 
   const copy = $derived(copyFor(app.locale));
@@ -91,6 +92,9 @@
             <div class="cx-name">{connector.name}</div>
             <div class="cx-desc">{(copy as Record<string, string>)[`connectorDesc_${connector.id}`] ?? connector.description}</div>
             <div class="cx-tools">{connector.tools.join(' · ')}</div>
+            {#if connector.available === false}
+              <div class="cx-error">{copy.connectorsUnavailable}</div>
+            {/if}
             {#if rowErrors[connector.id]}
               <div class="cx-error">{rowErrors[connector.id]}</div>
             {/if}
@@ -101,7 +105,7 @@
               role="switch"
               aria-label={connector.name}
               checked={connector.enabled}
-              disabled={busyId !== null}
+              disabled={busyId !== null || connector.available === false}
               onchange={(e) => toggle(connector, e.currentTarget)}
             />
             <span class="cx-track" aria-hidden="true"><span class="cx-knob"></span></span>

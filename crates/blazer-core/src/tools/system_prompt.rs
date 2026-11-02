@@ -82,12 +82,30 @@ const ACTING_FOR_THE_PERSON: &str = include_str!("prompts/acting-for-the-person.
 const COMPUTER_USE_SKILL: &str = include_str!("prompts/computer-use.md");
 const BROWSER_USE_SKILL: &str = include_str!("prompts/browser-use.md");
 const WEB_LINKS_SKILL: &str = include_str!("prompts/web-links.md");
-const YOUTUBE_SKILL: &str = include_str!("prompts/youtube.md");
-const STORAGE_SKILL: &str = include_str!("prompts/storage.md");
-const CONTACTS_SKILL: &str = include_str!("prompts/contacts.md");
-const GITHUB_SKILL: &str = include_str!("prompts/github.md");
-const FIGMA_SKILL: &str = include_str!("prompts/figma.md");
-const MAIL_SKILL: &str = include_str!("prompts/mail.md");
+#[cfg(feature = "extras")]
+const YOUTUBE_SKILL: &str = blazer_extras::youtube::GUIDE;
+#[cfg(not(feature = "extras"))]
+const YOUTUBE_SKILL: &str = "";
+#[cfg(feature = "extras")]
+const STORAGE_SKILL: &str = blazer_extras::storage::GUIDE;
+#[cfg(not(feature = "extras"))]
+const STORAGE_SKILL: &str = "";
+#[cfg(feature = "extras")]
+const CONTACTS_SKILL: &str = blazer_extras::contacts::GUIDE;
+#[cfg(not(feature = "extras"))]
+const CONTACTS_SKILL: &str = "";
+#[cfg(feature = "extras")]
+const GITHUB_SKILL: &str = blazer_extras::github::GUIDE;
+#[cfg(not(feature = "extras"))]
+const GITHUB_SKILL: &str = "";
+#[cfg(feature = "extras")]
+const FIGMA_SKILL: &str = blazer_extras::figma::GUIDE;
+#[cfg(not(feature = "extras"))]
+const FIGMA_SKILL: &str = "";
+#[cfg(feature = "extras")]
+const MAIL_SKILL: &str = blazer_extras::mail::GUIDE;
+#[cfg(not(feature = "extras"))]
+const MAIL_SKILL: &str = "";
 
 fn default_prompt_tools(surface: Option<&str>, workload: Option<PromptWorkload>) -> Vec<ToolType> {
     default_prompt_tools_for(
@@ -95,6 +113,11 @@ fn default_prompt_tools(surface: Option<&str>, workload: Option<PromptWorkload>)
         workload,
         &blazer_common::connectors::ConnectorsConfig::load(),
     )
+}
+
+/// A connector tool can only be offered when this build has the extras.
+fn extras_can_run(tool: &ToolType) -> bool {
+    crate::EXTRAS_COMPILED || blazer_common::connectors::connector_of(tool).is_none()
 }
 
 /// `default_prompt_tools` against the given connector switches: a connector
@@ -107,7 +130,7 @@ fn default_prompt_tools_for(
     ToolType::all()
         .iter()
         .filter(|tool| should_expose_in_prompt(tool, surface, workload, false))
-        .filter(|tool| connectors.allows_tool(tool))
+        .filter(|tool| connectors.allows_tool(tool) && extras_can_run(tool))
         .filter(|tool| !is_computer_use_tool(tool) || is_computer_use_enabled())
         .filter(|tool| !is_browser_tool(tool) || is_browser_enabled())
         // Offering a tool that can only answer "this runtime has no RAG" wastes
@@ -447,7 +470,7 @@ pub(crate) fn prompt_tools_from_host_manifest_for(
                 .and_then(ToolType::from_name)
         })
         .filter(|tool| should_expose_in_prompt(tool, surface.as_deref(), workload, research_turn))
-        .filter(|tool| connectors.allows_tool(tool))
+        .filter(|tool| connectors.allows_tool(tool) && extras_can_run(tool))
         .filter(|tool| !is_computer_use_tool(tool) || is_computer_use_enabled())
         .filter(|tool| !is_browser_tool(tool) || is_browser_enabled())
         // Offering a tool that can only answer "this runtime has no RAG" wastes
@@ -1498,6 +1521,7 @@ mod tests {
         config
     }
 
+    #[cfg(feature = "extras")]
     #[test]
     fn youtube_tools_exposed_across_surfaces_when_switched_on_and_inject_guide() {
         let web_tools =
@@ -1515,6 +1539,16 @@ mod tests {
         let guide = specialized_tool_guides(&[ToolType::YoutubeInspect]);
         assert!(guide.contains("Using YouTube for technical reviews"));
         assert!(guide.contains("Sharing links"));
+    }
+
+    // Built without `blazer-extras`, a connector switched on is still never
+    // offered: there is nothing to run it.
+    #[cfg(not(feature = "extras"))]
+    #[test]
+    fn without_extras_a_switched_on_connector_is_not_offered() {
+        let tools = default_prompt_tools_for(Some("web"), Some(PromptWorkload::Chat), &youtube_on());
+        assert!(!tools.contains(&ToolType::YoutubeSearch));
+        assert!(tools.contains(&ToolType::WebSearch));
     }
 
     #[test]
@@ -1539,6 +1573,6 @@ mod tests {
         assert!(from_manifest.contains(&ToolType::WebSearch));
         assert!(!from_manifest.contains(&ToolType::YoutubeSearch));
         let on = prompt_tools_from_host_manifest_for(Some(manifest), &youtube_on());
-        assert!(on.contains(&ToolType::YoutubeSearch));
+        assert_eq!(on.contains(&ToolType::YoutubeSearch), crate::EXTRAS_COMPILED);
     }
 }

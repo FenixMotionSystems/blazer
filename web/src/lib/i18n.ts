@@ -14,6 +14,7 @@ export const I18N = {
     connectorsLoadError: 'No se pudieron cargar los conectores',
     connectorsEmpty: 'No hay conectores disponibles',
     connectorsSaveError: 'No se pudo cambiar el conector',
+    connectorsUnavailable: 'No disponible: este servidor se compiló sin extras.',
     // Nav
     chat: 'Chat',
     coder: 'Coder',
@@ -546,6 +547,7 @@ export const I18N = {
     connectorsLoadError: 'Could not load connectors',
     connectorsEmpty: 'No connectors available',
     connectorsSaveError: 'Could not change the connector',
+    connectorsUnavailable: 'Unavailable: this server was built without extras.',
     // Nav
     chat: 'Chat',
     coder: 'Coder',

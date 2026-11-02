@@ -867,3 +867,6 @@ mod tests {
         assert!(import_res.output.contains("1 added"));
     }
 }
+
+/// What this connector teaches the model when it is on.
+pub const GUIDE: &str = include_str!("guide.md");

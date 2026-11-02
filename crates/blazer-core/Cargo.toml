@@ -7,6 +7,8 @@ license.workspace = true
 
 [dependencies]
 blazer-common = { path = "../blazer-common" }
+# Optional connectors (YouTube, storage, contacts, GitHub, Figma, mail).
+blazer-extras = { path = "../blazer-extras", optional = true }
 
 serde.workspace = true
 serde_json.workspace = true
@@ -60,7 +62,10 @@ portable-pty = "0.9"
 async-trait = "0.1"
 
 [features]
-default = []
+# The connectors are extras, not core: on by default, off with
+# `--no-default-features` (calls then answer "built without extras").
+default = ["extras"]
+extras = ["dep:blazer-extras"]
 mock = []  # Enable mock agent for testing
 computer-use = ["mk", "image"]
 browser = ["chromiumoxide", "image"]
