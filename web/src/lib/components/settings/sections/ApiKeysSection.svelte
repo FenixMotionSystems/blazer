@@ -1,5 +1,6 @@
 <script lang="ts">
   import { copyFor } from '$lib/i18n';
+  import { copyText } from '$lib/clipboard';
   import { app } from '$lib/stores/app.svelte';
   import {
     auth,
@@ -112,12 +113,7 @@
 
   async function copyFresh() {
     if (!freshKey) return;
-    try {
-      await navigator.clipboard.writeText(freshKey.key);
-      copied = true;
-    } catch {
-      copied = false;
-    }
+    copied = await copyText(freshKey.key);
   }
 </script>
 

@@ -2,6 +2,9 @@
   import type { CanvasState, CanvasSnapshot } from '$lib/types';
   import { activeCanvas } from '$lib/types';
   import { downloadBaseName } from '$lib/downloadName';
+  import { copyFor } from '$lib/i18n';
+  import { copyText } from '$lib/clipboard';
+  import { app } from '$lib/stores/app.svelte';
   import { exportMenuFor, requestDocx, type ExportFormat } from '$lib/canvasExport';
   import { tableOfContents } from '$lib/tableOfContents';
   import { conn, effectiveServerUrl, serverAuthHeaders } from '$lib/stores/connection.svelte';
@@ -112,12 +115,8 @@
       return;
     }
     if (format === 'copy') {
-      try {
-        await navigator.clipboard.writeText(current.content);
-        flash('copied');
-      } catch (e) {
-        flash('failed', (e as Error).message);
-      }
+      if (await copyText(current.content)) flash('copied');
+      else flash('failed', copyFor(app.locale).copyFailed);
       return;
     }
     // Word — the only format that needs the server.

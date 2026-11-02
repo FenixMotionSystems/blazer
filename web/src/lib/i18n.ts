@@ -217,6 +217,7 @@ export const I18N = {
     research: '🔍 Investiga un tema',
     // ChatPane
     copied: 'Copiado',
+    copyFailed: 'No se pudo copiar',
     copyResponse: 'Copiar respuesta',
     chatgptAuthMode: 'Cuenta ChatGPT',
     chatgptTitle: 'Cuenta de ChatGPT',
@@ -761,6 +762,7 @@ export const I18N = {
     research: '🔍 Research a topic',
     // ChatPane
     copied: 'Copied',
+    copyFailed: 'Could not copy',
     copyResponse: 'Copy response',
     chatgptAuthMode: 'ChatGPT account',
     chatgptTitle: 'ChatGPT account',
