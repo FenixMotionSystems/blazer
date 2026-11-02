@@ -5,8 +5,7 @@ use tokio::sync::Mutex;
 
 // Re-export tool types from blazer-common (single source of truth)
 pub use blazer_common::tools::{
-    AppSettings, AppToolConfig, BashConfig, BashPermission, PermissionEvaluator, PermissionResult,
-    ProjectToolConfig, SecurityRules, ToolType,
+    BashConfig, BashPermission, PermissionResult, SecurityRules, ToolType,
 };
 
 /// Whether anything in this process has wired a knowledge backend.
