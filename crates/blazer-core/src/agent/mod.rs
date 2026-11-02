@@ -1,7 +1,7 @@
 pub mod types;
 pub use types::*;
-mod doom_loop;
 pub mod canvas_stream;
+mod doom_loop;
 pub mod goal;
 
 /// Strip `<think>`/`<thinking>` blocks, which local models put before the
@@ -422,6 +422,23 @@ pub fn always_requires_approval(tool_type: &ToolType) -> bool {
             | ToolType::GithubWrite
             | ToolType::StorageWrite
     )
+}
+
+/// Whether a call asks a person, once the person's own rules are counted.
+/// `by_mode` is what the permission mode alone decided; `must_ask` covers the
+/// fixed always-ask tools and critical bash, which no `allow` rule can skip.
+/// An `ask` rule asks in every mode, YOLO included.
+pub fn approval_with_rules(
+    by_mode: bool,
+    verdict: &blazer_common::permission_rules::RuleVerdict,
+    must_ask: bool,
+) -> bool {
+    use blazer_common::permission_rules::RuleVerdict;
+    match verdict {
+        RuleVerdict::Ask(_) => true,
+        RuleVerdict::Allow(_) => must_ask,
+        RuleVerdict::Deny(_) | RuleVerdict::None => by_mode,
+    }
 }
 
 fn allows_tool_without_host_approval_pure(
@@ -1774,20 +1791,29 @@ impl Agent {
                     parts.push(format!("### {name}\n{}", body.trim()));
                 }
                 // Gone since, or over budget: named, to reload if needed.
-                _ => parts.push(format!("### {name}\n(load it again with skill_read if you still need it)")),
+                _ => parts.push(format!(
+                    "### {name}\n(load it again with skill_read if you still need it)"
+                )),
             }
         }
         (!parts.is_empty()).then(|| parts.join("\n\n"))
     }
 
     /// `skill_proposals`: the skills Blazer proposed in this session.
-    pub(crate) fn execute_skill_proposals(&self, args: &serde_json::Value) -> anyhow::Result<String> {
+    pub(crate) fn execute_skill_proposals(
+        &self,
+        args: &serde_json::Value,
+    ) -> anyhow::Result<String> {
         use crate::skill_proposals::{ProposalStatus, SkillProposals};
         let store = SkillProposals::in_state_dir(&crate::session::session_state_dir(
             self.session.base_dir(),
             self.session.session_id(),
         ));
-        match args.get("action").and_then(|v| v.as_str()).unwrap_or("list") {
+        match args
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("list")
+        {
             "list" => {
                 let proposals = store.all();
                 if proposals.is_empty() {
@@ -3387,7 +3413,10 @@ impl Agent {
                     ..Default::default()
                 };
                 let first = request(max_tokens);
-                match self.run_compaction_call(first, reason.clone(), trigger).await {
+                match self
+                    .run_compaction_call(first, reason.clone(), trigger)
+                    .await
+                {
                     Some(text) => text,
                     None => match self
                         .run_compaction_call(request(None), reason.clone(), trigger)
@@ -3459,7 +3488,8 @@ impl Agent {
         // The prefix is rewritten anyway: the next build freezes the skills
         // and memory as they are now, instead of a note on every turn about
         // what changed since the session began.
-        let state = crate::session::session_state_dir(self.session.base_dir(), self.session.session_id());
+        let state =
+            crate::session::session_state_dir(self.session.base_dir(), self.session.session_id());
         for frozen in ["skills_prompt.md", "memory_prompt.md"] {
             let _ = std::fs::remove_file(state.join(frozen));
         }
@@ -7887,7 +7917,12 @@ mod host_reminder_tests {
         let store_dir = tempfile::TempDir::new().unwrap();
         let state = crate::session::session_state_dir(store_dir.path(), "s");
         crate::skill_proposals::SkillProposals::in_state_dir(&state)
-            .add("deploy-server", "ops", "Push the server to aura.", "## Steps\n1. git push")
+            .add(
+                "deploy-server",
+                "ops",
+                "Push the server to aura.",
+                "## Steps\n1. git push",
+            )
             .unwrap();
         let build = || {
             let (event_tx, _event_rx) = mpsc::channel(8);
@@ -7901,20 +7936,25 @@ mod host_reminder_tests {
                 .expect("agent builds")
         };
         let next_turn = build();
-        assert!(next_turn
-            .pending_system_reminders
-            .iter()
-            .any(|note| note.contains("deploy-server") && note.contains("ONLY if the person accepts")));
+        assert!(next_turn.pending_system_reminders.iter().any(
+            |note| note.contains("deploy-server") && note.contains("ONLY if the person accepts")
+        ));
         let mut later = build();
         assert!(
-            !later.pending_system_reminders.iter().any(|n| n.contains("deploy-server")),
+            !later
+                .pending_system_reminders
+                .iter()
+                .any(|n| n.contains("deploy-server")),
             "told on one turn only"
         );
 
         let listing = later
             .execute_skill_proposals(&serde_json::json!({"action": "list"}))
             .unwrap();
-        assert!(listing.contains("P1") && listing.contains("git push"), "{listing}");
+        assert!(
+            listing.contains("P1") && listing.contains("git push"),
+            "{listing}"
+        );
         later
             .execute_skill_proposals(&serde_json::json!({"action": "save", "id": "P1"}))
             .unwrap();
@@ -7960,7 +8000,10 @@ mod host_reminder_tests {
             .execute_todo_tool(ToolType::TodoLists, &serde_json::json!({"list_id": "L1"}))
             .unwrap();
         assert!(inside.contains("paleta deep"), "{inside}");
-        assert!(now.todo_list.list_id().is_empty(), "looking does not take it");
+        assert!(
+            now.todo_list.list_id().is_empty(),
+            "looking does not take it"
+        );
     }
 
     // Design 2026-09-18 / decided 2026-10-26: two sessions in one project each
@@ -8977,6 +9020,22 @@ mod approval_gating_tests {
     }
 
     #[test]
+    fn the_persons_rules_adjust_what_the_mode_decided() {
+        use blazer_common::permission_rules::RuleVerdict;
+        let ask = RuleVerdict::Ask("bash(git push*)".into());
+        let allow = RuleVerdict::Allow("bash(cargo *)".into());
+        // `ask` asks even when the mode (YOLO) would not.
+        assert!(approval_with_rules(false, &ask, false));
+        // `allow` skips the question the mode (Ask) would have asked…
+        assert!(!approval_with_rules(true, &allow, false));
+        // …but never for the fixed always-ask tools or critical bash.
+        assert!(approval_with_rules(true, &allow, true));
+        // No rule: the mode decides.
+        assert!(approval_with_rules(true, &RuleVerdict::None, false));
+        assert!(!approval_with_rules(false, &RuleVerdict::None, false));
+    }
+
+    #[test]
     fn generating_media_spends_money_so_it_always_asks() {
         // Decided 2026-09-28: generation asks in every mode, YOLO included,
         // and on the web's blanket-allow; the card is where the person can
@@ -9320,7 +9379,10 @@ mod compacted_history_tests {
         );
         let again = native.clone();
         let names = skills_loaded_in(&[native, ChatMessage::text("user", "hola"), text, again]);
-        assert_eq!(names, vec!["deploy-server".to_string(), "probe-gpu".to_string()]);
+        assert_eq!(
+            names,
+            vec!["deploy-server".to_string(), "probe-gpu".to_string()]
+        );
     }
 
     #[test]
@@ -9331,7 +9393,11 @@ mod compacted_history_tests {
             Some("### deploy-server\n## Steps\n1. push"),
             &[],
         );
-        assert!(h[0].content.contains("## Steps\n1. push"), "{}", h[0].content);
+        assert!(
+            h[0].content.contains("## Steps\n1. push"),
+            "{}",
+            h[0].content
+        );
     }
 
     #[test]

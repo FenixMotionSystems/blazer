@@ -98,7 +98,7 @@ Your own config (models, keys, server addresses) never goes in the repo: it live
 ## Configuration
 
 - **`blazer-server.toml`** — `[server]` host/port + `web_dir`; `[providers.*]` (local llama.cpp, OpenRouter, MiniMax, …); `[storage]` data dirs; `[agent]` behaviour. Secrets come from `api_key_env` or `~/.blazer/auth.json`, never the file.
-- **`blazer-client.toml`** — TUI: `connection.mode` (`direct`/`server`/`offline`), which provider/model each mode uses, language and theme, the skills toggle, and per-model context/output-token overrides. Tool permissions are **not** here — they live in `tool_permissions.json`.
+- **`blazer-client.toml`** — TUI: `connection.mode` (`direct`/`server`/`offline`), which provider/model each mode uses, language and theme, the skills toggle, and per-model context/output-token overrides. Tool permissions are **not** here — they are deny/ask/allow rules in `~/.blazer/permissions.json` (and `.blazer/permissions.json` per project), editable from Settings → Permissions in the web or `/permisos` in the TUI; see `examples/permissions.example.json`.
 - **`examples/blazer-providers.example.json`** — the provider catalog (copy and edit).
 
 See `examples/server.example.toml` / `examples/client.example.toml` for fully commented examples.

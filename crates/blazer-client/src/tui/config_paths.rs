@@ -21,7 +21,7 @@ pub fn find_client_config_path() -> Option<std::path::PathBuf> {
         // full of settings that did nothing. `[tools] bash_timeout` was the
         // worst of them: it sat where a reader would look for tool limits
         // while enforcing none. Real tool permissions live in
-        // `tool_permissions.json`.
+        // `~/.blazer/permissions.json` (`/permisos`).
         let default_config = r#"[connection]
 mode = "direct"
 provider = "custom"

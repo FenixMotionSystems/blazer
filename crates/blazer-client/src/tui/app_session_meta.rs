@@ -10,7 +10,7 @@ impl App {
             // `chat | ask | edit | auto | plan`, which left "yolo" to fall
             // into the catch-all below and come back as "chat" — so a YOLO
             // session was decided as a chat session, and a chat session runs
-            // `permissions.should_approve()` against `tool_permissions.json`
+            // the old `tool_permissions.json` check (removed 2026-11-02)
             // instead of honouring what the agent already decided. That is why
             // `bash` kept asking for approval with YOLO on: the mode string
             // that says "ask about nothing" was never seen as itself.
@@ -26,8 +26,8 @@ impl App {
     /// relabelling only the TUI left a "yolo" session asking for every bash
     /// call until the next message (2026-10-26).
     pub(super) fn set_active_session_mode(&mut self, new_mode: &str) {
-        let is_coordinator = self.active_session_id.is_some()
-            && self.swarm_coordinator_id == self.active_session_id;
+        let is_coordinator =
+            self.active_session_id.is_some() && self.swarm_coordinator_id == self.active_session_id;
         if let Some(s) = self.active_session_mut() {
             s.mode = new_mode.to_string();
             if let Some(tx) = s.agent_host_tx.as_ref().filter(|_| !is_coordinator) {
@@ -410,25 +410,6 @@ impl App {
             ));
         });
     }
-
-    pub(super) fn load_permissions(&mut self) {
-        // 1) Per-project: tool_permissions.json en CWD
-        if let Ok(content) = std::fs::read_to_string("tool_permissions.json") {
-            if let Ok(perms) = serde_json::from_str::<ToolPermissions>(&content) {
-                self.permissions = Some(perms);
-                return;
-            }
-        }
-        // 2) Global: config_dir / blazer / tool_permissions.json
-        if let Some(base) = dirs::config_dir().map(|d| d.join("blazer")) {
-            std::fs::create_dir_all(&base).ok();
-            if let Ok(content) = std::fs::read_to_string(base.join("tool_permissions.json")) {
-                if let Ok(perms) = serde_json::from_str::<ToolPermissions>(&content) {
-                    self.permissions = Some(perms);
-                }
-            }
-        }
-    }
 }
 
 /// Naming inputs from a transcript: first/last user messages and last
@@ -572,7 +553,7 @@ mod tests {
     /// Every mode the picker offers must survive normalisation as itself.
     ///
     /// `yolo` did not: it fell through to "chat", and the tool-approval gate
-    /// reads this string. A "chat" session consults `tool_permissions.json`
+    /// reads this string. A "chat" session used to consult `tool_permissions.json`
     /// for `bash`, so YOLO kept asking about every `grep` — the agent had
     /// already said no approval was needed and the client overruled it.
     ///

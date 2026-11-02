@@ -376,7 +376,7 @@ edit-desc = ✍ Edit    - Auto reads and edits
 auto-desc = ⚡ Auto    - Autonomous; asks only for dangerous calls
 yolo-desc = 🔥 YOLO    - Asks nothing (except spending and skills)
 plan-desc = 📋 Plan    - Read-only and exploration
-chat-desc = 💬 Chat    - Per tool_permissions
+chat-desc = 💬 Chat    - Asks before writing; your /permissions rules apply
 
 # ==============================================================================
 # Chat render (continued)
@@ -647,7 +647,7 @@ cmd-buffer-cleared = Visual buffer cleared. The agent keeps its context.
 cmd-new-session-ready = New session ready.
 cmd-mode-activated = Mode activated: { $mode }  —  { $desc }
 cmd-mode-invalid = Invalid mode '{ $mode }'. Options: chat | ask | edit | auto | yolo | plan
-cmd-mode-desc-chat = 💬 chat with auto-approval per tool_permissions
+cmd-mode-desc-chat = 💬 chat: reads freely, asks for the rest; your /permissions rules apply
 cmd-mode-desc-ask = ✋ asks UI confirmation for each tool
 cmd-mode-desc-edit = ✍ automatic reads and edits; bash/git with UI review
 cmd-mode-desc-auto = ⚡ autonomous; asks only for dangerous calls
@@ -1051,8 +1051,8 @@ help-cmd-matrix-detail = Replays the startup screen's character rain for two sec
 
 # Modes
 help-mode-chat-title = chat
-help-mode-chat-summary = Default mode: follows tool_permissions.json rules.
-help-mode-chat-detail = The standard mode. Tool permissions are determined by the tool_permissions.json configuration file.
+help-mode-chat-summary = Default mode: reads without asking, asks for the rest.
+help-mode-chat-detail = The standard mode. Reading never asks; the rest asks as the agent decides. In every mode, your /permissions rules can deny, ask for or allow specific tools and commands.
 
 help-mode-ask-title = ask
 help-mode-ask-summary = Asks for UI confirmation on every tool use.
@@ -1410,3 +1410,21 @@ skill-cmd-status-saved = saved
 skill-cmd-status-rejected = dropped
 skill-cmd-status-open = not saved
 skill-cmd-usage = Usage: `/skill`, `/skill yes [Pn]`, `/skill no [Pn]`.
+
+perm-user = Your rules
+perm-project = This project's rules
+perm-none = (none)
+perm-deny = Deny
+perm-ask = Ask
+perm-allow = Allow
+perm-hint = Deny is always refused, YOLO included. Ask asks in every mode. Allow never asks (except spending money, touching skills, writing outside, or critical commands). The strictest wins. Examples: /permissions deny bash(rm -rf *) · /permissions allow bash(cargo test*) · /permissions project ask write_file(config/**) · /permissions remove <rule>
+perm-added = Rule { $rule } added to { $list }. It applies from the next call.
+perm-removed = Rule { $rule } removed.
+perm-not-found = There is no rule { $rule }.
+perm-usage = usage: /permissions | /permissions [project] deny|ask|allow <rule> | /permissions [project] remove <rule>
+perm-no-home = No home folder to keep the permissions in.
+perm-save-failed = Could not save { $path }: { $error }
+cmddesc-permissions = Your permission rules: deny, ask or allow tools and commands — /permissions deny|ask|allow <rule>
+help-cmd-permissions-title = /permissions, /permisos, /perm
+help-cmd-permissions-summary = Your rules to deny, ask for or allow specific tools and commands.
+help-cmd-permissions-detail = They sit above the session mode. Deny is always refused, YOLO included; Ask asks in every mode; Allow never asks (spending money, touching skills, writing outside and critical commands still ask). A rule is a tool name (web_fetch) or a name with a pattern (bash(git push*), write_file(secrets/**)). /permissions lists them; /permissions deny|ask|allow <rule> adds one of yours and /permissions project … one for the project; /permissions remove <rule> removes it. Saved in ~/.blazer/permissions.json and .blazer/permissions.json at the repo root; the strictest wins.

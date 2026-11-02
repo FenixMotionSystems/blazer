@@ -876,7 +876,7 @@ mod shipped_client_example {
         // `[modes]`, `[tools]`, `[sessions]` and `[workspace]` keys, none of
         // which any code read — and `[tools]` listed `bash_forbidden`, which
         // reads as a safety control and enforced nothing. Real tool
-        // permissions live in tool_permissions.json.
+        // permissions live in ~/.blazer/permissions.json (`/permisos`).
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .and_then(|p| p.parent())

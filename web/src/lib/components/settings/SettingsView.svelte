@@ -16,6 +16,7 @@
   import ResearchSection from './sections/ResearchSection.svelte';
   import DesignSection from './sections/DesignSection.svelte';
   import ConnectorsSection from './sections/ConnectorsSection.svelte';
+  import PermissionsSection from './sections/PermissionsSection.svelte';
   import {
     settingsData,
     fetchAssets,
@@ -245,7 +246,7 @@
 
   const isServerMode = $derived(isServerConnectionMode(conn.config));
 
-  type SettingsSection = 'connection' | 'account' | 'providers' | 'routing' | 'research' | 'capabilities' | 'general' | 'design' | 'memory' | 'skills' | 'connectors' | 'mcp' | 'assets';
+  type SettingsSection = 'connection' | 'account' | 'providers' | 'routing' | 'research' | 'capabilities' | 'general' | 'design' | 'memory' | 'skills' | 'connectors' | 'permissions' | 'mcp' | 'assets';
   let activeSection = $state<SettingsSection>('connection');
 
   const NAV_SECTIONS = $derived(
@@ -262,6 +263,7 @@
       { id: 'memory'      as SettingsSection, label: 'Memoria' },
       { id: 'skills'      as SettingsSection, label: 'Skills' },
       { id: 'connectors' as SettingsSection, label: copy.connectorsTab },
+      { id: 'permissions' as SettingsSection, label: copy.permissionsTab },
       { id: 'mcp'         as SettingsSection, label: 'MCP' },
     ].filter((s) => s.id === 'general' || s.id === 'design' || s.id === 'connection' || isServerMode)
   );
@@ -356,6 +358,10 @@
 
     {#if activeSection === 'connectors' && isServerMode}
       <ConnectorsSection />
+    {/if}
+
+    {#if activeSection === 'permissions' && isServerMode}
+      <PermissionsSection />
     {/if}
 
     {#if activeSection === 'general'}

@@ -1108,7 +1108,8 @@ impl Agent {
                 // of <tool_call> text. Filter them through the same prompt
                 // allowlist the text parser applies, then enter the SAME
                 // pipeline below (approval, hooks, dispatch) unchanged.
-                let mut effective_native_calls: Vec<blazer_common::llm::NativeToolCall> = if native {
+                let mut effective_native_calls: Vec<blazer_common::llm::NativeToolCall> = if native
+                {
                     filter_native_calls(&native_calls, &self.callable_tools)
                 } else {
                     Vec::new()
@@ -1118,10 +1119,8 @@ impl Agent {
                 // on "Verifico…"). A call that parses to an offered tool is the
                 // model's own request, read exactly: it runs as a native call
                 // with an id of ours, through the same pipeline.
-                let calls_written_as_text = native
-                    && native_calls.is_empty()
-                    && !self.callable_tools.is_empty()
-                    && {
+                let calls_written_as_text =
+                    native && native_calls.is_empty() && !self.callable_tools.is_empty() && {
                         effective_native_calls = parse_tool_calls(
                             &strip_thinking_blocks(&full_response),
                             &self.callable_tools,
@@ -1888,8 +1887,29 @@ impl Agent {
                             )
                         })
                     });
-                    if let Some(reason) =
-                        guarded.or_else(|| self.blocked_tool_reason(&tool_type, &call.name))
+                    // The person's own rules (~/.blazer/permissions.json and the
+                    // project's .blazer/permissions.json). Read on every call so an
+                    // edit takes effect without restarting anything.
+                    let rule_verdict =
+                        blazer_common::permission_rules::PermissionRules::load_effective(
+                            self.workspace_dir.as_deref(),
+                        )
+                        .evaluate(
+                            &tool_type,
+                            &call.arguments,
+                            &blazer_common::permission_rules::RuleContext {
+                                workspace_root: self.workspace_dir.clone(),
+                            },
+                        );
+                    let rule_denied = match &rule_verdict {
+                        blazer_common::permission_rules::RuleVerdict::Deny(rule) => Some(format!(
+                            "Blocked by the person's permission rule `{rule}` (deny list in permissions.json). Do not retry it: take another route, or tell the person what you needed and why."
+                        )),
+                        _ => None,
+                    };
+                    if let Some(reason) = guarded
+                        .or(rule_denied)
+                        .or_else(|| self.blocked_tool_reason(&tool_type, &call.name))
                     {
                         let _ = self
                             .event_tx
@@ -2000,16 +2020,45 @@ impl Agent {
                         }
                         _ => (None, None),
                     };
-                    let requires_approval = risk_based
-                        .unwrap_or_else(|| self.tool_requires_approval(&tool_type))
-                        || doom_loop_detected;
+                    let critical_bash = tool_type == ToolType::Bash
+                        && crate::tools::classify_bash_command(
+                            tool_request_args
+                                .get("command")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(""),
+                        ) == crate::tools::RiskLevel::Critical;
+                    let by_mode =
+                        risk_based.unwrap_or_else(|| self.tool_requires_approval(&tool_type));
+                    let requires_approval = super::approval_with_rules(
+                        by_mode,
+                        &rule_verdict,
+                        super::always_requires_approval(&tool_type) || critical_bash,
+                    ) || doom_loop_detected;
+                    let rule_asks = matches!(
+                        rule_verdict,
+                        blazer_common::permission_rules::RuleVerdict::Ask(_)
+                    );
+                    if !requires_approval && !doom_loop_detected {
+                        if let blazer_common::permission_rules::RuleVerdict::Allow(rule) =
+                            &rule_verdict
+                        {
+                            if by_mode {
+                                approval_origin = format!("autoapproved_by_rule:{rule}");
+                            }
+                        }
+                    }
 
                     // A subagent has nobody to ask: its approvals used to be
                     // auto-granted, which let critical bash and always-ask
                     // tools through unseen. Anything that genuinely needs a
                     // human is refused and sent back to the parent instead.
-                    let needs_human =
-                        super::always_requires_approval(&tool_type) || risk_based == Some(true);
+                    let needs_human = super::always_requires_approval(&tool_type)
+                        || risk_based == Some(true)
+                            && !matches!(
+                                rule_verdict,
+                                blazer_common::permission_rules::RuleVerdict::Allow(_)
+                            )
+                        || rule_asks;
                     if self.is_subagent && needs_human {
                         let reason = "Esta acción necesita la aprobación de una persona y un \
                                       subagente no puede pedirla. No la repitas: devuelve al \
@@ -2789,7 +2838,9 @@ impl Agent {
                         }
                     }
                     if self.goal_review.is_none()
-                        && self.goal_rounds.is_multiple_of(super::goal::GOAL_REVIEW_EVERY)
+                        && self
+                            .goal_rounds
+                            .is_multiple_of(super::goal::GOAL_REVIEW_EVERY)
                     {
                         self.goal_review = Some(tokio::spawn(super::goal::run_goal_review(
                             self.goal_judge(),
@@ -3259,7 +3310,14 @@ pub(crate) mod native_loop_tests {
         );
         let provider = Arc::new(ScriptedProvider::new(
             (0..4)
-                .map(|_| vec![StreamEvent::Token { content: read.clone() }, done()])
+                .map(|_| {
+                    vec![
+                        StreamEvent::Token {
+                            content: read.clone(),
+                        },
+                        done(),
+                    ]
+                })
                 .collect(),
         ));
         let (event_tx, mut event_rx) = mpsc::channel(512);
@@ -3276,7 +3334,9 @@ pub(crate) mod native_loop_tests {
         let mut stopped = false;
         while let Some(event) = event_rx.recv().await {
             match event {
-                AgentMessage::SkillNotice { text } if text.contains("Turno detenido") => stopped = true,
+                AgentMessage::SkillNotice { text } if text.contains("Turno detenido") => {
+                    stopped = true
+                }
                 AgentMessage::ResponseComplete { .. } => ended = true,
                 _ => {}
             }
@@ -3293,13 +3353,22 @@ pub(crate) mod native_loop_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_turns_kept_by_a_compaction_survive_a_reload() {
         let dir = tempfile::tempdir().unwrap();
-        let answer = |text: &str| vec![StreamEvent::Token { content: text.into() }, done()];
+        let answer = |text: &str| {
+            vec![
+                StreamEvent::Token {
+                    content: text.into(),
+                },
+                done(),
+            ]
+        };
         let provider = Arc::new(ScriptedProvider::new(vec![
             answer("a1"),
             answer("a2"),
             answer("a3"),
             answer("informe final del deck"),
-            answer("<BRIEF>deck</BRIEF><EVENTS>four turns</EVENTS><CURRENT_STATE>idle</CURRENT_STATE>"),
+            answer(
+                "<BRIEF>deck</BRIEF><EVENTS>four turns</EVENTS><CURRENT_STATE>idle</CURRENT_STATE>",
+            ),
         ]));
         let build = |provider: Arc<ScriptedProvider>| {
             let (event_tx, mut event_rx) = mpsc::channel(256);
@@ -3317,7 +3386,10 @@ pub(crate) mod native_loop_tests {
             agent.run_with_images(turn.into(), vec![]).await.unwrap();
         }
         assert!(agent
-            .force_compaction(CompactionReason::Manual, crate::session::CompactionTrigger::Manual)
+            .force_compaction(
+                CompactionReason::Manual,
+                crate::session::CompactionTrigger::Manual
+            )
             .await
             .unwrap());
         let live = agent.history.clone();
@@ -3325,10 +3397,17 @@ pub(crate) mod native_loop_tests {
 
         let reloaded = build(Arc::new(ScriptedProvider::new(vec![])));
         assert!(
-            reloaded.history.iter().any(|m| m.content.contains("informe final del deck")),
+            reloaded
+                .history
+                .iter()
+                .any(|m| m.content.contains("informe final del deck")),
             "the last reply is still there after a reload"
         );
-        assert_eq!(reloaded.history.len(), live.len(), "reload sees what the live agent saw");
+        assert_eq!(
+            reloaded.history.len(),
+            live.len(),
+            "reload sees what the live agent saw"
+        );
     }
 
     // 2026-10-31, Javiju: skills and memory saved mid-session were only ever
@@ -3338,7 +3417,14 @@ pub(crate) mod native_loop_tests {
     #[tokio::test]
     async fn a_compaction_freezes_skills_and_memory_again() {
         let dir = tempfile::tempdir().unwrap();
-        let answer = |text: &str| vec![StreamEvent::Token { content: text.into() }, done()];
+        let answer = |text: &str| {
+            vec![
+                StreamEvent::Token {
+                    content: text.into(),
+                },
+                done(),
+            ]
+        };
         let provider = Arc::new(ScriptedProvider::new(vec![
             answer("a1"),
             answer("a2"),
@@ -3361,7 +3447,10 @@ pub(crate) mod native_loop_tests {
             agent.run_with_images(turn.into(), vec![]).await.unwrap();
         }
         assert!(agent
-            .force_compaction(CompactionReason::Manual, crate::session::CompactionTrigger::Manual)
+            .force_compaction(
+                CompactionReason::Manual,
+                crate::session::CompactionTrigger::Manual
+            )
             .await
             .unwrap());
         assert!(!state.join("skills_prompt.md").exists());
@@ -3374,7 +3463,14 @@ pub(crate) mod native_loop_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_saved_goal_is_judged_by_the_session_model_until_met() {
         let dir = tempfile::tempdir().unwrap();
-        let answer = |text: &str| vec![StreamEvent::Token { content: text.into() }, done()];
+        let answer = |text: &str| {
+            vec![
+                StreamEvent::Token {
+                    content: text.into(),
+                },
+                done(),
+            ]
+        };
         let provider = Arc::new(ScriptedProvider::new(vec![
             answer("done, I think"),
             answer("FAIL: nothing shows the server answering"),
@@ -3398,7 +3494,10 @@ pub(crate) mod native_loop_tests {
 
         let mut finished = None;
         while let Ok(event) = event_rx.try_recv() {
-            if let AgentMessage::GoalFinished { achieved, reason, .. } = event {
+            if let AgentMessage::GoalFinished {
+                achieved, reason, ..
+            } = event
+            {
                 finished = Some((achieved, reason));
             }
         }
@@ -3410,7 +3509,9 @@ pub(crate) mod native_loop_tests {
             .history
             .iter()
             .any(|m| m.content.contains("[Goal check]") && m.content.contains(":8080")));
-        assert!(super::super::goal::GoalStore::in_state_dir(&state).load().is_none());
+        assert!(super::super::goal::GoalStore::in_state_dir(&state)
+            .load()
+            .is_none());
     }
 
     /// Compaction used to send its own system prompt and the history pasted
@@ -3508,7 +3609,12 @@ pub(crate) mod native_loop_tests {
         ];
         let provider = Arc::new(ScriptedProvider::new(vec![
             canvas_turn,
-            vec![StreamEvent::Token { content: "Listo.".into() }, done()],
+            vec![
+                StreamEvent::Token {
+                    content: "Listo.".into(),
+                },
+                done(),
+            ],
         ]));
         let (event_tx, mut event_rx) = mpsc::channel(256);
         let mut agent = AgentBuilder::new()
@@ -3526,7 +3632,10 @@ pub(crate) mod native_loop_tests {
             }
             seen
         });
-        agent.run_with_images("haz una página".into(), vec![]).await.unwrap();
+        agent
+            .run_with_images("haz una página".into(), vec![])
+            .await
+            .unwrap();
         drop(agent);
         let seen = collector.await.unwrap();
         let previews: Vec<&AgentMessage> = seen
@@ -6275,6 +6384,77 @@ pub(crate) mod native_loop_tests {
 
     /// Guardrails hold even in the most permissive mode: the call is refused
     /// before any approval logic, nothing is written, and the model is told why.
+    /// A `deny` rule in the project's `.blazer/permissions.json` refuses the
+    /// call in YOLO, without asking, and tells the model which rule did it.
+    #[tokio::test]
+    async fn a_project_deny_rule_refuses_even_in_yolo() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join(".git")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".blazer")).unwrap();
+        std::fs::write(
+            dir.path().join(".blazer").join("permissions.json"),
+            r#"{"deny": ["write_file(secrets/**)"]}"#,
+        )
+        .unwrap();
+        let target = dir.path().join("secrets").join("key.txt");
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "r1".into(),
+                    name: "write_file".into(),
+                    arguments: serde_json::json!({
+                        "path": "secrets/key.txt",
+                        "content": "x",
+                    }),
+                }]),
+                done(),
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "ok".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().join("sessions"))
+            .session_id("rules-deny".into())
+            .workspace_dir(dir.path().to_path_buf())
+            .permission_mode(PermissionMode::Yolo)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("agent builds");
+
+        agent
+            .run_with_images("guarda la clave".to_string(), vec![])
+            .await
+            .expect("turn completes");
+
+        assert!(!target.exists(), "a denied write must never happen");
+        let mut refused = false;
+        let mut asked = false;
+        while let Ok(msg) = event_rx.try_recv() {
+            match msg {
+                AgentMessage::ToolCompleted { result, .. } => {
+                    if result
+                        .error
+                        .as_deref()
+                        .is_some_and(|e| e.contains("write_file(secrets/**)"))
+                    {
+                        refused = true;
+                    }
+                }
+                AgentMessage::ToolRequest { .. } => asked = true,
+                _ => {}
+            }
+        }
+        assert!(refused, "the model must be told which rule refused it");
+        assert!(!asked, "a denied call is never offered for approval");
+    }
+
     #[tokio::test]
     async fn guardrails_refuse_a_protected_write_even_in_bypass_mode() {
         let dir = tempfile::TempDir::new().unwrap();

@@ -4494,8 +4494,16 @@ mod tests {
         );
         // The description must say what the guide is and is not.
         let desc = ToolType::WorkspaceGuide.description();
-        for needle in ["neither memory", "skills", "project docs", "ACTIVE workspace"] {
-            assert!(desc.contains(needle), "description lacks {needle:?}: {desc}");
+        for needle in [
+            "neither memory",
+            "skills",
+            "project docs",
+            "ACTIVE workspace",
+        ] {
+            assert!(
+                desc.contains(needle),
+                "description lacks {needle:?}: {desc}"
+            );
         }
     }
 
@@ -4511,7 +4519,10 @@ mod tests {
             "workspace_guide",
             "first result",
         ] {
-            assert!(desc.contains(needle), "description lacks {needle:?}: {desc}");
+            assert!(
+                desc.contains(needle),
+                "description lacks {needle:?}: {desc}"
+            );
         }
     }
 
@@ -5981,59 +5992,6 @@ impl PermissionEvaluator {
     }
 }
 
-// =============================================================================
-// Legacy compatibility
-// =============================================================================
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ToolPermissions {
-    pub version: String,
-    pub auto_execute: PermissionGroup,
-    pub require_confirmation: PermissionGroup,
-    pub forbidden: PermissionGroup,
-    pub bash_rules: BashRules,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PermissionGroup {
-    pub tools: Vec<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BashRules {
-    pub auto_execute: Vec<String>,
-    pub require_confirmation: Vec<String>,
-    pub forbidden: Vec<String>,
-}
-
-impl ToolPermissions {
-    pub fn should_approve(&self, tool: &ToolType, args: &serde_json::Value) -> bool {
-        let name = tool.name();
-
-        if self.forbidden.tools.contains(&name.to_string()) {
-            return true;
-        }
-
-        if matches!(*tool, ToolType::Bash | ToolType::WorkspaceExec) {
-            if let Some(command) = args.get("command").and_then(|v| v.as_str()) {
-                let base_cmd = command.split_whitespace().next().unwrap_or("");
-                if self.bash_rules.auto_execute.contains(&base_cmd.to_string())
-                    || self.bash_rules.auto_execute.contains(&command.to_string())
-                {
-                    return false;
-                }
-                return true;
-            }
-        }
-
-        if self.auto_execute.tools.contains(&name.to_string()) {
-            return false;
-        }
-
-        true
-    }
-}
-
 /// The shipped example configs must actually parse.
 ///
 /// These files are a promise to anyone cloning the repo: copy this, edit the
@@ -6061,21 +6019,18 @@ mod shipped_example_configs {
     }
 
     #[test]
-    fn tool_permissions_example_parses() {
-        let text = read_example("tool_permissions.example.json");
-        let parsed: super::ToolPermissions =
-            serde_json::from_str(&text).expect("tool_permissions.example.json no longer parses");
-        // Not just "it deserialised": serde would happily accept an empty
-        // object for a struct of defaults, which is exactly how an example
-        // rots into saying nothing.
+    fn permissions_example_parses_and_every_rule_is_valid() {
+        let text = read_example("permissions.example.json");
+        let parsed: crate::permission_rules::PermissionRules =
+            serde_json::from_str(&text).expect("permissions.example.json no longer parses");
         assert!(
-            !parsed.auto_execute.tools.is_empty(),
-            "the example lists no auto-executing tools, so it demonstrates nothing"
+            !parsed.is_empty(),
+            "the example shows no rules, so it demonstrates nothing"
         );
-        assert!(
-            !parsed.forbidden.tools.is_empty(),
-            "the example lists no forbidden tools"
-        );
+        for rule in parsed.deny.iter().chain(&parsed.ask).chain(&parsed.allow) {
+            crate::permission_rules::validate_rule(rule)
+                .unwrap_or_else(|e| panic!("example rule {rule}: {e}"));
+        }
     }
 
     #[test]

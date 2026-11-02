@@ -1,0 +1,17 @@
+{
+  "deny": [
+    "bash(rm -rf *)",
+    "bash(npm publish*)",
+    "write_file(.env*)"
+  ],
+  "ask": [
+    "bash(git push*)",
+    "git(push*)",
+    "web_fetch"
+  ],
+  "allow": [
+    "bash(cargo test*)",
+    "bash(cargo check*)",
+    "bash(npm run *)"
+  ]
+}

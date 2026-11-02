@@ -255,9 +255,33 @@ impl App {
                 // unasked in auto (2026-10-26).
                 let always_asks = blazer_core::agent::always_requires_approval(&tt);
                 let is_generation = matches!(tt, ToolType::GenerateImage | ToolType::GenerateVideo);
+                // The person's own rules (`/permisos`): `ask` asks in every
+                // mode, `allow` never asks. For bash the agent already counted
+                // them (and kept critical commands asking) in `requires_approval`.
+                let rule_verdict =
+                    blazer_common::permission_rules::PermissionRules::load_effective(Some(
+                        &Self::current_workspace_dir(),
+                    ))
+                    .evaluate(
+                        &tt,
+                        &args,
+                        &blazer_common::permission_rules::RuleContext {
+                            workspace_root: Some(Self::current_workspace_dir()),
+                        },
+                    );
+                let rule_asks = matches!(
+                    rule_verdict,
+                    blazer_common::permission_rules::RuleVerdict::Ask(_)
+                );
+                let rule_allows = matches!(
+                    rule_verdict,
+                    blazer_common::permission_rules::RuleVerdict::Allow(_)
+                );
                 let needs_approval = match mode.as_str() {
                     _ if always_asks => true,
+                    _ if rule_asks => true,
                     _ if matches!(tt, ToolType::Bash) => requires_approval,
+                    _ if rule_allows => false,
                     "ask" => !matches!(tt, ToolType::AskUser),
                     "auto" => false,
                     "edit" => {
@@ -300,15 +324,7 @@ impl App {
                             | ToolType::AskUser
                     ),
                     _ if session_approved_contains => false,
-                    _ if is_chat_mode => {
-                        if tt.is_read_only() {
-                            false
-                        } else if let Some(perms) = &self.permissions {
-                            perms.should_approve(&tt, &args)
-                        } else {
-                            requires_approval
-                        }
-                    }
+                    _ if is_chat_mode => !tt.is_read_only() && requires_approval,
                     _ => requires_approval,
                 };
 
@@ -1110,9 +1126,19 @@ impl App {
             } => {
                 self.active_goal_objective = None;
                 let msg = if achieved {
-                    tr!(self, "goal-finished-met", objective = objective, reason = reason)
+                    tr!(
+                        self,
+                        "goal-finished-met",
+                        objective = objective,
+                        reason = reason
+                    )
                 } else {
-                    tr!(self, "goal-finished-impossible", objective = objective, reason = reason)
+                    tr!(
+                        self,
+                        "goal-finished-impossible",
+                        objective = objective,
+                        reason = reason
+                    )
                 }
                 .into_owned();
                 self.push_system_message(msg);
@@ -1328,8 +1354,16 @@ mod tool_call_pending_tests {
         );
         let s = app.sessions.get(&sid).unwrap();
         let stream = s.streaming_response.as_ref().expect("stream alive");
-        let tool = stream.tool_results.iter().find(|t| t.id == "t-skill").expect("card");
-        assert!(matches!(tool.status, ToolStatus::AwaitingApproval), "{:?}", tool.status);
+        let tool = stream
+            .tool_results
+            .iter()
+            .find(|t| t.id == "t-skill")
+            .expect("card");
+        assert!(
+            matches!(tool.status, ToolStatus::AwaitingApproval),
+            "{:?}",
+            tool.status
+        );
     }
 
     // P11 — the matching ToolRequest clears partial_tool so the

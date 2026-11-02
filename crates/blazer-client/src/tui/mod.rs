@@ -57,8 +57,10 @@ mod app_compaction;
 mod app_compaction_helpers;
 mod app_context_metrics;
 mod app_cost_modal;
+mod app_extras;
 mod app_generation_approval;
 mod app_generation_tiers_modal;
+mod app_goal;
 mod app_help;
 mod app_history;
 mod app_input;
@@ -69,6 +71,7 @@ mod app_mcp_picker;
 mod app_message_state;
 mod app_model_picker;
 mod app_model_selection;
+mod app_permissions;
 mod app_probe;
 mod app_provider_picker;
 mod app_recap;
@@ -79,15 +82,13 @@ mod app_session_meta;
 mod app_session_picker;
 mod app_session_spend;
 mod app_session_state;
-mod app_spend;
-mod app_todo;
-mod app_extras;
-mod app_goal;
 mod app_skill;
+mod app_spend;
 mod app_status_modal;
 mod app_sync_modal;
 mod app_task_models_modal;
 mod app_theme;
+mod app_todo;
 mod app_tool_approval;
 mod app_undo_redo;
 mod app_usage;
@@ -124,8 +125,8 @@ use blazer_common::{
 use blazer_common::{
     build_memory_prompt_with_options, build_system_prompt_with_workspace, ChatMessage,
     ClientMessage, MemoryRoot, MemoryScope, MessageRole, PromptExecutionMode, PromptProfile,
-    PromptWorkload, Session, ToolExecution, ToolExecutionResult, ToolMetadata, ToolPermissions,
-    ToolStatus, ToolType,
+    PromptWorkload, Session, ToolExecution, ToolExecutionResult, ToolMetadata, ToolStatus,
+    ToolType,
 };
 use blazer_common::{expand_env_placeholders, load_dotenv_for_path};
 use blazer_core::lsp::hook::LspDiagnosticsHook;
@@ -449,7 +450,6 @@ pub struct App {
     modal_rendered_area: Option<Rect>,
 
     // Permissions
-    permissions: Option<ToolPermissions>,
 
     // Command menu (open with /, selected index)
     command_menu_selected: Option<usize>,
@@ -728,7 +728,6 @@ impl Default for App {
             modal: None,
             modal_scroll: 0,
             modal_rendered_area: None,
-            permissions: None,
             command_menu_selected: None,
             mention_popup_selected: None,
             file_index: vec![],
@@ -805,7 +804,6 @@ impl Default for App {
 impl App {
     pub fn new() -> Self {
         let mut app = Self::default();
-        app.load_permissions();
         load_dotenv_for_path(None);
         // Read `[connection]` ONCE, here, at process startup — see the field
         // doc on `connection_snapshot`. `client_config_path_for_write` is the

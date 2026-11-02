@@ -376,7 +376,7 @@ edit-desc = ✍ Edit    - Lecturas y ediciones auto
 auto-desc = ⚡ Auto    - Autónomo; pregunta solo lo peligroso
 yolo-desc = 🔥 YOLO    - No pregunta nada (salvo gasto y skills)
 plan-desc = 📋 Plan    - Solo lectura y exploración
-chat-desc = 💬 Chat    - Según tool_permissions
+chat-desc = 💬 Chat    - Pregunta lo que escribe; tus reglas de /permisos mandan
 
 # ==============================================================================
 # Chat render (continued)
@@ -647,7 +647,7 @@ cmd-buffer-cleared = Buffer visual limpiado. El agente conserva su contexto.
 cmd-new-session-ready = Sesión nueva lista.
 cmd-mode-activated = Modo activado: { $mode }  —  { $desc }
 cmd-mode-invalid = Modo '{ $mode }' inválido. Opciones: chat | ask | edit | auto | yolo | plan
-cmd-mode-desc-chat = 💬 chat con autoaprobación según tool_permissions
+cmd-mode-desc-chat = 💬 chat: lee solo, pregunta lo demás; tus reglas de /permisos mandan
 cmd-mode-desc-ask = ✋ pide confirmación UI para cada tool
 cmd-mode-desc-edit = ✍ lecturas y ediciones automáticas; bash/git con revisión UI
 cmd-mode-desc-auto = ⚡ autónomo; pregunta solo lo peligroso
@@ -1051,8 +1051,8 @@ help-cmd-matrix-detail = Vuelve a lanzar la lluvia de caracteres de la pantalla 
 
 # Modes
 help-mode-chat-title = chat
-help-mode-chat-summary = Modo por defecto: sigue las reglas de tool_permissions.json.
-help-mode-chat-detail = El modo estándar. Los permisos de tools se determinan por el archivo de configuración tool_permissions.json.
+help-mode-chat-summary = Modo por defecto: lee sin preguntar y pregunta lo demás.
+help-mode-chat-detail = El modo estándar. Leer no pregunta; lo demás pregunta según el agente. En cualquier modo, tus reglas de /permisos pueden prohibir, hacer preguntar o permitir herramientas y comandos concretos.
 
 help-mode-ask-title = ask
 help-mode-ask-summary = Pide confirmación UI para cada uso de tool.
@@ -1410,3 +1410,21 @@ skill-cmd-status-saved = guardada
 skill-cmd-status-rejected = descartada
 skill-cmd-status-open = sin guardar
 skill-cmd-usage = Uso: `/skill`, `/skill si [Pn]`, `/skill no [Pn]`.
+
+perm-user = Tus reglas
+perm-project = Reglas de este proyecto
+perm-none = (ninguna)
+perm-deny = Prohibido
+perm-ask = Preguntar
+perm-allow = Permitido
+perm-hint = Prohibido se rechaza siempre, también en YOLO. Preguntar pide permiso en cualquier modo. Permitido no pregunta (salvo gastar dinero, tocar skills, escribir fuera o comandos críticos). Gana la más estricta. Ejemplos: /permisos deny bash(rm -rf *) · /permisos allow bash(cargo test*) · /permisos proyecto ask write_file(config/**) · /permisos quitar <regla>
+perm-added = Regla { $rule } añadida a { $list }. Vale desde la siguiente llamada.
+perm-removed = Regla { $rule } quitada.
+perm-not-found = No hay ninguna regla { $rule }.
+perm-usage = uso: /permisos | /permisos [proyecto] deny|ask|allow <regla> | /permisos [proyecto] quitar <regla>
+perm-no-home = No hay carpeta de usuario donde guardar los permisos.
+perm-save-failed = No se pudo guardar { $path }: { $error }
+cmddesc-permissions = Tus reglas de permisos: prohibir, preguntar o permitir herramientas y comandos — /permisos deny|ask|allow <regla>
+help-cmd-permissions-title = /permisos, /permissions, /perm
+help-cmd-permissions-summary = Tus reglas para prohibir, hacer preguntar o permitir herramientas y comandos concretos.
+help-cmd-permissions-detail = Van por encima del modo de la sesión. Prohibido se rechaza siempre, también en YOLO; Preguntar pide permiso en cualquier modo; Permitido no pregunta (gastar dinero, tocar skills, escribir fuera y los comandos críticos preguntan igual). Una regla es el nombre de la herramienta (web_fetch) o el nombre con un patrón (bash(git push*), write_file(secrets/**)). /permisos las lista; /permisos deny|ask|allow <regla> añade una tuya y /permisos proyecto … una del proyecto; /permisos quitar <regla> la quita. Se guardan en ~/.blazer/permissions.json y en .blazer/permissions.json en la raíz del repo; gana la más estricta.

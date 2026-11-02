@@ -65,6 +65,7 @@ mod mcp_config;
 mod mcp_handlers;
 mod memory_api;
 mod ocr_handlers;
+mod permissions_handlers;
 mod relay;
 mod research;
 mod runner;
@@ -896,9 +897,7 @@ async fn ensure_session_metadata(
         .map(|message| message.content.trim())
         .filter(|content| !content.is_empty())
         .find(|content| {
-            content.len() >= 12
-                && !content.starts_with("[User has steered")
-                && *content != "."
+            content.len() >= 12 && !content.starts_with("[User has steered") && *content != "."
         })
         .or(first_user);
 
@@ -1377,6 +1376,12 @@ async fn main() -> Result<()> {
             "/api/connectors/{id}",
             axum::routing::put(connectors_handlers::set_connector_handler),
         )
+        .route(
+            "/api/permissions",
+            get(permissions_handlers::get_permissions_handler)
+                .post(permissions_handlers::add_rule_handler)
+                .delete(permissions_handlers::remove_rule_handler),
+        )
         .route("/api/tools/search-keys", get(get_search_keys_handler))
         .route(
             "/api/tools/search-key/{provider}",
@@ -1773,7 +1778,8 @@ fn answer_skill_proposal(
     library: &std::path::Path,
 ) -> String {
     use blazer_core::skill_proposals::{ProposalStatus, SkillProposals};
-    let store = SkillProposals::in_state_dir(&blazer_core::session_state_dir(sessions_dir, session_id));
+    let store =
+        SkillProposals::in_state_dir(&blazer_core::session_state_dir(sessions_dir, session_id));
     if accept {
         match store.save(id, library) {
             Ok((saved, _)) => format!("📎 Skill {} guardada.", saved.name),
@@ -1781,7 +1787,10 @@ fn answer_skill_proposal(
         }
     } else {
         match store.set_status(id, ProposalStatus::Rejected) {
-            Ok(p) => format!("Propuesta {} descartada; sigue en la lista de esta sesión.", p.name),
+            Ok(p) => format!(
+                "Propuesta {} descartada; sigue en la lista de esta sesión.",
+                p.name
+            ),
             Err(e) => format!("No se pudo descartar: {e}"),
         }
     }
@@ -1795,7 +1804,10 @@ fn ephemeral_session_max_idle() -> chrono::Duration {
 }
 
 /// Temporary chats in `dir` idle for longer than [`ephemeral_session_max_idle`].
-fn stale_ephemeral_sessions(dir: &std::path::Path, now: chrono::DateTime<chrono::Utc>) -> Vec<String> {
+fn stale_ephemeral_sessions(
+    dir: &std::path::Path,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
@@ -2033,7 +2045,10 @@ fn prompt_for(
     if memory_prompt.trim().is_empty() {
         (prompt, None)
     } else {
-        (prompt, Some(format!("Project memory:\n{}", memory_prompt.trim())))
+        (
+            prompt,
+            Some(format!("Project memory:\n{}", memory_prompt.trim())),
+        )
     }
 }
 
@@ -4247,7 +4262,10 @@ async fn handle_client_message(
                             description,
                         }),
                         AgentMessage::UserMessageDelivered { id } => {
-                            Some(ServerMessage::UserMessageDelivered { session_id: sid, id })
+                            Some(ServerMessage::UserMessageDelivered {
+                                session_id: sid,
+                                id,
+                            })
                         }
                         AgentMessage::PermissionModeChanged { mode, previous } => {
                             Some(ServerMessage::PermissionModeChanged {
@@ -4883,12 +4901,24 @@ mod project_root_tests {
         let store = blazer_core::skill_proposals::SkillProposals::in_state_dir(
             &blazer_core::session_state_dir(sessions.path(), "s1"),
         );
-        store.add("deploy-server", "ops", "Push the server.", "## Steps\n1. push").unwrap();
-        store.add("probe-gpu", "ops", "Probe the GPU.", "## Steps\n1. probe").unwrap();
+        store
+            .add(
+                "deploy-server",
+                "ops",
+                "Push the server.",
+                "## Steps\n1. push",
+            )
+            .unwrap();
+        store
+            .add("probe-gpu", "ops", "Probe the GPU.", "## Steps\n1. probe")
+            .unwrap();
 
         let saved = super::answer_skill_proposal(sessions.path(), "s1", "P1", true, library.path());
         assert!(saved.contains("deploy-server"), "{saved}");
-        assert!(library.path().join("skills/ops/deploy-server/SKILL.md").is_file());
+        assert!(library
+            .path()
+            .join("skills/ops/deploy-server/SKILL.md")
+            .is_file());
 
         super::answer_skill_proposal(sessions.path(), "s1", "P2", false, library.path());
         assert!(!library.path().join("skills/ops/probe-gpu").exists());

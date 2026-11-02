@@ -125,6 +125,7 @@ async fn run_provider(
             // And neither is the cache split — this harness counts turns, not
             // money.
             StreamEvent::CacheUsage { .. } => {}
+            StreamEvent::ToolCallDelta { .. } => {}
             StreamEvent::Done { .. } => return Ok((text, tool_calls)),
             StreamEvent::Error { message } => return Err(message),
         }

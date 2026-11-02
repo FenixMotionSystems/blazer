@@ -82,9 +82,9 @@ theme = "default"
 # model = "qwen3-vl-8b"
 
 # ─── things that are NOT configured here ────────────────────────────────────
-# Tool permissions (which tools auto-run, which need approval, which are
-#   forbidden, and the bash allow/deny lists) live in `tool_permissions.json`.
-#   See `tool_permissions.example.json`. Earlier versions of this file showed a
+# Tool permissions (deny / ask / allow rules) live in
+#   `~/.blazer/permissions.json`, and per project in `.blazer/permissions.json`
+#   at the repo root. See `permissions.example.json`, or `/permisos` in the TUI. Earlier versions of this file showed a
 #   `[tools]` block with `bash_forbidden` and friends — nothing ever read it,
 #   which made it look like a safety control that was not one.
 # Sessions are JSONL files under the workspace, not a database. There is no

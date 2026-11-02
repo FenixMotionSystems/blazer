@@ -51,6 +51,8 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("extras", "ext", "cmddesc-extras"),
     ("conectores", "conectores", "cmddesc-extras"),
     ("connectors", "connectors", "cmddesc-extras"),
+    ("permisos", "perm", "cmddesc-permissions"),
+    ("permissions", "permissions", "cmddesc-permissions"),
     ("agents", "ag", "cmddesc-agents"),
     ("computer-use", "cu", "cmddesc-computer-use"),
     ("browser", "br", "cmddesc-browser"),

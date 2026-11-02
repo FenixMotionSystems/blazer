@@ -1020,6 +1020,11 @@ impl App {
                 let message = self.skill_command(&parts[1..]);
                 self.push_system_message(message);
             }
+            "/permisos" | "/permissions" | "/perm" => {
+                let args = parts[1..].join(" ");
+                let m = self.permissions_command(&args);
+                self.push_system_message(m);
+            }
             "/extras" | "/ext" | "/conectores" | "/connectors" => {
                 let args = parts[1..].join(" ");
                 let m = self.extras_command(&args);
