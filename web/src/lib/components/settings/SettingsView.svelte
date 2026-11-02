@@ -1,3 +1,9 @@
+<script lang="ts" module>
+  // Survives the component being unmounted (a confirm dialog takes the modal
+  // slot for a moment), so Settings reopens on the section the user was in.
+  let lastSection: string = 'connection';
+</script>
+
 <script lang="ts">
   import { copyFor } from '$lib/i18n';
   import { SUPPORTS_DIRECT_PROVIDER } from '$lib/runtime';
@@ -247,7 +253,10 @@
   const isServerMode = $derived(isServerConnectionMode(conn.config));
 
   type SettingsSection = 'connection' | 'account' | 'providers' | 'routing' | 'research' | 'capabilities' | 'general' | 'design' | 'memory' | 'skills' | 'connectors' | 'permissions' | 'mcp' | 'assets';
-  let activeSection = $state<SettingsSection>('connection');
+  let activeSection = $state<SettingsSection>(lastSection as SettingsSection);
+  $effect(() => {
+    lastSection = activeSection;
+  });
 
   const NAV_SECTIONS = $derived(
     // Grouped like the 2026-11-02 settings note: what is yours, what Blazer

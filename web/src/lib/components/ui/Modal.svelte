@@ -9,7 +9,11 @@
 
   const copy = $derived(copyFor(app.locale));
 
-  function close() { app.modal = null; }
+  // A confirm shown over Settings (or a project panel) hands the slot back to
+  // it when it closes, whichever button closed it.
+  function close() {
+    app.modal = app.modal?.type === 'confirm' ? (app.modal.returnTo ?? null) : null;
+  }
   function onKey(e: KeyboardEvent) { if (e.key === 'Escape') close(); }
   function onOverlay(e: MouseEvent) { if (e.target === e.currentTarget) close(); }
 
@@ -107,8 +111,12 @@
               <button
                 class="confirm-accept"
                 onclick={() => {
-                  if (app.modal?.type === 'confirm') app.modal.onConfirm();
-                  close();
+                  const confirm = app.modal;
+                  if (confirm?.type !== 'confirm') return;
+                  confirm.onConfirm();
+                  // Unless the action opened something else, go back to what
+                  // the confirm covered.
+                  if (app.modal === confirm) app.modal = confirm.returnTo ?? null;
                 }}
               >
                 {app.modal.confirmLabel ?? copy.accept}

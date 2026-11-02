@@ -32,7 +32,7 @@ export type ModalPayload =
   | { type: 'aud';  name: string; url?: string }
   | { type: 'code'; name: string; content?: string }
   | { type: 'newProject' }
-  | { type: 'confirm'; message: string; confirmLabel?: string; onConfirm: () => void }
+  | { type: 'confirm'; message: string; confirmLabel?: string; onConfirm: () => void; returnTo?: { type: 'settings' } | { type: 'agentProject'; slug: string } | null }
   | { type: 'agentProject'; slug: string }
   | { type: 'moveSessionToProject'; sessionId: string }
   | { type: 'newAgentUnbound' }
@@ -1019,8 +1019,15 @@ export async function deleteProject(slug: string): Promise<boolean> {
 }
 
 /** Opens the app's custom confirm modal instead of the native browser `confirm()`. */
+/** Ask before doing something. The confirm uses the same modal slot as
+ *  Settings, so it used to replace it, and closing it left nothing underneath:
+ *  removing a provider dropped the user on the welcome screen (2026-11-02).
+ *  The modal it covers is remembered and comes back when the confirm closes. */
 export function confirmModal(message: string, onConfirm: () => void, confirmLabel?: string): void {
-  app.modal = { type: 'confirm', message, onConfirm, confirmLabel };
+  const current = app.modal;
+  const returnTo =
+    current?.type === 'settings' || current?.type === 'agentProject' ? current : null;
+  app.modal = { type: 'confirm', message, onConfirm, confirmLabel, returnTo };
 }
 
 function now(): string {
