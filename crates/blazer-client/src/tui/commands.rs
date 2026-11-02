@@ -878,61 +878,82 @@ impl App {
                 self.push_system_message(msg);
             }
             "/server" | "/srv" => {
-                let msg = match parts.get(1).copied() {
-                    Some("direct") | Some("off") | Some("disable") => {
-                        match self.update_client_connection(|connection| {
-                            connection.mode = Some("direct".into());
-                        }) {
-                            Ok(path) => {
-                                self.clear_server_backend_cache();
-                                // The status of a running turn belongs to the
-                                // turn: writing Ready/Error over it made the UI
-                                // think the generation had ended — the reason
-                                // this command used to be queued. The switch
-                                // lands on the next turn instead (the agent is
-                                // rebuilt per turn).
-                                if !self.is_agent_busy() {
-                                    self.status = if self.llm_from_env_snapshot().is_ok() {
-                                        AppStatus::Ready
-                                    } else {
-                                        AppStatus::Error(
+                // `/server on` goes to server mode with the server_url already
+                // saved, instead of making the user type the address again.
+                let saved_url = self
+                    .connection_snapshot
+                    .server_url
+                    .clone()
+                    .filter(|url| !url.trim().is_empty());
+                let wants_saved = matches!(
+                    parts.get(1).copied(),
+                    Some("on") | Some("enable") | Some("connect") | Some("server")
+                );
+                let target = if wants_saved {
+                    saved_url.clone()
+                } else {
+                    parts.get(1).map(|s| s.to_string())
+                };
+                let msg = if wants_saved && saved_url.is_none() {
+                    "No hay ninguna dirección de server guardada. Usa /server <http://host:8080> la primera vez; después basta con /server on.".to_string()
+                } else {
+                    match target.as_deref() {
+                        Some("direct") | Some("off") | Some("disable") => {
+                            match self.update_client_connection(|connection| {
+                                connection.mode = Some("direct".into());
+                            }) {
+                                Ok(path) => {
+                                    self.clear_server_backend_cache();
+                                    // The status of a running turn belongs to the
+                                    // turn: writing Ready/Error over it made the UI
+                                    // think the generation had ended — the reason
+                                    // this command used to be queued. The switch
+                                    // lands on the next turn instead (the agent is
+                                    // rebuilt per turn).
+                                    if !self.is_agent_busy() {
+                                        self.status = if self.llm_from_env_snapshot().is_ok() {
+                                            AppStatus::Ready
+                                        } else {
+                                            AppStatus::Error(
                                             "Crea blazer-client.toml, ~/.blazer/client.toml o blazer-server.toml"
                                                 .to_string(),
                                         )
-                                    };
+                                        };
+                                    }
+                                    format!(
+                                        "Modo directo activado  —  guardado en {}{}",
+                                        path,
+                                        next_turn_note(self.is_agent_busy())
+                                    )
                                 }
-                                format!(
-                                    "Modo directo activado  —  guardado en {}{}",
-                                    path,
-                                    next_turn_note(self.is_agent_busy())
-                                )
+                                Err(error) => {
+                                    format!("No se pudo cambiar a modo directo: {}", error)
+                                }
                             }
-                            Err(error) => format!("No se pudo cambiar a modo directo: {}", error),
                         }
-                    }
-                    Some(url) if !url.trim().is_empty() => {
-                        match self.update_client_connection(|connection| {
-                            connection.mode = Some("server".into());
-                            connection.server_url = Some(url.trim().to_string());
-                        }) {
-                            Ok(path) => {
-                                let refresh_note = match self.refresh_server_backend_state() {
-                                    Ok(state) => {
-                                        format!(
-                                            "\nBackend: {}\nModelo: {}",
-                                            Self::server_provider_display_name(&state),
-                                            state.active_model.unwrap_or_else(|| "—".into())
-                                        )
-                                    }
-                                    Err(error) => {
-                                        self.clear_server_backend_cache();
-                                        format!(
-                                            "\nNo se pudo leer el backend ahora mismo: {}",
-                                            error
-                                        )
-                                    }
-                                };
-                                format!(
+                        Some(url) if !url.trim().is_empty() => {
+                            match self.update_client_connection(|connection| {
+                                connection.mode = Some("server".into());
+                                connection.server_url = Some(url.trim().to_string());
+                            }) {
+                                Ok(path) => {
+                                    let refresh_note = match self.refresh_server_backend_state() {
+                                        Ok(state) => {
+                                            format!(
+                                                "\nBackend: {}\nModelo: {}",
+                                                Self::server_provider_display_name(&state),
+                                                state.active_model.unwrap_or_else(|| "—".into())
+                                            )
+                                        }
+                                        Err(error) => {
+                                            self.clear_server_backend_cache();
+                                            format!(
+                                                "\nNo se pudo leer el backend ahora mismo: {}",
+                                                error
+                                            )
+                                        }
+                                    };
+                                    format!(
                                     "Modo server activado\nserver_url: {}\nconfig: {}\nWS chat: {}{}{}",
                                     url.trim(),
                                     path,
@@ -940,48 +961,49 @@ impl App {
                                     refresh_note,
                                     next_turn_note(self.is_agent_busy())
                                 )
+                                }
+                                Err(error) => format!("No se pudo guardar server_url: {}", error),
                             }
-                            Err(error) => format!("No se pudo guardar server_url: {}", error),
                         }
-                    }
-                    // Snapshot-backed status display: THIS process's own
-                    // server_url/mode, not whatever the file currently says.
-                    _ => match Self::client_config_path_for_write() {
-                        Ok(path) => {
-                            let connection = self.connection_snapshot.clone();
-                            let server_url = connection
-                                .server_url
-                                .unwrap_or_else(|| "http://localhost:8080".into());
-                            let mode = connection.mode.unwrap_or_else(|| "direct".into());
-                            // The ws URL carries `?token=<server API token>`.
-                            // Printing it put a live credential into the chat
-                            // — which is persisted to conversation.jsonl and
-                            // uploaded by `/sync push`, so the secret left the
-                            // machine. Only the shape is useful here; the last
-                            // four characters are enough to tell two tokens
-                            // apart.
-                            let ws = crate::tui::utils::redact_url_token(
-                                &Self::server_chat_ws_url(&server_url),
-                            );
-                            // In direct mode the server fields are configured
-                            // but unused. Saying so beats listing them as if
-                            // they were what the TUI is talking to.
-                            let note = if mode == "direct" {
-                                "\n(en modo directo estos datos del server estan guardados pero no se usan)"
-                            } else {
-                                ""
-                            };
-                            format!(
-                                "Modo de conexion: {}\nserver_url: {}\nws: {}\nfile: {}{}\nUsa /server <http://host:8080> para ir por server o /server direct para volver a directo.",
+                        // Snapshot-backed status display: THIS process's own
+                        // server_url/mode, not whatever the file currently says.
+                        _ => match Self::client_config_path_for_write() {
+                            Ok(path) => {
+                                let connection = self.connection_snapshot.clone();
+                                let server_url = connection
+                                    .server_url
+                                    .unwrap_or_else(|| "http://localhost:8080".into());
+                                let mode = connection.mode.unwrap_or_else(|| "direct".into());
+                                // The ws URL carries `?token=<server API token>`.
+                                // Printing it put a live credential into the chat
+                                // — which is persisted to conversation.jsonl and
+                                // uploaded by `/sync push`, so the secret left the
+                                // machine. Only the shape is useful here; the last
+                                // four characters are enough to tell two tokens
+                                // apart.
+                                let ws = crate::tui::utils::redact_url_token(
+                                    &Self::server_chat_ws_url(&server_url),
+                                );
+                                // In direct mode the server fields are configured
+                                // but unused. Saying so beats listing them as if
+                                // they were what the TUI is talking to.
+                                let note = if mode == "direct" {
+                                    "\n(en modo directo estos datos del server estan guardados pero no se usan)"
+                                } else {
+                                    ""
+                                };
+                                format!(
+                                "Modo de conexion: {}\nserver_url: {}\nws: {}\nfile: {}{}\nUsa /server on para ir por server con esta dirección, /server <http://host:8080> para cambiarla, o /server direct para volver a directo.",
                                 mode,
                                 server_url,
                                 ws,
                                 path.display(),
                                 note
                             )
-                        }
-                        Err(error) => format!("No se pudo leer server_url: {}", error),
-                    },
+                            }
+                            Err(error) => format!("No se pudo leer server_url: {}", error),
+                        },
+                    }
                 };
                 if let Some(s) = self.active_session_mut() {
                     s.messages.push(ChatMessage {

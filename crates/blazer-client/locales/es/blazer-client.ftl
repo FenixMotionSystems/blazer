@@ -785,7 +785,7 @@ cmddesc-effort = Cambiar thinking effort del modelo
 cmddesc-provider = Abrir selector de providers y configuración
 cmddesc-search = Fijar buscador web y nivel en el server (solo modo servidor)
 cmddesc-apiformat = Cambiar formato de API (openai / anthropic)
-cmddesc-server = Guardar URL del server para apps remotas
+cmddesc-server = Ir por server (/server on) o volver a directo (/server direct)
 cmddesc-login = Iniciar sesión en el blazer-server y guardar el token
 cmddesc-link = Vincular este proyecto a un slug remoto (sin arg: lista slugs)
 cmddesc-sync = Sincronizar sesiones: list | pull <ids|all> | push <ids|all>
@@ -932,7 +932,9 @@ help-filter-hint = escribe para filtrar (regex)
 help-cmd-server-title = /server
 help-cmd-server-summary = Cambiar entre modo server y modo directo.
 help-cmd-server-detail =
-    `/server <url>` pasa a modo server y guarda ese endpoint.
+    `/server on` pasa a modo server con la dirección que ya está guardada.
+    `/server <url>` pasa a modo server y guarda ese endpoint (la primera vez, o
+    para cambiarlo).
     `/server direct` (o `off`, `disable`) vuelve a modo directo, donde la TUI
     habla con el proveedor ella misma.
     El resumen antes decía solo "guardar la URL", así que la única forma

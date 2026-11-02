@@ -785,7 +785,7 @@ cmddesc-effort = Change the model's thinking effort
 cmddesc-provider = Open the providers picker and configuration
 cmddesc-search = Set the server's web-search provider and tier (server mode only)
 cmddesc-apiformat = Change API format (openai / anthropic)
-cmddesc-server = Save the server URL for remote apps
+cmddesc-server = Go through the server (/server on) or back to direct (/server direct)
 cmddesc-login = Log into the blazer-server and store the token
 cmddesc-link = Bind this project to a remote slug (no arg: list slugs)
 cmddesc-sync = Sync sessions: list | pull <ids|all> | push <ids|all>
@@ -932,7 +932,9 @@ help-filter-hint = type to filter (regex)
 help-cmd-server-title = /server
 help-cmd-server-summary = Switch between server mode and direct mode.
 help-cmd-server-detail =
-    `/server <url>` switches to server mode and saves that endpoint.
+    `/server on` switches to server mode with the address already saved.
+    `/server <url>` switches to server mode and saves that endpoint (the first
+    time, or to change it).
     `/server direct` (or `off`, `disable`) returns to direct mode, where the
     TUI talks to the provider itself.
     The summary used to say only "save the URL", which left the way back to
