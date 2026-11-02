@@ -243,15 +243,39 @@ const TOOL_SEARCH_CATALOG: &[ToolSearchEntry] = &[
     },
     ToolSearchEntry {
         tool: ToolType::WorkspacePutAttachment,
-        keywords: &["attachment", "upload", "uploaded", "file", "zip", "pull", "workspace"],
+        keywords: &[
+            "attachment",
+            "upload",
+            "uploaded",
+            "file",
+            "zip",
+            "pull",
+            "workspace",
+        ],
     },
     ToolSearchEntry {
         tool: ToolType::WorkspaceManage,
-        keywords: &["workspace", "clone", "github", "repo", "git", "private", "pull"],
+        keywords: &[
+            "workspace",
+            "clone",
+            "github",
+            "repo",
+            "git",
+            "private",
+            "pull",
+        ],
     },
     ToolSearchEntry {
         tool: ToolType::WorkspaceGuide,
-        keywords: &["workspace", "guide", "workspace.md", "notes", "gotchas", "installed", "toolchain"],
+        keywords: &[
+            "workspace",
+            "guide",
+            "workspace.md",
+            "notes",
+            "gotchas",
+            "installed",
+            "toolchain",
+        ],
     },
     ToolSearchEntry {
         tool: ToolType::ArtifactList,
@@ -328,15 +352,7 @@ const TOOL_SEARCH_CATALOG: &[ToolSearchEntry] = &[
     ToolSearchEntry {
         tool: ToolType::StorageWrite,
         keywords: &[
-            "storage",
-            "nas",
-            "webdav",
-            "rclone",
-            "upload",
-            "drive",
-            "onedrive",
-            "dropbox",
-            "mount",
+            "storage", "nas", "webdav", "rclone", "upload", "drive", "onedrive", "dropbox", "mount",
         ],
     },
     ToolSearchEntry {
@@ -369,30 +385,13 @@ const TOOL_SEARCH_CATALOG: &[ToolSearchEntry] = &[
     ToolSearchEntry {
         tool: ToolType::GithubRead,
         keywords: &[
-            "github",
-            "gh",
-            "issue",
-            "issues",
-            "pr",
-            "pull",
-            "diff",
-            "actions",
-            "ci",
-            "checks",
+            "github", "gh", "issue", "issues", "pr", "pull", "diff", "actions", "ci", "checks",
             "repo",
         ],
     },
     ToolSearchEntry {
         tool: ToolType::GithubWrite,
-        keywords: &[
-            "github",
-            "gh",
-            "issue",
-            "pr",
-            "pull",
-            "comment",
-            "create",
-        ],
+        keywords: &["github", "gh", "issue", "pr", "pull", "comment", "create"],
     },
     ToolSearchEntry {
         tool: ToolType::FigmaInspect,
@@ -409,15 +408,7 @@ const TOOL_SEARCH_CATALOG: &[ToolSearchEntry] = &[
     },
     ToolSearchEntry {
         tool: ToolType::FigmaExport,
-        keywords: &[
-            "figma",
-            "export",
-            "render",
-            "png",
-            "svg",
-            "frame",
-            "design",
-        ],
+        keywords: &["figma", "export", "render", "png", "svg", "frame", "design"],
     },
     ToolSearchEntry {
         tool: ToolType::MailRead,

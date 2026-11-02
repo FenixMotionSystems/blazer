@@ -265,7 +265,10 @@ pub async fn take_guide_block(manifest: Option<&str>) -> Option<String> {
 pub fn resolve_section(input: &str) -> Result<&'static str> {
     let wanted = input.trim().to_lowercase();
     if wanted.is_empty() {
-        bail!("section is required with append; one of: {}", sections_list());
+        bail!(
+            "section is required with append; one of: {}",
+            sections_list()
+        );
     }
     for name in WORKSPACE_GUIDE_SECTIONS {
         if name.to_lowercase() == wanted {
@@ -402,7 +405,9 @@ pub fn apply_edit(current: Option<&str>, args: &Value, date: &str) -> Result<Str
     let updated = match (has_old, has_append) {
         (true, true) => bail!("use either old_string/new_string or append+section, not both"),
         (false, false) => {
-            bail!("edit needs old_string+new_string (exact replace) or append+section (a dated line)")
+            bail!(
+                "edit needs old_string+new_string (exact replace) or append+section (a dated line)"
+            )
         }
         (true, false) => {
             let old = text("old_string").unwrap_or("");
@@ -556,8 +561,10 @@ mod tests {
 
     #[test]
     fn later_notes_follow_the_last_bullet() {
-        let once = append_to_section(SEEDED, "What's here", "repo/foo cloned", "2026-10-22").unwrap();
-        let twice = append_to_section(&once, "What's here", "venv in scratch/.venv", "2026-10-23").unwrap();
+        let once =
+            append_to_section(SEEDED, "What's here", "repo/foo cloned", "2026-10-22").unwrap();
+        let twice =
+            append_to_section(&once, "What's here", "venv in scratch/.venv", "2026-10-23").unwrap();
         let a = twice.find("- 2026-10-22: repo/foo cloned").unwrap();
         let b = twice.find("- 2026-10-23: venv in scratch/.venv").unwrap();
         let next_heading = twice.find("## Known issues").unwrap();
@@ -566,21 +573,44 @@ mod tests {
 
     #[test]
     fn the_log_section_keeps_its_closing_quote_after_the_notes() {
-        let out = append_to_section(SEEDED, "Self-improvement log", "ninja is faster", "2026-10-22").unwrap();
+        let out = append_to_section(
+            SEEDED,
+            "Self-improvement log",
+            "ninja is faster",
+            "2026-10-22",
+        )
+        .unwrap();
         let note = out.find("- 2026-10-22: ninja is faster").unwrap();
-        let quote = out.find("> **This file is the workspace's skill.**").unwrap();
+        let quote = out
+            .find("> **This file is the workspace's skill.**")
+            .unwrap();
         assert!(note < quote, "{out}");
     }
 
     #[test]
     fn a_missing_heading_is_recreated_not_dropped() {
-        let out = append_to_section("# Workspace\n\nhello\n", "Self-improvement log", "x", "2026-10-22").unwrap();
-        assert!(out.ends_with("## Self-improvement log\n\n- 2026-10-22: x\n"), "{out}");
+        let out = append_to_section(
+            "# Workspace\n\nhello\n",
+            "Self-improvement log",
+            "x",
+            "2026-10-22",
+        )
+        .unwrap();
+        assert!(
+            out.ends_with("## Self-improvement log\n\n- 2026-10-22: x\n"),
+            "{out}"
+        );
     }
 
     #[test]
     fn a_multiline_note_becomes_one_clean_bullet() {
-        let out = append_to_section(SEEDED, "What's here", "- line one\n  line two", "2026-10-22").unwrap();
+        let out = append_to_section(
+            SEEDED,
+            "What's here",
+            "- line one\n  line two",
+            "2026-10-22",
+        )
+        .unwrap();
         assert!(out.contains("- 2026-10-22: line one line two\n"), "{out}");
         assert!(append_to_section(SEEDED, "What's here", "   ", "2026-10-22").is_err());
     }
@@ -588,8 +618,14 @@ mod tests {
     #[test]
     fn section_names_are_forgiving_but_closed() {
         assert_eq!(resolve_section("what's here").unwrap(), "What's here");
-        assert_eq!(resolve_section("Known issues").unwrap(), "Known issues / gotchas");
-        assert_eq!(resolve_section("gotchas").unwrap(), "Known issues / gotchas");
+        assert_eq!(
+            resolve_section("Known issues").unwrap(),
+            "Known issues / gotchas"
+        );
+        assert_eq!(
+            resolve_section("gotchas").unwrap(),
+            "Known issues / gotchas"
+        );
         assert_eq!(resolve_section("log").unwrap(), "Self-improvement log");
         let err = resolve_section("secrets").unwrap_err().to_string();
         assert!(err.contains("What's here"), "{err}");
@@ -601,18 +637,36 @@ mod tests {
     #[test]
     fn replace_needs_exactly_one_match() {
         let doc = "alpha\nbeta\nbeta\n";
-        let ok = apply_edit(Some(doc), &json!({"old_string": "alpha", "new_string": "ALPHA"}), "d").unwrap();
+        let ok = apply_edit(
+            Some(doc),
+            &json!({"old_string": "alpha", "new_string": "ALPHA"}),
+            "d",
+        )
+        .unwrap();
         assert_eq!(ok, "ALPHA\nbeta\nbeta\n");
-        let many = apply_edit(Some(doc), &json!({"old_string": "beta", "new_string": "x"}), "d")
-            .unwrap_err()
-            .to_string();
+        let many = apply_edit(
+            Some(doc),
+            &json!({"old_string": "beta", "new_string": "x"}),
+            "d",
+        )
+        .unwrap_err()
+        .to_string();
         assert!(many.contains("2 times"), "{many}");
-        let none = apply_edit(Some(doc), &json!({"old_string": "gamma", "new_string": "x"}), "d")
-            .unwrap_err()
-            .to_string();
+        let none = apply_edit(
+            Some(doc),
+            &json!({"old_string": "gamma", "new_string": "x"}),
+            "d",
+        )
+        .unwrap_err()
+        .to_string();
         assert!(none.contains("not found"), "{none}");
         // Deleting is a replace with an empty string.
-        let del = apply_edit(Some(doc), &json!({"old_string": "alpha\n", "new_string": ""}), "d").unwrap();
+        let del = apply_edit(
+            Some(doc),
+            &json!({"old_string": "alpha\n", "new_string": ""}),
+            "d",
+        )
+        .unwrap();
         assert_eq!(del, "beta\nbeta\n");
     }
 
@@ -627,20 +681,35 @@ mod tests {
             json!({"append": "y"}),
             json!({"old_string": "alpha", "new_string": "alpha"}),
         ] {
-            assert!(apply_edit(Some(doc), &bad, "d").is_err(), "{bad} should be refused");
+            assert!(
+                apply_edit(Some(doc), &bad, "d").is_err(),
+                "{bad} should be refused"
+            );
         }
         // Replacing in a guide that does not exist is an error; appending creates it.
         assert!(apply_edit(None, &json!({"old_string": "a", "new_string": "b"}), "d").is_err());
-        let created = apply_edit(None, &json!({"append": "first", "section": "What's here"}), "2026-10-22").unwrap();
-        assert!(created.contains("## What's here\n\n- 2026-10-22: first"), "{created}");
+        let created = apply_edit(
+            None,
+            &json!({"append": "first", "section": "What's here"}),
+            "2026-10-22",
+        )
+        .unwrap();
+        assert!(
+            created.contains("## What's here\n\n- 2026-10-22: first"),
+            "{created}"
+        );
     }
 
     #[test]
     fn edit_refuses_to_grow_the_guide_past_the_cap() {
         let big = "x".repeat(MAX_GUIDE_BYTES + 1);
-        let err = apply_edit(Some("a"), &json!({"old_string": "a", "new_string": big}), "d")
-            .unwrap_err()
-            .to_string();
+        let err = apply_edit(
+            Some("a"),
+            &json!({"old_string": "a", "new_string": big}),
+            "d",
+        )
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("grow past"), "{err}");
     }
 
@@ -665,9 +734,12 @@ mod tests {
         let other = workspace_with_guide("alpha\n");
         let m = manifest(mine.path(), "s-edit", "ws-mine");
 
-        let out = execute(&json!({"action": "edit", "old_string": "alpha", "new_string": "beta"}), Some(&m))
-            .await
-            .unwrap();
+        let out = execute(
+            &json!({"action": "edit", "old_string": "alpha", "new_string": "beta"}),
+            Some(&m),
+        )
+        .await
+        .unwrap();
         assert!(out.contains("Updated WORKSPACE.md"), "{out}");
         execute(
             &json!({"action": "edit", "section": "Known issues / gotchas", "append": "needs --flag"}),
@@ -682,19 +754,28 @@ mod tests {
         assert!(disk.contains(&format!("- {date}: needs --flag")), "{disk}");
         // No temp file left behind, and the other workspace is untouched.
         assert!(!mine.path().join(".WORKSPACE.md.tmp").exists());
-        assert_eq!(std::fs::read_to_string(other.path().join(GUIDE_FILE)).unwrap(), "alpha\n");
+        assert_eq!(
+            std::fs::read_to_string(other.path().join(GUIDE_FILE)).unwrap(),
+            "alpha\n"
+        );
     }
 
     #[tokio::test]
     async fn a_failed_edit_leaves_the_file_alone() {
         let dir = workspace_with_guide("alpha\n");
         let m = manifest(dir.path(), "s-fail", "ws-fail");
-        let err = execute(&json!({"action": "edit", "old_string": "nope", "new_string": "x"}), Some(&m))
-            .await
-            .unwrap_err()
-            .to_string();
+        let err = execute(
+            &json!({"action": "edit", "old_string": "nope", "new_string": "x"}),
+            Some(&m),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
         assert!(err.contains("not found"), "{err}");
-        assert_eq!(std::fs::read_to_string(dir.path().join(GUIDE_FILE)).unwrap(), "alpha\n");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(GUIDE_FILE)).unwrap(),
+            "alpha\n"
+        );
     }
 
     #[cfg(unix)]
@@ -707,9 +788,12 @@ mod tests {
         let m = manifest(dir.path(), "s-link", "ws-link");
         // Reading through the link is refused: the doc is simply not shown.
         assert!(with_first_use_guide(Some(&m), "RESULT".into()).await == "RESULT");
-        assert!(execute(&json!({"action": "edit", "append": "x", "section": "log"}), Some(&m))
-            .await
-            .is_err());
+        assert!(execute(
+            &json!({"action": "edit", "append": "x", "section": "log"}),
+            Some(&m)
+        )
+        .await
+        .is_err());
         assert!(execute(&json!({"action": "burn"}), Some(&m)).await.is_err());
         // Not a runner workspace: no guide to act on.
         assert!(execute(&json!({"action": "read"}), None).await.is_err());
@@ -725,15 +809,24 @@ mod tests {
         let first = with_first_use_guide(Some(&m), "{\"status\":\"ok\"}".into()).await;
         assert!(first.starts_with(GUIDE_HEADER), "{first}");
         assert!(first.contains("GUIDE v1"));
-        assert!(first.ends_with("{\"status\":\"ok\"}"), "the normal result follows the guide");
+        assert!(
+            first.ends_with("{\"status\":\"ok\"}"),
+            "the normal result follows the guide"
+        );
 
         let second = with_first_use_guide(Some(&m), "RESULT".into()).await;
         assert_eq!(second, "RESULT", "already shown in this session");
 
         std::fs::write(dir.path().join(GUIDE_FILE), "GUIDE v2\n").unwrap();
         let third = with_first_use_guide(Some(&m), "RESULT".into()).await;
-        assert!(third.contains("GUIDE v2") && third.ends_with("RESULT"), "{third}");
-        assert_eq!(with_first_use_guide(Some(&m), "RESULT".into()).await, "RESULT");
+        assert!(
+            third.contains("GUIDE v2") && third.ends_with("RESULT"),
+            "{third}"
+        );
+        assert_eq!(
+            with_first_use_guide(Some(&m), "RESULT".into()).await,
+            "RESULT"
+        );
     }
 
     #[tokio::test]
@@ -744,11 +837,17 @@ mod tests {
         let in_b = manifest(b.path(), "s-multi", "ws-b");
         let other_session = manifest(a.path(), "s-multi-2", "ws-a");
 
-        assert!(with_first_use_guide(Some(&in_a), "R".into()).await.starts_with(GUIDE_HEADER));
+        assert!(with_first_use_guide(Some(&in_a), "R".into())
+            .await
+            .starts_with(GUIDE_HEADER));
         // Same text, different workspace id: shown again — it is a different workspace.
-        assert!(with_first_use_guide(Some(&in_b), "R".into()).await.starts_with(GUIDE_HEADER));
+        assert!(with_first_use_guide(Some(&in_b), "R".into())
+            .await
+            .starts_with(GUIDE_HEADER));
         // Same workspace, different session: that session has not seen it.
-        assert!(with_first_use_guide(Some(&other_session), "R".into()).await.starts_with(GUIDE_HEADER));
+        assert!(with_first_use_guide(Some(&other_session), "R".into())
+            .await
+            .starts_with(GUIDE_HEADER));
         // And each is quiet afterwards.
         assert_eq!(with_first_use_guide(Some(&in_a), "R".into()).await, "R");
         assert_eq!(with_first_use_guide(Some(&in_b), "R".into()).await, "R");
@@ -758,15 +857,20 @@ mod tests {
     async fn reading_or_editing_the_guide_counts_as_having_seen_it() {
         let dir = workspace_with_guide("alpha\n");
         let m = manifest(dir.path(), "s-seen", "ws-seen");
-        execute(&json!({"action": "edit", "old_string": "alpha", "new_string": "beta"}), Some(&m))
-            .await
-            .unwrap();
+        execute(
+            &json!({"action": "edit", "old_string": "alpha", "new_string": "beta"}),
+            Some(&m),
+        )
+        .await
+        .unwrap();
         // The model wrote it; no need to hand it back on the next workspace_exec.
         assert_eq!(with_first_use_guide(Some(&m), "R".into()).await, "R");
 
         let dir2 = workspace_with_guide("gamma\n");
         let m2 = manifest(dir2.path(), "s-seen", "ws-seen-2");
-        execute(&json!({"action": "read"}), Some(&m2)).await.unwrap();
+        execute(&json!({"action": "read"}), Some(&m2))
+            .await
+            .unwrap();
         assert_eq!(with_first_use_guide(Some(&m2), "R".into()).await, "R");
     }
 

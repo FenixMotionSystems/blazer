@@ -927,7 +927,10 @@ mod parallel_tests {
     fn the_result_count_goes_where_the_ga_api_reads_it() {
         let body = parallel_search_body(&["ucc28251".to_string()], 5, Some("datasheet"), None);
         assert_eq!(body["advanced_settings"]["max_results"], 5);
-        assert!(body.get("max_results").is_none(), "top level is a 422 since GA");
+        assert!(
+            body.get("max_results").is_none(),
+            "top level is a 422 since GA"
+        );
         assert_eq!(body["objective"], "datasheet");
         assert_eq!(body["mode"], "advanced");
     }

@@ -92,7 +92,8 @@ fn decode_json_string_prefix(body: &str) -> (String, bool) {
                                     return (out, false);
                                 }
                                 if let Ok(low) = u32::from_str_radix(&low, 16) {
-                                    let combined = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                                    let combined =
+                                        0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
                                     if let Some(ch) = char::from_u32(combined) {
                                         out.push(ch);
                                     }
@@ -127,7 +128,8 @@ mod tests {
 
     #[test]
     fn content_is_read_as_it_arrives_and_cut_mid_way() {
-        let p = partial_canvas(r#"{"type": "html", "title": "Prueba", "content": "<h1>Ho"#).unwrap();
+        let p =
+            partial_canvas(r#"{"type": "html", "title": "Prueba", "content": "<h1>Ho"#).unwrap();
         assert_eq!(p.content, "<h1>Ho");
         assert_eq!(p.title.as_deref(), Some("Prueba"));
         assert_eq!(p.canvas_type.as_deref(), Some("html"));

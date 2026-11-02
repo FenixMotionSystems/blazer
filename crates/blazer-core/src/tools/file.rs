@@ -270,7 +270,10 @@ pub async fn edit_file(args: &Value) -> anyhow::Result<String> {
     {
         let mut updated = content.clone();
         for (index, edit) in edits.iter().enumerate() {
-            let old_string = edit.get("old_string").and_then(|v| v.as_str()).unwrap_or("");
+            let old_string = edit
+                .get("old_string")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             let new_string = edit
                 .get("new_string")
                 .and_then(|v| v.as_str())
@@ -279,9 +282,14 @@ pub async fn edit_file(args: &Value) -> anyhow::Result<String> {
                 .get("replace_all")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            updated = replace_string(&updated, old_string, new_string, replace_all).map_err(
-                |e| anyhow::anyhow!("Edit {} of {}: {e}. Nothing was written.", index + 1, edits.len()),
-            )?;
+            updated =
+                replace_string(&updated, old_string, new_string, replace_all).map_err(|e| {
+                    anyhow::anyhow!(
+                        "Edit {} of {}: {e}. Nothing was written.",
+                        index + 1,
+                        edits.len()
+                    )
+                })?;
         }
         write_atomic(path, &updated).await?;
         return Ok(edit_summary_with_diff(path, &content, &updated));
@@ -367,7 +375,11 @@ fn line_trimmed_spans(content: &str, find: &str) -> Vec<(usize, usize)> {
     let mut i = 0;
     while i + wanted.len() <= starts.len() {
         let window = &starts[i..i + wanted.len()];
-        if window.iter().zip(&wanted).all(|((_, line), w)| line.trim() == *w) {
+        if window
+            .iter()
+            .zip(&wanted)
+            .all(|((_, line), w)| line.trim() == *w)
+        {
             let (start, _) = window[0];
             let (last_start, last_line) = window[window.len() - 1];
             spans.push((start, last_start + last_line.len()));
@@ -702,12 +714,19 @@ mod tests {
     #[test]
     fn a_target_copied_with_other_indentation_still_matches_once() {
         let content = "fn a() {\n        let x = 1;   \n        let y = 2;\n}\n";
-        let out = replace_string(content, "let x = 1;\n  let y = 2;", "let x = 3;\n        let y = 4;", false)
-            .unwrap();
+        let out = replace_string(
+            content,
+            "let x = 1;\n  let y = 2;",
+            "let x = 3;\n        let y = 4;",
+            false,
+        )
+        .unwrap();
         assert_eq!(out, "fn a() {\n        let x = 3;\n        let y = 4;\n}\n");
 
         let twice = "  a\n  b\n    a\n    b\n";
-        let err = replace_string(twice, "a\nb", "c", false).unwrap_err().to_string();
+        let err = replace_string(twice, "a\nb", "c", false)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("2"), "{err}");
 
         assert!(replace_string("x\n", "y", "z", false).is_err());

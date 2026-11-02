@@ -600,9 +600,7 @@ pub(crate) fn strip_tool_markup(text: &str) -> String {
                     // parser applies, or a doubly-opened call (the ornith
                     // shape) would be mistaken for prose and kept as text.
                     let payload = skip_repeated_opens(&tail[..rel]);
-                    if looks_like_tool_payload(payload)
-                        || find_next_tool_open(payload).is_none()
-                    {
+                    if looks_like_tool_payload(payload) || find_next_tool_open(payload).is_none() {
                         // A call — parsed or broken. A garbage block of its
                         // own is a broken call: its text lives in the
                         // rendered error, not as prose.
@@ -638,7 +636,6 @@ pub(crate) fn strip_tool_markup(text: &str) -> String {
     out.push_str(&text[cursor..]);
     out
 }
-
 
 /// Parse a tool call written in one of the XML shapes models drift to when the
 /// JSON block is not what their training produced: the generic function-call
@@ -1794,7 +1791,8 @@ mod tests {
 
     #[test]
     fn function_name_followed_by_json_arguments_is_parsed() {
-        let raw = r#"<function=bash", "arguments": {"command": "cat README.md 2>&1 && echo \"done\""}}"#;
+        let raw =
+            r#"<function=bash", "arguments": {"command": "cat README.md 2>&1 && echo \"done\""}}"#;
         let calls = parse_tool_calls(&json_block(raw), &[ToolType::Bash]);
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, "bash");
@@ -1988,7 +1986,10 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, INVALID_TOOL_NAME);
         assert!(
-            calls[0].arguments["error"].as_str().unwrap().contains(prose),
+            calls[0].arguments["error"]
+                .as_str()
+                .unwrap()
+                .contains(prose),
             "the error must quote what arrived"
         );
         // And the prose is NOT swallowed: the strip keeps it and only cuts

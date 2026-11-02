@@ -30,7 +30,6 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use tracing::debug;
 
-
 /// The error text for a refused Responses request.
 ///
 /// The agent loop decides whether to retry from this text alone, because the
@@ -1106,12 +1105,23 @@ impl LlmProvider for OpenAiResponsesClient {
     }
 }
 
-    #[test]
-    fn a_refused_responses_request_says_what_kind_of_failure_it_is() {
-        use crate::provider_error::{classify, ProviderErrorKind};
-        let throttled = responses_http_error("", 429, "slow down please");
-        assert_eq!(classify(None, &throttled), ProviderErrorKind::RateLimit, "{throttled}");
-        let busy = responses_http_error("", 503, "upstream overloaded");
-        assert_eq!(classify(None, &busy), ProviderErrorKind::ServerError, "{busy}");
-        assert!(throttled.contains("HTTP 429"), "the status stays readable: {throttled}");
-    }
+#[test]
+fn a_refused_responses_request_says_what_kind_of_failure_it_is() {
+    use crate::provider_error::{classify, ProviderErrorKind};
+    let throttled = responses_http_error("", 429, "slow down please");
+    assert_eq!(
+        classify(None, &throttled),
+        ProviderErrorKind::RateLimit,
+        "{throttled}"
+    );
+    let busy = responses_http_error("", 503, "upstream overloaded");
+    assert_eq!(
+        classify(None, &busy),
+        ProviderErrorKind::ServerError,
+        "{busy}"
+    );
+    assert!(
+        throttled.contains("HTTP 429"),
+        "the status stays readable: {throttled}"
+    );
+}

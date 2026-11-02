@@ -131,17 +131,34 @@ mod tests {
 
     #[test]
     fn a_new_repo_is_cloned_with_the_credential_and_the_branch() {
-        let cmd = git_command("https://github.com/a/b", "b", Some("tok"), Some("dev"), false);
-        assert!(cmd.starts_with("git -c 'http.https://github.com/.extraHeader=Authorization: Basic "));
+        let cmd = git_command(
+            "https://github.com/a/b",
+            "b",
+            Some("tok"),
+            Some("dev"),
+            false,
+        );
+        assert!(
+            cmd.starts_with("git -c 'http.https://github.com/.extraHeader=Authorization: Basic ")
+        );
         assert!(cmd.ends_with(" clone --depth 1 -b 'dev' 'https://github.com/a/b' 'b'"));
-        assert!(!cmd.contains("tok"), "the token only travels base64-encoded");
+        assert!(
+            !cmd.contains("tok"),
+            "the token only travels base64-encoded"
+        );
     }
 
     // Asking for a repo that is already there used to fail on the existing
     // directory; it now brings the checkout up to date.
     #[test]
     fn a_repo_already_cloned_is_pulled_instead() {
-        let cmd = git_command("https://github.com/a/b", "b", Some("tok"), Some("dev"), true);
+        let cmd = git_command(
+            "https://github.com/a/b",
+            "b",
+            Some("tok"),
+            Some("dev"),
+            true,
+        );
         assert!(cmd.contains("extraHeader"));
         assert!(cmd.ends_with(" -C 'b' pull --ff-only"));
         assert!(!cmd.contains("clone"));

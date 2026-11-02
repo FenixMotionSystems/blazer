@@ -273,10 +273,12 @@ pub async fn mail_read_with_accounts(
         .to_lowercase();
 
     if account.driver == "hub" {
-        let endpoint = account
-            .endpoint
-            .as_deref()
-            .ok_or_else(|| anyhow!("Mail account `{}` (`hub`) is missing `endpoint`", account.id))?;
+        let endpoint = account.endpoint.as_deref().ok_or_else(|| {
+            anyhow!(
+                "Mail account `{}` (`hub`) is missing `endpoint`",
+                account.id
+            )
+        })?;
         let client = build_hub_client(account)?;
         return mail_read_hub(endpoint.trim_end_matches('/'), &client, args, &action).await;
     }
@@ -798,10 +800,12 @@ pub async fn mail_write_with_accounts(
     };
 
     if account.driver == "hub" {
-        let endpoint = account
-            .endpoint
-            .as_deref()
-            .ok_or_else(|| anyhow!("Mail account `{}` (`hub`) is missing `endpoint`", account.id))?;
+        let endpoint = account.endpoint.as_deref().ok_or_else(|| {
+            anyhow!(
+                "Mail account `{}` (`hub`) is missing `endpoint`",
+                account.id
+            )
+        })?;
         let client = build_hub_client(account)?;
         return mail_write_hub(endpoint.trim_end_matches('/'), &client, args, account).await;
     }
@@ -1104,8 +1108,8 @@ mod tests {
         };
         seed.save_to(&store_path).unwrap();
 
-        let listed = mail_read_local(&json!({"action": "list", "unread_only": true}), &store_path)
-            .unwrap();
+        let listed =
+            mail_read_local(&json!({"action": "list", "unread_only": true}), &store_path).unwrap();
         assert!(listed.output.contains("Revisión PCB ESP32-P4"));
         assert!(listed.output.contains("[UNREAD]"));
 
@@ -1212,12 +1216,10 @@ mod tests {
         assert!(prio_res.output.contains("<untrusted_email_content"));
 
         // 3. read single message
-        let msg_res = mail_read_with_accounts(
-            &json!({"action": "read", "id": "acc-work:m-99"}),
-            &accounts,
-        )
-        .await
-        .unwrap();
+        let msg_res =
+            mail_read_with_accounts(&json!({"action": "read", "id": "acc-work:m-99"}), &accounts)
+                .await
+                .unwrap();
         assert!(msg_res.output.contains("Tracking DHL: 1234567890"));
         assert!(msg_res.output.contains("<untrusted_email_content"));
 

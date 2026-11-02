@@ -116,7 +116,10 @@ impl SkillProposals {
             .cloned()
             .collect();
         if !pending.is_empty() {
-            for p in proposals.iter_mut().filter(|p| p.status == ProposalStatus::Pending) {
+            for p in proposals
+                .iter_mut()
+                .filter(|p| p.status == ProposalStatus::Pending)
+            {
                 p.status = ProposalStatus::Offered;
             }
             let _ = self.write(&proposals);
@@ -173,7 +176,12 @@ mod tests {
         let library = tempfile::tempdir().unwrap();
         let store = SkillProposals::in_state_dir(state.path());
         let p = store
-            .add("deploy-server", "ops", "Push the server to aura.", "## Steps\n1. git push")
+            .add(
+                "deploy-server",
+                "ops",
+                "Push the server to aura.",
+                "## Steps\n1. git push",
+            )
             .unwrap();
         assert_eq!(p.id, "P1");
         assert!(!library.path().join("skills/ops/deploy-server").exists());

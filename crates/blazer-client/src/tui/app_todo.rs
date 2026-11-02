@@ -4,8 +4,8 @@
 
 use super::App;
 use crate::tui::i18n;
-use unic_langid::LanguageIdentifier;
 use blazer_core::TodoStore;
+use unic_langid::LanguageIdentifier;
 
 impl App {
     fn todo_store_for_workspace() -> TodoStore {
@@ -84,10 +84,9 @@ pub(super) fn todo_command_on(
             }
         }
         ["release", id] => {
-            let was_active = store
-                .all()
-                .iter()
-                .any(|l| l.list_id() == *id && l.owner().is_some_and(|o| o.session_id == active_session));
+            let was_active = store.all().iter().any(|l| {
+                l.list_id() == *id && l.owner().is_some_and(|o| o.session_id == active_session)
+            });
             match store.release(id) {
                 Ok(_) => say(
                     i18n::t(lang, "todo-cmd-released", &[("id", id)]).into_owned(),
@@ -97,10 +96,9 @@ pub(super) fn todo_command_on(
             }
         }
         ["delete", id] => {
-            let was_active = store
-                .all()
-                .iter()
-                .any(|l| l.list_id() == *id && l.owner().is_some_and(|o| o.session_id == active_session));
+            let was_active = store.all().iter().any(|l| {
+                l.list_id() == *id && l.owner().is_some_and(|o| o.session_id == active_session)
+            });
             match store.delete(id) {
                 Ok(()) => say(
                     i18n::t(lang, "todo-cmd-deleted", &[("id", id)]).into_owned(),
@@ -133,7 +131,10 @@ mod tests {
         store.save(&mine, "activa").unwrap();
 
         let listing = todo_command_on(&lang, &store, "activa", &[]).message;
-        assert!(listing.contains("L1") && listing.contains("L2"), "{listing}");
+        assert!(
+            listing.contains("L1") && listing.contains("L2"),
+            "{listing}"
+        );
 
         let out = todo_command_on(&lang, &store, "activa", &["release", "L1"]);
         assert!(!out.cleared_active);

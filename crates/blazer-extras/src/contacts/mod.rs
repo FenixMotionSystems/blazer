@@ -79,9 +79,8 @@ impl ContactsStore {
 
     pub fn save_to(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).with_context(|| {
-                format!("Failed to create directory {}", parent.display())
-            })?;
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("Failed to create directory {}", parent.display()))?;
         }
         let serialized = serde_json::to_string_pretty(self)?;
         std::fs::write(path, format!("{serialized}\n"))
@@ -266,7 +265,11 @@ pub fn parse_vcards(vcf: &str) -> Vec<ContactEntry> {
                 } else if !fallback_n.is_empty() {
                     fallback_n.clone()
                 } else if let Some(first_email) = emails.first() {
-                    first_email.split('@').next().unwrap_or(first_email).to_string()
+                    first_email
+                        .split('@')
+                        .next()
+                        .unwrap_or(first_email)
+                        .to_string()
                 } else {
                     String::new()
                 };
@@ -314,7 +317,11 @@ pub fn parse_vcards(vcf: &str) -> Vec<ContactEntry> {
             "FN" => name = val.to_string(),
             "N" => {
                 // N:Last;First;Middle;Prefix;Suffix
-                let parts: Vec<&str> = val.split(';').map(str::trim).filter(|s| !s.is_empty()).collect();
+                let parts: Vec<&str> = val
+                    .split(';')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
                 if parts.len() >= 2 {
                     fallback_n = format!("{} {}", parts[1], parts[0]);
                 } else if let Some(first) = parts.first() {
@@ -324,7 +331,10 @@ pub fn parse_vcards(vcf: &str) -> Vec<ContactEntry> {
             "UID" => uid = val.to_string(),
             "NICKNAME" => {
                 for item in val.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                    if !aliases.iter().any(|a: &String| a.eq_ignore_ascii_case(item)) {
+                    if !aliases
+                        .iter()
+                        .any(|a: &String| a.eq_ignore_ascii_case(item))
+                    {
                         aliases.push(item.to_string());
                     }
                 }
@@ -599,12 +609,20 @@ pub fn contacts_write_at(args: &Value, store_path: &Path) -> Result<ToolResult> 
                     existing.id = slugify_id(id);
                 }
                 for email in emails {
-                    if !existing.emails.iter().any(|e| e.eq_ignore_ascii_case(&email)) {
+                    if !existing
+                        .emails
+                        .iter()
+                        .any(|e| e.eq_ignore_ascii_case(&email))
+                    {
                         existing.emails.push(email);
                     }
                 }
                 for alias in aliases {
-                    if !existing.aliases.iter().any(|a| a.eq_ignore_ascii_case(&alias)) {
+                    if !existing
+                        .aliases
+                        .iter()
+                        .any(|a| a.eq_ignore_ascii_case(&alias))
+                    {
                         existing.aliases.push(alias);
                     }
                 }
@@ -750,7 +768,11 @@ pub fn contacts_write_at(args: &Value, store_path: &Path) -> Result<ToolResult> 
                         }
                     }
                     for a in incoming.aliases {
-                        if !existing.aliases.iter().any(|ca| ca.eq_ignore_ascii_case(&a)) {
+                        if !existing
+                            .aliases
+                            .iter()
+                            .any(|ca| ca.eq_ignore_ascii_case(&a))
+                        {
                             existing.aliases.push(a);
                         }
                     }
@@ -842,8 +864,7 @@ mod tests {
         assert!(search_by_email.output.contains("Hardware Lead @ Example"));
 
         // Export vCard and import into a second store
-        let exported =
-            contacts_read_at(&json!({"action": "export_vcf"}), &store_path).unwrap();
+        let exported = contacts_read_at(&json!({"action": "export_vcf"}), &store_path).unwrap();
         assert!(exported.output.contains("BEGIN:VCARD"));
         assert!(exported.output.contains("FN:Ana García"));
 

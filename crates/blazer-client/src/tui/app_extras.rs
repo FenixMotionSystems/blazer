@@ -132,7 +132,10 @@ mod tests {
         let before = extras_command_on(&es(), &path, "").unwrap();
         assert!(before.contains("○ YouTube (youtube) — off"), "{before}");
         assert!(before.contains("/extras <id> on|off"), "{before}");
-        assert!(before.contains("Busca vídeos"), "description in Spanish: {before}");
+        assert!(
+            before.contains("Busca vídeos"),
+            "description in Spanish: {before}"
+        );
         assert!(!path.exists(), "listing must not write the file");
 
         let message = extras_command_on(&es(), &path, "youtube on").unwrap();

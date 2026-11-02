@@ -508,20 +508,37 @@ mod tests {
         let notes = temp.path().join("notes");
         std::fs::create_dir_all(project.join(".git")).unwrap();
         std::fs::create_dir_all(&notes).unwrap();
-        std::fs::write(project.join("AGENTS.md"), "# Reglas\nNunca hagas push sin preguntar.").unwrap();
-        std::fs::write(notes.join("deploy.md"), "# Despliegue\nEl push a main despliega aura.").unwrap();
+        std::fs::write(
+            project.join("AGENTS.md"),
+            "# Reglas\nNunca hagas push sin preguntar.",
+        )
+        .unwrap();
+        std::fs::write(
+            notes.join("deploy.md"),
+            "# Despliegue\nEl push a main despliega aura.",
+        )
+        .unwrap();
         let files = load_all_memory_files_from(
             Some(&project),
             None,
-            &[MemoryRoot { path: notes.clone(), scope: MemoryScope::Workspace }],
+            &[MemoryRoot {
+                path: notes.clone(),
+                scope: MemoryScope::Workspace,
+            }],
             true,
         );
 
         let prompt = render_memory_prompt(files, &[]);
 
-        assert!(prompt.contains("Nunca hagas push sin preguntar."), "{prompt}");
+        assert!(
+            prompt.contains("Nunca hagas push sin preguntar."),
+            "{prompt}"
+        );
         assert!(prompt.contains("Despliegue"), "notes are listed: {prompt}");
-        assert!(!prompt.contains("El push a main despliega aura."), "{prompt}");
+        assert!(
+            !prompt.contains("El push a main despliega aura."),
+            "{prompt}"
+        );
     }
 
     #[test]
@@ -529,7 +546,11 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let project = temp.path().join("project");
         std::fs::create_dir_all(project.join(".git")).unwrap();
-        std::fs::write(project.join("CLAUDE.md"), "x".repeat(INSTRUCTION_FILE_MAX_CHARS * 2)).unwrap();
+        std::fs::write(
+            project.join("CLAUDE.md"),
+            "x".repeat(INSTRUCTION_FILE_MAX_CHARS * 2),
+        )
+        .unwrap();
         let files = load_all_memory_files_from(Some(&project), None, &[], true);
 
         let prompt = render_memory_prompt(files, &[]);

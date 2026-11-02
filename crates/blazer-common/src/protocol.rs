@@ -168,11 +168,17 @@ pub enum ClientMessage {
     },
 
     /// Withdraw a waiting message.
-    RemoveQueuedMessage { session_id: String, id: String },
+    RemoveQueuedMessage {
+        session_id: String,
+        id: String,
+    },
 
     /// "Send now" for a message already waiting: cut the call in progress so
     /// it is read at once.
-    SteerQueuedMessage { session_id: String, id: String },
+    SteerQueuedMessage {
+        session_id: String,
+        id: String,
+    },
 
     /// Runtime/client metadata for an active agent. This is injected as a system
     /// reminder, not as user-authored chat content.

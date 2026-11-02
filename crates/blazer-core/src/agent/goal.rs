@@ -197,7 +197,9 @@ pub fn evidence_text(evidence: &VecDeque<String>) -> String {
         return joined;
     }
     let cut = joined.len() - GOAL_EVIDENCE_MAX_CHARS;
-    let cut = (cut..joined.len()).find(|i| joined.is_char_boundary(*i)).unwrap_or(cut);
+    let cut = (cut..joined.len())
+        .find(|i| joined.is_char_boundary(*i))
+        .unwrap_or(cut);
     format!("[… older output cut]\n{}", &joined[cut..])
 }
 
@@ -629,7 +631,11 @@ mod tests {
         push_evidence(&mut evidence, &"a".repeat(GOAL_EVIDENCE_MAX_CHARS));
         push_evidence(&mut evidence, "cargo test: ok");
         let text = evidence_text(&evidence);
-        assert!(text.ends_with("cargo test: ok"), "{}", &text[text.len() - 40..]);
+        assert!(
+            text.ends_with("cargo test: ok"),
+            "{}",
+            &text[text.len() - 40..]
+        );
         assert!(text.len() <= GOAL_EVIDENCE_MAX_CHARS + 30);
     }
 

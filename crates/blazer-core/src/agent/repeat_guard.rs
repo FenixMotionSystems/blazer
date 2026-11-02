@@ -351,9 +351,11 @@ fn is_polling(arguments: &serde_json::Value) -> bool {
     let Some(command) = arguments.get("command").and_then(|c| c.as_str()) else {
         return false;
     };
-    ["sleep ", "watch ", "tail -f", "--follow", "until ", "while "]
-        .iter()
-        .any(|idiom| command.contains(idiom))
+    [
+        "sleep ", "watch ", "tail -f", "--follow", "until ", "while ",
+    ]
+    .iter()
+    .any(|idiom| command.contains(idiom))
 }
 
 /// Arguments as a string that does not depend on key order.
@@ -395,8 +397,12 @@ mod tests {
     fn a_short_labelled_block_repeated_is_a_form_not_a_loop() {
         let form = "Firma:\nFecha:\n\n".repeat(3) + "\n";
         assert!(!is_degenerate_repetition(&form), "{form}");
-        let live = "Voy a leerla.\nDéjame leer la documentación del nodo TextEncodeQwenImage21.\n".repeat(3);
-        assert!(is_degenerate_repetition(&live), "the real cycle must still be caught");
+        let live = "Voy a leerla.\nDéjame leer la documentación del nodo TextEncodeQwenImage21.\n"
+            .repeat(3);
+        assert!(
+            is_degenerate_repetition(&live),
+            "the real cycle must still be caught"
+        );
     }
 
     fn python_slice(n: usize) -> serde_json::Value {
@@ -410,8 +416,12 @@ mod tests {
     fn the_same_output_again_and_again_is_a_loop_whatever_the_arguments() {
         let mut guard = RepeatGuard::default();
         let body = "8 TextEncodeQwenImage21 {...}\n9 KSampler {...}";
-        assert!(guard.observe_output("bash", &python_slice(200), body).is_none());
-        assert!(guard.observe_output("bash", &python_slice(170), body).is_none());
+        assert!(guard
+            .observe_output("bash", &python_slice(200), body)
+            .is_none());
+        assert!(guard
+            .observe_output("bash", &python_slice(170), body)
+            .is_none());
         let advice = guard
             .observe_output("bash", &python_slice(160), body)
             .expect("the third identical output earns a word");
@@ -419,7 +429,10 @@ mod tests {
         assert!(!guard.output_loop(), "advice first, not a stop");
         guard.observe_output("bash", &python_slice(150), body);
         guard.observe_output("bash", &python_slice(140), body);
-        assert!(guard.output_loop(), "five identical outputs in one turn stop it");
+        assert!(
+            guard.output_loop(),
+            "five identical outputs in one turn stop it"
+        );
         assert!(guard.take_output_loop());
         assert!(!guard.output_loop(), "taken: the next stop needs five more");
     }
@@ -443,7 +456,9 @@ mod tests {
         let mut guard = RepeatGuard::default();
         let poll = json!({"command": "sleep 30; docker ps --filter name=comfy"});
         for _ in 0..6 {
-            assert!(guard.observe_output("bash", &poll, "comfy  Up 2 minutes").is_none());
+            assert!(guard
+                .observe_output("bash", &poll, "comfy  Up 2 minutes")
+                .is_none());
         }
         assert!(!guard.output_loop());
     }
@@ -452,7 +467,11 @@ mod tests {
     fn different_files_with_the_same_text_are_different_reads() {
         let mut guard = RepeatGuard::default();
         for i in 0..6 {
-            guard.observe_output("read_file", &json!({"path": format!("/tmp/f{i}.txt")}), "same");
+            guard.observe_output(
+                "read_file",
+                &json!({"path": format!("/tmp/f{i}.txt")}),
+                "same",
+            );
         }
         assert!(!guard.output_loop());
     }
@@ -690,7 +709,7 @@ mod tests {
         (0..n).map(|_| block).collect::<Vec<_>>().join("\n") + "\n"
     }
 
-        #[test]
+    #[test]
     fn waiting_on_different_tasks_is_not_one_result_repeated() {
         let mut guard = RepeatGuard::default();
         for i in 0..6 {
@@ -700,10 +719,13 @@ mod tests {
                 "Task completed. Status: {\"completed\":0}",
             );
         }
-        assert!(!guard.output_loop(), "five builds that each finished are not a loop");
+        assert!(
+            !guard.output_loop(),
+            "five builds that each finished are not a loop"
+        );
     }
 
-#[test]
+    #[test]
     fn trailing_spaces_do_not_disguise_the_streak() {
         let padded = (0..DEGENERATE_REPEAT_LINES)
             .map(|_| "<tool_call>  ")

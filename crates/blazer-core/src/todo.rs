@@ -634,7 +634,11 @@ impl TodoStore {
     /// Unhook whatever `session_id` holds (a session has one list).
     fn release_session(&self, session_id: &str) {
         for mut list in self.all() {
-            if list.owner.as_ref().is_some_and(|o| o.session_id == session_id) {
+            if list
+                .owner
+                .as_ref()
+                .is_some_and(|o| o.session_id == session_id)
+            {
                 list.owner = None;
                 let _ = list.save_to_path(&self.path_of(&list.list_id));
             }

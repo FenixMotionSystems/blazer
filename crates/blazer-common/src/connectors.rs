@@ -273,7 +273,10 @@ mod tests {
     fn the_switches_survive_a_save_and_a_missing_file_means_all_off() {
         let dir = std::env::temp_dir().join(format!("blazer-connectors-{}", std::process::id()));
         let path = dir.join("connectors.json");
-        assert_eq!(ConnectorsConfig::load_from(&path), ConnectorsConfig::default());
+        assert_eq!(
+            ConnectorsConfig::load_from(&path),
+            ConnectorsConfig::default()
+        );
         on(&["youtube"]).save_to(&path).unwrap();
         assert!(ConnectorsConfig::load_from(&path).is_enabled("youtube"));
         std::fs::write(&path, "not json").unwrap();
@@ -287,7 +290,10 @@ mod tests {
             .expect("a change makes a note");
         assert!(note.contains("YouTube switched ON"));
         assert!(note.contains("`youtube_inspect`"), "{note}");
-        assert!(note.contains(ToolType::YoutubeInspect.args_hint()), "{note}");
+        assert!(
+            note.contains(ToolType::YoutubeInspect.args_hint()),
+            "{note}"
+        );
     }
 
     #[test]
@@ -302,7 +308,9 @@ mod tests {
     fn no_change_no_note() {
         assert!(describe_connector_changes(&on(&["youtube"]), &on(&["youtube"])).is_none());
         // A stray id for a connector that does not exist changes nothing.
-        assert!(describe_connector_changes(&ConnectorsConfig::default(), &on(&["ghost"])).is_none());
+        assert!(
+            describe_connector_changes(&ConnectorsConfig::default(), &on(&["ghost"])).is_none()
+        );
     }
 
     #[test]

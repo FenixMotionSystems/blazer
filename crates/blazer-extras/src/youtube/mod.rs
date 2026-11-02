@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 use serde_json::Value;
 use tokio::process::Command;
@@ -147,9 +147,7 @@ pub fn normalize_youtube_target(raw: &str) -> Result<(String, String)> {
     };
 
     if !is_valid_video_id(video_id) {
-        bail!(
-            "Could not extract a valid 11-character YouTube video ID from '{trimmed}'"
-        );
+        bail!("Could not extract a valid 11-character YouTube video ID from '{trimmed}'");
     }
 
     Ok((
@@ -183,7 +181,9 @@ fn extract_query_param<'a>(path_or_query: &'a str, key: &str) -> Option<&'a str>
 
 /// Parse a timestamp string (`"mm:ss"`, `"hh:mm:ss"`, `"125"`, `"04:12.5"`) into seconds.
 pub fn parse_timestamp_seconds(raw: &str) -> Result<f64> {
-    let s = raw.trim().trim_matches(|c| c == '[' || c == ']' || c == '(' || c == ')');
+    let s = raw
+        .trim()
+        .trim_matches(|c| c == '[' || c == ']' || c == '(' || c == ')');
     if s.is_empty() {
         bail!("Timestamp is empty");
     }
@@ -225,9 +225,9 @@ pub fn parse_timestamp_seconds(raw: &str) -> Result<f64> {
 
     let parts: Vec<&str> = s.split(':').collect();
     let seconds = match parts.as_slice() {
-        [sec] => sec
-            .parse::<f64>()
-            .map_err(|_| anyhow::anyhow!("Invalid timestamp '{raw}' (expected mm:ss or hh:mm:ss)"))?,
+        [sec] => sec.parse::<f64>().map_err(|_| {
+            anyhow::anyhow!("Invalid timestamp '{raw}' (expected mm:ss or hh:mm:ss)")
+        })?,
         [min, sec] => {
             let m: f64 = min
                 .parse()
@@ -315,7 +315,10 @@ pub async fn youtube_search(args: &Value) -> Result<String> {
     if let Some(arr) = args.get("queries").and_then(|v| v.as_array()) {
         for item in arr {
             if let Some(q) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                if !queries.iter().any(|existing| existing.eq_ignore_ascii_case(q)) {
+                if !queries
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(q))
+                {
                     queries.push(q.to_string());
                 }
             }
@@ -597,7 +600,11 @@ pub async fn youtube_inspect(args: &Value, spill_dir: Option<&Path>) -> Result<S
         .unwrap_or(DEFAULT_TRANSCRIPT_MAX_CHARS)
         .clamp(MIN_TRANSCRIPT_MAX_CHARS, MAX_TRANSCRIPT_MAX_CHARS);
 
-    let work_dir = blazer_tmp_dir().join(format!("yt-inspect-{}-{}", video_id, uuid::Uuid::new_v4().simple()));
+    let work_dir = blazer_tmp_dir().join(format!(
+        "yt-inspect-{}-{}",
+        video_id,
+        uuid::Uuid::new_v4().simple()
+    ));
     tokio::fs::create_dir_all(&work_dir).await?;
     let result = run_youtube_inspect_in_dir(
         &yt_dlp,
@@ -834,7 +841,7 @@ async fn run_youtube_inspect_in_dir(
 
     header.push_str("\n## Transcript");
     if let Some(lang) = &transcript_lang_label {
-        header.push_str(&format!(" (`{lang}`)") );
+        header.push_str(&format!(" (`{lang}`)"));
     }
     if start_filter.is_some() || end_filter.is_some() {
         let s_str = start_filter
@@ -942,9 +949,7 @@ async fn pick_best_subtitle_file(
         let lang_lower = lang.to_ascii_lowercase();
         let pref_rank = preferred_langs
             .iter()
-            .position(|pref| {
-                lang_lower == *pref || lang_lower.starts_with(&format!("{pref}-"))
-            })
+            .position(|pref| lang_lower == *pref || lang_lower.starts_with(&format!("{pref}-")))
             .unwrap_or(999);
         // Prefer exact language match (e.g. "es" before "es-orig" or auto), and json3 before vtt
         let exact_rank = usize::from(!preferred_langs.iter().any(|p| *p == lang_lower));
@@ -988,7 +993,9 @@ pub fn select_best_subtitle_track(
     // captions that may already be weak garbles names ("Base Performance" →
     // «rendimiento básico»). The model translates better from the original.
     // `en-US` is declared, the track is `en-orig`: compare base languages.
-    let base_lang = video_lang.and_then(|vl| vl.split(['-', '_']).next()).filter(|b| !b.is_empty());
+    let base_lang = video_lang
+        .and_then(|vl| vl.split(['-', '_']).next())
+        .filter(|b| !b.is_empty());
     if let Some(vl) = base_lang {
         // 1. Manual subtitles in the video's language.
         if let Some(sub_obj) = manual_map {
@@ -1484,13 +1491,15 @@ async fn extract_frames_via_clips(
         .with_context(|| format!("yt-dlp timed out downloading clip at {label}"))?
         .with_context(|| format!("Failed to execute yt-dlp for frame at {label}"))?;
 
-        let clip_path = find_downloaded_clip(work_dir, &clip_prefix).await.ok_or_else(|| {
-            let stderr = String::from_utf8_lossy(&dl_out.stderr);
-            anyhow::anyhow!(
-                "yt-dlp did not produce a video clip at {label} ({secs:.1}s): {}",
-                stderr.trim()
-            )
-        })?;
+        let clip_path = find_downloaded_clip(work_dir, &clip_prefix)
+            .await
+            .ok_or_else(|| {
+                let stderr = String::from_utf8_lossy(&dl_out.stderr);
+                anyhow::anyhow!(
+                    "yt-dlp did not produce a video clip at {label} ({secs:.1}s): {}",
+                    stderr.trim()
+                )
+            })?;
 
         let ff_out = tokio::time::timeout(
             Duration::from_secs(30),

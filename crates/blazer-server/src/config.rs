@@ -1708,8 +1708,24 @@ mod tests {
                 "mimo-v2.5-tts".into(),
             ],
             model_input_modalities: BTreeMap::from([
-                ("mimo-v2.6-flash".into(), vec!["text".into(), "image".into(), "audio".into(), "video".into()]),
-                ("mimo-v2.6-pro".into(), vec!["text".into(), "image".into(), "audio".into(), "video".into()]),
+                (
+                    "mimo-v2.6-flash".into(),
+                    vec![
+                        "text".into(),
+                        "image".into(),
+                        "audio".into(),
+                        "video".into(),
+                    ],
+                ),
+                (
+                    "mimo-v2.6-pro".into(),
+                    vec![
+                        "text".into(),
+                        "image".into(),
+                        "audio".into(),
+                        "video".into(),
+                    ],
+                ),
                 ("mimo-v2.5-tts".into(), vec!["text".into()]),
             ]),
             model_tool_call: BTreeMap::from([
@@ -1721,8 +1737,14 @@ mod tests {
             ..LlmConfig::default()
         };
         let caps = config.model_capabilities();
-        assert_eq!(caps["mimo-v2.6-pro"], ["vision", "audio", "video", "tools", "reasoning"]);
-        assert_eq!(caps["mimo-v2.6-flash"], ["vision", "audio", "video", "tools"]);
+        assert_eq!(
+            caps["mimo-v2.6-pro"],
+            ["vision", "audio", "video", "tools", "reasoning"]
+        );
+        assert_eq!(
+            caps["mimo-v2.6-flash"],
+            ["vision", "audio", "video", "tools"]
+        );
         // Nothing to say about a text-only model: no entry rather than an empty one.
         assert!(!caps.contains_key("mimo-v2.5-tts"));
     }

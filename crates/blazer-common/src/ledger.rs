@@ -142,7 +142,10 @@ pub fn price_call(provider: &str, model: &str, usage: &TokenUsage) -> (Option<f6
 
 /// [`model_cost`] for every model of one provider, reading the catalogue once
 /// for the ones not looked up yet. What the model picker lists.
-pub fn model_costs(provider: &str, models: &[String]) -> std::collections::BTreeMap<String, ModelCost> {
+pub fn model_costs(
+    provider: &str,
+    models: &[String],
+) -> std::collections::BTreeMap<String, ModelCost> {
     let memo = PRICES.get_or_init(Default::default);
     let missing: Vec<String> = {
         let m = memo.lock().ok();
@@ -169,7 +172,10 @@ pub fn model_costs(provider: &str, models: &[String]) -> std::collections::BTree
     models
         .iter()
         .filter_map(|model| {
-            let cost = m.as_ref()?.get(&(provider.to_string(), model.clone())).copied()??;
+            let cost = m
+                .as_ref()?
+                .get(&(provider.to_string(), model.clone()))
+                .copied()??;
             Some((model.clone(), cost))
         })
         .collect()

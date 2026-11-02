@@ -207,7 +207,6 @@ pub fn is_transient_connection_error(err: &reqwest::Error) -> bool {
     err.is_connect() || err.is_timeout() || err.is_request()
 }
 
-
 /// Until when each provider asked this process to stop sending requests.
 ///
 /// A rate limit is per account or per IP, not per agent. When one swarm member
@@ -225,7 +224,9 @@ pub fn hold_off(provider: &str, wait: Duration) {
         return;
     }
     let until = std::time::Instant::now() + wait;
-    let mut map = HOLD_OFF.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut map = HOLD_OFF
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let map = map.get_or_insert_with(Default::default);
     let slot = map.entry(provider.to_string()).or_insert(until);
     if until > *slot {
@@ -235,7 +236,9 @@ pub fn hold_off(provider: &str, wait: Duration) {
 
 /// How much longer `provider` asked to be left alone, if it still does.
 pub fn held_off_for(provider: &str) -> Option<Duration> {
-    let map = HOLD_OFF.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let map = HOLD_OFF
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let until = *map.as_ref()?.get(provider)?;
     until
         .checked_duration_since(std::time::Instant::now())

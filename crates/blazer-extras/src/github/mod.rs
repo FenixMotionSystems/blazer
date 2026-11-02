@@ -125,7 +125,9 @@ fn resolve_owner_repo(args: &Value, cwd: Option<&Path>) -> Result<(String, Strin
         .filter(|s| !s.trim().is_empty())
     {
         return parse_repo_slug(repo_str).ok_or_else(|| {
-            anyhow!("Invalid GitHub `repo` format `{repo_str}`. Expected `owner/repo` or a GitHub URL.")
+            anyhow!(
+                "Invalid GitHub `repo` format `{repo_str}`. Expected `owner/repo` or a GitHub URL."
+            )
         });
     }
     detect_repo_from_git(cwd).ok_or_else(|| {

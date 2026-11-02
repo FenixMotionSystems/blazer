@@ -684,7 +684,10 @@ mod tests {
             .find(|o| o.name == "background")
             .expect("GPT Image offers a background row");
         assert!(background.choices.contains(&"transparent".to_string()));
-        assert_eq!(proposal.option_setting("background"), Some(&json!("opaque")));
+        assert_eq!(
+            proposal.option_setting("background"),
+            Some(&json!("opaque"))
+        );
 
         proposal.set_option_setting("background", Some(json!("transparent")));
         let args = proposal.to_args();

@@ -201,8 +201,7 @@ pub(crate) async fn run_skill_reflection(input: SkillReflectionInput) {
     match &outcome {
         // Working-as-intended endings: debug, so a `blazer_core=debug` run can
         // still tell "the model said no" apart from "it never ran".
-        ReflectionOutcome::NothingToSave
-        | ReflectionOutcome::Proposed => {
+        ReflectionOutcome::NothingToSave | ReflectionOutcome::Proposed => {
             tracing::debug!(
                 target: "blazer::skills",
                 outcome = ?outcome,
@@ -409,7 +408,9 @@ mod tests {
     fn the_reflection_always_asks_for_the_whole_skill() {
         // Only a proposal, in every mode: accepting it saves this text as is.
         let system = build_reflection_system("", &[], false, false);
-        assert!(system.contains("<BODY>") && system.contains("<NAME>") && system.contains("<DESC>"));
+        assert!(
+            system.contains("<BODY>") && system.contains("<NAME>") && system.contains("<DESC>")
+        );
         assert!(system.contains("one past failure"), "writing guidance");
     }
 
@@ -593,21 +594,19 @@ mod reflection_run_tests {
     /// pretty-prints it across lines. Every one of those was a silent death.
     #[tokio::test]
     async fn a_messy_reasoning_model_answer_still_proposes_the_skill() {
-        let (outcome, notices) = run(
-            vec![
-                token("<think>\nEl usuario arregló el auto-mute del jack. "),
-                token("¿Es reutilizable? Sí, sirve para cualquier portátil Linux.\n</think>\n\n"),
-                token("```xml\n<SKILL>\n  <NAME>fix-alsa-auto-mute</NAME>\n"),
-                token("  <CATEGORY>troubleshooting</CATEGORY>\n"),
-                token("  <DESC>persist the ALSA mixer state with alsactl store</DESC>\n"),
-                token("  <BODY>## Steps\n1. `alsactl store` after fixing the mixer</BODY>\n"),
-                token("</SKILL>\n```\n"),
-                StreamEvent::Reasoning(ReasoningTrace::Plain {
-                    text: "thought".into(),
-                }),
-                done(),
-            ],
-        )
+        let (outcome, notices) = run(vec![
+            token("<think>\nEl usuario arregló el auto-mute del jack. "),
+            token("¿Es reutilizable? Sí, sirve para cualquier portátil Linux.\n</think>\n\n"),
+            token("```xml\n<SKILL>\n  <NAME>fix-alsa-auto-mute</NAME>\n"),
+            token("  <CATEGORY>troubleshooting</CATEGORY>\n"),
+            token("  <DESC>persist the ALSA mixer state with alsactl store</DESC>\n"),
+            token("  <BODY>## Steps\n1. `alsactl store` after fixing the mixer</BODY>\n"),
+            token("</SKILL>\n```\n"),
+            StreamEvent::Reasoning(ReasoningTrace::Plain {
+                text: "thought".into(),
+            }),
+            done(),
+        ])
         .await;
         assert_eq!(outcome, ReflectionOutcome::Proposed);
         assert_eq!(notices.len(), 1, "exactly one proposal notice");
@@ -619,12 +618,10 @@ mod reflection_run_tests {
     /// reported (and would now be logged) as a parse failure.
     #[tokio::test]
     async fn a_none_behind_a_thinking_block_is_read_as_nothing_to_save() {
-        let (outcome, notices) = run(
-            vec![
-                token("<think>Trivial, un comando suelto.</think>\nNONE"),
-                done(),
-            ],
-        )
+        let (outcome, notices) = run(vec![
+            token("<think>Trivial, un comando suelto.</think>\nNONE"),
+            done(),
+        ])
         .await;
         assert_eq!(outcome, ReflectionOutcome::NothingToSave);
         assert!(notices.is_empty());
@@ -634,11 +631,9 @@ mod reflection_run_tests {
     /// was indistinguishable from "the model had nothing to save".
     #[tokio::test]
     async fn a_provider_error_is_reported_not_swallowed() {
-        let (outcome, notices) = run(
-            vec![StreamEvent::Error {
-                message: "502 from the backend".into(),
-            }],
-        )
+        let (outcome, notices) = run(vec![StreamEvent::Error {
+            message: "502 from the backend".into(),
+        }])
         .await;
         assert_eq!(
             outcome,
@@ -690,7 +685,9 @@ mod reflection_run_tests {
         assert_eq!(outcome, ReflectionOutcome::Proposed);
         assert_eq!(notices, vec!["fix-alsa-auto-mute".to_string()]);
         drop(home);
-        assert!(!crate::session::blazer_dir().join("skills/troubleshooting/fix-alsa-auto-mute").exists());
+        assert!(!crate::session::blazer_dir()
+            .join("skills/troubleshooting/fix-alsa-auto-mute")
+            .exists());
     }
 
     /// The prompt's stub echoed back as the body is not a skill to propose.
@@ -726,12 +723,10 @@ mod reflection_run_tests {
     /// missing rather than returning nothing.
     #[tokio::test]
     async fn an_answer_without_the_xml_names_the_missing_tag() {
-        let (outcome, _) = run(
-            vec![
-                token("Sí, creo que se aprendió algo reutilizable sobre ALSA."),
-                done(),
-            ],
-        )
+        let (outcome, _) = run(vec![
+            token("Sí, creo que se aprendió algo reutilizable sobre ALSA."),
+            done(),
+        ])
         .await;
         assert_eq!(outcome, ReflectionOutcome::Unparseable { missing: "NAME" });
     }

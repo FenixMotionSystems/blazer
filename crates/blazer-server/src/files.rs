@@ -1211,7 +1211,11 @@ fn bound_injected_text(text: &str) -> String {
     )
 }
 
-fn suggested_handling(kind: &str, runner_backed: bool, image_analysis_available: bool) -> &'static str {
+fn suggested_handling(
+    kind: &str,
+    runner_backed: bool,
+    image_analysis_available: bool,
+) -> &'static str {
     match (kind, runner_backed) {
         ("image", _) if image_analysis_available => {
             "call image_analysis with this file id, or ask to render/inspect it"

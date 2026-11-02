@@ -595,7 +595,11 @@ fn available_tool_names_from_manifest(manifest: Option<&str>) -> Option<HashSet<
 /// The canvas `type`, checked against what the panel can draw. An unknown
 /// value is refused without being repeated back.
 fn canvas_type_arg(args: &serde_json::Value) -> anyhow::Result<&'static str> {
-    match args.get("type").and_then(|value| value.as_str()).map(str::trim) {
+    match args
+        .get("type")
+        .and_then(|value| value.as_str())
+        .map(str::trim)
+    {
         None | Some("") | Some("html") => Ok("html"),
         Some("markdown") => Ok("markdown"),
         Some("code") => Ok("code"),
@@ -1045,9 +1049,7 @@ impl ToolExecutor {
         // One snapshot for the whole call: a workspace switch lands between
         // calls, never halfway through one.
         let effective = self.effective_manifest();
-        if let Some(available_tools) =
-            available_tool_names_from_manifest(effective.as_deref())
-        {
+        if let Some(available_tools) = available_tool_names_from_manifest(effective.as_deref()) {
             if !available_tools.contains(tool.name()) {
                 return Err(anyhow::anyhow!(
                     "Tool '{}' is not exposed in this runtime. Call host_capabilities(\"tools\") to inspect the current toolset.",
@@ -1055,11 +1057,7 @@ impl ToolExecutor {
                 ));
             }
         }
-        let args = sanitize_args_for_host_policy(
-            &tool,
-            &args,
-            effective.as_deref(),
-        )?;
+        let args = sanitize_args_for_host_policy(&tool, &args, effective.as_deref())?;
 
         let result = match tool {
             // File operations
@@ -2659,7 +2657,10 @@ mod workspace_guide_flow_tests {
             first.starts_with(workspace_guide::GUIDE_HEADER) && first.contains("GUIDE OF A"),
             "{first}"
         );
-        assert!(first.contains("\"stdoutPreview\""), "the normal result follows: {first}");
+        assert!(
+            first.contains("\"stdoutPreview\""),
+            "the normal result follows: {first}"
+        );
         // 2. Second exec: just the result.
         let second = run("echo two").await.unwrap().output;
         assert!(!second.contains(workspace_guide::GUIDE_HEADER), "{second}");

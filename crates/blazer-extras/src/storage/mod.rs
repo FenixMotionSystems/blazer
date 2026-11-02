@@ -27,10 +27,10 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Local};
-use reqwest::Method;
 use reqwest::header::{HeaderMap, HeaderValue};
+use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::process::Command;
@@ -83,9 +83,7 @@ pub struct StorageRemoteConfig {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum StorageDriverConfig {
     /// Local directory, Samba/NFS/SSHFS mount, or Docker volume.
-    Local {
-        path: PathBuf,
-    },
+    Local { path: PathBuf },
     /// HTTP/HTTPS WebDAV server (Nextcloud, OwnCloud, Synology, Copyparty, Dufs, etc.).
     Webdav {
         url: String,
@@ -139,25 +137,27 @@ pub fn load_storage_config() -> Result<StorageConnectorConfig> {
         if path.is_file() {
             let raw = std::fs::read_to_string(&path)
                 .with_context(|| format!("Failed to read storage config at {}", path.display()))?;
-            config = serde_json::from_str(&raw).with_context(|| {
-                format!("Invalid JSON in storage config at {}", path.display())
-            })?;
+            config = serde_json::from_str(&raw)
+                .with_context(|| format!("Invalid JSON in storage config at {}", path.display()))?;
         }
     }
 
     // Environment variable overrides / zero-config registration:
-    if let Ok(nas_dir) = std::env::var("BLAZER_NAS_DIR")
-        .or_else(|_| std::env::var("BLAZER_STORAGE_DIR"))
+    if let Ok(nas_dir) =
+        std::env::var("BLAZER_NAS_DIR").or_else(|_| std::env::var("BLAZER_STORAGE_DIR"))
     {
         let trimmed = nas_dir.trim();
         if !trimmed.is_empty() {
-            config.remotes.entry("nas".to_string()).or_insert(StorageRemoteConfig {
-                label: Some("NAS / Local Storage".to_string()),
-                read_only: false,
-                driver: StorageDriverConfig::Local {
-                    path: expand_tilde(Path::new(trimmed)),
-                },
-            });
+            config
+                .remotes
+                .entry("nas".to_string())
+                .or_insert(StorageRemoteConfig {
+                    label: Some("NAS / Local Storage".to_string()),
+                    read_only: false,
+                    driver: StorageDriverConfig::Local {
+                        path: expand_tilde(Path::new(trimmed)),
+                    },
+                });
             if config.default_remote.is_none() {
                 config.default_remote = Some("nas".to_string());
             }
@@ -296,9 +296,7 @@ pub fn normalize_remote_rel_path(raw: &str) -> Result<String> {
             continue;
         }
         if seg == ".." {
-            bail!(
-                "Invalid storage path '{raw}': parent traversal ('..') is not allowed"
-            );
+            bail!("Invalid storage path '{raw}': parent traversal ('..') is not allowed");
         }
         if seg.contains(':') && parts.is_empty() {
             bail!("Invalid storage path '{raw}': drive/scheme prefixes are not allowed");
@@ -341,7 +339,10 @@ pub fn resolve_safe_local_path(root: &Path, raw_rel: &str) -> Result<(PathBuf, S
         }
     }
     let canonical_probe = std::fs::canonicalize(probe).with_context(|| {
-        format!("Failed to resolve path inside storage root: {}", joined.display())
+        format!(
+            "Failed to resolve path inside storage root: {}",
+            joined.display()
+        )
     })?;
 
     if !canonical_probe.starts_with(&canonical_root) {
@@ -632,7 +633,10 @@ fn resolve_workspace_source_path(raw: &str, workspace_root: Option<&Path>) -> Re
         .with_context(|| format!("source_path '{}' does not exist", candidate.display()))?;
     let canonical_str = canonical_src.to_string_lossy();
     if security.is_path_blocked(&canonical_str) || canonical_str.contains(".blazer/auth.json") {
-        bail!("Blocked sensitive source_path '{}'", canonical_src.display());
+        bail!(
+            "Blocked sensitive source_path '{}'",
+            canonical_src.display()
+        );
     }
 
     if let Some(root) = workspace_root {
@@ -659,9 +663,9 @@ async fn stat_remote_entry(
     match &remote.driver {
         StorageDriverConfig::Local { path } => {
             let (target, _) = resolve_safe_local_path(path, raw_path)?;
-            let meta = tokio::fs::metadata(&target)
-                .await
-                .with_context(|| format!("Path '/{clean_rel}' does not exist on '{remote_name}'"))?;
+            let meta = tokio::fs::metadata(&target).await.with_context(|| {
+                format!("Path '/{clean_rel}' does not exist on '{remote_name}'")
+            })?;
             let kind = if meta.is_dir() { "directory" } else { "file" };
             let size = if meta.is_dir() {
                 "-".to_string()
@@ -671,17 +675,18 @@ async fn stat_remote_entry(
             let modified = meta
                 .modified()
                 .ok()
-                .map(|t| DateTime::<Local>::from(t).format("%Y-%m-%d %H:%M:%S").to_string())
+                .map(|t| {
+                    DateTime::<Local>::from(t)
+                        .format("%Y-%m-%d %H:%M:%S")
+                        .to_string()
+                })
                 .unwrap_or_else(|| "unknown".to_string());
             Ok(format!(
                 "### Stat `{remote_name}:/{clean_rel}`\n- **Type**: {kind}\n- **Size**: {size}\n- **Modified**: {modified}"
             ))
         }
         _ => {
-            let parent = clean_rel
-                .rsplit_once('/')
-                .map(|(p, _)| p)
-                .unwrap_or("");
+            let parent = clean_rel.rsplit_once('/').map(|(p, _)| p).unwrap_or("");
             let entries = list_entries(remote, parent).await?;
             if clean_rel.is_empty() {
                 return Ok(format!(
@@ -778,10 +783,11 @@ async fn list_local_entries(root: &Path, raw_path: &str) -> Result<Vec<StorageEn
         };
         let is_dir = meta.is_dir();
         let size_bytes = if is_dir { None } else { Some(meta.len()) };
-        let modified = meta
-            .modified()
-            .ok()
-            .map(|t| DateTime::<Local>::from(t).format("%Y-%m-%d %H:%M").to_string());
+        let modified = meta.modified().ok().map(|t| {
+            DateTime::<Local>::from(t)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        });
         let rel_path = if clean_rel.is_empty() {
             name.clone()
         } else {
@@ -802,9 +808,11 @@ async fn list_local_entries(root: &Path, raw_path: &str) -> Result<Vec<StorageEn
 
 fn sort_storage_entries(entries: &mut [StorageEntry]) {
     entries.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then_with(|| a.name.to_ascii_lowercase().cmp(&b.name.to_ascii_lowercase()))
+        b.is_dir.cmp(&a.is_dir).then_with(|| {
+            a.name
+                .to_ascii_lowercase()
+                .cmp(&b.name.to_ascii_lowercase())
+        })
     });
 }
 
@@ -966,10 +974,7 @@ async fn search_entries(
                     .size_bytes
                     .map(|b| format!(" · {}", format_bytes(b)))
                     .unwrap_or_default();
-                out.push_str(&format!(
-                    "- `{kind}` **`/{}`**{size}\n",
-                    entry.rel_path
-                ));
+                out.push_str(&format!("- `{kind}` **`/{}`**{size}\n", entry.rel_path));
                 if let Some(s) = snippet {
                     out.push_str(&format!("  - Match: `{s}`\n"));
                 }
@@ -1467,9 +1472,10 @@ async fn list_webdav_entries(
 /// Parse a WebDAV `207 Multi-Status` XML response into [`StorageEntry`] items.
 pub fn parse_webdav_propfind_xml(xml: &str, parent_rel: &str) -> Vec<StorageEntry> {
     let mut entries = Vec::new();
-    let response_re =
-        regex::Regex::new(r"(?is)<(?:[a-z0-9_]+:)?response\b[^>]*>(.*?)</(?:[a-z0-9_]+:)?response>")
-            .unwrap();
+    let response_re = regex::Regex::new(
+        r"(?is)<(?:[a-z0-9_]+:)?response\b[^>]*>(.*?)</(?:[a-z0-9_]+:)?response>",
+    )
+    .unwrap();
     let href_re =
         regex::Regex::new(r"(?is)<(?:[a-z0-9_]+:)?href\b[^>]*>(.*?)</(?:[a-z0-9_]+:)?href>")
             .unwrap();
@@ -1565,7 +1571,9 @@ async fn webdav_put_bytes(
         let head_req = apply_webdav_auth(client.head(&target_url), driver)?;
         if let Ok(resp) = head_req.send().await {
             if resp.status().is_success() {
-                bail!("WebDAV file '/{clean_rel}' already exists. Pass overwrite=true to replace it.");
+                bail!(
+                    "WebDAV file '/{clean_rel}' already exists. Pass overwrite=true to replace it."
+                );
             }
         }
     }
@@ -1720,10 +1728,7 @@ fn parse_rclone_lsjson(raw_json: &str, parent_rel: &str) -> Result<Vec<StorageEn
         let Some(name) = item.get("Name").and_then(|v| v.as_str()) else {
             continue;
         };
-        let rel_inside = item
-            .get("Path")
-            .and_then(|v| v.as_str())
-            .unwrap_or(name);
+        let rel_inside = item.get("Path").and_then(|v| v.as_str()).unwrap_or(name);
         let rel_path = if parent_rel.is_empty() {
             rel_inside.to_string()
         } else {

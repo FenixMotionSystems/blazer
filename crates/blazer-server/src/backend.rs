@@ -57,12 +57,18 @@ fn enrich_provider_metadata(config: &mut LlmConfig, entry: Option<DirectProvider
     gap_fill(&mut config.model_context_sizes, entry.model_context_sizes);
     gap_fill(&mut config.model_output_tokens, entry.model_output_tokens);
     gap_fill(&mut config.model_vision_support, entry.model_vision_support);
-    gap_fill(&mut config.model_input_modalities, entry.model_input_modalities);
+    gap_fill(
+        &mut config.model_input_modalities,
+        entry.model_input_modalities,
+    );
     if config.input_modalities.is_none() {
         config.input_modalities = entry.input_modalities;
     }
     gap_fill(&mut config.model_tool_call, entry.model_tool_call);
-    gap_fill(&mut config.model_reasoning_support, entry.model_reasoning_support);
+    gap_fill(
+        &mut config.model_reasoning_support,
+        entry.model_reasoning_support,
+    );
     gap_fill(
         &mut config.model_tool_modes,
         entry
@@ -2589,7 +2595,10 @@ pub(crate) mod tests {
         cfg.model_vision_support.insert("mimo-v2.5".into(), false);
         let entry = catalog_entry("xiaomi-token-plan-ams", "x", "mimo-v2.6-flash", true);
         enrich_provider_metadata(&mut cfg, Some(entry));
-        assert_eq!(cfg.model_context_sizes.get("mimo-v2.6-flash"), Some(&1_048_576));
+        assert_eq!(
+            cfg.model_context_sizes.get("mimo-v2.6-flash"),
+            Some(&1_048_576)
+        );
         assert_eq!(cfg.model_vision_support.get("mimo-v2.6-flash"), Some(&true));
         assert_eq!(cfg.model_context_sizes.get("mimo-v2.5"), Some(&32_768));
         assert_eq!(cfg.model_vision_support.get("mimo-v2.5"), Some(&false));
@@ -2612,7 +2621,8 @@ pub(crate) mod tests {
         fill_metadata_gaps("primalabs", &mut cfg, &catalog);
 
         assert_eq!(
-            cfg.model_vision_support.get("primalabs-ai/DeepSeek-V4.1-Flash"),
+            cfg.model_vision_support
+                .get("primalabs-ai/DeepSeek-V4.1-Flash"),
             Some(&true)
         );
         assert!(cfg
@@ -2670,8 +2680,12 @@ pub(crate) mod tests {
         let mut cfg = primalabs_config("primalabs-ai/MiMo-V2.6-Pro");
         cfg.base_url = format!("http://{addr}/v1");
 
-        record_published_prices_into(&book_path, "primalabs", &cfg.to_provider_config_for("primalabs"))
-            .await;
+        record_published_prices_into(
+            &book_path,
+            "primalabs",
+            &cfg.to_provider_config_for("primalabs"),
+        )
+        .await;
 
         let cost = blazer_common::price_book::PriceBook::load(&book_path)
             .get("primalabs", "primalabs-ai/MiMo-V2.6-Pro")

@@ -223,12 +223,24 @@ mod tests {
     #[test]
     fn the_status_written_in_the_text_counts_when_none_is_given() {
         assert_eq!(
-            classify(None, "HTTP 503 (provider server error): upstream overloaded"),
+            classify(
+                None,
+                "HTTP 503 (provider server error): upstream overloaded"
+            ),
             ProviderErrorKind::ServerError
         );
-        assert_eq!(classify(None, "responses HTTP 502: bad gateway"), ProviderErrorKind::ServerError);
-        assert_eq!(classify(None, "HTTP 429: slow down"), ProviderErrorKind::RateLimit);
-        assert_eq!(classify(None, "something odd happened"), ProviderErrorKind::Other);
+        assert_eq!(
+            classify(None, "responses HTTP 502: bad gateway"),
+            ProviderErrorKind::ServerError
+        );
+        assert_eq!(
+            classify(None, "HTTP 429: slow down"),
+            ProviderErrorKind::RateLimit
+        );
+        assert_eq!(
+            classify(None, "something odd happened"),
+            ProviderErrorKind::Other
+        );
     }
 
     /// 2026-10-26: a connection the provider dropped mid-answer killed the
@@ -262,7 +274,10 @@ mod tests {
             assert_eq!(classify(Some(403), body), ProviderErrorKind::Auth, "{body}");
         }
         // And an edge throttle that says nothing about keys is still a throttle.
-        assert_eq!(classify(Some(403), "Forbidden"), ProviderErrorKind::RateLimit);
+        assert_eq!(
+            classify(Some(403), "Forbidden"),
+            ProviderErrorKind::RateLimit
+        );
     }
 
     #[test]

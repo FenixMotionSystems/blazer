@@ -523,7 +523,11 @@ fn truncate_skill_description(description: &str) -> String {
 /// placeholders, empty fields and over-long content so a weak model can't flood
 /// the store with junk or turn a "one line" description into 200 lines. Returns
 /// the normalized `(name_slug, description)`.
-pub(crate) fn validate_skill_fields(name: &str, description: &str, body: &str) -> Result<(String, String)> {
+pub(crate) fn validate_skill_fields(
+    name: &str,
+    description: &str,
+    body: &str,
+) -> Result<(String, String)> {
     let slug = slugify(name);
     if slug.is_empty() || slug == "kebab-case-name" {
         anyhow::bail!("invalid skill name '{name}' (empty or the template placeholder)");
@@ -612,7 +616,10 @@ pub async fn skill_delete(args: &Value, manifest: Option<&str>) -> Result<String
         if let Ok(base) = resolve_skills_base(&scope, manifest) {
             if find_skill_dir(&base, name).is_some() {
                 let dir = delete_skill_at(&base, name)?;
-                return Ok(format!("Deleted skill '{name}' ({}) and updated SKILLS.md", dir.display()));
+                return Ok(format!(
+                    "Deleted skill '{name}' ({}) and updated SKILLS.md",
+                    dir.display()
+                ));
             }
         }
     }
@@ -936,7 +943,10 @@ pub fn build_skills_prompt_with_options(
     }
 
     // Lowest precedence first: later inserts win.
-    for base in external_skill_bases(manifest, opts.claude_code_skills).iter().rev() {
+    for base in external_skill_bases(manifest, opts.claude_code_skills)
+        .iter()
+        .rev()
+    {
         for skill in list_claude_skills_in(base) {
             skills_map.insert(skill.name, skill.description);
         }
@@ -1122,7 +1132,14 @@ mod tests {
     #[test]
     fn deleting_a_skill_removes_its_folder_and_index_line() {
         let dir = tempdir().unwrap();
-        write_skill_at(dir.path(), "cad", "render-step", "Render a .step.", "## Steps\n1. x").unwrap();
+        write_skill_at(
+            dir.path(),
+            "cad",
+            "render-step",
+            "Render a .step.",
+            "## Steps\n1. x",
+        )
+        .unwrap();
         write_skill_at(dir.path(), "cad", "keep-me", "Stays.", "## Steps\n1. y").unwrap();
 
         delete_skill_at(dir.path(), "render-step").unwrap();
@@ -1131,7 +1148,10 @@ mod tests {
         let index = std::fs::read_to_string(dir.path().join("SKILLS.md")).unwrap();
         assert!(!index.contains("render-step"), "{index}");
         assert!(index.contains("keep-me"));
-        assert!(delete_skill_at(dir.path(), "render-step").is_err(), "gone already");
+        assert!(
+            delete_skill_at(dir.path(), "render-step").is_err(),
+            "gone already"
+        );
         assert!(delete_skill_at(dir.path(), "../keep-me").is_err());
     }
 
@@ -1702,7 +1722,10 @@ mod tests {
             "Draw diagrams. Supports {}and finally the SECRET TAIL.",
             "flowchart sequence class state entity gantt pie journey mindmap ".repeat(20),
         );
-        assert!(long.chars().count() > SKILL_LISTING_DESC_MAX, "the fixture must be oversized");
+        assert!(
+            long.chars().count() > SKILL_LISTING_DESC_MAX,
+            "the fixture must be oversized"
+        );
         write_claude_skill(claude.path(), "diagram-design", &long, "body");
         let prev = set_claude_config_dir(claude.path());
         let manifest = serde_json::json!({ "memory": {} }).to_string();

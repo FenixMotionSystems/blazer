@@ -127,7 +127,9 @@ fn resolve_target(args: &Value) -> Result<(String, Vec<String>)> {
         .ok_or_else(|| anyhow!("Figma tool requires `url` (Figma link) or `file_key`"))?;
 
     let (file_key, url_node) = parse_figma_target(raw_target).ok_or_else(|| {
-        anyhow!("Could not extract `file_key` from `{raw_target}`. Pass a valid Figma URL or file_key.")
+        anyhow!(
+            "Could not extract `file_key` from `{raw_target}`. Pass a valid Figma URL or file_key."
+        )
     })?;
 
     let mut node_ids = Vec::new();
@@ -211,7 +213,9 @@ pub fn summarize_figma_node(node: &Value, indent: usize, max_depth: usize, out: 
         let pr = node["paddingRight"].as_f64().unwrap_or(0.0).round() as i64;
         let pb = node["paddingBottom"].as_f64().unwrap_or(0.0).round() as i64;
         let pl = node["paddingLeft"].as_f64().unwrap_or(0.0).round() as i64;
-        meta.push(format!("layout={layout} gap={gap}px pad={pt}/{pr}/{pb}/{pl}"));
+        meta.push(format!(
+            "layout={layout} gap={gap}px pad={pt}/{pr}/{pb}/{pl}"
+        ));
     }
     if let Some(radius) = node["cornerRadius"].as_f64().filter(|r| *r > 0.0) {
         meta.push(format!("radius={}px", radius.round() as i64));
@@ -321,7 +325,10 @@ pub async fn figma_inspect_with(args: &Value, base_url: &str, token: &str) -> Re
                     "No comments found on Figma file `{file_key}`."
                 )));
             }
-            let mut out = format!("Comments on Figma file `{file_key}` ({}):\n", comments.len());
+            let mut out = format!(
+                "Comments on Figma file `{file_key}` ({}):\n",
+                comments.len()
+            );
             for c in comments.iter().take(40) {
                 let user = c["user"]["handle"].as_str().unwrap_or("unknown");
                 let created = c["created_at"].as_str().unwrap_or("");
@@ -469,12 +476,13 @@ pub async fn figma_export_with(
         .as_object()
         .ok_or_else(|| anyhow!("Figma images response missing `images` map"))?;
 
-    let mut out = format!(
-        "Exported Figma frame(s) from `{file_key}` (format={format}, scale={scale}):\n"
-    );
+    let mut out =
+        format!("Exported Figma frame(s) from `{file_key}` (format={format}, scale={scale}):\n");
     for nid in &node_ids {
         let Some(render_url) = images_map.get(nid).and_then(|v| v.as_str()) else {
-            out.push_str(&format!("\n- Node `{nid}`: render URL not returned by Figma\n"));
+            out.push_str(&format!(
+                "\n- Node `{nid}`: render URL not returned by Figma\n"
+            ));
             continue;
         };
         let bytes = client
@@ -590,9 +598,8 @@ mod tests {
                     );
                     let _ = stream.write_all(resp.as_bytes()).await;
                 } else if first_line.starts_with("GET /v1/images/AbCdEf12345") {
-                    let body = format!(
-                        r#"{{"images":{{"42:108":"http://{addr}/rendered/42_108.png"}}}}"#
-                    );
+                    let body =
+                        format!(r#"{{"images":{{"42:108":"http://{addr}/rendered/42_108.png"}}}}"#);
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                         body.len()
@@ -639,10 +646,7 @@ mod tests {
         .await
         .unwrap();
         assert!(export_res.output.contains("path: "));
-        assert!(out_dir
-            .path()
-            .join("figma_AbCdEf12345_42_108.png")
-            .exists());
+        assert!(out_dir.path().join("figma_AbCdEf12345_42_108.png").exists());
 
         server.abort();
     }

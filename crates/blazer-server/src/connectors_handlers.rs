@@ -6,8 +6,8 @@
 
 use std::path::Path;
 
-use axum::{Json, extract::Path as UrlPath, http::StatusCode, response::IntoResponse};
-use blazer_common::connectors::{CONNECTORS, ConnectorsConfig, connector_by_id};
+use axum::{extract::Path as UrlPath, http::StatusCode, response::IntoResponse, Json};
+use blazer_common::connectors::{connector_by_id, ConnectorsConfig, CONNECTORS};
 
 #[derive(serde::Deserialize)]
 pub(crate) struct SetConnectorRequest {
@@ -62,9 +62,10 @@ pub(crate) async fn set_connector_handler(
             StatusCode::OK,
             Json(connectors_json(&ConnectorsConfig::load_from(&path))),
         ),
-        Err(error) if error.starts_with("unknown connector") => {
-            (StatusCode::NOT_FOUND, Json(serde_json::json!({ "error": error })))
-        }
+        Err(error) if error.starts_with("unknown connector") => (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": error })),
+        ),
         Err(error) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": error })),
@@ -88,13 +89,11 @@ mod tests {
         assert_eq!(youtube["name"], "YouTube");
         assert_eq!(youtube["enabled"], false);
         assert_eq!(youtube["available"], blazer_core::EXTRAS_COMPILED);
-        assert!(
-            youtube["tools"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|t| t == "youtube_inspect")
-        );
+        assert!(youtube["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t == "youtube_inspect"));
     }
 
     #[test]

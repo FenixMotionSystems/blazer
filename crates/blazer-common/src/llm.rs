@@ -1334,7 +1334,9 @@ pub fn load_direct_provider_catalog_shared(
 ) -> Arc<Vec<DirectProviderCatalogEntry>> {
     let fingerprint = catalog_fingerprint(anchor);
     {
-        let slots = CATALOG_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let slots = CATALOG_CACHE
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Some(slot) = slots.iter().find(|slot| slot.fingerprint == fingerprint) {
             return Arc::clone(&slot.catalog);
         }
@@ -1343,11 +1345,19 @@ pub fn load_direct_provider_catalog_shared(
     // asking for a different anchor. Two threads racing on the same miss both
     // build, and the second insert simply replaces the first.
     let catalog = Arc::new(build_direct_provider_catalog(anchor));
-    let mut slots = CATALOG_CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut slots = CATALOG_CACHE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     slots.retain(|slot| slot.fingerprint != fingerprint);
     // Same paths, older contents: that anchor's previous build is stale now.
     let paths: Vec<&PathBuf> = fingerprint.iter().map(|(path, _)| path).collect();
-    slots.retain(|slot| slot.fingerprint.iter().map(|(path, _)| path).collect::<Vec<_>>() != paths);
+    slots.retain(|slot| {
+        slot.fingerprint
+            .iter()
+            .map(|(path, _)| path)
+            .collect::<Vec<_>>()
+            != paths
+    });
     if slots.len() >= CATALOG_CACHE_SLOTS {
         slots.remove(0);
     }
@@ -3756,7 +3766,10 @@ mod openai_compat_tests {
         // filesystem with coarse timestamps.
         write("cache-probe-number-two");
         let third = load_direct_provider_catalog_shared(Some(dir.path()));
-        assert!(!Arc::ptr_eq(&first, &third), "an edited file must be read again");
+        assert!(
+            !Arc::ptr_eq(&first, &third),
+            "an edited file must be read again"
+        );
         assert!(third.iter().any(|e| e.id == "cache-probe-number-two"));
         assert!(!third.iter().any(|e| e.id == "cache-probe-one"));
     }
@@ -6104,13 +6117,22 @@ mod native_tool_tests {
         // joined per call they are exactly the finished call's arguments.
         let mut fragments: std::collections::BTreeMap<u64, (String, String)> = Default::default();
         for event in &all_events {
-            if let StreamEvent::ToolCallDelta { index, name, fragment } = event {
+            if let StreamEvent::ToolCallDelta {
+                index,
+                name,
+                fragment,
+            } = event
+            {
                 let entry = fragments.entry(*index).or_default();
                 entry.0 = name.clone();
                 entry.1.push_str(fragment);
             }
         }
-        assert_eq!(fragments.len(), 2, "one fragment stream per call: {all_events:?}");
+        assert_eq!(
+            fragments.len(),
+            2,
+            "one fragment stream per call: {all_events:?}"
+        );
         assert_eq!(fragments[&1].0, "bash");
         assert_eq!(
             serde_json::from_str::<serde_json::Value>(&fragments[&1].1).unwrap(),

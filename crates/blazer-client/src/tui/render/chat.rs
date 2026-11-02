@@ -1642,13 +1642,15 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                     };
                     let mut msg_lines: Vec<Line<'static>> = Vec::new();
                     let mut msg_clicks: Vec<PendingClickable> = Vec::new();
-                    crate::tui::render::timed(crate::tui::render::SECTION_CHAT_WINDOW_BUILD, || {
-                        build_message_lines(input, &mut msg_lines, &mut msg_clicks)
-                    });
+                    crate::tui::render::timed(
+                        crate::tui::render::SECTION_CHAT_WINDOW_BUILD,
+                        || build_message_lines(input, &mut msg_lines, &mut msg_clicks),
+                    );
                     pending_clickables.extend(msg_clicks.iter().map(shift));
                     if let Some(key) = line_key {
                         window_lines.extend(msg_lines.iter().cloned());
-                        app.transcript_line_cache.put(key, look, msg_lines, msg_clicks);
+                        app.transcript_line_cache
+                            .put(key, look, msg_lines, msg_clicks);
                     } else {
                         window_lines.extend(msg_lines);
                     }
@@ -2322,8 +2324,16 @@ mod scroll_bottom_tests {
         terminal
             .draw(|f| render_chat_area(f, f.area(), &mut app, &theme))
             .unwrap();
-        assert_eq!(BUILDS.with(|b| b.get()), 0, "nothing changed, nothing to rebuild");
-        assert_eq!(screen_text(&terminal), before, "the cached lines draw the same screen");
+        assert_eq!(
+            BUILDS.with(|b| b.get()),
+            0,
+            "nothing changed, nothing to rebuild"
+        );
+        assert_eq!(
+            screen_text(&terminal),
+            before,
+            "the cached lines draw the same screen"
+        );
     }
 
     /// The look is not part of the height key (a theme does not change how
@@ -2344,7 +2354,10 @@ mod scroll_bottom_tests {
         terminal
             .draw(|f| render_chat_area(f, f.area(), &mut app, &other))
             .unwrap();
-        assert!(BUILDS.with(|b| b.get()) > 0, "a different theme must not reuse old colors");
+        assert!(
+            BUILDS.with(|b| b.get()) > 0,
+            "a different theme must not reuse old colors"
+        );
     }
 
     // Pinned-bottom with many long messages: the final marker must be visible

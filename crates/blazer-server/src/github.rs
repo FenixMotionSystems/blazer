@@ -236,7 +236,9 @@ mod tests {
     #[test]
     fn a_repo_of_someone_else_falls_back_to_a_connected_account() {
         let state = state_with(&["zeta", "alpha"]);
-        let account = state.account_for_repo("https://github.com/some-org/tool").unwrap();
+        let account = state
+            .account_for_repo("https://github.com/some-org/tool")
+            .unwrap();
         assert_eq!(account.login, "alpha");
     }
 

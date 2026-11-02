@@ -758,7 +758,8 @@ where
             render::timed(render::SECTION_TERMINAL_DRAW, || {
                 terminal.draw(|f| render::ui(f, &mut app)).map(|_| ())
             })?;
-            let terminal_title = render::timed(render::SECTION_TERMINAL_TITLE, || app.terminal_title());
+            let terminal_title =
+                render::timed(render::SECTION_TERMINAL_TITLE, || app.terminal_title());
             if last_terminal_title.as_deref() != Some(terminal_title.as_str()) {
                 let _ = crate::tui::platform::set_terminal_title(&terminal_title);
                 last_terminal_title = Some(terminal_title);

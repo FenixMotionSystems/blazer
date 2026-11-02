@@ -285,7 +285,8 @@ mod undo_per_session_tests {
         type_into(&mut app, "draft de A");
         type_into(&mut app, "draft de A, segunda parte");
 
-        app.sessions.insert("b".into(), TuiSessionState::new("b".into()));
+        app.sessions
+            .insert("b".into(), TuiSessionState::new("b".into()));
         app.active_session_id = Some("b".into());
         app.undo_input();
 
@@ -293,7 +294,10 @@ mod undo_per_session_tests {
         assert!(app.active_session().unwrap().undo_stack.is_empty());
 
         app.active_session_id = Some(a);
-        assert_eq!(app.active_session().unwrap().input, "draft de A, segunda parte");
+        assert_eq!(
+            app.active_session().unwrap().input,
+            "draft de A, segunda parte"
+        );
         assert_eq!(app.active_session().unwrap().undo_stack.len(), 2);
     }
 

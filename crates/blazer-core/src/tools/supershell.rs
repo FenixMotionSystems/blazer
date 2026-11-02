@@ -1064,7 +1064,9 @@ mod tests {
         tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
 
         let executions = handle.exec_index.lock().unwrap().len();
-        let out = supershell_read(&handle.id, Some(-1), 0, 100).await.unwrap_or_default();
+        let out = supershell_read(&handle.id, Some(-1), 0, 100)
+            .await
+            .unwrap_or_default();
         // Close the shell BEFORE asserting: a failing assertion with the PTY
         // still open leaves the reader task blocked and hangs the whole suite.
         let _ = supershell_kill(&handle.id).await;
@@ -1074,7 +1076,11 @@ mod tests {
             out.lines().any(|l| l.trim() == "NO_NEWLINE_MARKER_42"),
             "the output is there without a second command: {out}"
         );
-        assert_eq!(submitted_text("half a line", false), "half a line", "submit=false types only");
+        assert_eq!(
+            submitted_text("half a line", false),
+            "half a line",
+            "submit=false types only"
+        );
     }
 
     #[tokio::test]

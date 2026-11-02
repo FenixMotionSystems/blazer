@@ -16,9 +16,7 @@ use crate::swarm_event::AgentSessionId;
 use crate::swarm_runtime::MailboxHub;
 use crate::todo::TodoStore;
 use crate::tools::search::McpToolEntry;
-use crate::tools::system_prompt::{
-    build_tool_definitions_for_mode_on,
-};
+use crate::tools::system_prompt::build_tool_definitions_for_mode_on;
 use crate::tools::ToolExecutor;
 use crate::tools::ToolType;
 use crate::{AgentDefinition, GenerationConfig, UserAgentGenerationConfig};
@@ -1258,7 +1256,10 @@ impl Default for AgentBuilder {
 /// 2026-10-26 (and a model at $4/M would have made it ~$1.50). The first
 /// build of a session stores the listing; later builds reuse it and say
 /// what changed in a note at the tail, which costs only its own tokens.
-pub(crate) fn session_skills_listing(stored: &std::path::Path, current: &str) -> (String, Option<String>) {
+pub(crate) fn session_skills_listing(
+    stored: &std::path::Path,
+    current: &str,
+) -> (String, Option<String>) {
     session_frozen_block(
         stored,
         current,
@@ -1341,7 +1342,10 @@ mod tests {
         };
         let first = build("## Memory\n- usa jobs=4");
         let second = build("## Memory\n- usa jobs=4\n- nunca push sin validar");
-        assert_eq!(first.combined_system_prompt(), second.combined_system_prompt());
+        assert_eq!(
+            first.combined_system_prompt(),
+            second.combined_system_prompt()
+        );
         assert!(second.combined_system_prompt().contains("usa jobs=4"));
         assert!(!second.combined_system_prompt().contains("nunca push"));
         assert!(second
@@ -1355,7 +1359,10 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         let stored = dir.path().join("state").join("skills_prompt.md");
         let first = "## Skills\n- design — layouts\n";
-        assert_eq!(session_skills_listing(&stored, first), (first.to_string(), None));
+        assert_eq!(
+            session_skills_listing(&stored, first),
+            (first.to_string(), None)
+        );
 
         let later = "## Skills\n- design — layouts\n- rollout — new language\n";
         let (listing, note) = session_skills_listing(&stored, later);

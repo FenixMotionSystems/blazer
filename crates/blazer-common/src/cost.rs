@@ -424,7 +424,10 @@ pub fn costs_for_models_using(
 /// are megabytes of JSON; parsing them per lookup made every priced call and
 /// every model-picker refresh pay for it again.
 pub fn models_dev_entries() -> std::sync::Arc<Vec<DirectProviderCatalogEntry>> {
-    type Memo = Option<(Option<std::time::SystemTime>, std::sync::Arc<Vec<DirectProviderCatalogEntry>>)>;
+    type Memo = Option<(
+        Option<std::time::SystemTime>,
+        std::sync::Arc<Vec<DirectProviderCatalogEntry>>,
+    )>;
     static MEMO: std::sync::Mutex<Memo> = std::sync::Mutex::new(None);
     let stamp = crate::models_dev::cache_path()
         .and_then(|path| std::fs::metadata(path).ok())
@@ -577,7 +580,10 @@ mod price_book_precedence_tests {
             Some(&path),
         );
         assert_eq!(batch.get("fast-model-1"), Some(&literal));
-        assert!(!batch.contains_key("unknown"), "unpriced is left out, not zero");
+        assert!(
+            !batch.contains_key("unknown"),
+            "unpriced is left out, not zero"
+        );
     }
 
     // The model picker prices every model a provider lists. One model at a
@@ -931,7 +937,10 @@ mod tests {
             .find(|e| e.id == "above")
             .and_then(|e| e.model_costs.get("mimo-v2.6-flash").copied())
             .expect("above lists mimo-v2.6-flash with a price");
-        assert_ne!(xiaomi, above, "the fixture only means something if they differ");
+        assert_ne!(
+            xiaomi, above,
+            "the fixture only means something if they differ"
+        );
         assert_eq!(
             cost_for_model_using(None, "unknown", "mimo-v2.6-flash", None),
             Some(xiaomi),

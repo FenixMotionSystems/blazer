@@ -234,7 +234,9 @@ impl App {
 
     /// Pre-compute and cache context metrics. Call once per frame before rendering.
     pub(super) fn update_context_caches(&mut self) {
-        use super::render::{timed, SECTION_CTX_ENTRIES, SECTION_CTX_PROMPT, SECTION_CTX_SPEND, SECTION_CTX_TEXT};
+        use super::render::{
+            timed, SECTION_CTX_ENTRIES, SECTION_CTX_PROMPT, SECTION_CTX_SPEND, SECTION_CTX_TEXT,
+        };
         timed(SECTION_CTX_SPEND, || self.refresh_session_spend());
         let max_ctx = self.resolved_max_context_tokens();
         self.cached_max_context_tokens = Some(max_ctx);
@@ -259,7 +261,9 @@ impl App {
         }
 
         // Cache system prompt (avoids rebuilding tool defs + permission prompt per frame).
-        if let Some(prompt) = timed(SECTION_CTX_PROMPT, || self.current_system_prompt_for_metrics()) {
+        if let Some(prompt) = timed(SECTION_CTX_PROMPT, || {
+            self.current_system_prompt_for_metrics()
+        }) {
             let conn_mode = self.resolved_connection_mode_snapshot();
             let session_mode = self
                 .active_session()
@@ -276,7 +280,9 @@ impl App {
             .wrapping_add(self.last_output_tokens)
             .wrapping_add(self.last_response_tokens_used as u64);
         self.cached_context_usage_hash = hash;
-        let (text, pct) = timed(SECTION_CTX_TEXT, || self.compute_context_usage_text_inner(hash));
+        let (text, pct) = timed(SECTION_CTX_TEXT, || {
+            self.compute_context_usage_text_inner(hash)
+        });
         self.cached_context_usage_text = Some(text);
         self.cached_context_usage_pct = pct;
     }

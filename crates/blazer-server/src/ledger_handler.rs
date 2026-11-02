@@ -86,11 +86,10 @@ pub(crate) fn session_cost_response(ledger: Option<Ledger>, session_id: &str) ->
 
 /// `GET /api/ledger/session/{id}`.
 pub(crate) async fn session_cost_handler(Path(session_id): Path<String>) -> impl IntoResponse {
-    let body = tokio::task::spawn_blocking(move || {
-        session_cost_response(ledger::active(), &session_id)
-    })
-    .await
-    .unwrap_or_else(|_| json!({ "enabled": false }));
+    let body =
+        tokio::task::spawn_blocking(move || session_cost_response(ledger::active(), &session_id))
+            .await
+            .unwrap_or_else(|_| json!({ "enabled": false }));
     Json(body)
 }
 

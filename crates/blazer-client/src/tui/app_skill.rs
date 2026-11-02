@@ -15,7 +15,8 @@ impl App {
             return i18n::t_simple(&self.lang, "skill-cmd-none").into_owned();
         };
         let sessions = Self::sessions_dir_for_workspace(&Self::current_workspace_dir());
-        let store = SkillProposals::in_state_dir(&blazer_core::session_state_dir(&sessions, &session));
+        let store =
+            SkillProposals::in_state_dir(&blazer_core::session_state_dir(&sessions, &session));
         skill_command_on(&self.lang, &store, &blazer_core::blazer_dir(), args)
     }
 }
@@ -51,7 +52,9 @@ pub(super) fn skill_command_on(
                 .map(|p| {
                     let status = match p.status {
                         ProposalStatus::Saved => i18n::t_simple(lang, "skill-cmd-status-saved"),
-                        ProposalStatus::Rejected => i18n::t_simple(lang, "skill-cmd-status-rejected"),
+                        ProposalStatus::Rejected => {
+                            i18n::t_simple(lang, "skill-cmd-status-rejected")
+                        }
                         _ => i18n::t_simple(lang, "skill-cmd-status-open"),
                     };
                     format!("{} {} [{status}] — {}", p.id, p.name, p.description)
@@ -64,7 +67,9 @@ pub(super) fn skill_command_on(
                 return i18n::t_simple(lang, "skill-cmd-nothing-open").into_owned();
             };
             match store.save(&id, library) {
-                Ok((saved, _)) => i18n::t(lang, "skill-cmd-saved", &[("name", &saved.name)]).into_owned(),
+                Ok((saved, _)) => {
+                    i18n::t(lang, "skill-cmd-saved", &[("name", &saved.name)]).into_owned()
+                }
                 Err(e) => e.to_string(),
             }
         }
@@ -91,18 +96,38 @@ mod tests {
         let library = tempfile::TempDir::new().unwrap();
         let store = SkillProposals::in_state_dir(state.path());
         let lang: LanguageIdentifier = "es".parse().unwrap();
-        store.add("deploy-server", "ops", "Push the server.", "## Steps\n1. push").unwrap();
-        store.add("probe-gpu", "ops", "Probe the GPU view.", "## Steps\n1. probe").unwrap();
+        store
+            .add(
+                "deploy-server",
+                "ops",
+                "Push the server.",
+                "## Steps\n1. push",
+            )
+            .unwrap();
+        store
+            .add(
+                "probe-gpu",
+                "ops",
+                "Probe the GPU view.",
+                "## Steps\n1. probe",
+            )
+            .unwrap();
 
         let out = skill_command_on(&lang, &store, library.path(), &["si"]);
         assert!(out.contains("probe-gpu"), "the newest open one: {out}");
-        assert!(library.path().join("skills/ops/probe-gpu/SKILL.md").is_file());
+        assert!(library
+            .path()
+            .join("skills/ops/probe-gpu/SKILL.md")
+            .is_file());
 
         skill_command_on(&lang, &store, library.path(), &["no"]);
         assert_eq!(store.find("P1").unwrap().status, ProposalStatus::Rejected);
         assert!(!library.path().join("skills/ops/deploy-server").exists());
 
         let listing = skill_command_on(&lang, &store, library.path(), &[]);
-        assert!(listing.contains("P1") && listing.contains("P2"), "{listing}");
+        assert!(
+            listing.contains("P1") && listing.contains("P2"),
+            "{listing}"
+        );
     }
 }

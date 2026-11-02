@@ -318,19 +318,26 @@ pub(super) fn render_tool_call_block(name: &str, arguments: &serde_json::Value) 
 /// written back as `<tool_call>` blocks after the prose, and `tool` results
 /// become the user message the text protocol uses, consecutive ones merged.
 /// A request without tool schemas must not carry native calls.
-pub(super) fn text_protocol_view(messages: Vec<blazer_common::llm::ChatMessage>) -> Vec<blazer_common::llm::ChatMessage> {
+pub(super) fn text_protocol_view(
+    messages: Vec<blazer_common::llm::ChatMessage>,
+) -> Vec<blazer_common::llm::ChatMessage> {
     let mut out: Vec<blazer_common::llm::ChatMessage> = Vec::with_capacity(messages.len());
     for mut message in messages {
         if let Some(calls) = message.tool_calls.take().filter(|c| !c.is_empty()) {
             for call in &calls {
-                message.content.push_str(&render_tool_call_block(&call.name, &call.arguments));
+                message
+                    .content
+                    .push_str(&render_tool_call_block(&call.name, &call.arguments));
             }
         }
         if message.role == "tool" {
             message.role = "user".to_string();
             message.tool_call_id = None;
             if let Some(last) = out.last_mut() {
-                if last.role == "user" && last.tool_call_id.is_none() && last.content.starts_with("[Tool: ") {
+                if last.role == "user"
+                    && last.tool_call_id.is_none()
+                    && last.content.starts_with("[Tool: ")
+                {
                     last.content.push_str(&message.content);
                     continue;
                 }
@@ -345,7 +352,9 @@ pub(super) fn text_protocol_view(messages: Vec<blazer_common::llm::ChatMessage>)
 /// assistant message with calls but keep its results, or the reverse, and a
 /// provider refuses a `tool` message with no call before it. Any pair that is
 /// not whole is written back in the text form instead.
-pub(super) fn repair_native_pairs(messages: Vec<blazer_common::llm::ChatMessage>) -> Vec<blazer_common::llm::ChatMessage> {
+pub(super) fn repair_native_pairs(
+    messages: Vec<blazer_common::llm::ChatMessage>,
+) -> Vec<blazer_common::llm::ChatMessage> {
     let n = messages.len();
     let mut keep_native = vec![true; n];
     let mut i = 0;
@@ -829,7 +838,10 @@ mod tests {
         ]);
         assert_eq!(repaired[1].role, "user", "the orphan became text");
         assert!(repaired[1].tool_call_id.is_none());
-        assert!(repaired[2].tool_calls.is_some(), "the whole pair stays native");
+        assert!(
+            repaired[2].tool_calls.is_some(),
+            "the whole pair stays native"
+        );
         assert_eq!(repaired[3].role, "tool");
     }
 

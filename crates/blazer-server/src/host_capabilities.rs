@@ -1398,7 +1398,16 @@ mod tests {
             .find(|p| p["id"] == "compile")
             .expect("compile profile listed");
         let tools = compile["tools"].as_str().unwrap();
-        for tool in ["gcc", "g++", "make", "cmake", "ninja", "pkg-config", "cargo", "rustc"] {
+        for tool in [
+            "gcc",
+            "g++",
+            "make",
+            "cmake",
+            "ninja",
+            "pkg-config",
+            "cargo",
+            "rustc",
+        ] {
             assert!(tools.contains(tool), "compile tools lack {tool}: {tools}");
         }
         // Every template the runner can cook is described.
@@ -1423,7 +1432,10 @@ mod tests {
         ] {
             assert!(how.contains(needle), "howToUse lacks {needle:?}: {how}");
         }
-        assert!(skill["summary"].as_str().unwrap().contains("not memory, not skills, not project docs"));
+        assert!(skill["summary"]
+            .as_str()
+            .unwrap()
+            .contains("not memory, not skills, not project docs"));
     }
 
     /// The same restriction is keyed on BOTH surface and workload: a web

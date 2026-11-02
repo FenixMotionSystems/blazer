@@ -838,11 +838,29 @@ mod tests {
 
     #[test]
     fn the_tool_block_states_the_given_date_and_nothing_else_moves() {
-        let a = build_tool_definitions_for_mode_on(None, &[ToolType::ReadFile], ToolMode::Native, "2026-10-07");
-        let b = build_tool_definitions_for_mode_on(None, &[ToolType::ReadFile], ToolMode::Native, "2026-10-07");
-        assert_eq!(a, b, "same inputs, same bytes: the cached prefix depends on it");
+        let a = build_tool_definitions_for_mode_on(
+            None,
+            &[ToolType::ReadFile],
+            ToolMode::Native,
+            "2026-10-07",
+        );
+        let b = build_tool_definitions_for_mode_on(
+            None,
+            &[ToolType::ReadFile],
+            ToolMode::Native,
+            "2026-10-07",
+        );
+        assert_eq!(
+            a, b,
+            "same inputs, same bytes: the cached prefix depends on it"
+        );
         assert!(a.contains("Current local date: 2026-10-07"), "{a}");
-        let next_day = build_tool_definitions_for_mode_on(None, &[ToolType::ReadFile], ToolMode::Native, "2026-10-08");
+        let next_day = build_tool_definitions_for_mode_on(
+            None,
+            &[ToolType::ReadFile],
+            ToolMode::Native,
+            "2026-10-08",
+        );
         assert_eq!(a.replace("2026-10-07", "2026-10-08"), next_day);
     }
 
@@ -1533,7 +1551,8 @@ mod tests {
     #[cfg(not(feature = "extras"))]
     #[test]
     fn without_extras_a_switched_on_connector_is_not_offered() {
-        let tools = default_prompt_tools_for(Some("web"), Some(PromptWorkload::Chat), &youtube_on());
+        let tools =
+            default_prompt_tools_for(Some("web"), Some(PromptWorkload::Chat), &youtube_on());
         assert!(!tools.contains(&ToolType::YoutubeSearch));
         assert!(tools.contains(&ToolType::WebSearch));
     }
@@ -1548,7 +1567,9 @@ mod tests {
         ] {
             let tools = default_prompt_tools_for(surface, workload, &off);
             assert!(
-                !tools.iter().any(|t| blazer_common::connectors::connector_of(t).is_some()),
+                !tools
+                    .iter()
+                    .any(|t| blazer_common::connectors::connector_of(t).is_some()),
                 "connector tool offered while off on {surface:?}"
             );
             assert!(tools.contains(&ToolType::ReadFile) || surface == Some("web"));
@@ -1560,6 +1581,9 @@ mod tests {
         assert!(from_manifest.contains(&ToolType::WebSearch));
         assert!(!from_manifest.contains(&ToolType::YoutubeSearch));
         let on = prompt_tools_from_host_manifest_for(Some(manifest), &youtube_on());
-        assert_eq!(on.contains(&ToolType::YoutubeSearch), crate::EXTRAS_COMPILED);
+        assert_eq!(
+            on.contains(&ToolType::YoutubeSearch),
+            crate::EXTRAS_COMPILED
+        );
     }
 }

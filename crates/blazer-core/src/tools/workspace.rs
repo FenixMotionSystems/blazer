@@ -1174,7 +1174,9 @@ mod tests {
         assert_eq!(v["workspace"]["repoDir"], format!("/workspaces/{new}/repo"));
         assert_eq!(v["workspace"]["sessionId"], "sess-1");
         // The old workspace's guide no longer describes where we are.
-        let current = v["workspace"]["runner"]["skill"]["current"].as_str().unwrap();
+        let current = v["workspace"]["runner"]["skill"]["current"]
+            .as_str()
+            .unwrap();
         assert!(!current.contains("OLD WORKSPACE GUIDE") && current.contains("workspace_guide"));
         assert_eq!(v["memory"]["note"], "mentions nothing of the workspace");
     }
