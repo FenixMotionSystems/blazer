@@ -2353,15 +2353,25 @@ impl Agent {
         // 1. Persist + add to history — `display` is what the transcript/session shows;
         //    `model_input` is what the model actually reads this turn.
         let ts = now_ts();
+        // Bracketed like `run_with_images_with_display`: the web chat sends
+        // a message without pictures through here, and the server rebuilds
+        // the agent from disk every turn. Without the `WireTurn` a native
+        // model got its earlier calls back as `<tool_call>` text and copied
+        // that shape (MiMo on aura, 2026-11-02).
+        let _ = self.append_session_entry(&SessionEntry::TurnStart { ts: ts.clone() });
         let _ = self.append_session_entry(&SessionEntry::User {
             content: display.clone(),
             ts,
             kind: None,
         });
+        let turn_mark = self.history.len();
         self.history.push(ChatMessage::text("user", &model_input));
+        self.wire_turn_anchor = self.history.get(turn_mark).map(|m| (turn_mark, m.clone()));
         // Auxiliary uses of the turn text (plan markdown, events) get the clean
         // `display` — never the injected context.
-        self.run_loop_from_history(display.as_str()).await
+        let result = self.run_loop_from_history(display.as_str()).await;
+        self.finish_wire_turn();
+        result
     }
 
     // -------------------------------------------------------------------------

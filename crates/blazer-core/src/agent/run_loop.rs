@@ -4817,7 +4817,12 @@ pub(crate) mod native_loop_tests {
     /// every new turn re-billed the previous one without cache, because the
     /// rebuilt history differed (display text instead of what the model got,
     /// results one per tool, native calls as `<tool_call>` text).
-    async fn the_next_request_extends_the_previous_one(tool_mode: blazer_common::llm::ToolMode) {
+    /// `web`: the turns enter the way the web chat sends a message without
+    /// pictures (`run_autonomous_loop_with_display`), not the TUI's way.
+    async fn the_next_request_extends_the_previous_one(
+        tool_mode: blazer_common::llm::ToolMode,
+        web: bool,
+    ) {
         fn same(a: &blazer_common::llm::ChatMessage, b: &blazer_common::llm::ChatMessage) -> bool {
             a.role == b.role
                 && a.content == b.content
@@ -4891,18 +4896,19 @@ pub(crate) mod native_loop_tests {
                 .build(event_tx)
                 .expect("agent builds")
         };
+        async fn turn(agent: &mut Agent, text: &str, web: bool) {
+            if web {
+                agent
+                    .run_autonomous_loop_with_display(text.to_string(), text.to_string())
+                    .await
+                    .expect("turn");
+            } else {
+                agent.run_with_images(text.to_string(), vec![]).await.expect("turn");
+            }
+        }
         let mut agent = build(provider.clone());
-        agent
-            .run_with_images(
-                "lee note.txt\n\n[nota que solo ve el modelo]".to_string(),
-                vec![],
-            )
-            .await
-            .expect("turn 1");
-        agent
-            .run_with_images("¿y ahora?".to_string(), vec![])
-            .await
-            .expect("turn 2 in the same process");
+        turn(&mut agent, "lee note.txt\n\n[nota que solo ve el modelo]", web).await;
+        turn(&mut agent, "¿y ahora?", web).await;
 
         // A fresh agent from disk, as the server builds one per turn.
         let reloaded_provider = Arc::new(ScriptedProvider::new(vec![vec![
@@ -4912,10 +4918,7 @@ pub(crate) mod native_loop_tests {
             done(),
         ]]));
         let mut reloaded = build(reloaded_provider.clone());
-        reloaded
-            .run_with_images("¿y tras recargar?".to_string(), vec![])
-            .await
-            .expect("turn 3 after a reload");
+        turn(&mut reloaded, "¿y tras recargar?", web).await;
 
         let inputs = provider.inputs.lock().unwrap();
         assert_eq!(inputs.len(), 3);
@@ -4938,12 +4941,22 @@ pub(crate) mod native_loop_tests {
 
     #[tokio::test]
     async fn native_turns_keep_the_cached_prefix_across_turns_and_reloads() {
-        the_next_request_extends_the_previous_one(blazer_common::llm::ToolMode::Native).await;
+        the_next_request_extends_the_previous_one(blazer_common::llm::ToolMode::Native, false).await;
+    }
+
+    /// aura, 2026-11-02: a web message without pictures entered through
+    /// `run_autonomous_loop_with_display`, which wrote no `TurnStart` and no
+    /// `WireTurn`. The server rebuilds the agent from disk every turn, so
+    /// MiMo got its own earlier native calls back as `<tool_call>` text, and
+    /// copied that shape: calls written as text, the run stopping.
+    #[tokio::test]
+    async fn web_native_turns_keep_the_cached_prefix_across_turns_and_reloads() {
+        the_next_request_extends_the_previous_one(blazer_common::llm::ToolMode::Native, true).await;
     }
 
     #[tokio::test]
     async fn text_turns_keep_the_cached_prefix_across_turns_and_reloads() {
-        the_next_request_extends_the_previous_one(blazer_common::llm::ToolMode::Text).await;
+        the_next_request_extends_the_previous_one(blazer_common::llm::ToolMode::Text, false).await;
     }
 
     #[tokio::test]
