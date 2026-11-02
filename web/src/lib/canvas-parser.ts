@@ -289,3 +289,35 @@ export class CanvasParser {
     return attrs;
   }
 }
+
+/**
+ * `canvas_edit` carries its changes as `edits` (2026-11-02, no more
+ * :::canvasedit blocks). Each valid edit becomes the patch text the
+ * search/replace applier already reads; malformed ones are skipped (the
+ * server refuses a call whose edits are malformed before it reaches here).
+ */
+export function patchesFromEdits(edits: unknown): string[] {
+  if (!Array.isArray(edits)) return [];
+  const patches: string[] = [];
+  for (const edit of edits) {
+    if (!edit || typeof edit !== 'object') continue;
+    const e = edit as Record<string, unknown>;
+    const str = (key: string) => (typeof e[key] === 'string' ? (e[key] as string) : undefined);
+    const search = str('search');
+    const replace = str('replace');
+    if (search && replace !== undefined) {
+      patches.push(`<<<<<<< SEARCH\n${search}\n=======\n${replace}\n>>>>>>> REPLACE`);
+      continue;
+    }
+    const text = str('text');
+    const after = str('insert_after');
+    const before = str('insert_before');
+    const anchor = after ?? before;
+    if (anchor && text !== undefined) {
+      // The applier reads the anchor between quotes: pick the kind it lacks.
+      const quoted = anchor.includes('"') ? `'${anchor}'` : `"${anchor}"`;
+      patches.push(`@@ insert ${after !== undefined ? 'after' : 'before'} ${quoted}\n${text}`);
+    }
+  }
+  return patches;
+}

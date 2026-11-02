@@ -551,39 +551,26 @@ pub fn build_tool_definitions_for_mode_on(
 Use Canvas tools for any visual output — web pages, dashboards, apps, HTML prototypes, documents, slides.
 
 ### Creating a canvas (new artifact)
-Call `canvas` (action=open), then stream the full source between markers:
-```
-:::canvas type=html title="My Page"
-<!DOCTYPE html>
-<html>...</html>
-:::end
-```
+Call `canvas` once with the whole source in `content`, plus `type` and `title`:
+`canvas(type="html", title="My Page", content="<!DOCTYPE html>...")`. The panel opens with it.
 
 ### Editing an existing canvas — IMPORTANT
 **When the canvas panel is already open and the user asks to edit, improve, update, change, fix, or add to the existing content → call `canvas_edit`, NOT `canvas`.**
 Using `canvas` again would create a duplicate; use it ONLY for a genuinely different artifact with a new title.
 
-Call `canvas_edit` with the exact `title` and `type` of the target canvas, then stream one or more SEARCH/REPLACE patches:
-```
-:::canvasedit type=html title="My Page"
-<<<<<<< SEARCH
-exact old snippet
-=======
-replacement snippet
->>>>>>> REPLACE
-:::end
-```
+Call `canvas_edit` with the exact `title` and `type` of the target canvas and the changes in `edits`:
+`canvas_edit(title="My Page", type="html", edits=[{"search": "exact old snippet", "replace": "replacement"}])`
 
 Rules for `canvas_edit`:
-- Multiple SEARCH/REPLACE blocks in one `:::canvasedit` are allowed.
-- If there is no stable snippet to search for, use `@@ insert after "anchor text"` or `@@ insert before "anchor text"` followed by the new text.
-- The SEARCH block must match the canvas content exactly (same whitespace, same line endings).
+- Several edits in one call are fine; they apply in order.
+- If there is no stable snippet to search for, use `{"insert_after": "anchor text", "text": "..."}` or `insert_before`.
+- `search` must match the canvas content exactly (same whitespace, same line endings).
 
 ### General rules
 - `type=html` — web pages, apps, dashboards (default). `type=markdown` — documents. `type=code` — syntax-highlighted snippets.
 - Same title + same type → same canvas. A different title → a new separate canvas.
 - Do not embed a second `<!DOCTYPE html>` document inside an existing canvas.
-- After `:::end`, write a brief chat explanation only — do NOT repeat the source code.
+- After the call, write a brief chat explanation only — do NOT repeat the source code.
 "#
     } else {
         ""

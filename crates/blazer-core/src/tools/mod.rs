@@ -592,6 +592,20 @@ fn available_tool_names_from_manifest(manifest: Option<&str>) -> Option<HashSet<
     )
 }
 
+/// The canvas `type`, checked against what the panel can draw. An unknown
+/// value is refused without being repeated back.
+fn canvas_type_arg(args: &serde_json::Value) -> anyhow::Result<&'static str> {
+    match args.get("type").and_then(|value| value.as_str()).map(str::trim) {
+        None | Some("") | Some("html") => Ok("html"),
+        Some("markdown") => Ok("markdown"),
+        Some("code") => Ok("code"),
+        Some("slides") => Ok("slides"),
+        Some(_) => Err(anyhow::anyhow!(
+            "canvas `type` must be one of html, markdown, code or slides."
+        )),
+    }
+}
+
 impl ToolExecutor {
     /// Tell the executor whose spend paid tools should be filed under.
     pub fn set_ledger_context(&self, session_id: String, subagent: bool) {
@@ -1936,43 +1950,75 @@ impl ToolExecutor {
 
             // Canvas — UI-only signal, no backend execution needed.
             ToolType::Canvas => {
-                let canvas_type = args
-                    .get("type")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or("html");
+                // One way to make a canvas: the source in `content`. The web
+                // draws it from the call. Nothing the model sent is echoed back
+                // in an error: a garbled `type` copied into the answer taught a
+                // local model its own mistake (2026-11-02).
+                let canvas_type = canvas_type_arg(&args)?;
                 let title = args
                     .get("title")
                     .and_then(|value| value.as_str())
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
                     .unwrap_or("Canvas");
-                if args
+                let action = args
+                    .get("action")
+                    .and_then(|value| value.as_str())
+                    .unwrap_or("open");
+                let has_content = args
                     .get("content")
                     .and_then(|value| value.as_str())
-                    .map(str::trim)
-                    .is_some_and(|content| !content.is_empty())
-                {
-                    Ok(format!(
-                        "Canvas panel '{}' is open and the provided {} content is visible to the user. Continue with a short explanation only; do not repeat the full source in chat.",
-                        title, canvas_type
+                    .is_some_and(|content| !content.trim().is_empty());
+                if action == "close" {
+                    Ok("Canvas panel closed.".to_string())
+                } else if !has_content {
+                    Err(anyhow::anyhow!(
+                        "canvas needs the full source in `content` (and `type`: html, markdown, code or slides). \
+                         Call it once with everything; the panel opens with it."
                     ))
                 } else {
                     Ok(format!(
-                        "Canvas panel is open. Continue by streaming the renderable content inside markers exactly like:\n:::canvas type={} title=\"{}\"\n...\n:::end\nAfter :::end, add a brief normal chat explanation of what it does.",
-                        canvas_type, title
+                        "Canvas '{title}' ({canvas_type}) is open and visible to the user. \
+                         Continue with a short explanation only; do not repeat the source in chat. \
+                         To change it later, use canvas_edit with `edits`."
                     ))
                 }
             }
             ToolType::CanvasEdit => {
-                let canvas_type = args
-                    .get("type")
-                    .and_then(|value| value.as_str())
-                    .unwrap_or("html");
+                let _ = canvas_type_arg(&args)?;
                 let title = args
                     .get("title")
                     .and_then(|value| value.as_str())
-                    .unwrap_or("active canvas");
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .unwrap_or("the active canvas");
+                let edits = args
+                    .get("edits")
+                    .and_then(|value| value.as_array())
+                    .filter(|edits| !edits.is_empty())
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "canvas_edit needs `edits`: a list of {{\"search\": exact old text, \"replace\": new text}}, \
+                             or {{\"insert_after\" | \"insert_before\": anchor text, \"text\": new text}}."
+                        )
+                    })?;
+                for (i, edit) in edits.iter().enumerate() {
+                    let text = |key: &str| edit.get(key).and_then(|v| v.as_str());
+                    let replace_ok = text("search").is_some_and(|s| !s.is_empty()) && text("replace").is_some();
+                    let insert_ok = (text("insert_after").is_some_and(|s| !s.is_empty())
+                        || text("insert_before").is_some_and(|s| !s.is_empty()))
+                        && text("text").is_some();
+                    if !replace_ok && !insert_ok {
+                        return Err(anyhow::anyhow!(
+                            "canvas_edit: edit #{} needs `search` + `replace`, or `insert_after`/`insert_before` + `text`.",
+                            i + 1
+                        ));
+                    }
+                }
                 Ok(format!(
-                    "Canvas edit mode is open for '{}' ({}). Stream a patch inside:\n:::canvasedit type={} title=\"{}\"\n<<<<<<< SEARCH\nold exact snippet\n=======\nnew replacement snippet\n>>>>>>> REPLACE\n:::end\nAfter :::end, add a brief normal chat explanation. Do not repeat the full source.",
-                    title, canvas_type, canvas_type, title
+                    "{} edit(s) sent to {title}. If a `search` does not match the canvas exactly, \
+                     you will get a note on your next turn with the canvas as it is.",
+                    edits.len()
                 ))
             }
             ToolType::UpdateAgentDraft => Ok("{\"ok\":true}".to_string()),
@@ -2154,6 +2200,96 @@ mod bash_classifier_integration_tests {
 mod browser_dispatch_tests {
     use super::*;
     use blazer_common::ToolType;
+
+    /// The text of a refused call, whichever way the executor refuses it.
+    fn refusal(result: anyhow::Result<ToolExecutionResult>) -> String {
+        match result {
+            Err(e) => e.to_string(),
+            Ok(r) => {
+                assert!(!r.success, "expected a refusal, got: {}", r.output);
+                r.output
+            }
+        }
+    }
+
+    // 2026-11-02: one way to make a canvas, the content in the call. An empty
+    // `canvas {}` used to answer "open, now stream markers", and a local model
+    // called it 7 times; a garbled `type` was echoed back into the instruction.
+    #[tokio::test]
+    async fn a_canvas_without_content_is_refused_and_says_where_the_content_goes() {
+        let exec = ToolExecutor::new();
+        let text = refusal(
+            exec.execute(ToolType::Canvas, serde_json::json!({"title": "Prueba"}))
+                .await,
+        );
+        assert!(text.contains("`content`"), "{text}");
+        assert!(!text.contains(":::"), "no markers any more: {text}");
+    }
+
+    #[tokio::test]
+    async fn a_canvas_with_an_unknown_type_is_refused_without_echoing_it() {
+        let exec = ToolExecutor::new();
+        let garbled = "html\n<parameter name=\"title\">Prueba";
+        let text = refusal(
+            exec.execute(
+                ToolType::Canvas,
+                serde_json::json!({"type": garbled, "content": "<p>x</p>"}),
+            )
+            .await,
+        );
+        assert!(text.contains("html, markdown, code"), "{text}");
+        assert!(!text.contains("<parameter"), "echoed the garbage: {text}");
+    }
+
+    #[tokio::test]
+    async fn a_canvas_with_content_opens_and_close_needs_none() {
+        let exec = ToolExecutor::new();
+        let r = exec
+            .execute(
+                ToolType::Canvas,
+                serde_json::json!({"type": "html", "title": "Prueba", "content": "<p>hola</p>"}),
+            )
+            .await
+            .unwrap();
+        assert!(r.success, "{}", r.output);
+        let closed = exec
+            .execute(ToolType::Canvas, serde_json::json!({"action": "close"}))
+            .await
+            .unwrap();
+        assert!(closed.success, "{}", closed.output);
+    }
+
+    #[tokio::test]
+    async fn a_canvas_edit_takes_its_changes_in_edits() {
+        let exec = ToolExecutor::new();
+        let none = refusal(
+            exec.execute(ToolType::CanvasEdit, serde_json::json!({"title": "Prueba"}))
+                .await,
+        );
+        assert!(none.contains("`edits`"), "{none}");
+
+        let bad = refusal(
+            exec.execute(
+                ToolType::CanvasEdit,
+                serde_json::json!({"title": "Prueba", "edits": [{"search": "a"}]}),
+            )
+            .await,
+        );
+        assert!(bad.contains("edit #1"), "an edit without replace: {bad}");
+
+        let ok = exec
+            .execute(
+                ToolType::CanvasEdit,
+                serde_json::json!({"title": "Prueba", "edits": [
+                    {"search": "<p>hola</p>", "replace": "<p>adiós</p>"},
+                    {"insert_after": "</p>", "text": "<p>más</p>"}
+                ]}),
+            )
+            .await
+            .unwrap();
+        assert!(ok.success, "{}", ok.output);
+        assert!(ok.output.contains("2"), "{}", ok.output);
+    }
 
     #[tokio::test]
     async fn browser_open_returns_error_when_disabled() {

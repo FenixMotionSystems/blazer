@@ -2045,9 +2045,9 @@ fn canvas_runtime_context(client_context: Option<&ClientContext>) -> Option<&'st
         Some(
             "Runtime context: the Canvas panel is open in the client. \
             If the user asks to EDIT, IMPROVE, UPDATE, CHANGE, FIX, ADD TO, or MODIFY the existing canvas content, \
-            you MUST call canvas_edit (NOT canvas) and stream a SEARCH/REPLACE patch inside :::canvasedit ... :::end. \
+            you MUST call canvas_edit (NOT canvas) with the changes in `edits`. \
             Only call canvas to create a NEW artifact with a DIFFERENT title. \
-            Do not repeat the full source code in chat after :::end.",
+            Do not repeat the full source code in chat.",
         )
     } else {
         None

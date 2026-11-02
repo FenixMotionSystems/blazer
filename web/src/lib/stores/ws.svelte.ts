@@ -1,7 +1,7 @@
 import { parseRunEvent } from '$lib/runnerProtocol';
 import { codeRunner } from '$lib/codeRunner.svelte';
 import type { Attachment, ChatMessage, ChatMessageKind, CanvasState } from '$lib/types';
-import { CanvasParser, type ParsedCanvasEditState, type ParsedCanvasState } from '$lib/canvas-parser';
+import { CanvasParser, patchesFromEdits, type ParsedCanvasEditState, type ParsedCanvasState } from '$lib/canvas-parser';
 import {
   app,
   fetchCoderJobs,
@@ -105,7 +105,7 @@ function clientContext() {
       language: entry.language,
       content_length: entry.content.length,
     })),
-    canvas_instruction: 'If the user asks to edit or improve an existing canvas by title, use canvas_edit plus a :::canvasedit ... :::end SEARCH/REPLACE patch. Use canvas with a different title only for a separate artifact.',
+    canvas_instruction: 'If the user asks to edit or improve an existing canvas by title, use canvas_edit with the changes in `edits` ({search, replace} or {insert_after|insert_before, text}). Use canvas with a different title only for a separate artifact.',
   };
 }
 
@@ -1836,6 +1836,13 @@ function handleMessage(msg: Record<string, unknown>): void {
               canvas.active = true;
             }
             canvas.viewMode = 'code';
+          }
+          // The changes ride in the call (2026-11-02). Each one goes through
+          // the same applier the old :::canvasedit blocks used, so a search
+          // that misses still reaches the model as a note.
+          const patches = patchesFromEdits((msg.args as Record<string, unknown> | undefined)?.edits);
+          for (const patch of patches) {
+            applyCanvasEdit({ type: normalizeCanvasType(args.type), title: args.title?.trim() || target?.title || title, language: args.language, content: patch });
           }
         } else if (args.action === 'open' || args.action === 'update' || !args.action) {
           const target = upsertCanvas(

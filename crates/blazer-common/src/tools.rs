@@ -420,11 +420,11 @@ pub enum ToolType {
     /// Open or update the Canvas panel for live browser-renderable content.
     /// Use when the user requests something visual: HTML pages, web apps,
     /// dashboards, presentations, or documents that benefit from live preview.
-    /// After calling this, wrap your content in :::canvas ... :::end markers.
+    /// The whole source goes in `content`; the panel opens with it.
     Canvas,
 
     /// Edit an existing Canvas panel using a streamed SEARCH/REPLACE patch.
-    /// After calling this, wrap the patch in :::canvasedit ... :::end markers.
+    /// The changes go in `edits` (search/replace or insert around an anchor).
     CanvasEdit,
 
     /// Update the agent draft under construction.
@@ -3433,7 +3433,7 @@ impl ToolType {
                     },
                     "content": {
                         "type": "string",
-                        "description": "Optional initial source content to show immediately in the canvas. For large content, omit this and stream it with :::canvas ... :::end markers after opening."
+                        "description": "The full source to show (required for open and update): the whole HTML page, Markdown document, code or slides."
                     }
                 },
                 "required": []
@@ -3454,13 +3454,22 @@ impl ToolType {
                         "type": "string",
                         "description": "Optional syntax language label, e.g. html, markdown, javascript, css, python"
                     },
-                    "mode": {
-                        "type": "string",
-                        "description": "Patch mode. Use search_replace unless explicitly inserting around an anchor.",
-                        "enum": ["search_replace", "insert"]
+                    "edits": {
+                        "type": "array",
+                        "description": "The changes, applied in order. Each is {search, replace} (search must match the canvas exactly) or {insert_after | insert_before, text} around an anchor.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "search": { "type": "string", "description": "Exact text to find" },
+                                "replace": { "type": "string", "description": "Text that replaces it" },
+                                "insert_after": { "type": "string", "description": "Anchor text to insert after" },
+                                "insert_before": { "type": "string", "description": "Anchor text to insert before" },
+                                "text": { "type": "string", "description": "Text to insert at the anchor" }
+                            }
+                        }
                     }
                 },
-                "required": []
+                "required": ["edits"]
             }),
             Self::GetAgentDraft => serde_json::json!({
                 "type": "object",
@@ -4124,8 +4133,8 @@ impl ToolType {
             Self::BrowserClickAx => "ref: int (backend_dom_node_id)",
             Self::BrowserWaitFor => "selector?: str, navigation?: bool, network_idle?: bool, timeout_ms?: int",
             Self::BrowserNetwork => "filter?: str",
-            Self::Canvas => "action?: open|close, type?: html|markdown|code|slides, title?: str",
-            Self::CanvasEdit => "title?: str, type?: html|markdown|code|slides, mode?: search_replace|insert",
+            Self::Canvas => "action?: open|update|close, type?: html|markdown|code|slides, title?: str, content: str",
+            Self::CanvasEdit => "title?: str, type?: html|markdown|code|slides, edits: [{search, replace} | {insert_after|insert_before, text}]",
             Self::UpdateAgentDraft => "name?: str, description?: str, instructions?: str, recommended_model?: str, tools_blocked?: [str], conversation_starters?: [str], knowledge?: [str]",
             Self::GetAgentDraft => "(no arguments)",
             Self::ActivateGoal => "objective: str, hard_conditions?: [str], soft_criteria?: [str]",
@@ -4254,8 +4263,8 @@ impl ToolType {
             Self::BrowserClickAx => "ref: int (backend_dom_node_id from browser_snapshot)",
             Self::BrowserWaitFor => "selector?: str, navigation?: bool, network_idle?: bool, timeout_ms?: int",
             Self::BrowserNetwork => "filter?: str",
-            Self::Canvas => "action?: open|close, type?: html|markdown|code|slides, title?: str",
-            Self::CanvasEdit => "title?: str, type?: html|markdown|code|slides, mode?: search_replace|insert",
+            Self::Canvas => "action?: open|update|close, type?: html|markdown|code|slides, title?: str, content: str",
+            Self::CanvasEdit => "title?: str, type?: html|markdown|code|slides, edits: [{search, replace} | {insert_after|insert_before, text}]",
             Self::UpdateAgentDraft => "name?: str, description?: str, instructions?: str, recommended_model?: str, tools_blocked?: [str], conversation_starters?: [str], knowledge?: [str]",
             Self::GetAgentDraft => "(no arguments)",
             Self::ActivateGoal => "objective: str, hard_conditions?: [str], soft_criteria?: [str]",
