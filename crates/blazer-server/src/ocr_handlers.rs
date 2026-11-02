@@ -1202,16 +1202,22 @@ pub(crate) async fn handle_workspace_manage_tool(
                         .get("updated")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
-                    let what = if updated {
-                        format!("repo/{name} was already cloned; pulled the latest changes")
-                    } else {
-                        format!("Cloned into repo/{name} (shallow)")
+                    let asked = branch.map(str::trim).filter(|b| !b.is_empty());
+                    let what = match (updated, asked) {
+                        (true, Some(b)) => format!(
+                            "repo/{name} was already cloned; fetched branch {b} and switched to it"
+                        ),
+                        (true, None) => {
+                            format!("repo/{name} was already cloned; pulled the latest changes")
+                        }
+                        (false, Some(b)) => format!("Cloned branch {b} into repo/{name} (shallow)"),
+                        (false, None) => format!("Cloned into repo/{name} (shallow)"),
                     };
                     let with = login
                         .map(|login| format!(" using the GitHub account {login}"))
                         .unwrap_or_default();
                     ok(format!(
-                        "{what}{with}. Work on it with workspace_exec cwd=\"repo/{name}\". Run action=clone with the same url again to pull updates."
+                        "{what}{with}. Work on it with workspace_exec cwd=\"repo/{name}\". Run action=clone with the same url again to pull updates, or with a branch to switch to it."
                     ))
                 }
                 Err(e) => {

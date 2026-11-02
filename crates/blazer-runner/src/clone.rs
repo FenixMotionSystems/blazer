@@ -67,8 +67,8 @@ pub struct CloneOutcome {
 
 /// `git [-c http.…extraHeader=Basic …] clone --depth 1 [-b <branch>] <url> <name>`
 /// for a new checkout, or `git [-c …] -C <name> pull --ff-only` for one that
-/// exists. A pull stays on the branch the checkout has; `branch` only picks
-/// the branch of a fresh clone.
+/// exists. With a `branch` and a checkout already there, that branch is
+/// fetched and checked out instead of pulling the current one.
 fn git_command(
     repo_url: &str,
     name: &str,
@@ -86,12 +86,26 @@ fn git_command(
             ))
         ));
     }
+    let branch = branch.map(str::trim).filter(|b| !b.is_empty());
     if existing {
-        cmd.push_str(&format!(" -C {} pull --ff-only", shell_quote(name)));
+        match branch {
+            // Another branch on a checkout that is already there: fetch it
+            // with the credential (the jail's own git has none, and the clone
+            // is shallow and single-branch, so it only knows its first
+            // branch), then switch to it.
+            Some(b) => cmd.push_str(&format!(
+                " -C {n} fetch --depth 1 origin {spec} && git -C {n} checkout -B {b} {remote}",
+                n = shell_quote(name),
+                spec = shell_quote(&format!("refs/heads/{b}:refs/remotes/origin/{b}")),
+                b = shell_quote(b),
+                remote = shell_quote(&format!("origin/{b}")),
+            )),
+            None => cmd.push_str(&format!(" -C {} pull --ff-only", shell_quote(name))),
+        }
         return cmd;
     }
     cmd.push_str(" clone --depth 1");
-    if let Some(b) = branch.map(str::trim).filter(|b| !b.is_empty()) {
+    if let Some(b) = branch {
         cmd.push_str(&format!(" -b {}", shell_quote(b)));
     }
     cmd.push_str(&format!(" {} {}", shell_quote(repo_url), shell_quote(name)));
@@ -152,16 +166,34 @@ mod tests {
     // directory; it now brings the checkout up to date.
     #[test]
     fn a_repo_already_cloned_is_pulled_instead() {
+        let cmd = git_command("https://github.com/a/b", "b", Some("tok"), None, true);
+        assert!(cmd.contains("extraHeader"));
+        assert!(cmd.ends_with(" -C 'b' pull --ff-only"));
+        assert!(!cmd.contains("clone"));
+    }
+
+    // 02-11/03, web: the repo was already cloned on main and the agent asked
+    // for feat/f1v2-v1.6.0-app; the pull stayed on main, and a `git fetch` by
+    // hand failed in the jail (no credential there, shallow clone).
+    #[test]
+    fn a_repo_already_cloned_switches_to_the_branch_asked_for() {
         let cmd = git_command(
             "https://github.com/a/b",
             "b",
             Some("tok"),
-            Some("dev"),
+            Some("feat/x"),
             true,
         );
-        assert!(cmd.contains("extraHeader"));
-        assert!(cmd.ends_with(" -C 'b' pull --ff-only"));
-        assert!(!cmd.contains("clone"));
+        let (fetch, checkout) = cmd.split_once(" && ").expect("fetch, then checkout");
+        assert!(
+            fetch.contains("extraHeader"),
+            "the fetch carries the credential"
+        );
+        assert!(fetch.ends_with(
+            " -C 'b' fetch --depth 1 origin 'refs/heads/feat/x:refs/remotes/origin/feat/x'"
+        ));
+        assert_eq!(checkout, "git -C 'b' checkout -B 'feat/x' 'origin/feat/x'");
+        assert!(!cmd.contains("tok"));
     }
 
     // An empty token must not become an `Authorization` header with nothing in
