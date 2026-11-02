@@ -1073,7 +1073,7 @@ impl Agent {
                 // allowlist the text parser applies, then enter the SAME
                 // pipeline below (approval, hooks, dispatch) unchanged.
                 let mut effective_native_calls: Vec<blazer_common::llm::NativeToolCall> = if native {
-                    filter_native_calls(&native_calls, &self.prompt_tools)
+                    filter_native_calls(&native_calls, &self.callable_tools)
                 } else {
                     Vec::new()
                 };
@@ -1084,11 +1084,11 @@ impl Agent {
                 // with an id of ours, through the same pipeline.
                 let calls_written_as_text = native
                     && native_calls.is_empty()
-                    && !self.prompt_tools.is_empty()
+                    && !self.callable_tools.is_empty()
                     && {
                         effective_native_calls = parse_tool_calls(
                             &strip_thinking_blocks(&full_response),
-                            &self.prompt_tools,
+                            &self.callable_tools,
                         )
                         .into_iter()
                         .filter(|call| call.name != crate::tools::parser::INVALID_TOOL_NAME)
@@ -1121,7 +1121,7 @@ impl Agent {
                     // a fence, skipped with no error (2026-10-22, MiMo).
                     let parsed = parse_tool_calls(
                         &strip_thinking_blocks(&full_response),
-                        &self.prompt_tools,
+                        &self.callable_tools,
                     );
                     // Text mode, but the server parsed the model's own tool-call
                     // tokens and streamed them as native calls (live finding
@@ -1129,7 +1129,7 @@ impl Agent {
                     // calls stay in the text protocol: they become text-mode
                     // calls here and are rendered canonically below.
                     if parsed.is_empty() && !native_calls.is_empty() {
-                        filter_native_calls(&native_calls, &self.prompt_tools)
+                        filter_native_calls(&native_calls, &self.callable_tools)
                             .iter()
                             .map(|call| crate::tools::parser::ToolCallRequest {
                                 name: call.name.clone(),
@@ -1759,7 +1759,12 @@ impl Agent {
                     // A step taken early is refused here and answered with the
                     // step that was missed, so the run corrects itself instead
                     // of quietly skipping the opening it was designed around.
-                    if let Some(detail) = self.research_step_out_of_order(tool_type.clone()) {
+                    // A connector switched off refuses here, with its reason;
+                    // so does a Deep Research step taken out of order.
+                    if let Some(detail) = self
+                        .connector_refusal(&tool_type)
+                        .or_else(|| self.research_step_out_of_order(tool_type.clone()))
+                    {
                         let _ = self
                             .event_tx
                             .send(AgentMessage::ToolRequest {

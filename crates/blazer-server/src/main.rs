@@ -53,6 +53,7 @@ mod auth_handlers;
 mod backend_handlers;
 mod chatgpt_auth;
 mod coder;
+mod connectors_handlers;
 mod doc_convert;
 mod file_handlers;
 mod files;
@@ -1368,6 +1369,14 @@ async fn main() -> Result<()> {
         )
         .route("/api/backend/valid-efforts", get(valid_efforts_handler))
         .route("/api/providers/{id}/models", get(provider_models_handler))
+        .route(
+            "/api/connectors",
+            get(connectors_handlers::list_connectors_handler),
+        )
+        .route(
+            "/api/connectors/{id}",
+            axum::routing::put(connectors_handlers::set_connector_handler),
+        )
         .route("/api/tools/search-keys", get(get_search_keys_handler))
         .route(
             "/api/tools/search-key/{provider}",

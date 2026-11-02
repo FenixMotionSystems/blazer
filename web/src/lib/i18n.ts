@@ -2,6 +2,13 @@ import type { Locale } from '$lib/stores/app.svelte';
 
 export const I18N = {
   es: {
+    connectorsTab: 'Conectores',
+    connectorsIntro: 'Conectores propios de Blazer. Encendido, el agente puede usarlo; apagado, no ocupa sitio en sus instrucciones. Un cambio llega a las conversaciones abiertas en su siguiente turno.',
+    connectorDesc_youtube: 'Busca vídeos y lee sus capítulos, los enlaces de la descripción y la transcripción con minutos; también saca fotogramas.',
+    connectorsLoading: 'Cargando…',
+    connectorsLoadError: 'No se pudieron cargar los conectores',
+    connectorsEmpty: 'No hay conectores disponibles',
+    connectorsSaveError: 'No se pudo cambiar el conector',
     // Nav
     chat: 'Chat',
     coder: 'Coder',
@@ -522,6 +529,13 @@ export const I18N = {
     metadataUserPrompt: 'El usuario preguntó:\n{userContent}\n\nEl asistente respondió:\n{assistantContent}',
   },
   en: {
+    connectorsTab: 'Connectors',
+    connectorsIntro: "Blazer's own connectors. When on, the agent can use them; when off, they take no room in its instructions. A change reaches open conversations on their next turn.",
+    connectorDesc_youtube: 'Search videos and read their chapters, description links and timestamped transcript; also grab frames.',
+    connectorsLoading: 'Loading…',
+    connectorsLoadError: 'Could not load connectors',
+    connectorsEmpty: 'No connectors available',
+    connectorsSaveError: 'Could not change the connector',
     // Nav
     chat: 'Chat',
     coder: 'Coder',

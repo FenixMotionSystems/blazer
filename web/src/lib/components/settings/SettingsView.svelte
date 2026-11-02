@@ -15,6 +15,7 @@
   import AssetsSection from './sections/AssetsSection.svelte';
   import ResearchSection from './sections/ResearchSection.svelte';
   import DesignSection from './sections/DesignSection.svelte';
+  import ConnectorsSection from './sections/ConnectorsSection.svelte';
   import {
     settingsData,
     fetchAssets,
@@ -244,7 +245,7 @@
 
   const isServerMode = $derived(isServerConnectionMode(conn.config));
 
-  type SettingsSection = 'connection' | 'account' | 'providers' | 'routing' | 'research' | 'capabilities' | 'general' | 'design' | 'memory' | 'skills' | 'mcp' | 'assets';
+  type SettingsSection = 'connection' | 'account' | 'providers' | 'routing' | 'research' | 'capabilities' | 'general' | 'design' | 'memory' | 'skills' | 'connectors' | 'mcp' | 'assets';
   let activeSection = $state<SettingsSection>('connection');
 
   const NAV_SECTIONS = $derived(
@@ -260,6 +261,7 @@
       { id: 'assets'      as SettingsSection, label: 'Archivos' },
       { id: 'memory'      as SettingsSection, label: 'Memoria' },
       { id: 'skills'      as SettingsSection, label: 'Skills' },
+      { id: 'connectors' as SettingsSection, label: copy.connectorsTab },
       { id: 'mcp'         as SettingsSection, label: 'MCP' },
     ].filter((s) => s.id === 'general' || s.id === 'design' || s.id === 'connection' || isServerMode)
   );
@@ -350,6 +352,10 @@
 
     {#if activeSection === 'capabilities' && isServerMode}
       <CapabilitiesSection />
+    {/if}
+
+    {#if activeSection === 'connectors' && isServerMode}
+      <ConnectorsSection />
     {/if}
 
     {#if activeSection === 'general'}
@@ -596,7 +602,7 @@
 
     {#if activeSection === 'mcp' && isServerMode}
       <section class="card">
-        <div class="card-label">MCP / Conectores</div>
+        <div class="card-label">MCP</div>
         <p class="hint-box" style="margin:0">Model Context Protocol permite conectar servidores MCP externos como herramientas para los agentes.</p>
         <div class="field">
           <label class="flabel">Servidores MCP</label>

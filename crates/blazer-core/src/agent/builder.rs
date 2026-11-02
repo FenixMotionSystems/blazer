@@ -17,7 +17,7 @@ use crate::swarm_runtime::MailboxHub;
 use crate::todo::TodoStore;
 use crate::tools::search::McpToolEntry;
 use crate::tools::system_prompt::{
-    build_tool_definitions_for_mode_on, prompt_tools_from_host_manifest,
+    build_tool_definitions_for_mode_on,
 };
 use crate::tools::ToolExecutor;
 use crate::tools::ToolType;
@@ -848,8 +848,13 @@ impl AgentBuilder {
             system_prompt
         };
 
-        let mut prompt_tools =
-            prompt_tools_from_host_manifest(host_capabilities_manifest.as_deref());
+        // Read once: the switches the prompt is built with are the ones the
+        // agent compares against for mid-session changes.
+        let connectors_seen = blazer_common::connectors::ConnectorsConfig::load();
+        let mut prompt_tools = crate::tools::system_prompt::prompt_tools_from_host_manifest_for(
+            host_capabilities_manifest.as_deref(),
+            &connectors_seen,
+        );
         if mcp_summary_hint.is_some() && !prompt_tools.contains(&ToolType::McpCall) {
             prompt_tools.push(ToolType::McpCall);
         }
@@ -1131,7 +1136,9 @@ impl AgentBuilder {
             tool_runtime_hint,
             prompt_date,
             last_call_system: None,
+            callable_tools: prompt_tools.clone(),
             prompt_tools,
+            connectors_seen,
             tool_mode,
             workspace_dir,
             session,

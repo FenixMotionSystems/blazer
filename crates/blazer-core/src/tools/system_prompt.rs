@@ -65,9 +65,24 @@ const WEB_LINKS_SKILL: &str = include_str!("prompts/web-links.md");
 const YOUTUBE_SKILL: &str = include_str!("prompts/youtube.md");
 
 fn default_prompt_tools(surface: Option<&str>, workload: Option<PromptWorkload>) -> Vec<ToolType> {
+    default_prompt_tools_for(
+        surface,
+        workload,
+        &blazer_common::connectors::ConnectorsConfig::load(),
+    )
+}
+
+/// `default_prompt_tools` against the given connector switches: a connector
+/// that is off keeps its tools, and so its guide, out of the prompt.
+fn default_prompt_tools_for(
+    surface: Option<&str>,
+    workload: Option<PromptWorkload>,
+    connectors: &blazer_common::connectors::ConnectorsConfig,
+) -> Vec<ToolType> {
     ToolType::all()
         .iter()
         .filter(|tool| should_expose_in_prompt(tool, surface, workload, false))
+        .filter(|tool| connectors.allows_tool(tool))
         .filter(|tool| !is_computer_use_tool(tool) || is_computer_use_enabled())
         .filter(|tool| !is_browser_tool(tool) || is_browser_enabled())
         // Offering a tool that can only answer "this runtime has no RAG" wastes
@@ -340,8 +355,21 @@ fn research_from_host_manifest(manifest: &str) -> bool {
 }
 
 pub fn prompt_tools_from_host_manifest(manifest: Option<&str>) -> Vec<ToolType> {
+    prompt_tools_from_host_manifest_for(
+        manifest,
+        &blazer_common::connectors::ConnectorsConfig::load(),
+    )
+}
+
+/// `prompt_tools_from_host_manifest` against the given connector switches.
+/// The manifest says what the host can run; the switches say what the person
+/// wants offered, and they win.
+pub(crate) fn prompt_tools_from_host_manifest_for(
+    manifest: Option<&str>,
+    connectors: &blazer_common::connectors::ConnectorsConfig,
+) -> Vec<ToolType> {
     let Some(manifest) = manifest else {
-        return default_prompt_tools(None, None);
+        return default_prompt_tools_for(None, None, connectors);
     };
 
     let surface = surface_from_host_manifest(manifest);
@@ -364,6 +392,7 @@ pub fn prompt_tools_from_host_manifest(manifest: Option<&str>) -> Vec<ToolType> 
                 .and_then(ToolType::from_name)
         })
         .filter(|tool| should_expose_in_prompt(tool, surface.as_deref(), workload, research_turn))
+        .filter(|tool| connectors.allows_tool(tool))
         .filter(|tool| !is_computer_use_tool(tool) || is_computer_use_enabled())
         .filter(|tool| !is_browser_tool(tool) || is_browser_enabled())
         // Offering a tool that can only answer "this runtime has no RAG" wastes
@@ -372,7 +401,7 @@ pub fn prompt_tools_from_host_manifest(manifest: Option<&str>) -> Vec<ToolType> 
         .collect::<Vec<_>>();
 
     if tools.is_empty() {
-        tools = default_prompt_tools(surface.as_deref(), workload);
+        tools = default_prompt_tools_for(surface.as_deref(), workload, connectors);
     }
 
     tools
@@ -1393,10 +1422,18 @@ mod tests {
         assert!(!tools.contains(&ToolType::ImageAnalysis));
     }
 
+    fn youtube_on() -> blazer_common::connectors::ConnectorsConfig {
+        let mut config = blazer_common::connectors::ConnectorsConfig::default();
+        config.set_enabled("youtube", true);
+        config
+    }
+
     #[test]
-    fn youtube_tools_exposed_across_surfaces_and_inject_guide() {
-        let web_tools = default_prompt_tools(Some("web"), Some(PromptWorkload::Chat));
-        let tui_tools = default_prompt_tools(Some("tui"), Some(PromptWorkload::Coding));
+    fn youtube_tools_exposed_across_surfaces_when_switched_on_and_inject_guide() {
+        let web_tools =
+            default_prompt_tools_for(Some("web"), Some(PromptWorkload::Chat), &youtube_on());
+        let tui_tools =
+            default_prompt_tools_for(Some("tui"), Some(PromptWorkload::Coding), &youtube_on());
         for expected in [
             ToolType::YoutubeSearch,
             ToolType::YoutubeInspect,
@@ -1408,5 +1445,30 @@ mod tests {
         let guide = specialized_tool_guides(&[ToolType::YoutubeInspect]);
         assert!(guide.contains("Using YouTube for technical reviews"));
         assert!(guide.contains("Sharing links"));
+    }
+
+    #[test]
+    fn a_switched_off_connector_stays_out_of_the_prompt_and_its_guide_too() {
+        let off = blazer_common::connectors::ConnectorsConfig::default();
+        for (surface, workload) in [
+            (Some("web"), Some(PromptWorkload::Chat)),
+            (Some("tui"), Some(PromptWorkload::Coding)),
+            (None, None),
+        ] {
+            let tools = default_prompt_tools_for(surface, workload, &off);
+            assert!(
+                !tools.iter().any(|t| blazer_common::connectors::connector_of(t).is_some()),
+                "connector tool offered while off on {surface:?}"
+            );
+            assert!(tools.contains(&ToolType::ReadFile) || surface == Some("web"));
+            assert!(!specialized_tool_guides(&tools).contains("Using YouTube"));
+        }
+        // The server's manifest lists it as available; the switch still wins.
+        let manifest = r#"{"surface":"web","tools":{"available":[{"id":"web_search"},{"id":"youtube_search"}]}}"#;
+        let from_manifest = prompt_tools_from_host_manifest_for(Some(manifest), &off);
+        assert!(from_manifest.contains(&ToolType::WebSearch));
+        assert!(!from_manifest.contains(&ToolType::YoutubeSearch));
+        let on = prompt_tools_from_host_manifest_for(Some(manifest), &youtube_on());
+        assert!(on.contains(&ToolType::YoutubeSearch));
     }
 }

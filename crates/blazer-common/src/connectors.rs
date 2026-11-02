@@ -1,0 +1,268 @@
+//! Blazer's own connectors: native tool groups the person switches on and off.
+//!
+//! The web shows them as «Conectores», the TUI under `/extras`: one registry,
+//! two presentations.
+//!
+//! A connector is a group of Blazer tools for one outside service (YouTube
+//! today). Unlike an MCP server the person adds, it ships with Blazer; unlike a
+//! core tool it is off until the person turns it on, because every connector
+//! that is on costs prompt on every turn.
+//!
+//! The switches live in `~/.blazer/connectors.json`, one file per host: the
+//! TUI's on the person's machine, the server's for the web. They are never
+//! synced, same as the generation tiers.
+//!
+//! Design: `design-notes/diseno/2026-10-02-conectores-y-prompt.md`. A
+//! conversation starts with the connectors on at that moment; a change later
+//! reaches the agent as a note, never as a new system prompt.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::tools::ToolType;
+
+/// One connector Blazer ships with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Connector {
+    /// Stable id, used in the config file, the API and the TUI's `/extras`.
+    pub id: &'static str,
+    /// What the person sees.
+    pub name: &'static str,
+    /// One line on what it is for, in English (the UIs translate).
+    pub description: &'static str,
+    /// The tools it brings.
+    pub tools: &'static [ToolType],
+}
+
+/// Every connector Blazer ships with. A new connector is one entry here.
+pub const CONNECTORS: &[Connector] = &[Connector {
+    id: "youtube",
+    name: "YouTube",
+    description: "Search videos, read chapters, description links and timestamped transcripts, and grab frames.",
+    tools: &[
+        ToolType::YoutubeSearch,
+        ToolType::YoutubeInspect,
+        ToolType::YoutubeFrames,
+    ],
+}];
+
+/// The connector a tool belongs to, if any.
+pub fn connector_of(tool: &ToolType) -> Option<&'static Connector> {
+    CONNECTORS.iter().find(|c| c.tools.contains(tool))
+}
+
+/// The connector with this id.
+pub fn connector_by_id(id: &str) -> Option<&'static Connector> {
+    let id = id.trim();
+    CONNECTORS
+        .iter()
+        .find(|c| c.id.eq_ignore_ascii_case(id) || c.name.eq_ignore_ascii_case(id))
+}
+
+/// Which connectors are on. A connector missing from the file is off.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectorsConfig {
+    #[serde(default)]
+    pub enabled: BTreeMap<String, bool>,
+}
+
+impl ConnectorsConfig {
+    /// `~/.blazer/connectors.json`, or `BLAZER_CONNECTORS_FILE` when set.
+    pub fn home_path() -> Option<std::path::PathBuf> {
+        if let Some(path) = std::env::var_os("BLAZER_CONNECTORS_FILE").filter(|p| !p.is_empty()) {
+            return Some(std::path::PathBuf::from(path));
+        }
+        std::env::var_os("HOME")
+            .filter(|home| !home.is_empty())
+            .map(|home| {
+                std::path::PathBuf::from(home)
+                    .join(".blazer")
+                    .join("connectors.json")
+            })
+    }
+
+    /// The switches in `path`; all off when there is no file or it does not parse.
+    pub fn load_from(path: &std::path::Path) -> Self {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn load() -> Self {
+        Self::home_path()
+            .map(|p| Self::load_from(&p))
+            .unwrap_or_default()
+    }
+
+    pub fn save_to(&self, path: &std::path::Path) -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let text = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+        let partial = path.with_extension("json.part");
+        std::fs::write(&partial, text)?;
+        std::fs::rename(&partial, path)
+    }
+
+    pub fn save(&self) -> std::io::Result<()> {
+        let path = Self::home_path()
+            .ok_or_else(|| std::io::Error::other("no HOME to keep connectors.json in"))?;
+        self.save_to(&path)
+    }
+
+    pub fn is_enabled(&self, id: &str) -> bool {
+        self.enabled.get(id).copied().unwrap_or(false)
+    }
+
+    pub fn set_enabled(&mut self, id: &str, on: bool) {
+        self.enabled.insert(id.to_string(), on);
+    }
+
+    /// False only for a tool that belongs to a connector that is off. Tools
+    /// outside every connector are not this config's business.
+    pub fn allows_tool(&self, tool: &ToolType) -> bool {
+        connector_of(tool).is_none_or(|c| self.is_enabled(c.id))
+    }
+}
+
+/// The note the agent gets when connectors change mid-conversation, or `None`
+/// when nothing it can tell changed. A connector switched on lists its tools
+/// with their arguments, because they are not in the system prompt: the note
+/// has to be enough to use them.
+pub fn describe_connector_changes(
+    before: &ConnectorsConfig,
+    after: &ConnectorsConfig,
+) -> Option<String> {
+    let mut lines = Vec::new();
+    for connector in CONNECTORS {
+        let was = before.is_enabled(connector.id);
+        let is = after.is_enabled(connector.id);
+        if was == is {
+            continue;
+        }
+        if is {
+            let mut line = format!(
+                "Connector {} switched ON by the person. You can call its tools now:",
+                connector.name
+            );
+            for tool in connector.tools {
+                line.push_str(&format!(
+                    "\n- `{}` ({}): {}",
+                    tool.name(),
+                    tool.args_hint(),
+                    tool.description()
+                ));
+            }
+            lines.push(line);
+        } else {
+            let names: Vec<String> = connector
+                .tools
+                .iter()
+                .map(|t| format!("`{}`", t.name()))
+                .collect();
+            lines.push(format!(
+                "Connector {} switched OFF by the person. Do not call {}: they will be refused.",
+                connector.name,
+                names.join(", ")
+            ));
+        }
+    }
+    (!lines.is_empty()).then(|| format!("[Connectors changed]\n{}", lines.join("\n")))
+}
+
+/// What a call to a tool of a switched-off connector answers.
+pub fn disabled_tool_refusal(tool: &ToolType) -> Option<String> {
+    let connector = connector_of(tool)?;
+    Some(format!(
+        "Error: `{}` belongs to the {} connector, which is switched off. \
+         Do not retry it; tell the person they can switch it on in Connectors (web settings) or `/extras` (TUI).",
+        tool.name(),
+        connector.name
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn on(ids: &[&str]) -> ConnectorsConfig {
+        let mut config = ConnectorsConfig::default();
+        for id in ids {
+            config.set_enabled(id, true);
+        }
+        config
+    }
+
+    #[test]
+    fn a_connector_is_off_until_switched_on() {
+        let config = ConnectorsConfig::default();
+        assert!(!config.is_enabled("youtube"));
+        assert!(!config.allows_tool(&ToolType::YoutubeSearch));
+        assert!(on(&["youtube"]).allows_tool(&ToolType::YoutubeFrames));
+    }
+
+    #[test]
+    fn tools_outside_every_connector_are_always_allowed() {
+        let config = ConnectorsConfig::default();
+        assert!(config.allows_tool(&ToolType::WebSearch));
+        assert!(config.allows_tool(&ToolType::ReadFile));
+    }
+
+    #[test]
+    fn every_connector_tool_maps_back_to_its_connector() {
+        for connector in CONNECTORS {
+            assert!(!connector.tools.is_empty(), "{} has no tools", connector.id);
+            for tool in connector.tools {
+                assert_eq!(connector_of(tool).map(|c| c.id), Some(connector.id));
+            }
+        }
+        assert_eq!(connector_by_id("YouTube").map(|c| c.id), Some("youtube"));
+        assert!(connector_by_id("nope").is_none());
+    }
+
+    #[test]
+    fn the_switches_survive_a_save_and_a_missing_file_means_all_off() {
+        let dir = std::env::temp_dir().join(format!("blazer-connectors-{}", std::process::id()));
+        let path = dir.join("connectors.json");
+        assert_eq!(ConnectorsConfig::load_from(&path), ConnectorsConfig::default());
+        on(&["youtube"]).save_to(&path).unwrap();
+        assert!(ConnectorsConfig::load_from(&path).is_enabled("youtube"));
+        std::fs::write(&path, "not json").unwrap();
+        assert!(!ConnectorsConfig::load_from(&path).is_enabled("youtube"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switching_on_mid_conversation_tells_the_agent_how_to_call_the_tools() {
+        let note = describe_connector_changes(&ConnectorsConfig::default(), &on(&["youtube"]))
+            .expect("a change makes a note");
+        assert!(note.contains("YouTube switched ON"));
+        assert!(note.contains("`youtube_inspect`"), "{note}");
+        assert!(note.contains(ToolType::YoutubeInspect.args_hint()), "{note}");
+    }
+
+    #[test]
+    fn switching_off_mid_conversation_says_the_calls_will_be_refused() {
+        let note = describe_connector_changes(&on(&["youtube"]), &ConnectorsConfig::default())
+            .expect("a change makes a note");
+        assert!(note.contains("YouTube switched OFF"));
+        assert!(note.contains("refused"));
+    }
+
+    #[test]
+    fn no_change_no_note() {
+        assert!(describe_connector_changes(&on(&["youtube"]), &on(&["youtube"])).is_none());
+        // A stray id for a connector that does not exist changes nothing.
+        assert!(describe_connector_changes(&ConnectorsConfig::default(), &on(&["ghost"])).is_none());
+    }
+
+    #[test]
+    fn the_refusal_names_the_connector_and_where_to_switch_it_on() {
+        let refusal = disabled_tool_refusal(&ToolType::YoutubeSearch).unwrap();
+        assert!(refusal.contains("YouTube connector"));
+        assert!(refusal.contains("switched off"));
+        assert!(disabled_tool_refusal(&ToolType::WebSearch).is_none());
+    }
+}

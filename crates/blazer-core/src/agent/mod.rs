@@ -205,6 +205,13 @@ pub struct Agent {
     /// generate. Compared each turn so a change made mid-session reaches the
     /// model as a note instead of a rebuilt (cache-breaking) prompt.
     generation_tiers_seen: Option<blazer_common::generation::GenerationTiersConfig>,
+    /// The connector switches the prompt was built with, updated as changes
+    /// are noted. A connector off here has its calls refused.
+    connectors_seen: blazer_common::connectors::ConnectorsConfig,
+    /// The tools a call may name: the prompt's, plus those of connectors
+    /// switched on after the prompt was built (they reach the model as a note,
+    /// not in the prompt, so the cache survives).
+    callable_tools: Vec<ToolType>,
     pending_user_reminders: Vec<PendingUserReminder>,
     /// Images the host sent for the human's next mid-turn injection (see
     /// `HostMessage::InjectionImages`); attached when that text is appended.
@@ -2363,11 +2370,49 @@ impl Agent {
         }
     }
 
+    fn note_connector_changes(&mut self) {
+        self.note_connector_changes_against(blazer_common::connectors::ConnectorsConfig::load());
+    }
+
+    fn note_connector_changes_against(&mut self, now: blazer_common::connectors::ConnectorsConfig) {
+        if now == self.connectors_seen {
+            return;
+        }
+        if let Some(note) =
+            blazer_common::connectors::describe_connector_changes(&self.connectors_seen, &now)
+        {
+            self.pending_system_reminders.push(note);
+        }
+        // A subagent keeps the toolset its definition gave it.
+        if !self.is_subagent {
+            for connector in blazer_common::connectors::CONNECTORS {
+                if !now.is_enabled(connector.id) {
+                    continue;
+                }
+                for tool in connector.tools {
+                    if !self.callable_tools.contains(tool) {
+                        self.callable_tools.push(tool.clone());
+                    }
+                }
+            }
+        }
+        self.connectors_seen = now;
+    }
+
+    /// Why a call to `tool` will not run: its connector is switched off.
+    fn connector_refusal(&self, tool: &ToolType) -> Option<String> {
+        if self.connectors_seen.allows_tool(tool) {
+            return None;
+        }
+        blazer_common::connectors::disabled_tool_refusal(tool)
+    }
+
     /// Drain non-interrupting messages from host_rx. Call at the top of each agent loop iteration.
     /// Handles: HostMessage::Reminder/RuntimeContext → pending reminders,
     /// HostMessage::Steer → steer_pending.
     pub(crate) fn drain_host_reminders(&mut self) {
         self.note_generation_tier_changes();
+        self.note_connector_changes();
         let messages = {
             let Some(receiver) = self.host_rx.as_mut() else {
                 tracing::debug!(target: "blazer::reminders", "drain_host_reminders: host_rx is None, nothing to drain");
@@ -6849,7 +6894,10 @@ impl Agent {
 
     fn withheld_tool_advice(&self, asked: &str) -> Option<String> {
         let tool = blazer_common::tools::ToolType::from_name(asked)?;
-        if self.prompt_tools.contains(&tool) {
+        if let Some(refusal) = self.connector_refusal(&tool) {
+            return Some(refusal);
+        }
+        if self.callable_tools.contains(&tool) {
             return None;
         }
         let name = tool.name();
@@ -7667,6 +7715,63 @@ mod host_reminder_tests {
         other.video[0].model = "seedance".into();
         agent.note_generation_tier_changes_against(other);
         assert_eq!(agent.pending_system_reminders.len(), 1);
+    }
+
+    // Decided 2026-10-02 (connectors): the prompt is built with the
+    // connectors on at the start and never rebuilt. Switching one ON later
+    // makes its tools callable and tells the model how to call them;
+    // switching one OFF refuses its calls with the reason.
+    #[tokio::test]
+    async fn a_connector_switched_mid_session_is_a_note_and_changes_what_can_run() {
+        use blazer_common::connectors::ConnectorsConfig;
+        let dir = tempfile::TempDir::new().unwrap();
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let mut agent = AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("connector-change-test".into())
+            .build(event_tx)
+            .expect("agent builds");
+        // As if the session had started with every connector off.
+        agent.connectors_seen = ConnectorsConfig::default();
+        agent
+            .prompt_tools
+            .retain(|t| blazer_common::connectors::connector_of(t).is_none());
+        agent.callable_tools = agent.prompt_tools.clone();
+        agent.pending_system_reminders.clear();
+        let prompt_before = agent.combined_system_prompt();
+
+        assert!(agent.connector_refusal(&ToolType::YoutubeSearch).is_some());
+        assert!(agent.connector_refusal(&ToolType::WebSearch).is_none());
+
+        let mut on = ConnectorsConfig::default();
+        on.set_enabled("youtube", true);
+        agent.note_connector_changes_against(on.clone());
+        assert_eq!(agent.pending_system_reminders.len(), 1);
+        assert!(agent.pending_system_reminders[0].contains("YouTube switched ON"));
+        assert!(agent.callable_tools.contains(&ToolType::YoutubeInspect));
+        assert!(!agent.prompt_tools.contains(&ToolType::YoutubeInspect));
+        assert!(agent.connector_refusal(&ToolType::YoutubeSearch).is_none());
+
+        // Same switches again: nothing new.
+        agent.note_connector_changes_against(on);
+        assert_eq!(agent.pending_system_reminders.len(), 1);
+
+        agent.note_connector_changes_against(ConnectorsConfig::default());
+        assert_eq!(agent.pending_system_reminders.len(), 2);
+        assert!(agent.pending_system_reminders[1].contains("switched OFF"));
+        let refusal = agent
+            .connector_refusal(&ToolType::YoutubeFrames)
+            .expect("an off connector refuses its calls");
+        assert!(refusal.contains("YouTube connector"));
+
+        assert_eq!(
+            agent.combined_system_prompt(),
+            prompt_before,
+            "the prompt is never rebuilt"
+        );
     }
 
     // Locks the drain contract: human Reminder messages keep their text and

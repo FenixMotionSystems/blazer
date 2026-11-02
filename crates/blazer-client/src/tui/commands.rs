@@ -1020,6 +1020,11 @@ impl App {
                 let message = self.skill_command(&parts[1..]);
                 self.push_system_message(message);
             }
+            "/extras" | "/ext" | "/conectores" | "/connectors" => {
+                let args = parts[1..].join(" ");
+                let m = self.extras_command(&args);
+                self.push_system_message(m);
+            }
             "/cost" | "/spend" => match parts.get(1).copied() {
                 // The export stays a one-line answer; everything else is the
                 // screen.
