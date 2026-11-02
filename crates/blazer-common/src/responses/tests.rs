@@ -291,7 +291,7 @@ fn images_go_out_as_input_image_parts() {
     // `input_text`, not as a separate message — dropped silently before this.
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("foto.png");
-    std::fs::write(&path, b"PNG").unwrap();
+    std::fs::write(&path, b"\x89PNG\r\n\x1a\n\0\0\0\0IEND\xaeB`\x82").unwrap();
     let mut input = chat_input();
     input.messages = vec![ChatMessage::with_images(
         "user",
@@ -309,7 +309,7 @@ fn images_go_out_as_input_image_parts() {
     assert_eq!(content[1]["type"], "input_image");
     assert_eq!(
         content[1]["image_url"],
-        format!("data:image/png;base64,{}", B64.encode(b"PNG"))
+        format!("data:image/png;base64,{}", B64.encode(b"\x89PNG\r\n\x1a\n\0\0\0\0IEND\xaeB`\x82"))
     );
 }
 
