@@ -1901,6 +1901,9 @@ mod tests {
                 crate::config::ToolsWebConfig::default(),
             )),
             skills_enabled: std::sync::Arc::new(tokio::sync::RwLock::new(true)),
+            events: std::sync::Arc::new(crate::events::EventStore::open(
+                worktrees_dir.join("events.jsonl"),
+            )),
         }
     }
 

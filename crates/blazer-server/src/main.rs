@@ -55,6 +55,7 @@ mod chatgpt_auth;
 mod coder;
 mod connectors_handlers;
 mod doc_convert;
+mod events;
 mod file_handlers;
 mod files;
 mod github;
@@ -349,6 +350,9 @@ pub struct AppState {
     pub chatgpt_login: chatgpt_auth::PendingLoginState,
     /// Where each session's live events go right now. See [`LiveSinks`].
     pub live_sinks: LiveSinks,
+    /// The Nexus event mailbox: one JSONL plus the live SSE fan-out. See
+    /// [`events`].
+    pub events: Arc<events::EventStore>,
 }
 
 /// The socket a running session is currently speaking to.
@@ -1199,6 +1203,7 @@ async fn main() -> Result<()> {
         skills_enabled,
         chatgpt_login: Default::default(),
         live_sinks: Default::default(),
+        events: Arc::new(events::EventStore::open(events::events_file(&config))),
     };
 
     // Background: migrate sessions from old workspace-scoped paths + prune on startup.
@@ -1339,6 +1344,10 @@ async fn main() -> Result<()> {
             "/api/ledger/session/{id}",
             get(ledger_handler::session_cost_handler),
         )
+        // Event mailbox (Nexus envelope): example-bot posts here and the
+        // Android app reads and streams. Merged beside /api/ledger, so it
+        // inherits the same bearer-token auth.
+        .merge(events::router(state.events.clone()))
         .route("/api/backend", get(backend_handler))
         .route("/api/backend/select", post(select_backend_handler))
         .route("/api/backend/update", post(update_backend_handler))
@@ -4770,6 +4779,9 @@ mod project_root_tests {
                 crate::config::ToolsWebConfig::default(),
             )),
             skills_enabled: std::sync::Arc::new(tokio::sync::RwLock::new(true)),
+            events: std::sync::Arc::new(crate::events::EventStore::open(
+                worktrees_dir.join("events.jsonl"),
+            )),
         }
     }
 
