@@ -29,7 +29,7 @@ concurrency:
 env:
   # GHCR requires a lowercase path; the owner is `FenixMotionSystems`.
   REGISTRY: ghcr.io
-  OWNER: javiju555
+  OWNER: fenixmotionsystems
 
 jobs:
   build:
