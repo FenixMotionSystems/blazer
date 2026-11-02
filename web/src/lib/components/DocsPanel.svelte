@@ -1,10 +1,12 @@
 <script lang="ts">
+  import Icon from '$lib/components/ui/Icon.svelte';
+  import type { IconName } from '$lib/components/ui/Icon.svelte';
   import { app } from '$lib/stores/app.svelte';
 
-  const sections = [
+  const sections: { title: string; icon: IconName; items: { label: string; text: string; icon?: IconName }[] }[] = [
     {
       title: 'Quickstart',
-      icon: '🚀',
+      icon: 'rocket',
       items: [
         { label: 'Prerequisites', text: 'Rust (cargo), Bun, and an OpenAI-compatible LLM endpoint (local llama.cpp/Ollama or a free OpenRouter key).' },
         { label: 'Clone & run', text: 'git clone → cp examples/server.example.toml → cd web && bun install && bun run build → cargo build --release -p blazer-server → ./target/release/blazer-server → http://localhost:8080' },
@@ -13,7 +15,7 @@
     },
     {
       title: 'Architecture',
-      icon: '🏗️',
+      icon: 'layers',
       items: [
         { label: 'blazer-server', text: 'Agent core: loop, tools, memory, skills. Serves the web SPA and exposes /ws/chat.' },
         { label: 'web (SvelteKit)', text: 'Chat + live CodeMirror canvas. SPA built with adapter-static.' },
@@ -23,7 +25,7 @@
     },
     {
       title: 'How it learns',
-      icon: '🧠',
+      icon: 'brain',
       items: [
         { label: 'Memory', text: 'Layered, file-based. Index in system prompt, bodies loaded on demand. User/project/workspace/platform/global scopes.' },
         { label: 'Skills', text: 'Self-improving: auto-author after successful turns, score by real outcome, prune failures. Skills are plain Markdown with YAML frontmatter.' },
@@ -32,13 +34,13 @@
     },
     {
       title: 'Status',
-      icon: '📊',
+      icon: 'chart',
       items: [
-        { label: '✅ Working', text: 'Web app (chat + canvas), sessions, memory, blazer-server + /ws/chat, self-improving skills.' },
-        { label: '⚙️ Rough edges', text: 'Terminal UI.' },
-        { label: '🚧 Built, not wired', text: 'Sandboxed web workspaces (bwrap jail).' },
-        { label: '🧪 Experimental', text: 'Browser tools (off by default), computer-use tools (off by default).' },
-        { label: '🚧 Infra', text: 'Auto-deploy, OCR endpoint.' },
+        { icon: 'check-circle', label: 'Working', text: 'Web app (chat + canvas), sessions, memory, blazer-server + /ws/chat, self-improving skills.' },
+        { icon: 'settings', label: 'Rough edges', text: 'Terminal UI.' },
+        { icon: 'construction', label: 'Built, not wired', text: 'Sandboxed web workspaces (bwrap jail).' },
+        { icon: 'flask', label: 'Experimental', text: 'Browser tools (off by default), computer-use tools (off by default).' },
+        { icon: 'construction', label: 'Infra', text: 'Auto-deploy, OCR endpoint.' },
       ]
     }
   ];
@@ -48,10 +50,10 @@
   <div class="docs-scroll">
     {#each sections as section}
       <div class="doc-section">
-        <h3 class="section-title">{section.icon} {section.title}</h3>
+        <h3 class="section-title"><Icon name={section.icon} size={16} /> {section.title}</h3>
         {#each section.items as item}
           <div class="doc-item">
-            <div class="doc-label">{item.label}</div>
+            <div class="doc-label">{#if item.icon}<Icon name={item.icon} size={14} /> {/if}{item.label}</div>
             <div class="doc-text">{item.text}</div>
           </div>
         {/each}

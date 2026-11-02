@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Icon from '$lib/components/ui/Icon.svelte';
   import { app, fetchProjects } from '$lib/stores/app.svelte';
   import { serverFetch } from '$lib/stores/connection.svelte';
   import { copyFor } from '$lib/i18n';
@@ -59,7 +60,7 @@
     <div class="project-grid">
       {#each app.projects as proj}
         <button class="project-btn" onclick={() => selectExistingProject(proj.slug)}>
-          <span class="icon">📂</span>
+          <span class="icon"><Icon name="folder-open" size={16} /></span>
           <span class="name">{proj.name}</span>
         </button>
       {/each}

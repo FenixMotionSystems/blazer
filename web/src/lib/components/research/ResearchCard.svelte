@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Icon from '$lib/components/ui/Icon.svelte';
   import { copyFor } from '$lib/i18n';
   import { renderInlineMarkdown } from '$lib/markdown';
   import { app, openResearchCanvas, reportFromMessages } from '$lib/stores/app.svelte';
@@ -76,7 +77,7 @@
 <div class="research-card" class:done={card.state === 'done'} class:plan={card.state === 'plan'}>
   {#if card.state === 'plan'}
     <div class="rc-head">
-      <span class="rc-badge">📝 {copy.researchPlanProposed}</span>
+      <span class="rc-badge"><Icon name="note" size={13} /> {copy.researchPlanProposed}</span>
     </div>
     {#if card.steps.length > 0}
       <ul class="rc-steps">
@@ -95,7 +96,7 @@
     <div class="rc-hint">{copy.researchGateHint}</div>
   {:else if card.state === 'running'}
     <div class="rc-head">
-      <span class="rc-badge running">⏱ {fmtElapsed(elapsed)}</span>
+      <span class="rc-badge running"><Icon name="timer" size={13} /> {fmtElapsed(elapsed)}</span>
       <span class="rc-badge">{copy.toolCallsLabel}: {card.stats.toolCalls}/{card.stats.budget}</span>
       <span class="rc-badge">{copy.sourcesLabel}: {card.stats.sources}</span>
       <button class="rc-btn inline" onclick={() => openResearchCanvas(card)}>{copy.openInCanvas}</button>
@@ -129,7 +130,7 @@
     {#if card.reportTitle}<div class="rc-title">{card.reportTitle}</div>{/if}
     {#if card.takeaway}<p class="rc-takeaway">{card.takeaway}</p>{/if}
     <div class="rc-actions">
-      <button class="rc-btn primary" onclick={() => openResearchCanvas(card)}>📄 {copy.viewReport}</button>
+      <button class="rc-btn primary" onclick={() => openResearchCanvas(card)}><Icon name="file" size={14} /> {copy.viewReport}</button>
       <button class="rc-btn" onclick={downloadReport}>⬇ {copy.downloadMd}</button>
     </div>
   {/if}

@@ -1,4 +1,6 @@
 <script lang="ts">
+  import Icon from '$lib/components/ui/Icon.svelte';
+  import type { IconName } from '$lib/components/ui/Icon.svelte';
   import { formatModelLabel } from '$lib/modelLabel';
   import { app, fetchGithubAccounts, fetchGithubBranches, fetchGithubRepos } from '$lib/stores/app.svelte';
   import { conn, serverFetch, effectiveServerUrl } from '$lib/stores/connection.svelte';
@@ -229,9 +231,9 @@
     doc: 'chip-blue',  xls: 'chip-green', ppt: 'chip-red',
     code: 'chip-accent', md: 'chip-dim',
   };
-  const CHIP_ICON: Record<string, string> = {
-    img: '🖼', pdf: '📄', aud: '🎤', doc: '📝',
-    xls: '📊', ppt: '📋', code: '💻', md: '📋',
+  const CHIP_ICON: Record<string, IconName> = {
+    img: 'image', pdf: 'file', aud: 'mic', doc: 'note',
+    xls: 'chart', ppt: 'slides', code: 'code', md: 'file',
   };
 </script>
 
@@ -341,7 +343,7 @@
         <div class="pending-attachments">
           {#each attachments as att, idx}
             <span class="att-chip {CHIP_COLOR[att.type] ?? 'chip-accent'}">
-              {CHIP_ICON[att.type] ?? '📎'} {att.name} ({att.size})
+              <Icon name={CHIP_ICON[att.type] ?? 'paperclip'} size={13} /> {att.name} ({att.size})
               <button type="button" class="chip-rm" onclick={() => removeAttachment(idx)}>×</button>
             </span>
           {/each}

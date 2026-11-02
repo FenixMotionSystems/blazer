@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Icon from '$lib/components/ui/Icon.svelte';
   import { app } from '$lib/stores/app.svelte';
   import NewProjectModal from '../agentes/NewProjectModal.svelte';
   import NewAgentUnboundModal from '../agentes/NewAgentUnboundModal.svelte';
@@ -138,7 +139,7 @@
                   close();
                 }}
               >
-                📁 Recientes (quitar de proyecto)
+                <Icon name="folder" size={14} /> Recientes (quitar de proyecto)
               </button>
               {#each app.projects as proj}
                 <button
@@ -150,7 +151,7 @@
                     close();
                   }}
                 >
-                  📂 {proj.name}
+                  <Icon name="folder-open" size={14} /> {proj.name}
                 </button>
               {/each}
             </div>

@@ -1,4 +1,6 @@
 <script lang="ts">
+  import Icon from '$lib/components/ui/Icon.svelte';
+  import type { IconName } from '$lib/components/ui/Icon.svelte';
   import { slide } from 'svelte/transition';
   import { copyFor } from '$lib/i18n';
   import { copyText } from '$lib/clipboard';
@@ -39,9 +41,9 @@
     xls:  'chip-green', ppt:  'chip-red',
     code: 'chip-accent', md: 'chip-dim',
   };
-  const CHIP_ICON: Record<string, string> = {
-    img: '🖼', pdf: '📄', aud: '🎤', doc: '📝',
-    xls: '📊', ppt: '📋', code: '💻', md: '📋',
+  const CHIP_ICON: Record<string, IconName> = {
+    img: 'image', pdf: 'file', aud: 'mic', doc: 'note',
+    xls: 'chart', ppt: 'slides', code: 'code', md: 'file',
   };
 
   let expandedThinking = $state(new Set<string>());
@@ -282,7 +284,7 @@
                     onerror={() => { thumbFailed = [...thumbFailed, thumb]; }}
                   />
                 {:else}
-                  {CHIP_ICON[att.type] ?? '📎'}
+                  <Icon name={CHIP_ICON[att.type] ?? 'paperclip'} size={13} />
                   <span class="att-name-txt">{att.name}</span>
                   {#if att.type !== 'img' && att.type !== 'pdf' && att.type !== 'aud'}
                     <svg class="dl-icon" viewBox="0 0 16 16" fill="currentColor"><path d="M.5 9.9a.5.5 0 0 1 .5.5v2.5a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-2.5a.5.5 0 0 1 1 0v2.5a2 2 0 0 1-2 2H2a2 2 0 0 1-2-2v-2.5a.5.5 0 0 1 .5-.5z"/><path d="M7.646 11.854a.5.5 0 0 0 .708 0l3-3a.5.5 0 0 0-.708-.708L8.5 10.293V1.5a.5.5 0 0 0-1 0v8.793L5.354 8.146a.5.5 0 1 0-.708.708l3 3z"/></svg>
@@ -320,19 +322,19 @@
 
         {#if msg.kind === 'ask'}
           <div class="ask-card">
-            <div class="ask-label">❓ {copy.agentAsks}</div>
+            <div class="ask-label"><Icon name="help" size={14} /> {copy.agentAsks}</div>
             <!-- eslint-disable-next-line svelte/no-at-html-tags -->
             <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
             <p onclick={(e) => handleContentClick(e, msg)}>{@html renderContent(msg.content)}</p>
             <div class="ask-hint">{copy.answerBelow}</div>
           </div>
         {:else if msg.kind === 'stopped'}
-          <div class="stopped-card">⏹ {msg.content}</div>
+          <div class="stopped-card"><Icon name="stop" size={14} /> {msg.content}</div>
         {:else if msg.kind === 'pr'}
           <div class="pr-card">
             <div class="pr-title">✓ {copy.pullRequestOpened}</div>
             <a href={msg.content} target="_blank" rel="noopener" class="pr-link">
-              🔗 {copy.viewPrOnGithub}
+              <Icon name="link" size={14} /> {copy.viewPrOnGithub}
             </a>
           </div>
         {:else if msg.role === 'assistant' && msg.kind === 'research_report'}
@@ -341,7 +343,7 @@
                conversation off the screen — so the chat keeps the handle and
                the canvas keeps the text. -->
           <button class="report-card" onclick={() => openReportCanvas(msg)}>
-            <span class="report-card-icon" aria-hidden="true">📄</span>
+            <span class="report-card-icon" aria-hidden="true"><Icon name="file" size={18} /></span>
             <span class="report-card-body">
               <span class="report-card-title">{reportTitle(msg)}</span>
               <span class="report-card-takeaway">
@@ -397,7 +399,7 @@
                    nothing to expand. The skill's NAME is the whole payload —
                    it is the thing the reader was missing. -->
               <div class="skill-note">
-                <span class="skill-note-icon" aria-hidden="true">📖</span>
+                <span class="skill-note-icon" aria-hidden="true"><Icon name="book" size={14} /></span>
                 <span class="skill-note-label">{copy.skillLoaded}</span>
                 <span class="skill-note-name">{skillLoadName(tc)}</span>
               </div>
@@ -430,7 +432,7 @@
                 class="artifact-card {CHIP_COLOR[att.type] ?? 'card-accent'}"
                 onclick={() => clickAtt(att)}
               >
-                <div class="art-icon">{CHIP_ICON[att.type] ?? '📦'}</div>
+                <div class="art-icon"><Icon name={CHIP_ICON[att.type] ?? 'package'} size={20} /></div>
                 <div class="art-body">
                   <div class="art-name">{att.name}</div>
                   <div class="art-meta">{att.type.toUpperCase()} • Click to view</div>

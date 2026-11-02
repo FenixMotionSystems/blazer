@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Icon from '$lib/components/ui/Icon.svelte';
   import { app } from '$lib/stores/app.svelte';
   import { answerSkillProposal } from '$lib/stores/ws.svelte';
 
@@ -17,7 +18,7 @@
 
 {#if sessionId && proposal}
   <div class="proposal" role="group" aria-label={t.proposes}>
-    <div class="p-head">💡 {t.proposes}</div>
+    <div class="p-head"><Icon name="lightbulb" size={14} /> {t.proposes}</div>
     <div class="p-text"><strong>{proposal.name}</strong> — {proposal.description}</div>
     <div class="p-actions">
       <button class="p-btn primary" onclick={() => answerSkillProposal(sessionId, true)}>{t.accept}</button>

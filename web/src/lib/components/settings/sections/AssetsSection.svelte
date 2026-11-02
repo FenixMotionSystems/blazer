@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Icon from '$lib/components/ui/Icon.svelte';
   /**
    * The asset manager: what is stored, how much it weighs, and how to remove it.
    *
@@ -107,7 +108,7 @@
           <li class="row" class:group={row.type === 'project'}>
             {#if row.type === 'project'}
               <button class="main" onclick={() => fetchProjectAssets(row.summary.slug)}>
-                <span class="icon" aria-hidden="true">📁</span>
+                <span class="icon" aria-hidden="true"><Icon name="folder" size={13} /></span>
                 <span class="body">
                   <span class="name">{row.name}</span>
                   <span class="meta">{describeProject(row.summary)}</span>
@@ -118,7 +119,7 @@
               </button>
             {:else}
               <div class="main">
-                <span class="icon" aria-hidden="true">📄</span>
+                <span class="icon" aria-hidden="true"><Icon name="file" size={13} /></span>
                 <span class="body">
                   <span class="name">{row.name}</span>
                   <span class="meta">{row.file.sessionId}</span>

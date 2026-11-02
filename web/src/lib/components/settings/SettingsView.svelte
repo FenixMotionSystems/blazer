@@ -5,6 +5,7 @@
 </script>
 
 <script lang="ts">
+  import Icon from '$lib/components/ui/Icon.svelte';
   import { copyFor } from '$lib/i18n';
   import { SUPPORTS_DIRECT_PROVIDER } from '$lib/runtime';
   import { app }                              from '$lib/stores/app.svelte';
@@ -444,7 +445,7 @@
                 {#each memoryByScope as [scope, entries] (scope)}
                   <li class="mem-row">
                     <button class="mem-main" onclick={() => enterMemoryScope(scope)}>
-                      <span class="mem-icon" aria-hidden="true">📁</span>
+                      <span class="mem-icon" aria-hidden="true"><Icon name="folder" size={13} /></span>
                       <span class="mem-body">
                         <span class="mem-name">{scopeLabel(scope)}</span>
                         <span class="mem-meta">
@@ -465,7 +466,7 @@
                       class:open={memoryOpen?.name === entry.name}
                       onclick={() => openMemoryFile(memoryScope!, entry.name)}
                     >
-                      <span class="mem-icon" aria-hidden="true">📄</span>
+                      <span class="mem-icon" aria-hidden="true"><Icon name="file" size={13} /></span>
                       <span class="mem-body">
                         <span class="mem-name">{entry.name}</span>
                         {#if entry.title}<span class="mem-meta">{entry.title}</span>{/if}
@@ -585,7 +586,7 @@
                 {#each skillsByCategory as [category, entries] (category)}
                   <li class="mem-row">
                     <button class="mem-main" onclick={() => (skillCategory = category)}>
-                      <span class="mem-icon" aria-hidden="true">📁</span>
+                      <span class="mem-icon" aria-hidden="true"><Icon name="folder" size={13} /></span>
                       <span class="mem-body">
                         <span class="mem-name">{category}</span>
                         <span class="mem-meta">
@@ -603,7 +604,7 @@
                   <li class="mem-row">
                     <!-- Not a button: nothing opens yet. -->
                     <div class="mem-main static">
-                      <span class="mem-icon" aria-hidden="true">📄</span>
+                      <span class="mem-icon" aria-hidden="true"><Icon name="file" size={13} /></span>
                       <span class="mem-body">
                         <span class="mem-name">{entry.name}</span>
                         <span class="mem-meta">{entry.description}</span>
@@ -728,7 +729,7 @@
                   <!-- Fills the form; it never adds by itself. The install
                        command runs a process on the server. -->
                   <button class="mem-main" onclick={() => useCatalogueEntry(entry)}>
-                    <span class="mem-icon" aria-hidden="true">🔌</span>
+                    <span class="mem-icon" aria-hidden="true"><Icon name="plug" size={13} /></span>
                     <span class="mem-body">
                       <span class="mem-name">{entry.name}</span>
                       <span class="mem-meta">{entry.description}</span>

@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Icon from '$lib/components/ui/Icon.svelte';
   import { codeRunner } from '$lib/codeRunner.svelte';
 
   // Escape closes the panel but does NOT kill the envs: hot by design.
@@ -92,14 +93,14 @@
           class="run-btn"
           disabled={codeRunner.status === 'idle'}
           onclick={() => codeRunner.stop()}
-        >⏹ Detener</button>
+        ><Icon name="stop" size={14} /> Detener</button>
         <button
           class="run-btn"
           disabled={!codeRunner.lastBlock}
           onclick={() => codeRunner.lastBlock && codeRunner.resetEnv(codeRunner.lastBlock.engine)}
           title="Reinicia el entorno del lenguaje actual: las variables se pierden"
         >↺ Reiniciar entorno</button>
-        <button class="run-btn" onclick={() => codeRunner.clearTranscript()}>🧹 Limpiar</button>
+        <button class="run-btn" onclick={() => codeRunner.clearTranscript()}><Icon name="eraser" size={14} /> Limpiar</button>
         <label class="run-auto" title="Ejecuta automáticamente el último bloque runnable cuando el agente termina un mensaje">
           <input
             type="checkbox"

@@ -4,6 +4,8 @@
 </script>
 
 <script lang="ts">
+  import Icon from '$lib/components/ui/Icon.svelte';
+  import type { IconName } from '$lib/components/ui/Icon.svelte';
   import { tick, untrack } from 'svelte';
   import { slide } from 'svelte/transition';
   import { copyFor } from '$lib/i18n';
@@ -61,9 +63,9 @@
     xls:  'chip-green', ppt:  'chip-red',
     code: 'chip-accent', md: 'chip-dim',
   };
-  const CHIP_ICON: Record<string, string> = {
-    img: '🖼', pdf: '📄', aud: '🎤', doc: '📝',
-    xls: '📊', ppt: '📋', code: '💻', md: '📋',
+  const CHIP_ICON: Record<string, IconName> = {
+    img: 'image', pdf: 'file', aud: 'mic', doc: 'note',
+    xls: 'chart', ppt: 'slides', code: 'code', md: 'file',
   };
 
 
@@ -388,7 +390,7 @@
               <div class="hist-list">
                 {#each allAttachments as att}
                   <button class="hist-item" onclick={() => clickAtt(att)}>
-                    <span class="hist-icon">{CHIP_ICON[att.type] ?? '📎'}</span>
+                    <span class="hist-icon"><Icon name={CHIP_ICON[att.type] ?? 'paperclip'} size={16} /></span>
                     <span class="hist-name">{att.name}</span>
                   </button>
                 {/each}

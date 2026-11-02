@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Icon from '$lib/components/ui/Icon.svelte';
   import { copyFor } from '$lib/i18n';
   import { app, confirmModal } from '$lib/stores/app.svelte';
   import {
@@ -380,7 +381,7 @@
             disabled={backendModelPresetValue === BACKEND_CUSTOM_MODEL || backendBusy}
             title="Eliminar este modelo de la lista"
           >
-            🗑
+            <Icon name="trash" size={14} />
           </button>
         </div>
         <div class="hint-box">

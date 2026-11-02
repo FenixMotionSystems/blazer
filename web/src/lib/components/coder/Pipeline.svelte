@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Icon from '$lib/components/ui/Icon.svelte';
   import { app } from '$lib/stores/app.svelte';
   import type { CoderJob, CoderJobStatus } from '$lib/types';
 
@@ -88,7 +89,7 @@
     <div class="pr-card">
       <div class="pr-title">✓ Pull Request opened</div>
       <a href={prUrl} target="_blank" rel="noopener" class="pr-link">
-        🔗 View PR on GitHub
+        <Icon name="link" size={14} /> View PR on GitHub
       </a>
     </div>
   {/if}

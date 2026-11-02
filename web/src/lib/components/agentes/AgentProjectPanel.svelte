@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Icon from '$lib/components/ui/Icon.svelte';
   import { onMount } from 'svelte';
   import { copyFor } from '$lib/i18n';
   import { app, fetchProjects, deleteProject } from '$lib/stores/app.svelte';
@@ -629,7 +630,7 @@
     </div>
   {:else if agentList.length === 0 && selectedTab.kind !== 'draft'}
     <div class="panel-empty-state">
-      <div class="empty-icon">🤖</div>
+      <div class="empty-icon"><Icon name="bot" size={32} /></div>
       <p class="empty-title">{copy.noAgentConfigured}</p>
       <p class="empty-hint">{copy.noAgentConfiguredHint}</p>
       <button class="create-agent-btn" onclick={createNewDraft}>

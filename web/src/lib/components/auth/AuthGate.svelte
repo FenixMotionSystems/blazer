@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Icon from '$lib/components/ui/Icon.svelte';
   import { app } from '$lib/stores/app.svelte';
   import { conn, effectiveServerUrl } from '$lib/stores/connection.svelte';
   import { auth, login, setupAdmin } from '$lib/stores/auth.svelte';
@@ -88,7 +89,7 @@
           onclick={() => (showPassword = !showPassword)}
           aria-label={showPassword ? (es ? 'Ocultar' : 'Hide') : (es ? 'Mostrar' : 'Show')}
           tabindex="-1"
-        >{showPassword ? '🙈' : '👁'}</button>
+        ><Icon name={showPassword ? 'eye-off' : 'eye'} size={16} /></button>
       </div>
     </label>
 
