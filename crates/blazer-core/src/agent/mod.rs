@@ -414,6 +414,12 @@ pub fn always_requires_approval(tool_type: &ToolType) -> bool {
             | ToolType::SkillDelete
             | ToolType::GenerateImage
             | ToolType::GenerateVideo
+            // Connectors that act on the outside world: sending mail, writing
+            // to GitHub, changing files on the NAS. Nothing leaves without the
+            // person's yes, whatever the permission mode.
+            | ToolType::MailWrite
+            | ToolType::GithubWrite
+            | ToolType::StorageWrite
     )
 }
 
@@ -8844,6 +8850,36 @@ mod subagent_result_tests {
 #[cfg(test)]
 mod approval_gating_tests {
     use super::*;
+
+    // Nothing leaves for the outside world unless the person says so: sending
+    // mail, writing to GitHub, or changing files on the NAS asks every time,
+    // even in "auto" (BypassPermissions) and Yolo. Reading does not.
+    #[test]
+    fn connector_writes_to_the_outside_world_always_ask_even_in_auto() {
+        for tool in [
+            ToolType::MailWrite,
+            ToolType::GithubWrite,
+            ToolType::StorageWrite,
+        ] {
+            for mode in [
+                PermissionMode::BypassPermissions,
+                PermissionMode::Yolo,
+                PermissionMode::AcceptEdits,
+                PermissionMode::Default,
+            ] {
+                assert!(
+                    !allows_tool_without_host_approval_pure(&tool, &mode, true, true),
+                    "{tool:?} ran without asking in {mode:?}"
+                );
+            }
+        }
+        assert!(allows_tool_without_host_approval_pure(
+            &ToolType::MailRead,
+            &PermissionMode::BypassPermissions,
+            true,
+            true,
+        ));
+    }
 
     // Bug: update_agent_draft writes a proposal the model already got conversational
     // approval for (like plan-mode writes), but was missing from the web-surface
