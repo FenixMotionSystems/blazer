@@ -82,6 +82,37 @@ pub async fn execute(args: &serde_json::Value, timeout_seconds: u64) -> anyhow::
     execute_with_timeout(command, cwd.as_deref(), timeout_seconds).await
 }
 
+/// Who signs as co-author of the commits Blazer makes with its git tool.
+/// GitHub shows the account behind this address next to the person, the way
+/// it shows `claude` for Claude Code. `BLAZER_COAUTHOR=off` turns it off; any
+/// other value replaces it (`Name <email>`).
+pub const DEFAULT_COAUTHOR: &str = "Blazer <blazer@fenixmotionsystems.com>";
+
+/// The `--trailer` to add to a `git commit`, or `None` when there is nothing to
+/// add: not a commit, signing turned off, or the message already names it.
+fn coauthor_trailer(subcommand: &str, args: &[String], setting: Option<&str>) -> Option<String> {
+    if subcommand != "commit" {
+        return None;
+    }
+    let who = match setting.map(str::trim) {
+        Some(s)
+            if matches!(
+                s.to_ascii_lowercase().as_str(),
+                "off" | "0" | "false" | "no" | ""
+            ) =>
+        {
+            return None;
+        }
+        Some(s) => s.to_string(),
+        None => DEFAULT_COAUTHOR.to_string(),
+    };
+    let line = format!("Co-Authored-By: {who}");
+    let already = args
+        .iter()
+        .any(|a| a.to_ascii_lowercase().contains(&line.to_ascii_lowercase()));
+    (!already).then_some(line)
+}
+
 fn normalize_git_args(subcommand: &str, args: &mut Vec<String>) {
     if args.len() > 1 && args.first().is_some_and(|arg| arg == subcommand) {
         args.remove(0);
@@ -153,6 +184,13 @@ async fn run_git_with_timeout(
     let mut cmd = Command::new("git");
     cmd.arg(subcommand);
     cmd.args(&args_vec);
+    if let Some(trailer) = coauthor_trailer(
+        subcommand,
+        &args_vec,
+        std::env::var("BLAZER_COAUTHOR").ok().as_deref(),
+    ) {
+        cmd.arg("--trailer").arg(trailer);
+    }
 
     if let Some(cwd) = args.get("cwd").and_then(|v| v.as_str()) {
         cmd.current_dir(cwd);
@@ -953,6 +991,31 @@ impl PersistentShell {
 mod tests {
     use super::*;
     use blazer_common::tools::{BashConfig, BashPermission};
+
+    #[test]
+    fn commits_are_cosigned_by_blazer_once() {
+        let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            super::coauthor_trailer("commit", &args(&["-m", "fix"]), None).as_deref(),
+            Some("Co-Authored-By: Blazer <blazer@fenixmotionsystems.com>")
+        );
+        // Not a commit, turned off, or already in the message: nothing added.
+        assert_eq!(super::coauthor_trailer("push", &args(&[]), None), None);
+        assert_eq!(
+            super::coauthor_trailer("commit", &args(&["-m", "x"]), Some("off")),
+            None
+        );
+        let signed = "fix\n\nco-authored-by: Blazer <blazer@fenixmotionsystems.com>";
+        assert_eq!(
+            super::coauthor_trailer("commit", &args(&["-m", signed]), None),
+            None
+        );
+        // A custom signature replaces the default.
+        assert_eq!(
+            super::coauthor_trailer("commit", &args(&["-m", "x"]), Some("Bot <b@x.io>")).as_deref(),
+            Some("Co-Authored-By: Bot <b@x.io>")
+        );
+    }
 
     #[test]
     fn the_sweep_reaches_files_one_level_down() {
