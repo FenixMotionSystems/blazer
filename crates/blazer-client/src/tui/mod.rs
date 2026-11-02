@@ -1007,9 +1007,14 @@ impl App {
     }
 
     pub(crate) fn sub_agent_parent_session_id(&self) -> Option<String> {
-        let active_id = self.active_session_id.as_deref()?;
-        let mut current = self.sessions.get(active_id)?;
-        let mut current_id = active_id.to_string();
+        self.top_level_session_key(self.active_session_id.as_deref()?)
+    }
+
+    /// The panel at the top of `key`'s branch — `key` itself when it is not a
+    /// sub-agent's.
+    pub(crate) fn top_level_session_key(&self, key: &str) -> Option<String> {
+        let mut current = self.sessions.get(key)?;
+        let mut current_id = key.to_string();
         // Climb to the TOP-LEVEL ancestor, not one hop up: panel rotation uses
         // this as its anchor, and anchoring on an intermediate subagent
         // collapses the rotation list to that branch's siblings — landing on a

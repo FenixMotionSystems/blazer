@@ -130,37 +130,27 @@ pub(super) struct SpendCache {
 impl App {
     /// Every ledger id the active conversation answers to: its own, and those
     /// of the sub-agents that descend from it.
+    ///
+    /// Only the conversation's own id — what the agent was built with and
+    /// what the ledger writes — never the panel key. A session opened from
+    /// the picker has both equal, and `/new` mints a new conversation inside
+    /// that same panel: the key stayed pointing at the one before, and the
+    /// header went on charging its calls to a conversation that had just
+    /// started (03-11, $0.860 in a fresh one).
     pub(super) fn conversation_ledger_ids(&self) -> Vec<String> {
-        let Some(root) = self
-            .sub_agent_parent_session_id()
-            .or_else(|| self.active_session_id.clone())
-        else {
+        let Some(root) = self.sub_agent_parent_session_id() else {
             return Vec::new();
         };
         let mut ids = Vec::new();
-        for (outer, session) in &self.sessions {
-            let mut top = outer.clone();
-            let mut current = session;
-            for _ in 0..32 {
-                match current
-                    .parent_session_id
-                    .as_ref()
-                    .and_then(|p| self.sessions.get(p).map(|s| (p, s)))
-                {
-                    Some((pid, parent)) if current.is_subagent => {
-                        top = pid.clone();
-                        current = parent;
-                    }
-                    _ => break,
-                }
+        for key in self.sessions.keys() {
+            if self.top_level_session_key(key) != Some(root.clone()) {
+                continue;
             }
-            if top == root {
-                ids.push(outer.clone());
-                if let Some(inner) = session.session.as_ref().map(|e| e.id.clone()) {
-                    if !ids.contains(&inner) {
-                        ids.push(inner);
-                    }
-                }
+            let Some(id) = self.sessions[key].session.as_ref().map(|s| s.id.clone()) else {
+                continue;
+            };
+            if !ids.contains(&id) {
+                ids.push(id);
             }
         }
         ids
@@ -334,6 +324,51 @@ mod tests {
         ids.extend(sub_agents_on_disk(&entries, &ids, &mut parents, parent_of));
         let spend = SessionSpend::from_entries(&entries, &ids);
         assert!((spend.usd - 1.20).abs() < 1e-9, "{}", spend.usd);
+    }
+
+    fn app_showing(conversation: &str) -> App {
+        let mut app = App::default();
+        let mut state = crate::tui::session_state::TuiSessionState::new(conversation.to_string());
+        state.session = Some(blazer_core::SessionIndexEntry {
+            id: conversation.to_string(),
+            title: None,
+            preview: None,
+            project_dir: None,
+            agent_slug: None,
+            parent_session_id: None,
+            created_at: "2026-11-03T00:00:00Z".into(),
+            last_updated: "2026-11-03T00:00:00Z".into(),
+        });
+        app.sessions.insert(conversation.to_string(), state);
+        app.active_session_id = Some(conversation.to_string());
+        app
+    }
+
+    #[test]
+    fn a_new_conversation_does_not_keep_the_previous_ones_bill() {
+        // 03-11: after /new the header still read $0.86 of the conversation
+        // before. A conversation opened from the picker has its panel key and
+        // its ledger id equal, and /new mints the new conversation inside that
+        // same panel without touching the key — so the old id, which is what
+        // the ledger wrote, went on matching every call.
+        let mut app = app_showing("previous-conversation");
+        assert_eq!(
+            app.conversation_ledger_ids(),
+            vec!["previous-conversation".to_string()]
+        );
+
+        app.active_session_mut()
+            .and_then(|s| s.session.as_mut())
+            .expect("the conversation")
+            .id = "new-conversation".to_string();
+
+        let ids = app.conversation_ledger_ids();
+        let spent = vec![entry("previous-conversation", Modality::Llm, Some(0.86))];
+        assert_eq!(
+            SessionSpend::from_entries(&spent, &ids).header_text(),
+            None,
+            "a fresh conversation starts at zero, ids={ids:?}"
+        );
     }
 
     #[test]
