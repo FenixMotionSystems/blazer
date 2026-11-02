@@ -974,8 +974,42 @@ pub fn select_best_subtitle_track(
 
     let manual_map = info.get("subtitles").and_then(|v| v.as_object());
     let auto_map = info.get("automatic_captions").and_then(|v| v.as_object());
+    let untranslated_keys: Vec<&String> = auto_map
+        .map(|auto_obj| {
+            auto_obj
+                .iter()
+                .filter(|(k, formats)| is_untranslated_auto_track(k, formats, video_lang))
+                .map(|(k, _)| k)
+                .collect()
+        })
+        .unwrap_or_default();
 
-    // 1. Manual subtitles matching `preferred_langs` in priority order.
+    // The video's own language first (Javiju, 2026-11-02): a translation of
+    // captions that may already be weak garbles names ("Base Performance" →
+    // «rendimiento básico»). The model translates better from the original.
+    // `en-US` is declared, the track is `en-orig`: compare base languages.
+    let base_lang = video_lang.and_then(|vl| vl.split(['-', '_']).next()).filter(|b| !b.is_empty());
+    if let Some(vl) = base_lang {
+        // 1. Manual subtitles in the video's language.
+        if let Some(sub_obj) = manual_map {
+            if let Some(key) = find_matching_key(sub_obj.keys(), vl, false) {
+                return Some((key, false));
+            }
+        }
+        // 2. Its original automatic captions (`<lang>-orig` or untranslated `<lang>`).
+        if let Some(orig) = untranslated_keys.iter().find(|k| {
+            let k = k.to_ascii_lowercase();
+            k.ends_with("-orig") && k.starts_with(&vl.to_ascii_lowercase())
+        }) {
+            return Some(((*orig).clone(), true));
+        }
+        if let Some(key) = find_matching_key(untranslated_keys.iter().copied(), vl, true) {
+            return Some((key, true));
+        }
+    }
+
+    // 3. Language unknown or without a track of its own: the requested
+    //    languages, manual subtitles before automatic ones.
     if let Some(sub_obj) = manual_map {
         for pref in preferred_langs {
             if let Some(key) = find_matching_key(sub_obj.keys(), pref, false) {
@@ -983,57 +1017,26 @@ pub fn select_best_subtitle_track(
             }
         }
     }
-
-    // 2. Original (non-translated) automatic captions matching `preferred_langs`.
-    if let Some(auto_obj) = auto_map {
-        let untranslated_keys: Vec<&String> = auto_obj
-            .iter()
-            .filter(|(k, formats)| is_untranslated_auto_track(k, formats, video_lang))
-            .map(|(k, _)| k)
-            .collect();
-
-        for pref in preferred_langs {
-            if let Some(key) = find_matching_key(untranslated_keys.iter().copied(), pref, true) {
-                return Some((key, true));
-            }
+    for pref in preferred_langs {
+        if let Some(key) = find_matching_key(untranslated_keys.iter().copied(), pref, true) {
+            return Some((key, true));
         }
     }
 
-    // 3. Manual subtitles matching the video's native language, or any manual subtitle track.
+    // 4. Anything left that is not a translation.
     if let Some(sub_obj) = manual_map {
-        if let Some(vl) = video_lang {
-            if let Some(key) = find_matching_key(sub_obj.keys(), vl, false) {
-                return Some((key, false));
-            }
-        }
         if let Some(key) = sub_obj.keys().find(|k| k.as_str() != "live_chat") {
             return Some((key.clone(), false));
         }
     }
-
-    // 4. Original (non-translated) automatic captions matching the video's native language
-    //    or ending in `-orig` or any untranslated ASR track.
-    if let Some(auto_obj) = auto_map {
-        let untranslated_keys: Vec<&String> = auto_obj
-            .iter()
-            .filter(|(k, formats)| is_untranslated_auto_track(k, formats, video_lang))
-            .map(|(k, _)| k)
-            .collect();
-
-        if let Some(vl) = video_lang {
-            if let Some(key) = find_matching_key(untranslated_keys.iter().copied(), vl, true) {
-                return Some((key, true));
-            }
-        }
-        if let Some(orig) = untranslated_keys
-            .iter()
-            .find(|k| k.to_ascii_lowercase().ends_with("-orig"))
-        {
-            return Some(((*orig).clone(), true));
-        }
-        if let Some(first) = untranslated_keys.first() {
-            return Some(((*first).clone(), true));
-        }
+    if let Some(orig) = untranslated_keys
+        .iter()
+        .find(|k| k.to_ascii_lowercase().ends_with("-orig"))
+    {
+        return Some(((*orig).clone(), true));
+    }
+    if let Some(first) = untranslated_keys.first() {
+        return Some(((*first).clone(), true));
     }
 
     None
@@ -1781,21 +1784,73 @@ And here is the benchmark chart.
         });
         let prefs = vec!["es".to_string(), "en".to_string()];
         let picked = select_best_subtitle_track(&info, &prefs);
-        assert_eq!(picked, Some(("en".to_string(), true)));
+        // `en-orig` is the track YouTube itself labels as the original ASR.
+        assert_eq!(picked, Some(("en-orig".to_string(), true)));
 
-        // If manual Spanish subtitles exist, prefer manual `es` over automatic `en`.
+        // The video's own language wins even over a manual Spanish track: an
+        // uploaded translation of weak auto captions turned "Base Performance"
+        // into «rendimiento básico» (Javiju, 2026-11-02). The model translates
+        // better from the original than from someone else's translation.
         let info_with_manual_es = serde_json::json!({
             "language": "en",
             "subtitles": {
                 "es-419": [{"ext": "json3", "url": "https://www.youtube.com/api/timedtext?v=abc&lang=es-419"}]
             },
             "automatic_captions": {
-                "en": [{"ext": "json3", "url": "https://www.youtube.com/api/timedtext?v=abc&lang=en"}]
+                "en-orig": [{"ext": "json3", "url": "https://www.youtube.com/api/timedtext?v=abc&lang=en"}]
             }
         });
         assert_eq!(
             select_best_subtitle_track(&info_with_manual_es, &prefs),
-            Some(("es-419".to_string(), false))
+            Some(("en-orig".to_string(), true))
+        );
+
+        // Manual subtitles in the video's language beat its auto captions.
+        let info_with_manual_en = serde_json::json!({
+            "language": "en",
+            "subtitles": {
+                "en": [{"ext": "json3", "url": "https://www.youtube.com/api/timedtext?v=abc&lang=en"}],
+                "es": [{"ext": "json3", "url": "https://www.youtube.com/api/timedtext?v=abc&lang=es"}]
+            },
+            "automatic_captions": {
+                "en-orig": [{"ext": "json3", "url": "https://www.youtube.com/api/timedtext?v=abc&lang=en"}]
+            }
+        });
+        assert_eq!(
+            select_best_subtitle_track(&info_with_manual_en, &prefs),
+            Some(("en".to_string(), false))
+        );
+
+        // Real case (jNMKcaTHwsU, 2026-11-02): declared `en-US`, no manual
+        // subtitles, and YouTube's AI-dubbed audio tracks each with their own
+        // ASR (`es-ES-orig`, `fr-FR-orig`…). The Spanish one is a dub's
+        // transcript; the original is `en-orig`, whose tag lacks the region.
+        let dubbed = serde_json::json!({
+            "language": "en-US",
+            "subtitles": {},
+            "automatic_captions": {
+                "es-ES-orig": [{"ext": "json3", "url": "https://www.youtube.com/api/timedtext?v=abc&lang=es-ES"}],
+                "es-ES": [{"ext": "json3", "url": "https://www.youtube.com/api/timedtext?v=abc&lang=es-ES"}],
+                "fr-FR-orig": [{"ext": "json3", "url": "https://www.youtube.com/api/timedtext?v=abc&lang=fr-FR"}],
+                "en-orig": [{"ext": "json3", "url": "https://www.youtube.com/api/timedtext?v=abc&lang=en"}],
+                "es": [{"ext": "json3", "url": "https://www.youtube.com/api/timedtext?v=abc&lang=en&tlang=es"}]
+            }
+        });
+        assert_eq!(
+            select_best_subtitle_track(&dubbed, &prefs),
+            Some(("en-orig".to_string(), true))
+        );
+
+        // No known language: the requested ones decide, as before.
+        let unknown_lang = serde_json::json!({
+            "subtitles": {
+                "es": [{"ext": "json3", "url": "https://www.youtube.com/api/timedtext?v=abc&lang=es"}]
+            },
+            "automatic_captions": {}
+        });
+        assert_eq!(
+            select_best_subtitle_track(&unknown_lang, &prefs),
+            Some(("es".to_string(), false))
         );
     }
 

@@ -3688,7 +3688,13 @@ pub fn render_image_preview_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         );
 
         if img_area.width > 0 && img_area.height > 0 {
-            let widget = ratatui_image::StatefulImage::new();
+            // `Scale`, not the default `Fit`: `Fit` only shrinks, so a frame
+            // smaller than the box (a 1280×720 YouTube still) sat at its own size
+            // in the top-left corner of a modal sized for it to fill (02-11).
+            // Triangle keeps an enlarged picture from turning blocky.
+            let widget = ratatui_image::StatefulImage::new().resize(ratatui_image::Resize::Scale(
+                Some(ratatui_image::FilterType::Triangle),
+            ));
             f.render_stateful_widget(widget, img_area, protocol);
         }
     }
