@@ -56,7 +56,7 @@
 
 <div class="gate">
   <form class="card" onsubmit={submit}>
-    <div class="brand">blazer</div>
+    <div class="brand">Blazer</div>
     <h1 class="title">{t.title}</h1>
     <p class="subtitle">{t.subtitle}</p>
 
@@ -139,7 +139,7 @@
   }
   .brand {
     font-size: 13px; font-weight: 700; letter-spacing: 0.04em;
-    color: var(--accent); text-transform: lowercase;
+    color: var(--accent);
   }
   .title { font-size: 18px; font-weight: 600; color: var(--text); margin: 0; }
   .subtitle { font-size: 12.5px; color: var(--text-3); line-height: 1.5; margin: 0 0 4px; }

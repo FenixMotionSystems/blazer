@@ -266,7 +266,7 @@ import MarqueeText from './ui/MarqueeText.svelte';
   <div class="sidebar-top">
     <div class="brand">
       <div class="brand-icon"><img src="/favicon.png" alt="B" style="width:100%;height:100%;object-fit:contain;" /></div>
-      <div class="brand-name">blazer<em>{app.mode === 'coder' ? 'coder' : ''}</em></div>
+      <div class="brand-name">Blazer<em>{app.mode === 'coder' ? ' Coder' : ''}</em></div>
       <button class="gear-btn sidebar-close" aria-label="Close Sidebar" title="Close Sidebar" onclick={() => app.sidebarOpen = false}>
         <svg viewBox="0 0 16 16" fill="currentColor">
           <path fill-rule="evenodd" d="M2 3.5a.5.5 0 0 1 .5-.5h11a.5.5 0 0 1 0 1h-11a.5.5 0 0 1-.5-.5zm0 4a.5.5 0 0 1 .5-.5h11a.5.5 0 0 1 0 1h-11a.5.5 0 0 1-.5-.5zm0 4a.5.5 0 0 1 .5-.5h11a.5.5 0 0 1 0 1h-11a.5.5 0 0 1-.5-.5z"/>
