@@ -12,6 +12,7 @@ pub fn compact_token_count(value: u64) -> String {
 pub fn agent_message_kind(msg: &AgentMessage) -> &'static str {
     match msg {
         AgentMessage::ThinkingChunk(_) => "ThinkingChunk",
+        AgentMessage::CanvasPreview { .. } => "CanvasPreview",
         AgentMessage::ResponseChunk(_) => "ResponseChunk",
         AgentMessage::ToolRequest { .. } => "ToolRequest",
         AgentMessage::ToolCallPending { .. } => "ToolCallPending",

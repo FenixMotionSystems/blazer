@@ -1101,7 +1101,7 @@ pub(crate) async fn backend_complete_handler(
                 );
             }
             // Text protocol here — backend_complete never requests native tool calls.
-            StreamEvent::ToolCalls(_) => {}
+            StreamEvent::ToolCalls(_) | StreamEvent::ToolCallDelta { .. } => {}
             // One-shot helper: no next turn to replay reasoning into, and no
             // surface on this path waiting for subscription windows. The cache
             // split is priced with the main turn, not with this call.

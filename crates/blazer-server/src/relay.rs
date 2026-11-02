@@ -522,6 +522,9 @@ fn sse_payload_for_event(event: Option<StreamEvent>, state: &mut SseState) -> Ss
         // Same for the windows: no field for them in this shape, and the
         // server's own allowance is not the caller's business.
         Some(StreamEvent::Reasoning(_)) | Some(StreamEvent::Usage(_)) => SsePayload::Skip,
+        // The finished calls go out whole in `ToolCalls`; relaying the
+        // fragments too would make the client concatenate the arguments twice.
+        Some(StreamEvent::ToolCallDelta { .. }) => SsePayload::Skip,
         // Nothing of its own goes out: the split belongs in the terminal
         // chunk's `usage`, which is where a Chat Completions client looks for
         // it. Stash it and draw the next event.
@@ -603,6 +606,7 @@ async fn aggregate_completion(mut rx: mpsc::Receiver<StreamEvent>) -> Response {
         match event {
             StreamEvent::Token { content: chunk } => content.push_str(&chunk),
             StreamEvent::ToolCalls(calls) => tool_calls.extend(calls),
+            StreamEvent::ToolCallDelta { .. } => {}
             // Same rule as the streaming path: no reasoning on this wire,
             // because plain reasoning is already inside `content` as `<think>`
             // tokens and a `reasoning_content` field would be its second copy.

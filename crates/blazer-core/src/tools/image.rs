@@ -300,7 +300,7 @@ pub async fn analyze(
                 return Err(anyhow::anyhow!("image_analysis failed: {}", message));
             }
             // Text protocol here — vision analysis never requests native tool calls.
-            StreamEvent::ToolCalls(_) => {}
+            StreamEvent::ToolCalls(_) | StreamEvent::ToolCallDelta { .. } => {}
             // One-shot helper call: the description is the product, and there is
             // no next turn to replay reasoning into.
             // The cache split rides the main turn's bill, not this helper's.

@@ -451,6 +451,11 @@ impl Agent {
                 // replay it. Per-iteration: each assistant message carries only
                 // the thinking that produced IT.
                 let mut iteration_reasoning: Option<blazer_common::llm::ReasoningTrace> = None;
+                // Arguments of `canvas` calls as they stream in, by call
+                // index, to show the canvas being written (2026-11-02).
+                let mut canvas_args: std::collections::BTreeMap<u64, String> =
+                    std::collections::BTreeMap::new();
+                let mut canvas_preview_sent_at: Option<std::time::Instant> = None;
                 // The cache split of this call's prompt, when the provider
                 // reports one. Reset per iteration so a turn's second call can
                 // never inherit the first call's figures. `None` means nobody
@@ -582,6 +587,37 @@ impl Agent {
                         // items or plain text — never as rendered text.
                         StreamEvent::Reasoning(trace) => {
                             iteration_reasoning = Some(trace);
+                        }
+                        // Only `canvas` is shown live; every other call waits
+                        // for `ToolCalls` as before. At most every 120 ms, so a
+                        // fast stream does not flood the client.
+                        StreamEvent::ToolCallDelta {
+                            index,
+                            name,
+                            fragment,
+                        } => {
+                            if name == ToolType::Canvas.name() {
+                                let so_far = canvas_args.entry(index).or_default();
+                                so_far.push_str(&fragment);
+                                let due = canvas_preview_sent_at.is_none_or(|at| {
+                                    at.elapsed() >= std::time::Duration::from_millis(120)
+                                });
+                                if due {
+                                    if let Some(partial) =
+                                        crate::agent::canvas_stream::partial_canvas(so_far)
+                                    {
+                                        canvas_preview_sent_at = Some(std::time::Instant::now());
+                                        let _ = self
+                                            .event_tx
+                                            .send(AgentMessage::CanvasPreview {
+                                                title: partial.title,
+                                                canvas_type: partial.canvas_type,
+                                                content: partial.content,
+                                            })
+                                            .await;
+                                    }
+                                }
+                            }
                         }
                         // Straight through to the client. Arrives before the
                         // first token, so the bar updates while the answer is
@@ -3444,6 +3480,65 @@ pub(crate) mod native_loop_tests {
             "{}",
             request.content
         );
+    }
+
+    /// 2026-11-02: the canvas content rides in the call, and the web still
+    /// sees it being written: fragments of a `canvas` call's arguments come
+    /// out as `CanvasPreview` with the content decoded so far.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_canvas_call_is_previewed_while_its_arguments_stream() {
+        let dir = tempfile::tempdir().unwrap();
+        let canvas_turn = vec![
+            StreamEvent::ToolCallDelta {
+                index: 0,
+                name: "canvas".into(),
+                fragment: r#"{"type":"html","title":"Demo","content":"<h1>Ho"#.into(),
+            },
+            StreamEvent::ToolCallDelta {
+                index: 0,
+                name: "canvas".into(),
+                fragment: r#"la</h1>"}"#.into(),
+            },
+            StreamEvent::ToolCalls(vec![NativeToolCall {
+                id: "call_canvas".into(),
+                name: "canvas".into(),
+                arguments: serde_json::json!({"type": "html", "title": "Demo", "content": "<h1>Hola</h1>"}),
+            }]),
+            done(),
+        ];
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            canvas_turn,
+            vec![StreamEvent::Token { content: "Listo.".into() }, done()],
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("canvas-preview".into())
+            .permission_mode(PermissionMode::Yolo)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("agent builds");
+        let collector = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            while let Some(msg) = event_rx.recv().await {
+                seen.push(msg);
+            }
+            seen
+        });
+        agent.run_with_images("haz una página".into(), vec![]).await.unwrap();
+        drop(agent);
+        let seen = collector.await.unwrap();
+        let previews: Vec<&AgentMessage> = seen
+            .iter()
+            .filter(|m| matches!(m, AgentMessage::CanvasPreview { .. }))
+            .collect();
+        assert!(!previews.is_empty(), "no live preview was sent");
+        let AgentMessage::CanvasPreview { title, content, .. } = previews[0] else {
+            unreachable!()
+        };
+        assert_eq!(title.as_deref(), Some("Demo"));
+        assert!(content.starts_with("<h1>Ho"), "{content}");
     }
 
     /// In yolo nobody can answer an approval, so a repeated batch ends the

@@ -494,6 +494,7 @@ async fn streams_text_reasoning_and_tool_calls() {
         match event {
             StreamEvent::Token { content } => text.push_str(&content),
             StreamEvent::ToolCalls(list) => calls = list,
+            StreamEvent::ToolCallDelta { .. } => {}
             StreamEvent::Done {
                 tokens_predicted,
                 tokens_evaluated,

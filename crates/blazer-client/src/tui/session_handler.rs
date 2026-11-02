@@ -73,6 +73,8 @@ impl App {
                     self.last_output_tokens = output_tokens;
                 }
             }
+            // The TUI has no canvas; the live preview is for the web.
+            AgentMessage::CanvasPreview { .. } => {}
             AgentMessage::ThinkingChunk(content) => {
                 let should_roll = self
                     .sessions

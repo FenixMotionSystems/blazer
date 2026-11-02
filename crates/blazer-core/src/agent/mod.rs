@@ -1,6 +1,7 @@
 pub mod types;
 pub use types::*;
 mod doom_loop;
+pub mod canvas_stream;
 pub mod goal;
 
 /// Strip `<think>`/`<thinking>` blocks, which local models put before the
@@ -3242,6 +3243,7 @@ impl Agent {
                     return None;
                 }
                 StreamEvent::ToolCalls(_) => called_a_tool = true,
+                StreamEvent::ToolCallDelta { .. } => {}
                 // One-shot call: the summary is the product, and there is no
                 // next turn to replay reasoning into. Nor a surface waiting on
                 // the subscription windows.
@@ -4974,7 +4976,8 @@ impl Agent {
                     return format!("oracle_call error: {}", message);
                 }
                 // Text protocol here — the oracle never requests native tool calls.
-                blazer_common::llm::StreamEvent::ToolCalls(_) => {}
+                blazer_common::llm::StreamEvent::ToolCalls(_)
+                | blazer_common::llm::StreamEvent::ToolCallDelta { .. } => {}
                 // One-shot call: no next turn, nothing to preserve it for.
                 blazer_common::llm::StreamEvent::Reasoning(_)
                 | blazer_common::llm::StreamEvent::Usage(_)

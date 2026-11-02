@@ -81,6 +81,10 @@ let _thinkTagBuffer = '';
 // Canvas streaming parser — one instance per streaming turn.
 const _canvasParser = new CanvasParser();
 const _canvasGeneratedContent = new Map<string, string>();
+// The canvas a `canvas` call is being previewed into while its arguments
+// stream (2026-11-02). Its title may arrive after the content, so the preview
+// owns one canvas and the finished call lands on that same one.
+let _canvasPreviewTargetId: string | null = null;
 // When the agent emits a tool request, the next streamed thinking/content should
 // start a fresh assistant message so reasoning after tools doesn't collapse into
 // the previous pre-tool block.
@@ -1378,6 +1382,7 @@ export function sendChatMessage(
   _needsAssistantRollover = false;
   _canvasParser.reset();
   _canvasGeneratedContent.clear();
+  _canvasPreviewTargetId = null;
   const canvas = ensureCanvasState();
   canvas.userClosed = false;
   const messageId = addUserMessage(content, attachments);
@@ -1746,6 +1751,30 @@ function handleMessage(msg: Record<string, unknown>): void {
       break;
     }
 
+    // A `canvas` call still being written: draw what has arrived so far.
+    case 'canvas_preview': {
+      if (!isForegroundSession) break;
+      const canvas = ensureCanvasState();
+      const content = (msg.content as string) ?? '';
+      const title = (msg.title as string | undefined)?.trim();
+      const type = msg.canvas_type as string | undefined;
+      let target = _canvasPreviewTargetId
+        ? canvas.canvases.find((c) => c.id === _canvasPreviewTargetId)
+        : undefined;
+      if (!target) {
+        target = upsertCanvas(canvas, { title, type, content }, { clearGenerated: true });
+        _canvasPreviewTargetId = target.id;
+      } else {
+        target.content = content;
+        if (title) target.title = title;
+        if (type) target.type = normalizeCanvasType(type);
+        canvas.activeCanvasId = target.id;
+        if (!canvas.userClosed) canvas.active = true;
+      }
+      if (!canvas.userClosed) canvas.viewMode = 'code';
+      break;
+    }
+
     case 'tool_request': {
       if (!isActiveSession) {
         // Kept for when the person comes back while it still runs.
@@ -1845,6 +1874,16 @@ function handleMessage(msg: Record<string, unknown>): void {
             applyCanvasEdit({ type: normalizeCanvasType(args.type), title: args.title?.trim() || target?.title || title, language: args.language, content: patch });
           }
         } else if (args.action === 'open' || args.action === 'update' || !args.action) {
+          // The preview drew into one canvas, possibly before the title
+          // arrived: give it the call's identity so the upsert finds it.
+          if (_canvasPreviewTargetId) {
+            const previewed = canvas.canvases.find((c) => c.id === _canvasPreviewTargetId);
+            if (previewed) {
+              previewed.title = args.title?.trim() || previewed.title;
+              previewed.type = normalizeCanvasType(args.type);
+            }
+            _canvasPreviewTargetId = null;
+          }
           const target = upsertCanvas(
             canvas,
             {

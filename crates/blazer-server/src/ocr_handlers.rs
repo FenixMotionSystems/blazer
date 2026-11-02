@@ -240,7 +240,7 @@ pub(crate) async fn ocr_handler(
                     );
                 }
                 // Text protocol here — OCR never requests native tool calls.
-                Some(StreamEvent::ToolCalls(_)) => {}
+                Some(StreamEvent::ToolCalls(_)) | Some(StreamEvent::ToolCallDelta { .. }) => {}
                 // One-shot helper: no next turn to replay reasoning into, and
                 // OCR has no bar to update. The cache split rides the main
                 // turn's bill.

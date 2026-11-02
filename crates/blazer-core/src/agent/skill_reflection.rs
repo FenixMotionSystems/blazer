@@ -275,6 +275,7 @@ async fn reflect(input: SkillReflectionInput) -> ReflectionOutcome {
                 // Mirrors how the Goal-mode judge drains its stream.
                 StreamEvent::Reasoning(_)
                 | StreamEvent::ToolCalls(_)
+                | StreamEvent::ToolCallDelta { .. }
                 | StreamEvent::Usage(_)
                 | StreamEvent::CacheUsage { .. } => {}
             }

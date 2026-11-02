@@ -451,6 +451,17 @@ pub enum StreamEvent {
     /// Native tool calls requested by the model (function-calling mode).
     /// Emitted right before `Done` when the model answered with tool calls.
     ToolCalls(Vec<NativeToolCall>),
+    /// A fragment of a native tool call's arguments, as the provider streams
+    /// it. Informational only: the complete calls still arrive in `ToolCalls`.
+    /// Lets a client show a call being written (the live canvas, 2026-11-02).
+    ToolCallDelta {
+        /// Position of the call in this turn's batch.
+        index: u64,
+        /// The tool's name when known (it arrives with the first fragment).
+        name: String,
+        /// The new piece of the arguments' JSON text.
+        fragment: String,
+    },
     /// This turn's reasoning in the form the provider will take BACK next turn.
     /// Emitted right before `Done`, and only when there is one — a turn without
     /// reasoning produces exactly the event sequence it always did.
@@ -3416,6 +3427,15 @@ impl LlmProvider for OpenAiCompatClient {
                                                             .and_then(|v| v.as_str())
                                                         {
                                                             pending.arguments.push_str(args);
+                                                            if !args.is_empty() {
+                                                                let _ = tx
+                                                                    .send(StreamEvent::ToolCallDelta {
+                                                                        index,
+                                                                        name: pending.name.clone(),
+                                                                        fragment: args.to_string(),
+                                                                    })
+                                                                    .await;
+                                                            }
                                                         }
                                                     }
                                                 }
@@ -4929,7 +4949,17 @@ mod native_tool_tests {
     }
 
     /// Drain the event channel until the terminal Done/Error event.
-    async fn collect_events(mut rx: mpsc::Receiver<StreamEvent>) -> Vec<StreamEvent> {
+    /// The stream's events without the `ToolCallDelta` fragments, which every
+    /// test but the one about fragments does not care about.
+    async fn collect_events(rx: mpsc::Receiver<StreamEvent>) -> Vec<StreamEvent> {
+        collect_all_events(rx)
+            .await
+            .into_iter()
+            .filter(|e| !matches!(e, StreamEvent::ToolCallDelta { .. }))
+            .collect()
+    }
+
+    async fn collect_all_events(mut rx: mpsc::Receiver<StreamEvent>) -> Vec<StreamEvent> {
         let mut events = Vec::new();
         loop {
             let event = match tokio::time::timeout(Duration::from_secs(10), rx.recv()).await {
@@ -6068,8 +6098,28 @@ mod native_tool_tests {
         };
 
         let client = OpenAiCompatClient::new(test_config(base_url));
-        let events =
-            collect_events(client.stream_completion(input, CancellationToken::new())).await;
+        let all_events =
+            collect_all_events(client.stream_completion(input, CancellationToken::new())).await;
+        // The fragments come out as they arrive (for the live canvas), and
+        // joined per call they are exactly the finished call's arguments.
+        let mut fragments: std::collections::BTreeMap<u64, (String, String)> = Default::default();
+        for event in &all_events {
+            if let StreamEvent::ToolCallDelta { index, name, fragment } = event {
+                let entry = fragments.entry(*index).or_default();
+                entry.0 = name.clone();
+                entry.1.push_str(fragment);
+            }
+        }
+        assert_eq!(fragments.len(), 2, "one fragment stream per call: {all_events:?}");
+        assert_eq!(fragments[&1].0, "bash");
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&fragments[&1].1).unwrap(),
+            serde_json::json!({"command": "ls -la"})
+        );
+        let events: Vec<StreamEvent> = all_events
+            .into_iter()
+            .filter(|e| !matches!(e, StreamEvent::ToolCallDelta { .. }))
+            .collect();
 
         // Fragmented deltas assemble into calls (index order) emitted before Done.
         assert_eq!(events.len(), 2, "expected ToolCalls + Done: {events:?}");

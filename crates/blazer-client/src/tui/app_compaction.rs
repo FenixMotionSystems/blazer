@@ -153,7 +153,7 @@ impl App {
                         StreamEvent::Done { .. } => break,
                         StreamEvent::Error { message } => return Err(message),
                         // Text protocol here — title/summary never requests native tool calls.
-                        StreamEvent::ToolCalls(_) => {}
+                        StreamEvent::ToolCalls(_) | StreamEvent::ToolCallDelta { .. } => {}
                         // One-shot helper: no next turn to replay reasoning
                         // into, and the bar takes its windows from the main
                         // turn rather than from a compaction.
@@ -252,7 +252,7 @@ impl App {
                         StreamEvent::Done { .. } => break,
                         StreamEvent::Error { message } => return Err(message),
                         // Text protocol here — title generation never requests native tool calls.
-                        StreamEvent::ToolCalls(_) => {}
+                        StreamEvent::ToolCalls(_) | StreamEvent::ToolCallDelta { .. } => {}
                         // One-shot helper: no next turn to replay reasoning
                         // into, and the bar takes its windows from the main
                         // turn rather than from a compaction. The cache split

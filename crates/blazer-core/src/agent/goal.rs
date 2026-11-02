@@ -224,6 +224,7 @@ async fn ask(
             // A one-shot text call: no tool calls, no next turn to replay
             // reasoning into, and its spend is not the main turn's bill.
             blazer_common::llm::StreamEvent::ToolCalls(_)
+            | blazer_common::llm::StreamEvent::ToolCallDelta { .. }
             | blazer_common::llm::StreamEvent::Reasoning(_)
             | blazer_common::llm::StreamEvent::Usage(_)
             | blazer_common::llm::StreamEvent::CacheUsage { .. } => {}

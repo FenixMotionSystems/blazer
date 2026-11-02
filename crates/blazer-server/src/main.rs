@@ -732,7 +732,7 @@ pub(crate) async fn complete_with_handle(
             StreamEvent::Done { .. } => break,
             StreamEvent::Error { message } => return Err(anyhow::anyhow!(message)),
             // Text protocol here — title generation never requests native tool calls.
-            StreamEvent::ToolCalls(_) => {}
+            StreamEvent::ToolCalls(_) | StreamEvent::ToolCallDelta { .. } => {}
             // One-shot helper: no next turn to replay reasoning into, and no
             // surface here waiting for subscription windows. The cache split
             // is priced with the main turn.
@@ -4113,6 +4113,16 @@ async fn handle_client_message(
                             session_id: sid,
                         }),
                         AgentMessage::ThinkingChunk(content) => Some(ServerMessage::Thinking {
+                            content,
+                            session_id: sid,
+                        }),
+                        AgentMessage::CanvasPreview {
+                            title,
+                            canvas_type,
+                            content,
+                        } => Some(ServerMessage::CanvasPreview {
+                            title,
+                            canvas_type,
                             content,
                             session_id: sid,
                         }),

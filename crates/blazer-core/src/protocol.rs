@@ -112,6 +112,14 @@ pub enum AgentMessage {
     /// Thinking/reasoning output
     ThinkingChunk(String),
 
+    /// A `canvas` call still being written: what its `content` holds so far
+    /// (the live canvas, 2026-11-02). The finished call replaces it.
+    CanvasPreview {
+        title: Option<String>,
+        canvas_type: Option<String>,
+        content: String,
+    },
+
     /// Tool execution requested
     ToolRequest {
         tool_id: String,

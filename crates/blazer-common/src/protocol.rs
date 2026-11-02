@@ -364,6 +364,16 @@ pub enum ServerMessage {
     },
 
     // Thinking / reasoning — { "type": "thinking", "content": "...", "session_id": "..." }
+    /// A `canvas` call still being written: its content so far, so the web
+    /// can draw it live (2026-11-02). The finished `tool_call` replaces it.
+    CanvasPreview {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        canvas_type: Option<String>,
+        content: String,
+        session_id: String,
+    },
     Thinking {
         content: String,
         session_id: String,
