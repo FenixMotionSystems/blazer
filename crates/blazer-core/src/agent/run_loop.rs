@@ -225,6 +225,14 @@ impl Agent {
                 // copied into session assets so the reminder survives reloads.
                 let user_reminders = std::mem::take(&mut self.pending_user_reminders);
                 if !user_reminders.is_empty() {
+                    // The person's words reach the model here: the clients
+                    // close the reply in progress, so the next call's thinking
+                    // and text start a reply of their own instead of being
+                    // glued to it (TUI, 2026-11-03).
+                    let _ = self
+                        .event_tx
+                        .send(AgentMessage::UserMessageDelivered { id: None })
+                        .await;
                     tracing::info!(
                         target: "blazer::reminders",
                         count = user_reminders.len(),

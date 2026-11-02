@@ -86,41 +86,7 @@ impl App {
                             && stream.content.trim().is_empty()
                     });
                 if should_roll {
-                    if is_active {
-                        self.finalize_streaming_message();
-                    } else {
-                        let stream = self
-                            .sessions
-                            .get_mut(session_id)
-                            .and_then(|s| s.streaming_response.take());
-                        if let Some(stream) = stream {
-                            if let Some(s) = self.sessions.get_mut(session_id) {
-                                let id = uuid::Uuid::new_v4().to_string();
-                                s.collapsed_thinking.insert(id.clone());
-                                for tool in &stream.tool_results {
-                                    if !matches!(tool.status, ToolStatus::AwaitingApproval) {
-                                        s.collapsed_tools.insert(tool.id.clone());
-                                    }
-                                }
-                                s.messages.push(ChatMessage {
-                                    id,
-                                    role: MessageRole::Assistant,
-                                    content: stream.content,
-                                    thinking: if stream.thinking.is_empty() {
-                                        None
-                                    } else {
-                                        Some(stream.thinking)
-                                    },
-                                    tools: stream.tool_results,
-                                    attachments: vec![],
-                                    kind: None,
-                                    timestamp: chrono::Local::now().into(),
-                                });
-                                s.active_tool_catalog.clear();
-                                s.tool_start_times.clear();
-                            }
-                        }
-                    }
+                    self.seal_streaming_message(session_id, is_active);
                 }
                 if let Some(s) = self.sessions.get_mut(session_id) {
                     if s.streaming_response.is_none() {
@@ -1022,7 +988,25 @@ impl App {
             }
             // The TUI keeps its own queue (`command_queue`) and paints a
             // queued message when it sends it; the web is who needs this.
-            AgentMessage::UserMessageDelivered { .. } => {}
+            // A message of the person's (a reminder, a queued message) has just
+            // reached the model: what it writes next is a new reply. Left open,
+            // the next call's thinking and text were glued onto the reply
+            // before it ("Keep it tight.The user says…", 2026-11-03), the
+            // same bug the web fixed on 2026-10-22.
+            AgentMessage::UserMessageDelivered { .. } => {
+                let open = self
+                    .sessions
+                    .get(session_id)
+                    .and_then(|s| s.streaming_response.as_ref())
+                    .is_some_and(|stream| {
+                        !stream.thinking.trim().is_empty()
+                            || !stream.content.trim().is_empty()
+                            || !stream.tool_results.is_empty()
+                    });
+                if open {
+                    self.seal_streaming_message(session_id, is_active);
+                }
+            }
             AgentMessage::SkillNotice { text } => {
                 self.push_system_message(text);
             }
@@ -1825,6 +1809,37 @@ mod swarm_panel_lifecycle_tests {
 }
 
 #[cfg(test)]
+mod delivered_message_rollover_tests {
+    use super::*;
+
+    /// 2026-11-03: a reminder reached the model mid-turn, and the next call's
+    /// thinking and text were glued onto the reply before it ("Keep it
+    /// tight.The user says…", "…apagada.Compruebo el estado").
+    #[test]
+    fn what_follows_a_delivered_message_is_a_reply_of_its_own() {
+        let mut app = App::default();
+        let id = app.active_session_id.clone().unwrap();
+        let before = app.active_session().unwrap().messages.len();
+        app.handle_session_agent_message(&id, AgentMessage::ThinkingChunk("Keep it tight.".into()));
+        app.handle_session_agent_message(&id, AgentMessage::ResponseChunk("Primera.".into()));
+        app.handle_session_agent_message(&id, AgentMessage::UserMessageDelivered { id: None });
+        app.handle_session_agent_message(&id, AgentMessage::ThinkingChunk("The user says".into()));
+        app.handle_session_agent_message(&id, AgentMessage::ResponseChunk("Segunda.".into()));
+
+        let session = app.active_session().unwrap();
+        let sealed = &session.messages[before..];
+        assert_eq!(sealed.len(), 1, "the first reply was closed");
+        assert_eq!(sealed[0].content, "Primera.");
+        let open = session
+            .streaming_response
+            .as_ref()
+            .expect("the second one streams");
+        assert_eq!(open.content, "Segunda.");
+        assert_eq!(open.thinking, "The user says");
+    }
+}
+
+#[cfg(test)]
 mod compaction_same_session_tests {
     use super::*;
 
@@ -2005,5 +2020,47 @@ mod compaction_same_session_tests {
         );
         let marker = app.active_session().unwrap().messages.last().unwrap();
         assert_eq!(marker.content, "[Compactado]\nsession summary");
+    }
+}
+
+impl App {
+    /// Close the reply being streamed in `session_id`, so what the model writes
+    /// next starts a reply of its own.
+    pub(super) fn seal_streaming_message(&mut self, session_id: &str, is_active: bool) {
+        if is_active {
+            self.finalize_streaming_message();
+            return;
+        }
+        let stream = self
+            .sessions
+            .get_mut(session_id)
+            .and_then(|s| s.streaming_response.take());
+        if let Some(stream) = stream {
+            if let Some(s) = self.sessions.get_mut(session_id) {
+                let id = uuid::Uuid::new_v4().to_string();
+                s.collapsed_thinking.insert(id.clone());
+                for tool in &stream.tool_results {
+                    if !matches!(tool.status, ToolStatus::AwaitingApproval) {
+                        s.collapsed_tools.insert(tool.id.clone());
+                    }
+                }
+                s.messages.push(ChatMessage {
+                    id,
+                    role: MessageRole::Assistant,
+                    content: stream.content,
+                    thinking: if stream.thinking.is_empty() {
+                        None
+                    } else {
+                        Some(stream.thinking)
+                    },
+                    tools: stream.tool_results,
+                    attachments: vec![],
+                    kind: None,
+                    timestamp: chrono::Local::now().into(),
+                });
+                s.active_tool_catalog.clear();
+                s.tool_start_times.clear();
+            }
+        }
     }
 }
