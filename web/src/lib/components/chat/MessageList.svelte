@@ -216,7 +216,7 @@
     <!-- Instant slash-command answers and host notices: a dim note, not a
          bubble — nobody said it and nobody answered it. -->
     <div class="system-note-wrap">
-      <div class="system-note" class:has-heading={isNoteHeading(msg.content)}>
+      <div class="system-note" class:has-heading={isNoteHeading(msg.content)} class:host-notice={msg.kind === 'skill_notice'}>
         {#each noteLines(msg.content) as line}
           {#if line.cmd}
             <code class="note-cmd">{line.cmd}</code><span class="note-desc">{line.desc}</span>
@@ -661,6 +661,19 @@
   background: color-mix(in srgb, var(--text-3) 6%, transparent);
   border-radius: 0 8px 8px 0;
   user-select: text;
+}
+/* A passing host notice (a provider retry, a mode switch). With answers in
+   cards it sits straight on the background; with answers on the background it
+   takes a pill so it still reads as "not the assistant" (Javiju, 02-11). */
+.system-note.host-notice {
+  display: block; padding: 2px 0;
+  background: transparent; border-left: none; border-radius: 0;
+  font-size: 12.5px; font-style: italic; color: var(--text-3);
+}
+:global(:root[data-answer-style="plain"]) .system-note.host-notice {
+  display: inline-block; padding: 3px 12px;
+  border: 1px dashed var(--border); border-radius: 999px;
+  background: color-mix(in srgb, var(--text-3) 6%, transparent);
 }
 .note-text { grid-column: 1 / -1; white-space: pre-wrap; }
 .has-heading .note-text:first-child { color: var(--text-3); margin-bottom: 2px; }

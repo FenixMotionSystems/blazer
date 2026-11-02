@@ -149,6 +149,7 @@ export interface ToolCall {
 
 export type ChatMessageKind =
   | 'normal'
+  | 'skill_notice' // a passing host notice (provider retry, mode switch); never persisted
   | 'compaction'   // existing: session-compaction marker (non-bubble)
   | 'ask'          // agent asked the user a question (AskUserQuestion)
   | 'stopped'      // job stopped by the user
