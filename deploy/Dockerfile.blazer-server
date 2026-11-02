@@ -36,6 +36,7 @@ COPY Cargo.toml Cargo.lock ./
 RUN sed -i '/"desktop\/src-tauri"/d; /"crates\/blazer-runner"/d' Cargo.toml
 COPY crates/blazer-common/Cargo.toml   crates/blazer-common/Cargo.toml
 COPY crates/blazer-core/Cargo.toml     crates/blazer-core/Cargo.toml
+COPY crates/blazer-extras/Cargo.toml   crates/blazer-extras/Cargo.toml
 COPY crates/blazer-server/Cargo.toml   crates/blazer-server/Cargo.toml
 COPY crates/blazer-client/Cargo.toml   crates/blazer-client/Cargo.toml
 COPY crates/blazer-mcp/Cargo.toml      crates/blazer-mcp/Cargo.toml
@@ -54,6 +55,7 @@ RUN sed -i '/^mk = /d' crates/blazer-core/Cargo.toml \
 RUN mkdir -p \
     crates/blazer-common/src \
     crates/blazer-core/src \
+    crates/blazer-extras/src \
     crates/blazer-server/src \
     crates/blazer-client/src \
     crates/blazer-mcp/src \
@@ -62,6 +64,7 @@ RUN mkdir -p \
     && echo 'fn main() {}' > crates/blazer-client/src/main.rs \
     && echo ''             > crates/blazer-common/src/lib.rs \
     && echo ''             > crates/blazer-core/src/lib.rs \
+    && echo ''             > crates/blazer-extras/src/lib.rs \
     && echo ''             > crates/blazer-mcp/src/lib.rs \
     && echo ''             > crates/blazer-rag/src/lib.rs
 
@@ -114,6 +117,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     git \
     # Sandbox isolation for workspace_exec on web surface
     bubblewrap \
+    # Connectors (blazer-extras): YouTube frames, and the storage connector's cloud driver
+    ffmpeg \
+    rclone \
     # Dev tools available inside workspace_exec sandboxes
     python3 \
     python3-pip \
@@ -122,6 +128,13 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     npm \
     build-essential \
     && rm -rf /var/lib/apt/lists/*
+
+# yt-dlp from its latest release: Debian bookworm's package is from 2023 and
+# no longer works against YouTube. Unpinned on purpose, YouTube changes often.
+RUN curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_linux \
+      -o /usr/local/bin/yt-dlp \
+    && chmod a+rx /usr/local/bin/yt-dlp \
+    && /usr/local/bin/yt-dlp --version
 
 WORKDIR /opt/blazer
 
