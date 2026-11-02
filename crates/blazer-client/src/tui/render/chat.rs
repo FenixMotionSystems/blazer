@@ -451,8 +451,9 @@ fn build_message_lines(
         for tool in &msg.tools {
             let is_collapsed = collapsed_tools.contains(&tool.id);
             let actual_path = tool.args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            let (card_lead, card_rest) = tool_card_parts(&tool.tool_name, &tool.args);
             let is_read_only = tool.tool_name == "read_file";
+            let [summary_lead, summary_rest] =
+                tool_summary_spans(&tool.tool_name, &tool.args, theme);
             // A skill load is a NOTE, not a call: it says where the agent's
             // instructions just came from. There is no result worth inspecting
             // behind it, so it gets no fold arrow, no [diff], no modal and no
@@ -500,18 +501,8 @@ fn build_message_lines(
                     // The model's sentence in the theme's bright text, the
                     // command after it dim: the sentence is what the person
                     // reads, the command is the detail (Javiju, 02-11).
-                    Span::styled(
-                        match (&card_lead, card_rest.is_empty()) {
-                            (Some(lead), true) => lead.clone(),
-                            (Some(lead), false) if tool.args.get("command").is_some() => {
-                                format!("{lead} — ")
-                            }
-                            (Some(lead), false) => format!("{lead} · "),
-                            (None, _) => String::new(),
-                        },
-                        Style::default().fg(theme.fg),
-                    ),
-                    Span::styled(card_rest, Style::default().fg(theme.fg_dim)),
+                    summary_lead,
+                    summary_rest,
                     Span::raw("  "),
                     Span::styled(status_icon, Style::default().fg(status_color)),
                 ]
@@ -1148,6 +1139,8 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                 // only became legible AFTER the turn landed would announce
                 // itself at the one moment nobody was asking.
                 let skill_loaded = skill_load_name(tool);
+                let [summary_lead, summary_rest] =
+                    tool_summary_spans(&tool.tool_name, &tool.args, theme);
                 let mut tool_spans = if let Some(skill) = skill_loaded {
                     vec![
                         Span::styled("▌ ", Style::default().fg(theme.bg_alt)),
@@ -1176,10 +1169,8 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                             Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
                         ),
                         Span::raw(" "),
-                        Span::styled(
-                            format_tool_args_summary(&tool.args),
-                            Style::default().fg(theme.fg_dim),
-                        ),
+                        summary_lead,
+                        summary_rest,
                         Span::raw("  "),
                         Span::styled(status_icon, Style::default().fg(status_color)),
                     ]
@@ -3234,4 +3225,26 @@ mod selection_copy_tests {
             );
         }
     }
+}
+
+/// A tool row's summary as two spans: the model's sentence in the theme's
+/// bright text, then the specifics (the command, the path) dim. The sentence
+/// is what the person reads; the command is the detail (Javiju, 02-11). Used
+/// by the finished rows and by the live ones alike.
+fn tool_summary_spans(
+    tool_name: &str,
+    args: &serde_json::Value,
+    theme: &crate::tui::theme::Theme,
+) -> [Span<'static>; 2] {
+    let (lead, rest) = tool_card_parts(tool_name, args);
+    let lead = match (lead, rest.is_empty()) {
+        (Some(lead), true) => lead,
+        (Some(lead), false) if args.get("command").is_some() => format!("{lead} — "),
+        (Some(lead), false) => format!("{lead} · "),
+        (None, _) => String::new(),
+    };
+    [
+        Span::styled(lead, Style::default().fg(theme.fg)),
+        Span::styled(rest, Style::default().fg(theme.fg_dim)),
+    ]
 }
