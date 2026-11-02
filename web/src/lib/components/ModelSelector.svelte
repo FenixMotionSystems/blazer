@@ -363,7 +363,7 @@
           <div class="selector-title-wrap">
             <h3 class="selector-title">{copy.chooseActiveModel}</h3>
             <p class="selector-subtitle">
-              {providerLabel} · {isServerMode ? copy.serverManagedRouting : copy.directProviderMode}
+              {providerLabel}{#if !isServerMode} · {copy.directProviderMode}{/if}
             </p>
           </div>
           <button class="close-btn" type="button" onclick={closePanel}>×</button>
