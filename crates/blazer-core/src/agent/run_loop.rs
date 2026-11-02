@@ -1108,8 +1108,7 @@ impl Agent {
                 // of <tool_call> text. Filter them through the same prompt
                 // allowlist the text parser applies, then enter the SAME
                 // pipeline below (approval, hooks, dispatch) unchanged.
-                let effective_native_calls: Vec<blazer_common::llm::NativeToolCall> = if native
-                {
+                let effective_native_calls: Vec<blazer_common::llm::NativeToolCall> = if native {
                     filter_native_calls(&native_calls, &self.callable_tools)
                 } else {
                     Vec::new()
@@ -4903,11 +4902,19 @@ pub(crate) mod native_loop_tests {
                     .await
                     .expect("turn");
             } else {
-                agent.run_with_images(text.to_string(), vec![]).await.expect("turn");
+                agent
+                    .run_with_images(text.to_string(), vec![])
+                    .await
+                    .expect("turn");
             }
         }
         let mut agent = build(provider.clone());
-        turn(&mut agent, "lee note.txt\n\n[nota que solo ve el modelo]", web).await;
+        turn(
+            &mut agent,
+            "lee note.txt\n\n[nota que solo ve el modelo]",
+            web,
+        )
+        .await;
         turn(&mut agent, "¿y ahora?", web).await;
 
         // A fresh agent from disk, as the server builds one per turn.
@@ -4941,7 +4948,8 @@ pub(crate) mod native_loop_tests {
 
     #[tokio::test]
     async fn native_turns_keep_the_cached_prefix_across_turns_and_reloads() {
-        the_next_request_extends_the_previous_one(blazer_common::llm::ToolMode::Native, false).await;
+        the_next_request_extends_the_previous_one(blazer_common::llm::ToolMode::Native, false)
+            .await;
     }
 
     /// aura, 2026-11-02: a web message without pictures entered through

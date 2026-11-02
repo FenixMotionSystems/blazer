@@ -1483,7 +1483,10 @@ mod tests {
         let calls = parse_tool_calls(text, ToolType::all());
         assert_eq!(calls.len(), 1, "{calls:?}");
         assert_eq!(calls[0].name, "web_fetch");
-        assert_eq!(calls[0].arguments["url"], "https://github.com/giantorth/AZOM");
+        assert_eq!(
+            calls[0].arguments["url"],
+            "https://github.com/giantorth/AZOM"
+        );
     }
 
     #[test]

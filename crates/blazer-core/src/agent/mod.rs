@@ -2593,8 +2593,16 @@ impl Agent {
     async fn append_injected_message(&mut self, injected: String, kind: Option<String>) {
         let from_the_human = kind.is_none();
         let ts = now_ts();
+        // The person's own message is stored as they wrote it: the label is
+        // for what the runtime wrote. Labelled, it read as a runtime note to
+        // the titler and showed "[Injected]" in their bubble (2026-11-03).
+        let stored = if from_the_human {
+            injected.clone()
+        } else {
+            format!("[Injected] {}", injected)
+        };
         let _ = self.append_session_entry(&SessionEntry::User {
-            content: format!("[Injected] {}", injected),
+            content: stored,
             ts,
             kind,
         });
@@ -2626,8 +2634,10 @@ impl Agent {
         let any = !ready.is_empty();
         for entry in ready {
             let text = entry.model_text();
+            // The person's queued message, stored as they wrote it (see
+            // `append_injected_message`).
             let _ = self.append_session_entry(&SessionEntry::User {
-                content: format!("[Injected] {}", text),
+                content: text.clone(),
                 ts: now_ts(),
                 kind: None,
             });

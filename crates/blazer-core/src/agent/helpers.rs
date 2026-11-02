@@ -300,7 +300,10 @@ pub(super) fn filter_native_calls(
             // closing markup glued to the name ("web_search</parameter>\n
             // </invoke", aura 2026-11-02). A tool name never holds `<` or
             // whitespace, so the part before them is the name the model wrote.
-            let head = name.split(|c: char| c == '<' || c.is_whitespace()).next().unwrap_or("");
+            let head = name
+                .split(|c: char| c == '<' || c.is_whitespace())
+                .next()
+                .unwrap_or("");
             if !head.is_empty() && offered(head) {
                 tracing::warn!("native tool call '{name}' had markup glued on; ran as '{head}'");
                 let mut repaired = call.clone();

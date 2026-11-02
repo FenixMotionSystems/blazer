@@ -2361,7 +2361,8 @@ fn protocol_session_from_entries(
                     continue;
                 }
                 updated_at = parse_rfc3339_ts(&ts);
-                let sanitized_content = sanitize_user_content(&content);
+                let sanitized_content =
+                    sanitize_user_content(&person_mid_turn_text(&content, &kind));
                 messages.push(ProtocolChatMessage {
                     id: uuid::Uuid::new_v4().to_string(),
                     role: MessageRole::User,
@@ -2674,6 +2675,23 @@ pub const INJECTED_KIND: &str = "injected";
 /// completions are injected AND hidden; the reviewer's critique is injected and
 /// shown. Keyed on the content markers because that is the distinction it is
 /// actually making — the kind cannot answer it.
+/// A message the person sent while the agent worked was stored, until
+/// 2026-11-03, as `[Injected] <text>` with no kind, and the web showed that
+/// label in their own bubble. With no kind and no `[…]` marker behind the
+/// label it is theirs: shown without it. A runtime note from before kinds
+/// existed always carries its marker (`[Injected] [feedback del revisor] …`)
+/// and stays as it was.
+fn person_mid_turn_text(content: &str, kind: &Option<String>) -> String {
+    if kind.is_none() {
+        if let Some(rest) = content.trim_start().strip_prefix("[Injected] ") {
+            if !rest.trim_start().starts_with('[') {
+                return rest.to_string();
+            }
+        }
+    }
+    content.to_string()
+}
+
 pub fn is_hidden_injected_user_content(content: &str) -> bool {
     let content = content.trim_start();
     content.starts_with("[Injected] [subagent ")
@@ -2837,6 +2855,31 @@ mod artifact_attachment_tests {
     // attachments (its discriminator is relativePath containing
     // "/artifacts/"). Also: the visible name should be the human label the
     // agent chose, not the uuid-prefixed stored filename.
+    #[test]
+    fn a_message_the_person_sent_mid_turn_shows_without_the_injected_label() {
+        // 02-11, web: a message sent while the agent worked came back after a
+        // reload as "[Injected] clona y luego…" in the person's own bubble.
+        let user = |content: &str, kind: Option<&str>| SessionEntry::User {
+            content: content.into(),
+            ts: "2026-11-02T23:00:00Z".into(),
+            kind: kind.map(str::to_string),
+        };
+        let entries = vec![
+            user("[Injected] clona y luego cambia de rama, no?", None),
+            // An old session's runtime note, written before `kind` existed.
+            user("[Injected] [feedback del revisor] falta una fuente", None),
+            user("[Injected] el revisor dice algo", Some(INJECTED_KIND)),
+        ];
+        let (_, messages) = protocol_session_from_entries("s1", entries);
+        let texts: Vec<&str> = messages.iter().map(|m| m.content.as_str()).collect();
+        assert_eq!(texts[0], "clona y luego cambia de rama, no?");
+        assert_eq!(
+            texts[1],
+            "[Injected] [feedback del revisor] falta una fuente"
+        );
+        assert_eq!(texts[2], "[Injected] el revisor dice algo");
+    }
+
     #[test]
     fn artifact_entries_carry_stored_path_and_prefer_the_label() {
         let entries = vec![
