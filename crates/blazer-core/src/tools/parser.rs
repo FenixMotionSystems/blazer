@@ -2026,6 +2026,12 @@ pub fn is_read_only(tool: &ToolType) -> bool {
             | ToolType::YoutubeSearch
             | ToolType::YoutubeInspect
             | ToolType::YoutubeFrames
+            | ToolType::StorageRead
+            | ToolType::ContactsRead
+            | ToolType::GithubRead
+            | ToolType::FigmaInspect
+            | ToolType::FigmaExport
+            | ToolType::MailRead
             | ToolType::ToolSearch
             | ToolType::HostCapabilities
             | ToolType::Canvas

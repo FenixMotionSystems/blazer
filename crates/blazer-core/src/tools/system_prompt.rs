@@ -34,6 +34,26 @@ fn is_youtube_tool(tool: &ToolType) -> bool {
     )
 }
 
+fn is_storage_tool(tool: &ToolType) -> bool {
+    matches!(tool, ToolType::StorageRead | ToolType::StorageWrite)
+}
+
+fn is_contacts_tool(tool: &ToolType) -> bool {
+    matches!(tool, ToolType::ContactsRead | ToolType::ContactsWrite)
+}
+
+fn is_github_tool(tool: &ToolType) -> bool {
+    matches!(tool, ToolType::GithubRead | ToolType::GithubWrite)
+}
+
+fn is_figma_tool(tool: &ToolType) -> bool {
+    matches!(tool, ToolType::FigmaInspect | ToolType::FigmaExport)
+}
+
+fn is_mail_tool(tool: &ToolType) -> bool {
+    matches!(tool, ToolType::MailRead | ToolType::MailWrite)
+}
+
 fn is_browser_tool(tool: &ToolType) -> bool {
     matches!(
         tool,
@@ -63,6 +83,11 @@ const COMPUTER_USE_SKILL: &str = include_str!("prompts/computer-use.md");
 const BROWSER_USE_SKILL: &str = include_str!("prompts/browser-use.md");
 const WEB_LINKS_SKILL: &str = include_str!("prompts/web-links.md");
 const YOUTUBE_SKILL: &str = include_str!("prompts/youtube.md");
+const STORAGE_SKILL: &str = include_str!("prompts/storage.md");
+const CONTACTS_SKILL: &str = include_str!("prompts/contacts.md");
+const GITHUB_SKILL: &str = include_str!("prompts/github.md");
+const FIGMA_SKILL: &str = include_str!("prompts/figma.md");
+const MAIL_SKILL: &str = include_str!("prompts/mail.md");
 
 fn default_prompt_tools(surface: Option<&str>, workload: Option<PromptWorkload>) -> Vec<ToolType> {
     default_prompt_tools_for(
@@ -135,6 +160,16 @@ fn should_expose_in_prompt(
                     | ToolType::YoutubeSearch
                     | ToolType::YoutubeInspect
                     | ToolType::YoutubeFrames
+                    | ToolType::StorageRead
+                    | ToolType::StorageWrite
+                    | ToolType::ContactsRead
+                    | ToolType::ContactsWrite
+                    | ToolType::GithubRead
+                    | ToolType::GithubWrite
+                    | ToolType::FigmaInspect
+                    | ToolType::FigmaExport
+                    | ToolType::MailRead
+                    | ToolType::MailWrite
                     | ToolType::ImageAnalysis
                     | ToolType::Canvas
                     | ToolType::CanvasEdit
@@ -184,6 +219,16 @@ fn should_expose_in_prompt(
                 | ToolType::YoutubeSearch
                 | ToolType::YoutubeInspect
                 | ToolType::YoutubeFrames
+                | ToolType::StorageRead
+                | ToolType::StorageWrite
+                | ToolType::ContactsRead
+                | ToolType::ContactsWrite
+                | ToolType::GithubRead
+                | ToolType::GithubWrite
+                | ToolType::FigmaInspect
+                | ToolType::FigmaExport
+                | ToolType::MailRead
+                | ToolType::MailWrite
                 | ToolType::ImageAnalysis
                 | ToolType::Canvas
                 | ToolType::CanvasEdit
@@ -239,6 +284,16 @@ fn should_expose_in_prompt(
             | ToolType::YoutubeSearch
             | ToolType::YoutubeInspect
             | ToolType::YoutubeFrames
+            | ToolType::StorageRead
+            | ToolType::StorageWrite
+            | ToolType::ContactsRead
+            | ToolType::ContactsWrite
+            | ToolType::GithubRead
+            | ToolType::GithubWrite
+            | ToolType::FigmaInspect
+            | ToolType::FigmaExport
+            | ToolType::MailRead
+            | ToolType::MailWrite
             | ToolType::ImageAnalysis
             | ToolType::AskUser
             | ToolType::HostCapabilities
@@ -730,6 +785,21 @@ fn specialized_tool_guides(tool_list: &[ToolType]) -> String {
     }
     if tool_list.iter().any(is_youtube_tool) {
         guides.push(YOUTUBE_SKILL.trim());
+    }
+    if tool_list.iter().any(is_storage_tool) {
+        guides.push(STORAGE_SKILL.trim());
+    }
+    if tool_list.iter().any(is_contacts_tool) {
+        guides.push(CONTACTS_SKILL.trim());
+    }
+    if tool_list.iter().any(is_github_tool) {
+        guides.push(GITHUB_SKILL.trim());
+    }
+    if tool_list.iter().any(is_figma_tool) {
+        guides.push(FIGMA_SKILL.trim());
+    }
+    if tool_list.iter().any(is_mail_tool) {
+        guides.push(MAIL_SKILL.trim());
     }
     // The tiers as they are when the session starts. A change later arrives
     // as a note (Agent::note_generation_tier_changes), not as a new prompt.

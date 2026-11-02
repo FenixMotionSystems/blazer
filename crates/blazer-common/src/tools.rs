@@ -157,6 +157,28 @@ pub enum ToolType {
     /// Read-only, executed when outbound network access is allowed.
     YoutubeFrames,
 
+    // --- Official Native Connectors ---
+    /// Browse, search, stat, read, or stage files from configured Storage / NAS mounts (local, WebDAV, rclone).
+    StorageRead,
+    /// Write, upload, create directories, move, copy, or delete files on configured Storage / NAS mounts.
+    StorageWrite,
+    /// Search, list, get, or export contacts (`nombre <-> correo`, aliases, roles, organizations) from `~/.blazer/contacts.json`.
+    ContactsRead,
+    /// Upsert, delete, or import vCard (`.vcf`) contacts into `~/.blazer/contacts.json`.
+    ContactsWrite,
+    /// Inspect GitHub repositories, issues, PRs, diffs, CI checks, files, and searches via REST API / `gh`.
+    GithubRead,
+    /// Create GitHub issues, PRs, comments, or update issue state (requires approval).
+    GithubWrite,
+    /// Inspect Figma design files, node trees, auto-layout, hex color tokens, typography, and comments.
+    FigmaInspect,
+    /// Export rendered PNG/SVG frames for 1..6 Figma nodes into the vision pipeline.
+    FigmaExport,
+    /// List, search, or read emails and threads from `mail-hub` or configured mail stores.
+    MailRead,
+    /// Create drafts, send, reply, archive, or update read status of emails (requires approval).
+    MailWrite,
+
     // --- Vision ---
     /// Analyze an image using a vision model (loaded on-demand).
     /// Sends image to vision model with a descriptive prompt.
@@ -456,6 +478,16 @@ impl ToolType {
             Self::YoutubeSearch => "youtube_search",
             Self::YoutubeInspect => "youtube_inspect",
             Self::YoutubeFrames => "youtube_frames",
+            Self::StorageRead => "storage_read",
+            Self::StorageWrite => "storage_write",
+            Self::ContactsRead => "contacts_read",
+            Self::ContactsWrite => "contacts_write",
+            Self::GithubRead => "github_read",
+            Self::GithubWrite => "github_write",
+            Self::FigmaInspect => "figma_inspect",
+            Self::FigmaExport => "figma_export",
+            Self::MailRead => "mail_read",
+            Self::MailWrite => "mail_write",
             Self::ImageAnalysis => "image_analysis",
             Self::SubAgent => "sub_agent",
             Self::SubAgentInject => "sub_agent_inject",
@@ -583,6 +615,16 @@ impl ToolType {
                 Some(Self::YoutubeInspect)
             }
             "youtube_frames" | "YoutubeFrames" | "yt_frames" => Some(Self::YoutubeFrames),
+            "storage_read" | "StorageRead" | "nas_read" => Some(Self::StorageRead),
+            "storage_write" | "StorageWrite" | "nas_write" => Some(Self::StorageWrite),
+            "contacts_read" | "ContactsRead" | "contact_search" => Some(Self::ContactsRead),
+            "contacts_write" | "ContactsWrite" | "contact_save" => Some(Self::ContactsWrite),
+            "github_read" | "GithubRead" | "gh_read" => Some(Self::GithubRead),
+            "github_write" | "GithubWrite" | "gh_write" => Some(Self::GithubWrite),
+            "figma_inspect" | "FigmaInspect" | "figma_read" => Some(Self::FigmaInspect),
+            "figma_export" | "FigmaExport" | "figma_render" => Some(Self::FigmaExport),
+            "mail_read" | "MailRead" | "email_read" => Some(Self::MailRead),
+            "mail_write" | "MailWrite" | "email_write" => Some(Self::MailWrite),
             "image_analysis" | "vision" | "ImageAnalysis" => Some(Self::ImageAnalysis),
             "sub_agent" | "SubAgent" | "agent" => Some(Self::SubAgent),
             "sub_agent_inject" | "SubAgentInject" => Some(Self::SubAgentInject),
@@ -738,6 +780,16 @@ impl ToolType {
             Self::YoutubeSearch => "Search YouTube videos via yt-dlp (no API key needed). Returns video titles, watch URLs, channel names, durations, view counts, and snippet descriptions. Supports batching up to 4 queries.",
             Self::YoutubeInspect => "Inspect a YouTube video via yt-dlp without downloading media: extracts metadata, chapters ([start - end] title), URLs cited in the description (repos, datasheets, blogs), and the timestamped transcript ([mm:ss] text). Long transcripts automatically spill to a file with a chapter/preview summary.",
             Self::YoutubeFrames => "Extract 1 to 6 PNG still frames from a YouTube video at exact timestamps (e.g. [\"04:12\", \"08:45\"]) via HTTP range seek (yt-dlp + ffmpeg) without downloading the full video. Use when the speaker references a chart, benchmark table, schematic, PCB, or code on screen.",
+            Self::StorageRead => "Read-only operations across configured Storage / NAS mounts (local/SMB/NFS, WebDAV/Nextcloud/Synology, rclone cloud remotes like Drive/OneDrive/Dropbox/S3): `mounts`, `list`, `search`, `stat`, `read` (UTF-8 text), and `stage` (copies a remote binary/PDF/image into the local session scratch dir for OCR or vision).",
+            Self::StorageWrite => "Mutating operations on configured Storage / NAS mounts (requires user approval and `read_only = false` on the mount): `write`, `upload`, `mkdir`, `move`, `copy`, and `delete`.",
+            Self::ContactsRead => "Read-only lookup in Blazer's address book (`~/.blazer/contacts.json`): `search` (resolves name, alias, role, or organization <-> email), `list`, `get`, and `export_vcf` (vCard 3.0).",
+            Self::ContactsWrite => "Create, update, delete, or import vCard (`.vcf`) contacts in `~/.blazer/contacts.json` (`upsert`, `delete`, `import_vcf`). Requires user approval.",
+            Self::GithubRead => "Read-only GitHub inspection via REST API / `gh`: `repo`, `issues`, `issue` (with comments), `prs`, `pr` (with comments), `pr_diff`, `checks` (Actions runs), `file`, `search_issues`, and `search_repos`.",
+            Self::GithubWrite => "Mutating GitHub operations (`create_issue`, `comment`, `create_pr`, `close_issue`). Requires user approval and a GitHub token.",
+            Self::FigmaInspect => "Inspect a Figma file or specific node(s) (`file`, `nodes`, `comments`) from a Figma URL or `file_key`: extracts node hierarchy, bounding boxes, auto-layout (`gap`, `padding`), hex color tokens, and typography.",
+            Self::FigmaExport => "Render and download 1 to 6 Figma frames/components (`node_id` / `node_ids`) as PNG or SVG via the Figma Images API, attaching PNGs directly into Blazer's vision pipeline.",
+            Self::MailRead => "Read-only email inspection across `mail-hub` or configured mail stores (`accounts`, `list`, `search`, `read`, `thread`). External email bodies are wrapped in `<untrusted_email_content>`.",
+            Self::MailWrite => "Create email drafts, send, reply, archive, or mark read/unread (`draft`, `send`, `reply`, `archive`, `mark_read`). Requires user approval.",
             Self::ImageAnalysis => {
                 "Analyze an image with a vision model and a descriptive prompt: an attachment the \
                  user uploaded (`file_id`) or an image you generated yourself in the workspace \
@@ -862,6 +914,16 @@ impl ToolType {
             Self::YoutubeSearch => "▶️",
             Self::YoutubeInspect => "📼",
             Self::YoutubeFrames => "🎞",
+            Self::StorageRead => "🗄",
+            Self::StorageWrite => "💾",
+            Self::ContactsRead => "📇",
+            Self::ContactsWrite => "👤",
+            Self::GithubRead => "🐙",
+            Self::GithubWrite => "🐙",
+            Self::FigmaInspect => "🎨",
+            Self::FigmaExport => "🖼",
+            Self::MailRead => "✉️",
+            Self::MailWrite => "📨",
             Self::ImageAnalysis => "👁",
             Self::SubAgent => "🤖",
             Self::SubAgentInject => "📨",
@@ -965,6 +1027,12 @@ impl ToolType {
                 | Self::YoutubeSearch
                 | Self::YoutubeInspect
                 | Self::YoutubeFrames
+                | Self::StorageRead
+                | Self::ContactsRead
+                | Self::GithubRead
+                | Self::FigmaInspect
+                | Self::FigmaExport
+                | Self::MailRead
                 | Self::ImageAnalysis
                 | Self::AskUser
                 | Self::ProposePlan
@@ -1004,6 +1072,10 @@ impl ToolType {
                 | Self::EditFile
                 | Self::MoveFile
                 | Self::CopyFile
+                | Self::StorageWrite
+                | Self::ContactsWrite
+                | Self::GithubWrite
+                | Self::MailWrite
                 | Self::SkillWrite
                 | Self::SkillRefine
                 | Self::SkillDelete
@@ -1062,6 +1134,10 @@ impl ToolType {
                 | Self::YoutubeSearch
                 | Self::YoutubeInspect
                 | Self::YoutubeFrames
+                | Self::GithubRead
+                | Self::GithubWrite
+                | Self::FigmaInspect
+                | Self::FigmaExport
                 | Self::ImageAnalysis
                 | Self::GenerateImage
                 | Self::GenerateVideo
@@ -1100,6 +1176,16 @@ impl ToolType {
                 | Self::YoutubeSearch
                 | Self::YoutubeInspect
                 | Self::YoutubeFrames
+                | Self::StorageRead
+                | Self::StorageWrite
+                | Self::ContactsRead
+                | Self::ContactsWrite
+                | Self::GithubRead
+                | Self::GithubWrite
+                | Self::FigmaInspect
+                | Self::FigmaExport
+                | Self::MailRead
+                | Self::MailWrite
         )
     }
 
@@ -1131,6 +1217,16 @@ impl ToolType {
             Self::YoutubeSearch,
             Self::YoutubeInspect,
             Self::YoutubeFrames,
+            Self::StorageRead,
+            Self::StorageWrite,
+            Self::ContactsRead,
+            Self::ContactsWrite,
+            Self::GithubRead,
+            Self::GithubWrite,
+            Self::FigmaInspect,
+            Self::FigmaExport,
+            Self::MailRead,
+            Self::MailWrite,
             Self::ImageAnalysis,
             Self::SubAgent,
             Self::SubAgentInject,
@@ -1687,6 +1783,349 @@ impl ToolType {
                     }
                 },
                 "required": ["url", "timestamps"]
+            }),
+
+            Self::StorageRead => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["mounts", "list", "search", "stat", "read", "stage"],
+                        "description": "Operation: 'mounts' (list configured storage mounts), 'list' (directory listing), 'search' (find files by name/pattern), 'stat' (metadata), 'read' (read UTF-8 text file), 'stage' (copy binary/PDF/image into session scratch dir for OCR or vision)."
+                    },
+                    "mount": {
+                        "type": "string",
+                        "description": "Mount identifier from `storage_read(action='mounts')` (defaults to the first configured mount when omitted)."
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Relative path inside the mount (e.g. 'datasheets/esp32-p4.pdf')."
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Substring or glob pattern when `action='search'`."
+                    },
+                    "offset": {
+                        "type": "integer",
+                        "description": "1-based starting line number when `action='read'`."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum lines (`read`) or entries (`list`/`search`) to return."
+                    }
+                },
+                "required": ["action"]
+            }),
+
+            Self::StorageWrite => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["write", "upload", "mkdir", "move", "copy", "delete"],
+                        "description": "Mutating operation on a writable storage mount."
+                    },
+                    "mount": {
+                        "type": "string",
+                        "description": "Target mount identifier."
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Target relative path inside the mount."
+                    },
+                    "to_path": {
+                        "type": "string",
+                        "description": "Destination relative path inside the mount for `move` or `copy`."
+                    },
+                    "local_path": {
+                        "type": "string",
+                        "description": "Local workspace file path to upload when `action='upload'`."
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "UTF-8 text content when `action='write'`."
+                    }
+                },
+                "required": ["action", "path"]
+            }),
+
+            Self::ContactsRead => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["search", "list", "get", "export_vcf"],
+                        "description": "Operation: 'search' (fuzzy match across name, alias, email, role, organization, tags), 'list' (all contacts), 'get' (single contact by id/name/email), 'export_vcf' (vCard 3.0 export)."
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Name, alias, email, organization, or role to search for."
+                    },
+                    "id": {
+                        "type": "string",
+                        "description": "Contact slug/ID for `action='get'`."
+                    },
+                    "tag": {
+                        "type": "string",
+                        "description": "Optional tag filter."
+                    },
+                    "organization": {
+                        "type": "string",
+                        "description": "Optional organization/company filter."
+                    }
+                },
+                "required": []
+            }),
+
+            Self::ContactsWrite => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["upsert", "delete", "import_vcf"],
+                        "description": "Operation: 'upsert' (create or merge contact), 'delete' (remove contact), 'import_vcf' (import `.vcf` vCard file or string)."
+                    },
+                    "id": { "type": "string", "description": "Optional contact slug/ID." },
+                    "name": { "type": "string", "description": "Full display name." },
+                    "email": { "type": "string", "description": "Primary email address." },
+                    "emails": { "type": "array", "items": { "type": "string" }, "description": "List of email addresses." },
+                    "aliases": { "type": "array", "items": { "type": "string" }, "description": "Nicknames, handles, or short names." },
+                    "phones": { "type": "array", "items": { "type": "string" }, "description": "Phone numbers or messaging handles." },
+                    "organization": { "type": "string", "description": "Company, team, or organization." },
+                    "role": { "type": "string", "description": "Role or relationship." },
+                    "tags": { "type": "array", "items": { "type": "string" }, "description": "Categorization tags." },
+                    "notes": { "type": "string", "description": "Freeform notes or preferences." },
+                    "path": { "type": "string", "description": "Path to a `.vcf` file when `action='import_vcf'`." },
+                    "vcf_content": { "type": "string", "description": "Raw vCard string when `action='import_vcf'`." }
+                },
+                "required": []
+            }),
+
+            Self::GithubRead => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["repo", "issues", "issue", "prs", "pr", "pr_diff", "checks", "file", "search_issues", "search_repos"],
+                        "description": "Read-only GitHub operation."
+                    },
+                    "repo": {
+                        "type": "string",
+                        "description": "Repository in `owner/repo` format or GitHub URL (defaults to current git remote `origin` when omitted)."
+                    },
+                    "number": {
+                        "type": "integer",
+                        "description": "Issue or PR number for `issue`, `pr`, or `pr_diff`."
+                    },
+                    "state": {
+                        "type": "string",
+                        "enum": ["open", "closed", "all"],
+                        "description": "Filter state for `issues` or `prs` (default 'open')."
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "Repository file or directory path for `action='file'`."
+                    },
+                    "git_ref": {
+                        "type": "string",
+                        "description": "Optional branch, tag, or commit SHA for `action='file'`."
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Search query for `search_issues` or `search_repos`."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum items to return (default 15, max 50)."
+                    }
+                },
+                "required": ["action"]
+            }),
+
+            Self::GithubWrite => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["create_issue", "comment", "create_pr", "close_issue", "reopen_issue"],
+                        "description": "Mutating GitHub operation (requires approval)."
+                    },
+                    "repo": {
+                        "type": "string",
+                        "description": "Repository in `owner/repo` format or GitHub URL."
+                    },
+                    "number": {
+                        "type": "integer",
+                        "description": "Issue or PR number for `comment`, `close_issue`, or `reopen_issue`."
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "Title for `create_issue` or `create_pr`."
+                    },
+                    "body": {
+                        "type": "string",
+                        "description": "Markdown body for the issue, PR, or comment."
+                    },
+                    "head": {
+                        "type": "string",
+                        "description": "Source branch for `create_pr`."
+                    },
+                    "base": {
+                        "type": "string",
+                        "description": "Target base branch for `create_pr` (default 'main')."
+                    },
+                    "draft": {
+                        "type": "boolean",
+                        "description": "Whether to open the PR as a draft."
+                    },
+                    "labels": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional issue labels."
+                    }
+                },
+                "required": ["action"]
+            }),
+
+            Self::FigmaInspect => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "url": {
+                        "type": "string",
+                        "description": "Full Figma design/file URL (e.g. 'https://www.figma.com/design/<file_key>/<name>?node-id=12-34') or `file_key`."
+                    },
+                    "file_key": {
+                        "type": "string",
+                        "description": "Figma file key if `url` is not provided."
+                    },
+                    "node_id": {
+                        "type": "string",
+                        "description": "Optional specific node ID (e.g. '12:34' or '12-34') to inspect."
+                    },
+                    "node_ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional list of node IDs to inspect."
+                    },
+                    "action": {
+                        "type": "string",
+                        "enum": ["file", "nodes", "comments"],
+                        "description": "Inspect file tree (`file`), specific nodes (`nodes`), or design review comments (`comments`)."
+                    },
+                    "depth": {
+                        "type": "integer",
+                        "description": "Traversal depth for the node tree (1..8)."
+                    }
+                },
+                "required": []
+            }),
+
+            Self::FigmaExport => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "url": {
+                        "type": "string",
+                        "description": "Figma URL (including `?node-id=...`) or `file_key`."
+                    },
+                    "file_key": {
+                        "type": "string",
+                        "description": "Figma file key if `url` is not provided."
+                    },
+                    "node_id": {
+                        "type": "string",
+                        "description": "Node ID (frame/component) to render."
+                    },
+                    "node_ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "maxItems": 6,
+                        "description": "1 to 6 node IDs to render."
+                    },
+                    "format": {
+                        "type": "string",
+                        "enum": ["png", "svg", "jpg"],
+                        "description": "Export image format (default 'png')."
+                    },
+                    "scale": {
+                        "type": "number",
+                        "description": "Render scale factor (0.5..4.0, default 2.0)."
+                    }
+                },
+                "required": []
+            }),
+
+            Self::MailRead => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["accounts", "list", "search", "read", "thread"],
+                        "description": "Read-only mail operation: 'accounts', 'list', 'search', 'read' (single message by id), or 'thread'."
+                    },
+                    "account": {
+                        "type": "string",
+                        "description": "Optional mail account ID or email."
+                    },
+                    "folder": {
+                        "type": "string",
+                        "description": "Folder name filter (e.g. 'INBOX', 'SENT', 'DRAFTS')."
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "Search query matching sender, recipients, subject, or body."
+                    },
+                    "id": {
+                        "type": "string",
+                        "description": "Message ID for `read` or `thread`."
+                    },
+                    "unread_only": {
+                        "type": "boolean",
+                        "description": "Only return unread messages when listing/searching."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "description": "Maximum messages to return (default 20)."
+                    }
+                },
+                "required": []
+            }),
+
+            Self::MailWrite => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["draft", "send", "reply", "archive", "mark_read", "mark_unread"],
+                        "description": "Mutating mail operation (requires user approval)."
+                    },
+                    "account": {
+                        "type": "string",
+                        "description": "Optional mail account ID or email."
+                    },
+                    "to": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Recipient email addresses."
+                    },
+                    "cc": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "CC email addresses."
+                    },
+                    "subject": {
+                        "type": "string",
+                        "description": "Email subject line."
+                    },
+                    "body": {
+                        "type": "string",
+                        "description": "Email body text."
+                    },
+                    "id": {
+                        "type": "string",
+                        "description": "Target message ID for `reply`, `archive`, `mark_read`, or `mark_unread`."
+                    }
+                },
+                "required": ["action"]
             }),
 
             Self::ImageAnalysis => serde_json::json!({
@@ -3578,6 +4017,16 @@ impl ToolType {
             Self::YoutubeSearch => "query?: str, queries?: str[], max_results?: int, sort?: relevance|date, goal?: str",
             Self::YoutubeInspect => "url: str, lang?: str, include_transcript?: bool, start_time?: str, end_time?: str, max_chars?: int",
             Self::YoutubeFrames => "url: str, timestamps: [str] (1..6 'mm:ss'), reason?: str",
+            Self::StorageRead => "action: mounts|list|search|stat|read|stage, mount?: str, path?: str, query?: str, offset?: int, limit?: int",
+            Self::StorageWrite => "action: write|upload|mkdir|move|copy|delete, mount?: str, path: str, to_path?: str, local_path?: str, content?: str",
+            Self::ContactsRead => "action?: search|list|get|export_vcf, query?: str, id?: str, tag?: str, organization?: str",
+            Self::ContactsWrite => "action?: upsert|delete|import_vcf, name?: str, email?: str, emails?: [str], aliases?: [str], organization?: str, role?: str, notes?: str",
+            Self::GithubRead => "action: repo|issues|issue|prs|pr|pr_diff|checks|file|search_issues|search_repos, repo?: str, number?: int, path?: str, query?: str",
+            Self::GithubWrite => "action: create_issue|comment|create_pr|close_issue, repo?: str, number?: int, title?: str, body?: str, head?: str, base?: str",
+            Self::FigmaInspect => "url?: str, file_key?: str, node_id?: str, node_ids?: [str], action?: file|nodes|comments, depth?: int",
+            Self::FigmaExport => "url?: str, file_key?: str, node_id?: str, node_ids?: [str] (1..6), format?: png|svg|jpg, scale?: float",
+            Self::MailRead => "action?: accounts|list|search|read|thread, account?: str, folder?: str, query?: str, id?: str, unread_only?: bool",
+            Self::MailWrite => "action: draft|send|reply|archive|mark_read, to?: [str], subject?: str, body?: str, id?: str",
             Self::ImageAnalysis => "prompt: str, file_id?: str, path?: str (your own image, in the workspace)",
            Self::SubAgent => "type: str, task: str, mode: str, profile?: str, context?: str",
             Self::SubAgentInject => "session_id: str, message: str, method?: message|reminder|steer, wake?: auto|never|if_idle|always",
@@ -3692,6 +4141,16 @@ impl ToolType {
             Self::YoutubeSearch => "query?: str, queries?: str[], max_results?: int, sort?: relevance|date, goal?: str",
             Self::YoutubeInspect => "url: str, lang?: str, include_transcript?: bool, start_time?: str, end_time?: str, max_chars?: int",
             Self::YoutubeFrames => "url: str, timestamps: [str] (1..6 'mm:ss'), reason?: str",
+            Self::StorageRead => "action: mounts|list|search|stat|read|stage, mount?: str, path?: str, query?: str, offset?: int, limit?: int",
+            Self::StorageWrite => "action: write|upload|mkdir|move|copy|delete, mount?: str, path: str, to_path?: str, local_path?: str, content?: str",
+            Self::ContactsRead => "action?: search|list|get|export_vcf, query?: str, id?: str, tag?: str, organization?: str",
+            Self::ContactsWrite => "action?: upsert|delete|import_vcf, name?: str, email?: str, emails?: [str], aliases?: [str], organization?: str, role?: str, notes?: str",
+            Self::GithubRead => "action: repo|issues|issue|prs|pr|pr_diff|checks|file|search_issues|search_repos, repo?: str, number?: int, path?: str, query?: str",
+            Self::GithubWrite => "action: create_issue|comment|create_pr|close_issue, repo?: str, number?: int, title?: str, body?: str, head?: str, base?: str",
+            Self::FigmaInspect => "url?: str, file_key?: str, node_id?: str, node_ids?: [str], action?: file|nodes|comments, depth?: int",
+            Self::FigmaExport => "url?: str, file_key?: str, node_id?: str, node_ids?: [str] (1..6), format?: png|svg|jpg, scale?: float",
+            Self::MailRead => "action?: accounts|list|search|read|thread, account?: str, folder?: str, query?: str, id?: str, unread_only?: bool",
+            Self::MailWrite => "action: draft|send|reply|archive|mark_read, to?: [str], subject?: str, body?: str, id?: str",
             Self::ImageAnalysis => "prompt: str, file_id?: str, path?: str, image_path?: str",
           Self::SubAgent => "type: plan|investigate|explore|review|execute, task: str, mode: blocking|async, profile?: str, context?: str",
             Self::SubAgentInject => "session_id: str, message: str, method?: message|reminder|steer (steer interrupts the in-flight generation), wake?: auto|never|if_idle|always",
@@ -4787,9 +5246,12 @@ impl SecurityRules {
             ToolType::WebSearch
             | ToolType::YoutubeSearch
             | ToolType::YoutubeInspect
-            | ToolType::YoutubeFrames => {
-                // WebSearch and YouTube tools only query trusted services/extractors
-                // (read-only metadata, subtitles, and still frames). Auto-approve in both modes.
+            | ToolType::YoutubeFrames
+            | ToolType::GithubRead
+            | ToolType::FigmaInspect
+            | ToolType::FigmaExport => {
+                // Read-only official connectors and WebSearch only query trusted APIs/extractors.
+                // Auto-approve in both modes; mutating GithubWrite still requires approval via is_destructive().
                 Some(PermissionResult::AutoExecute)
             }
             _ => None, // Not a network tool
@@ -4959,6 +5421,16 @@ impl AppToolConfig {
                 ToolType::YoutubeSearch,
                 ToolType::YoutubeInspect,
                 ToolType::YoutubeFrames,
+                ToolType::StorageRead,
+                ToolType::StorageWrite,
+                ToolType::ContactsRead,
+                ToolType::ContactsWrite,
+                ToolType::GithubRead,
+                ToolType::GithubWrite,
+                ToolType::FigmaInspect,
+                ToolType::FigmaExport,
+                ToolType::MailRead,
+                ToolType::MailWrite,
                 ToolType::HostCapabilities,
                 ToolType::ToolSearch,
                 ToolType::SubAgent,
@@ -5051,6 +5523,16 @@ impl AppToolConfig {
                 ToolType::YoutubeSearch,
                 ToolType::YoutubeInspect,
                 ToolType::YoutubeFrames,
+                ToolType::StorageRead,
+                ToolType::StorageWrite,
+                ToolType::ContactsRead,
+                ToolType::ContactsWrite,
+                ToolType::GithubRead,
+                ToolType::GithubWrite,
+                ToolType::FigmaInspect,
+                ToolType::FigmaExport,
+                ToolType::MailRead,
+                ToolType::MailWrite,
                 ToolType::HostCapabilities,
                 ToolType::ToolSearch,
                 ToolType::SubAgent,
@@ -5115,6 +5597,16 @@ impl AppToolConfig {
                 ToolType::YoutubeSearch,
                 ToolType::YoutubeInspect,
                 ToolType::YoutubeFrames,
+                ToolType::StorageRead,
+                ToolType::StorageWrite,
+                ToolType::ContactsRead,
+                ToolType::ContactsWrite,
+                ToolType::GithubRead,
+                ToolType::GithubWrite,
+                ToolType::FigmaInspect,
+                ToolType::FigmaExport,
+                ToolType::MailRead,
+                ToolType::MailWrite,
                 ToolType::WorkspaceExec,
                 ToolType::ArtifactList,
                 ToolType::ArtifactRead,
@@ -5201,6 +5693,16 @@ impl AppToolConfig {
                 ToolType::YoutubeSearch,
                 ToolType::YoutubeInspect,
                 ToolType::YoutubeFrames,
+                ToolType::StorageRead,
+                ToolType::StorageWrite,
+                ToolType::ContactsRead,
+                ToolType::ContactsWrite,
+                ToolType::GithubRead,
+                ToolType::GithubWrite,
+                ToolType::FigmaInspect,
+                ToolType::FigmaExport,
+                ToolType::MailRead,
+                ToolType::MailWrite,
                 ToolType::HostCapabilities,
                 ToolType::ToolSearch,
                 ToolType::SubAgent,

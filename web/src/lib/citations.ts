@@ -41,7 +41,7 @@ export interface Citation {
 export const MAX_CITATIONS = 24;
 
 /** Tools whose output is a source. MCP servers may namespace them. */
-const WEB_TOOLS = new Set(['web_search', 'web_fetch']);
+const WEB_TOOLS = new Set(['web_search', 'web_fetch', 'youtube_search', 'youtube_inspect']);
 
 function isWebTool(name: string): boolean {
   const bare = name.split(/__|\./).pop() ?? name;
@@ -113,6 +113,58 @@ function parseFetch(output: string): Citation[] {
   return url ? [citation(url, title)] : [];
 }
 
+const YT_SEARCH_TITLE_LINE =
+  /^\s*\d+\.\s+\*\*\[(.+?)\]\((https:\/\/www\.youtube\.com\/watch\?v=[A-Za-z0-9_-]{11})\)\*\*/;
+const YT_SEARCH_META_LINE = /^\s*-\s*Channel:.*?·\s*(\d{4}-\d{2}-\d{2})\s*$/;
+const YT_INSPECT_H1 = /^#\s+(.+?)\s*$/;
+const YT_INSPECT_URL = /^-\s+\*\*URL\*\*:\s*(https:\/\/www\.youtube\.com\/watch\?v=[A-Za-z0-9_-]{11})\s*$/;
+const YT_INSPECT_PUBLISHED = /^-\s+\*\*Published\*\*:\s*(\d{4}-\d{2}-\d{2})\b/;
+
+function parseYoutubeSearch(output: string): Citation[] {
+  const lines = output.split('\n');
+  const found: Citation[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const match = lines[i].match(YT_SEARCH_TITLE_LINE);
+    if (!match) continue;
+    const url = safeUrl(match[2]);
+    if (!url) continue;
+    const published = lines[i + 1]?.match(YT_SEARCH_META_LINE)?.[1];
+    found.push(citation(url, match[1], published));
+  }
+  return found;
+}
+
+function parseYoutubeInspect(output: string): Citation[] {
+  const lines = output.split('\n');
+  let title: string | undefined;
+  let url: URL | null = null;
+  let published: string | undefined;
+
+  for (const line of lines) {
+    // Stop at the first section heading (## Chapters / ## Links / ## Description / ## Transcript)
+    if (line.startsWith('## ')) break;
+    if (!title) {
+      const h1 = line.match(YT_INSPECT_H1);
+      if (h1) {
+        title = h1[1];
+        continue;
+      }
+    }
+    if (!url) {
+      const u = line.match(YT_INSPECT_URL);
+      if (u) {
+        url = safeUrl(u[1]);
+        continue;
+      }
+    }
+    if (!published) {
+      const p = line.match(YT_INSPECT_PUBLISHED);
+      if (p) published = p[1];
+    }
+  }
+  return url ? [citation(url, title, published)] : [];
+}
+
 function citation(url: URL, title: string | undefined, published?: string): Citation {
   const domain = url.hostname.replace(/^www\./, '');
   const clean = title?.trim();
@@ -139,7 +191,14 @@ export function extractCitations(toolCalls: ToolCall[] | undefined): Citation[] 
   for (const call of toolCalls) {
     if (call.status !== 'done' || !call.output || !isWebTool(call.name)) continue;
     const bare = (call.name.split(/__|\./).pop() ?? '').toLowerCase();
-    const parsed = bare === 'web_search' ? parseSearch(call.output) : parseFetch(call.output);
+    const parsed =
+      bare === 'web_search'
+        ? parseSearch(call.output)
+        : bare === 'youtube_search'
+          ? parseYoutubeSearch(call.output)
+          : bare === 'youtube_inspect'
+            ? parseYoutubeInspect(call.output)
+            : parseFetch(call.output);
 
     for (const cite of parsed) {
       const seen = byUrl.get(cite.url);

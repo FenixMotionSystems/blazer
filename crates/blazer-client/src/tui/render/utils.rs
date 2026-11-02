@@ -214,6 +214,19 @@ pub(crate) fn clean_terminal_text(text: &str) -> String {
             "copy_file",
             "web_fetch",
             "web_search",
+            "youtube_search",
+            "youtube_inspect",
+            "youtube_frames",
+            "storage_read",
+            "storage_write",
+            "contacts_read",
+            "contacts_write",
+            "github_read",
+            "github_write",
+            "figma_inspect",
+            "figma_export",
+            "mail_read",
+            "mail_write",
         ];
         // Check if it starts with a non-ASCII char (likely emoji) followed by a tool name
         let first_char = t.chars().next();

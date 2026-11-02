@@ -589,6 +589,16 @@ pub(crate) async fn available_server_tools(state: &AppState) -> Vec<ToolType> {
         ToolType::YoutubeSearch,
         ToolType::YoutubeInspect,
         ToolType::YoutubeFrames,
+        ToolType::StorageRead,
+        ToolType::StorageWrite,
+        ToolType::ContactsRead,
+        ToolType::ContactsWrite,
+        ToolType::GithubRead,
+        ToolType::GithubWrite,
+        ToolType::FigmaInspect,
+        ToolType::FigmaExport,
+        ToolType::MailRead,
+        ToolType::MailWrite,
         ToolType::ImageAnalysis,
         ToolType::HostCapabilities,
         ToolType::ToolSearch,
@@ -608,8 +618,11 @@ pub(crate) async fn available_server_tools(state: &AppState) -> Vec<ToolType> {
         ToolType::WebFetch
         | ToolType::WebSearch
         | ToolType::YoutubeSearch
-        | ToolType::YoutubeInspect => allow_outbound_api,
-        ToolType::YoutubeFrames => {
+        | ToolType::YoutubeInspect
+        | ToolType::GithubRead
+        | ToolType::GithubWrite
+        | ToolType::FigmaInspect => allow_outbound_api,
+        ToolType::YoutubeFrames | ToolType::FigmaExport => {
             allow_outbound_api && (vision_supported || agent_has_native_vision)
         }
         ToolType::McpCall => has_mcp,

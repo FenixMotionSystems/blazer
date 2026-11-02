@@ -634,9 +634,12 @@ fn tool_status_label(tool_name: &str, app: &App) -> String {
         "skill_write" => "tool-skill-write",
         "skill_refine" => "tool-skill-refine",
         "skill_read" | "skill_index" => "tool-skill-read",
-        // Web
-        "web_search" => "tool-web-search",
-        "web_fetch" | "fetch" => "tool-web-fetch",
+        // Web & Native Connectors
+        "web_search" | "youtube_search" | "contacts_read" => "tool-web-search",
+        "web_fetch" | "fetch" | "youtube_inspect" | "storage_read" | "github_read"
+        | "figma_inspect" | "mail_read" => "tool-web-fetch",
+        "youtube_frames" | "figma_export" => "tool-vision",
+        "storage_write" | "contacts_write" | "github_write" | "mail_write" => "tool-write-file",
         // Browser
         "browser_open" | "browser_navigate" => "tool-browser-nav",
         "browser_screenshot" | "screenshot" => "tool-browser-screenshot",

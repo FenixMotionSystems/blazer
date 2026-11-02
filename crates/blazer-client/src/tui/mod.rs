@@ -161,7 +161,10 @@ fn tool_verb(tool_name: &str) -> &'static str {
         "read_file" => "reading",
         "bash" => "running",
         "grep" | "glob" | "list_dir" => "searching",
-        "web_fetch" | "web_search" => "fetching",
+        "web_fetch" | "web_search" | "youtube_search" | "youtube_inspect" | "youtube_frames"
+        | "storage_read" | "contacts_read" | "github_read" | "figma_inspect" | "figma_export"
+        | "mail_read" => "fetching",
+        "storage_write" | "contacts_write" | "github_write" | "mail_write" => "writing",
         "git" => "git",
         "sub_agent" | "swarm_spawn" | "swarm_add" => "spawning",
         "swarm_message" => "messaging",

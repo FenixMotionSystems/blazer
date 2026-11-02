@@ -36,16 +36,63 @@ pub struct Connector {
 }
 
 /// Every connector Blazer ships with. A new connector is one entry here.
-pub const CONNECTORS: &[Connector] = &[Connector {
-    id: "youtube",
-    name: "YouTube",
-    description: "Search videos, read chapters, description links and timestamped transcripts, and grab frames.",
-    tools: &[
-        ToolType::YoutubeSearch,
-        ToolType::YoutubeInspect,
-        ToolType::YoutubeFrames,
-    ],
-}];
+pub const CONNECTORS: &[Connector] = &[
+    Connector {
+        id: "youtube",
+        name: "YouTube",
+        description: "Search videos, read chapters, description links and timestamped transcripts, and grab frames.",
+        tools: &[
+            ToolType::YoutubeSearch,
+            ToolType::YoutubeInspect,
+            ToolType::YoutubeFrames,
+        ],
+    },
+    Connector {
+        id: "storage",
+        name: "Storage / NAS",
+        description: "Browse, search, read, stage and manage files across local/mounted NAS, WebDAV and rclone cloud remotes (Drive, OneDrive, Dropbox, S3).",
+        tools: &[
+            ToolType::StorageRead,
+            ToolType::StorageWrite,
+        ],
+    },
+    Connector {
+        id: "contacts",
+        name: "Contacts",
+        description: "Resolve names, aliases, roles and organizations to email addresses (nombre <-> correo) and import/export vCard (.vcf) address books.",
+        tools: &[
+            ToolType::ContactsRead,
+            ToolType::ContactsWrite,
+        ],
+    },
+    Connector {
+        id: "github",
+        name: "GitHub",
+        description: "Inspect repositories, issues, pull requests, diffs, Actions checks and remote files, or create issues, PRs and comments.",
+        tools: &[
+            ToolType::GithubRead,
+            ToolType::GithubWrite,
+        ],
+    },
+    Connector {
+        id: "figma",
+        name: "Figma",
+        description: "Inspect Figma design files, frames, auto-layout, hex color tokens and typography, and export PNG/SVG frames into vision.",
+        tools: &[
+            ToolType::FigmaInspect,
+            ToolType::FigmaExport,
+        ],
+    },
+    Connector {
+        id: "mail",
+        name: "Mail",
+        description: "List, search and read emails and threads (mail-hub or local/JMAP store) with untrusted-content protection, and draft or send replies.",
+        tools: &[
+            ToolType::MailRead,
+            ToolType::MailWrite,
+        ],
+    },
+];
 
 /// The connector a tool belongs to, if any.
 pub fn connector_of(tool: &ToolType) -> Option<&'static Connector> {

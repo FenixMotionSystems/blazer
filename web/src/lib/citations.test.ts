@@ -190,4 +190,39 @@ describe('extractCitations — collation across a turn', () => {
     expect(extractCitations(undefined)).toEqual([]);
     expect(extractCitations([])).toEqual([]);
   });
+
+  test('youtube_search and youtube_inspect populate citations with youtube.com domain', () => {
+    const ytSearch = `1. **[Framework 13 AMD Ryzen Review](https://www.youtube.com/watch?v=dQw4w9WgXcQ)** (\`dQw4w9WgXcQ\`)
+   - Channel: LinuxTech · Duration: \`10:15\` · 42.5K views · 2026-10-15
+   - Snippet: Full review of the board.
+`;
+    const ytInspect = `# ESP32-S3 Deep Sleep Measurement
+
+- **URL**: https://www.youtube.com/watch?v=abcdefghijk
+- **Video ID**: \`abcdefghijk\`
+- **Channel**: EmbeddedLab
+- **Published**: 2026-09-20 · **Duration**: \`14:22\`
+
+## Transcript
+[00:00] Today we measure deep sleep current.
+`;
+    const cites = extractCitations([
+      done('youtube_search', ytSearch),
+      done('youtube_inspect', ytInspect),
+    ]);
+    expect(cites).toEqual([
+      {
+        url: 'https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+        title: 'Framework 13 AMD Ryzen Review',
+        domain: 'youtube.com',
+        published: '2026-10-15',
+      },
+      {
+        url: 'https://www.youtube.com/watch?v=abcdefghijk',
+        title: 'ESP32-S3 Deep Sleep Measurement',
+        domain: 'youtube.com',
+        published: '2026-09-20',
+      },
+    ]);
+  });
 });

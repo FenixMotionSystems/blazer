@@ -1364,7 +1364,11 @@ pub(crate) async fn remote_tool_execute_handler(
     // numbering stays fixed at first touch even for batched calls.
     if matches!(
         tool_type,
-        ToolType::WebFetch | ToolType::YoutubeInspect | ToolType::YoutubeFrames
+        ToolType::WebFetch
+            | ToolType::YoutubeInspect
+            | ToolType::YoutubeFrames
+            | ToolType::StorageRead
+            | ToolType::FigmaExport
     ) {
         if tool_type == ToolType::WebFetch {
             if let Some((_session_id, _run_id, run_dir)) = &research_ctx {

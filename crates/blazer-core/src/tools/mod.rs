@@ -103,6 +103,11 @@ pub mod web;
 pub mod workspace;
 pub mod workspace_guide;
 pub mod youtube;
+pub mod storage;
+pub mod contacts;
+pub mod github;
+pub mod figma;
+pub mod mail;
 
 pub use ask_user::*;
 pub use bash::*;
@@ -1321,6 +1326,155 @@ impl ToolExecutor {
                     Err(anyhow::anyhow!(
                         "YoutubeFrames is disabled in this runtime because outbound API/network tools are not allowed"
                     ))
+                }
+            }
+
+            ToolType::StorageRead => {
+                let remote_url = self.server_tool_base_url.lock().unwrap().clone();
+                if remote_url.is_some() {
+                    self.execute_server_side_via_remote(&tool, &args).await
+                } else {
+                    let policy = HostPathPolicy::from_manifest(effective.as_deref());
+                    let scratch_dir = policy
+                        .as_ref()
+                        .and_then(|p| p.scratch_dir.clone())
+                        .or_else(|| self.web_fetch_dir.lock().unwrap().clone());
+                    let workspace_root = policy
+                        .as_ref()
+                        .and_then(|p| p.workspace_root.clone())
+                        .or_else(|| std::env::current_dir().ok());
+                    storage::storage_read(&args, scratch_dir.as_deref(), workspace_root.as_deref())
+                        .await
+                }
+            }
+
+            ToolType::StorageWrite => {
+                let remote_url = self.server_tool_base_url.lock().unwrap().clone();
+                if remote_url.is_some() {
+                    self.execute_server_side_via_remote(&tool, &args).await
+                } else {
+                    let policy = HostPathPolicy::from_manifest(effective.as_deref());
+                    let workspace_root = policy
+                        .as_ref()
+                        .and_then(|p| p.workspace_root.clone())
+                        .or_else(|| std::env::current_dir().ok());
+                    storage::storage_write(&args, workspace_root.as_deref()).await
+                }
+            }
+
+            ToolType::ContactsRead => {
+                let remote_url = self.server_tool_base_url.lock().unwrap().clone();
+                if remote_url.is_some() {
+                    self.execute_server_side_via_remote(&tool, &args).await
+                } else {
+                    contacts::contacts_read(&args).await.map(|r| r.output)
+                }
+            }
+
+            ToolType::ContactsWrite => {
+                let remote_url = self.server_tool_base_url.lock().unwrap().clone();
+                if remote_url.is_some() {
+                    self.execute_server_side_via_remote(&tool, &args).await
+                } else {
+                    contacts::contacts_write(&args).await.map(|r| r.output)
+                }
+            }
+
+            ToolType::GithubRead => {
+                let remote_url = self.server_tool_base_url.lock().unwrap().clone();
+                if remote_url.is_some() {
+                    self.execute_server_side_via_remote(&tool, &args).await
+                } else if self.outbound_api_allowed() {
+                    let policy = HostPathPolicy::from_manifest(effective.as_deref());
+                    let cwd = policy
+                        .as_ref()
+                        .and_then(|p| p.workspace_root.clone())
+                        .or_else(|| std::env::current_dir().ok());
+                    github::github_read(&args, cwd.as_deref())
+                        .await
+                        .map(|r| r.output)
+                } else {
+                    Err(anyhow::anyhow!(
+                        "GithubRead is disabled in this runtime because outbound API/network tools are not allowed"
+                    ))
+                }
+            }
+
+            ToolType::GithubWrite => {
+                let remote_url = self.server_tool_base_url.lock().unwrap().clone();
+                if remote_url.is_some() {
+                    self.execute_server_side_via_remote(&tool, &args).await
+                } else if self.outbound_api_allowed() {
+                    let policy = HostPathPolicy::from_manifest(effective.as_deref());
+                    let cwd = policy
+                        .as_ref()
+                        .and_then(|p| p.workspace_root.clone())
+                        .or_else(|| std::env::current_dir().ok());
+                    github::github_write(&args, cwd.as_deref())
+                        .await
+                        .map(|r| r.output)
+                } else {
+                    Err(anyhow::anyhow!(
+                        "GithubWrite is disabled in this runtime because outbound API/network tools are not allowed"
+                    ))
+                }
+            }
+
+            ToolType::FigmaInspect => {
+                let remote_url = self.server_tool_base_url.lock().unwrap().clone();
+                if remote_url.is_some() {
+                    self.execute_server_side_via_remote(&tool, &args).await
+                } else if self.outbound_api_allowed() {
+                    figma::figma_inspect(&args).await.map(|r| r.output)
+                } else {
+                    Err(anyhow::anyhow!(
+                        "FigmaInspect is disabled in this runtime because outbound API/network tools are not allowed"
+                    ))
+                }
+            }
+
+            ToolType::FigmaExport => {
+                let remote_url = self.server_tool_base_url.lock().unwrap().clone();
+                if remote_url.is_some() {
+                    self.execute_server_side_via_remote(&tool, &args).await
+                } else if self.outbound_api_allowed() {
+                    let policy = HostPathPolicy::from_manifest(effective.as_deref());
+                    let output_dir = policy
+                        .as_ref()
+                        .and_then(|p| p.scratch_dir.clone())
+                        .map(|d| d.join("figma_exports"))
+                        .or_else(|| {
+                            self.web_fetch_dir
+                                .lock()
+                                .unwrap()
+                                .clone()
+                                .map(|d| d.join("figma_exports"))
+                        });
+                    figma::figma_export(&args, output_dir.as_deref())
+                        .await
+                        .map(|r| r.output)
+                } else {
+                    Err(anyhow::anyhow!(
+                        "FigmaExport is disabled in this runtime because outbound API/network tools are not allowed"
+                    ))
+                }
+            }
+
+            ToolType::MailRead => {
+                let remote_url = self.server_tool_base_url.lock().unwrap().clone();
+                if remote_url.is_some() {
+                    self.execute_server_side_via_remote(&tool, &args).await
+                } else {
+                    mail::mail_read(&args).await.map(|r| r.output)
+                }
+            }
+
+            ToolType::MailWrite => {
+                let remote_url = self.server_tool_base_url.lock().unwrap().clone();
+                if remote_url.is_some() {
+                    self.execute_server_side_via_remote(&tool, &args).await
+                } else {
+                    mail::mail_write(&args).await.map(|r| r.output)
                 }
             }
 

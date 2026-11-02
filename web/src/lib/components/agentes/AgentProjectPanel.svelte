@@ -73,8 +73,8 @@
 
   const ALL_TOOLS = [
     'bash', 'file_read', 'file_write', 'grep', 'glob',
-    'web_fetch', 'web_search', 'canvas', 'image',
-    'computer_use', 'memory', 'skills',
+    'web_fetch', 'web_search', 'youtube_search', 'youtube_inspect', 'youtube_frames',
+    'canvas', 'image', 'computer_use', 'memory', 'skills',
   ];
 
   let newStarter = $state('');

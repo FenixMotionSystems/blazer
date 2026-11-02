@@ -198,6 +198,16 @@ fn available_host_tools_json(
             ToolType::YoutubeSearch,
             ToolType::YoutubeInspect,
             ToolType::YoutubeFrames,
+            ToolType::StorageRead,
+            ToolType::StorageWrite,
+            ToolType::ContactsRead,
+            ToolType::ContactsWrite,
+            ToolType::GithubRead,
+            ToolType::GithubWrite,
+            ToolType::FigmaInspect,
+            ToolType::FigmaExport,
+            ToolType::MailRead,
+            ToolType::MailWrite,
             ToolType::ImageAnalysis,
             ToolType::MemoryIndex,
             ToolType::MemoryRead,
@@ -254,6 +264,16 @@ fn available_host_tools_json(
             ToolType::YoutubeSearch,
             ToolType::YoutubeInspect,
             ToolType::YoutubeFrames,
+            ToolType::StorageRead,
+            ToolType::StorageWrite,
+            ToolType::ContactsRead,
+            ToolType::ContactsWrite,
+            ToolType::GithubRead,
+            ToolType::GithubWrite,
+            ToolType::FigmaInspect,
+            ToolType::FigmaExport,
+            ToolType::MailRead,
+            ToolType::MailWrite,
             ToolType::ImageAnalysis,
             ToolType::OracleCall,
             ToolType::McpCall,
@@ -297,8 +317,13 @@ fn available_host_tools_json(
             ToolType::WebFetch
             | ToolType::WebSearch
             | ToolType::YoutubeSearch
-            | ToolType::YoutubeInspect => allow_outbound_api,
-            ToolType::YoutubeFrames => allow_outbound_api && vision_supported,
+            | ToolType::YoutubeInspect
+            | ToolType::GithubRead
+            | ToolType::GithubWrite
+            | ToolType::FigmaInspect => allow_outbound_api,
+            ToolType::YoutubeFrames | ToolType::FigmaExport => {
+                allow_outbound_api && vision_supported
+            }
             ToolType::ImageAnalysis => vision_supported,
             // Rendering PDF pages to images is only useful if the pages can then
             // be *seen*: gate it on the same vision signal as image_analysis.

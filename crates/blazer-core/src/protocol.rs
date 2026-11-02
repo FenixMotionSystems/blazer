@@ -352,6 +352,16 @@ pub struct ToolResult {
     pub error: Option<String>,
 }
 
+impl ToolResult {
+    pub fn ok(output: impl Into<String>) -> Self {
+        Self {
+            success: true,
+            output: output.into(),
+            error: None,
+        }
+    }
+}
+
 /// A file in the context
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ContextFile {
