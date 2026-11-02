@@ -57,6 +57,60 @@ impl SessionSpend {
     }
 }
 
+/// Sub-agent sessions in the ledger that descend from `ids` though the TUI
+/// has not loaded them (a reopened conversation: its sub-agents live only on
+/// disk). `parent_of` reads a sub-agent's parent; `parents` remembers the
+/// answers, so each `agent.json` is read once.
+pub(super) fn sub_agents_on_disk(
+    entries: &[ledger::LedgerEntry],
+    ids: &[String],
+    parents: &mut std::collections::HashMap<String, Option<String>>,
+    parent_of: impl Fn(&str) -> Option<String>,
+) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    for entry in entries.iter().filter(|e| e.subagent) {
+        let id = &entry.session_id;
+        if ids.contains(id) || found.contains(id) {
+            continue;
+        }
+        let mut current = id.clone();
+        for _ in 0..8 {
+            let parent = parents
+                .entry(current.clone())
+                .or_insert_with(|| parent_of(&current))
+                .clone();
+            match parent {
+                Some(p) if ids.contains(&p) || found.contains(&p) => {
+                    found.push(id.clone());
+                    break;
+                }
+                Some(p) => current = p,
+                None => break,
+            }
+        }
+    }
+    found
+}
+
+/// A sub-agent's parent, from `~/.blazer/sessions/subagent/<id>/agent.json`.
+fn subagent_parent_on_disk(id: &str) -> Option<String> {
+    if id.is_empty() || id.contains(['/', '\\', '.']) {
+        return None;
+    }
+    let path = blazer_core::blazer_dir()
+        .join("sessions")
+        .join("subagent")
+        .join(id)
+        .join("agent.json");
+    let raw = std::fs::read_to_string(path).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    value
+        .pointer("/launch/parent_session_id")
+        .or_else(|| value.get("parent_session_id"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+}
+
 #[derive(Default)]
 pub(super) struct SpendCache {
     refreshed: Option<Instant>,
@@ -69,6 +123,8 @@ pub(super) struct SpendCache {
     server: std::sync::Arc<std::sync::Mutex<super::app_cost_modal::ServerLedger>>,
     /// Last server fetch, so a once-a-second refresh does not hammer it.
     server_fetched: Option<Instant>,
+    /// Sub-agent → parent, read from disk once (see `sub_agents_on_disk`).
+    parents: std::collections::HashMap<String, Option<String>>,
 }
 
 impl App {
@@ -155,14 +211,21 @@ impl App {
             .map(|g| g.entries.clone())
             .unwrap_or_default();
         let merged = super::app_cost_modal::merge_entries(&local, &server);
-        let mut value = SessionSpend::from_entries(merged.iter(), &ids);
+        let mut counted = ids.clone();
+        counted.extend(sub_agents_on_disk(
+            &merged,
+            &ids,
+            &mut self.spend_cache.parents,
+            subagent_parent_on_disk,
+        ));
+        let mut value = SessionSpend::from_entries(merged.iter(), &counted);
         // A conversation that straddles midnight on the 1st.
         if today.format("%d").to_string() == "01" {
             let last_month = (today - chrono::Duration::days(1))
                 .format("%Y-%m")
                 .to_string();
             let earlier =
-                SessionSpend::from_entries(active.read_month_cached(&last_month).iter(), &ids);
+                SessionSpend::from_entries(active.read_month_cached(&last_month).iter(), &counted);
             value.usd += earlier.usd;
             value.calls += earlier.calls;
             value.unpriced += earlier.unpriced;
@@ -242,6 +305,35 @@ mod tests {
     #[test]
     fn before_the_first_call_the_header_shows_nothing() {
         assert_eq!(SessionSpend::default().header_text(), None);
+    }
+
+    #[test]
+    fn a_sub_agent_the_tui_did_not_load_still_counts() {
+        // 02-11: a reopened conversation showed $0.49; its six sub-agents
+        // ($0.61) were in the ledger but not loaded in the TUI, so not counted.
+        let mut child = entry("child", Modality::Llm, Some(0.61));
+        child.subagent = true;
+        let mut grandchild = entry("grandchild", Modality::Llm, Some(0.10));
+        grandchild.subagent = true;
+        let mut stranger = entry("stranger", Modality::Llm, Some(5.0));
+        stranger.subagent = true;
+        let entries = vec![
+            entry("mine", Modality::Llm, Some(0.49)),
+            child,
+            grandchild,
+            stranger,
+        ];
+        let parent_of = |id: &str| match id {
+            "child" => Some("mine".to_string()),
+            "grandchild" => Some("child".to_string()),
+            "stranger" => Some("someone-else".to_string()),
+            _ => None,
+        };
+        let mut parents = std::collections::HashMap::new();
+        let mut ids = vec!["mine".to_string()];
+        ids.extend(sub_agents_on_disk(&entries, &ids, &mut parents, parent_of));
+        let spend = SessionSpend::from_entries(&entries, &ids);
+        assert!((spend.usd - 1.20).abs() < 1e-9, "{}", spend.usd);
     }
 
     #[test]
