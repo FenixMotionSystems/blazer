@@ -6,7 +6,7 @@ In short — with **Rust**, **Bun**, and an OpenAI-compatible LLM endpoint (loca
 `llama.cpp`/Ollama, or a free OpenRouter key):
 
 ```bash
-cp server.example.toml blazer-server.toml      # point [providers.*] at your model
+cp examples/server.example.toml blazer-server.toml      # point [providers.*] at your model
 (cd web && bun install && bun run build)        # build the web SPA
 cargo build --release -p blazer-server
 ./target/release/blazer-server                  # → http://localhost:8080
@@ -16,7 +16,7 @@ Optional terminal UI:
 
 ```bash
 cargo build --release -p blazer-client          # binary: `blazer`
-cp client.example.toml blazer-client.toml
+cp examples/client.example.toml blazer-client.toml
 ./target/release/blazer
 ```
 

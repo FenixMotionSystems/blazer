@@ -136,6 +136,17 @@ RUN curl -fsSL https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_
     && chmod a+rx /usr/local/bin/yt-dlp \
     && /usr/local/bin/yt-dlp --version
 
+# pandoc, for exporting a report to Word (doc_convert/export.rs). Debian
+# bookworm ships 2.17; the upstream .deb is one self-contained binary. It was
+# only ever added to the root Dockerfile, which the deploy does not use, so
+# Word export failed on aura (found 2026-11-02).
+ARG PANDOC_VERSION=3.11
+RUN curl -fsSL -o /tmp/pandoc.deb \
+      "https://github.com/jgm/pandoc/releases/download/${PANDOC_VERSION}/pandoc-${PANDOC_VERSION}-1-amd64.deb" \
+    && dpkg -i /tmp/pandoc.deb \
+    && rm /tmp/pandoc.deb \
+    && pandoc --version | head -1
+
 WORKDIR /opt/blazer
 
 # Binario compilado

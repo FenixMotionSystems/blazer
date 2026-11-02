@@ -843,7 +843,7 @@ mod shipped_client_example {
             .parent()
             .and_then(|p| p.parent())
             .expect("crates/<name>/ has two ancestors")
-            .join("client.example.toml");
+            .join("examples/client.example.toml");
         let text = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("{} is missing: {e}", path.display()));
         toml::from_str(&text).expect("client.example.toml no longer parses")
@@ -881,7 +881,7 @@ mod shipped_client_example {
             .parent()
             .and_then(|p| p.parent())
             .unwrap()
-            .join("client.example.toml");
+            .join("examples/client.example.toml");
         let text = std::fs::read_to_string(path).unwrap();
         let table: toml::Table = toml::from_str(&text).expect("example is valid TOML");
 
@@ -905,7 +905,7 @@ mod shipped_client_example {
             .parent()
             .and_then(|p| p.parent())
             .unwrap()
-            .join("client.example.toml");
+            .join("examples/client.example.toml");
         let text = std::fs::read_to_string(path).unwrap();
 
         // Uncomment everything that looks like `# key = value` and re-parse.

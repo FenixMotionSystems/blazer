@@ -59,7 +59,7 @@ Most AI tools rent you intelligence by the token from someone else's cloud. Blaz
 git clone <this-repo> blazer && cd blazer
 
 # 1. Configure (point at your local model, or set OPENROUTER_API_KEY for free cloud)
-cp server.example.toml blazer-server.toml
+cp examples/server.example.toml blazer-server.toml
 #   edit [providers.*] base_url + model_name  — or:  export OPENROUTER_API_KEY=sk-or-...
 
 # 2. Build the web SPA (served by the server)
@@ -76,7 +76,7 @@ Open **http://localhost:8080** and start chatting. The model's answers, your ses
 
 ```bash
 cargo build --release -p blazer-client    # binary: `blazer`
-cp client.example.toml blazer-client.toml # mode = "direct" or "server"
+cp examples/client.example.toml blazer-client.toml # mode = "direct" or "server"
 ./target/release/blazer
 ```
 
@@ -84,9 +84,9 @@ cp client.example.toml blazer-client.toml # mode = "direct" or "server"
 
 - **`blazer-server.toml`** — `[server]` host/port + `web_dir`; `[providers.*]` (local llama.cpp, OpenRouter, MiniMax, …); `[storage]` data dirs; `[agent]` behaviour. Secrets come from `api_key_env` or `~/.blazer/auth.json`, never the file.
 - **`blazer-client.toml`** — TUI: `connection.mode` (`direct`/`server`/`offline`), which provider/model each mode uses, language and theme, the skills toggle, and per-model context/output-token overrides. Tool permissions are **not** here — they live in `tool_permissions.json`.
-- **`blazer-providers.example.json`** — the provider catalog (copy and edit).
+- **`examples/blazer-providers.example.json`** — the provider catalog (copy and edit).
 
-See `server.example.toml` / `client.example.toml` for fully commented examples.
+See `examples/server.example.toml` / `examples/client.example.toml` for fully commented examples.
 
 ## Status — what's real vs in progress
 

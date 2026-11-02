@@ -2702,7 +2702,7 @@ mod shipped_server_example {
             .parent()
             .and_then(|p| p.parent())
             .expect("crates/<name>/ has two ancestors")
-            .join("server.example.toml");
+            .join("examples/server.example.toml");
         let text = std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("{} is missing: {e}", path.display()));
         // `toml::from_str`, not `Config::load`: load() walks the cascade from

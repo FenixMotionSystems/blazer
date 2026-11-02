@@ -49,6 +49,8 @@ For current behavior, trust the code and tests first, then
 implementation; dated audits and implementation plans are historical evidence,
 not contracts.
 
-## Top-level entry points (repo root)
+## Entry points
 
-- `README.md`, `QUICKSTART.md`, `WINDOWS.md`, `PROMPTING.md`
+- `README.md` (repo root)
+- `QUICKSTART.md`, `WINDOWS.md`, `PROMPTING.md` (this folder)
+- `../examples/` — every example config (`server.example.toml`, `client.example.toml`, the `*.example.json` files)

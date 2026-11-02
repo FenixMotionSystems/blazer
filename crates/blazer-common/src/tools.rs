@@ -6046,7 +6046,7 @@ mod shipped_example_configs {
     }
 
     fn read_example(name: &str) -> String {
-        let path = repo_root().join(name);
+        let path = repo_root().join("examples").join(name);
         std::fs::read_to_string(&path)
             .unwrap_or_else(|e| panic!("shipped example {} is missing: {e}", path.display()))
     }

@@ -7,7 +7,7 @@
       icon: '🚀',
       items: [
         { label: 'Prerequisites', text: 'Rust (cargo), Bun, and an OpenAI-compatible LLM endpoint (local llama.cpp/Ollama or a free OpenRouter key).' },
-        { label: 'Clone & run', text: 'git clone → cp server.example.toml → cd web && bun install && bun run build → cargo build --release -p blazer-server → ./target/release/blazer-server → http://localhost:8080' },
+        { label: 'Clone & run', text: 'git clone → cp examples/server.example.toml → cd web && bun install && bun run build → cargo build --release -p blazer-server → ./target/release/blazer-server → http://localhost:8080' },
         { label: 'Terminal UI', text: 'cargo build --release -p blazer-client → ./target/release/blazer' },
       ]
     },

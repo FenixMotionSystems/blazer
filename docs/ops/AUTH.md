@@ -38,7 +38,7 @@ If you want separate tokens, keep them under `server`, `tui`, `hypr_link`, or an
 
 ## File Format
 
-Use [blazer-auth.example.json](./blazer-auth.example.json) as the template.
+Use [blazer-auth.example.json](../../examples/blazer-auth.example.json) as the template.
 
 Current structure:
 

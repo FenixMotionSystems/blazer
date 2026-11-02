@@ -25,14 +25,14 @@ dev: web build-server
 server:
     ./target/release/blazer-server
 
-# Run the TUI (needs blazer-client.toml — copy from client.example.toml)
+# Run the TUI (needs blazer-client.toml — copy from examples/client.example.toml)
 tui: build-tui
     ./target/release/blazer
 
 # First-time config scaffolding (won't overwrite existing files)
 init:
-    test -f blazer-server.toml || cp server.example.toml blazer-server.toml
-    test -f blazer-client.toml || cp client.example.toml blazer-client.toml
+    test -f blazer-server.toml || cp examples/server.example.toml blazer-server.toml
+    test -f blazer-client.toml || cp examples/client.example.toml blazer-client.toml
     @echo "Edit blazer-server.toml [providers.*] to point at your LLM, then: just dev"
 
 # Run the full test suite
