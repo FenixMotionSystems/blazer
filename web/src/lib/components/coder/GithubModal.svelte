@@ -4,6 +4,7 @@
   import { crossfade } from 'svelte/transition';
   import { quintOut } from 'svelte/easing';
   import { copyFor } from '$lib/i18n';
+  import { copyText } from '$lib/clipboard';
 
   const [send, receive] = crossfade({
     duration: 300,
@@ -24,26 +25,10 @@
 
   let copied = $state(false);
 
-  function handleCopy() {
+  async function handleCopy() {
     const code = app.githubDeviceCode?.user_code;
     if (!code) return;
-
-    if (navigator.clipboard?.writeText) {
-      navigator.clipboard.writeText(code).then(() => flashCopied()).catch(() => fallbackCopy(code));
-    } else {
-      fallbackCopy(code);
-    }
-  }
-
-  function fallbackCopy(text: string) {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.style.position = 'fixed';
-    ta.style.opacity = '0';
-    document.body.appendChild(ta);
-    ta.select();
-    try { document.execCommand('copy'); flashCopied(); } catch { /* noop */ }
-    document.body.removeChild(ta);
+    if (await copyText(code)) flashCopied();
   }
 
   function flashCopied() {

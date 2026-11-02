@@ -1,6 +1,7 @@
 <script lang="ts">
   import { slide } from 'svelte/transition';
   import { copyFor } from '$lib/i18n';
+  import { copyText } from '$lib/clipboard';
   import { app, openReportCanvas, awaitingUserGate } from '$lib/stores/app.svelte';
   import { ws } from '$lib/stores/ws.svelte';
   import { conn, isServerMode as isServerConnectionMode, serverAssetUrl, effectiveServerUrl } from '$lib/stores/connection.svelte';
@@ -199,31 +200,12 @@
     return !!displayContent(msg);
   }
 
-  function fallbackCopy(text: string) {
-    const ta = document.createElement('textarea');
-    ta.value = text;
-    ta.style.position = 'fixed';
-    ta.style.left = '-9999px';
-    document.body.appendChild(ta);
-    ta.focus();
-    ta.select();
-    try { document.execCommand('copy'); } catch { /* ignore */ }
-    ta.remove();
-  }
-
-  function copyResponse(msg: ChatMessage) {
+  async function copyResponse(msg: ChatMessage) {
     const text = displayContent(msg);
-    const flash = () => {
-      copiedMsgId = msg.id;
-      clearTimeout(copiedTimer);
-      copiedTimer = setTimeout(() => (copiedMsgId = null), 1500);
-    };
-    if (navigator.clipboard?.writeText) {
-      navigator.clipboard.writeText(text).then(flash).catch(() => { fallbackCopy(text); flash(); });
-    } else {
-      fallbackCopy(text);
-      flash();
-    }
+    if (!(await copyText(text))) return;
+    copiedMsgId = msg.id;
+    clearTimeout(copiedTimer);
+    copiedTimer = setTimeout(() => (copiedMsgId = null), 1500);
   }
 </script>
 

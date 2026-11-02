@@ -1,5 +1,6 @@
 <script lang="ts">
   import { copyFor } from '$lib/i18n';
+  import { copyText } from '$lib/clipboard';
   import { app } from '$lib/stores/app.svelte';
   import { effectiveServerUrl, conn } from '$lib/stores/connection.svelte';
 
@@ -81,13 +82,10 @@
   }
 
   async function copyCode(code: string) {
-    try {
-      await navigator.clipboard.writeText(code);
-      copied = true;
-      setTimeout(() => (copied = false), 1500);
-    } catch {
-      /* clipboard blocked — the code is on screen to type anyway */
-    }
+    // If the copy is blocked, the code is still on screen to type by hand.
+    if (!(await copyText(code))) return;
+    copied = true;
+    setTimeout(() => (copied = false), 1500);
   }
 
   $effect(() => {

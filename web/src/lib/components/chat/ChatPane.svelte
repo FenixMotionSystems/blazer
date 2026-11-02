@@ -1,5 +1,6 @@
 <script lang="ts">
   import { copyFor } from '$lib/i18n';
+  import { copyText } from '$lib/clipboard';
   import { app } from '$lib/stores/app.svelte';
   import type { ChatController } from '$lib/chat/types';
   import type { ChatMessage } from '$lib/types';
@@ -121,23 +122,8 @@
         btn.classList.remove('copied');
       }, 1200);
     };
-    const write = navigator.clipboard?.writeText
-      ? navigator.clipboard.writeText(text)
-      : Promise.reject(new Error('clipboard api unavailable'));
-    write.then(() => {
-      flashCopied();
-    }).catch(() => {
-      const ta = document.createElement('textarea');
-      ta.value = text;
-      ta.style.position = 'fixed';
-      ta.style.left = '-9999px';
-      document.body.appendChild(ta);
-      ta.focus();
-      ta.select();
-      try {
-        if (document.execCommand('copy')) flashCopied();
-      } catch { /* noop */ }
-      ta.remove();
+    void copyText(text).then((ok) => {
+      if (ok) flashCopied();
     });
   }
 </script>
