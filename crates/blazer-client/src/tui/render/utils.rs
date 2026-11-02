@@ -487,7 +487,9 @@ pub fn tool_card_parts(tool_name: &str, args: &serde_json::Value) -> (Option<Str
     let generated = generation_phrase(tool_name, args);
     match (described, generated) {
         (Some(d), Some(g)) => (Some(d.to_string()), g),
-        (Some(d), None) if specifics.is_empty() || specifics == d => (Some(d.to_string()), String::new()),
+        (Some(d), None) if specifics.is_empty() || specifics == d => {
+            (Some(d.to_string()), String::new())
+        }
         (Some(d), None) => (Some(d.to_string()), specifics),
         (None, Some(g)) => (None, g),
         (None, None) => (None, specifics),
@@ -872,7 +874,10 @@ mod tool_card_summary_tests {
     #[test]
     fn the_sentence_and_the_specifics_come_apart_for_painting() {
         assert_eq!(
-            super::tool_card_parts("bash", &json!({"command": "ls -la", "description": "List files"})),
+            super::tool_card_parts(
+                "bash",
+                &json!({"command": "ls -la", "description": "List files"})
+            ),
             (Some("List files".to_string()), "ls -la".to_string())
         );
         assert_eq!(
