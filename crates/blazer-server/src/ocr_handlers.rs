@@ -1170,7 +1170,22 @@ pub(crate) async fn handle_workspace_manage_tool(
             else {
                 return fail(StatusCode::BAD_REQUEST, "action=clone needs url");
             };
-            if my_active.is_empty() {
+            // The id in the manifest was frozen when the agent was built; a
+            // reset or an attach since then moves the session somewhere else.
+            // Cloning into the frozen one is how "already cloned" came back
+            // for a directory the model could not see: `repo/<name>` was there
+            // in the workspace it had left, and empty in the one it was in
+            // (03-11). The binding is the live answer — the same one `reset`
+            // reads.
+            let bound = crate::runner::get_binding(&dir, session_id).map(|binding| binding.active);
+            let live = match bound.as_deref().filter(|id| *id != my_active) {
+                Some(id) => crate::runner::workspace_is_live(base_url, id).await,
+                None => false,
+            };
+            let workspace =
+                crate::runner::workspace_for_call(bound.as_deref(), my_active, live).to_string();
+            let moved_to = (workspace != my_active).then(|| workspace.clone());
+            if workspace.is_empty() {
                 return fail(
                     StatusCode::BAD_REQUEST,
                     "action=clone needs an active runner workspace",
@@ -1189,7 +1204,7 @@ pub(crate) async fn handle_workspace_manage_tool(
             let token = account.as_ref().map(|(_, token)| token.as_str());
             let is_github = repo_url.contains("://github.com/");
             match crate::runner::clone_repo_into_workspace(
-                base_url, my_active, repo_url, token, branch,
+                base_url, &workspace, repo_url, token, branch,
             )
             .await
             {
@@ -1216,19 +1231,42 @@ pub(crate) async fn handle_workspace_manage_tool(
                     let with = login
                         .map(|login| format!(" using the GitHub account {login}"))
                         .unwrap_or_default();
-                    ok(format!(
+                    let answer = format!(
                         "{what}{with}. Work on it with workspace_exec cwd=\"repo/{name}\". Run action=clone with the same url again to pull updates, or with a branch to switch to it."
-                    ))
+                    );
+                    match moved_to {
+                        // The session had moved after this turn began: name it,
+                        // and switch the rest of the turn to it, or the files
+                        // the clone just wrote stay out of reach.
+                        Some(id) => ok(blazer_common::tools::with_active_workspace_marker(
+                            &format!(
+                                "{answer}\nThe session had moved to workspace {id} since this turn began, so the clone went there."
+                            ),
+                            &id,
+                        )),
+                        None => ok(answer),
+                    }
                 }
                 Err(e) => {
+                    // Name the workspace: the model cannot see which one the
+                    // clone was tried in, and that is the one fact that turns
+                    // "already cloned" into a question it can answer.
                     let hint = match login {
                         Some(login) => format!(
                             " Tried with the GitHub account {login}: the repo may not exist, or that account cannot see it."
                         ),
-                        None if is_github => " No GitHub account is connected to Blazer, so only public repos can be cloned; the person can connect one from the web settings (GitHub).".to_string(),
+                        // Not the same thing as the GitHub connector, which
+                        // may well be on: this is the account that carries the
+                        // credential. Saying "connect one" without naming it
+                        // sent a model to ask for the connector to be switched
+                        // on (03-11).
+                        None if is_github => " No GitHub account is linked to this Blazer, so only public repos can be cloned. That is separate from the GitHub connector switch, which may already be on: the account is linked from the web settings (Ajustes → GitHub).".to_string(),
                         None => String::new(),
                     };
-                    fail(StatusCode::BAD_GATEWAY, format!("{e}.{hint}"))
+                    fail(
+                        StatusCode::BAD_GATEWAY,
+                        format!("{e} (workspace {workspace}).{hint}"),
+                    )
                 }
             }
         }

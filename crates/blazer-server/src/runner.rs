@@ -211,6 +211,29 @@ fn read_binding(path: &Path, session_id: &str) -> Option<SessionBinding> {
 }
 
 /// Public accessor for the handler (which session has which home/active).
+/// The workspace a tool call should run in from now on: the one the session's
+/// binding holds when it differs from the id the agent was built with and is
+/// still there, otherwise the id it was built with.
+///
+/// The manifest bakes `runner_workspace_id` at agent build time; a reset or an
+/// attach moves the session after that. Using the frozen id cloned into a
+/// workspace the model had already left — `repo/<name>` was there, so the
+/// answer was "already cloned", while the workspace it was actually in stayed
+/// empty (03-11).
+pub fn workspace_for_call<'a>(
+    bound: Option<&'a str>,
+    built_with: &'a str,
+    is_live: bool,
+) -> &'a str {
+    match bound
+        .map(str::trim)
+        .filter(|id| !id.is_empty() && *id != built_with)
+    {
+        Some(id) if is_live => id,
+        _ => built_with,
+    }
+}
+
 pub fn get_binding(dir: &Path, session_id: &str) -> Option<SessionBinding> {
     read_binding(&bindings_file(dir), session_id)
 }
@@ -1262,5 +1285,34 @@ mod tests {
             &ws("ephemeral", Some("  ")),
             Some("project-a")
         ));
+    }
+}
+
+#[cfg(test)]
+mod live_workspace_tests {
+    use super::workspace_for_call;
+
+    // 03-11: the agent's manifest keeps the workspace it was built with; a
+    // reset or an attach since then moves the session. Cloning into the frozen
+    // one answered "already cloned" for a directory the model could not see in
+    // the workspace it was actually in.
+    #[test]
+    fn a_moved_session_uses_the_workspace_its_binding_holds() {
+        assert_eq!(
+            workspace_for_call(Some("nuevo"), "viejo", true),
+            "nuevo",
+            "the binding moved the session and the workspace is there"
+        );
+    }
+
+    #[test]
+    fn the_frozen_id_stands_when_the_binding_matches_or_is_gone() {
+        // The usual case: built with the same id the binding holds.
+        assert_eq!(workspace_for_call(Some("mismo"), "mismo", true), "mismo");
+        // A binding whose workspace was deleted is not a place to clone into.
+        assert_eq!(workspace_for_call(Some("borrado"), "viejo", false), "viejo");
+        // No binding at all, and blank values, change nothing.
+        assert_eq!(workspace_for_call(None, "viejo", true), "viejo");
+        assert_eq!(workspace_for_call(Some("  "), "viejo", true), "viejo");
     }
 }

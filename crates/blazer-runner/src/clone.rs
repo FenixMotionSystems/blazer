@@ -44,17 +44,40 @@ pub fn clone(
         .unwrap_or_else(|| manifest.workspace_root.join("repo"));
     // Clone into repo/<name>; cwd is repo/ (inside the jail).
     let name = safe_clone_name(repo_url);
-    let updated = repo.join(name).join(".git").exists();
-    let cmd = git_command(repo_url, name, token, branch, updated);
+    let cmd = git_command(repo_url, name, token, branch);
     let out = exec::run(manifest, "git_lab", &cmd, &repo)?;
     if out.exit_code != Some(0) {
-        let verb = if updated { "pull" } else { "clone" };
-        bail!("git {verb} failed: {}", out.stderr.trim());
+        let stderr = out.stderr.trim();
+        // 3 is the script's own refusal: the name is taken by another repo.
+        if out.exit_code == Some(3) {
+            bail!("{stderr}");
+        }
+        bail!("git clone failed: {stderr}");
     }
     Ok(CloneOutcome {
         name: name.to_string(),
-        updated,
+        updated: out.stdout.contains(UPDATED_MARKER),
     })
+}
+
+/// Printed by the script after a pull, so the outcome is what actually
+/// happened rather than what a look at the directory suggested.
+const UPDATED_MARKER: &str = "[[blazer:clone=updated]]";
+
+/// The directory holds the repo asked for — not merely a `.git`: a clone that
+/// died halfway leaves one behind, and a same-named repo from another owner is
+/// a different repo under the same name. Both used to be answered with "already
+/// cloned", which is how a model was told a repo was there while looking at an
+/// empty `repo/` (03-11).
+///
+/// The URL is compared without a trailing `.git` or slash: GitHub answers to
+/// both forms for the same repo.
+fn same_repo_prelude(name: &str, repo_url: &str) -> String {
+    format!(
+        "if [ -d {n}/.git ] && [ \"$(git -C {n} config --get remote.origin.url 2>/dev/null | sed -e 's#/*$##' -e 's#\\.git$##')\" = \"$(printf '%s' {u} | sed -e 's#/*$##' -e 's#\\.git$##')\" ]; then\n",
+        n = shell_quote(name),
+        u = shell_quote(repo_url),
+    )
 }
 
 /// What [`clone`] did: the directory under repo/, and whether it was already
@@ -66,50 +89,51 @@ pub struct CloneOutcome {
 }
 
 /// `git [-c http.…extraHeader=Basic …] clone --depth 1 [-b <branch>] <url> <name>`
-/// for a new checkout, or `git [-c …] -C <name> pull --ff-only` for one that
-/// exists. With a `branch` and a checkout already there, that branch is
-/// fetched and checked out instead of pulling the current one.
-fn git_command(
-    repo_url: &str,
-    name: &str,
-    token: Option<&str>,
-    branch: Option<&str>,
-    existing: bool,
-) -> String {
-    let mut cmd = String::from("git");
-    if let Some(t) = token.map(str::trim).filter(|t| !t.is_empty()) {
-        cmd.push_str(&format!(
-            " -c {}",
+/// when the directory does not hold this repo yet; when it does, a pull (or a
+/// fetch of the branch asked for and a checkout of it). The decision is made in
+/// the shell, against the checkout's own remote — not against the presence of a
+/// `.git`, which a half-finished clone leaves behind.
+fn git_command(repo_url: &str, name: &str, token: Option<&str>, branch: Option<&str>) -> String {
+    let git = match token.map(str::trim).filter(|t| !t.is_empty()) {
+        Some(t) => format!(
+            "git -c {}",
             shell_quote(&format!(
                 "http.https://github.com/.extraHeader={}",
                 basic_auth_header(t)
             ))
-        ));
-    }
+        ),
+        None => "git".to_string(),
+    };
+    let name_q = shell_quote(name);
     let branch = branch.map(str::trim).filter(|b| !b.is_empty());
-    if existing {
-        match branch {
-            // Another branch on a checkout that is already there: fetch it
-            // with the credential (the jail's own git has none, and the clone
-            // is shallow and single-branch, so it only knows its first
-            // branch), then switch to it.
-            Some(b) => cmd.push_str(&format!(
-                " -C {n} fetch --depth 1 origin {spec} && git -C {n} checkout -B {b} {remote}",
-                n = shell_quote(name),
-                spec = shell_quote(&format!("refs/heads/{b}:refs/remotes/origin/{b}")),
-                b = shell_quote(b),
-                remote = shell_quote(&format!("origin/{b}")),
-            )),
-            None => cmd.push_str(&format!(" -C {} pull --ff-only", shell_quote(name))),
-        }
-        return cmd;
+
+    let mut script = same_repo_prelude(name, repo_url);
+    match branch {
+        // Another branch on a checkout that is already there: fetch it
+        // with the credential (the jail's own git has none, and the clone
+        // is shallow and single-branch, so it only knows its first
+        // branch), then switch to it.
+        Some(b) => script.push_str(&format!(
+            "  {git} -C {n} fetch --depth 1 origin {spec} && {git} -C {n} checkout -B {b} {remote}\n",
+            n = name_q,
+            spec = shell_quote(&format!("refs/heads/{b}:refs/remotes/origin/{b}")),
+            b = shell_quote(b),
+            remote = shell_quote(&format!("origin/{b}")),
+        )),
+        None => script.push_str(&format!("  {git} -C {name_q} pull --ff-only\n")),
     }
-    cmd.push_str(" clone --depth 1");
-    if let Some(b) = branch {
-        cmd.push_str(&format!(" -b {}", shell_quote(b)));
-    }
-    cmd.push_str(&format!(" {} {}", shell_quote(repo_url), shell_quote(name)));
-    cmd
+    script.push_str(&format!("  echo '{UPDATED_MARKER}'\n"));
+    script.push_str(&format!(
+        "elif [ -e {name_q} ]; then\n  echo \"repo/{name} already holds another repository; not pulling it\" >&2\n  exit 3\nelse\n"
+    ));
+    script.push_str(&format!(
+        "  {git} clone --depth 1{b} {url} {name_q}\nfi",
+        b = branch
+            .map(|b| format!(" -b {}", shell_quote(b)))
+            .unwrap_or_default(),
+        url = shell_quote(repo_url),
+    ));
+    script
 }
 
 fn shell_quote(s: &str) -> String {
@@ -141,35 +165,30 @@ fn safe_clone_name(repo_url: &str) -> &str {
 
 #[cfg(test)]
 mod tests {
-    use super::{git_command, safe_clone_name};
+    use super::{git_command, safe_clone_name, same_repo_prelude, UPDATED_MARKER};
 
     #[test]
     fn a_new_repo_is_cloned_with_the_credential_and_the_branch() {
-        let cmd = git_command(
-            "https://github.com/a/b",
-            "b",
-            Some("tok"),
-            Some("dev"),
-            false,
-        );
-        assert!(
-            cmd.starts_with("git -c 'http.https://github.com/.extraHeader=Authorization: Basic ")
-        );
-        assert!(cmd.ends_with(" clone --depth 1 -b 'dev' 'https://github.com/a/b' 'b'"));
+        let cmd = git_command("https://github.com/a/b", "b", Some("tok"), Some("dev"));
+        assert!(cmd.contains("extraHeader=Authorization: Basic "));
+        assert!(cmd.contains("git -c 'http.https://github.com/.extraHeader"));
+        assert!(cmd.contains("clone --depth 1 -b 'dev' 'https://github.com/a/b' 'b'"));
         assert!(
             !cmd.contains("tok"),
             "the token only travels base64-encoded"
         );
     }
 
-    // Asking for a repo that is already there used to fail on the existing
-    // directory; it now brings the checkout up to date.
+    // Asking for a repo that is already there brings the checkout up to date
+    // instead of failing on the existing directory — but only when the
+    // checkout's own remote is the repo asked for, and it says so, so the
+    // answer to the model is what happened and not what a look suggested.
     #[test]
-    fn a_repo_already_cloned_is_pulled_instead() {
-        let cmd = git_command("https://github.com/a/b", "b", Some("tok"), None, true);
-        assert!(cmd.contains("extraHeader"));
-        assert!(cmd.ends_with(" -C 'b' pull --ff-only"));
-        assert!(!cmd.contains("clone"));
+    fn asking_again_pulls_and_reports_it() {
+        let cmd = git_command("https://github.com/a/b", "b", None, None);
+        assert!(cmd.contains("remote.origin.url"), "identity, not a .git");
+        assert!(cmd.contains("-C 'b' pull --ff-only"));
+        assert!(cmd.contains(&format!("echo '{UPDATED_MARKER}'")));
     }
 
     // 02-11/03, web: the repo was already cloned on main and the agent asked
@@ -177,22 +196,27 @@ mod tests {
     // hand failed in the jail (no credential there, shallow clone).
     #[test]
     fn a_repo_already_cloned_switches_to_the_branch_asked_for() {
-        let cmd = git_command(
-            "https://github.com/a/b",
-            "b",
-            Some("tok"),
-            Some("feat/x"),
-            true,
-        );
-        let (fetch, checkout) = cmd.split_once(" && ").expect("fetch, then checkout");
+        let cmd = git_command("https://github.com/a/b", "b", Some("tok"), Some("feat/x"));
+        let fetch_line = cmd
+            .lines()
+            .find(|line| line.contains("fetch --depth 1"))
+            .expect("the fetch line");
         assert!(
-            fetch.contains("extraHeader"),
+            fetch_line.contains("extraHeader"),
             "the fetch carries the credential"
         );
-        assert!(fetch.ends_with(
-            " -C 'b' fetch --depth 1 origin 'refs/heads/feat/x:refs/remotes/origin/feat/x'"
+        let checkout_line = cmd
+            .lines()
+            .find(|line| line.contains("checkout -B"))
+            .expect("the checkout line");
+        assert!(
+            checkout_line.contains("extraHeader"),
+            "and so does the checkout"
+        );
+        assert!(cmd.contains(
+            "-C 'b' fetch --depth 1 origin 'refs/heads/feat/x:refs/remotes/origin/feat/x'"
         ));
-        assert_eq!(checkout, "git -C 'b' checkout -B 'feat/x' 'origin/feat/x'");
+        assert!(cmd.contains("-C 'b' checkout -B 'feat/x' 'origin/feat/x'"));
         assert!(!cmd.contains("tok"));
     }
 
@@ -201,8 +225,9 @@ mod tests {
     #[test]
     fn no_token_means_no_credential_header() {
         for token in [None, Some(""), Some("  ")] {
-            let cmd = git_command("https://github.com/a/b", "b", token, None, false);
-            assert_eq!(cmd, "git clone --depth 1 'https://github.com/a/b' 'b'");
+            let cmd = git_command("https://github.com/a/b", "b", token, None);
+            assert!(!cmd.contains("extraHeader"));
+            assert!(cmd.contains("clone --depth 1 'https://github.com/a/b' 'b'"));
         }
     }
 
@@ -234,5 +259,146 @@ mod tests {
         assert_eq!(h, format!("Authorization: Basic {want}"));
         assert!(!h.contains("Bearer"));
         assert!(!h.contains("ghp_secret"));
+    }
+
+    /// The decision that used to be "does repo/<name>/.git exist", run for
+    /// real through `sh` and `git`: same repo (bare or with `.git`), another
+    /// owner's repo under the same name, and a `.git` with no remote — what a
+    /// clone that died halfway leaves behind. 03-11: the first two answered
+    /// "already cloned" for a repo the model could not see.
+    #[cfg(unix)]
+    #[test]
+    fn the_guard_tells_the_same_repo_from_another_one_and_from_a_half_clone() {
+        use std::path::Path;
+        use std::process::Command;
+
+        fn git(dir: &Path, args: &[&str]) -> String {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(dir)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("HOME", dir)
+                .output()
+                .expect("git runs");
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        }
+
+        let root = tempfile::tempdir().unwrap();
+        // repo/ is what the clone runs in; cwd for every script below.
+        let repo = root.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        // Two bare repos with one commit each, so a checkout of one is real.
+        for bare in ["one.git", "two.git"] {
+            let bare_path = root.path().join(bare);
+            git(
+                root.path(),
+                &["init", "--bare", "-q", bare_path.to_str().unwrap()],
+            );
+            let seed = root.path().join(format!("seed-{bare}"));
+            std::fs::create_dir_all(&seed).unwrap();
+            git(&seed, &["init", "-q"]);
+            std::fs::write(seed.join("f.txt"), bare).unwrap();
+            git(&seed, &["add", "."]);
+            git(
+                &seed,
+                &[
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "commit",
+                    "-qm",
+                    "one",
+                ],
+            );
+            git(
+                &seed,
+                &["remote", "add", "origin", bare_path.to_str().unwrap()],
+            );
+            git(&seed, &["push", "-q", "origin", "HEAD:main"]);
+        }
+        let one = root.path().join("one.git");
+        let two = root.path().join("two.git");
+
+        let asks = |name: &str, url: &str| -> String {
+            let script = format!(
+                "{} echo SAME; else echo OTHER; fi",
+                same_repo_prelude(name, url)
+            );
+            let out = Command::new("sh")
+                .arg("-c")
+                .arg(script)
+                .current_dir(&repo)
+                .output()
+                .expect("sh runs");
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        // A real checkout of one.git: same repo, whether the URL carries .git
+        // or a trailing slash.
+        git(&repo, &["clone", "-q", one.to_str().unwrap(), "app"]);
+        assert_eq!(asks("app", one.to_str().unwrap()), "SAME");
+        assert_eq!(asks("app", &format!("{}/", one.to_str().unwrap())), "SAME");
+        // Another repo under the same name is not "already cloned".
+        assert_eq!(asks("app", two.to_str().unwrap()), "OTHER");
+        // A .git with no origin — the leftover of a clone that died — is not.
+        let half = repo.join("half");
+        std::fs::create_dir_all(&half).unwrap();
+        git(&half, &["init", "-q"]);
+        assert_eq!(asks("half", one.to_str().unwrap()), "OTHER");
+    }
+
+    /// A name already taken by another repo is refused with a sentence the
+    /// model can act on, instead of pulling the wrong repo under the right
+    /// name. Runs offline: the refusal happens before any network call.
+    #[cfg(unix)]
+    #[test]
+    fn another_repo_under_the_same_name_is_refused_not_pulled() {
+        use std::process::Command;
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        let taken = repo.join("app");
+        std::fs::create_dir_all(&taken).unwrap();
+        for args in [
+            vec!["init", "-q"],
+            vec!["remote", "add", "origin", "https://github.com/o1/app"],
+        ] {
+            let out = Command::new("git")
+                .args(&args)
+                .current_dir(&taken)
+                .env("HOME", root.path())
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
+        let out = Command::new("sh")
+            .arg("-c")
+            .arg(git_command("https://github.com/o2/app", "app", None, None))
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(3), "refused, nothing cloned");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("repo/app already holds another repository"),
+            "{stderr}"
+        );
+        assert!(!stderr.contains(UPDATED_MARKER));
     }
 }

@@ -220,10 +220,18 @@ pub fn describe_connector_changes(
 }
 
 /// What a call to a tool of a switched-off connector answers.
+///
+/// Names the file the switches were read from: a web deployment and a TUI on
+/// the same machine keep separate `connectors.json` (the server's `$HOME` is
+/// not the person's), so "it is switched on" and this refusal can both be true.
+/// Without the path there was nothing to tell the two apart (03-11).
 pub fn disabled_tool_refusal(tool: &ToolType) -> Option<String> {
     let connector = connector_of(tool)?;
+    let read_from = ConnectorsConfig::home_path()
+        .map(|path| format!(" The switches I read are in {}.", path.display()))
+        .unwrap_or_default();
     Some(format!(
-        "Error: `{}` belongs to the {} connector, which is switched off. \
+        "Error: `{}` belongs to the {} connector, which is switched off.{read_from} \
          Do not retry it; tell the person they can switch it on in Connectors (web settings) or `/extras` (TUI).",
         tool.name(),
         connector.name
@@ -319,5 +327,18 @@ mod tests {
         assert!(refusal.contains("YouTube connector"));
         assert!(refusal.contains("switched off"));
         assert!(disabled_tool_refusal(&ToolType::WebSearch).is_none());
+    }
+
+    // 03-11: a GitHub connector that was on in the web still answered "switched
+    // off". The switches are one file per host, so a refusal that does not say
+    // which file it read cannot be told apart from one reading another host's.
+    #[test]
+    fn the_refusal_names_the_file_it_read_the_switches_from() {
+        let path = ConnectorsConfig::home_path().expect("a HOME in tests");
+        let refusal = disabled_tool_refusal(&ToolType::GithubRead).unwrap();
+        assert!(
+            refusal.contains(&path.display().to_string()),
+            "the refusal must say which file it read: {refusal}"
+        );
     }
 }
