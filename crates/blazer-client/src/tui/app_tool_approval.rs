@@ -176,7 +176,7 @@ impl App {
 
         let tool_icon = ToolType::from_name(&tool.tool_name)
             .map(|tt| tt.icon().to_string())
-            .unwrap_or_else(|| "⚙".to_string());
+            .unwrap_or_else(|| blazer_common::tools::FALLBACK_TOOL_ICON.to_string());
         self.modal = Some(AppModal::Tool(ToolModal {
             tool_name: tool.tool_name.clone(),
             tool_icon,

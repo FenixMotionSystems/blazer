@@ -37,7 +37,7 @@ fn render_mini_topbar(
     let (icon, icon_color) = if s.agent_errored {
         ("\u{2717}", theme.error) // ✗ crashed
     } else if s.is_agent_running && !s.pending_approvals.is_empty() {
-        ("\u{26a0}", theme.warning) // ⚠ blocked
+        ("\u{26a0}\u{fe0f}", theme.warning) // ⚠ blocked
     } else if s.is_agent_running || s.streaming_response.is_some() {
         ("\u{27f3}", theme.accent) // ⟳ running
     } else {
