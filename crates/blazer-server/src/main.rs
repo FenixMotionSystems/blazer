@@ -1964,6 +1964,7 @@ async fn mid_turn_text_for_live_agent(
         text: content.to_string(),
         note,
         images: Vec::new(),
+        images_stored: true,
         locked: false,
     };
     let mut text = entry.model_text();
@@ -2423,6 +2424,7 @@ async fn handle_client_message(
                         text: content.clone(),
                         note,
                         images,
+                        images_stored: true,
                         locked: false,
                     });
                 if steer {

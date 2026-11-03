@@ -4116,6 +4116,7 @@ pub(crate) mod native_loop_tests {
             text: "a medias".into(),
             note: None,
             images: Vec::new(),
+            images_stored: true,
             locked: true,
         });
         inbox.push(PendingInjection {
@@ -4123,6 +4124,7 @@ pub(crate) mod native_loop_tests {
             text: "mira esto".into(),
             note: None,
             images: vec![image.clone()],
+            images_stored: true,
             locked: false,
         });
         assert!(agent.wait_for_background_injection(false).await);
@@ -4141,6 +4143,67 @@ pub(crate) mod native_loop_tests {
             other => panic!("expected a delivery report, got {other:?}"),
         }
         assert!(!inbox.is_empty(), "the edited one is still waiting");
+    }
+
+    /// A client that has only a path on disk (the TUI's pasted file) hands its
+    /// picture over unstored: the agent copies it into the session's assets and
+    /// records it, so the message keeps its picture after a reload.
+    #[tokio::test]
+    async fn a_picture_from_a_client_without_uploads_is_copied_into_the_session() {
+        use crate::injection_box::{InjectionBox, PendingInjection};
+        let dir = tempfile::TempDir::new().unwrap();
+        let pasted = dir.path().join("captura.png");
+        std::fs::write(&pasted, b"png-bytes").unwrap();
+        let provider = Arc::new(RecordingProvider::new("live"));
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let inbox = Arc::new(InjectionBox::default());
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider)
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("injection-image".into())
+            .injection_box(Arc::clone(&inbox))
+            .build(event_tx)
+            .expect("agent builds");
+
+        inbox.push(PendingInjection {
+            id: "con-foto".into(),
+            text: "mira esto".into(),
+            note: None,
+            images: vec![blazer_common::llm::ImageAttachment::from_path(
+                pasted.to_string_lossy(),
+            )],
+            images_stored: false,
+            locked: false,
+        });
+        assert!(agent.wait_for_background_injection(false).await);
+
+        let delivered = agent.history.last().expect("delivered");
+        let stored_path = delivered.images[0].path.clone();
+        assert!(stored_path.contains("/assets/"), "{stored_path}");
+        assert_eq!(std::fs::read(&stored_path).unwrap(), b"png-bytes");
+
+        let entries = agent.session.load().expect("session loads");
+        let at = |what: &str| {
+            entries
+                .iter()
+                .position(|entry| match (entry, what) {
+                    (crate::session::SessionEntry::Attachment { .. }, "attachment") => true,
+                    (
+                        crate::session::SessionEntry::User {
+                            kind: None,
+                            content,
+                            ..
+                        },
+                        "user",
+                    ) => content == "mira esto",
+                    _ => false,
+                })
+                .unwrap_or_else(|| panic!("no {what} entry in {:?}", entries))
+        };
+        assert!(
+            at("attachment") < at("user"),
+            "the picture must be recorded before the message it came with"
+        );
     }
 
     /// Generic tool-produced text remains a user-role injection. Swarm wakes

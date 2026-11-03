@@ -23,6 +23,12 @@ pub struct PendingInjection {
     pub note: Option<String>,
     /// Pictures the agent's model can see natively.
     pub images: Vec<ImageAttachment>,
+    /// The client already uploaded these pictures into the session's record
+    /// (the web writes an attachment entry with the upload). Without it — the
+    /// TUI hands over a pasted file — the agent copies them into the session's
+    /// assets and records them when the message is delivered, so the
+    /// transcript keeps its picture after a reload.
+    pub images_stored: bool,
     /// Being edited: not delivered until unlocked.
     pub locked: bool,
 }
@@ -108,6 +114,7 @@ mod tests {
             text: text.into(),
             note: None,
             images: Vec::new(),
+            images_stored: false,
             locked: false,
         }
     }

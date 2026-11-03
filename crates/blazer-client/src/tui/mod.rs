@@ -1629,6 +1629,13 @@ impl App {
             .memory_prompt(memory_prompt)
             .host_capabilities_manifest(local_host_manifest)
             .session_id(session_id.clone())
+            // The same box the web uses: a reminder waits in it, editable and
+            // withdrawable, until the model can read it mid-turn.
+            .injection_box(
+                self.active_session()
+                    .map(|s| std::sync::Arc::clone(&s.injection_box))
+                    .unwrap_or_default(),
+            )
             .durable_event_root_opt(self.mailbox_hub.as_ref().map(|hub| hub.runtime_root()))
             .search_keys(search_keys)
             .model_name(llm.model.clone())

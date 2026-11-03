@@ -993,7 +993,7 @@ impl App {
             // the next call's thinking and text were glued onto the reply
             // before it ("Keep it tight.The user says…", 2026-11-03), the
             // same bug the web fixed on 2026-10-22.
-            AgentMessage::UserMessageDelivered { .. } => {
+            AgentMessage::UserMessageDelivered { id } => {
                 let open = self
                     .sessions
                     .get(session_id)
@@ -1005,6 +1005,9 @@ impl App {
                     });
                 if open {
                     self.seal_streaming_message(session_id, is_active);
+                }
+                if let Some(id) = id.as_deref() {
+                    self.deliver_queued_reminder(session_id, id, is_active);
                 }
             }
             AgentMessage::SkillNotice { text } => {
@@ -2024,6 +2027,24 @@ mod compaction_same_session_tests {
 }
 
 impl App {
+    /// The words of a reminder the model has just read go into the transcript
+    /// as the ordinary user message they are, after whatever the agent had
+    /// written so far.
+    fn deliver_queued_reminder(&mut self, session_id: &str, id: &str, is_active: bool) {
+        let Some((text, images)) = self.command_queue.take_reminder(id) else {
+            return;
+        };
+        let follow_bottom = is_active && self.is_scrolled_to_bottom();
+        let mut message = ChatMessage::new_user(text);
+        message.attachments = Self::chat_image_attachments(&images);
+        if let Some(session) = self.sessions.get_mut(session_id) {
+            session.messages.push(message);
+        }
+        if follow_bottom {
+            self.scroll_to_bottom();
+        }
+    }
+
     /// Close the reply being streamed in `session_id`, so what the model writes
     /// next starts a reply of its own.
     pub(super) fn seal_streaming_message(&mut self, session_id: &str, is_active: bool) {

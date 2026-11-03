@@ -947,6 +947,9 @@ impl App {
             s.collapsed_thinking.clear();
             s.collapsed_tools.clear();
             s.session_approved.clear();
+            // A new conversation has no messages waiting for the old one.
+            s.injection_box =
+                std::sync::Arc::new(blazer_core::injection_box::InjectionBox::default());
         }
         self.server_ws_tx = None;
         self.command_queue.clear();
@@ -1310,14 +1313,25 @@ impl App {
                     s.pending_images = pasted;
                 }
             }
-            QueuedCommand::Reminder(text) => {
-                // Nobody left to take it as a reminder: deliver it as a turn.
-                if !self.send_active_reminder(text.clone()) {
-                    if let Some(s) = self.active_session_mut() {
-                        s.input = text;
-                        s.input_cursor = s.input.len();
-                    }
-                    self.handle_submit().await;
+            QueuedCommand::Reminder { id, text, images } => {
+                // Still in the queue means the model never read it mid-turn
+                // (the turn was cancelled, or ended before the next call), so
+                // it goes out as the ordinary message it is. Out of the box
+                // first, or the next turn would deliver it twice.
+                if let Some(session) = self.active_session() {
+                    session.injection_box.remove(&id);
+                }
+                let composing = self.active_session_mut().map(|s| {
+                    let input = std::mem::replace(&mut s.input, text);
+                    let pasted = std::mem::replace(&mut s.pending_images, images);
+                    s.input_cursor = s.input.len();
+                    (input, pasted)
+                });
+                self.handle_submit().await;
+                if let (Some((input, pasted)), Some(s)) = (composing, self.active_session_mut()) {
+                    s.input_cursor = input.len();
+                    s.input = input;
+                    s.pending_images = pasted;
                 }
             }
             QueuedCommand::Steer(text) => {

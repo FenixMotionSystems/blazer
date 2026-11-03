@@ -61,6 +61,11 @@ pub struct TuiSessionState {
     pub tool_completed_at: HashMap<String, Instant>,
     pub session_approved: HashSet<String>,
     pub pending_images: Vec<ImageAttachment>,
+    /// Messages of the person's waiting for the model while it works — the
+    /// same box the web uses. A reminder goes here and into the visible queue;
+    /// the agent takes it at the next pause between calls and reports each
+    /// delivery by id, which is when the TUI paints it in the chat.
+    pub injection_box: std::sync::Arc<blazer_core::injection_box::InjectionBox>,
     pub is_agent_running: bool,
     pub suppress_next_empty_stream_warning: bool,
 
@@ -141,6 +146,7 @@ impl TuiSessionState {
             tool_completed_at: HashMap::new(),
             session_approved: HashSet::new(),
             pending_images: vec![],
+            injection_box: std::sync::Arc::new(blazer_core::injection_box::InjectionBox::default()),
             is_agent_running: false,
             suppress_next_empty_stream_warning: false,
             is_subagent: false,

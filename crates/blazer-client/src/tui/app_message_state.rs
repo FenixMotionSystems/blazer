@@ -1,67 +1,71 @@
 use super::*;
 
 impl App {
+    /// Queue a message for the agent that is working: it waits in the visible
+    /// queue — where it can still be recalled or withdrawn like any other —
+    /// and in the session's injection box, and reaches the model at the next
+    /// pause between calls. Only then does it enter the transcript, as the
+    /// ordinary user message it is. False when nobody is listening: the
+    /// caller then sends it as a normal turn.
     pub(super) fn send_active_reminder(&mut self, text: String) -> bool {
-        let tx = self
-            .active_session()
-            .and_then(|session| session.agent_host_tx.clone());
-        let Some(tx) = tx else {
+        let Some(session) = self.active_session_mut() else {
             return false;
         };
-        let images = self
-            .active_session_mut()
-            .map(|session| std::mem::take(&mut session.pending_images))
-            .unwrap_or_default();
-        if tx
-            .send(HostMessage::Reminder {
-                text: text.clone(),
-                images: images.clone(),
-            })
-            .is_err()
-        {
-            if let Some(session) = self.active_session_mut() {
-                session.pending_images.extend(images);
-            }
+        let listening = session
+            .agent_host_tx
+            .as_ref()
+            .is_some_and(|tx| !tx.is_closed());
+        if !listening {
             return false;
         }
-        if let Some(session) = self.active_session_mut() {
-            // Recallable with the arrows, like any other message sent.
-            if session.input_history.last() != Some(&text) {
-                session.input_history.push(text.clone());
-            }
-            session.input_history_index = None;
+        let images = std::mem::take(&mut session.pending_images);
+        let id = uuid::Uuid::new_v4().to_string();
+        session
+            .injection_box
+            .push(blazer_core::injection_box::PendingInjection {
+                id: id.clone(),
+                text: text.clone(),
+                note: None,
+                images: images.clone(),
+                images_stored: false,
+                locked: false,
+            });
+        // Recallable with the arrows, like any other message sent.
+        if session.input_history.last() != Some(&text) {
+            session.input_history.push(text.clone());
         }
-        self.push_reminder_message(text, &images);
+        session.input_history_index = None;
+        self.command_queue.push(
+            QueuedCommand::Reminder { id, text, images },
+            CommandPriority::Normal,
+        );
         true
     }
 
-    pub(super) fn push_reminder_message(&mut self, content: String, images: &[ImageAttachment]) {
-        let follow_bottom = self.is_scrolled_to_bottom();
-        let mut message = ChatMessage::new_user(content);
-        message.kind = Some(blazer_core::session::REMINDER_KIND.to_string());
-        for image in images {
-            let name = std::path::Path::new(&image.path)
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| image.path.clone());
-            message.attachments.push(blazer_common::ChatAttachment {
-                id: uuid::Uuid::new_v4().to_string(),
-                name,
-                mime_type: Some(image.mime_type.clone()),
-                kind: Some("image".to_string()),
-                relative_path: Some(image.path.clone()),
-                size_bytes: std::fs::metadata(&image.path)
-                    .map(|metadata| metadata.len())
-                    .ok(),
-            });
-        }
-        if let Some(session) = self.active_session_mut() {
-            session.messages.push(message);
-        }
-        if follow_bottom {
-            self.scroll_to_bottom();
-        }
-        self.save_history();
+    /// The chips a message's pictures travel with, the same shape a turn's
+    /// message carries.
+    pub(super) fn chat_image_attachments(
+        images: &[ImageAttachment],
+    ) -> Vec<blazer_common::ChatAttachment> {
+        images
+            .iter()
+            .map(|image| {
+                let name = std::path::Path::new(&image.path)
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| image.path.clone());
+                blazer_common::ChatAttachment {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    name,
+                    mime_type: Some(image.mime_type.clone()),
+                    kind: Some("image".to_string()),
+                    relative_path: Some(image.path.clone()),
+                    size_bytes: std::fs::metadata(&image.path)
+                        .map(|metadata| metadata.len())
+                        .ok(),
+                }
+            })
+            .collect()
     }
 
     pub(super) fn finalize_streaming_message(&mut self) {
@@ -287,9 +291,9 @@ mod reminder_dispatch_tests {
     use super::*;
 
     #[test]
-    fn sends_text_and_images_and_adds_visible_bubble() {
+    fn a_reminder_waits_in_the_queue_and_in_the_injection_box() {
         let mut app = App::default();
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let session = app.active_session_mut().unwrap();
         session.agent_host_tx = Some(tx);
         session.pending_images.push(ImageAttachment {
@@ -298,20 +302,72 @@ mod reminder_dispatch_tests {
         });
 
         assert!(app.send_active_reminder("Mira esta captura".into()));
-        match rx.try_recv().expect("HostMessage::Reminder") {
-            HostMessage::Reminder { text, images } => {
-                assert_eq!(text, "Mira esta captura");
-                assert_eq!(images.len(), 1);
-                assert_eq!(images[0].path, "/tmp/reminder.png");
-            }
-            other => panic!("unexpected host message: {other:?}"),
-        }
-        let message = app.active_session().unwrap().messages.last().unwrap();
+
+        // Nothing in the chat yet: it is not a reply, and it has not reached
+        // the model. It waits below, in the queue, like any queued message.
+        assert!(app.active_session().unwrap().messages.is_empty());
+        assert_eq!(
+            app.queued_command_preview().as_deref(),
+            Some("Mira esta captura (+1 img)")
+        );
+        let waiting = app.active_session().unwrap().injection_box.take_ready();
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].text, "Mira esta captura");
+        assert_eq!(waiting[0].images[0].path, "/tmp/reminder.png");
+        assert!(app.active_session().unwrap().pending_images.is_empty());
+    }
+
+    #[test]
+    fn a_delivered_reminder_enters_the_chat_as_a_normal_user_message() {
+        let mut app = App::default();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let session = app.active_session_mut().unwrap();
+        session.agent_host_tx = Some(tx);
+        session.pending_images.push(ImageAttachment {
+            path: "/tmp/reminder.png".into(),
+            mime_type: "image/png".into(),
+        });
+        assert!(app.send_active_reminder("Mira esta captura".into()));
+
+        let id = match app.command_queue.peek() {
+            Some(blazer_core::command_queue::QueuedCommand::Reminder { id, .. }) => id,
+            other => panic!("expected a queued reminder: {other:?}"),
+        };
+        let session_key = app.active_session_id.clone().unwrap();
+        app.handle_session_agent_message(
+            &session_key,
+            AgentMessage::UserMessageDelivered { id: Some(id) },
+        );
+
+        assert!(app.command_queue.is_empty(), "it left the queue");
+        let message = app
+            .active_session()
+            .unwrap()
+            .messages
+            .last()
+            .expect("the message reached the transcript");
+        assert!(matches!(message.role, MessageRole::User));
         assert_eq!(message.content, "Mira esta captura");
-        assert_eq!(message.kind.as_deref(), Some("reminder"));
+        assert_eq!(message.kind, None, "a normal message, not a reminder");
         assert_eq!(message.attachments.len(), 1);
         assert_eq!(message.attachments[0].name, "reminder.png");
-        assert!(app.active_session().unwrap().pending_images.is_empty());
+    }
+
+    #[test]
+    fn recalling_a_queued_reminder_takes_it_out_of_the_box() {
+        let mut app = App::default();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        app.active_session_mut().unwrap().agent_host_tx = Some(tx);
+        assert!(app.send_active_reminder("no olvides los tests".into()));
+
+        assert!(app.queue_next_command_into_input());
+        let session = app.active_session().unwrap();
+        assert_eq!(session.input, "no olvides los tests");
+        assert!(
+            session.injection_box.is_empty(),
+            "recalled is not delivered"
+        );
+        assert!(app.command_queue.is_empty());
     }
 
     // Reported 2026-09-23: reminders never entered the arrow-key history, so

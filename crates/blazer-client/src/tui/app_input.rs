@@ -259,9 +259,14 @@ impl App {
         let summary = match queued {
             QueuedCommand::SlashCommand(cmd) => format!("slash {}", cmd),
             QueuedCommand::UserMessage(message) => message,
-            QueuedCommand::UserTurn { text, images } if images.is_empty() => text,
-            QueuedCommand::UserTurn { text, images } => format!("{text} (+{} img)", images.len()),
-            QueuedCommand::Reminder(text) => format!("reminder: {}", text),
+            QueuedCommand::UserTurn { text, images }
+            | QueuedCommand::Reminder { text, images, .. } => {
+                if images.is_empty() {
+                    text
+                } else {
+                    format!("{text} (+{} img)", images.len())
+                }
+            }
             QueuedCommand::Steer(text) => format!("steer: {}", text),
         };
         Some(truncate_inline(&summary, 120))
@@ -282,7 +287,18 @@ impl App {
                     s.pending_images.extend(images);
                 }
             }
-            QueuedCommand::Reminder(_) => {} // reminders go straight to agent, not into input
+            QueuedCommand::Reminder { id, text, images } => {
+                // Recalled is not delivered: it leaves the box before it can
+                // reach the model, and goes back to the composer with its
+                // pictures.
+                if let Some(session) = self.active_session() {
+                    session.injection_box.remove(&id);
+                }
+                self.prefill_input(text);
+                if let Some(s) = self.active_session_mut() {
+                    s.pending_images.extend(images);
+                }
+            }
             QueuedCommand::Steer(text) => {
                 self.prefill_input(text);
             }

@@ -2634,18 +2634,20 @@ impl Agent {
         let any = !ready.is_empty();
         for entry in ready {
             let text = entry.model_text();
+            let ts = now_ts();
+            let images = self.store_injected_images(entry.images, entry.images_stored, &ts);
             // The person's queued message, stored as they wrote it (see
             // `append_injected_message`).
             let _ = self.append_session_entry(&SessionEntry::User {
                 content: text.clone(),
-                ts: now_ts(),
+                ts,
                 kind: None,
             });
             let content = format!("[Injected mid-session] {}", text);
-            let message = if entry.images.is_empty() {
+            let message = if images.is_empty() {
                 ChatMessage::text("user", content)
             } else {
-                ChatMessage::with_images("user", content, entry.images)
+                ChatMessage::with_images("user", content, images)
             };
             self.push_turn_message(message);
             let _ = self
@@ -2667,6 +2669,57 @@ impl Agent {
             self.native_turn_tail.push(message.clone());
         }
         self.history.push(message);
+    }
+
+    /// The pictures that come with a message from the injection box. The web
+    /// uploaded them into the session's record before queueing it and says so
+    /// (`images_stored`); a client holding only a path on disk — the TUI's
+    /// pasted file — gets them copied into the session's assets and recorded
+    /// here, before the user entry that follows, which is where a reader
+    /// expects the attachments of the message it is about to build.
+    fn store_injected_images(
+        &mut self,
+        images: Vec<blazer_common::llm::ImageAttachment>,
+        stored: bool,
+        ts: &str,
+    ) -> Vec<blazer_common::llm::ImageAttachment> {
+        if stored || images.is_empty() {
+            return images;
+        }
+        let assets_dir = self.session.assets_dir();
+        let _ = std::fs::create_dir_all(&assets_dir);
+        let mut stored_images = Vec::with_capacity(images.len());
+        for image in images {
+            let source = std::path::Path::new(&image.path);
+            let original_name = source
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| format!("{}.png", uuid::Uuid::new_v4()));
+            let dest = assets_dir.join(format!("{}-{}", uuid::Uuid::new_v4(), original_name));
+            if std::fs::copy(source, &dest).is_err() {
+                stored_images.push(image);
+                continue;
+            }
+            let path = dest.to_string_lossy().into_owned();
+            let size_bytes = std::fs::metadata(&path)
+                .map(|metadata| metadata.len())
+                .unwrap_or(0);
+            let _ = self.append_session_entry(&SessionEntry::Attachment {
+                file_id: uuid::Uuid::new_v4().to_string(),
+                original_name,
+                stored_path: path.clone(),
+                mime_type: image.mime_type.clone(),
+                kind: "image".to_string(),
+                size_bytes,
+                preview: None,
+                ts: ts.to_string(),
+            });
+            stored_images.push(blazer_common::llm::ImageAttachment {
+                path,
+                mime_type: image.mime_type,
+            });
+        }
+        stored_images
     }
 
     fn absorb_injection_images(&mut self, images: Vec<blazer_common::llm::ImageAttachment>) {
