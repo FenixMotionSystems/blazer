@@ -24,21 +24,21 @@
   const rows = $derived(summarize(spend.entries, view));
   const total = $derived(totals(spend.entries));
 
-  const periodLabel: Record<SpendPeriod, string> = {
+  const periodLabel = $derived<Record<SpendPeriod, string>>({
     today: copy.spendPeriod_today,
     week: copy.spendPeriod_week,
     month: copy.spendPeriod_month,
     quarter: copy.spendPeriod_quarter,
     year: copy.spendPeriod_year,
     all: copy.spendPeriod_all,
-  };
-  const viewLabel: Record<SpendView, string> = {
+  });
+  const viewLabel = $derived<Record<SpendView, string>>({
     models: copy.spendView_models,
     days: copy.spendView_days,
     kinds: copy.spendView_kinds,
     providers: copy.spendView_providers,
     conversation: copy.spendView_conversation,
-  };
+  });
 
   function pickPeriod(next: SpendPeriod) {
     if (next === period) return;

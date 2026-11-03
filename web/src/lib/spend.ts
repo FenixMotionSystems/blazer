@@ -151,6 +151,44 @@ export function totals(entries: LedgerEntry[]): SpendRow {
   return row;
 }
 
+export interface SessionSpend extends SpendRow {
+  sessionId: string;
+  /** The conversation's title, or a sentence when this surface never saw it. */
+  title: string;
+  /** True when the calls came from a sub-agent of that conversation. */
+  subagent: boolean;
+}
+
+/**
+ * The macro view: every conversation of the period, dearest first.
+ *
+ * Rows are named by title, never by the session id: the design (Javiju,
+ * 2026-09-27) asks for «todas las sesiones por su título». A conversation that
+ * this surface has never listed — one started in the TUI, or already deleted —
+ * has no title to show, and gets a sentence saying so instead of an id.
+ */
+export function summarizeSessions(
+  entries: LedgerEntry[],
+  titleFor: (sessionId: string) => string | null | undefined,
+  untitled: string,
+): SessionSpend[] {
+  const rows = new Map<string, SessionSpend>();
+  for (const entry of entries) {
+    const id = entry.session_id || '—';
+    let row = rows.get(id);
+    if (!row) {
+      const title = titleFor(id)?.trim();
+      row = { ...emptyRow(id), sessionId: id, title: title || untitled, subagent: false };
+      rows.set(id, row);
+    }
+    row.subagent ||= Boolean(entry.subagent);
+    add(row, entry);
+  }
+  return [...rows.values()].sort(
+    (a, b) => b.costUsd - a.costUsd || b.calls - a.calls || a.title.localeCompare(b.title),
+  );
+}
+
 /**
  * `$0.0526`, with a trailing `+` when some call had no price — the same
  * figure and the same rule as the TUI's `money()`.

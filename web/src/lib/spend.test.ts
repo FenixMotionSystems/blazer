@@ -4,6 +4,7 @@ import {
   periodStartDay,
   rowAmount,
   summarize,
+  summarizeSessions,
   toCsv,
   totals,
   type LedgerEntry,
@@ -106,6 +107,48 @@ describe('grouping', () => {
     expect(total.costUsd).toBeCloseTo(0.06, 6);
     expect(total.unpricedCalls).toBe(1);
     expect(rowAmount(total)).toBe('$0.0600+');
+  });
+});
+
+describe('sessions by title', () => {
+  test('conversations are named by their title, dearest first, never by their id', () => {
+    const titles: Record<string, string> = { s1: 'Avisos de Nexus', s2: 'Arreglos de la TUI' };
+    const rows = summarizeSessions(
+      [
+        entry({ session_id: 's1', cost_usd: 0.05 }),
+        entry({ session_id: 's2', cost_usd: 1.5 }),
+        entry({ session_id: 's2', cost_usd: 0.5, subagent: true }),
+      ],
+      (id) => titles[id],
+      'Sesión de otra superficie',
+    );
+    expect(rows.map((r) => [r.title, r.calls, r.costUsd, r.subagent])).toEqual([
+      ['Arreglos de la TUI', 2, 2, true],
+      ['Avisos de Nexus', 1, 0.05, false],
+    ]);
+    // The id is kept for the per-session breakdown, but it is never the label.
+    expect(rows[0].sessionId).toBe('s2');
+    expect(rows.map((r) => r.title).join(' ')).not.toContain('s2');
+  });
+
+  test('a conversation this surface never listed says so instead of showing an id', () => {
+    const rows = summarizeSessions(
+      [entry({ session_id: '0c2cde4a-44ee-4b80-89d3-4ae87fe03c4e', cost_usd: 0.3 })],
+      () => undefined,
+      'Sesión de otra superficie',
+    );
+    expect(rows[0].title).toBe('Sesión de otra superficie');
+    expect(rows[0].title).not.toContain('0c2cde4a');
+  });
+
+  test('a blank title falls back to the sentence, and the period total still adds up', () => {
+    const rows = summarizeSessions(
+      [entry({ session_id: 's1' }), entry({ session_id: 's2', cost_usd: 0.1 })],
+      () => '   ',
+      'Sin título',
+    );
+    expect(rows.map((r) => r.title)).toEqual(['Sin título', 'Sin título']);
+    expect(totals([entry({ cost_usd: 0.02 }), entry({ cost_usd: 0.04 })]).costUsd).toBeCloseTo(0.06);
   });
 });
 

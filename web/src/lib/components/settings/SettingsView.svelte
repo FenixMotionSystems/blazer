@@ -24,6 +24,7 @@
   import DesignSection from './sections/DesignSection.svelte';
   import ConnectorsSection from './sections/ConnectorsSection.svelte';
   import PermissionsSection from './sections/PermissionsSection.svelte';
+  import SpendSettings from './SpendSettings.svelte';
   import {
     settingsData,
     fetchAssets,
@@ -253,7 +254,7 @@
 
   const isServerMode = $derived(isServerConnectionMode(conn.config));
 
-  type SettingsSection = 'connection' | 'account' | 'providers' | 'routing' | 'research' | 'capabilities' | 'general' | 'design' | 'memory' | 'skills' | 'connectors' | 'permissions' | 'mcp' | 'assets';
+  type SettingsSection = 'connection' | 'account' | 'providers' | 'routing' | 'research' | 'capabilities' | 'general' | 'design' | 'memory' | 'skills' | 'connectors' | 'permissions' | 'mcp' | 'assets' | 'costs';
   let activeSection = $state<SettingsSection>(lastSection as SettingsSection);
   $effect(() => {
     lastSection = activeSection;
@@ -277,6 +278,7 @@
       { id: 'research'    as SettingsSection, label: copy.researchSettingsTitle, group: 'Modelos' },
       { id: 'capabilities' as SettingsSection, label: copy.capabilities, group: 'Modelos' },
       { id: 'connection'  as SettingsSection, label: copy.connection, group: 'Cuenta' },
+      { id: 'costs'       as SettingsSection, label: copy.spendCostsTitle, group: 'Cuenta' },
       { id: 'account'     as SettingsSection, label: copy.account, group: 'Cuenta' },
     ].filter((s) => s.id === 'general' || s.id === 'design' || s.id === 'connection' || isServerMode)
   );
@@ -354,6 +356,15 @@
 
     {#if activeSection === 'account' && isServerMode}
       <ApiKeysSection />
+    {/if}
+
+    {#if activeSection === 'costs' && isServerMode}
+      <section class="card">
+        <div class="card-label">{copy.spendCostsTitle}</div>
+        <p class="hint-box" style="margin:0">{copy.spendCostsIntro}</p>
+        <SpendSettings />
+        <p class="hint-box" style="margin:0">{copy.spendAccountsNote}</p>
+      </section>
     {/if}
 
     {#if activeSection === 'providers' && isServerMode}
