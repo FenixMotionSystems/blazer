@@ -5,6 +5,7 @@
   import NewAgentUnboundModal from '../agentes/NewAgentUnboundModal.svelte';
   import AgentProjectPanel from '../agentes/AgentProjectPanel.svelte';
   import SettingsView from '../settings/SettingsView.svelte';
+  import SpendModal from '../chat/SpendModal.svelte';
   import { requestMoveSessionToProject } from '$lib/stores/ws.svelte';
   import { copyFor } from '$lib/i18n';
 
@@ -42,6 +43,7 @@
           {:else if app.modal.type === 'moveSessionToProject'} {copy.moveToProject ?? 'Mover a proyecto'}
           {:else if app.modal.type === 'newAgentUnbound'} {copy.newAgent ?? 'Nuevo agente'}
           {:else if app.modal.type === 'settings'} {copy.settings}
+          {:else if app.modal.type === 'cost'} {copy.spendTitle}
           {/if}
         </span>
         <button class="close-btn" onclick={close}>×</button>
@@ -160,6 +162,8 @@
           <NewAgentUnboundModal />
         {:else if app.modal.type === 'settings'}
           <SettingsView />
+        {:else if app.modal.type === 'cost'}
+          <SpendModal />
         {/if}
 
       </div>

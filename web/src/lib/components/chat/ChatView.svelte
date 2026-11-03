@@ -346,8 +346,12 @@
       <ModelSelector tone="chat" />
     {/if}
     <div class="topbar-actions">
-      {#if costText}
-        <span class="session-cost" title={costTip}>{costText}</span>
+      {#if costText || isServerConnectionMode(conn.config)}
+        <button
+          class="session-cost"
+          title={costTip ? `${copy.spendOpen}\n${costTip}` : copy.spendOpen}
+          onclick={() => (app.modal = { type: 'cost' })}
+        >{costText || copy.spendTitle}</button>
       {/if}
       {#if activeProject}
         <button class="agent-edit-btn" title={copy.adjustAgent} onclick={() => app.modal = { type: 'agentProject', slug: activeProject.slug }}>
@@ -822,13 +826,17 @@
   white-space: nowrap;
 }
 .session-cost {
+  font: inherit;
   font-size: 12px;
   color: var(--text-3);
   font-variant-numeric: tabular-nums;
   padding: 0 4px;
-  cursor: default;
+  background: none;
+  border: none;
+  cursor: pointer;
   white-space: nowrap;
 }
+.session-cost:hover { color: var(--text-1); }
 .topbar-actions { margin-left: auto; display: flex; gap: 6px; align-items: center; flex-shrink: 0; }
 
 /* Agent project header */

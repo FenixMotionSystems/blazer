@@ -37,6 +37,7 @@ export type ModalPayload =
   | { type: 'moveSessionToProject'; sessionId: string }
   | { type: 'newAgentUnbound' }
   | { type: 'settings' }
+  | { type: 'cost' }
   | null;
 
 interface PersistedChatSession extends ChatSession {
