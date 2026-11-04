@@ -351,7 +351,10 @@ pub fn render_status_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     let outer = centered_rect(80, 85, f.area());
     let inner_width = outer.width.saturating_sub(2); // the two borders
     let lines = build_status_lines(&modal.report, inner_width, theme);
-    let area = shrink_to_content(outer, lines.len() as u16);
+    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false });
+    // Rows after wrapping, not lines: a long path takes several.
+    let rows = paragraph.line_count(inner_width);
+    let area = shrink_to_content(outer, u16::try_from(rows).unwrap_or(u16::MAX));
     app.modal_rendered_area = Some(area);
     f.render_widget(Clear, area);
     let block = hints::picker_block(
@@ -360,10 +363,7 @@ pub fn render_status_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
         area.width,
         theme,
     );
-    let paragraph = Paragraph::new(lines)
-        .block(block)
-        .wrap(Wrap { trim: false });
-    f.render_widget(paragraph, area);
+    f.render_widget(paragraph.block(block), area);
 }
 
 #[cfg(test)]
@@ -611,6 +611,23 @@ mod tests {
         assert!(screen.contains("queda"), "window line: {screen:?}");
         assert!(screen.contains("Caché"), "cache section: {screen:?}");
         assert!(screen.contains("lectura"), "cache read row: {screen:?}");
+    }
+
+    // The box used to be sized by logical lines while the paragraph wraps, so a
+    // path too long for one row pushed the last rows out of the frame.
+    #[test]
+    fn a_folder_that_wraps_does_not_push_the_cache_out_of_the_modal() {
+        let mut app = App::default();
+        app.open_status_modal();
+        let Some(AppModal::Status(modal)) = app.modal.as_mut() else {
+            panic!("the status modal is open");
+        };
+        modal.report.workspace = format!("/{}", "carpeta-larga/".repeat(30));
+
+        let (screen, _area) = render_status(&mut app, 120, 40);
+
+        assert!(screen.contains("Caché"), "cache section: {screen:?}");
+        assert!(screen.contains("escritura"), "last row: {screen:?}");
     }
 
     #[test]
