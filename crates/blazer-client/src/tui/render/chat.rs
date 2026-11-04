@@ -3255,9 +3255,9 @@ mod icon_width_tests {
     use unicode_width::UnicodeWidthStr;
 
     /// Measured on 04-11: with U+FE0F kitty advances two columns, and VTE and
-    /// xterm.js (VS Code) one, so an icon that needs the selector to be wide
-    /// moves the rest of its row in some terminals. Pictographs that are wide
-    /// by themselves advance two columns in all of them.
+    /// xterm.js (VS Code) one. `rehome` keeps the rest of the row in place either
+    /// way; pictographs wide by themselves also fill the same two cells in all
+    /// of them, so the tool column does not jitter from one terminal to another.
     #[test]
     fn every_icon_is_as_wide_as_the_terminal_draws_it() {
         let icons = blazer_common::tools::ToolType::all()
