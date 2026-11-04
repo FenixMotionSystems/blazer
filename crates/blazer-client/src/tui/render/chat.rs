@@ -721,7 +721,7 @@ fn build_message_lines(
                         let indicator_line = Line::from(vec![
                             Span::styled("  │ ", Style::default().fg(theme.bg_alt)),
                             Span::styled(
-                                format!("🖼️ {}  ", file_name),
+                                format!("📷 {}  ", file_name),
                                 Style::default().fg(theme.accent),
                             ),
                             Span::styled(
@@ -855,7 +855,7 @@ fn build_message_lines(
             let lead = "  ";
             let mut spans = vec![Span::styled(lead, Style::default())];
             for att in &msg.attachments {
-                let label = format!(" 🖼️ {} ", att.name);
+                let label = format!(" 📷 {} ", att.name);
                 let chip_style = if is_reminder {
                     Style::default().fg(theme.fg_dim).bg(theme.bg_alt)
                 } else {
@@ -1204,7 +1204,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                         let indicator_line = Line::from(vec![
                             Span::styled("  │ ", Style::default().fg(theme.bg_alt)),
                             Span::styled(
-                                format!("🖼️ {}  ", file_name),
+                                format!("📷 {}  ", file_name),
                                 Style::default().fg(theme.accent),
                             ),
                             Span::styled(
@@ -1243,7 +1243,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             if let Some(tool_start) = content.find("<tool") {
                 push_stream_lines(lines, &mut current_y, &content[..tool_start]);
                 lines.push(Line::from(vec![
-                    Span::styled("▌ ⚙️ ", Style::default().fg(theme.warning)),
+                    Span::styled("▌ 🔧 ", Style::default().fg(theme.warning)),
                     Span::styled(
                         tr!(app, "detecting-tool"),
                         Style::default()
@@ -3254,14 +3254,10 @@ mod icon_width_tests {
     use super::*;
     use unicode_width::UnicodeWidthStr;
 
-    /// A pictograph the terminal draws in two cells but `unicode-width` counts
-    /// as one shifts the rest of its row a column to the right: the text runs
-    /// into the chat's border, wraps onto the next row, and — because ratatui
-    /// only writes the cells it believes changed — the row's tail keeps
-    /// whatever was there before. That is how single letters came to float
-    /// where nothing was any more ("e", "d ]", a split scrollbar line,
-    /// 03-11), first on the tool rows. Every icon this UI puts on a row must
-    /// measure what the terminal draws: two columns.
+    /// Measured on 04-11: with U+FE0F kitty advances two columns, and VTE and
+    /// xterm.js (VS Code) one, so an icon that needs the selector to be wide
+    /// moves the rest of its row in some terminals. Pictographs that are wide
+    /// by themselves advance two columns in all of them.
     #[test]
     fn every_icon_is_as_wide_as_the_terminal_draws_it() {
         let icons = blazer_common::tools::ToolType::all()
@@ -3281,7 +3277,11 @@ mod icon_width_tests {
             assert_eq!(
                 UnicodeWidthStr::width(icon.as_str()),
                 2,
-                "{what}: {icon:?} measures one column and is drawn in two"
+                "{what}: {icon:?} is not two columns wide"
+            );
+            assert!(
+                !icon.contains('\u{fe0f}'),
+                "{what}: {icon:?} needs U+FE0F to be wide, and not every terminal honours it"
             );
         }
     }

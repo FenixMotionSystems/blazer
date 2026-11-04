@@ -1062,7 +1062,7 @@ fn build_lines(
 
     for warning in &view.warnings {
         lines.push(Line::from(Span::styled(
-            format!("⚠️ {warning}"),
+            format!("⚠ {warning}"),
             Style::default().fg(theme.warning),
         )));
     }

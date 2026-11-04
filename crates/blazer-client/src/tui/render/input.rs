@@ -48,7 +48,7 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
     };
     let image_count = app.active_session().map_or(0, |s| s.pending_images.len());
     let image_chip = if image_count > 0 {
-        format!(" 🖼️ {} ", image_count)
+        format!(" 📷 {} ", image_count)
     } else {
         String::new()
     };
@@ -288,7 +288,7 @@ pub fn attachment_icon(mime_type: &str) -> &'static str {
     } else if mime_type.starts_with("video/") {
         "🎬"
     } else {
-        "🖼️"
+        "📷"
     }
 }
 
@@ -647,16 +647,16 @@ mod input_render_tests {
     // says which kind of file it is.
     #[test]
     fn attachment_icon_follows_the_mime_type() {
-        assert_eq!(attachment_icon("image/png"), "🖼️");
-        assert_eq!(attachment_icon("image/jpeg"), "🖼️");
+        assert_eq!(attachment_icon("image/png"), "📷");
+        assert_eq!(attachment_icon("image/jpeg"), "📷");
         assert_eq!(attachment_icon("audio/mpeg"), "🎵");
         assert_eq!(attachment_icon("audio/wav"), "🎵");
         assert_eq!(attachment_icon("video/mp4"), "🎬");
         assert_eq!(attachment_icon("video/webm"), "🎬");
         // Unknown or empty MIME: the attachment is still shown, as an image —
         // ImageAttachment::from_path falls back to image/png.
-        assert_eq!(attachment_icon(""), "🖼️");
-        assert_eq!(attachment_icon("application/pdf"), "🖼️");
+        assert_eq!(attachment_icon(""), "📷");
+        assert_eq!(attachment_icon("application/pdf"), "📷");
     }
 
     #[test]

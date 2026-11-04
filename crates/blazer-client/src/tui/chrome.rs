@@ -525,7 +525,7 @@ fn status_summary(app: &App, theme: &Theme) -> (&'static str, String, ratatui::s
         .active_session()
         .map_or(false, |s| !s.pending_approvals.is_empty())
     {
-        return ("⚠️", tr!(app, "pending").to_string(), theme.warning);
+        return ("⚠", tr!(app, "pending").to_string(), theme.warning);
     }
 
     // Looking at ONE member — its own window, or the highlighted panel of the
@@ -550,7 +550,7 @@ fn status_summary(app: &App, theme: &Theme) -> (&'static str, String, ratatui::s
                 );
             }
             if !member.pending_approvals.is_empty() {
-                return ("⚠️", tr!(app, "pending").to_string(), theme.warning);
+                return ("⚠", tr!(app, "pending").to_string(), theme.warning);
             }
             if !member.is_agent_running && member.streaming_response.is_none() {
                 return (
@@ -596,7 +596,7 @@ fn status_summary(app: &App, theme: &Theme) -> (&'static str, String, ratatui::s
             };
             ("◐", ctx, theme.primary)
         }
-        AppStatus::WaitingApproval => ("⚠️", tr!(app, "pending").to_string(), theme.warning),
+        AppStatus::WaitingApproval => ("⚠", tr!(app, "pending").to_string(), theme.warning),
         AppStatus::WaitingUserInput => (
             "✋",
             tr!(app, "status-waiting-user").to_string(),

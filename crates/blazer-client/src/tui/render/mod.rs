@@ -131,6 +131,39 @@ pub(crate) fn timed<T>(idx: usize, body: impl FnOnce() -> T) -> T {
     out
 }
 
+/// Take U+FE0F out of a finished frame. See the test below.
+pub fn drop_emoji_selectors(buffer: &mut ratatui::buffer::Buffer) {
+    for cell in &mut buffer.content {
+        if cell.symbol().contains('\u{fe0f}') {
+            let plain = cell.symbol().replace('\u{fe0f}', "");
+            cell.set_symbol(&plain);
+        }
+    }
+}
+
+#[cfg(test)]
+mod emoji_selector_tests {
+    use super::drop_emoji_selectors;
+    use ratatui::{buffer::Buffer, layout::Rect, style::Style};
+
+    /// The selector makes a character two columns wide for the app and for
+    /// kitty, and one for VTE and VS Code (measured 04-11): everything after
+    /// it lands a column to the left there, and the tail of the row keeps what
+    /// it had. Models write these too (⚠️ ✔️ ➡️), so it is the frame that drops
+    /// them: without it every terminal agrees the character is one column.
+    #[test]
+    fn what_follows_a_selector_stays_in_its_column_in_every_terminal() {
+        let mut buffer = Buffer::empty(Rect::new(0, 0, 6, 1));
+        buffer.set_string(0, 0, "\u{26a0}\u{fe0f}x", Style::default());
+
+        drop_emoji_selectors(&mut buffer);
+
+        assert_eq!(buffer[(0, 0)].symbol(), "\u{26a0}");
+        assert_eq!(buffer[(1, 0)].symbol(), " ");
+        assert_eq!(buffer[(2, 0)].symbol(), "x");
+    }
+}
+
 pub fn ui(f: &mut Frame, app: &mut App) {
     let theme = app.theme.clone();
 

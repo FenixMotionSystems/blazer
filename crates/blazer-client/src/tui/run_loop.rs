@@ -756,7 +756,12 @@ where
                 terminal.clear()?;
             }
             render::timed(render::SECTION_TERMINAL_DRAW, || {
-                terminal.draw(|f| render::ui(f, &mut app)).map(|_| ())
+                terminal
+                    .draw(|f| {
+                        render::ui(f, &mut app);
+                        render::drop_emoji_selectors(f.buffer_mut());
+                    })
+                    .map(|_| ())
             })?;
             let terminal_title =
                 render::timed(render::SECTION_TERMINAL_TITLE, || app.terminal_title());
