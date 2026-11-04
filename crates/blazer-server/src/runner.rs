@@ -210,7 +210,6 @@ fn read_binding(path: &Path, session_id: &str) -> Option<SessionBinding> {
     load_bindings(path).get(session_id).cloned()
 }
 
-/// Public accessor for the handler (which session has which home/active).
 /// The workspace a tool call should run in from now on: the one the session's
 /// binding holds when it differs from the id the agent was built with and is
 /// still there, otherwise the id it was built with.
@@ -234,6 +233,7 @@ pub fn workspace_for_call<'a>(
     }
 }
 
+/// Public accessor for the handler (which session has which home/active).
 pub fn get_binding(dir: &Path, session_id: &str) -> Option<SessionBinding> {
     read_binding(&bindings_file(dir), session_id)
 }
