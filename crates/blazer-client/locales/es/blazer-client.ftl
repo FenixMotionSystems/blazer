@@ -312,7 +312,6 @@ input-title = Mensaje
 input-title-reminder = Recordatorio
 reminder-label = Recordatorio
 recap-label = Resumen
-question-label = Pregunta
 recap-generating = Generando recap…
 recap-too-short = Aún no hay conversación suficiente para resumir.
 recap-error = No se pudo generar el resumen: { $error }

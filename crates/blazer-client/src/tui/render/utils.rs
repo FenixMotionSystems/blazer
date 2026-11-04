@@ -457,17 +457,73 @@ pub fn skill_load_name(tool: &ToolExecution) -> Option<&str> {
 }
 
 /// Whether a tool call is the agent asking the person something.
-///
-/// That exchange is drawn as the question itself (the prompt while it is open,
-/// a question card once answered), so a tool row for it would only tell the
-/// same thing a second time, as a call with a `[diff]` that opens raw output.
 pub fn is_question_tool(tool_name: &str) -> bool {
     ToolType::from_name(tool_name) == Some(ToolType::AskUser)
 }
 
-/// A message with nothing to draw once its question calls are left out: no
-/// text, no visible reasoning, and no tool other than the question.
-pub fn is_question_only_message(msg: &blazer_common::ChatMessage, show_thinking: bool) -> bool {
+/// An answered `ask_user`, read back from the call itself: what was asked, the
+/// choices offered, and what the person answered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuestionCard {
+    pub question: String,
+    pub options: Vec<String>,
+    pub answer: String,
+    /// Which of `options` the answer picked, when it picked one.
+    pub selected: Option<usize>,
+}
+
+/// How a tool call is drawn in the transcript.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolRow {
+    /// The ordinary tool row.
+    Normal,
+    /// Nothing: a question that is still open. The prompt box already shows it.
+    Hidden,
+    /// An answered question, drawn as the question and its answer.
+    Question(QuestionCard),
+}
+
+/// Decide how `tool` is drawn.
+///
+/// The card is drawn from the call, not from a message made on the side: the
+/// call is what a session file keeps, so a live turn and a reopened session
+/// are one picture. A question that did not end in an answer (failed, cancelled,
+/// no interactive host, an output in a shape this build does not know) keeps
+/// the ordinary row, because that row is where a failure is seen.
+pub fn tool_row(tool: &ToolExecution) -> ToolRow {
+    if !is_question_tool(&tool.tool_name) {
+        return ToolRow::Normal;
+    }
+    let Some(result) = &tool.result else {
+        return match tool.status {
+            ToolStatus::Pending | ToolStatus::Running { .. } | ToolStatus::AwaitingApproval => {
+                ToolRow::Hidden
+            }
+            _ => ToolRow::Normal,
+        };
+    };
+    if !result.success || matches!(tool.status, ToolStatus::Error { .. } | ToolStatus::Rejected) {
+        return ToolRow::Normal;
+    }
+    let Ok(request) = blazer_core::tools::parse_ask_user_request(&tool.args) else {
+        return ToolRow::Normal;
+    };
+    match blazer_core::tools::parse_ask_user_answer(&request.question, &result.output) {
+        Some((answer, selected)) => ToolRow::Question(QuestionCard {
+            question: request.question,
+            options: request.options,
+            answer,
+            selected,
+        }),
+        None => ToolRow::Normal,
+    }
+}
+
+/// A message with nothing to draw: no text, no visible reasoning, and only
+/// calls that are drawn as nothing (an open question that its turn left
+/// behind, say). Without this it would still take a "Blazer" header and a
+/// separator.
+pub fn message_draws_nothing(msg: &blazer_common::ChatMessage, show_thinking: bool) -> bool {
     matches!(msg.role, blazer_common::MessageRole::Assistant)
         && msg.content.trim().is_empty()
         && !(show_thinking
@@ -476,7 +532,7 @@ pub fn is_question_only_message(msg: &blazer_common::ChatMessage, show_thinking:
                 .as_deref()
                 .is_some_and(|t| !t.trim().is_empty()))
         && !msg.tools.is_empty()
-        && msg.tools.iter().all(|t| is_question_tool(&t.tool_name))
+        && msg.tools.iter().all(|t| tool_row(t) == ToolRow::Hidden)
 }
 
 /// What a tool call will do, in one line, for the tool's row in the chat and

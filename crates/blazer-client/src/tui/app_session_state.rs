@@ -807,16 +807,6 @@ impl App {
     }
 
     pub(super) fn push_system_message(&mut self, content: impl Into<String>) {
-        self.push_system_message_of_kind(content, None);
-    }
-
-    /// A `System` message that draws with its own header instead of the
-    /// generic "System" one (see `kind` in `ChatMessage`).
-    pub(super) fn push_system_message_of_kind(
-        &mut self,
-        content: impl Into<String>,
-        kind: Option<&str>,
-    ) {
         if let Some(s) = self.active_session_mut() {
             s.messages.push(ChatMessage {
                 id: uuid::Uuid::new_v4().to_string(),
@@ -825,7 +815,7 @@ impl App {
                 thinking: None,
                 tools: vec![],
                 attachments: vec![],
-                kind: kind.map(str::to_string),
+                kind: None,
                 timestamp: chrono::Local::now().into(),
             });
         }
@@ -1068,9 +1058,17 @@ impl App {
                         .unwrap_or_else(|_| chrono::Utc::now());
                     let is_agent_result_tool =
                         matches!(name.as_str(), "sub_agent_result" | "swarm_member_result");
-                    let tool_success = !is_agent_result_tool
-                        || (args.get("status").and_then(|value| value.as_str()) != Some("error")
-                            && !result.trim_start().starts_with("sub_agent error:"));
+                    // A session file keeps no success flag, only the result
+                    // text, and the agent writes every failure as "Error: …".
+                    // A question that failed must read back as failed, or the
+                    // question card would swallow it.
+                    let question_failed =
+                        render::utils::is_question_tool(name) && result.starts_with("Error: ");
+                    let tool_success = !question_failed
+                        && (!is_agent_result_tool
+                            || (args.get("status").and_then(|value| value.as_str())
+                                != Some("error")
+                                && !result.trim_start().starts_with("sub_agent error:")));
                     let tool = ToolExecution {
                         id: uuid::Uuid::new_v4().to_string(),
                         tool_name: name.clone(),

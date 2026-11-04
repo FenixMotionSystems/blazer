@@ -456,12 +456,6 @@ impl App {
             return;
         };
 
-        // What stays in the transcript is the question as the person saw it:
-        // the text and the choices offered.
-        let mut question_text = question.question.trim().to_string();
-        for (index, option) in question.options.iter().enumerate() {
-            question_text.push_str(&format!("\n{}. {}", index + 1, option));
-        }
         let is_freeform_selected =
             question.allow_freeform && question.selected_option == Some(question.options.len());
         let answer = if is_freeform_selected {
@@ -499,8 +493,8 @@ impl App {
             }
         }
 
-        self.push_system_message_of_kind(question_text, Some(QUESTION_KIND));
-        self.push_user_message(answer);
+        // Nothing is pushed to the transcript here: the call's own record
+        // (question and answer) is what draws the card, live and on reload.
         if let Some(s) = self.active_session_mut() {
             s.pending_user_question = None;
             s.input.clear();

@@ -110,10 +110,72 @@ pub fn render_ask_user_response(
     output
 }
 
+/// The inverse of [`render_ask_user_response`]: the answer (and the option it
+/// picked, zero-based) out of what a finished `ask_user` call recorded. `None`
+/// when `output` is not in that shape — a failure, or a record from before the
+/// format settled — so the caller shows it as it is.
+///
+/// This lives beside the writer so the two cannot drift apart: a transcript
+/// that is rebuilt from a session file has nothing but this text to go on.
+pub fn parse_ask_user_answer(question: &str, output: &str) -> Option<(String, Option<usize>)> {
+    let rest = output
+        .strip_prefix("Question: ")?
+        .strip_prefix(question.trim())?
+        .strip_prefix("\nAnswer: ")?;
+    let rest = rest.strip_suffix('\n').unwrap_or(rest);
+    let (answer, selected) = match rest.rsplit_once('\n') {
+        Some((answer, last)) => match last
+            .strip_prefix("Selected option: ")
+            .and_then(|n| n.parse::<usize>().ok())
+            .and_then(|n| n.checked_sub(1))
+        {
+            Some(index) => (answer, Some(index)),
+            None => (rest, None),
+        },
+        None => (rest, None),
+    };
+    Some((answer.to_string(), selected))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn request(question: &str, options: &[&str]) -> AskUserRequest {
+        AskUserRequest {
+            question: question.to_string(),
+            options: options.iter().map(|o| o.to_string()).collect(),
+            allow_freeform: true,
+        }
+    }
+
+    #[test]
+    fn the_recorded_answer_reads_back_as_written() {
+        let request = request("¿Cuál?\nRespuesta: la que sea", &["uno", "dos"]);
+        for (answer, selected) in [
+            ("dos", Some(1)),
+            ("algo libre", None),
+            ("varias\nlíneas", None),
+            ("Selected option: 7 pero tecleado", None),
+        ] {
+            let output = render_ask_user_response(&request, answer, selected);
+            assert_eq!(
+                parse_ask_user_answer(&request.question, &output),
+                Some((answer.to_string(), selected)),
+                "{output:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn output_that_is_not_an_answer_does_not_parse() {
+        assert_eq!(
+            parse_ask_user_answer("¿Cuál?", "Error: AskUser no está disponible"),
+            None
+        );
+        assert_eq!(parse_ask_user_answer("¿Cuál?", "Seguimos"), None);
+    }
 
     #[test]
     fn parse_request_defaults_freeform() {

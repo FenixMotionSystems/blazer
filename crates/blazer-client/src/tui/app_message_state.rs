@@ -285,7 +285,7 @@ impl App {
         lang: &LanguageIdentifier,
         tool_results: &[ToolExecution],
     ) -> String {
-        // The question call is drawn as the question, never as activity.
+        // The question call is drawn as the question card, never as activity.
         let tool_results: Vec<&ToolExecution> = tool_results
             .iter()
             .filter(|tool| !crate::tui::render::utils::is_question_tool(&tool.tool_name))
