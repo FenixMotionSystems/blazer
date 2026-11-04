@@ -9,7 +9,8 @@ use crate::tui::render::height_cache::{
     collapsed_tools_hash_for_msg, tools_state_hash_for_msg, MessageRenderKey,
 };
 use crate::tui::render::utils::{
-    format_tool_args_summary, skill_load_name, tool_card_parts, tool_card_summary,
+    format_tool_args_summary, message_draws_nothing, skill_load_name, tool_card_parts,
+    tool_card_summary, tool_row, QuestionCard, ToolRow,
 };
 use crate::tui::theme::{lerp_rgb, Theme};
 use crate::tui::utils::*;
@@ -282,6 +283,9 @@ fn build_message_lines(
     } = input;
     #[cfg(test)]
     BUILDS.with(|b| b.set(b.get() + 1));
+    if message_draws_nothing(msg, show_thinking) {
+        return;
+    }
     let mut current_y: u16 = 0;
 
     {
@@ -449,6 +453,14 @@ fn build_message_lines(
 
         // Tools
         for tool in &msg.tools {
+            match tool_row(tool) {
+                ToolRow::Hidden => continue,
+                ToolRow::Question(card) => {
+                    question_card_lines(&card, theme, inner.width as usize, lines, &mut current_y);
+                    continue;
+                }
+                ToolRow::Normal => {}
+            }
             let is_collapsed = collapsed_tools.contains(&tool.id);
             let actual_path = tool.args.get("path").and_then(|v| v.as_str()).unwrap_or("");
             let is_read_only = tool.tool_name == "read_file";
@@ -968,6 +980,17 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
         // every other layout-changing transition is part of the cache key.
         let cacheable = !has_running_tool;
 
+        // Draws nothing at all, so it gets no row and no separator either.
+        // Its slot stays in `layouts` so indexes keep matching `messages`.
+        if message_draws_nothing(msg, show_thinking) {
+            layouts.push(MsgLayout {
+                y_offset: current_y,
+                rows: 0,
+                has_separator: false,
+            });
+            continue;
+        }
+
         let has_separator = rendered_any;
         if has_separator {
             current_y += 1;
@@ -1063,7 +1086,10 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
     let lines = &mut tail_lines;
     if let Some(stream) = session.and_then(|s| s.streaming_response.as_ref()) {
         let has_content = !stream.thinking.is_empty()
-            || !stream.tool_results.is_empty()
+            || stream
+                .tool_results
+                .iter()
+                .any(|t| tool_row(t) != ToolRow::Hidden)
             || !stream.content.is_empty();
         if !has_content {
             // Nothing to show yet — skip rendering (avoids blank separator flash)
@@ -1129,6 +1155,20 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             }
 
             for tool in &stream.tool_results {
+                match tool_row(tool) {
+                    ToolRow::Hidden => continue,
+                    ToolRow::Question(card) => {
+                        question_card_lines(
+                            &card,
+                            theme,
+                            inner.width as usize,
+                            lines,
+                            &mut current_y,
+                        );
+                        continue;
+                    }
+                    ToolRow::Normal => {}
+                }
                 let tool_icon_str = ToolType::from_name(&tool.tool_name)
                     .map(|tt| tt.icon().to_string())
                     .unwrap_or_else(|| blazer_common::tools::FALLBACK_TOOL_ICON.to_string());
@@ -1780,6 +1820,55 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
     }
 }
 
+/// An answered question as transcript rows: the question, the choices that were
+/// offered with the picked one marked, or the typed answer when none was picked.
+/// The answer is drawn once: as the marked choice or as its own row, never both.
+fn question_card_lines(
+    card: &QuestionCard,
+    theme: &Theme,
+    width: usize,
+    lines: &mut Vec<Line<'static>>,
+    current_y: &mut u16,
+) {
+    let text_width = width.saturating_sub(4);
+    for (i, row) in crate::tui::messages::wrap_plain_text(&card.question, text_width)
+        .into_iter()
+        .enumerate()
+    {
+        let lead = if i == 0 { "  ? " } else { "    " };
+        lines.push(Line::from(vec![
+            Span::styled(lead, Style::default().fg(theme.warning)),
+            Span::styled(row, Style::default().fg(theme.fg)),
+        ]));
+        *current_y += 1;
+    }
+    for (index, option) in card.options.iter().enumerate() {
+        let picked = card.selected == Some(index);
+        let (mark, style) = if picked {
+            ("  ● ", Style::default().fg(theme.success))
+        } else {
+            ("    ", Style::default().fg(theme.fg_dim))
+        };
+        lines.push(Line::from(Span::styled(
+            format!("{mark}{}  {}", index + 1, option),
+            style,
+        )));
+        *current_y += 1;
+    }
+    let picked_an_option = card
+        .selected
+        .is_some_and(|index| index < card.options.len());
+    if !picked_an_option {
+        for row in crate::tui::messages::wrap_plain_text(&card.answer, text_width) {
+            lines.push(Line::from(vec![
+                Span::styled("  ▶ ", Style::default().fg(theme.primary)),
+                Span::styled(row, Style::default().fg(theme.fg)),
+            ]));
+            *current_y += 1;
+        }
+    }
+}
+
 pub fn push_wrapped_prefixed_lines(
     lines: &mut Vec<Line<'_>>,
     current_y: &mut u16,
@@ -1937,18 +2026,23 @@ pub(crate) fn selected_transcript_text(app: &App) -> Option<String> {
 
     let mut out: Vec<String> = Vec::new();
     let mut y: usize = 0;
-    for (msg_idx, msg) in session.messages.iter().enumerate() {
+    let mut drawn_any = false;
+    for msg in session.messages.iter() {
         if y > end.content_line {
             break;
         }
+        if message_draws_nothing(msg, session.show_thinking) {
+            continue;
+        }
         // Separator visual row between messages (mirrors Pass 1's
         // `current_y += 1` in render_chat_area).
-        if msg_idx > 0 {
+        if drawn_any {
             if y >= start.content_line {
                 push_selection_row(&mut out, "", start, end, y);
             }
             y += 1;
         }
+        drawn_any = true;
 
         let input = MessageRenderInput {
             app,

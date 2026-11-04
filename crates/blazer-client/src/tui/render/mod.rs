@@ -257,8 +257,12 @@ pub fn ui(f: &mut Frame, app: &mut App) {
     let card_area_height = (sub_agents.len() as u16 * 3).min(layout[2].height.saturating_sub(6));
     // The todo strip sits between the conversation and the sub-agent cards:
     // what the agent is working through, where you look for what it is doing.
+    // While the agent waits for an answer the question needs every row the chat
+    // has (heading, wrapped text, up to eight options): the strip is context,
+    // the question is blocking.
     let todo_height = app
         .active_session()
+        .filter(|session| session.pending_user_question.is_none())
         .map(|session| todos::strip_height(&session.todos, layout[2].height))
         .unwrap_or(0);
     let mut chat_constraints = vec![Constraint::Min(0)];
@@ -807,5 +811,365 @@ mod swarm_panel_rect_lifetime_tests {
             app.scroll_anim.is_some(),
             "the wheel must smooth-scroll the coordinator's own transcript"
         );
+    }
+}
+
+#[cfg(test)]
+mod ask_user_screen_tests {
+    use super::*;
+    use blazer_common::{ToolExecution, ToolExecutionResult, ToolMetadata, ToolStatus};
+    use blazer_core::todo::{TodoItem, TodoPriority, TodoStatus};
+    use ratatui::{backend::TestBackend, Terminal};
+
+    fn todo(id: u32, status: TodoStatus) -> TodoItem {
+        TodoItem {
+            id,
+            title: format!("tarea {id}"),
+            status,
+            priority: TodoPriority::Medium,
+            created_at: 0,
+            completed_at: None,
+        }
+    }
+
+    const QUESTION: &str = "¿Qué vía seguimos con el arreglo?";
+
+    fn question_args() -> serde_json::Value {
+        serde_json::json!({"question": QUESTION, "options": ["Vía lenta", "Vía rápida"]})
+    }
+
+    /// The output the agent really records for an answered `ask_user`.
+    fn answered_output(answer: &str, selected: Option<usize>) -> String {
+        let request = blazer_core::tools::parse_ask_user_request(&question_args()).unwrap();
+        blazer_core::tools::render_ask_user_response(&request, answer, selected)
+    }
+
+    fn ask_user_tool(output: String, success: bool) -> ToolExecution {
+        ToolExecution {
+            id: "ask-1".into(),
+            tool_name: "ask_user".into(),
+            args: question_args(),
+            status: if success {
+                ToolStatus::Success { duration_ms: 5 }
+            } else {
+                ToolStatus::Error {
+                    message: "failed".into(),
+                }
+            },
+            result: Some(ToolExecutionResult {
+                success,
+                output,
+                error: None,
+                metadata: ToolMetadata::default(),
+            }),
+        }
+    }
+
+    fn screen(app: &mut App, w: u16, h: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        // Two frames: the first primes the scroll bookkeeping, as live.
+        for _ in 0..2 {
+            terminal.draw(|f| ui(f, app)).unwrap();
+        }
+        let buf = terminal.backend().buffer().clone();
+        (0..h)
+            .map(|y| {
+                (0..w)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    fn app_with_todos() -> App {
+        let mut app = App::default();
+        app.startup_complete = true;
+        let s = app.active_session_mut().unwrap();
+        s.todos = vec![
+            todo(1, TodoStatus::Done),
+            todo(2, TodoStatus::Pending),
+            todo(3, TodoStatus::Pending),
+            todo(4, TodoStatus::Pending),
+            todo(5, TodoStatus::Pending),
+            todo(6, TodoStatus::Pending),
+        ];
+        app
+    }
+
+    fn joined(rows: &[String]) -> String {
+        rows.join("\n")
+    }
+
+    fn long_question(app: &mut App) {
+        let s = app.active_session_mut().unwrap();
+        s.pending_user_question = Some(crate::tui::models::PendingUserQuestion {
+            question: "¿Cómo prefieres que siga con el arreglo? Hay varias vías y conviene \
+                       decidir antes de tocar nada más en el árbol de trabajo"
+                .into(),
+            options: (1..=7).map(|i| format!("Opción {i}")).collect(),
+            allow_freeform: true,
+            selected_option: Some(0),
+            freeform_input: String::new(),
+            freeform_cursor: 0,
+        });
+    }
+
+    // The task strip took five rows from the chat while the agent was waiting
+    // for an answer, so on a normal terminal the top of the question (its
+    // heading and the start of the text) scrolled out of view.
+    #[test]
+    fn a_pending_question_keeps_every_row_the_task_strip_used_to_take() {
+        let mut app = app_with_todos();
+        long_question(&mut app);
+        let rows = screen(&mut app, 80, 22);
+        let text = joined(&rows);
+        assert!(
+            text.contains("Necesito tu respuesta"),
+            "heading cut:\n{text}"
+        );
+        assert!(text.contains("Hay varias vías"), "question cut:\n{text}");
+        assert!(text.contains("Opción 7"), "options cut:\n{text}");
+        assert!(!text.contains("Tareas"), "strip still drawn:\n{text}");
+    }
+
+    #[test]
+    fn the_task_strip_comes_back_once_the_question_is_answered() {
+        let mut app = app_with_todos();
+        let text = joined(&screen(&mut app, 80, 22));
+        assert!(text.contains("Tareas 1/6"), "{text}");
+    }
+
+    // Answering used to leave a `System` notice ("Pregunta del agente: …") and,
+    // right below the answer, the `ask_user` tool row with its `[diff]` — the
+    // same exchange told twice, the second time as a tool call.
+    /// What a session file really holds for a turn that asked a question, read
+    /// back through the same conversion a reopened session goes through (and
+    /// through JSON, as on disk).
+    fn reloaded_messages(result: &str) -> Vec<blazer_common::ChatMessage> {
+        use blazer_core::session::SessionEntry;
+        let ts = chrono::Utc::now().to_rfc3339();
+        let entries = vec![
+            SessionEntry::User {
+                content: "arregla lo de la TUI".into(),
+                ts: ts.clone(),
+                kind: None,
+            },
+            SessionEntry::Assistant {
+                content: "Antes de seguir tengo una duda.".into(),
+                thinking: None,
+                ts: ts.clone(),
+                input_tokens: None,
+                output_tokens: None,
+                model: None,
+                provider: None,
+                kind: None,
+            },
+            SessionEntry::ToolCall {
+                name: "ask_user".into(),
+                args: question_args(),
+                result: result.into(),
+                ts: ts.clone(),
+            },
+            SessionEntry::Assistant {
+                content: "Vale, sigo.".into(),
+                thinking: None,
+                ts,
+                input_tokens: None,
+                output_tokens: None,
+                model: None,
+                provider: None,
+                kind: None,
+            },
+        ];
+        let on_disk: Vec<SessionEntry> =
+            serde_json::from_str(&serde_json::to_string(&entries).unwrap()).unwrap();
+        App::session_entries_to_chat_messages(&on_disk, &crate::tui::i18n::lang_es())
+    }
+
+    fn screen_of(messages: Vec<blazer_common::ChatMessage>) -> String {
+        let mut app = App::default();
+        app.startup_complete = true;
+        app.active_session_mut().unwrap().messages = messages;
+        joined(&screen(&mut app, 80, 24))
+    }
+
+    fn assert_once(text: &str, needle: &str) {
+        assert_eq!(
+            text.matches(needle).count(),
+            1,
+            "{needle:?} should appear exactly once:\n{text}"
+        );
+    }
+
+    // Reopening a session used to bring back only the `ask_user` call, and the
+    // question card was a local message that was never saved: with the call
+    // hidden, the question and the answer simply were not there.
+    #[test]
+    fn a_reopened_session_shows_the_question_and_its_answer_once() {
+        let text = screen_of(reloaded_messages(&answered_output("Vía rápida", Some(1))));
+        assert_once(&text, QUESTION);
+        assert_once(&text, "Vía lenta");
+        assert_once(&text, "Vía rápida");
+        assert_once(&text, "Vale, sigo.");
+        assert!(!text.contains("ask_user"), "tool row drawn:\n{text}");
+        assert!(!text.contains("[diff]"), "{text}");
+        assert!(!text.contains("System"), "{text}");
+        assert!(!text.contains("Answer:"), "raw tool output drawn:\n{text}");
+    }
+
+    #[test]
+    fn a_typed_answer_is_shown_once_under_the_question() {
+        let text = screen_of(reloaded_messages(&answered_output(
+            "Mejor una tercera",
+            None,
+        )));
+        assert_once(&text, QUESTION);
+        assert_once(&text, "Mejor una tercera");
+    }
+
+    // A call that failed (no interactive host, cancelled, disabled) is the one
+    // thing the card must not swallow.
+    #[test]
+    fn a_failed_question_call_stays_visible_after_reopening() {
+        let text = screen_of(reloaded_messages(
+            "Error: AskUser no está disponible sin un host interactivo.",
+        ));
+        assert!(text.contains("ask_user"), "failure hidden:\n{text}");
+        assert!(
+            text.contains("no está disponible"),
+            "reason hidden:\n{text}"
+        );
+        assert!(text.contains('✗'), "not marked as failed:\n{text}");
+    }
+
+    #[test]
+    fn a_failed_question_call_stays_visible_live() {
+        let mut app = App::default();
+        app.startup_complete = true;
+        let mut stream = crate::tui::models::StreamingResponse::new();
+        stream.tool_results.push(ask_user_tool(
+            "Error: AskUser no está disponible sin un host interactivo.".into(),
+            false,
+        ));
+        app.active_session_mut().unwrap().streaming_response = Some(stream);
+        let text = joined(&screen(&mut app, 80, 24));
+        assert!(text.contains("ask_user"), "failure hidden:\n{text}");
+        assert!(text.contains('✗'), "{text}");
+    }
+
+    // Live and reopened must be the same picture: the card comes from the call
+    // itself, so answering does not also push a message for the answer.
+    #[test]
+    fn answering_live_draws_the_same_card_once_and_no_extra_messages() {
+        let mut app = app_with_todos();
+        long_question(&mut app);
+        app.active_session_mut()
+            .unwrap()
+            .pending_user_question
+            .as_mut()
+            .unwrap()
+            .selected_option = Some(1);
+        app.submit_pending_user_answer();
+        assert!(
+            app.active_session().unwrap().messages.is_empty(),
+            "answering must not add transcript messages of its own"
+        );
+
+        // The agent's own record of the call arrives and settles.
+        let mut stream = crate::tui::models::StreamingResponse::new();
+        stream
+            .tool_results
+            .push(ask_user_tool(answered_output("Vía rápida", Some(1)), true));
+        stream.content = "Vale, sigo.".into();
+        app.active_session_mut().unwrap().streaming_response = Some(stream);
+
+        let text = joined(&screen(&mut app, 80, 30));
+        assert_once(&text, QUESTION);
+        assert_once(&text, "Vía rápida");
+        assert!(!text.contains("ask_user"), "{text}");
+        assert!(!text.contains("[diff]"), "{text}");
+        assert!(
+            !text.contains("You"),
+            "the answer was echoed as a message:\n{text}"
+        );
+    }
+
+    // While the question is open the prompt box is the only thing on screen
+    // for it: the call has no result yet and draws nothing, not even a lone
+    // "Blazer" header.
+    #[test]
+    fn an_open_question_call_draws_nothing_in_the_transcript() {
+        let mut app = app_with_todos();
+        let mut stream = crate::tui::models::StreamingResponse::new();
+        let mut tool = ask_user_tool(String::new(), true);
+        tool.status = ToolStatus::Running {
+            percent: 0,
+            elapsed_ms: 10,
+        };
+        tool.result = None;
+        stream.tool_results.push(tool);
+        app.active_session_mut().unwrap().streaming_response = Some(stream);
+        let text = joined(&screen(&mut app, 80, 22));
+        assert!(!text.contains("ask_user"), "{text}");
+        assert!(!text.contains("Blazer"), "empty header drawn:\n{text}");
+
+        // The same call left unanswered in a settled message.
+        let mut app = App::default();
+        app.startup_complete = true;
+        let mut open = ask_user_tool(String::new(), true);
+        open.status = ToolStatus::Running {
+            percent: 0,
+            elapsed_ms: 10,
+        };
+        open.result = None;
+        let s = app.active_session_mut().unwrap();
+        for (id, content, tools) in [
+            ("open", "", vec![open]),
+            ("after", "MARCADOR-POSTERIOR", vec![]),
+        ] {
+            s.messages.push(blazer_common::ChatMessage {
+                id: id.into(),
+                role: blazer_common::MessageRole::Assistant,
+                content: content.into(),
+                thinking: None,
+                tools,
+                attachments: vec![],
+                kind: None,
+                timestamp: chrono::Utc::now(),
+            });
+        }
+        let text = joined(&screen(&mut app, 80, 22));
+        assert_eq!(text.matches("Blazer").count(), 1, "{text}");
+        assert!(text.contains("MARCADOR-POSTERIOR"), "{text}");
+    }
+
+    // Heights, scroll and the text selection are all measured from the lines
+    // the card is drawn with, so the last row must still be reachable after a
+    // long transcript with cards in it.
+    #[test]
+    fn question_cards_do_not_push_the_last_line_off_screen() {
+        let mut messages = Vec::new();
+        for _ in 0..6 {
+            messages.extend(reloaded_messages(&answered_output("Vía rápida", Some(1))));
+        }
+        messages.push(blazer_common::ChatMessage {
+            id: "last".into(),
+            role: blazer_common::MessageRole::Assistant,
+            content: "MARCADOR-FINAL-VISIBLE".into(),
+            thinking: None,
+            tools: vec![],
+            attachments: vec![],
+            kind: None,
+            timestamp: chrono::Utc::now(),
+        });
+        let text = screen_of(messages);
+        assert!(text.contains("MARCADOR-FINAL-VISIBLE"), "{text}");
+    }
+
+    #[test]
+    fn the_question_call_is_not_summarised_as_tool_activity() {
+        let lang = App::default().lang.clone();
+        let tool = ask_user_tool(answered_output("Vía rápida", Some(1)), true);
+        assert_eq!(App::summarize_tool_activity(&lang, &[tool]), "");
     }
 }

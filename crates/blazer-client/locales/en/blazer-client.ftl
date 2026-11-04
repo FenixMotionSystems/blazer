@@ -400,7 +400,6 @@ esc-cancel = Esc Cancel
 user-question-hint-options = ↑↓ or 1..9 to choose · Enter send · Esc cancel
 user-question-hint-freeform = Type your response · Enter send · Esc cancel
 user-question-need-answer = I need an answer before continuing.
-user-question-from-agent = Agent question: { $question }
 agent-fallback = agent
 subagent-type-fallback = sub-agent
 

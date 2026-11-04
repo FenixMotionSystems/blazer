@@ -456,6 +456,85 @@ pub fn skill_load_name(tool: &ToolExecution) -> Option<&str> {
         .filter(|name| !name.is_empty())
 }
 
+/// Whether a tool call is the agent asking the person something.
+pub fn is_question_tool(tool_name: &str) -> bool {
+    ToolType::from_name(tool_name) == Some(ToolType::AskUser)
+}
+
+/// An answered `ask_user`, read back from the call itself: what was asked, the
+/// choices offered, and what the person answered.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuestionCard {
+    pub question: String,
+    pub options: Vec<String>,
+    pub answer: String,
+    /// Which of `options` the answer picked, when it picked one.
+    pub selected: Option<usize>,
+}
+
+/// How a tool call is drawn in the transcript.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ToolRow {
+    /// The ordinary tool row.
+    Normal,
+    /// Nothing: a question that is still open. The prompt box already shows it.
+    Hidden,
+    /// An answered question, drawn as the question and its answer.
+    Question(QuestionCard),
+}
+
+/// Decide how `tool` is drawn.
+///
+/// The card is drawn from the call, not from a message made on the side: the
+/// call is what a session file keeps, so a live turn and a reopened session
+/// are one picture. A question that did not end in an answer (failed, cancelled,
+/// no interactive host, an output in a shape this build does not know) keeps
+/// the ordinary row, because that row is where a failure is seen.
+pub fn tool_row(tool: &ToolExecution) -> ToolRow {
+    if !is_question_tool(&tool.tool_name) {
+        return ToolRow::Normal;
+    }
+    let Some(result) = &tool.result else {
+        return match tool.status {
+            ToolStatus::Pending | ToolStatus::Running { .. } | ToolStatus::AwaitingApproval => {
+                ToolRow::Hidden
+            }
+            _ => ToolRow::Normal,
+        };
+    };
+    if !result.success || matches!(tool.status, ToolStatus::Error { .. } | ToolStatus::Rejected) {
+        return ToolRow::Normal;
+    }
+    let Ok(request) = blazer_core::tools::parse_ask_user_request(&tool.args) else {
+        return ToolRow::Normal;
+    };
+    match blazer_core::tools::parse_ask_user_answer(&request.question, &result.output) {
+        Some((answer, selected)) => ToolRow::Question(QuestionCard {
+            question: request.question,
+            options: request.options,
+            answer,
+            selected,
+        }),
+        None => ToolRow::Normal,
+    }
+}
+
+/// A message with nothing to draw: no text, no visible reasoning, and only
+/// calls that are drawn as nothing (an open question that its turn left
+/// behind, say). Without this it would still take a "Blazer" header and a
+/// separator.
+pub fn message_draws_nothing(msg: &blazer_common::ChatMessage, show_thinking: bool) -> bool {
+    matches!(msg.role, blazer_common::MessageRole::Assistant)
+        && msg.content.trim().is_empty()
+        && !(show_thinking
+            && msg
+                .thinking
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty()))
+        && !msg.tools.is_empty()
+        && msg.tools.iter().all(|t| tool_row(t) == ToolRow::Hidden)
+}
+
 /// What a tool call will do, in one line, for the tool's row in the chat and
 /// for the approval prompts: the sentence the model wrote for the person (its
 /// `description` argument) first, then the specifics in the dim half. A call
@@ -548,18 +627,20 @@ pub fn format_tool_args_summary(args: &serde_json::Value) -> String {
     ) {
         let sender: String = sender_id.chars().take(8).collect();
         let target: String = target_session_id.chars().take(8).collect();
-        let description = args
-            .get("description")
-            .and_then(|v| v.as_str())
-            .unwrap_or("swarm message");
-        format!("{} → {} · {}", sender, target, description)
+        // The `description` is the card's lead sentence (`tool_card_parts`),
+        // so repeating it here printed it twice on the same row.
+        format!("{} → {}", sender, target)
     } else if let Some(session_id) = args.get("session_id").and_then(|v| v.as_str()) {
         let short_id: String = session_id.chars().take(8).collect();
-        let description = args
-            .get("description")
+        // Who answered, when the panel had a name for it.
+        match args
+            .get("agent_name")
             .and_then(|v| v.as_str())
-            .unwrap_or("sub-agent result");
-        format!("{} · {}", short_id, description)
+            .filter(|n| !n.is_empty())
+        {
+            Some(name) => format!("{} · {}", name, short_id),
+            None => short_id,
+        }
     } else if let Some(members) = args.get("members").and_then(|v| v.as_array()) {
         // swarm_spawn batch: surface the team size plus the first objective.
         let first = members
@@ -884,5 +965,52 @@ mod tool_card_summary_tests {
             super::tool_card_parts("bash", &json!({"command": "ls"})),
             (None, "ls".to_string())
         );
+    }
+}
+
+#[cfg(test)]
+mod session_row_summary_tests {
+    use super::*;
+
+    const ID: &str = "1a2b3c4d-0000-4000-8000-000000000000";
+
+    // The row read "Async sub-agent result · 1a2b3c4d · Async sub-agent result":
+    // `tool_card_parts` led with the description and the id summary appended it
+    // again.
+    #[test]
+    fn a_sub_agent_result_row_says_its_description_once() {
+        let args = serde_json::json!({
+            "session_id": ID,
+            "description": "Resultado de un sub-agente asíncrono",
+            "status": "success",
+        });
+        assert_eq!(
+            tool_card_summary("sub_agent_result", &args),
+            "Resultado de un sub-agente asíncrono · 1a2b3c4d"
+        );
+    }
+
+    #[test]
+    fn a_sub_agent_result_row_names_the_agent_when_it_has_a_name() {
+        let args = serde_json::json!({
+            "session_id": ID,
+            "description": "Resultado de un sub-agente asíncrono",
+            "agent_name": "Fenix",
+        });
+        assert_eq!(
+            tool_card_summary("sub_agent_result", &args),
+            "Resultado de un sub-agente asíncrono · Fenix · 1a2b3c4d"
+        );
+    }
+
+    #[test]
+    fn a_swarm_message_row_says_its_description_once() {
+        let args = serde_json::json!({
+            "sender_id": "aaaaaaaa-1",
+            "target_session_id": "bbbbbbbb-2",
+            "description": "Pasa el informe",
+        });
+        let summary = tool_card_summary("swarm_message", &args);
+        assert_eq!(summary.matches("Pasa el informe").count(), 1, "{summary}");
     }
 }

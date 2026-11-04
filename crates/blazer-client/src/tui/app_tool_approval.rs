@@ -456,7 +456,6 @@ impl App {
             return;
         };
 
-        let question_text = question.question.trim().to_string();
         let is_freeform_selected =
             question.allow_freeform && question.selected_option == Some(question.options.len());
         let answer = if is_freeform_selected {
@@ -494,9 +493,8 @@ impl App {
             }
         }
 
-        let msg = tr!(self, "user-question-from-agent", question = question_text).into_owned();
-        self.push_system_message(msg);
-        self.push_user_message(answer);
+        // Nothing is pushed to the transcript here: the call's own record
+        // (question and answer) is what draws the card, live and on reload.
         if let Some(s) = self.active_session_mut() {
             s.pending_user_question = None;
             s.input.clear();

@@ -608,6 +608,10 @@ impl App {
                     i18n::t_simple(&self.lang, "subagent-async-result").to_string()
                 };
                 let tool_id = format!("{}-{}", tool_name.replace('_', "-"), child_session_id);
+                let agent_name = self
+                    .sessions
+                    .get(&child_session_id)
+                    .and_then(|child| child.sub_agent_name.clone());
                 if let Some(s) = self.sessions.get_mut(session_id) {
                     let tool = ToolExecution {
                         id: tool_id.clone(),
@@ -616,6 +620,7 @@ impl App {
                             "session_id": child_session_id,
                             "description": description,
                             "status": status,
+                            "agent_name": agent_name,
                         }),
                         status: if success {
                             ToolStatus::Success { duration_ms: 0 }
@@ -1739,6 +1744,38 @@ mod swarm_panel_lifecycle_tests {
         assert!(
             app.targeted_wakes.len() > q_before,
             "an idle coordinator must receive a session-targeted wake when a member result arrives"
+        );
+    }
+
+    // The row for a finished sub-agent said "Async sub-agent result · <id> ·
+    // Async sub-agent result", in English, and never who had answered.
+    #[test]
+    fn a_sub_agent_result_row_is_in_spanish_names_the_agent_and_repeats_nothing() {
+        let mut app = App::default();
+        let coord = app.active_session_id.clone().expect("default session");
+        spawn_member(&mut app, &coord, "child-1");
+        app.sessions.get_mut("child-1").unwrap().sub_agent_name = Some("Fenix".into());
+
+        app.handle_session_agent_message(
+            &coord,
+            AgentMessage::SubAgentResult {
+                session_id: "child-1".into(),
+                output: "done".into(),
+                status: "success".into(),
+                tool_name: Some("sub_agent_result".into()),
+            },
+        );
+
+        let tool = app.sessions[&coord]
+            .messages
+            .last()
+            .and_then(|m| m.tools.first())
+            .expect("the result row")
+            .clone();
+        let summary = crate::tui::render::utils::tool_card_summary(&tool.tool_name, &tool.args);
+        assert_eq!(
+            summary,
+            "Resultado de un sub-agente asíncrono · Fenix · child-1"
         );
     }
 
