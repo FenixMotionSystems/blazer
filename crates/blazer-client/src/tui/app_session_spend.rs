@@ -92,25 +92,6 @@ pub(super) fn sub_agents_on_disk(
     found
 }
 
-/// A sub-agent's parent, from `~/.blazer/sessions/subagent/<id>/agent.json`.
-fn subagent_parent_on_disk(id: &str) -> Option<String> {
-    if id.is_empty() || id.contains(['/', '\\', '.']) {
-        return None;
-    }
-    let path = blazer_core::blazer_dir()
-        .join("sessions")
-        .join("subagent")
-        .join(id)
-        .join("agent.json");
-    let raw = std::fs::read_to_string(path).ok()?;
-    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    value
-        .pointer("/launch/parent_session_id")
-        .or_else(|| value.get("parent_session_id"))
-        .and_then(|v| v.as_str())
-        .map(str::to_string)
-}
-
 #[derive(Default)]
 pub(super) struct SpendCache {
     refreshed: Option<Instant>,
@@ -216,7 +197,7 @@ impl App {
             &merged,
             &ids,
             &mut self.spend_cache.parents,
-            subagent_parent_on_disk,
+            blazer_core::subagent_parent_on_disk,
         ));
         let mut value = SessionSpend::from_entries(merged.iter(), &counted);
         // A conversation that straddles midnight on the 1st.

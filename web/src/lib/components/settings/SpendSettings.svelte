@@ -8,7 +8,8 @@
     formatTokens,
     periodStartDay,
     rowAmount,
-    summarize,
+    subagentAmount,
+    sessionBreakdown,
     summarizeSessions,
     toCsv,
     totals,
@@ -24,16 +25,16 @@
 
   const titles = $derived(new Map(app.chatSessions.map((s) => [s.id, s.title])));
   const sessions = $derived(
-    summarizeSessions(spend.entries, (id) => titles.get(id), copy.spendUntitled),
+    summarizeSessions(
+      spend.entries,
+      (id) => titles.get(id),
+      copy.spendUntitled,
+      spend.subagentParents,
+    ),
   );
   const total = $derived(totals(spend.entries));
-  const openRows = $derived(
-    openSession
-      ? summarize(
-          spend.entries.filter((entry) => entry.session_id === openSession),
-          'models',
-        )
-      : [],
+  const breakdown = $derived(
+    openSession ? sessionBreakdown(spend.entries, spend.subagentParents, openSession) : null,
   );
 
   const periodLabel = $derived<Record<SpendPeriod, string>>({
@@ -121,8 +122,13 @@
           >
             <td class="key" title={session.title}>
               <span class="caret">{openSession === session.sessionId ? '▾' : '▸'}</span>
-              {session.title}
+              <span class="title">{session.title}</span>
               {#if session.subagent}<span class="tag">{copy.spendSubagent}</span>{/if}
+              {#if session.subagentCalls > 0}
+                <span class="tag">
+                  {copy.spendIncludesSubagents.replace('{amount}', subagentAmount(session))}
+                </span>
+              {/if}
             </td>
             <td class="num">{session.calls}</td>
             <td class="num">{formatTokens(session.inputTokens)}/{formatTokens(session.outputTokens)}</td>
@@ -133,13 +139,34 @@
               <td colspan="4">
                 <table class="inner">
                   <tbody>
-                    {#each openRows as row (row.key)}
+                    {#if breakdown && breakdown.subagentTotal.calls > 0}
+                      <tr class="part">
+                        <td class="key">{copy.spendConversationOwn}</td>
+                        <td class="num">{breakdown.ownTotal.calls}</td>
+                        <td class="num">{rowAmount(breakdown.ownTotal)}</td>
+                      </tr>
+                    {/if}
+                    {#each breakdown?.own ?? [] as row (row.key)}
                       <tr>
                         <td class="key">{row.key}</td>
                         <td class="num">{row.calls}</td>
                         <td class="num">{rowAmount(row)}</td>
                       </tr>
                     {/each}
+                    {#if breakdown && breakdown.subagentTotal.calls > 0}
+                      <tr class="part">
+                        <td class="key">{copy.spendSubagents}</td>
+                        <td class="num">{breakdown.subagentTotal.calls}</td>
+                        <td class="num">{rowAmount(breakdown.subagentTotal)}</td>
+                      </tr>
+                      {#each breakdown.subagents as row (row.key)}
+                        <tr>
+                          <td class="key">{row.key}</td>
+                          <td class="num">{row.calls}</td>
+                          <td class="num">{rowAmount(row)}</td>
+                        </tr>
+                      {/each}
+                    {/if}
                   </tbody>
                 </table>
               </td>
@@ -234,10 +261,37 @@
     color: var(--text-1);
   }
   .rows .key {
-    max-width: 40ch;
+    max-width: 52ch;
+    white-space: nowrap;
+  }
+  @media (max-width: 640px) {
+    .rows .key {
+      max-width: none;
+      white-space: normal;
+      overflow-wrap: anywhere;
+    }
+    .rows .title {
+      display: inline;
+      max-width: none;
+    }
+    .tag {
+      display: inline-block;
+      margin-top: 2px;
+    }
+    .detail td {
+      padding-left: 6px;
+    }
+  }
+  .inner .key {
     overflow: hidden;
     text-overflow: ellipsis;
-    white-space: nowrap;
+  }
+  .rows .title {
+    display: inline-block;
+    max-width: 34ch;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    vertical-align: bottom;
   }
   .rows .num {
     text-align: right;
@@ -271,6 +325,10 @@
     padding: 2px 6px;
     border: none;
     color: var(--text-3);
+  }
+  .inner .part td {
+    color: var(--text-2);
+    padding-top: 6px;
   }
   .actions {
     display: flex;

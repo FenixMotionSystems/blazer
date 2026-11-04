@@ -1425,6 +1425,28 @@ pub fn blazer_dir() -> PathBuf {
         .join(".blazer")
 }
 
+/// The session a sub-agent was launched from, read from
+/// `<blazer_dir>/sessions/subagent/<id>/agent.json`. `None` when the sidecar is
+/// missing, unreadable or names no parent: the caller must then treat the
+/// sub-agent as parentless, never guess one.
+pub fn subagent_parent_on_disk(id: &str) -> Option<String> {
+    subagent_parent_in(&blazer_dir().join("sessions").join("subagent"), id)
+}
+
+/// [`subagent_parent_on_disk`] over an explicit `sessions/subagent` directory.
+pub fn subagent_parent_in(subagent_dir: &std::path::Path, id: &str) -> Option<String> {
+    if id.is_empty() || id.contains(['/', '\\', '.']) {
+        return None;
+    }
+    let raw = std::fs::read_to_string(subagent_dir.join(id).join("agent.json")).ok()?;
+    let value: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    value
+        .pointer("/launch/parent_session_id")
+        .or_else(|| value.get("parent_session_id"))
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+}
+
 /// `~/.blazer/workspaces/`
 pub fn blazer_workspaces_dir() -> PathBuf {
     blazer_dir().join("workspaces")
@@ -3494,6 +3516,35 @@ mod locked_title_tests {
         // Empty title should be a no-op
         store.append_locked_title("  ").unwrap();
         assert!(!session_has_locked_title(dir.path(), session_id));
+    }
+}
+
+#[cfg(test)]
+mod subagent_parent_tests {
+    use super::subagent_parent_in;
+
+    #[test]
+    fn the_parent_comes_from_the_launch_record_in_the_sidecar() {
+        let dir = tempfile::tempdir().unwrap();
+        let child = dir.path().join("child-1");
+        std::fs::create_dir_all(&child).unwrap();
+        std::fs::write(
+            child.join("agent.json"),
+            r#"{"agent_type":"execute","launch":{"parent_session_id":"parent-1"}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            subagent_parent_in(dir.path(), "child-1").as_deref(),
+            Some("parent-1")
+        );
+    }
+
+    #[test]
+    fn no_sidecar_no_parent_and_no_path_tricks() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(subagent_parent_in(dir.path(), "missing"), None);
+        assert_eq!(subagent_parent_in(dir.path(), "../x"), None);
+        assert_eq!(subagent_parent_in(dir.path(), ""), None);
     }
 }
 

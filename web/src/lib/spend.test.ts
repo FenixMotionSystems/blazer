@@ -3,6 +3,8 @@ import {
   formatUsd,
   periodStartDay,
   rowAmount,
+  rootSession,
+  sessionBreakdown,
   summarize,
   summarizeSessions,
   toCsv,
@@ -123,7 +125,8 @@ describe('sessions by title', () => {
       'Sesión de otra superficie',
     );
     expect(rows.map((r) => [r.title, r.calls, r.costUsd, r.subagent])).toEqual([
-      ['Arreglos de la TUI', 2, 2, true],
+      // Only a row made entirely of sub-agent calls is tagged as one.
+      ['Arreglos de la TUI', 2, 2, false],
       ['Avisos de Nexus', 1, 0.05, false],
     ]);
     // The id is kept for the per-session breakdown, but it is never the label.
@@ -149,6 +152,94 @@ describe('sessions by title', () => {
     );
     expect(rows.map((r) => r.title)).toEqual(['Sin título', 'Sin título']);
     expect(totals([entry({ cost_usd: 0.02 }), entry({ cost_usd: 0.04 })]).costUsd).toBeCloseTo(0.06);
+  });
+});
+
+describe('sub-agents', () => {
+  // Each sub-agent call carries the sub-agent's own session id; the server says
+  // whose they are in `subagentParents` (child -> parent).
+  const parents = { 'sub-1': 'conv', 'sub-2': 'sub-1', 'sub-x': 'sub-gone' };
+  const titles: Record<string, string> = { conv: 'Arreglos de la TUI' };
+  const run = (entries: LedgerEntry[], map: Record<string, string> = parents) =>
+    summarizeSessions(entries, (id) => titles[id], 'Sesión de otra superficie', map);
+
+  test('rootSession follows the chain and stops at the end, a loop or an unknown id', () => {
+    expect(rootSession('sub-2', parents)).toBe('conv');
+    expect(rootSession('sub-1', parents)).toBe('conv');
+    expect(rootSession('conv', parents)).toBe('conv');
+    expect(rootSession('lost', parents)).toBe('lost');
+    expect(rootSession('a', { a: 'b', b: 'a' })).toMatch(/^[ab]$/);
+  });
+
+  test('sub-agent calls are added to their conversation, at any depth', () => {
+    const rows = run([
+      entry({ session_id: 'conv', cost_usd: 1 }),
+      entry({ session_id: 'sub-1', subagent: true, cost_usd: 0.25 }),
+      entry({ session_id: 'sub-2', subagent: true, cost_usd: 0.25 }),
+    ]);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      sessionId: 'conv',
+      title: 'Arreglos de la TUI',
+      calls: 3,
+      subagent: false,
+      subagentCalls: 2,
+    });
+    expect(rows[0].costUsd).toBeCloseTo(1.5);
+    expect(rows[0].subagentCostUsd).toBeCloseTo(0.5);
+  });
+
+  test('a conversation seen only through its sub-agents still gets its title', () => {
+    const rows = run([entry({ session_id: 'sub-1', subagent: true, cost_usd: 0.3 })]);
+    expect(rows.map((r) => [r.title, r.calls, r.subagent, r.subagentCalls])).toEqual([
+      ['Arreglos de la TUI', 1, false, 1],
+    ]);
+  });
+
+  test('a sub-agent whose parent is unknown stays on its own, tagged, with nothing invented', () => {
+    const rows = run([
+      entry({ session_id: 'conv', cost_usd: 1 }),
+      entry({ session_id: 'orphan', subagent: true, cost_usd: 0.4 }),
+    ]);
+    const orphan = rows.find((r) => r.sessionId === 'orphan')!;
+    expect(orphan).toMatchObject({ subagent: true, calls: 1, subagentCalls: 0, title: 'Sesión de otra superficie' });
+    expect(rows.find((r) => r.sessionId === 'conv')!.calls).toBe(1);
+  });
+
+  test('without a parents map (an older server) every sub-agent is its own row, as before', () => {
+    const rows = summarizeSessions(
+      [entry({ session_id: 'conv' }), entry({ session_id: 'sub-1', subagent: true })],
+      (id) => titles[id],
+      'Sesión de otra superficie',
+    );
+    expect(rows.map((r) => r.sessionId).sort()).toEqual(['conv', 'sub-1']);
+  });
+
+  test('the period total is the same whether or not sub-agents are folded in', () => {
+    const entries = [
+      entry({ session_id: 'conv', cost_usd: 1 }),
+      entry({ session_id: 'sub-1', subagent: true, cost_usd: 0.25 }),
+      entry({ session_id: 'sub-2', subagent: true, cost_usd: null }),
+    ];
+    const rows = run(entries);
+    expect(rows.reduce((sum, r) => sum + r.costUsd, 0)).toBeCloseTo(totals(entries).costUsd);
+    expect(rows[0].unpricedCalls).toBe(1);
+    expect(rows[0].subagentUnpricedCalls).toBe(1);
+  });
+
+  test('the breakdown of a conversation splits its own models from its sub-agents', () => {
+    const entries = [
+      entry({ session_id: 'conv', model: 'big', cost_usd: 1 }),
+      entry({ session_id: 'sub-1', subagent: true, model: 'small', cost_usd: 0.1 }),
+      entry({ session_id: 'sub-2', subagent: true, model: 'small', cost_usd: 0.2 }),
+      entry({ session_id: 'other', model: 'big', cost_usd: 9 }),
+    ];
+    const b = sessionBreakdown(entries, parents, 'conv');
+    expect(b.own.map((r) => [r.key, r.calls])).toEqual([['primalabs/big', 1]]);
+    expect(b.subagents.map((r) => [r.key, r.calls])).toEqual([['primalabs/small', 2]]);
+    expect(b.subagentTotal.costUsd).toBeCloseTo(0.3);
+    expect(b.subagentTotal.calls).toBe(2);
+    expect(b.ownTotal.costUsd).toBeCloseTo(1);
   });
 });
 

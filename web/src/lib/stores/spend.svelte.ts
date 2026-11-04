@@ -1,5 +1,5 @@
 import { conn, effectiveServerUrl, isServerMode, serverFetch } from '$lib/stores/connection.svelte';
-import type { LedgerEntry, LedgerResponse } from '$lib/spend';
+import type { LedgerEntry, LedgerResponse, SubagentParents } from '$lib/spend';
 
 /**
  * The spending ledger as the `/cost` screen reads it: the entries of a period,
@@ -14,6 +14,8 @@ export const spend = $state({
   /** The server stopped at its entry cap: the totals are a floor. */
   truncated: false,
   entries: [] as LedgerEntry[],
+  /** Sub-agent session -> the session that launched it (see LedgerResponse). */
+  subagentParents: {} as SubagentParents,
   error: '',
   since: '',
 });
@@ -27,6 +29,7 @@ export async function loadSpend(since: string): Promise<void> {
     spend.loading = false;
     spend.error = '';
     spend.entries = [];
+    spend.subagentParents = {};
     spend.enabled = false;
     spend.since = since;
     return;
@@ -45,10 +48,13 @@ export async function loadSpend(since: string): Promise<void> {
     spend.enabled = body.enabled !== false;
     spend.truncated = Boolean(body.truncated);
     spend.entries = Array.isArray(body.entries) ? body.entries : [];
+    spend.subagentParents =
+      body.subagentParents && typeof body.subagentParents === 'object' ? body.subagentParents : {};
     spend.since = since;
   } catch (error) {
     if (ticket !== inFlight) return;
     spend.entries = [];
+    spend.subagentParents = {};
     spend.error = error instanceof Error ? error.message : String(error);
   } finally {
     if (ticket === inFlight) spend.loading = false;
