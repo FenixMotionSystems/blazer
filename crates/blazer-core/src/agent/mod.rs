@@ -1078,6 +1078,10 @@ fn spawn_member_monitor(
 /// wakes an idle parent and puts the report in front of its model. Without it
 /// the result reached the screen only — shown, never read, and the wake the
 /// TUI scheduled was dropped for having nothing durable behind it.
+///
+/// If the mailbox refuses it, [`deliver_once_durable`] keeps the only copy and
+/// tries again. That wake is still dropped, correctly: there is nothing to
+/// read yet, and the hint sent when the event lands is the one that wakes.
 fn notify_subagent_completion(
     sid: &str,
     parent_sid: &str,
@@ -1103,6 +1107,7 @@ fn notify_subagent_completion(
     {
         return;
     }
+    let mut refused = None;
     if let Some(hub) = parent_mailbox {
         match (
             sid.parse::<crate::swarm_event::AgentSessionId>(),
@@ -1140,6 +1145,7 @@ fn notify_subagent_completion(
                         %error,
                         "sub-agent result for a finished parent could not be persisted"
                     );
+                    refused = Some((std::sync::Arc::clone(hub), event, error));
                 }
             }
             _ => tracing::warn!(
@@ -1159,6 +1165,46 @@ fn notify_subagent_completion(
                 tool_name: Some("sub_agent_result".to_string()),
             },
         ));
+    }
+    if let Some((hub, event, error)) = refused {
+        if let Some(tx) = bridge_tx {
+            let _ = tx.send((
+                parent_sid.to_string(),
+                AgentMessage::SkillNotice {
+                    text: format!(
+                        "Este resultado todavía no ha llegado al agente porque no se pudo \
+                         guardar: {error}. Se seguirá intentando; si cierras Blazer antes de que \
+                         se pueda guardar, se perderá."
+                    ),
+                },
+            ));
+        }
+        tokio::spawn(deliver_once_durable(hub, event));
+    }
+}
+
+/// How long the first retry waits, and the most any later one does.
+const MAILBOX_RETRY_MIN: std::time::Duration = std::time::Duration::from_secs(2);
+const MAILBOX_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Hold an event the mailbox refused until it takes it.
+///
+/// A task of its own because nothing else outlives the refusal: the parent's
+/// `Agent` is rebuilt each turn, and a disk that is full now stays full for
+/// longer than an immediate retry would wait. `send_event` is idempotent and
+/// the hint it raises is the normal wake, so delivery needs no special path.
+/// The event keeps its original timestamp, and with it its place in the queue.
+async fn deliver_once_durable(
+    hub: std::sync::Arc<MailboxHub>,
+    event: crate::swarm_event::AgentEventEnvelope,
+) {
+    let mut wait = MAILBOX_RETRY_MIN;
+    loop {
+        tokio::time::sleep(wait).await;
+        if hub.send_event(&event).is_ok() {
+            return;
+        }
+        wait = (wait * 2).min(MAILBOX_RETRY_MAX);
     }
 }
 
@@ -10733,6 +10779,85 @@ mod subagent_completion_delivery_tests {
         assert!(parent_rx.try_recv().is_ok());
         let parent_id: crate::swarm_event::AgentSessionId = parent.parse().unwrap();
         assert!(!hub.has_wakeable_pending(&parent_id).unwrap());
+    }
+
+    /// A runtime root nobody can write to, for the length of a test.
+    #[cfg(unix)]
+    struct ReadOnly<'a>(&'a std::path::Path);
+
+    #[cfg(unix)]
+    impl ReadOnly<'_> {
+        /// `None` when permissions cannot stop this user, as for root in CI.
+        fn try_new(dir: &std::path::Path) -> Option<ReadOnly<'_>> {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+            let guard = ReadOnly(dir);
+            std::fs::write(dir.join("probe"), b"")
+                .is_err()
+                .then_some(guard)
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for ReadOnly<'_> {
+        fn drop(&mut self) {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    // The channel to the parent is closed and its mailbox cannot be written,
+    // so the only copy of the report is in memory. The parent must still get
+    // it the moment the disk takes it, and the hint is what wakes an idle one.
+    #[cfg(unix)]
+    #[tokio::test(start_paused = true)]
+    async fn a_result_the_mailbox_refused_arrives_once_the_disk_takes_it() {
+        let root = tempfile::tempdir().unwrap();
+        let Some(read_only) = ReadOnly::try_new(root.path()) else {
+            return;
+        };
+        let hub = std::sync::Arc::new(crate::swarm_runtime::MailboxHub::new(root.path()).unwrap());
+        let mut hints = hub.subscribe();
+        let child = uuid::Uuid::new_v4().to_string();
+        let parent = uuid::Uuid::new_v4().to_string();
+        let (parent_tx, parent_rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(parent_rx);
+        let (bridge_tx, mut bridge_rx) = tokio::sync::mpsc::unbounded_channel();
+
+        notify_subagent_completion(
+            &child,
+            &parent,
+            &Some(bridge_tx),
+            &parent_tx,
+            Some(&hub),
+            "informe del subagente".to_string(),
+            MemberOutcome::Completed,
+        );
+
+        // On screen as ever, and with a word on why the agent has not read it.
+        let mut notice = None;
+        while let Ok((_, message)) = bridge_rx.try_recv() {
+            if let AgentMessage::SkillNotice { text } = message {
+                notice = Some(text);
+            }
+        }
+        let notice = notice.expect("the person is told the agent did not get it");
+        assert!(notice.contains("Permission denied"), "{notice}");
+
+        // Still refused: nothing lost, nothing announced.
+        tokio::time::advance(std::time::Duration::from_secs(300)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(hints.try_next(), None, "no hint for what is not durable");
+
+        drop(read_only);
+        let parent_id: crate::swarm_event::AgentSessionId = parent.parse().unwrap();
+        let crate::swarm_runtime::WakeSignal::Wake(wake) = hints.next().await else {
+            panic!("the hint must go out once the event is durable");
+        };
+        assert_eq!(wake.target_session_id, parent_id);
+        assert!(hub.has_wakeable_pending(&parent_id).unwrap());
+        let claim = hub.claim_next(&parent_id).unwrap().expect("an event");
+        assert_eq!(claim.event().body, "informe del subagente");
     }
 }
 
