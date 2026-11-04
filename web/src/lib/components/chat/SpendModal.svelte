@@ -10,6 +10,7 @@
     periodStartDay,
     rowAmount,
     summarize,
+    summarizeSessions,
     toCsv,
     totals,
     type SpendPeriod,
@@ -21,7 +22,17 @@
   let period = $state<SpendPeriod>('month');
   let view = $state<SpendView>('models');
 
-  const rows = $derived(summarize(spend.entries, view));
+  // A conversation goes by its title, never by its id (design of 2026-09-27).
+  // `key` stays the id: two conversations can share a title.
+  const titles = $derived(new Map(app.chatSessions.map((s) => [s.id, s.title])));
+  const rows = $derived(
+    view === 'conversation'
+      ? summarizeSessions(spend.entries, (id) => titles.get(id), copy.spendUntitled).map((row) => ({
+          ...row,
+          label: row.title,
+        }))
+      : summarize(spend.entries, view).map((row) => ({ ...row, label: row.key, subagent: false })),
+  );
   const total = $derived(totals(spend.entries));
 
   const periodLabel = $derived<Record<SpendPeriod, string>>({
@@ -116,7 +127,10 @@
       <tbody>
         {#each rows as row (row.key)}
           <tr>
-            <td class="key" title={row.key}>{row.key}</td>
+            <td class="key" title={row.label}>
+              {row.label}
+              {#if row.subagent}<span class="tag">{copy.spendSubagent}</span>{/if}
+            </td>
             <td class="num">{row.calls}</td>
             <td class="num">{formatTokens(row.inputTokens)}/{formatTokens(row.outputTokens)}</td>
             <td class="num amount">{rowAmount(row)}</td>
@@ -220,6 +234,14 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+  .tag {
+    margin-left: 6px;
+    padding: 0 5px;
+    border-radius: 4px;
+    background: var(--surface-2);
+    color: var(--text-3);
+    font-size: 11px;
   }
   .rows .num {
     text-align: right;
