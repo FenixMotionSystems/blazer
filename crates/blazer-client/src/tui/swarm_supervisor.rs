@@ -119,7 +119,9 @@ impl App {
             !hub.has_wakeable_pending(&target_session_id)
                 .unwrap_or(false)
         }) {
-            return; // duplicated/stale hint; the event was already consumed
+            // Duplicated or stale: the event was already consumed. Or not saved
+            // yet, in which case the hint sent when it lands wakes this session.
+            return;
         }
 
         let is_subagent = self
