@@ -1,7 +1,20 @@
 <script lang="ts">
   import { app } from '$lib/stores/app.svelte';
   import { design, saveDesign } from '$lib/stores/design.svelte';
-  import { ACCENT_IDS, ACCENTS, type AccentId, type AnswerStyle, type ModelPlacement } from '$lib/design';
+  import {
+    ACCENT_IDS,
+    ACCENTS,
+    BASE_FONT_PX,
+    DEFAULT_DESIGN,
+    FONT_STEP_MAX,
+    FONT_STEP_MIN,
+    type AccentId,
+    type AnswerStyle,
+    type ModelPlacement,
+  } from '$lib/design';
+  import { copyFor } from '$lib/i18n';
+
+  const copy = $derived(copyFor(app.locale));
 
   const ACCENT_NAMES: Record<AccentId, string> = {
     purple: 'Morado',
@@ -25,6 +38,18 @@
 
   function pickAnswerStyle(value: AnswerStyle) {
     design.answerStyle = value;
+    saveDesign();
+  }
+
+  function stepFont(delta: number) {
+    const next = Math.min(FONT_STEP_MAX, Math.max(FONT_STEP_MIN, design.fontStep + delta));
+    if (next === design.fontStep) return;
+    design.fontStep = next;
+    saveDesign();
+  }
+
+  function resetFont() {
+    design.fontStep = DEFAULT_DESIGN.fontStep;
     saveDesign();
   }
 </script>
@@ -66,9 +91,45 @@
       <button class="preset-btn" class:active-pill={design.answerStyle === 'plain'} onclick={() => pickAnswerStyle('plain')}>Sobre el fondo</button>
     </div>
   </div>
+
+  <div class="field">
+    <span class="flabel">{copy.designFontSize}</span>
+    <div class="preset-row font-row">
+      <button
+        type="button"
+        class="preset-btn"
+        aria-label={copy.designFontSmaller}
+        title={copy.designFontSmaller}
+        disabled={design.fontStep <= FONT_STEP_MIN}
+        onclick={() => stepFont(-1)}>A−</button>
+      <span class="font-value" aria-live="polite">{BASE_FONT_PX + design.fontStep} px</span>
+      <button
+        type="button"
+        class="preset-btn"
+        aria-label={copy.designFontLarger}
+        title={copy.designFontLarger}
+        disabled={design.fontStep >= FONT_STEP_MAX}
+        onclick={() => stepFont(1)}>A+</button>
+      <button
+        type="button"
+        class="preset-btn"
+        disabled={design.fontStep === DEFAULT_DESIGN.fontStep}
+        onclick={resetFont}>{copy.designFontReset}</button>
+    </div>
+    <div class="hint-box" style="margin-top:4px">{copy.designFontHint}</div>
+  </div>
 </section>
 
 <style>
+  .font-row {
+    align-items: center;
+  }
+  .font-value {
+    min-width: 48px;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+    color: var(--text);
+  }
   .swatch-row {
     display: flex;
     flex-wrap: wrap;

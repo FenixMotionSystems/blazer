@@ -65,7 +65,7 @@
         height: '100%',
         backgroundColor: 'var(--bg, #0b0b10)',
         color: 'var(--text, #e5e7eb)',
-        fontSize: '13.5px',
+        fontSize: 'calc(13.5px + var(--font-step, 0px))',
       },
       '.cm-scroller': {
         fontFamily: "'JetBrains Mono', var(--font-mono, ui-monospace, SFMono-Regular, monospace)",

@@ -4,7 +4,7 @@
   import { updated } from '$app/state';
   import { app } from '$lib/stores/app.svelte';
   import { design } from '$lib/stores/design.svelte';
-  import { accentFor } from '$lib/design';
+  import { accentFor, fontStepCss } from '$lib/design';
   import { isStaleChunkError, reloadForStaleClient } from '$lib/staleClient';
 
   // Apply theme class and lang to <html> reactively
@@ -17,6 +17,7 @@
   $effect(() => {
     const root = document.documentElement;
     root.style.setProperty('--accent', accentFor(design, app.theme === 'light' ? 'light' : 'dark'));
+    root.style.setProperty('--font-step', fontStepCss(design));
     root.dataset.answerStyle = design.answerStyle;
     root.dataset.modelPlacement = design.modelPlacement;
   });

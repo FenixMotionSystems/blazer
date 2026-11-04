@@ -72,7 +72,7 @@
           {/if}
         </span>
         {#if conn.status === 'error'}
-          <div class="conn-status s-err" style="font-size: 11px;">{conn.statusMsg}</div>
+          <div class="conn-status s-err" style="font-size: calc(11px + var(--font-step, 0px));">{conn.statusMsg}</div>
         {/if}
       </div>
     </div>

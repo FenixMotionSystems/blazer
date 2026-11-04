@@ -13,6 +13,14 @@
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
     %sveltekit.head%
     <script>
+      // Apply the saved text size before first paint so a reload does not jump.
+      // Key and range mirror DESIGN_STORAGE_KEY / FONT_STEP_* in lib/design.ts.
+      try {
+        var step = JSON.parse(localStorage.getItem('blazer.design') || '{}').fontStep;
+        if (Number.isInteger(step) && step >= -2 && step <= 4) {
+          document.documentElement.style.setProperty('--font-step', step + 'px');
+        }
+      } catch (e) {}
       if (typeof crypto.randomUUID !== 'function') {
         crypto.randomUUID = function() {
           return ([1e7]+-1e3+-4e3+-8e3+-1e11).replace(/[018]/g, c =>
