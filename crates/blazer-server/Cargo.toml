@@ -45,7 +45,7 @@ urlencoding = "2"
 # Logging
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-zip = "8.6"
+zip = "9.0"
 roxmltree = "0.21"
 
 # Archive (session export/import)
@@ -61,7 +61,7 @@ pdf-inspector = "0.1"
 sha2.workspace = true
 dirs = "6.0.0"
 csv = "1"
-calamine = "0.35"
+calamine = "0.37"
 # Runtime, not just tests: the Word export writes pandoc's output to a temp
 # file and reads it back (pandoc will not stream a docx to stdout).
 tempfile = "3"
