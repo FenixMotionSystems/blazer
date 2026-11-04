@@ -1442,6 +1442,25 @@ mod tests {
     }
 
     #[test]
+    fn a_newer_servers_extra_fields_do_not_break_reading_its_answer() {
+        // The web reads `subagentParents` from the same response.
+        let answer = serde_json::json!({"enabled": true, "truncated": false,
+        "subagentParents": {"child": "parent"},
+        "entries": [
+            serde_json::to_value(entry("s1", "2026-10-03", "p", "m", ledger::Modality::Llm, Some(0.3))).unwrap()
+        ]});
+        let (status, entries) = parse_server_ledger(&answer).unwrap();
+        assert_eq!(
+            status,
+            ServerStatus::Ready {
+                calls: 1,
+                truncated: false
+            }
+        );
+        assert_eq!(entries.len(), 1);
+    }
+
+    #[test]
     fn the_server_entries_join_the_local_ones_when_they_arrive() {
         let mut modal = sample();
         modal.server_url = Some("http://example.invalid".into());

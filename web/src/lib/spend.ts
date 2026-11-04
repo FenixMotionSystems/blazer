@@ -29,7 +29,12 @@ export interface LedgerResponse {
   entries: LedgerEntry[];
   /** More than the server sends at once: totals are a floor, not the whole. */
   truncated?: boolean;
+  /** Sub-agent session -> the session that launched it, hops included. Absent
+   *  on older servers, and a sub-agent whose parent is unknown is absent too. */
+  subagentParents?: SubagentParents;
 }
+
+export type SubagentParents = Record<string, string>;
 
 export type SpendPeriod = 'today' | 'week' | 'month' | 'quarter' | 'year' | 'all';
 export const SPEND_PERIODS: SpendPeriod[] = [
@@ -155,8 +160,31 @@ export interface SessionSpend extends SpendRow {
   sessionId: string;
   /** The conversation's title, or a sentence when this surface never saw it. */
   title: string;
-  /** True when the calls came from a sub-agent of that conversation. */
+  /** True when this row is a sub-agent whose conversation could not be found. */
   subagent: boolean;
+  /** The part of the row that came from sub-agents launched from it. */
+  subagentCalls: number;
+  subagentCostUsd: number;
+  subagentUnpricedCalls: number;
+}
+
+const MAX_PARENT_HOPS = 16;
+
+/**
+ * The conversation a session belongs to: itself unless `parents` says it was
+ * launched from another session, in which case the chain is followed to its
+ * end. A loop or an over-long chain stops where it is.
+ */
+export function rootSession(sessionId: string, parents: SubagentParents = {}): string {
+  let current = sessionId;
+  const seen = new Set<string>();
+  for (let hop = 0; hop < MAX_PARENT_HOPS; hop += 1) {
+    seen.add(current);
+    const parent = Object.hasOwn(parents, current) ? parents[current] : undefined;
+    if (!parent || seen.has(parent)) break;
+    current = parent;
+  }
+  return current;
 }
 
 /**
@@ -166,27 +194,86 @@ export interface SessionSpend extends SpendRow {
  * 2026-09-27) asks for «todas las sesiones por su título». A conversation that
  * this surface has never listed — one started in the TUI, or already deleted —
  * has no title to show, and gets a sentence saying so instead of an id.
+ *
+ * Every sub-agent call is stamped with the sub-agent's own session id, so
+ * `parents` (what the server knows of who launched whom) folds it into its
+ * conversation. One whose parent is unknown keeps its own row.
  */
 export function summarizeSessions(
   entries: LedgerEntry[],
   titleFor: (sessionId: string) => string | null | undefined,
   untitled: string,
+  parents: SubagentParents = {},
 ): SessionSpend[] {
   const rows = new Map<string, SessionSpend>();
+  // Per row: calls stamped with the row's own id, and how many of them are sub-agent's.
+  const own = new Map<string, { calls: number; subagent: number }>();
   for (const entry of entries) {
-    const id = entry.session_id || '—';
+    const sessionId = entry.session_id || '—';
+    const id = entry.subagent ? rootSession(sessionId, parents) : sessionId;
     let row = rows.get(id);
     if (!row) {
       const title = titleFor(id)?.trim();
-      row = { ...emptyRow(id), sessionId: id, title: title || untitled, subagent: false };
+      row = {
+        ...emptyRow(id),
+        sessionId: id,
+        title: title || untitled,
+        subagent: false,
+        subagentCalls: 0,
+        subagentCostUsd: 0,
+        subagentUnpricedCalls: 0,
+      };
       rows.set(id, row);
+      own.set(id, { calls: 0, subagent: 0 });
     }
-    row.subagent ||= Boolean(entry.subagent);
     add(row, entry);
+    if (sessionId === id) {
+      const mine = own.get(id)!;
+      mine.calls += 1;
+      if (entry.subagent) mine.subagent += 1;
+    } else {
+      row.subagentCalls += 1;
+      if (typeof entry.cost_usd === 'number') row.subagentCostUsd += entry.cost_usd;
+      else row.subagentUnpricedCalls += 1;
+    }
+  }
+  for (const [id, row] of rows) {
+    const mine = own.get(id)!;
+    row.subagent = mine.calls > 0 && mine.calls === mine.subagent;
   }
   return [...rows.values()].sort(
     (a, b) => b.costUsd - a.costUsd || b.calls - a.calls || a.title.localeCompare(b.title),
   );
+}
+
+export interface SessionBreakdown {
+  /** The conversation's own calls, by model. */
+  own: SpendRow[];
+  /** The calls of the sub-agents launched from it, by model. */
+  subagents: SpendRow[];
+  ownTotal: SpendRow;
+  subagentTotal: SpendRow;
+}
+
+/** What one conversation cost, split into its own models and its sub-agents'. */
+export function sessionBreakdown(
+  entries: LedgerEntry[],
+  parents: SubagentParents,
+  sessionId: string,
+): SessionBreakdown {
+  const own: LedgerEntry[] = [];
+  const subagents: LedgerEntry[] = [];
+  for (const entry of entries) {
+    const id = entry.subagent ? rootSession(entry.session_id, parents) : entry.session_id;
+    if (id !== sessionId) continue;
+    (entry.session_id === sessionId ? own : subagents).push(entry);
+  }
+  return {
+    own: summarize(own, 'models'),
+    subagents: summarize(subagents, 'models'),
+    ownTotal: totals(own),
+    subagentTotal: totals(subagents),
+  };
 }
 
 /**
@@ -205,6 +292,14 @@ export function formatUsd(usd: number): string {
 export function rowAmount(row: SpendRow): string {
   const amount = formatUsd(row.costUsd);
   return row.unpricedCalls > 0 ? `${amount}+` : amount;
+}
+
+/** The sub-agents' share of a conversation row, priced like `rowAmount`. */
+export function subagentAmount(
+  row: Pick<SessionSpend, 'subagentCostUsd' | 'subagentUnpricedCalls'>,
+): string {
+  const amount = formatUsd(row.subagentCostUsd);
+  return row.subagentUnpricedCalls > 0 ? `${amount}+` : amount;
 }
 
 export function formatTokens(n: number): string {

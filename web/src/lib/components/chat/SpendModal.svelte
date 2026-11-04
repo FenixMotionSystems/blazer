@@ -9,6 +9,7 @@
     formatTokens,
     periodStartDay,
     rowAmount,
+    subagentAmount,
     summarize,
     summarizeSessions,
     toCsv,
@@ -27,11 +28,13 @@
   const titles = $derived(new Map(app.chatSessions.map((s) => [s.id, s.title])));
   const rows = $derived(
     view === 'conversation'
-      ? summarizeSessions(spend.entries, (id) => titles.get(id), copy.spendUntitled).map((row) => ({
-          ...row,
-          label: row.title,
-        }))
-      : summarize(spend.entries, view).map((row) => ({ ...row, label: row.key, subagent: false })),
+      ? summarizeSessions(
+          spend.entries,
+          (id) => titles.get(id),
+          copy.spendUntitled,
+          spend.subagentParents,
+        ).map((row) => ({ ...row, label: row.title }))
+      : summarize(spend.entries, view).map((row) => ({ ...row, label: row.key, subagent: false, subagentCalls: 0, subagentCostUsd: 0, subagentUnpricedCalls: 0 })),
   );
   const total = $derived(totals(spend.entries));
 
@@ -130,6 +133,11 @@
             <td class="key" title={row.label}>
               {row.label}
               {#if row.subagent}<span class="tag">{copy.spendSubagent}</span>{/if}
+              {#if row.subagentCalls > 0}
+                <span class="tag">
+                  {copy.spendIncludesSubagents.replace('{amount}', subagentAmount(row))}
+                </span>
+              {/if}
             </td>
             <td class="num">{row.calls}</td>
             <td class="num">{formatTokens(row.inputTokens)}/{formatTokens(row.outputTokens)}</td>
@@ -231,12 +239,11 @@
   }
   .rows .key {
     max-width: 34ch;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
+    overflow-wrap: anywhere;
   }
   .tag {
-    margin-left: 6px;
+    display: inline-block;
+    margin: 2px 6px 0 0;
     padding: 0 5px;
     border-radius: 4px;
     background: var(--surface-2);
