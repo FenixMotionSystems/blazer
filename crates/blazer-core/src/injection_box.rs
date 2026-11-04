@@ -87,6 +87,10 @@ impl InjectionBox {
         Some(entries.remove(at))
     }
 
+    pub fn contains(&self, id: &str) -> bool {
+        self.lock_entries().iter().any(|e| e.id == id)
+    }
+
     /// Everything ready to be read, in send order. Locked messages stay.
     pub fn take_ready(&self) -> Vec<PendingInjection> {
         let mut entries = self.lock_entries();

@@ -42,6 +42,31 @@ impl App {
         true
     }
 
+    /// Empty the queue, taking its reminders out of the boxes they wait in.
+    pub(super) fn clear_command_queue(&mut self) {
+        for id in self.command_queue.reminder_ids() {
+            self.withdraw_reminder(&id);
+        }
+        self.command_queue.clear();
+    }
+
+    /// Take a reminder out of the box it waits in, so the agent cannot read it.
+    /// The box is the panel's and the queue the app's: it may not be the panel
+    /// in focus.
+    pub(super) fn withdraw_reminder(&self, id: &str) {
+        for session in self.sessions.values() {
+            session.injection_box.remove(id);
+        }
+    }
+
+    /// The panel whose box holds this reminder, when it is not the one in
+    /// focus.
+    pub(super) fn reminder_waits_in_another_panel(&self, id: &str) -> bool {
+        self.sessions.iter().any(|(key, session)| {
+            Some(key) != self.active_session_id.as_ref() && session.injection_box.contains(id)
+        })
+    }
+
     /// The chips a message's pictures travel with, the same shape a turn's
     /// message carries.
     pub(super) fn chat_image_attachments(
@@ -386,6 +411,64 @@ mod reminder_dispatch_tests {
             Some("no olvides los tests")
         );
         assert_eq!(session.input_history_index, None);
+    }
+
+    // Emptying the queue says it is empty: a reminder left in the box would
+    // still reach the model, and never reach the chat (review, 04-11).
+    #[test]
+    fn emptying_the_queue_withdraws_the_reminders_too() {
+        let mut app = App::default();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        app.active_session_mut().unwrap().agent_host_tx = Some(tx);
+        assert!(app.send_active_reminder("mejor no".into()));
+
+        app.clear_command_queue();
+
+        assert!(app.command_queue.is_empty());
+        assert!(app.active_session().unwrap().injection_box.is_empty());
+    }
+
+    fn reminder_for_a_panel_then_look_at_another() -> (App, String) {
+        let mut app = App::default();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let session = app.active_session_mut().unwrap();
+        session.agent_host_tx = Some(tx);
+        session.is_agent_running = true;
+        assert!(app.send_active_reminder("para el coordinador".into()));
+        let owner = app.active_session_id.clone().unwrap();
+        app.sessions.insert(
+            "otro".to_string(),
+            crate::tui::session_state::TuiSessionState::new("otro".to_string()),
+        );
+        app.active_session_id = Some("otro".to_string());
+        app.status = AppStatus::Generating;
+        (app, owner)
+    }
+
+    // The queue is one for the whole app and the box is the panel's. Looking at
+    // an idle panel while the coordinator works must not hand that panel the
+    // coordinator's reminder (review, 04-11).
+    #[tokio::test]
+    async fn a_reminder_is_not_handed_to_the_panel_being_looked_at() {
+        let (mut app, owner) = reminder_for_a_panel_then_look_at_another();
+
+        app.process_next_queued_command().await;
+
+        assert!(!app.command_queue.is_empty(), "it waits for its own panel");
+        assert!(!app.sessions[&owner].injection_box.is_empty());
+        assert!(app.sessions["otro"]
+            .messages
+            .iter()
+            .all(|m| m.content != "para el coordinador"));
+    }
+
+    #[test]
+    fn a_reminder_recalled_from_another_panel_leaves_its_own_box() {
+        let (mut app, owner) = reminder_for_a_panel_then_look_at_another();
+
+        assert!(app.queue_next_command_into_input());
+
+        assert!(app.sessions[&owner].injection_box.is_empty());
     }
 
     // Reported 2026-09-23: "No se pudo enviar el recordatorio (el agente no

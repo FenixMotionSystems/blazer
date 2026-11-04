@@ -291,9 +291,7 @@ impl App {
                 // Recalled is not delivered: it leaves the box before it can
                 // reach the model, and goes back to the composer with its
                 // pictures.
-                if let Some(session) = self.active_session() {
-                    session.injection_box.remove(&id);
-                }
+                self.withdraw_reminder(&id);
                 self.prefill_input(text);
                 if let Some(s) = self.active_session_mut() {
                     s.pending_images.extend(images);

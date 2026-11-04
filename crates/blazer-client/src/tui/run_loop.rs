@@ -1283,7 +1283,7 @@ where
                                     if app.command_queue.is_empty() {
                                         app.push_system_message(tr!(app, "queue-already-empty"));
                                     } else {
-                                        app.command_queue.clear();
+                                        app.clear_command_queue();
                                         app.push_system_message(tr!(app, "queue-emptied"));
                                     }
                                 }
@@ -1453,9 +1453,9 @@ where
                                     // travel out-of-band and do not interrupt the active call.
                                     let is_busy = app.is_agent_busy();
                                     let clean = strip_type_prefix(&text);
-                                    // The reminder shows up as its own dimmed message, so
-                                    // no extra "queued" notice. If the focused agent does
-                                    // not take it, it goes out as an ordinary message.
+                                    // The reminder waits in the queue below, so no extra
+                                    // "queued" notice. If the focused agent cannot take
+                                    // it, it goes out as an ordinary message.
                                     if is_busy && app.send_active_reminder(clean.clone()) {
                                         if let Some(session) = app.active_session_mut() {
                                             session.input.clear();

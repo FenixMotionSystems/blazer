@@ -952,7 +952,7 @@ impl App {
                 std::sync::Arc::new(blazer_core::injection_box::InjectionBox::default());
         }
         self.server_ws_tx = None;
-        self.command_queue.clear();
+        self.clear_command_queue();
         self.last_response_tokens_used = 0;
         self.last_input_tokens = 0;
         self.last_output_tokens = 0;
@@ -1275,6 +1275,16 @@ impl App {
             return;
         }
 
+        // A reminder belongs to the panel it was sent in. The agent there reads
+        // it at its next pause; if it ended first, it goes out as a message
+        // once the person is back in that panel, never into the one they happen
+        // to be looking at (`handle_submit` only knows the focused one).
+        if let Some(QueuedCommand::Reminder { id, .. }) = self.command_queue.peek() {
+            if self.reminder_waits_in_another_panel(&id) {
+                return;
+            }
+        }
+
         let Some(next) = self.command_queue.pop() else {
             return;
         };
@@ -1318,9 +1328,7 @@ impl App {
                 // (the turn was cancelled, or ended before the next call), so
                 // it goes out as the ordinary message it is. Out of the box
                 // first, or the next turn would deliver it twice.
-                if let Some(session) = self.active_session() {
-                    session.injection_box.remove(&id);
-                }
+                self.withdraw_reminder(&id);
                 let composing = self.active_session_mut().map(|s| {
                     let input = std::mem::replace(&mut s.input, text);
                     let pasted = std::mem::replace(&mut s.pending_images, images);
