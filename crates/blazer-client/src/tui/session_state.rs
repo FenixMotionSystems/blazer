@@ -48,6 +48,9 @@ pub struct TuiSessionState {
     pub collapsed_tools: HashSet<String>,
     pub collapsed_compaction: HashSet<String>,
     pub agent_host_tx: Option<mpsc::UnboundedSender<HostMessage>>,
+    /// For a sub-agent: the conversation it was launched in. Its panel outlives
+    /// `/new`, which changes the conversation and not the panel key.
+    pub launched_in_conversation: Option<String>,
     /// Gate shared with the current generation's event forwarder. Set to `false`
     /// when a generation is cancelled so the forwarder drops any trailing events
     /// (e.g. a ToolRequest emitted between Cancel and the agent actually aborting)
@@ -139,6 +142,7 @@ impl TuiSessionState {
             collapsed_tools: HashSet::new(),
             collapsed_compaction: HashSet::new(),
             agent_host_tx: None,
+            launched_in_conversation: None,
             agent_run_active: None,
             denied_tool_ids: HashSet::new(),
             active_tool_catalog: BTreeMap::new(),

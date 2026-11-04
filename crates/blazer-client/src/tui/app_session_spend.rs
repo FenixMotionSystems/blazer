@@ -141,9 +141,19 @@ impl App {
         let Some(root) = self.sub_agent_parent_session_id() else {
             return Vec::new();
         };
+        let current = self
+            .sessions
+            .get(&root)
+            .and_then(|s| s.session.as_ref())
+            .map(|s| s.id.clone());
         let mut ids = Vec::new();
         for key in self.sessions.keys() {
             if self.top_level_session_key(key) != Some(root.clone()) {
+                continue;
+            }
+            // The panel of a sub-agent of the conversation before /new.
+            let launched_in = self.sessions[key].launched_in_conversation.as_ref();
+            if launched_in.is_some() && launched_in != current.as_ref() {
                 continue;
             }
             let Some(id) = self.sessions[key].session.as_ref().map(|s| s.id.clone()) else {
@@ -369,6 +379,34 @@ mod tests {
             None,
             "a fresh conversation starts at zero, ids={ids:?}"
         );
+    }
+
+    // The panels of the old sub-agents stay open after /new, under the same
+    // panel key: they must not go on billing the conversation that replaced
+    // the one that launched them (review, 04-11).
+    #[test]
+    fn a_new_conversation_does_not_keep_the_old_sub_agents_bill() {
+        let mut app = app_showing("previous");
+        let panel = app.active_session_id.clone().unwrap();
+        let added = |session_id: &str| AgentMessage::SwarmMemberAdded {
+            session_id: session_id.to_string(),
+            agent_type: "coder".to_string(),
+            objective: "algo".to_string(),
+        };
+        app.handle_session_agent_message(&panel, added("old-child"));
+        assert!(app
+            .conversation_ledger_ids()
+            .contains(&"old-child".to_string()));
+
+        app.active_session_mut()
+            .and_then(|s| s.session.as_mut())
+            .expect("the conversation")
+            .id = "new".to_string();
+        app.handle_session_agent_message(&panel, added("new-child"));
+
+        let ids = app.conversation_ledger_ids();
+        assert!(!ids.contains(&"old-child".to_string()), "{ids:?}");
+        assert!(ids.contains(&"new-child".to_string()), "{ids:?}");
     }
 
     #[test]

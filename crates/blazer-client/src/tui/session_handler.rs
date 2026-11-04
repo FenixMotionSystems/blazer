@@ -1136,8 +1136,15 @@ impl App {
                 objective,
             } => {
                 if !self.sessions.contains_key(&child_session_id) {
+                    let launched_in = self.sessions.get(session_id).and_then(|parent| {
+                        parent
+                            .launched_in_conversation
+                            .clone()
+                            .or_else(|| parent.session.as_ref().map(|s| s.id.clone()))
+                    });
                     let mut child_state =
                         session_state::TuiSessionState::new(child_session_id.clone());
+                    child_state.launched_in_conversation = launched_in;
                     child_state.mode = agent_type.clone();
                     child_state.is_subagent = true;
                     child_state.parent_session_id = Some(session_id.to_string());
