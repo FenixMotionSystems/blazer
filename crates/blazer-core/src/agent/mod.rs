@@ -135,6 +135,9 @@ pub struct Agent {
 
     // Communication with host (TUI / server WS handler)
     event_tx: mpsc::Sender<AgentMessage>,
+    /// The person already knows this session cannot be saved. Cleared by the
+    /// next write that works, so a later failure is news again.
+    session_write_warned: bool,
     host_rx: Option<mpsc::UnboundedReceiver<HostMessage>>,
     /// Versioned contracts this session has read, rebuilt from its log. The
     /// `Agent` is reconstructed for every turn, so this cannot live only in
@@ -1501,9 +1504,30 @@ impl Agent {
             _ => String::new(),
         };
         let entry_tokens = estimate_tokens(&entry_text);
-        self.session.append(entry)?;
+        if let Err(error) = self.session.append(entry) {
+            self.warn_session_not_saved(&error);
+            return Err(error);
+        }
+        self.session_write_warned = false;
         self.cached_context_token_estimate += entry_tokens;
         Ok(())
+    }
+
+    /// Most callers cannot act on a failed write, and with the disk full the
+    /// log file cannot record it either, so the screen is the only witness.
+    /// Marked as given only once the channel took it: a notice that found the
+    /// channel full goes out with the next failed write.
+    fn warn_session_not_saved(&mut self, error: &anyhow::Error) {
+        if self.session_write_warned {
+            return;
+        }
+        let notice = AgentMessage::SkillNotice {
+            text: format!(
+                "No se puede guardar esta sesión: {error:#}. El agente sigue trabajando, pero lo \
+                 que ocurra a partir de ahora puede faltar en el historial."
+            ),
+        };
+        self.session_write_warned = self.event_tx.try_send(notice).is_ok();
     }
 
     async fn wait_for_tool_approval(
@@ -10709,6 +10733,117 @@ mod subagent_completion_delivery_tests {
         assert!(parent_rx.try_recv().is_ok());
         let parent_id: crate::swarm_event::AgentSessionId = parent.parse().unwrap();
         assert!(!hub.has_wakeable_pending(&parent_id).unwrap());
+    }
+}
+
+// `/dev/full` answers every write with ENOSPC, so these exercise the real error
+// from the real writer, and unlike a read-only folder it also fails for root.
+#[cfg(all(test, target_os = "linux"))]
+mod session_write_failure_tests {
+    use super::*;
+    use crate::agent::goal_judge_test_support::FakeLlmProvider;
+
+    const NOTICE: &str = "No se puede guardar";
+
+    fn fill_session_disk(store: &std::path::Path, session_id: &str) -> std::path::PathBuf {
+        let session_dir = store.join(session_id);
+        std::fs::create_dir_all(&session_dir).unwrap();
+        let file = session_dir.join("conversation.jsonl");
+        std::os::unix::fs::symlink("/dev/full", &file).unwrap();
+        file
+    }
+
+    fn agent_in(store: &std::path::Path, capacity: usize) -> (Agent, mpsc::Receiver<AgentMessage>) {
+        let (event_tx, event_rx) = mpsc::channel(capacity);
+        let agent = AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .session_store_dir(store.to_path_buf())
+            .session_id("full-disk".into())
+            .build(event_tx)
+            .expect("agent builds");
+        (agent, event_rx)
+    }
+
+    fn entry() -> SessionEntry {
+        SessionEntry::TurnStart { ts: now_ts() }
+    }
+
+    fn notices(rx: &mut mpsc::Receiver<AgentMessage>) -> Vec<String> {
+        let mut found = Vec::new();
+        while let Ok(message) = rx.try_recv() {
+            if let AgentMessage::SkillNotice { text } = message {
+                if text.contains(NOTICE) {
+                    found.push(text);
+                }
+            }
+        }
+        found
+    }
+
+    #[tokio::test]
+    async fn a_turn_on_a_full_disk_says_so_once_and_with_the_cause() {
+        let store = tempfile::TempDir::new().unwrap();
+        let (mut agent, mut event_rx) = agent_in(store.path(), 1024);
+        fill_session_disk(store.path(), "full-disk");
+
+        agent.run_autonomous_loop("hola".into()).await.unwrap();
+
+        let mut answered = false;
+        let mut warned = Vec::new();
+        while let Ok(message) = event_rx.try_recv() {
+            match message {
+                AgentMessage::ResponseComplete { .. } => answered = true,
+                AgentMessage::SkillNotice { text } if text.contains(NOTICE) => warned.push(text),
+                _ => {}
+            }
+        }
+        assert!(answered, "the turn itself carries on");
+        assert_eq!(warned.len(), 1, "one notice, not one per write: {warned:?}");
+        assert!(
+            warned[0].contains("No space left on device"),
+            "the system's own cause: {}",
+            warned[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn it_warns_again_only_after_writing_has_worked_in_between() {
+        let store = tempfile::TempDir::new().unwrap();
+        let (mut agent, mut event_rx) = agent_in(store.path(), 16);
+        let file = fill_session_disk(store.path(), "full-disk");
+
+        assert!(agent.append_session_entry(&entry()).is_err());
+        assert!(agent.append_session_entry(&entry()).is_err());
+        assert_eq!(notices(&mut event_rx).len(), 1, "still the same outage");
+
+        std::fs::remove_file(&file).unwrap();
+        agent.append_session_entry(&entry()).unwrap();
+        assert!(notices(&mut event_rx).is_empty(), "nothing wrong to report");
+
+        fill_session_disk(store.path(), "full-again");
+        agent.session =
+            crate::session::SessionStore::new_in_dir(store.path(), "full-again").unwrap();
+        assert!(agent.append_session_entry(&entry()).is_err());
+        assert_eq!(notices(&mut event_rx).len(), 1, "a new outage is news");
+    }
+
+    #[tokio::test]
+    async fn a_notice_that_found_the_channel_full_is_not_counted_as_given() {
+        let store = tempfile::TempDir::new().unwrap();
+        let (mut agent, mut event_rx) = agent_in(store.path(), 1);
+        fill_session_disk(store.path(), "full-disk");
+        agent
+            .event_tx
+            .try_send(AgentMessage::Compacting)
+            .expect("room for the one message that fills the channel");
+
+        assert!(agent.append_session_entry(&entry()).is_err());
+        assert!(notices(&mut event_rx).is_empty(), "no room for it yet");
+
+        assert!(agent.append_session_entry(&entry()).is_err());
+        assert_eq!(notices(&mut event_rx).len(), 1);
     }
 }
 

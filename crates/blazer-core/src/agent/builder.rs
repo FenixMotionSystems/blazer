@@ -1121,6 +1121,7 @@ impl AgentBuilder {
             },
             mcp_executor,
             event_tx,
+            session_write_warned: false,
             host_rx,
             pending_user_response: None,
             research_plan_written: false,
