@@ -257,8 +257,12 @@ pub fn ui(f: &mut Frame, app: &mut App) {
     let card_area_height = (sub_agents.len() as u16 * 3).min(layout[2].height.saturating_sub(6));
     // The todo strip sits between the conversation and the sub-agent cards:
     // what the agent is working through, where you look for what it is doing.
+    // While the agent waits for an answer the question needs every row the chat
+    // has (heading, wrapped text, up to eight options): the strip is context,
+    // the question is blocking.
     let todo_height = app
         .active_session()
+        .filter(|session| session.pending_user_question.is_none())
         .map(|session| todos::strip_height(&session.todos, layout[2].height))
         .unwrap_or(0);
     let mut chat_constraints = vec![Constraint::Min(0)];
@@ -807,5 +811,190 @@ mod swarm_panel_rect_lifetime_tests {
             app.scroll_anim.is_some(),
             "the wheel must smooth-scroll the coordinator's own transcript"
         );
+    }
+}
+
+#[cfg(test)]
+mod ask_user_screen_tests {
+    use super::*;
+    use blazer_common::{ToolExecution, ToolExecutionResult, ToolMetadata, ToolStatus};
+    use blazer_core::todo::{TodoItem, TodoPriority, TodoStatus};
+    use ratatui::{backend::TestBackend, Terminal};
+
+    fn todo(id: u32, status: TodoStatus) -> TodoItem {
+        TodoItem {
+            id,
+            title: format!("tarea {id}"),
+            status,
+            priority: TodoPriority::Medium,
+            created_at: 0,
+            completed_at: None,
+        }
+    }
+
+    fn ask_user_tool() -> ToolExecution {
+        ToolExecution {
+            id: "ask-1".into(),
+            tool_name: "ask_user".into(),
+            args: serde_json::json!({"question": "¿Cómo seguimos?"}),
+            status: ToolStatus::Success { duration_ms: 5 },
+            result: Some(ToolExecutionResult {
+                success: true,
+                output: "Seguimos".into(),
+                error: None,
+                metadata: ToolMetadata::default(),
+            }),
+        }
+    }
+
+    fn screen(app: &mut App, w: u16, h: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(w, h)).unwrap();
+        // Two frames: the first primes the scroll bookkeeping, as live.
+        for _ in 0..2 {
+            terminal.draw(|f| ui(f, app)).unwrap();
+        }
+        let buf = terminal.backend().buffer().clone();
+        (0..h)
+            .map(|y| {
+                (0..w)
+                    .map(|x| buf[(x, y)].symbol().to_string())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    fn app_with_todos() -> App {
+        let mut app = App::default();
+        app.startup_complete = true;
+        let s = app.active_session_mut().unwrap();
+        s.todos = vec![
+            todo(1, TodoStatus::Done),
+            todo(2, TodoStatus::Pending),
+            todo(3, TodoStatus::Pending),
+            todo(4, TodoStatus::Pending),
+            todo(5, TodoStatus::Pending),
+            todo(6, TodoStatus::Pending),
+        ];
+        app
+    }
+
+    fn joined(rows: &[String]) -> String {
+        rows.join("\n")
+    }
+
+    fn long_question(app: &mut App) {
+        let s = app.active_session_mut().unwrap();
+        s.pending_user_question = Some(crate::tui::models::PendingUserQuestion {
+            question: "¿Cómo prefieres que siga con el arreglo? Hay varias vías y conviene \
+                       decidir antes de tocar nada más en el árbol de trabajo"
+                .into(),
+            options: (1..=7).map(|i| format!("Opción {i}")).collect(),
+            allow_freeform: true,
+            selected_option: Some(0),
+            freeform_input: String::new(),
+            freeform_cursor: 0,
+        });
+    }
+
+    // The task strip took five rows from the chat while the agent was waiting
+    // for an answer, so on a normal terminal the top of the question (its
+    // heading and the start of the text) scrolled out of view.
+    #[test]
+    fn a_pending_question_keeps_every_row_the_task_strip_used_to_take() {
+        let mut app = app_with_todos();
+        long_question(&mut app);
+        let rows = screen(&mut app, 80, 22);
+        let text = joined(&rows);
+        assert!(
+            text.contains("Necesito tu respuesta"),
+            "heading cut:\n{text}"
+        );
+        assert!(text.contains("Hay varias vías"), "question cut:\n{text}");
+        assert!(text.contains("Opción 7"), "options cut:\n{text}");
+        assert!(!text.contains("Tareas"), "strip still drawn:\n{text}");
+    }
+
+    #[test]
+    fn the_task_strip_comes_back_once_the_question_is_answered() {
+        let mut app = app_with_todos();
+        let text = joined(&screen(&mut app, 80, 22));
+        assert!(text.contains("Tareas 1/6"), "{text}");
+    }
+
+    // Answering used to leave a `System` notice ("Pregunta del agente: …") and,
+    // right below the answer, the `ask_user` tool row with its `[diff]` — the
+    // same exchange told twice, the second time as a tool call.
+    #[test]
+    fn an_answered_question_reads_as_a_question_and_not_as_a_tool_call() {
+        let mut app = app_with_todos();
+        long_question(&mut app);
+        app.active_session_mut()
+            .unwrap()
+            .pending_user_question
+            .as_mut()
+            .unwrap()
+            .selected_option = Some(1);
+        app.submit_pending_user_answer();
+        let s = app.active_session_mut().unwrap();
+        let mut stream = crate::tui::models::StreamingResponse::new();
+        stream.tool_results.push(ask_user_tool());
+        stream.content = "Vale, sigo.".into();
+        s.streaming_response = Some(stream);
+
+        let text = joined(&screen(&mut app, 80, 30));
+        assert!(!text.contains("System"), "still a system notice:\n{text}");
+        assert!(!text.contains("ask_user"), "tool row still drawn:\n{text}");
+        assert!(!text.contains("[diff]"), "{text}");
+        assert!(
+            text.contains("Hay varias vías"),
+            "question missing:\n{text}"
+        );
+        assert!(text.contains("Opción 2"), "answer missing:\n{text}");
+        assert!(text.contains("Vale, sigo."), "{text}");
+    }
+
+    // A turn whose only call was the question has nothing else to show: no
+    // lone "Blazer" header with an empty body, and no stray separator.
+    #[test]
+    fn a_message_holding_only_the_question_call_draws_nothing() {
+        let mut app = app_with_todos();
+        let s = app.active_session_mut().unwrap();
+        s.messages.push(blazer_common::ChatMessage {
+            id: "only-question".into(),
+            role: blazer_common::MessageRole::Assistant,
+            content: String::new(),
+            thinking: None,
+            tools: vec![ask_user_tool()],
+            attachments: vec![],
+            kind: None,
+            timestamp: chrono::Utc::now(),
+        });
+        s.messages.push(blazer_common::ChatMessage {
+            id: "after".into(),
+            role: blazer_common::MessageRole::Assistant,
+            content: "MARCADOR-POSTERIOR".into(),
+            thinking: None,
+            tools: vec![],
+            attachments: vec![],
+            kind: None,
+            timestamp: chrono::Utc::now(),
+        });
+        let rows = screen(&mut app, 80, 22);
+        let text = joined(&rows);
+        assert!(!text.contains("ask_user"), "{text}");
+        assert_eq!(
+            text.matches("Blazer").count(),
+            1,
+            "an empty Blazer header was drawn:\n{text}"
+        );
+        assert!(text.contains("MARCADOR-POSTERIOR"), "{text}");
+    }
+
+    // The summary written for a turn that said nothing must not list the
+    // question call as if it were work the agent had done.
+    #[test]
+    fn the_question_call_is_not_summarised_as_tool_activity() {
+        let lang = App::default().lang.clone();
+        assert_eq!(App::summarize_tool_activity(&lang, &[ask_user_tool()]), "");
     }
 }

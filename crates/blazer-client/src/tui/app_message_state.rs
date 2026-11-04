@@ -285,6 +285,14 @@ impl App {
         lang: &LanguageIdentifier,
         tool_results: &[ToolExecution],
     ) -> String {
+        // The question call is drawn as the question, never as activity.
+        let tool_results: Vec<&ToolExecution> = tool_results
+            .iter()
+            .filter(|tool| !crate::tui::render::utils::is_question_tool(&tool.tool_name))
+            .collect();
+        if tool_results.is_empty() {
+            return String::new();
+        }
         let mut parts = Vec::new();
         for tool in tool_results.iter().take(4) {
             let status = match &tool.status {

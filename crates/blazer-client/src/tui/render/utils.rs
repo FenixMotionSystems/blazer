@@ -456,6 +456,29 @@ pub fn skill_load_name(tool: &ToolExecution) -> Option<&str> {
         .filter(|name| !name.is_empty())
 }
 
+/// Whether a tool call is the agent asking the person something.
+///
+/// That exchange is drawn as the question itself (the prompt while it is open,
+/// a question card once answered), so a tool row for it would only tell the
+/// same thing a second time, as a call with a `[diff]` that opens raw output.
+pub fn is_question_tool(tool_name: &str) -> bool {
+    ToolType::from_name(tool_name) == Some(ToolType::AskUser)
+}
+
+/// A message with nothing to draw once its question calls are left out: no
+/// text, no visible reasoning, and no tool other than the question.
+pub fn is_question_only_message(msg: &blazer_common::ChatMessage, show_thinking: bool) -> bool {
+    matches!(msg.role, blazer_common::MessageRole::Assistant)
+        && msg.content.trim().is_empty()
+        && !(show_thinking
+            && msg
+                .thinking
+                .as_deref()
+                .is_some_and(|t| !t.trim().is_empty()))
+        && !msg.tools.is_empty()
+        && msg.tools.iter().all(|t| is_question_tool(&t.tool_name))
+}
+
 /// What a tool call will do, in one line, for the tool's row in the chat and
 /// for the approval prompts: the sentence the model wrote for the person (its
 /// `description` argument) first, then the specifics in the dim half. A call

@@ -312,6 +312,7 @@ input-title = Mensaje
 input-title-reminder = Recordatorio
 reminder-label = Recordatorio
 recap-label = Resumen
+question-label = Pregunta
 recap-generating = Generando recap…
 recap-too-short = Aún no hay conversación suficiente para resumir.
 recap-error = No se pudo generar el resumen: { $error }
@@ -400,7 +401,6 @@ esc-cancel = Esc Cancel
 user-question-hint-options = ↑↓ o 1..9 para elegir · Enter enviar · Esc cancelar
 user-question-hint-freeform = Escribe tu respuesta · Enter enviar · Esc cancelar
 user-question-need-answer = Necesito una respuesta antes de continuar.
-user-question-from-agent = Pregunta del agente: { $question }
 agent-fallback = agent
 subagent-type-fallback = sub-agente
 

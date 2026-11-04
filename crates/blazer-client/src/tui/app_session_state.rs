@@ -807,6 +807,16 @@ impl App {
     }
 
     pub(super) fn push_system_message(&mut self, content: impl Into<String>) {
+        self.push_system_message_of_kind(content, None);
+    }
+
+    /// A `System` message that draws with its own header instead of the
+    /// generic "System" one (see `kind` in `ChatMessage`).
+    pub(super) fn push_system_message_of_kind(
+        &mut self,
+        content: impl Into<String>,
+        kind: Option<&str>,
+    ) {
         if let Some(s) = self.active_session_mut() {
             s.messages.push(ChatMessage {
                 id: uuid::Uuid::new_v4().to_string(),
@@ -815,7 +825,7 @@ impl App {
                 thinking: None,
                 tools: vec![],
                 attachments: vec![],
-                kind: None,
+                kind: kind.map(str::to_string),
                 timestamp: chrono::Local::now().into(),
             });
         }

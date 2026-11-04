@@ -9,7 +9,8 @@ use crate::tui::render::height_cache::{
     collapsed_tools_hash_for_msg, tools_state_hash_for_msg, MessageRenderKey,
 };
 use crate::tui::render::utils::{
-    format_tool_args_summary, skill_load_name, tool_card_parts, tool_card_summary,
+    format_tool_args_summary, is_question_only_message, is_question_tool, skill_load_name,
+    tool_card_parts, tool_card_summary,
 };
 use crate::tui::theme::{lerp_rgb, Theme};
 use crate::tui::utils::*;
@@ -282,6 +283,9 @@ fn build_message_lines(
     } = input;
     #[cfg(test)]
     BUILDS.with(|b| b.set(b.get() + 1));
+    if is_question_only_message(msg, show_thinking) {
+        return;
+    }
     let mut current_y: u16 = 0;
 
     {
@@ -292,6 +296,9 @@ fn build_message_lines(
         // its own header so it does not look like a system notice.
         let is_recap = matches!(msg.role, MessageRole::System)
             && matches!(msg.kind.as_deref(), Some("recap" | "recap-pending"));
+        // An answered `ask_user`: the question as it was put to the person.
+        let is_question = matches!(msg.role, MessageRole::System)
+            && msg.kind.as_deref() == Some(crate::tui::QUESTION_KIND);
         // Task 14: emergency compaction notes are stored as User entries but
         // must render as system markers, never as "You" messages.
         let is_compaction_note = is_user && msg.content.starts_with("[emergency compaction:");
@@ -384,6 +391,19 @@ fn build_message_lines(
                     Style::default().fg(theme.fg_dim),
                 ),
             ]),
+            MessageRole::System if is_question => Line::from(vec![
+                Span::styled("? ", Style::default().fg(theme.warning)),
+                Span::styled(
+                    tr!(app, "question-label"),
+                    Style::default()
+                        .fg(theme.warning)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("  {}", timestamp),
+                    Style::default().fg(theme.fg_dim),
+                ),
+            ]),
             MessageRole::System => Line::from(vec![Span::styled(
                 i18n::t(&app.lang, "system-label", &[("timestamp", &timestamp)]),
                 Style::default().fg(theme.fg_dim),
@@ -448,7 +468,7 @@ fn build_message_lines(
         }
 
         // Tools
-        for tool in &msg.tools {
+        for tool in msg.tools.iter().filter(|t| !is_question_tool(&t.tool_name)) {
             let is_collapsed = collapsed_tools.contains(&tool.id);
             let actual_path = tool.args.get("path").and_then(|v| v.as_str()).unwrap_or("");
             let is_read_only = tool.tool_name == "read_file";
@@ -824,7 +844,7 @@ fn build_message_lines(
                 Style::default().fg(theme.fg_dim),
                 theme,
             )
-        } else if is_user || is_recap {
+        } else if is_user || is_recap || is_question {
             render_markdown_prefixed(
                 &msg.content,
                 inner.width as usize,
@@ -968,6 +988,17 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
         // every other layout-changing transition is part of the cache key.
         let cacheable = !has_running_tool;
 
+        // Draws nothing at all, so it gets no row and no separator either.
+        // Its slot stays in `layouts` so indexes keep matching `messages`.
+        if is_question_only_message(msg, show_thinking) {
+            layouts.push(MsgLayout {
+                y_offset: current_y,
+                rows: 0,
+                has_separator: false,
+            });
+            continue;
+        }
+
         let has_separator = rendered_any;
         if has_separator {
             current_y += 1;
@@ -1063,7 +1094,10 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
     let lines = &mut tail_lines;
     if let Some(stream) = session.and_then(|s| s.streaming_response.as_ref()) {
         let has_content = !stream.thinking.is_empty()
-            || !stream.tool_results.is_empty()
+            || stream
+                .tool_results
+                .iter()
+                .any(|t| !is_question_tool(&t.tool_name))
             || !stream.content.is_empty();
         if !has_content {
             // Nothing to show yet — skip rendering (avoids blank separator flash)
@@ -1128,7 +1162,11 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                 }
             }
 
-            for tool in &stream.tool_results {
+            for tool in stream
+                .tool_results
+                .iter()
+                .filter(|t| !is_question_tool(&t.tool_name))
+            {
                 let tool_icon_str = ToolType::from_name(&tool.tool_name)
                     .map(|tt| tt.icon().to_string())
                     .unwrap_or_else(|| blazer_common::tools::FALLBACK_TOOL_ICON.to_string());
@@ -1937,18 +1975,23 @@ pub(crate) fn selected_transcript_text(app: &App) -> Option<String> {
 
     let mut out: Vec<String> = Vec::new();
     let mut y: usize = 0;
-    for (msg_idx, msg) in session.messages.iter().enumerate() {
+    let mut drawn_any = false;
+    for msg in session.messages.iter() {
         if y > end.content_line {
             break;
         }
+        if is_question_only_message(msg, session.show_thinking) {
+            continue;
+        }
         // Separator visual row between messages (mirrors Pass 1's
         // `current_y += 1` in render_chat_area).
-        if msg_idx > 0 {
+        if drawn_any {
             if y >= start.content_line {
                 push_selection_row(&mut out, "", start, end, y);
             }
             y += 1;
         }
+        drawn_any = true;
 
         let input = MessageRenderInput {
             app,

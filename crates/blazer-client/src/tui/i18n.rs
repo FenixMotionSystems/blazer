@@ -280,11 +280,8 @@ mod tests {
             "route-not-configured",
             "server-routes-unavailable",
         ];
-        let with_arg: [(&str, &str); 3] = [
-            ("user-question-from-agent", "question"),
-            ("mode-changed-to", "mode"),
-            ("goal-activated", "objective"),
-        ];
+        let with_arg: [(&str, &str); 2] =
+            [("mode-changed-to", "mode"), ("goal-activated", "objective")];
         for lang in [lang_es(), lang_en()] {
             for key in simple {
                 let msg = t_simple(&lang, key);

@@ -2149,6 +2149,9 @@ fn migrate_legacy_global_skills() {
 /// Largest file `/attach` takes. It travels whole, base64-encoded (+33%),
 /// inside the request, and MiMo's API caps an encoded attachment at 50 MB:
 /// 36 MiB of file is ~48 MB encoded.
+/// `kind` of the `System` message an answered `ask_user` leaves behind.
+pub(crate) const QUESTION_KIND: &str = "question";
+
 const MAX_ATTACHMENT_BYTES: u64 = 36 * 1024 * 1024;
 
 /// Audio or video by extension, per the same table that sets the MIME type
