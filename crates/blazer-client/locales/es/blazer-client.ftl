@@ -494,9 +494,9 @@ welcome-hint = Escribe lo que necesitas en lenguaje natural.\nEscribe / para ver
 # ==============================================================================
 # Sub-agent results
 # ==============================================================================
-subagent-swarm-member-result = Swarm member result
-subagent-async-result = Async sub-agent result
-subagent-failed = sub-agent failed
+subagent-swarm-member-result = Resultado de un miembro del swarm
+subagent-async-result = Resultado de un sub-agente asíncrono
+subagent-failed = el sub-agente falló
 
 # ==============================================================================
 # Session picker
