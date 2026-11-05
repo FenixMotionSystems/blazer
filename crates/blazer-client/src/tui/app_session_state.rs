@@ -1171,6 +1171,13 @@ impl App {
                         size_bytes: Some(*size_bytes),
                     });
                 }
+                SessionEntry::AgentEvent { event, .. } => {
+                    if let Some(card) =
+                        super::swarm_message_card::delivered_message(lang, event)
+                    {
+                        messages.push(card);
+                    }
+                }
                 // SessionStart, SessionMeta, CompactionLink, Artifact → skip
                 _ => {}
             }

@@ -602,6 +602,18 @@ fn generation_phrase(tool_name: &str, args: &serde_json::Value) -> Option<String
     Some(out)
 }
 
+/// A message to another agent says what it says on its own row, cut short;
+/// the card opens to the whole text.
+fn with_message_snippet(row: String, args: &serde_json::Value) -> String {
+    match args.get("message").and_then(|v| v.as_str()) {
+        Some(message) if !message.trim().is_empty() => format!(
+            "{row} · «{}»",
+            crate::tui::swarm_message_card::message_snippet(message, 70)
+        ),
+        _ => row,
+    }
+}
+
 pub fn format_tool_args_summary(args: &serde_json::Value) -> String {
     if let Some(cmd) = args.get("command").and_then(|v| v.as_str()) {
         match args.get("description").and_then(|v| v.as_str()) {
@@ -629,18 +641,25 @@ pub fn format_tool_args_summary(args: &serde_json::Value) -> String {
         let target: String = target_session_id.chars().take(8).collect();
         // The `description` is the card's lead sentence (`tool_card_parts`),
         // so repeating it here printed it twice on the same row.
-        format!("{} → {}", sender, target)
+        let sender = args
+            .get("sender_name")
+            .and_then(|v| v.as_str())
+            .filter(|n| !n.is_empty())
+            .map(str::to_string)
+            .unwrap_or(sender);
+        with_message_snippet(format!("{} → {}", sender, target), args)
     } else if let Some(session_id) = args.get("session_id").and_then(|v| v.as_str()) {
         let short_id: String = session_id.chars().take(8).collect();
         // Who answered, when the panel had a name for it.
-        match args
+        let named = match args
             .get("agent_name")
             .and_then(|v| v.as_str())
             .filter(|n| !n.is_empty())
         {
             Some(name) => format!("{} · {}", name, short_id),
             None => short_id,
-        }
+        };
+        with_message_snippet(named, args)
     } else if let Some(members) = args.get("members").and_then(|v| v.as_array()) {
         // swarm_spawn batch: surface the team size plus the first objective.
         let first = members

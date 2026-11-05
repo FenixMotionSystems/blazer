@@ -673,6 +673,22 @@ impl App {
                         MessageRole::Assistant
                     }
                 };
+                // A message between agents is not lifecycle news: it is drawn
+                // as the card of the message, and the member's state is left
+                // alone.
+                if event.kind == blazer_core::AgentEventKind::Message {
+                    if let Some(card) =
+                        super::swarm_message_card::delivered_message(&self.lang, &event)
+                    {
+                        if addressed_to_panel {
+                            if let Some(s) = self.sessions.get_mut(session_id) {
+                                s.messages.push(card);
+                            }
+                            self.pin_session_to_bottom_unless_reading(session_id);
+                        }
+                    }
+                    return;
+                }
                 if let Some(s) = self.sessions.get_mut(session_id) {
                     s.swarm_lifecycle = Some(status.clone());
                     s.swarm_lifecycle_reason = event.reason.as_ref().map(|reason| {

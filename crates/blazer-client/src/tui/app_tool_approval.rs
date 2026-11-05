@@ -163,6 +163,9 @@ impl App {
                         })
                         .collect();
                 }
+                "swarm_message" | "sub_agent_inject" => {
+                    output_lines = super::swarm_message_card::modal_lines(&self.lang, tool);
+                }
                 _ => {
                     // Generic tools: JSON payloads render with real line
                     // breaks (humanize), plain text passes through untouched.
