@@ -10261,13 +10261,23 @@ mod durable_event_delivery_tests {
         .expect("the wait must end once the child is done")
         .unwrap();
 
-        assert_eq!(times_in_history(&harness.agent, "child says: parser done"), 1);
+        assert_eq!(
+            times_in_history(&harness.agent, "child says: parser done"),
+            1
+        );
         assert!(
-            harness.agent.history.last().is_some_and(|m| m.role == "assistant"),
+            harness
+                .agent
+                .history
+                .last()
+                .is_some_and(|m| m.role == "assistant"),
             "the model must have been given a turn to act on the result"
         );
         assert_eq!(
-            harness.hub.pending_for_session(&harness.session_id).unwrap(),
+            harness
+                .hub
+                .pending_for_session(&harness.session_id)
+                .unwrap(),
             0
         );
     }
@@ -10300,7 +10310,11 @@ mod durable_event_delivery_tests {
         .unwrap();
 
         assert_eq!(times_in_history(&harness.agent, "in-process report"), 1);
-        assert!(harness.agent.history.last().is_some_and(|m| m.role == "assistant"));
+        assert!(harness
+            .agent
+            .history
+            .last()
+            .is_some_and(|m| m.role == "assistant"));
     }
 
     /// After a restart the result is already on disk and nobody is running: it
