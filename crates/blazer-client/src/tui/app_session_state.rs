@@ -1172,9 +1172,7 @@ impl App {
                     });
                 }
                 SessionEntry::AgentEvent { event, .. } => {
-                    if let Some(card) =
-                        super::swarm_message_card::delivered_message(lang, event)
-                    {
+                    if let Some(card) = super::swarm_message_card::delivered_message(lang, event) {
                         messages.push(card);
                     }
                 }

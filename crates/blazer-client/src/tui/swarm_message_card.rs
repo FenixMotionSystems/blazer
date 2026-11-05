@@ -14,7 +14,11 @@ use blazer_core::{AgentEventEnvelope, EndpointKind};
 /// The one-line preview of a message on its row: first line, cut at `max`
 /// characters. The whole text is in the modal.
 pub(crate) fn message_snippet(message: &str, max: usize) -> String {
-    let first = message.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let first = message
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
     let multi = message.trim().lines().count() > 1;
     let mut out: String = first.chars().take(max).collect();
     if first.chars().count() > max || multi {
@@ -24,7 +28,10 @@ pub(crate) fn message_snippet(message: &str, max: usize) -> String {
 }
 
 /// The label of how a message was delivered, from what the sender chose.
-pub(crate) fn mode_label(lang: &unic_langid::LanguageIdentifier, args: &serde_json::Value) -> Option<String> {
+pub(crate) fn mode_label(
+    lang: &unic_langid::LanguageIdentifier,
+    args: &serde_json::Value,
+) -> Option<String> {
     if let Some(mode) = args
         .get("delivery")
         .or_else(|| args.get("method"))
@@ -43,7 +50,10 @@ pub(crate) fn mode_label(lang: &unic_langid::LanguageIdentifier, args: &serde_js
 
 /// The lines the tool modal shows for a message: who, to whom, how, what
 /// became of it, and the whole text.
-pub(crate) fn modal_lines(lang: &unic_langid::LanguageIdentifier, tool: &ToolExecution) -> Vec<String> {
+pub(crate) fn modal_lines(
+    lang: &unic_langid::LanguageIdentifier,
+    tool: &ToolExecution,
+) -> Vec<String> {
     let arg = |k: &str| tool.args.get(k).and_then(|v| v.as_str()).unwrap_or("");
     let from = ["sender_name", "sender_id"]
         .iter()
@@ -67,7 +77,11 @@ pub(crate) fn modal_lines(lang: &unic_langid::LanguageIdentifier, tool: &ToolExe
         lines.push(format!("{}: {}", t("swarm-msg-mode"), mode));
     }
     if let Some(result) = &tool.result {
-        let state = result.error.as_deref().filter(|e| !e.is_empty()).unwrap_or(&result.output);
+        let state = result
+            .error
+            .as_deref()
+            .filter(|e| !e.is_empty())
+            .unwrap_or(&result.output);
         lines.push(format!("{}: {}", t("swarm-msg-state"), state.trim()));
     }
     lines.push(String::new());
@@ -217,7 +231,10 @@ mod tests {
         assert!(shown.contains("revisa el parser"), "text missing: {shown}");
         assert!(shown.contains("coordinador"), "sender missing: {shown}");
         assert!(shown.contains("Entregado"), "state missing: {shown}");
-        assert!(!shown.contains("<agent_event"), "raw tag on screen: {shown}");
+        assert!(
+            !shown.contains("<agent_event"),
+            "raw tag on screen: {shown}"
+        );
     }
 
     /// The same message after the session is reopened from its file.
@@ -273,7 +290,10 @@ mod tests {
         let mut app = App::default();
         app.active_session_mut().unwrap().messages.push(card);
         let shown = screen(&mut app, 100, 10);
-        assert!(shown.contains("revisa el parser"), "row without text: {shown}");
+        assert!(
+            shown.contains("revisa el parser"),
+            "row without text: {shown}"
+        );
 
         app.open_tool_modal(&tool);
         let Some(AppModal::Tool(modal)) = &app.modal else {
@@ -281,7 +301,10 @@ mod tests {
         };
         let all = modal.output_lines.join("\n");
         assert!(all.contains(long.trim()), "full text missing: {all}");
-        assert!(all.contains("aaaaaaaa") && all.contains("bbbbbbbb"), "{all}");
+        assert!(
+            all.contains("aaaaaaaa") && all.contains("bbbbbbbb"),
+            "{all}"
+        );
         assert!(all.contains("reminder"), "mode missing: {all}");
     }
 }

@@ -3093,8 +3093,8 @@ mod live_tool_result_tests {
 #[cfg(test)]
 mod skill_proposal_tests {
     use super::*;
-    use ratatui::{backend::TestBackend, Terminal};
     use crate::tui::theme::Theme;
+    use ratatui::{backend::TestBackend, Terminal};
 
     #[test]
     fn an_open_skill_proposal_has_clickable_save_and_reject() {
