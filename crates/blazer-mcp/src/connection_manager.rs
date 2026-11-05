@@ -1,33 +1,36 @@
-// cc-mcp: Connection manager with reconnection and lifecycle management.
-//
-// Mirrors the reconnection logic from the TS useManageMCPConnections hook.
-// Wraps McpClient with:
-//   - per-server status tracking
-//   - exponential-backoff reconnection loops
-//   - connect / disconnect / restart control plane
+// Keeps each MCP server apart from the agent that uses it: a server that hangs,
+// dies or never starts costs the caller an error, never a stuck turn. The
+// manager notices on its own, recovers in the background within a limit, and
+// past that leaves the server down and says so.
 
 use crate::client::McpClient;
 use crate::expand_server_config;
 use crate::mcp_result_to_string;
+use crate::transport::PermanentConnectError;
 use crate::types::McpServerConfig;
 use async_trait::async_trait;
 use blazer_core::agent::McpToolExecutor;
-use dashmap::DashMap;
+use blazer_core::tools::search::McpToolEntry;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
-use tokio::sync::Mutex;
+use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use tracing::{debug, error, info, warn};
 
 // ---------------------------------------------------------------------------
-// Status
+// Status and events
 // ---------------------------------------------------------------------------
 
 // Removed from this history: it came from another project and was rewritten later.
     /// Cleanly disconnected (or not yet attempted).
     Disconnected { last_error: Option<String> },
-    /// Connection failed; a retry is scheduled.
+    /// Connection lost; a retry is scheduled.
+    Failed { error: String, retry_at: Instant },
+    /// Gave up. Stays this way until someone restarts it by hand.
+    Dead { error: String },
+}
+
 // Removed from this history: it came from another project and was rewritten later.
                 format!(
                     "connected ({} tool{})",
@@ -40,18 +43,62 @@ use tracing::{debug, error, info, warn};
             McpServerStatus::Disconnected {
                 last_error: Some(e),
             } => {
-                format!("disconnected ({})", e)
+                format!("disconnected ({})", first_line(e))
             }
             McpServerStatus::Failed { error, retry_at } => {
                 let secs = retry_at.saturating_duration_since(Instant::now()).as_secs();
-                format!("failed – {} (retry in {}s)", error, secs)
+                format!("failed – {} (retry in {}s)", first_line(error), secs)
             }
+            McpServerStatus::Dead { error } => format!("down – {}", first_line(error)),
+        }
+    }
+}
+
+/// Errors can carry the server's whole output; a status line takes the head.
+fn first_line(text: &str) -> &str {
+    text.lines().next().unwrap_or(text)
+}
+
+/// What the user should hear about. Sent once per change.
+#[derive(Debug, Clone, PartialEq)]
+pub enum McpEvent {
+    /// Stopped working or would not start; recovery is under way.
+    Lost { server: String, error: String },
+    /// Working again after a `Lost`.
+    Recovered { server: String, tool_count: usize },
+    /// Recovery ran out or cannot work. Nothing more happens on its own.
+    Dead { server: String, error: String },
+}
+
+/// The times the manager works to.
+#[derive(Debug, Clone)]
+pub struct McpLimits {
+    /// For the handshake. `npx` may be downloading the server on its first run.
+    pub connect: Duration,
+    /// For a health check after a failed call.
+    pub ping: Duration,
+    /// For one call, unless the server's config says otherwise.
+    pub tool_call: Duration,
+    /// How long an agent waits for a call before moving on without it.
+    pub foreground: Duration,
+    /// The wait before each recovery attempt. Its length is the attempt limit.
+    pub recovery_delays: Vec<Duration>,
+}
+
+impl Default for McpLimits {
+    fn default() -> Self {
+        Self {
+            connect: Duration::from_secs(120),
+            ping: Duration::from_secs(10),
+            tool_call: Duration::from_secs(600),
+            foreground: Duration::from_secs(30),
+            recovery_delays: [1, 2, 4, 8, 16].map(Duration::from_secs).to_vec(),
         }
     }
 }
 
 // ---------------------------------------------------------------------------
-// Internal shared state
+// Shared state
 // ---------------------------------------------------------------------------
 
 struct ServerState {
@@ -60,87 +107,339 @@ struct ServerState {
     client: Option<Arc<McpClient>>,
 }
 
+struct Inner {
+    /// Held only for quick reads and writes, never across an await, so a query
+    /// always gets the truth instead of guessing because the lock was busy.
+    servers: Mutex<HashMap<String, ServerState>>,
+    recoveries: Mutex<HashMap<String, JoinHandle<()>>>,
+    events: broadcast::Sender<McpEvent>,
+    limits: McpLimits,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn is_permanent(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<PermanentConnectError>().is_some()
+}
+
+impl Inner {
+    fn set_status(&self, name: &str, status: McpServerStatus) {
+        if let Some(server) = lock(&self.servers).get_mut(name) {
+            server.status = status;
+        }
+    }
+
+    fn emit(&self, event: McpEvent) {
+        // Nobody listening is fine: the status holds the same truth.
+        let _ = self.events.send(event);
+    }
+
+    fn config_of(&self, name: &str) -> Option<McpServerConfig> {
+        lock(&self.servers)
+            .get(name)
+            .map(|server| expand_server_config(&server.config))
+    }
+
+    async fn open_connection(&self, config: &McpServerConfig) -> anyhow::Result<McpClient> {
+        let attempt = async {
+            match config.server_type.as_str() {
+                "stdio" => McpClient::connect_stdio(config).await,
+                other => Err(anyhow::Error::new(PermanentConnectError(format!(
+                    "MCP transport '{other}' is not supported yet; only stdio servers work"
+                )))),
+            }
+        };
+        tokio::time::timeout(self.limits.connect, attempt)
+            .await
+            .unwrap_or_else(|_| {
+                Err(anyhow::anyhow!(
+                    "no answer to the handshake in {} s",
+                    self.limits.connect.as_secs()
+                ))
+            })
+    }
+
+    /// Puts a fresh connection in place and starts watching it.
+    fn install(self: &Arc<Self>, name: &str, client: McpClient) -> usize {
+        let tool_count = client.tools.len();
+        let client = Arc::new(client);
+        if let Some(server) = lock(&self.servers).get_mut(name) {
+            server.client = Some(Arc::clone(&client));
+            server.status = McpServerStatus::Connected { tool_count };
+        }
+        self.watch_for_death(name, &client);
+        tool_count
+    }
+
+    /// Notices a dead process on its own, not at the next call: the user hears
+    /// about it while nobody happens to be using that server.
+    fn watch_for_death(self: &Arc<Self>, name: &str, client: &Arc<McpClient>) {
+        let Some(mut closed) = client.transport().closed_signal() else {
+            return;
+        };
+        let inner: Weak<Self> = Arc::downgrade(self);
+        let watched = Arc::downgrade(client);
+        let name = name.to_string();
+        tokio::spawn(async move {
+            let _ = closed.wait_for(|is_closed| *is_closed).await;
+            if let (Some(inner), Some(client)) = (inner.upgrade(), watched.upgrade()) {
+                inner.connection_lost(&name, &client, "the server process ended".to_string());
+            }
+        });
+    }
+
+    /// `client` has stopped working. Does nothing if it was already replaced
+    /// or disconnected, so one death is announced once.
+    fn connection_lost(self: &Arc<Self>, name: &str, client: &Arc<McpClient>, why: String) {
+        let transport = client.transport();
+        let error = match transport.stderr_tail() {
+            Some(tail) => format!("{why}\nServer output:\n{tail}"),
+            None => why,
+        };
+        {
+            let mut servers = lock(&self.servers);
+            let Some(server) = servers.get_mut(name) else {
+                return;
+            };
+            let current = server
+                .client
+                .as_ref()
+                .is_some_and(|live| Arc::ptr_eq(live, client));
+            if !current {
+                return;
+            }
+            server.client = None;
+            server.status = McpServerStatus::Disconnected {
+                last_error: Some(error.clone()),
+            };
+        }
+        warn!(server = %name, error = %error, "MCP server lost");
+        // Fails whatever is still waiting on it, now rather than at its limit.
+        tokio::spawn(async move {
+            let _ = transport.close().await;
+        });
+        self.emit(McpEvent::Lost {
+            server: name.to_string(),
+            error: error.clone(),
+        });
+        self.start_recovery(name, error);
+    }
+
+    fn start_recovery(self: &Arc<Self>, name: &str, error: String) {
+        let mut recoveries = lock(&self.recoveries);
+        if recoveries
+            .get(name)
+            .is_some_and(|recovery| !recovery.is_finished())
+        {
+            return;
+        }
+        let inner = Arc::clone(self);
+        let task_name = name.to_string();
+        let recovery = tokio::spawn(async move { inner.recover(task_name, error).await });
+        recoveries.insert(name.to_string(), recovery);
+    }
+
+    fn cancel_recovery(&self, name: &str) {
+        if let Some(recovery) = lock(&self.recoveries).remove(name) {
+            recovery.abort();
+        }
+    }
+
+    async fn recover(self: Arc<Self>, name: String, mut error: String) {
+        for delay in self.limits.recovery_delays.clone() {
+            self.set_status(
+                &name,
+                McpServerStatus::Failed {
+                    error: error.clone(),
+                    retry_at: Instant::now() + delay,
+                },
+            );
+            tokio::time::sleep(delay).await;
+
+            let Some(config) = self.config_of(&name) else {
+                return;
+            };
+            self.set_status(&name, McpServerStatus::Connecting);
+            match self.open_connection(&config).await {
+                Ok(client) => {
+                    let tool_count = self.install(&name, client);
+                    info!(server = %name, tools = tool_count, "MCP server recovered");
+                    self.emit(McpEvent::Recovered {
+                        server: name,
+                        tool_count,
+                    });
+                    return;
+                }
+                Err(attempt_error) => {
+                    error = attempt_error.to_string();
+                    warn!(server = %name, error = %error, "MCP recovery attempt failed");
+                    if is_permanent(&attempt_error) {
+                        break;
+                    }
+                }
+            }
+        }
+        self.give_up(&name, error);
+    }
+
+    fn give_up(&self, name: &str, error: String) {
+        error!(server = %name, error = %error, "MCP server is down");
+        self.set_status(
+            name,
+            McpServerStatus::Dead {
+                error: error.clone(),
+            },
+        );
+        self.emit(McpEvent::Dead {
+            server: name.to_string(),
+            error,
+        });
+    }
+
+    /// A first connection under supervision: on failure it recovers or gives
+    /// up by itself, and whoever started it is not kept waiting for that.
+    async fn connect_supervised(self: Arc<Self>, name: String) {
+        let Some(config) = self.config_of(&name) else {
+            return;
+        };
+        self.set_status(&name, McpServerStatus::Connecting);
+        match self.open_connection(&config).await {
+            Ok(client) => {
+                let tools = self.install(&name, client);
+                info!(server = %name, tools, "MCP server connected");
+            }
+            Err(failure) if is_permanent(&failure) => self.give_up(&name, failure.to_string()),
+            Err(failure) => {
+                let error = failure.to_string();
+                self.emit(McpEvent::Lost {
+                    server: name.clone(),
+                    error: error.clone(),
+                });
+                self.start_recovery(&name, error);
+            }
+        }
+    }
+
+    /// A call failed without the process visibly dying. The usual reason is
+    /// that one call: only a server that no longer answers at all is replaced.
+    fn check_health(self: &Arc<Self>, name: &str, client: Arc<McpClient>, why: String) {
+        let inner = Arc::clone(self);
+        let name = name.to_string();
+        tokio::spawn(async move {
+            if !client.answers_ping(inner.limits.ping).await {
+                inner.connection_lost(&name, &client, why);
+            }
+        });
+    }
+}
+
 // ---------------------------------------------------------------------------
 // McpConnectionManager
 // ---------------------------------------------------------------------------
 
-/// Manages lifecycle (connect / disconnect / reconnect) for a set of MCP servers.
+/// Manages lifecycle (connect / disconnect / recover) for a set of MCP servers.
 pub struct McpConnectionManager {
-    /// Per-server mutable state, guarded by a single Mutex.
-    /// (DashMap per-entry would race on status ↔ client updates.)
-    state: Arc<DashMap<String, Arc<Mutex<ServerState>>>>,
-    /// Reconnect background task handles, keyed by server name.
-    reconnect_handles: Mutex<HashMap<String, JoinHandle<()>>>,
+    inner: Arc<Inner>,
+}
+
+impl Drop for McpConnectionManager {
+    fn drop(&mut self) {
+        for (_, recovery) in lock(&self.inner.recoveries).drain() {
+            recovery.abort();
+        }
+    }
 }
 
 impl McpConnectionManager {
-    async fn connect_client(config: &McpServerConfig) -> anyhow::Result<McpClient> {
-        match config.server_type.as_str() {
-            "stdio" => McpClient::connect_stdio(config).await,
-            other => Err(anyhow::anyhow!(
-                "MCP transport '{}' is not wired yet in the Blazer runtime. Today, stdio servers work end-to-end; http/sse are still pending.",
-                other
-            )),
-        }
-    }
-
-    // -----------------------------------------------------------------------
-    // Construction
-    // -----------------------------------------------------------------------
-
     /// Create a manager from a map of configs.  Does not connect yet.
     pub fn new(configs: HashMap<String, McpServerConfig>) -> Self {
-        let state: DashMap<String, Arc<Mutex<ServerState>>> = DashMap::new();
-        for (name, config) in configs {
-            state.insert(
-                name,
-                Arc::new(Mutex::new(ServerState {
-                    config,
-                    status: McpServerStatus::Disconnected { last_error: None },
-                    client: None,
-                })),
-            );
-        }
+        Self::with_limits(configs, McpLimits::default())
+    }
+
+    pub fn with_limits(configs: HashMap<String, McpServerConfig>, limits: McpLimits) -> Self {
+        let servers = configs
+            .into_iter()
+            .map(|(name, config)| (name, Self::fresh_state(config)))
+            .collect();
+        let (events, _) = broadcast::channel(64);
         Self {
-            state: Arc::new(state),
-            reconnect_handles: Mutex::new(HashMap::new()),
+            inner: Arc::new(Inner {
+                servers: Mutex::new(servers),
+                recoveries: Mutex::new(HashMap::new()),
+                events,
+                limits,
+            }),
         }
     }
 
-    /// Connect to all configured servers (env-vars expanded, errors non-fatal).
-    pub async fn connect_all(&self) -> anyhow::Result<()> {
-        let names: Vec<String> = self.state.iter().map(|e| e.key().clone()).collect();
-        for name in names {
-            if let Err(e) = self.connect(&name).await {
-                error!(server = %name, error = %e, "MCP server failed to connect during startup");
-            }
+    fn fresh_state(config: McpServerConfig) -> ServerState {
+        ServerState {
+            config,
+            status: McpServerStatus::Disconnected { last_error: None },
+            client: None,
         }
+    }
+
+    /// Changes of state worth telling the user. Subscribe before connecting to
+    /// hear about the first connection too.
+    pub fn subscribe(&self) -> broadcast::Receiver<McpEvent> {
+        self.inner.events.subscribe()
+    }
+
+    /// Connect every configured server, all at once, under supervision.
+    /// Returns when each has had its first attempt: failures are not an error
+    /// here, they recover or give up on their own and announce it.
+    pub async fn connect_all(&self) -> anyhow::Result<()> {
+        let attempts = self
+            .server_names()
+            .into_iter()
+            .map(|name| Arc::clone(&self.inner).connect_supervised(name));
+        futures::future::join_all(attempts).await;
         Ok(())
     }
 
-    // -----------------------------------------------------------------------
-    // Connect / disconnect / restart
-    // -----------------------------------------------------------------------
-
-    /// Connect to a single server by name, marking status along the way.
-    pub async fn connect(&self, name: &str) -> anyhow::Result<()> {
-        let entry = self
-            .state
-            .get(name)
-            .ok_or_else(|| anyhow::anyhow!("Unknown MCP server: {}", name))?;
-        let state_arc = entry.value().clone();
-        drop(entry); // release dashmap read-guard
-
-        // Mark as connecting
-        {
-            let mut st = state_arc.lock().await;
-            st.status = McpServerStatus::Connecting;
+    /// Adopts a new set of configs without touching the servers that did not
+    /// change. The manager stays the same one, so agents already holding it
+    /// see the result. Waits briefly for the first attempts: a caller showing
+    /// the outcome gets it when it is quick, and the rest arrive as events.
+    pub async fn reconfigure(&self, configs: HashMap<String, McpServerConfig>) {
+        let current = self.server_names();
+        for name in current.iter().filter(|name| !configs.contains_key(*name)) {
+            self.disconnect(name).await;
+            lock(&self.inner.servers).remove(name);
         }
 
-        let config = {
-            let st = state_arc.lock().await;
-            expand_server_config(&st.config)
-        };
+        let mut attempts = Vec::new();
+        for (name, config) in configs {
+            let unchanged = lock(&self.inner.servers)
+                .get(&name)
+                .is_some_and(|server| server.config == config);
+            if unchanged {
+                continue;
+            }
+            self.disconnect(&name).await;
+            lock(&self.inner.servers).insert(name.clone(), Self::fresh_state(config));
+            attempts.push(tokio::spawn(
+                Arc::clone(&self.inner).connect_supervised(name),
+            ));
+        }
+        let _ =
+            tokio::time::timeout(Duration::from_secs(5), futures::future::join_all(attempts)).await;
+    }
+
+    /// Connect to a single server by name, once. For someone waiting on the
+    /// result: a failure is reported to them and nothing retries.
+    pub async fn connect(&self, name: &str) -> anyhow::Result<()> {
+        let config = self
+            .inner
+            .config_of(name)
+            .ok_or_else(|| anyhow::anyhow!("Unknown MCP server: {}", name))?;
+        self.inner.cancel_recovery(name);
+        self.inner.set_status(name, McpServerStatus::Connecting);
 
         debug!(
             server = %name,
@@ -150,23 +449,20 @@ impl McpConnectionManager {
             "Connecting to MCP server"
         );
 
-        match Self::connect_client(&config).await {
+        match self.inner.open_connection(&config).await {
             Ok(client) => {
-                let tool_count = client.tools.len();
-                let client_arc = Arc::new(client);
-                let mut st = state_arc.lock().await;
-                st.client = Some(client_arc);
-                st.status = McpServerStatus::Connected { tool_count };
-                info!(server = %name, tools = tool_count, "MCP server connected");
+                let tools = self.inner.install(name, client);
+                info!(server = %name, tools, "MCP server connected");
                 Ok(())
             }
             Err(e) => {
                 let msg = e.to_string();
-                let mut st = state_arc.lock().await;
-                st.client = None;
-                st.status = McpServerStatus::Disconnected {
-                    last_error: Some(msg.clone()),
-                };
+                self.inner.set_status(
+                    name,
+                    McpServerStatus::Disconnected {
+                        last_error: Some(msg.clone()),
+                    },
+                );
                 Err(anyhow::anyhow!(
                     "MCP server '{}' connection failed: {}",
                     name,
@@ -176,26 +472,22 @@ impl McpConnectionManager {
         }
     }
 
-    /// Disconnect a server and cancel its reconnect loop.
+    /// Disconnect a server, ending its process and any recovery in progress.
     pub async fn disconnect(&self, name: &str) {
-        // Cancel background reconnect task first
-        {
-            let mut handles = self.reconnect_handles.lock().await;
-            if let Some(handle) = handles.remove(name) {
-                handle.abort();
-            }
+        self.inner.cancel_recovery(name);
+        let client = lock(&self.inner.servers).get_mut(name).and_then(|server| {
+            server.status = McpServerStatus::Disconnected { last_error: None };
+            server.client.take()
+        });
+        if let Some(client) = client {
+            // Calls in flight still hold this client, which would keep the
+            // process alive until each one timed out.
+            let _ = client.transport().close().await;
         }
-
-        if let Some(entry) = self.state.get(name) {
-            let mut st = entry.value().lock().await;
-            st.client = None;
-            st.status = McpServerStatus::Disconnected { last_error: None };
-        }
-
         debug!(server = %name, "MCP server disconnected");
     }
 
-    /// Disconnect then reconnect a server.
+    /// Disconnect then reconnect a server. Also the way back from `Dead`.
     pub async fn restart(&self, name: &str) -> anyhow::Result<()> {
         info!(server = %name, "Restarting MCP server");
         self.disconnect(name).await;
@@ -208,173 +500,146 @@ impl McpConnectionManager {
 
     /// Returns `true` when the named server has an active client.
     pub fn is_connected(&self, name: &str) -> bool {
-        self.state
-            .get(name)
-            .map(|e| {
-                // Best-effort non-blocking check via try_lock
-                e.value()
-                    .try_lock()
-                    .map(|st| st.client.is_some())
-                    .unwrap_or(false)
-            })
-            .unwrap_or(false)
+        self.client(name).is_some()
     }
 
     /// Return status for every server.
     pub fn all_statuses(&self) -> HashMap<String, McpServerStatus> {
-        let mut map = HashMap::new();
-        for entry in self.state.iter() {
-            let name = entry.key().clone();
-            let status = entry
-                .value()
-                .try_lock()
-                .map(|st| st.status.clone())
-                .unwrap_or(McpServerStatus::Connecting);
-            map.insert(name, status);
-        }
-        map
+        lock(&self.inner.servers)
+            .iter()
+            .map(|(name, server)| (name.clone(), server.status.clone()))
+            .collect()
     }
 
     /// Return status for a single server.
     pub fn server_status(&self, name: &str) -> Option<McpServerStatus> {
-        self.state.get(name).map(|e| {
-            e.value()
-                .try_lock()
-                .map(|st| st.status.clone())
-                .unwrap_or(McpServerStatus::Connecting)
-        })
+        lock(&self.inner.servers)
+            .get(name)
+            .map(|server| server.status.clone())
+    }
+
+    /// Servers that gave up, with why. For telling someone who connects after
+    /// the event went by.
+    pub fn down_servers(&self) -> Vec<(String, String)> {
+        lock(&self.inner.servers)
+            .iter()
+            .filter_map(|(name, server)| match &server.status {
+                McpServerStatus::Dead { error } => Some((name.clone(), error.clone())),
+                _ => None,
+            })
+            .collect()
     }
 
     /// Return names of all configured servers (connected or not).
     pub fn server_names(&self) -> Vec<String> {
-        self.state.iter().map(|e| e.key().clone()).collect()
+        lock(&self.inner.servers).keys().cloned().collect()
     }
 
     /// Return the `McpClient` for a connected server, or `None` if disconnected.
     pub fn client(&self, name: &str) -> Option<Arc<McpClient>> {
-        self.state
+        lock(&self.inner.servers)
             .get(name)
-            .and_then(|e| e.value().try_lock().ok().and_then(|st| st.client.clone()))
+            .and_then(|server| server.client.clone())
     }
 
-    // -----------------------------------------------------------------------
-    // Automatic reconnection
-    // -----------------------------------------------------------------------
-
-    /// Start a background reconnection loop for `name`.
-    /// The loop exits when the server connects successfully.
-    ///
-    /// Backoff: 1 s → 2 s → 4 s → … capped at 60 s.
-    pub async fn start_reconnect_loop(&self, name: &str) {
-        // Don't start a second loop if one is already running.
-        {
-            let handles = self.reconnect_handles.lock().await;
-            if handles.contains_key(name) {
-                return;
+    fn not_available(&self, name: &str) -> anyhow::Error {
+        match self.server_status(name) {
+            None => {
+                let mut known = self.server_names();
+                known.sort();
+                anyhow::anyhow!(
+                    "Unknown MCP server '{name}'. Configured: {}",
+                    known.join(", ")
+                )
             }
+            Some(McpServerStatus::Dead { error }) => anyhow::anyhow!(
+                "MCP server '{name}' is down and no longer retrying ({error}). Tell the user they can restart it with /mcp."
+            ),
+            Some(McpServerStatus::Disconnected { last_error: None }) => {
+                anyhow::anyhow!("MCP server '{name}' is disconnected.")
+            }
+            Some(_) => anyhow::anyhow!(
+                "MCP server '{name}' is not ready yet (connecting or recovering). Try again shortly."
+            ),
         }
-
-        let name = name.to_string();
-        let state = self.state.clone();
-
-        let name_for_map = name.clone();
-        let handle = tokio::spawn(async move {
-            Self::reconnect_loop(name, state).await;
-        });
-
-        self.reconnect_handles
-            .lock()
-            .await
-            .insert(name_for_map, handle);
     }
+}
 
-    /// Background loop: wait, then attempt reconnect with exponential backoff.
-    async fn reconnect_loop(name: String, state: Arc<DashMap<String, Arc<Mutex<ServerState>>>>) {
-        let mut backoff = Duration::from_secs(1);
-        const MAX_BACKOFF: Duration = Duration::from_secs(60);
+#[async_trait]
+impl McpToolExecutor for McpConnectionManager {
+    async fn call_mcp_tool(
+        &self,
+        server_name: &str,
+        tool_name: &str,
+        arguments: serde_json::Value,
+    ) -> anyhow::Result<String> {
+        let Some(client) = self.client(server_name) else {
+            return Err(self.not_available(server_name));
+        };
+        let limit = lock(&self.inner.servers)
+            .get(server_name)
+            .and_then(|server| server.config.tool_timeout_secs)
+            .map(Duration::from_secs)
+            .unwrap_or(self.inner.limits.tool_call);
 
-        loop {
-            let retry_at = Instant::now() + backoff;
-
-            // Update status to Failed with scheduled retry time
-            if let Some(entry) = state.get(&name) {
-                if let Ok(mut st) = entry.value().try_lock() {
-                    let prev_error = match &st.status {
-                        McpServerStatus::Disconnected {
-                            last_error: Some(e),
-                        } => e.clone(),
-                        McpServerStatus::Failed { error, .. } => error.clone(),
-                        _ => "connection lost".to_string(),
-                    };
-                    st.status = McpServerStatus::Failed {
-                        error: prev_error,
-                        retry_at,
-                    };
+        let outcome = tokio::time::timeout(limit, client.call_tool(tool_name, Some(arguments)));
+        match outcome.await {
+            Err(_) => {
+                let why = format!("'{tool_name}' got no answer in {} s", limit.as_secs());
+                self.inner.check_health(server_name, client, why.clone());
+                Err(anyhow::anyhow!(
+                    "MCP server '{server_name}': {why}. A longer limit goes in toolTimeoutSecs in mcp.json."
+                ))
+            }
+            Ok(Err(e)) => {
+                // The server may have refused this call and be perfectly fine.
+                self.inner.check_health(server_name, client, e.to_string());
+                Err(e)
+            }
+            Ok(Ok(res)) if res.is_error => {
+                // Keep what the tool said: a CAD validate → repair loop
+                // needs the error text, not just that it failed.
+                let detail = mcp_result_to_string(&res);
+                if detail.trim().is_empty() {
+                    Err(anyhow::anyhow!("Tool returned an error."))
+                } else {
+                    Err(anyhow::anyhow!("Tool returned an error: {detail}"))
                 }
             }
+            Ok(Ok(res)) => Ok(mcp_result_to_string(&res)),
+        }
+    }
 
-            warn!(
-                server = %name,
-                backoff_secs = backoff.as_secs(),
-                "MCP server disconnected; will retry"
-            );
-
-            tokio::time::sleep(backoff).await;
-
-            // Try to reconnect
-            let config = match state.get(&name) {
-                Some(entry) => match entry.value().try_lock() {
-                    Ok(st) => expand_server_config(&st.config),
-                    Err(_) => {
-                        // State locked by something else; back off and retry
-                        backoff = (backoff * 2).min(MAX_BACKOFF);
-                        continue;
-                    }
-                },
-                None => {
-                    // Server was removed from the registry; stop loop
-                    debug!(server = %name, "MCP server removed; stopping reconnect loop");
-                    break;
-                }
+    fn live_mcp_tools(&self) -> Option<Vec<McpToolEntry>> {
+        /// A schema past this is cut: it goes in a tool listing the model reads.
+        const SCHEMA_CHARS: usize = 600;
+        let servers = lock(&self.inner.servers);
+        let mut entries = Vec::new();
+        for (server_name, server) in servers.iter() {
+            let Some(client) = &server.client else {
+                continue;
             };
-
-            // Mark connecting
-            if let Some(entry) = state.get(&name) {
-                if let Ok(mut st) = entry.value().try_lock() {
-                    st.status = McpServerStatus::Connecting;
-                }
-            }
-
-            info!(server = %name, attempt_backoff_secs = backoff.as_secs(), "Attempting MCP reconnect");
-
-            match Self::connect_client(&config).await {
-                Ok(client) => {
-                    let tool_count = client.tools.len();
-                    let client_arc = Arc::new(client);
-                    if let Some(entry) = state.get(&name) {
-                        if let Ok(mut st) = entry.value().try_lock() {
-                            st.client = Some(client_arc);
-                            st.status = McpServerStatus::Connected { tool_count };
-                        }
-                    }
-                    info!(server = %name, tools = tool_count, "MCP server reconnected successfully");
-                    // Success — exit loop; caller can restart a new loop if needed
-                    break;
-                }
-                Err(e) => {
-                    let msg = e.to_string();
-                    error!(server = %name, error = %msg, "MCP reconnect attempt failed");
-                    if let Some(entry) = state.get(&name) {
-                        if let Ok(mut st) = entry.value().try_lock() {
-                            st.status = McpServerStatus::Disconnected {
-                                last_error: Some(msg),
-                            };
-                        }
-                    }
-                    backoff = (backoff * 2).min(MAX_BACKOFF);
-                }
+            for tool in &client.tools {
+                let what = tool.description.as_deref().unwrap_or(&tool.name);
+                let schema: String = tool
+                    .input_schema
+                    .to_string()
+                    .chars()
+                    .take(SCHEMA_CHARS)
+                    .collect();
+                entries.push(McpToolEntry {
+                    server_name: server_name.clone(),
+                    tool_name: tool.name.clone(),
+                    description: format!("{what} Arguments: {schema}"),
+                });
             }
         }
+        entries.sort_by(|a, b| (&a.server_name, &a.tool_name).cmp(&(&b.server_name, &b.tool_name)));
+        Some(entries)
+    }
+
+    fn foreground_limit(&self) -> Option<Duration> {
+        Some(self.inner.limits.foreground)
     }
 }
 
@@ -395,6 +660,7 @@ mod tests {
                         env: std::collections::HashMap::new(),
                         url: None,
                         server_type: "stdio".to_string(),
+                        tool_timeout_secs: None,
                     },
                 )
             })
@@ -435,56 +701,5 @@ mod tests {
         assert_eq!(statuses.len(), 2);
         assert!(statuses.contains_key("x"));
         assert!(statuses.contains_key("y"));
-    }
-}
-
-#[async_trait]
-impl McpToolExecutor for McpConnectionManager {
-    async fn call_mcp_tool(
-        &self,
-        server_name: &str,
-        tool_name: &str,
-        arguments: serde_json::Value,
-    ) -> anyhow::Result<String> {
-        // No live client → the server died (or never connected). Kick off a
-        // background reconnect loop so its tools come back without a manual
-        // restart, then report the failure for this call.
-        let Some(client) = self.client(server_name) else {
-            self.start_reconnect_loop(server_name).await;
-            return Err(anyhow::anyhow!(
-                "Server {} not connected (reconnecting)",
-                server_name
-            ));
-        };
-        match client.call_tool(tool_name, Some(arguments)).await {
-            Ok(res) => {
-                if res.is_error {
-                    // Keep what the tool said: a CAD validate → repair loop
-                    // needs the error text, not just that it failed.
-                    let detail = mcp_result_to_string(&res);
-                    if detail.trim().is_empty() {
-                        Err(anyhow::anyhow!("Tool returned an error."))
-                    } else {
-                        Err(anyhow::anyhow!("Tool returned an error: {detail}"))
-                    }
-                } else {
-                    Ok(mcp_result_to_string(&res))
-                }
-            }
-            Err(e) => {
-                // Transport-level failure (e.g. the subprocess exited): mark the
-                // server disconnected and start the reconnect loop.
-                if let Some(entry) = self.state.get(server_name) {
-                    if let Ok(mut st) = entry.value().try_lock() {
-                        st.client = None;
-                        st.status = McpServerStatus::Disconnected {
-                            last_error: Some(e.to_string()),
-                        };
-                    }
-                }
-                self.start_reconnect_loop(server_name).await;
-                Err(e)
-            }
-        }
     }
 }

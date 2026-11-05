@@ -439,20 +439,7 @@ impl App {
     /// [minimal, low, medium, high, xhigh]`. No name-matching rule could have
     /// told those two apart.
     pub(super) fn catalog_effort_values(provider_id: &str, model: &str) -> Option<Vec<String>> {
-        let model = model.trim();
-        if provider_id.is_empty() || model.is_empty() {
-            return None;
-        }
-        let cwd = std::env::current_dir().ok();
-        blazer_common::llm::load_direct_provider_catalog(cwd.as_deref())
-            .into_iter()
-            .find(|entry| {
-                entry.id == blazer_common::models_dev::normalize_provider_id(provider_id)
-            })?
-            .model_effort_values
-            .get(model)
-            .cloned()
-            .filter(|values| !values.is_empty())
+        blazer_common::llm::catalog_effort_ladder(provider_id, model)
     }
 
     /// Drop a stored reasoning effort the active model does not accept.

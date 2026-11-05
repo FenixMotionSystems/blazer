@@ -1120,6 +1120,7 @@ impl AgentBuilder {
                 te.set_knowledge_search(knowledge_search);
                 te.set_project_slug(project_slug);
                 te.set_mcp_tools(mcp_tools);
+                te.set_mcp_live(mcp_executor.clone());
                 te
             },
             mcp_executor,

@@ -488,22 +488,34 @@ impl App {
 
     pub(super) async fn handle_mcp_command_async(&mut self, cmd: &str) -> String {
         let lang = self.lang.clone();
+        let parts: Vec<&str> = cmd.split_whitespace().collect();
         if Self::resolved_connection_mode() != "server" {
-            return crate::tui::i18n::t_simple(&lang, "mcp-server-only").into_owned();
+            return self.handle_local_mcp_command(&parts).await;
+        }
+        // The agent's own servers run here even in server mode; their names
+        // take the action, and anything else goes to the server.
+        if let (Some(action @ ("connect" | "disconnect" | "restart")), Some(name)) =
+            (parts.get(1).copied(), parts.get(2).copied())
+        {
+            if self.is_local_mcp(name) {
+                return self.local_mcp_action(action, name).await;
+            }
         }
 
-        let parts: Vec<&str> = cmd.split_whitespace().collect();
         let server_url = Self::resolved_server_url();
 
         match parts.get(1).copied() {
             None => self.open_mcp_action_picker(false),
-            Some("status") => match Self::fetch_server_mcp_overview(&server_url).await {
-                Ok(overview) => Self::format_mcp_overview(&lang, overview),
-                Err(error) => {
-                    crate::tui::i18n::t(&lang, "mcp-overview-fetch-error", &[("error", &error)])
-                        .into_owned()
-                }
-            },
+            Some("status") => {
+                let server = match Self::fetch_server_mcp_overview(&server_url).await {
+                    Ok(overview) => Self::format_mcp_overview(&lang, overview),
+                    Err(error) => {
+                        crate::tui::i18n::t(&lang, "mcp-overview-fetch-error", &[("error", &error)])
+                            .into_owned()
+                    }
+                };
+                format!("{server}\n\n{}", self.format_local_mcp_status())
+            }
             Some("help") => crate::tui::i18n::t_simple(&lang, "mcp-help-text").into_owned(),
             Some("file") | Some("config") => {
                 match Self::fetch_server_mcp_config_path(&server_url).await {
@@ -520,11 +532,16 @@ impl App {
                 }
             }
             Some("registry") => self.open_mcp_registry_picker().await,
-            Some("reload") => match Self::reload_server_mcp_overview(&server_url).await {
-                Ok(overview) => Self::format_mcp_overview(&lang, overview),
-                Err(error) => crate::tui::i18n::t(&lang, "mcp-reload-error", &[("error", &error)])
-                    .into_owned(),
-            },
+            Some("reload") => {
+                let server = match Self::reload_server_mcp_overview(&server_url).await {
+                    Ok(overview) => Self::format_mcp_overview(&lang, overview),
+                    Err(error) => {
+                        crate::tui::i18n::t(&lang, "mcp-reload-error", &[("error", &error)])
+                            .into_owned()
+                    }
+                };
+                format!("{server}\n\n{}", self.reload_local_mcp().await)
+            }
             Some("add") if parts.get(2).is_none() => self.open_mcp_action_picker(true),
             Some("add") => match parts.get(2).copied() {
                 Some("stdio") => match (parts.get(3).copied(), parts.get(4).copied()) {
@@ -561,43 +578,6 @@ impl App {
                     }
                     _ => crate::tui::i18n::t_simple(&lang, "mcp-usage-add-stdio").into_owned(),
                 },
-                Some("http") | Some("sse") => {
-                    let server_type = parts.get(2).copied().unwrap_or("http");
-                    match (parts.get(3).copied(), parts.get(4).copied()) {
-                        (Some(name), Some(url))
-                            if !name.trim().is_empty() && !url.trim().is_empty() =>
-                        {
-                            let payload = serde_json::json!({
-                                "name": name.trim(),
-                                "serverType": server_type,
-                                "command": serde_json::Value::Null,
-                                "args": Vec::<String>::new(),
-                                "env": BTreeMap::<String, String>::new(),
-                                "url": url.trim(),
-                            });
-                            match Self::upsert_server_mcp_config(&server_url, payload).await {
-                                Ok(response) => {
-                                    let saved =
-                                        crate::tui::i18n::t_simple(&lang, "mcp-action-saved")
-                                            .into_owned();
-                                    Self::format_mcp_action(&lang, &saved, response)
-                                }
-                                Err(error) => crate::tui::i18n::t(
-                                    &lang,
-                                    "mcp-save-error",
-                                    &[("name", &name), ("error", &error)],
-                                )
-                                .into_owned(),
-                            }
-                        }
-                        _ => crate::tui::i18n::t(
-                            &lang,
-                            "mcp-usage-add-typed",
-                            &[("server_type", &server_type)],
-                        )
-                        .into_owned(),
-                    }
-                }
                 _ => crate::tui::i18n::t_simple(&lang, "mcp-usage-add-generic").into_owned(),
             },
             Some("remove") => match parts.get(2).copied() {

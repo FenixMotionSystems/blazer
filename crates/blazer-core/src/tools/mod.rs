@@ -86,6 +86,7 @@ pub(crate) mod git_backup;
 pub mod guardrails;
 pub mod image;
 pub(crate) mod local_capabilities;
+pub(crate) mod mcp_job;
 pub mod memory;
 pub mod parser;
 pub mod propose_plan;
@@ -203,6 +204,8 @@ pub struct ToolExecutor {
     knowledge_search: std::sync::Mutex<Option<Arc<dyn KnowledgeSearch>>>,
     project_slug: std::sync::Mutex<Option<String>>,
     mcp_tools: Vec<McpToolEntry>,
+    /// Where the current list of MCP tools comes from, when it can change.
+    mcp_live: Option<Arc<dyn crate::agent::McpToolExecutor>>,
     pub browser_session: BrowserSlot,
 }
 
@@ -710,6 +713,7 @@ impl ToolExecutor {
             knowledge_search: std::sync::Mutex::new(None),
             project_slug: std::sync::Mutex::new(None),
             mcp_tools: Vec::new(),
+            mcp_live: None,
             browser_session: std::sync::Arc::new(tokio::sync::Mutex::new(Default::default())),
         }
     }
@@ -737,6 +741,7 @@ impl ToolExecutor {
             knowledge_search: std::sync::Mutex::new(None),
             project_slug: std::sync::Mutex::new(None),
             mcp_tools: Vec::new(),
+            mcp_live: None,
             browser_session: std::sync::Arc::new(tokio::sync::Mutex::new(Default::default())),
         }
     }
@@ -917,6 +922,17 @@ impl ToolExecutor {
         self.mcp_tools = tools;
     }
 
+    pub fn set_mcp_live(&mut self, executor: Option<Arc<dyn crate::agent::McpToolExecutor>>) {
+        self.mcp_live = executor;
+    }
+
+    fn current_mcp_tools(&self) -> Vec<McpToolEntry> {
+        self.mcp_live
+            .as_ref()
+            .and_then(|executor| executor.live_mcp_tools())
+            .unwrap_or_else(|| self.mcp_tools.clone())
+    }
+
     async fn execute_server_side_via_remote(
         &self,
         tool: &ToolType,
@@ -1074,7 +1090,8 @@ impl ToolExecutor {
             ToolType::Glob => search::glob_files(&args).await,
             ToolType::ToolSearch => {
                 let manifest = self.capabilities_manifest();
-                search::tool_search_filtered(&args, manifest.as_deref(), &self.mcp_tools).await
+                search::tool_search_filtered(&args, manifest.as_deref(), &self.current_mcp_tools())
+                    .await
             }
 
             // Terminal

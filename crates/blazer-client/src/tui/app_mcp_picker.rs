@@ -40,16 +40,6 @@ impl App {
             detail: tr!(self, "mcp-picker-add-stdio-detail").into(),
             action: McpActionPickerKind::PrefillCommand("/mcp add stdio ".into()),
         });
-        items.push(McpActionPickerItem {
-            label: "Add http".into(),
-            detail: tr!(self, "mcp-picker-add-http-detail").into(),
-            action: McpActionPickerKind::PrefillCommand("/mcp add http ".into()),
-        });
-        items.push(McpActionPickerItem {
-            label: "Add sse".into(),
-            detail: tr!(self, "mcp-picker-add-sse-detail").into(),
-            action: McpActionPickerKind::PrefillCommand("/mcp add sse ".into()),
-        });
 
         let title = if add_only {
             tr!(self, "mcp-picker-title-add").to_string()

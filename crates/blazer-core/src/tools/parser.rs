@@ -753,6 +753,43 @@ fn insert_xml_params(body: &str, args: &mut serde_json::Map<String, serde_json::
 
 const DQ_CH: char = '"';
 
+/// Takes back the arguments a model wrote as XML inside a JSON string, as in
+/// `{"type": "html\n<parameter name=\"title\">Prueba", "content": "…"}`: the
+/// call says what it wants, only in the wrong syntax.
+///
+/// Only a short word in front of the tag counts. Real text may well mention
+/// `<parameter`, in a file being written or a page about this very format, and
+/// that must arrive untouched. An argument the call also set properly wins.
+pub fn recover_params_glued_into_strings(arguments: &mut serde_json::Value) {
+    const LONGEST_WORD: usize = 40;
+    let Some(object) = arguments.as_object_mut() else {
+        return;
+    };
+    let glued: Vec<(String, String, String)> = object
+        .iter()
+        .filter_map(|(key, value)| {
+            let text = value.as_str()?;
+            let tag = text.find("<parameter")?;
+            let word = text[..tag].trim();
+            let is_a_word = !word.is_empty()
+                && word.len() <= LONGEST_WORD
+                && !word.contains(char::is_whitespace);
+            is_a_word.then(|| (key.clone(), word.to_string(), text[tag..].to_string()))
+        })
+        .collect();
+    for (key, word, rest) in glued {
+        let mut recovered = serde_json::Map::new();
+        insert_xml_params(&rest, &mut recovered);
+        if recovered.is_empty() {
+            continue;
+        }
+        object.insert(key, serde_json::Value::String(word));
+        for (name, value) in recovered {
+            object.entry(name).or_insert(value);
+        }
+    }
+}
+
 fn balanced_json_prefix(s: &str) -> Option<(&str, &str)> {
     let mut start = None;
     let mut stack = Vec::new();
@@ -1745,6 +1782,38 @@ mod tests {
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].name, INVALID_TOOL_NAME, "bash must not run");
         assert_eq!(calls[0].arguments["tool"], "bash");
+    }
+
+    #[test]
+    fn a_parameter_written_inside_a_json_string_is_taken_back() {
+        let mut args = serde_json::json!({
+            "type": "html\n<parameter name=\"title\">Prueba",
+            "content": "<p>x</p>"
+        });
+        recover_params_glued_into_strings(&mut args);
+        assert_eq!(args["type"], "html");
+        assert_eq!(args["title"], "Prueba");
+        assert_eq!(args["content"], "<p>x</p>");
+    }
+
+    #[test]
+    fn an_argument_set_properly_beats_the_one_recovered() {
+        let mut args = serde_json::json!({
+            "type": "html<parameter=title>Glued</parameter>",
+            "title": "Proper"
+        });
+        recover_params_glued_into_strings(&mut args);
+        assert_eq!(args["type"], "html");
+        assert_eq!(args["title"], "Proper");
+    }
+
+    #[test]
+    fn text_that_mentions_the_tag_arrives_untouched() {
+        let content = "Los modelos a veces escriben <parameter name=\"x\">y</parameter> en el JSON";
+        let mut args = serde_json::json!({ "path": "notas.md", "content": content });
+        recover_params_glued_into_strings(&mut args);
+        assert_eq!(args["content"], content);
+        assert!(args.get("x").is_none());
     }
 
     #[test]

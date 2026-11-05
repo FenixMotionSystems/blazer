@@ -1,4 +1,6 @@
 import { parseRunEvent } from '$lib/runnerProtocol';
+import { pushToast, toasts } from './toasts.svelte';
+import { mcpStatusToast } from './toastMessages';
 import { codeRunner } from '$lib/codeRunner.svelte';
 import type { Attachment, ChatMessage, ChatMessageKind, CanvasState } from '$lib/types';
 import { CanvasParser, patchesFromEdits, type ParsedCanvasEditState, type ParsedCanvasState } from '$lib/canvas-parser';
@@ -1951,7 +1953,9 @@ function handleMessage(msg: Record<string, unknown>): void {
       const tc = targetMessage?.toolCalls?.find(t => t.id === (msg.id as string));
       if (tc) {
         tc.status = msg.error ? 'error' : 'done';
+        tc.progress = undefined;
         if (msg.output) tc.output = msg.output as string;
+        else if (msg.error) tc.output = String(msg.error);
       }
       // Land the artifact on the message carrying the artifact_publish call
       // right away, so cutting the turn still leaves the download reachable,
@@ -1963,6 +1967,31 @@ function handleMessage(msg: Record<string, unknown>): void {
           _pendingArtifacts.push(artifact);
         }
       }
+      break;
+    }
+
+    case 'tool_progress': {
+      if (!isActiveSession) break;
+      const targetMessages = isBuilderSession ? ws.builderMessages : app.messages;
+      const tc = [...targetMessages]
+        .reverse()
+        .flatMap((entry) => entry.toolCalls ?? [])
+        .find((t) => t.id === (msg.id as string));
+      if (tc && typeof msg.message === 'string') tc.progress = msg.message;
+      break;
+    }
+
+    case 'mcp_status': {
+      toasts.mcpChanges += 1;
+      const toast = mcpStatusToast(
+        {
+          server: String(msg.server ?? ''),
+          state: String(msg.state ?? ''),
+          detail: String(msg.detail ?? ''),
+        },
+        copyFor(app.locale),
+      );
+      if (toast) pushToast(toast);
       break;
     }
 

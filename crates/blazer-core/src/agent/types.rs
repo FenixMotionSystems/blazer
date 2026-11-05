@@ -32,6 +32,18 @@ pub trait McpToolExecutor: Send + Sync {
         tool_name: &str,
         arguments: serde_json::Value,
     ) -> anyhow::Result<String>;
+
+    /// The tools available right now, for executors whose list changes while
+    /// the agent runs. `None` means the list given at build time stands.
+    fn live_mcp_tools(&self) -> Option<Vec<crate::tools::search::McpToolEntry>> {
+        None
+    }
+
+    /// How long an agent waits for a call before moving on and hearing about
+    /// it when it ends. `None` means it waits for the answer.
+    fn foreground_limit(&self) -> Option<std::time::Duration> {
+        None
+    }
 }
 
 // =============================================================================

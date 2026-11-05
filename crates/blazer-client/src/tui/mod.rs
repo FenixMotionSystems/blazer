@@ -69,6 +69,7 @@ mod app_input;
 mod app_key_entry;
 mod app_llm_config;
 mod app_mcp_client;
+mod app_mcp_local;
 mod app_mcp_picker;
 mod app_message_state;
 mod app_model_picker;
@@ -134,8 +135,8 @@ use blazer_common::{expand_env_placeholders, load_dotenv_for_path};
 use blazer_core::lsp::hook::LspDiagnosticsHook;
 use blazer_core::{
     build_away_summary, now_ts, AgentBuilder, AgentMessage, CommandPriority, CommandQueue,
-    HostMessage, McpToolEntry, PermissionMode, QueuedCommand, SessionEntry, SessionIndexEntry,
-    SessionStore, WorkspaceChangeHook, AWAY_SUMMARY_PREFIX,
+    HostMessage, PermissionMode, QueuedCommand, SessionEntry, SessionIndexEntry, SessionStore,
+    WorkspaceChangeHook, AWAY_SUMMARY_PREFIX,
 };
 use clipboard::{clipboard_has_image, try_copy_to_clipboard, try_paste_from_clipboard};
 use config_paths::{find_client_config_path, find_server_config_path};
@@ -175,61 +176,9 @@ fn tool_verb(tool_name: &str) -> &'static str {
     }
 }
 
-/// Load ~/.blazer/mcp.json, connect all servers, return (manager, tool entries, summary text).
-/// Returns None if no config found or all servers fail to connect.
-async fn init_mcp() -> Option<(
-    Arc<blazer_mcp::McpConnectionManager>,
-    Vec<McpToolEntry>,
-    String,
-)> {
-    let config = match blazer_mcp::McpConfig::load_default() {
-        Ok(c) => c,
-        Err(_) => return None,
-    };
-    if config.mcp_servers.is_empty() {
-        return None;
-    }
-    let manager = Arc::new(blazer_mcp::McpConnectionManager::new(config.mcp_servers));
-    // Non-fatal — partial success is fine
-    let _ = manager.connect_all().await;
-
-    // Collect tool entries from all connected clients
-    let mut entries: Vec<McpToolEntry> = Vec::new();
-    for server_name in manager.server_names() {
-        if let Some(client) = manager.client(&server_name) {
-            for tool in &client.tools {
-                entries.push(McpToolEntry {
-                    server_name: server_name.clone(),
-                    tool_name: tool.name.clone(),
-                    description: tool
-                        .description
-                        .clone()
-                        .unwrap_or_else(|| tool.name.clone()),
-                });
-            }
-        }
-    }
-
-    if entries.is_empty() {
-        return None;
-    }
-
-    // Build compact summary block for system prompt
-    let mut summary = "## MCP Servers\n".to_string();
-    let mut by_server: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-    for e in &entries {
-        by_server
-            .entry(&e.server_name)
-            .or_default()
-            .push(&e.tool_name);
-    }
-    for (server, tools) in &by_server {
-        summary.push_str(&format!("- {}: {}\n", server, tools.join(", ")));
-    }
-    summary.push_str("Use mcp_call(server_name, tool_name, arguments?) to invoke these tools.");
-
-    Some((manager, entries, summary))
-}
+/// Fixed so the system prompt stays the same while servers come and go: which
+/// ones are up reaches the agent as an event (`McpDetectionHook`).
+const MCP_PROMPT_HINT: &str = "## MCP Servers\nMCP servers are configured here. You will be told which are available. `tool_search` lists their tools and arguments; call them with mcp_call(server_name, tool_name, arguments?).";
 
 // =============================================================================
 // Session metadata — stored in ~/.config/blazer/blazer/sessions/{uuid}.json
@@ -307,6 +256,11 @@ pub struct App {
     /// read the file live on this pass — that is a deliberate, narrower scope
     /// than "every connection read", not an oversight.
     connection_snapshot: BlazerClientTomlConnection,
+
+    /// The MCP servers of this machine, one process each, shared by every
+    /// session of this TUI. Started on the first session that wants them.
+    pub(crate) local_mcp: Option<Arc<blazer_mcp::McpConnectionManager>>,
+    pub(crate) local_mcp_events: Option<tokio::sync::broadcast::Receiver<blazer_mcp::McpEvent>>,
 
     /// Transient notifications, drawn over everything including modals.
     ///
@@ -694,6 +648,8 @@ impl Default for App {
             // real read-once-at-startup happens in `App::new()` below, the
             // constructor the TUI binary actually calls.
             connection_snapshot: BlazerClientTomlConnection::default(),
+            local_mcp: None,
+            local_mcp_events: None,
             toasts: Default::default(),
             session_delete_toast: None,
             history_hint_toast: None,
@@ -1589,8 +1545,7 @@ impl App {
             .map(|p| p.to_path_buf())
             .unwrap_or_else(|| session_store_dir.clone());
         let (host_tx, host_rx) = tokio::sync::mpsc::unbounded_channel::<HostMessage>();
-        // Initialize MCP (non-blocking failures are ignored)
-        let mcp_init = init_mcp().await;
+        let local_mcp = self.ensure_local_mcp();
         let user_hooks =
             blazer_core::UserConfigurableHook::new(session_id.clone(), Some(workspace_dir.clone()));
         let lsp_hook_dir = workspace_dir.clone();
@@ -1758,11 +1713,11 @@ impl App {
             };
             builder.permission_mode(session_mode::permission_mode_for(builder_mode.as_str()))
         };
-        if let Some((mcp_manager, mcp_entries, mcp_summary)) = mcp_init {
+        if let Some(mcp_manager) = local_mcp {
             builder = builder
-                .mcp_executor(mcp_manager)
-                .mcp_tools(mcp_entries)
-                .mcp_summary_hint(mcp_summary);
+                .mcp_executor(mcp_manager.clone())
+                .with_hook(Arc::new(blazer_mcp::McpDetectionHook::new(mcp_manager)))
+                .mcp_summary_hint(MCP_PROMPT_HINT.to_string());
         }
         builder = builder.swarm_events_tx(self.session_events_tx.clone());
         match builder.build(tx) {

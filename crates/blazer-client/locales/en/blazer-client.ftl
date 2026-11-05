@@ -709,8 +709,6 @@ mcp-picker-registry-detail = Browse known MCPs and prepare registration
 mcp-picker-reload-detail = Reload ~/.blazer/mcp.json without restarting the server
 mcp-picker-configfile-detail = Show the path of the persistent JSON
 mcp-picker-add-stdio-detail = Configure a local command-based MCP
-mcp-picker-add-http-detail = Configure a remote MCP over HTTP
-mcp-picker-add-sse-detail = Configure a remote MCP over SSE
 mcp-picker-title-add = Add MCP
 mcp-picker-title = MCP
 mcp-picker-subtitle-add = Choose how to register the server
@@ -827,7 +825,14 @@ cmd-skills-save-failed = Could not save the skills setting: { $error }
 # ==============================================================================
 # /mcp command
 # ==============================================================================
-mcp-server-only = MCP is only available in server mode. Use /server <url> first.
+mcp-toast-lost = It went down. Trying to recover it…
+mcp-toast-recovered = It is back.
+mcp-toast-dead = Down: no longer retrying. Restart it with /mcp restart.
+mcp-local-header = MCP on this machine:
+mcp-local-none = No MCP configured on this machine. Add them in { $path } and apply with /mcp reload.
+mcp-local-footer = Use /mcp restart|connect|disconnect <name>, /mcp reload or /mcp file.
+mcp-local-edit-file = Without a server, MCPs are added and removed in { $path }. Then /mcp reload.
+mcp-local-action-error = Could not do it with '{ $name }': { $error }
 mcp-subcommand-invalid = Invalid MCP subcommand '{ $sub }'. Options: /mcp, /mcp registry, /mcp file, /mcp reload, /mcp add ..., /mcp remove <name>, /mcp connect <server>, /mcp disconnect <server>, /mcp restart <server>, /mcp resources [server], /mcp prompts [server]
 
 # ==============================================================================
@@ -854,14 +859,13 @@ mcp-prompts-empty = No MCP prompts available.
 mcp-prompts-available = MCP prompts available: { $count }
 mcp-prompt-no-arguments = no arguments
 mcp-overview-fetch-error = Could not read MCP from the server: { $error }
-mcp-help-text = MCP syntax:\n/mcp\n/mcp registry\n/mcp file\n/mcp reload\n/mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...]\n/mcp add http <name> <url>\n/mcp add sse <name> <url>\n/mcp remove <name>\n/mcp connect <server>\n/mcp disconnect <server>\n/mcp restart <server>\n/mcp resources [server]\n/mcp prompts [server]
+mcp-help-text = MCP syntax:\n/mcp\n/mcp registry\n/mcp file\n/mcp reload\n/mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...]\n/mcp remove <name>\n/mcp connect <server>\n/mcp disconnect <server>\n/mcp restart <server>\n/mcp resources [server]\n/mcp prompts [server]\nOnly stdio MCPs work for now.
 mcp-config-path-info = Server MCP config: { $path }\n\nQuick syntax:\n/mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...]\n/mcp add http <name> <url>\n/mcp add sse <name> <url>\n/mcp remove <name>\n/mcp reload
 mcp-config-path-error = Could not resolve the MCP config path: { $error }
 mcp-reload-error = Could not reload the MCP config: { $error }
 mcp-save-error = Could not save MCP '{ $name }': { $error }
 mcp-usage-add-stdio = Use /mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...]
-mcp-usage-add-typed = Use /mcp add { $server_type } <name> <url>
-mcp-usage-add-generic = Use /mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...], /mcp add http <name> <url> or /mcp add sse <name> <url>
+mcp-usage-add-generic = Use /mcp add stdio <name> <command> [args...] [--env KEY=VALUE ...]. Only stdio MCPs work for now.
 mcp-usage-remove = Use /mcp remove <name>
 mcp-remove-request-error = Could not remove MCP '{ $name }': { $error }
 mcp-usage-connect = Use /mcp connect <server>

@@ -143,6 +143,7 @@ export interface ToolCall {
   args: string;
   status: 'running' | 'done' | 'error';
   output?: string;
+  progress?: string; // latest word from a long call, until its result arrives
   requires_approval?: boolean; // if true, show approve/deny buttons
   risk_warning?: string; // risk warning to display on approval prompt
 }

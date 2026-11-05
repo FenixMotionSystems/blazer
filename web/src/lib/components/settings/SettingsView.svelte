@@ -7,6 +7,7 @@
 <script lang="ts">
   import Icon from '$lib/components/ui/Icon.svelte';
   import { copyFor } from '$lib/i18n';
+  import { toasts } from '$lib/stores/toasts.svelte';
   import { SUPPORTS_DIRECT_PROVIDER } from '$lib/runtime';
   import { app }                              from '$lib/stores/app.svelte';
   import {
@@ -73,14 +74,11 @@
   let memoryMsg = $state<string | null>(null);
   let memoryConfirmDelete = $state(false);
 
-  /** Adding a server by hand. `stdio` spawns a subprocess and needs a command;
-   *  `http`/`sse` need a URL. The form asks for whichever applies rather than
-   *  showing both and letting the server reject the mix. */
+  /** Adding a server by hand. Only `stdio` connects today: it spawns a
+   *  subprocess and needs a command. */
   let mcpName = $state('');
-  let mcpType = $state('stdio');
   let mcpCommand = $state('');
   let mcpArgs = $state('');
-  let mcpUrl = $state('');
   let mcpBusy = $state<string | null>(null);
   let mcpMsg = $state<string | null>(null);
   let mcpQuery = $state('');
@@ -94,27 +92,27 @@
     mcpMsg = null;
     const error = await upsertMcpServer({
       name,
-      serverType: mcpType,
+      serverType: 'stdio',
       // Split on whitespace: it is how every MCP README writes the arguments,
       // so it is what a person will paste.
-      command: mcpType === 'stdio' ? mcpCommand.trim() || undefined : undefined,
-      args:
-        mcpType === 'stdio' && mcpArgs.trim()
-          ? mcpArgs.trim().split(/\s+/)
-          : undefined,
-      url: mcpType !== 'stdio' ? mcpUrl.trim() || undefined : undefined,
+      command: mcpCommand.trim() || undefined,
+      args: mcpArgs.trim() ? mcpArgs.trim().split(/\s+/) : undefined,
     });
     mcpBusy = null;
     if (error) {
       mcpMsg = `No se pudo añadir: ${error}`;
     } else {
-      mcpMsg = `${name} añadido. Pulsa Conectar para levantarlo.`;
+      mcpMsg = `${name} añadido. Si no conecta, te avisa.`;
       mcpName = '';
       mcpCommand = '';
       mcpArgs = '';
-      mcpUrl = '';
     }
   }
+
+  // A server changed state while this list is on screen.
+  $effect(() => {
+    if (toasts.mcpChanges > 0) void fetchMcpOverview();
+  });
 
   async function runMcpAction(action: 'connect' | 'disconnect' | 'restart', name: string) {
     mcpBusy = `${action}:${name}`;
@@ -142,11 +140,9 @@
    *  before it happens. */
   function useCatalogueEntry(entry: McpRegistryEntry) {
     mcpName = entry.name;
-    mcpType = 'stdio';
     const parts = (entry.installCommand ?? '').trim().split(/\s+/).filter(Boolean);
     mcpCommand = parts[0] ?? '';
     mcpArgs = parts.slice(1).join(' ');
-    mcpUrl = '';
     mcpCatalogueOpen = false;
     mcpMsg = 'Revisa el comando antes de añadirlo: se ejecutará en el servidor.';
   }
@@ -689,22 +685,11 @@
           <label class="flabel" for="mcp-name">Añadir un servidor</label>
           <div class="input-row">
             <input id="mcp-name" class="finput" bind:value={mcpName} placeholder="nombre" />
-            <select class="finput" bind:value={mcpType}>
-              <option value="stdio">stdio</option>
-              <option value="http">http</option>
-              <option value="sse">sse</option>
-            </select>
           </div>
-          {#if mcpType === 'stdio'}
-            <div class="input-row">
-              <input class="finput" bind:value={mcpCommand} placeholder="comando (p.ej. npx)" />
-              <input class="finput" bind:value={mcpArgs} placeholder="argumentos" />
-            </div>
-          {:else}
-            <div class="input-row">
-              <input class="finput" bind:value={mcpUrl} placeholder="https://…" />
-            </div>
-          {/if}
+          <div class="input-row">
+            <input class="finput" bind:value={mcpCommand} placeholder="comando (p.ej. npx)" />
+            <input class="finput" bind:value={mcpArgs} placeholder="argumentos" />
+          </div>
           <div class="input-row">
             <button class="preset-btn" onclick={addMcpServer} disabled={mcpBusy !== null || !mcpName.trim()}>
               {mcpBusy === 'add' ? '…' : 'Añadir'}

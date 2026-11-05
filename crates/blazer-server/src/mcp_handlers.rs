@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use axum::{
@@ -38,6 +39,9 @@ pub(crate) fn build_mcp_server_view(
             None,
             0,
         ),
+        blazer_mcp::McpServerStatus::Dead { error } => {
+            ("down".to_string(), false, Some(error.clone()), None, 0)
+        }
         blazer_mcp::McpServerStatus::Failed { error, retry_at } => (
             "failed".to_string(),
             false,
@@ -109,33 +113,34 @@ pub(crate) fn build_pending_mcp_server_view(name: &str, server_type: &str) -> Mc
 pub(crate) async fn active_mcp_manager(
     state: &AppState,
 ) -> Option<Arc<blazer_mcp::McpConnectionManager>> {
-    state.mcp_manager.read().await.clone()
+    state
+        .mcp_manager
+        .read()
+        .await
+        .clone()
+        .filter(|manager| !manager.server_names().is_empty())
 }
 
+/// Applies the config on disk to the one manager. Agents keep the manager they
+/// were built with, so swapping it would leave them calling a dead one, and only
+/// servers whose config changed get restarted.
 pub(crate) async fn reload_mcp_manager_from_disk(
     state: &AppState,
 ) -> anyhow::Result<Option<Arc<blazer_mcp::McpConnectionManager>>> {
-    let previous = active_mcp_manager(state).await;
-    if let Some(manager) = previous {
-        let names = manager.server_names();
-        for name in names {
-            manager.disconnect(&name).await;
+    let configs = mcp_config::McpConfig::load_default()?
+        .map(|config| config.mcp_servers)
+        .unwrap_or_default();
+    let existing = state.mcp_manager.read().await.clone();
+    let manager = match existing {
+        Some(manager) => manager,
+        None => {
+            let manager = Arc::new(blazer_mcp::McpConnectionManager::new(HashMap::new()));
+            *state.mcp_manager.write().await = Some(manager.clone());
+            manager
         }
-    }
-
-    let next = match mcp_config::McpConfig::load_default()? {
-        Some(config) if !config.mcp_servers.is_empty() => {
-            let manager = Arc::new(blazer_mcp::McpConnectionManager::new(config.mcp_servers));
-            if let Err(error) = manager.connect_all().await {
-                warn!("MCP reload connect_all failed: {}", error);
-            }
-            Some(manager)
-        }
-        _ => None,
     };
-
-    *state.mcp_manager.write().await = next.clone();
-    Ok(next)
+    manager.reconfigure(configs).await;
+    Ok((!manager.server_names().is_empty()).then_some(manager))
 }
 
 pub(crate) fn mcp_config_path_string() -> Option<String> {
@@ -236,33 +241,25 @@ pub(crate) async fn mcp_config_upsert_handler(
     }
 
     let server_type = request.server_type.trim().to_lowercase();
-    if !matches!(server_type.as_str(), "stdio" | "http" | "sse") {
+    // Saving one would only produce a server that can never connect.
+    if server_type != "stdio" {
         return (
             StatusCode::BAD_REQUEST,
-            axum::Json(serde_json::json!({ "error": "server_type must be stdio, http or sse" })),
+            axum::Json(serde_json::json!({
+                "error": "only stdio MCP servers are supported for now"
+            })),
         );
     }
 
     let command = request.command.map(|value| value.trim().to_string());
     let url = request.url.map(|value| value.trim().to_string());
-    match server_type.as_str() {
-        "stdio" if command.as_deref().unwrap_or("").is_empty() => {
-            return (
-                StatusCode::BAD_REQUEST,
-                axum::Json(serde_json::json!({
-                    "error": "stdio MCP servers require a command"
-                })),
-            );
-        }
-        "http" | "sse" if url.as_deref().unwrap_or("").is_empty() => {
-            return (
-                StatusCode::BAD_REQUEST,
-                axum::Json(serde_json::json!({
-                    "error": "http/sse MCP servers require a url"
-                })),
-            );
-        }
-        _ => {}
+    if command.as_deref().unwrap_or("").is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({
+                "error": "stdio MCP servers require a command"
+            })),
+        );
     }
 
     let mut config = match mcp_config::McpConfig::load_or_default() {
@@ -275,6 +272,11 @@ pub(crate) async fn mcp_config_upsert_handler(
         }
     };
 
+    // The form does not know about the time limit; editing must not lose it.
+    let tool_timeout_secs = config
+        .mcp_servers
+        .get(name)
+        .and_then(|server| server.tool_timeout_secs);
     config.mcp_servers.insert(
         name.to_string(),
         blazer_mcp::McpServerConfig {
@@ -284,6 +286,7 @@ pub(crate) async fn mcp_config_upsert_handler(
             command,
             args: request.args.unwrap_or_default(),
             env: request.env.unwrap_or_default(),
+            tool_timeout_secs,
         },
     );
 

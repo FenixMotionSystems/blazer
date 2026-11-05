@@ -8862,9 +8862,14 @@ impl Agent {
             );
         };
 
+        let known_tools = self
+            .mcp_executor
+            .as_ref()
+            .and_then(|executor| executor.live_mcp_tools())
+            .unwrap_or_else(|| self.mcp_tools.clone());
+
         if server_name.is_none() {
-            let matching_servers = self
-                .mcp_tools
+            let matching_servers = known_tools
                 .iter()
                 .filter(|entry| entry.tool_name == tool_name)
                 .map(|entry| entry.server_name.as_str())
@@ -8878,8 +8883,7 @@ impl Agent {
         }
 
         if server_name.is_none() {
-            let servers = self
-                .mcp_tools
+            let servers = known_tools
                 .iter()
                 .map(|entry| entry.server_name.as_str())
                 .collect::<std::collections::HashSet<_>>();

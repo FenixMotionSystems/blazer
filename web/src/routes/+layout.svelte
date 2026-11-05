@@ -6,6 +6,7 @@
   import { design } from '$lib/stores/design.svelte';
   import { accentFor, fontStepCss } from '$lib/design';
   import { isStaleChunkError, reloadForStaleClient } from '$lib/staleClient';
+  import Toasts from '$lib/components/ui/Toasts.svelte';
 
   // Apply theme class and lang to <html> reactively
   $effect(() => {
@@ -51,3 +52,4 @@
 </script>
 
 <slot />
+<Toasts />

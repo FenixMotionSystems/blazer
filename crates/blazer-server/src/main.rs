@@ -1079,23 +1079,24 @@ async fn main() -> Result<()> {
             "Starting Blazer Server"
         );
     }
-    let mut mcp_manager = None;
-    if let Ok(Some(mcp_config)) = mcp_config::McpConfig::load_default() {
-        info!(
-            "Loading MCP config with {} servers",
-            mcp_config.mcp_servers.len()
-        );
-        let mgr = Arc::new(blazer_mcp::McpConnectionManager::new(
-            mcp_config.mcp_servers,
-        ));
-        let mgr_c = Arc::clone(&mgr);
-        tokio::spawn(async move {
-            if let Err(e) = mgr_c.connect_all().await {
-                warn!("MCP servers initial connection failed: {}", e);
-            }
-        });
-        mcp_manager = Some(mgr);
-    }
+    // There is always a manager, even with nothing configured: agents keep the
+    // one they were built with, and a server added later must reach them too.
+    let mcp_servers = match mcp_config::McpConfig::load_default() {
+        Ok(config) => config.map(|config| config.mcp_servers).unwrap_or_default(),
+        Err(error) => {
+            warn!("Ignoring MCP config: {}", error);
+            Default::default()
+        }
+    };
+    info!("Loading MCP config with {} servers", mcp_servers.len());
+    let mgr = Arc::new(blazer_mcp::McpConnectionManager::new(mcp_servers));
+    let mgr_c = Arc::clone(&mgr);
+    tokio::spawn(async move {
+        if let Err(e) = mgr_c.connect_all().await {
+            warn!("MCP servers initial connection failed: {}", e);
+        }
+    });
+    let mcp_manager = Some(mgr);
 
     tokio::spawn(async {
         let _ = blazer_common::models_dev::refresh_cache_if_stale().await;
@@ -1715,6 +1716,60 @@ struct WebSocketAuthQuery {
     token: Option<String>,
 }
 
+/// Tells this connection about MCP servers changing state, for as long as it is
+/// open. A server already down is told at once: that event went by before
+/// anyone was connected to hear it.
+fn forward_mcp_status(
+    manager: &blazer_mcp::McpConnectionManager,
+    tx: tokio::sync::mpsc::UnboundedSender<WsMessage>,
+) {
+    let send = |tx: &tokio::sync::mpsc::UnboundedSender<WsMessage>, message: ServerMessage| {
+        let text = serde_json::to_string(&message).unwrap_or_default();
+        tx.send(WsMessage::Text(text.into())).is_ok()
+    };
+    for (server, detail) in manager.down_servers() {
+        send(
+            &tx,
+            ServerMessage::McpStatus {
+                server,
+                state: "down".to_string(),
+                detail,
+            },
+        );
+    }
+    let mut events = manager.subscribe();
+    tokio::spawn(async move {
+        loop {
+            let event = tokio::select! {
+                _ = tx.closed() => return,
+                event = events.recv() => event,
+            };
+            let message = match event {
+                Ok(blazer_mcp::McpEvent::Lost { server, error }) => ServerMessage::McpStatus {
+                    server,
+                    state: "lost".to_string(),
+                    detail: error,
+                },
+                Ok(blazer_mcp::McpEvent::Recovered { server, .. }) => ServerMessage::McpStatus {
+                    server,
+                    state: "recovered".to_string(),
+                    detail: String::new(),
+                },
+                Ok(blazer_mcp::McpEvent::Dead { server, error }) => ServerMessage::McpStatus {
+                    server,
+                    state: "down".to_string(),
+                    detail: error,
+                },
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            };
+            if !send(&tx, message) {
+                return;
+            }
+        }
+    });
+}
+
 async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     let (mut sender, mut receiver) = socket.split();
     info!("New WebSocket connection on /ws/chat");
@@ -1730,6 +1785,10 @@ async fn handle_socket(socket: WebSocket, state: Arc<AppState>) {
     }
 
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<WsMessage>();
+
+    if let Some(manager) = state.mcp_manager.read().await.clone() {
+        forward_mcp_status(&manager, tx.clone());
+    }
 
     // Snippet runner (run.* message family): per-connection registry and the
     // langs announcement. Everything else lives in run_snippets.

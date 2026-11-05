@@ -3006,6 +3006,8 @@ impl LlmProvider for OpenAiCompatClient {
             .clone()
             .filter(|effort| !effort.trim().is_empty())
             .or_else(|| self.reasoning_effort_for_model(&model));
+        let catalog_lists_none = reasoning_effort.as_deref().map(str::trim) == Some("none")
+            && catalog_lists_none_for_endpoint(&self.config.base_url, &model);
         let caps_cell = Arc::clone(&self.reasoning_caps);
         let caps_http = self.http.clone();
         let caps_props_url = self.props_url();
@@ -3119,6 +3121,11 @@ impl LlmProvider for OpenAiCompatClient {
                         reasoning_effort.as_deref(),
                         &reasoning_caps,
                         max_tokens,
+                    );
+                    crate::reasoning::say_none_if_catalogue_vouches(
+                        &mut body,
+                        reasoning_style,
+                        catalog_lists_none,
                     );
                     body["stream_options"] = serde_json::json!({"include_usage": true});
                     if let Some(top_p) = top_p {
@@ -3739,8 +3746,6 @@ impl LlmProvider for OpenAiCompatClient {
 /// Returns the list of reasoning effort values that are valid for the given
 /// provider + model combination, plus a human-readable provider name for error messages.
 ///
-/// "none" always means "disable reasoning" (the field is omitted from the request)
-/// and is universally accepted by our stack regardless of what the upstream supports.
 /// Effort levels for a (provider, model), refined by what the endpoint said
 /// about itself.
 ///
@@ -3778,6 +3783,9 @@ pub fn valid_efforts_with_caps(
             (Vec::new(), "Local (no reasoning control)".to_string())
         };
     }
+    if let Some(ladder) = catalog_effort_ladder(provider_id, model) {
+        return (ladder, model.to_string());
+    }
     let (efforts, name) = valid_efforts_for_provider(provider_id, model);
     (
         efforts.iter().map(|e| e.to_string()).collect(),
@@ -3785,24 +3793,62 @@ pub fn valid_efforts_with_caps(
     )
 }
 
+/// The levels models.dev lists for this exact model, if it lists any. "Off" is
+/// in it when the catalogue says so or we know this model's way of saying it.
+pub fn catalog_effort_ladder(provider_id: &str, model: &str) -> Option<Vec<String>> {
+    let model = model.trim();
+    if provider_id.is_empty() || model.is_empty() {
+        return None;
+    }
+    let cwd = std::env::current_dir().ok();
+    let mut values = load_direct_provider_catalog(cwd.as_deref())
+        .into_iter()
+        .find(|entry| entry.id == crate::models_dev::normalize_provider_id(provider_id))?
+        .model_effort_values
+        .get(model)
+        .cloned()
+        .filter(|values| !values.is_empty())?;
+    if crate::reasoning::openai_off_is_known(model) && !values.iter().any(|value| value == "none") {
+        values.insert(0, "none".to_string());
+    }
+    Some(values)
+}
+
+/// Does the catalogue say the model behind this endpoint takes the word `none`?
+fn catalog_lists_none_for_endpoint(base_url: &str, model: &str) -> bool {
+    let wanted = base_url.trim_end_matches('/');
+    let cwd = std::env::current_dir().ok();
+    load_direct_provider_catalog(cwd.as_deref())
+        .iter()
+        .filter(|entry| entry.base_url.trim_end_matches('/') == wanted)
+        .any(|entry| {
+            entry
+                .model_effort_values
+                .get(model)
+                .is_some_and(|values| values.iter().any(|value| value == "none"))
+        })
+}
+
+/// For models the catalogue says nothing about. `none` only where there is a
+/// known way to turn reasoning off: elsewhere the option would change nothing,
+/// and it is better not offered (OpenCode's rule, `variant.ts`).
 pub fn valid_efforts_for_provider<'a>(provider_id: &str, model: &str) -> (&'a [&'a str], &'a str) {
     let pid = provider_id.to_ascii_lowercase();
     let mid = model.to_ascii_lowercase();
 
     // DeepSeek: low/medium silently map to high, xhigh silently maps to max.
-    // "none" disables thinking (field not sent). Expose the meaningful set.
     if mid.contains("deepseek") {
         return (&["none", "high", "max"], "DeepSeek");
     }
     // Kimi (MoonshotAI) — compatible effort levels
     if mid.contains("kimi") || mid.contains("moonshot") {
-        return (&["none", "low", "medium", "high"], "Kimi");
+        return (&["low", "medium", "high"], "Kimi");
     }
     // OpenRouter passes reasoning.effort to upstream providers. For a known
     // GPT-5 route, let the model-specific capability block below expose its
     // fuller ladder (including GPT-5.6 `max`) instead of clamping it here.
     if pid == "openrouter" && !crate::reasoning::is_gpt5_family(&mid) {
-        return (&["none", "low", "medium", "high"], "OpenRouter");
+        return (&["low", "medium", "high"], "OpenRouter");
     }
     // MiniMax exposes no reasoning knob at all: the m2 line is thinking-only, so
     // it cannot be turned off and has no tiers to pick between. Offering "none"
@@ -3843,18 +3889,12 @@ pub fn valid_efforts_for_provider<'a>(provider_id: &str, model: &str) -> (&'a [&
                 &["none", "low", "medium", "high", "xhigh"],
                 "OpenAI GPT-5.2+",
             ),
-            None => (
-                &["none", "minimal", "low", "medium", "high"],
-                "OpenAI GPT-5",
-            ),
+            None => (&["minimal", "low", "medium", "high"], "OpenAI GPT-5"),
         };
     }
     // Generic OpenAI-compatible (OpenCode Go relay and others). `max` stays as
     // the abstract "as far as this model goes" and is resolved on the wire.
-    (
-        &["none", "low", "medium", "high", "max"],
-        "OpenAI-compatible",
-    )
+    (&["low", "medium", "high", "max"], "OpenAI-compatible")
 }
 
 #[cfg(test)]
@@ -3969,6 +4009,32 @@ mod openai_compat_tests {
             valid_efforts_with_caps("openai", "gpt-5.6", &unknown).0,
             valid_efforts_for_provider("openai", "gpt-5.6").0
         );
+    }
+
+    /// An "off" that does nothing is worse than none: the option was there and
+    /// the model kept thinking. No known way, no option.
+    #[test]
+    fn off_is_offered_only_where_we_know_how_to_do_it() {
+        for (provider, model) in [
+            ("some-reseller", "GLM-5.3-Flash"),
+            ("openrouter", "z-ai/glm-5"),
+            ("moonshot", "kimi-k3"),
+            ("openai", "gpt-5"),
+        ] {
+            let (efforts, _) = valid_efforts_for_provider(provider, model);
+            assert!(
+                !efforts.contains(&"none"),
+                "{provider}/{model}: {efforts:?}"
+            );
+        }
+        for (provider, model) in [
+            ("deepseek", "deepseek-v4-pro"),
+            ("openai", "gpt-5.6"),
+            ("anthropic", "claude-opus-5"),
+        ] {
+            let (efforts, _) = valid_efforts_for_provider(provider, model);
+            assert!(efforts.contains(&"none"), "{provider}/{model}: {efforts:?}");
+        }
     }
 
     #[test]

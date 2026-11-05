@@ -21,9 +21,22 @@ impl McpConfig {
         let content = std::fs::read_to_string(&path).map_err(|e| {
             anyhow::anyhow!("Failed to read MCP config at {}: {}", path.display(), e)
         })?;
-        let config = serde_json::from_str(&content).map_err(|e| {
+        Self::parse(&content, &path)
+    }
+
+    /// Reads the shape every MCP README tells you to paste: named by the map
+    /// key, usually with no type. Left as they came, the name stayed empty and
+    /// an empty type was refused as an unknown transport.
+    fn parse(content: &str, path: &Path) -> anyhow::Result<Self> {
+        let mut config: Self = serde_json::from_str(content).map_err(|e| {
             anyhow::anyhow!("Failed to parse MCP config at {}: {}", path.display(), e)
         })?;
+        for (name, server) in config.mcp_servers.iter_mut() {
+            server.name = name.clone();
+            if server.server_type.is_empty() {
+                server.server_type = "stdio".to_string();
+            }
+        }
         Ok(config)
     }
 
@@ -75,10 +88,7 @@ impl McpConfig {
         let content = std::fs::read_to_string(path).map_err(|e| {
             anyhow::anyhow!("Failed to read MCP config at {}: {}", path.display(), e)
         })?;
-        let config = serde_json::from_str(&content).map_err(|e| {
-            anyhow::anyhow!("Failed to parse MCP config at {}: {}", path.display(), e)
-        })?;
-        Ok(config)
+        Self::parse(&content, path)
     }
 }
 
@@ -165,6 +175,19 @@ mod tests {
         assert!(merged.mcp_servers.contains_key("good"));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_config_pasted_from_a_readme_loads_as_stdio_named_by_its_key() {
+        let config = McpConfig::parse(
+            r#"{"mcpServers":{"kicad":{"command":"kicad-mcp","toolTimeoutSecs":1800}}}"#,
+            Path::new("mcp.json"),
+        )
+        .unwrap();
+        let server = &config.mcp_servers["kicad"];
+        assert_eq!(server.name, "kicad");
+        assert_eq!(server.server_type, "stdio");
+        assert_eq!(server.tool_timeout_secs, Some(1800));
     }
 
     #[test]

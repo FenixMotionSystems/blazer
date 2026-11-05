@@ -814,6 +814,7 @@ dependencies = [
  "dirs",
  "futures",
  "getrandom 0.4.3",
+ "libc",
  "once_cell",
  "reqwest",
  "serde",

@@ -311,6 +311,31 @@ pub fn plain_replay_allowed(
     true
 }
 
+fn gpt5_accepts_none(model: &str) -> bool {
+    is_gpt5_family(model) && gpt5_version(model).is_some_and(|version| version >= 1)
+}
+
+/// Do we know how to turn reasoning off on this model over the OpenAI wire,
+/// whatever the catalogue says? The same rule as OpenCode: without a known way,
+/// "off" is not offered, because the option would do nothing.
+pub fn openai_off_is_known(model: &str) -> bool {
+    let model = model.to_ascii_lowercase();
+    model.contains("deepseek") || gpt5_accepts_none(&model)
+}
+
+/// The catalogue lists `none` for this model, so the provider takes the word.
+/// Apart from `apply_reasoning` because it is known per request, from outside
+/// the endpoint. DeepSeek keeps its own spelling: it answers the word with a 400.
+pub fn say_none_if_catalogue_vouches(body: &mut Value, style: ReasoningStyle, vouched: bool) {
+    let deepseek = body
+        .get("model")
+        .and_then(Value::as_str)
+        .is_some_and(|model| model.to_ascii_lowercase().contains("deepseek"));
+    if vouched && !deepseek && matches!(style, ReasoningStyle::OpenAi) {
+        body["reasoning_effort"] = json!("none");
+    }
+}
+
 /// True when `effort` means "disable reasoning".
 fn is_disabled(effort: Option<&str>) -> bool {
     matches!(effort.map(str::trim), None | Some("") | Some("none"))
@@ -370,11 +395,27 @@ pub fn apply_reasoning(
                 .map(openai_top_effort)
                 .unwrap_or("high");
             let level = match effort.map(str::trim) {
-                // "none" always means "disable reasoning" via an omitted
-                // field, never a literal wire value — some OpenAI-compatible
-                // APIs (e.g. DeepSeek-v4) reject an explicit "none" enum
-                // value with an HTTP 400.
-                Some("none") | Some("auto") | Some("default") | None | Some("") => {
+                // Omitting the field is not turning it off: the model then runs
+                // at its own default, usually thinking. Each way of saying "off"
+                // is one somebody documented; see `openai_off_is_known`.
+                Some("none") => {
+                    let model = body
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_ascii_lowercase();
+                    if let Some(obj) = body.as_object_mut() {
+                        obj.remove("reasoning_effort");
+                    }
+                    if model.contains("deepseek") {
+                        // DeepSeek-v4 answers a literal "none" with a 400.
+                        body["thinking"] = json!({"type": "disabled"});
+                    } else if gpt5_accepts_none(&model) {
+                        body["reasoning_effort"] = json!("none");
+                    }
+                    return;
+                }
+                Some("auto") | Some("default") | None | Some("") => {
                     if let Some(obj) = body.as_object_mut() {
                         obj.remove("reasoning_effort");
                     }
@@ -874,23 +915,57 @@ mod tests {
         assert_eq!(legacy["reasoning_effort"], json!("high"));
     }
 
-    #[test]
-    fn openai_none_omits_reasoning_effort() {
-        // "none" must mean "field omitted", matching the Anthropic/Llamacpp
-        // arms and the documented contract on valid_efforts_for_provider:
-        // it's universally safe regardless of what the upstream API's
-        // reasoning_effort enum accepts. Sending the literal string "none"
-        // caused a real HTTP 400 from DeepSeek-v4 (via the OpenAI-compatible
-        // wire format), which doesn't accept "none" as an enum value.
-        let mut body = json!({"model": "gpt", "reasoning_effort": "high"});
+    fn turned_off(model: &str, caps: &ReasoningCaps) -> Value {
+        let mut body = json!({"model": model, "reasoning_effort": "high"});
         apply_reasoning(
             &mut body,
             ReasoningStyle::OpenAi,
             Some("none"),
-            &ReasoningCaps::default(),
+            caps,
             Some(4096),
         );
+        body
+    }
+
+    /// Nobody has said this model takes the word: a stored "none" must not turn
+    /// into a 400. A literal "none" got a real one from DeepSeek-v4.
+    #[test]
+    fn openai_none_sends_no_word_nobody_vouched_for() {
+        let body = turned_off("some-model", &ReasoningCaps::default());
         assert!(body.get("reasoning_effort").is_none());
+        assert!(body.get("thinking").is_none());
+    }
+
+    #[test]
+    fn deepseek_is_turned_off_its_own_way() {
+        let body = turned_off("deepseek-v4-pro", &ReasoningCaps::default());
+        assert!(body.get("reasoning_effort").is_none());
+        assert_eq!(body["thinking"], json!({"type": "disabled"}));
+    }
+
+    /// From 5.2 on, leaving the field out means the model's default, which
+    /// thinks. Picking "off" and getting that was the bug.
+    #[test]
+    fn gpt5_says_none_out_loud() {
+        let body = turned_off("gpt-5.6", &ReasoningCaps::default());
+        assert_eq!(body["reasoning_effort"], json!("none"));
+        let plain = turned_off("gpt-5", &ReasoningCaps::default());
+        assert!(plain.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn a_model_the_catalogue_vouches_for_gets_the_word() {
+        let mut body = turned_off("some-model", &ReasoningCaps::default());
+        say_none_if_catalogue_vouches(&mut body, ReasoningStyle::OpenAi, true);
+        assert_eq!(body["reasoning_effort"], json!("none"));
+
+        let mut unvouched = turned_off("some-model", &ReasoningCaps::default());
+        say_none_if_catalogue_vouches(&mut unvouched, ReasoningStyle::OpenAi, false);
+        assert!(unvouched.get("reasoning_effort").is_none());
+
+        let mut deepseek = turned_off("deepseek-v4", &ReasoningCaps::default());
+        say_none_if_catalogue_vouches(&mut deepseek, ReasoningStyle::OpenAi, true);
+        assert!(deepseek.get("reasoning_effort").is_none());
     }
 
     #[test]

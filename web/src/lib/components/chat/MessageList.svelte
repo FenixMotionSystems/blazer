@@ -11,6 +11,7 @@
   import { matchArtifactLink } from '$lib/artifactLinks';
   import { renderMarkdown as renderContent, escHtml } from '$lib/markdown';
   import { formatToolArgsSummary } from '$lib/toolArgs';
+  import { prettyToolArgs, toolOutputForDisplay } from '$lib/toolDetail';
   import { skillLoadName } from '$lib/skillNotes';
   import { extractCitations } from '$lib/citations';
   import Citations from './Citations.svelte';
@@ -34,6 +35,16 @@
   } = $props();
 
   const copy = $derived(copyFor(app.locale));
+
+  /** Tool cards the reader has opened. Lives here and not on the call, so the
+   *  stream replacing the message objects does not close what they are reading. */
+  let openTools = $state(new Set<string>());
+
+  function toggleTool(key: string) {
+    const next = new Set(openTools);
+    if (!next.delete(key)) next.add(key);
+    openTools = next;
+  }
 
   const CHIP_COLOR: Record<string, string> = {
     img:  'chip-green', pdf:  'chip-yellow',
@@ -404,10 +415,25 @@
                 <span class="skill-note-name">{skillLoadName(tc)}</span>
               </div>
             {:else}
-              <div class="tool-row" class:awaiting={tc.requires_approval && tc.status === 'running'}>
-                <span class="tool-name">{tc.name}</span>
-                <span class="tool-args">{formatToolArgsSummary(tc.args)}</span>
-                {#if tc.requires_approval && tc.status === 'running'}
+              {@const toolKey = tc.id ?? `${tc.name}:${tc.args}`}
+              {@const toolOpen = openTools.has(toolKey)}
+              {@const awaitingApproval = tc.requires_approval && tc.status === 'running'}
+              <div class="tool-row" class:awaiting={awaitingApproval} class:open={toolOpen}>
+                <button
+                  class="tool-summary"
+                  aria-expanded={toolOpen}
+                  onclick={() => toggleTool(toolKey)}
+                >
+                  <span class="tool-chevron" aria-hidden="true">{toolOpen ? '▾' : '▸'}</span>
+                  <span class="tool-name">{tc.name}</span>
+                  <span class="tool-args">{formatToolArgsSummary(tc.args)}</span>
+                  {#if !awaitingApproval}
+                    <span class="tool-ok" class:tool-failed={tc.status === 'error'}>
+                      {tc.status === 'done' ? '✓ done' : tc.status === 'error' ? '✕ error' : '…'}
+                    </span>
+                  {/if}
+                </button>
+                {#if awaitingApproval}
                   <div class="tool-approval">
                     {#if tc.risk_warning}
                       <div class="risk-warning">{tc.risk_warning}</div>
@@ -415,10 +441,25 @@
                     <button class="btn-allow" onclick={() => onapprove?.(tc.id ?? '')}>✓ Allow</button>
                     <button class="btn-deny"  onclick={() => onreject?.(tc.id ?? '')}>✕ Deny</button>
                   </div>
-                {:else}
-                  <span class="tool-ok">
-                    {tc.status === 'done' ? '✓ done' : tc.status === 'error' ? '✕ error' : '…'}
-                  </span>
+                {/if}
+                {#if toolOpen}
+                  {@const callText = prettyToolArgs(tc.args)}
+                  {@const shownOutput = toolOutputForDisplay(tc.output ?? '')}
+                  <div class="tool-detail">
+                    <div class="tool-detail-label">{copy.toolCallLabel}</div>
+                    <pre class="tool-detail-text">{callText || copy.toolNoArgs}</pre>
+                    <div class="tool-detail-label">{copy.toolResultLabel}</div>
+                    {#if tc.output}
+                      <pre class="tool-detail-text" class:tool-failed={tc.status === 'error'}>{shownOutput.text}</pre>
+                      {#if shownOutput.hiddenChars > 0}
+                        <div class="tool-detail-note">{shownOutput.hiddenChars} {copy.toolOutputCut}</div>
+                      {/if}
+                    {:else}
+                      <div class="tool-detail-note">
+                        {tc.status === 'running' ? (tc.progress || copy.toolRunning) : copy.toolNoOutput}
+                      </div>
+                    {/if}
+                  </div>
                 {/if}
               </div>
             {/if}
@@ -937,13 +978,36 @@
 
 /* Tool calls */
 .tool-row {
-  display: flex; align-items: center; gap: 8px;
   background: var(--bg); border: 1px solid var(--border);
-  border-radius: var(--r-sm); padding: 7px 12px; margin: 3px 0;
+  border-radius: var(--r-sm); margin: 3px 0;
   font-size: 12px; font-family: var(--font-mono);
   transition: all 0.2s ease;
   animation: scale-pop 0.25s ease-out;
 }
+.tool-summary {
+  display: flex; align-items: center; gap: 8px;
+  width: 100%; padding: 7px 12px;
+  background: none; border: none; cursor: pointer;
+  color: inherit; font: inherit; text-align: left;
+}
+.tool-chevron { color: var(--text-3); flex-shrink: 0; width: 10px; }
+.tool-row .tool-approval { margin: 0; padding: 0 12px 8px; }
+.tool-detail {
+  border-top: 1px solid var(--border);
+  padding: 8px 12px 10px;
+  display: flex; flex-direction: column; gap: 4px;
+}
+.tool-detail-label { color: var(--text-3); font-size: 11px; margin-top: 4px; }
+.tool-detail-label:first-child { margin-top: 0; }
+.tool-detail-text {
+  margin: 0; padding: 8px;
+  max-height: 320px; overflow: auto;
+  background: var(--surface); border-radius: var(--r-sm);
+  color: var(--text-2);
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.tool-detail-note { color: var(--text-3); }
+.tool-failed { color: var(--red); }
 .tool-row:hover {
   border-color: var(--border-2);
   background: var(--surface);
@@ -994,6 +1058,7 @@
 .tool-name { color: var(--accent-light); font-weight: 600; }
 .tool-args { color: var(--text-3); flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tool-ok   { color: var(--green); font-size: 11px; margin-left: auto; white-space: nowrap; }
+.tool-ok.tool-failed { color: var(--red); }
 
 .error-bubble {
   margin-top: 8px;

@@ -563,6 +563,10 @@ where
             }
         }
 
+        if app.drain_local_mcp_events() {
+            needs_redraw = true;
+        }
+
         // Drain unified session events channel (all running agents)
         {
             let mut tagged: Vec<(String, AgentMessage)> = Vec::new();

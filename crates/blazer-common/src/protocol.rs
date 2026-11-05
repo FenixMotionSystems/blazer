@@ -325,6 +325,12 @@ pub enum ServerMessage {
     SessionUpdated {
         session: Session,
     },
+    // An MCP server changed state; not tied to a session — { "type": "mcp_status", "server": "...", "state": "lost" | "recovered" | "down", "detail": "..." }
+    McpStatus {
+        server: String,
+        state: String,
+        detail: String,
+    },
     // Out-of-band skill reflection notice — { "type": "skill_notice", "text": "...", "session_id": "..." }
     // Sent AFTER `done`; the client renders it as a separate system/info bubble.
     SkillNotice {

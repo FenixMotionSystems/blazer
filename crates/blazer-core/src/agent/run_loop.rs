@@ -1171,6 +1171,9 @@ impl Agent {
                 let tool_calls: Vec<crate::tools::parser::ToolCallRequest> = tool_calls
                     .into_iter()
                     .map(|mut call| {
+                        crate::tools::parser::recover_params_glued_into_strings(
+                            &mut call.arguments,
+                        );
                         if let Some(tool) = tool_type_from_name(&call.name) {
                             blazer_common::tools::coerce_arguments_to_schema(
                                 &tool.parameters_schema(),
@@ -2400,20 +2403,15 @@ impl Agent {
                         if let Some(mcp) = &self.mcp_executor {
                             match self.resolve_mcp_call(&call.arguments) {
                                 Ok(resolved) => {
-                                    match mcp
-                                        .call_mcp_tool(
-                                            &resolved.server_name,
-                                            &resolved.tool_name,
-                                            resolved.arguments,
-                                        )
-                                        .await
-                                    {
-                                        Ok(res) => res,
-                                        Err(e) => format!(
-                                            "Error executing native tool '{}' on '{}': {}",
-                                            resolved.tool_name, resolved.server_name, e
-                                        ),
-                                    }
+                                    crate::tools::mcp_job::run_mcp_call(
+                                        mcp.clone(),
+                                        resolved.server_name,
+                                        resolved.tool_name,
+                                        resolved.arguments,
+                                        &self.turn_token,
+                                        Some(&self.tool_injection_tx),
+                                    )
+                                    .await
                                 }
                                 Err(error) => format!("Error: {}", error),
                             }
