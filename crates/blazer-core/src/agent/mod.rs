@@ -2627,8 +2627,21 @@ impl Agent {
         let mut sink = AgentEventSink {
             agent: self,
             native,
+            delivered: Vec::new(),
         };
-        match hub.drain_into(&session_id, &mut sink) {
+        let drained = hub.drain_into(&session_id, &mut sink);
+        let delivered = std::mem::take(&mut sink.delivered);
+        // The transcript has the event; the screen learns of it here. Without
+        // this a message between agents reached the model and never the
+        // person's chat. A full channel loses only the live card — the event
+        // is already persisted and shows on reopening.
+        for event in delivered {
+            let _ = self.event_tx.try_send(AgentMessage::SwarmEvent {
+                event,
+                status: crate::swarm_event::AgentLifecycleStatus::Running,
+            });
+        }
+        match drained {
             Ok(report) => {
                 if let Some(reason) = report.deferred.as_deref() {
                     tracing::warn!(
@@ -9373,6 +9386,8 @@ mod approval_gating_tests {
 struct AgentEventSink<'a> {
     agent: &'a mut Agent,
     native: bool,
+    /// Messages taken in this drain, to be shown to the person.
+    delivered: Vec<AgentEventEnvelope>,
 }
 
 impl crate::swarm_runtime::EventSink for AgentEventSink<'_> {
@@ -9398,6 +9413,9 @@ impl crate::swarm_runtime::EventSink for AgentEventSink<'_> {
             self.agent
                 .native_turn_tail
                 .push(ChatMessage::text("user", &projected));
+        }
+        if event.kind == crate::swarm_event::AgentEventKind::Message {
+            self.delivered.push(event.clone());
         }
         Ok(())
     }
@@ -10027,6 +10045,26 @@ mod durable_event_delivery_tests {
             wake_policy: WakePolicy::IfIdleStartTurn,
             created_at: chrono::Utc::now(),
             sequence: 1,
+        }
+    }
+
+    /// A message between agents is shown to the person when the recipient
+    /// takes it, not only handed to the model: the screen gets the envelope.
+    #[tokio::test]
+    async fn a_delivered_message_is_announced_to_the_screen() {
+        let mut harness = harness();
+        let mut event = message_for(&harness.session_id, "revisa el parser");
+        event.wake_policy = WakePolicy::NeverWake;
+        harness.hub.send_event(&event).unwrap();
+
+        harness.agent.drain_durable_events();
+
+        match harness._event_rx.try_recv() {
+            Ok(AgentMessage::SwarmEvent { event: shown, .. }) => {
+                assert_eq!(shown.event_id, event.event_id);
+                assert_eq!(shown.body, "revisa el parser");
+            }
+            other => panic!("the screen was not told: {other:?}"),
         }
     }
 
