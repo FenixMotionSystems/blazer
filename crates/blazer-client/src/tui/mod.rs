@@ -28,6 +28,7 @@ mod commands;
 pub(crate) mod rehome;
 mod run_loop;
 mod session_handler;
+mod swarm_message_card;
 mod swarm_supervisor;
 
 pub use run_loop::run_app;
