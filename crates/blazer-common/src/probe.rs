@@ -126,8 +126,34 @@ pub fn rank(endpoints: &mut [EndpointInfo], policy: Policy) {
     });
 }
 
-/// Parse a LiteLLM `GET /v1/model/info` into prices per model name.
-pub fn parse_litellm_model_info(body: &Value) -> BTreeMap<String, ModelCost> {
+/// What a LiteLLM `GET /v1/model/info` says about one model, beyond its price.
+/// Every field is `None` when the provider did not publish it: absent is not
+/// false, and a provider that publishes only some of these is the normal case.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PublishedModel {
+    pub cost: Option<ModelCost>,
+    /// `max_input_tokens`: the window this provider actually accepts.
+    pub context_size: Option<u32>,
+    /// `max_output_tokens`, else `max_tokens`.
+    pub output_tokens: Option<u32>,
+    pub vision: Option<bool>,
+    pub tool_call: Option<bool>,
+    pub reasoning: Option<bool>,
+    pub prompt_caching: Option<bool>,
+    pub audio_input: Option<bool>,
+}
+
+fn token_count(value: Option<&Value>) -> Option<u32> {
+    let n = value?.as_f64()?;
+    (n >= 1.0 && n <= f64::from(u32::MAX)).then_some(n as u32)
+}
+
+fn flag(info: &Value, key: &str) -> Option<bool> {
+    info.get(key).and_then(Value::as_bool)
+}
+
+/// Parse a LiteLLM `GET /v1/model/info` into everything it publishes per model.
+pub fn parse_litellm_model_details(body: &Value) -> BTreeMap<String, PublishedModel> {
     let mut out = BTreeMap::new();
     let Some(list) = body.get("data").and_then(Value::as_array) else {
         return out;
@@ -137,23 +163,42 @@ pub fn parse_litellm_model_info(body: &Value) -> BTreeMap<String, ModelCost> {
             continue;
         };
         let info = item.get("model_info").unwrap_or(item);
-        let (Some(input), Some(output)) = (
+        let cost = match (
             per_million(info.get("input_cost_per_token")),
             per_million(info.get("output_cost_per_token")),
-        ) else {
-            continue;
-        };
-        out.insert(
-            name.to_string(),
-            ModelCost {
+        ) {
+            (Some(input), Some(output)) => Some(ModelCost {
                 input,
                 output,
                 cache_read: per_million(info.get("cache_read_input_token_cost")),
                 cache_write: per_million(info.get("cache_creation_input_token_cost")),
+            }),
+            _ => None,
+        };
+        out.insert(
+            name.to_string(),
+            PublishedModel {
+                cost,
+                context_size: token_count(info.get("max_input_tokens")),
+                output_tokens: token_count(info.get("max_output_tokens"))
+                    .or_else(|| token_count(info.get("max_tokens"))),
+                vision: flag(info, "supports_vision"),
+                tool_call: flag(info, "supports_function_calling"),
+                reasoning: flag(info, "supports_reasoning"),
+                prompt_caching: flag(info, "supports_prompt_caching"),
+                audio_input: flag(info, "supports_audio_input"),
             },
         );
     }
     out
+}
+
+/// Parse a LiteLLM `GET /v1/model/info` into prices per model name.
+pub fn parse_litellm_model_info(body: &Value) -> BTreeMap<String, ModelCost> {
+    parse_litellm_model_details(body)
+        .into_iter()
+        .filter_map(|(name, model)| model.cost.map(|cost| (name, cost)))
+        .collect()
 }
 
 /// What one live call showed.
@@ -474,6 +519,23 @@ pub async fn fetch_openrouter_endpoints(
     Ok(endpoints)
 }
 
+/// A LiteLLM proxy's own `/v1/model/info`, whole: prices, windows and flags.
+/// One GET. An empty table is an error so callers can tell "serves nothing
+/// useful here" from "served and empty".
+pub async fn fetch_litellm_details(
+    base_url: &str,
+    api_key: Option<&str>,
+) -> Result<BTreeMap<String, PublishedModel>, String> {
+    let root = base_url.trim_end_matches('/');
+    let root = root.strip_suffix("/v1").unwrap_or(root);
+    let body = get_json(&format!("{root}/v1/model/info"), api_key).await?;
+    let details = parse_litellm_model_details(&body);
+    if details.is_empty() {
+        return Err("the provider published nothing at /v1/model/info".to_string());
+    }
+    Ok(details)
+}
+
 /// A LiteLLM proxy's own price table. `base_url` is the provider's API base
 /// (with or without the trailing `/v1`).
 pub async fn fetch_litellm_prices(
@@ -608,6 +670,36 @@ mod tests {
         assert!((mimo.input - 0.435).abs() < 1e-9);
         assert!((mimo.output - 0.87).abs() < 1e-9);
         assert!((mimo.cache_read.unwrap() - 0.0036).abs() < 1e-9);
+    }
+
+    // 2026-11-05: PrimaLabs' model/info carries the window and capability
+    // flags next to the price; only the price was being read.
+    #[test]
+    fn a_litellm_table_also_gives_window_output_and_flags_when_present() {
+        let body = json!({"data": [
+            {"model_name": "GLM-5.3-Flash", "model_info": {
+                "max_input_tokens": 262144, "max_tokens": 8192,
+                "supports_vision": false, "supports_function_calling": true,
+                "supports_reasoning": true, "supports_prompt_caching": true,
+                "supports_audio_input": false}},
+            {"model_name": "both-outputs", "model_info": {
+                "max_input_tokens": 1000, "max_tokens": 5, "max_output_tokens": 77}},
+            {"model_name": "bare", "model_info": {}},
+            {"model_name": "junk", "model_info": {"max_input_tokens": "lots", "supports_vision": "yes"}}
+        ]});
+        let d = parse_litellm_model_details(&body);
+        let glm = &d["GLM-5.3-Flash"];
+        assert_eq!(glm.context_size, Some(262_144));
+        assert_eq!(glm.output_tokens, Some(8192));
+        assert_eq!(glm.vision, Some(false));
+        assert_eq!(glm.tool_call, Some(true));
+        assert_eq!(glm.reasoning, Some(true));
+        assert_eq!(glm.prompt_caching, Some(true));
+        assert_eq!(glm.audio_input, Some(false));
+        assert_eq!(glm.cost, None, "no price published is no price");
+        assert_eq!(d["both-outputs"].output_tokens, Some(77));
+        assert_eq!(d["bare"], PublishedModel::default(), "absent is not false");
+        assert_eq!(d["junk"], PublishedModel::default(), "garbage is absent");
     }
 
     #[test]

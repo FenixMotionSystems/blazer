@@ -176,36 +176,133 @@ fn enrich_provider_metadata_from_origins(
     }
 }
 
+/// Label in `model_metadata_source` for numbers the provider itself published.
+const PUBLISHED_SOURCE: &str = "proveedor";
+
+fn bare_lower(id: &str) -> String {
+    id.trim().rsplit('/').next().unwrap_or(id).to_lowercase()
+}
+
+/// What the provider publishes about its own models (a LiteLLM
+/// `/v1/model/info`) goes over what a catalogue guessed, never over what the
+/// user wrote. Trust order: user > the provider > the model's lab > any other
+/// catalogue entry.
+///
+/// A model with a `model_metadata_source` label got its numbers from an
+/// automatic source (a catalogue origin, or an earlier read of the provider),
+/// so those may be replaced. A model without one is described by hand or by its
+/// own catalogue entry: left alone. Only published fields are touched; a field
+/// the provider did not publish stays as it was (absent is not false).
+fn apply_published_metadata(
+    config: &mut LlmConfig,
+    published: &BTreeMap<String, blazer_common::probe::PublishedModel>,
+) {
+    let mut models = config.models.clone();
+    if let Some(active) = config.model_name.as_deref() {
+        if !models.iter().any(|m| m == active) {
+            models.push(active.to_string());
+        }
+    }
+    for model in models {
+        let wanted = bare_lower(&model);
+        let Some(info) = published
+            .iter()
+            .find_map(|(name, info)| (bare_lower(name) == wanted).then_some(info))
+        else {
+            continue;
+        };
+        let automatic = config.model_metadata_source.contains_key(&model);
+        let mut touched = false;
+        let mut set_all = 0;
+        macro_rules! put {
+            ($map:ident, $value:expr) => {
+                if let Some(v) = $value {
+                    set_all += 1;
+                    if automatic || !config.$map.contains_key(&model) {
+                        config.$map.insert(model.clone(), v);
+                        touched = true;
+                    }
+                }
+            };
+        }
+        put!(model_context_sizes, info.context_size);
+        put!(model_output_tokens, info.output_tokens);
+        put!(model_vision_support, info.vision);
+        put!(model_tool_call, info.tool_call);
+        put!(model_reasoning_support, info.reasoning);
+        // Hearing is the one modality the flags name that the list may lack.
+        if let (Some(hears), true) = (info.audio_input, automatic) {
+            if let Some(list) = config.model_input_modalities.get_mut(&model) {
+                let has = list.iter().any(|m| m == "audio");
+                if hears && !has {
+                    list.push("audio".into());
+                    touched = true;
+                } else if !hears && has {
+                    list.retain(|m| m != "audio");
+                    touched = true;
+                }
+            }
+        }
+        if touched {
+            // «proveedor» alone only when nothing of an earlier origin can
+            // remain; otherwise say both, so the label never claims more.
+            let all_five = set_all >= 5;
+            let label = match config.model_metadata_source.get(&model) {
+                Some(old) if !all_five && old != PUBLISHED_SOURCE => {
+                    if old.starts_with(PUBLISHED_SOURCE) {
+                        old.clone()
+                    } else {
+                        format!("{PUBLISHED_SOURCE} + {old}")
+                    }
+                }
+                _ => PUBLISHED_SOURCE.to_string(),
+            };
+            config.model_metadata_source.insert(model.clone(), label);
+        }
+    }
+}
+
 /// Prices the provider publishes itself (a LiteLLM `/v1/model/info`, as
 /// PrimaLabs has) go to the price book, which `ledger::model_costs` reads
 /// before models.dev. The TUI's `/probe` does the same; without this the web
 /// showed no price for providers models.dev does not list. Best effort: most
 /// providers publish nothing, and that is not an error worth surfacing.
-async fn record_published_prices(provider_id: &str, provider: &blazer_common::llm::ProviderConfig) {
-    if let Some(path) = blazer_common::price_book::default_path() {
-        record_published_prices_into(&path, provider_id, provider).await;
+async fn record_published_prices(
+    provider_id: &str,
+    provider: &blazer_common::llm::ProviderConfig,
+) -> BTreeMap<String, blazer_common::probe::PublishedModel> {
+    match blazer_common::price_book::default_path() {
+        Some(path) => record_published_prices_into(&path, provider_id, provider).await,
+        None => BTreeMap::new(),
     }
 }
 
+/// Reads the provider's `/v1/model/info` once, files its prices and hands back
+/// everything it published (windows and flags too) for the caller to apply.
 async fn record_published_prices_into(
     path: &std::path::Path,
     provider_id: &str,
     provider: &blazer_common::llm::ProviderConfig,
-) {
-    let Ok(table) =
-        blazer_common::probe::fetch_litellm_prices(&provider.base_url, provider.api_key.as_deref())
-            .await
+) -> BTreeMap<String, blazer_common::probe::PublishedModel> {
+    let Ok(details) = blazer_common::probe::fetch_litellm_details(
+        &provider.base_url,
+        provider.api_key.as_deref(),
+    )
+    .await
     else {
-        return;
+        return BTreeMap::new();
     };
     let mut book = blazer_common::price_book::PriceBook::load(path);
-    for (model, cost) in &table {
-        book.set(provider_id, model, *cost);
+    for (model, info) in &details {
+        if let Some(cost) = info.cost {
+            book.set(provider_id, model, cost);
+        }
     }
     match book.save(path) {
         Ok(()) => blazer_common::ledger::forget_prices(),
         Err(error) => tracing::warn!("could not save the price book: {error}"),
     }
+    details
 }
 
 #[derive(Clone)]
@@ -1226,6 +1323,49 @@ impl BackendManager {
         self.snapshot().await
     }
 
+    /// The periodic read: each provider that has a key is asked once for its own
+    /// table (if due: see `price_book::refresh_provider_prices`), prices go to
+    /// the book and windows/flags over what a catalogue guessed. Returns the
+    /// prices that moved. Never blocks a turn: it holds no lock across a request.
+    pub async fn refresh_published_data(
+        &self,
+        book_path: &std::path::Path,
+        every_secs: u64,
+    ) -> Vec<blazer_common::price_book::PriceChange> {
+        use blazer_common::price_book::{refresh_provider_prices, unix_now, PriceRefresh};
+        let targets: Vec<(String, String, String)> = {
+            let providers = self.providers.read().await;
+            providers
+                .iter()
+                .filter_map(|(id, runtime)| {
+                    let handle = runtime.config.to_provider_config_for(id);
+                    let key = handle.api_key.filter(|k| !k.trim().is_empty())?;
+                    Some((id.clone(), handle.base_url, key))
+                })
+                .collect()
+        };
+        let mut all = Vec::new();
+        for (id, base_url, key) in targets {
+            let outcome =
+                refresh_provider_prices(book_path, &id, &base_url, &key, every_secs, unix_now())
+                    .await;
+            match outcome {
+                PriceRefresh::NotDue => {}
+                PriceRefresh::Failed(why) => {
+                    tracing::debug!("{id} publishes no model table, not asking for a day: {why}");
+                }
+                PriceRefresh::Read { published, changes } => {
+                    blazer_common::ledger::forget_prices();
+                    if let Some(runtime) = self.providers.write().await.get_mut(&id) {
+                        apply_published_metadata(&mut runtime.config, &published);
+                    }
+                    all.extend(changes);
+                }
+            }
+        }
+        all
+    }
+
     pub async fn refresh_models(&self, request: RefreshModelsRequest) -> Result<BackendStateView> {
         let provider_id = request.provider_id.trim().to_string();
         if provider_id.is_empty() {
@@ -1243,7 +1383,7 @@ impl BackendManager {
 
         let provider_handle = provider_config.to_provider_config_for(&provider_id);
         let fetched_models = fetch_openai_compat_models(&provider_handle).await?;
-        record_published_prices(&provider_id, &provider_handle).await;
+        let published = record_published_prices(&provider_id, &provider_handle).await;
 
         {
             let mut providers = self.providers.write().await;
@@ -1257,6 +1397,7 @@ impl BackendManager {
                 &runtime.config.removed_models,
             );
             fill_metadata_gaps(&provider_id, &mut runtime.config, &models_dev_candidates());
+            apply_published_metadata(&mut runtime.config, &published);
         }
 
         self.snapshot().await
@@ -2742,7 +2883,7 @@ pub(crate) mod tests {
         let mut cfg = primalabs_config("primalabs-ai/MiMo-V2.6-Pro");
         cfg.base_url = format!("http://{addr}/v1");
 
-        record_published_prices_into(
+        let _ = record_published_prices_into(
             &book_path,
             "primalabs",
             &cfg.to_provider_config_for("primalabs"),
@@ -2753,6 +2894,94 @@ pub(crate) mod tests {
             .get("primalabs", "primalabs-ai/MiMo-V2.6-Pro")
             .expect("the published price was kept");
         assert!((cost.input - 1.0).abs() < 1e-9 && (cost.output - 3.0).abs() < 1e-9);
+    }
+
+    fn published(
+        context: Option<u32>,
+        vision: Option<bool>,
+    ) -> BTreeMap<String, blazer_common::probe::PublishedModel> {
+        let mut map = BTreeMap::new();
+        map.insert(
+            "GLM-5.3-Flash".to_string(),
+            blazer_common::probe::PublishedModel {
+                context_size: context,
+                vision,
+                ..Default::default()
+            },
+        );
+        map
+    }
+
+    // 2026-11-05: GLM-5.3-Flash showed 1M (a reseller's figure) while PrimaLabs
+    // says 262K; Blazer would have compacted late and the request failed.
+    #[test]
+    fn what_the_provider_publishes_beats_a_catalogue_guess() {
+        let model = "primalabs-ai/GLM-5.3-Flash";
+        let mut cfg = primalabs_config(model);
+        cfg.model_context_sizes.insert(model.into(), 1_000_000);
+        cfg.model_metadata_source
+            .insert(model.into(), "blueclaw/glm-5.3-flash".into());
+
+        apply_published_metadata(&mut cfg, &published(Some(262_144), None));
+
+        assert_eq!(cfg.model_context_sizes.get(model), Some(&262_144));
+        assert_eq!(
+            cfg.model_metadata_source.get(model).map(String::as_str),
+            Some("proveedor + blueclaw/glm-5.3-flash"),
+            "the label must admit the origin still behind the other fields"
+        );
+    }
+
+    #[test]
+    fn what_the_user_wrote_beats_the_provider() {
+        let model = "primalabs-ai/GLM-5.3-Flash";
+        let mut cfg = primalabs_config(model);
+        cfg.model_context_sizes.insert(model.into(), 200_000);
+
+        apply_published_metadata(&mut cfg, &published(Some(262_144), Some(true)));
+
+        assert_eq!(cfg.model_context_sizes.get(model), Some(&200_000));
+        // A field the user left empty is still filled by the provider.
+        assert_eq!(cfg.model_vision_support.get(model), Some(&true));
+    }
+
+    #[test]
+    fn a_field_the_provider_leaves_out_is_unknown_not_false() {
+        let model = "primalabs-ai/GLM-5.3-Flash";
+        let mut cfg = primalabs_config(model);
+        cfg.model_vision_support.insert(model.into(), true);
+        cfg.model_metadata_source
+            .insert(model.into(), "zai/glm-5.3-flash".into());
+
+        apply_published_metadata(&mut cfg, &published(Some(262_144), None));
+
+        assert_eq!(cfg.model_vision_support.get(model), Some(&true));
+        assert!(!cfg.model_tool_call.contains_key(model));
+    }
+
+    // Nemotron came out with no context and no capabilities at all.
+    #[test]
+    fn a_model_no_catalogue_knows_is_described_by_its_provider() {
+        let model = "nvidia/Nemotron-3.5-Super";
+        let mut cfg = primalabs_config(model);
+        let mut map = BTreeMap::new();
+        map.insert(
+            "Nemotron-3.5-Super".to_string(),
+            blazer_common::probe::PublishedModel {
+                context_size: Some(1_048_576),
+                tool_call: Some(true),
+                reasoning: Some(true),
+                ..Default::default()
+            },
+        );
+        apply_published_metadata(&mut cfg, &map);
+        assert_eq!(cfg.model_context_sizes.get(model), Some(&1_048_576));
+        assert_eq!(cfg.model_tool_call.get(model), Some(&true));
+        assert_eq!(cfg.model_reasoning_support.get(model), Some(&true));
+        assert_eq!(
+            cfg.model_metadata_source.get(model).map(String::as_str),
+            Some("proveedor")
+        );
     }
 
     #[test]

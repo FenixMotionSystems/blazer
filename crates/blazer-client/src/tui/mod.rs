@@ -576,6 +576,10 @@ pub struct App {
     recap_model_notice_shown: bool,
     /// `/probe`: a probe is running / where it leaves its findings.
     probe_busy: bool,
+    /// When the periodic price read next looks at the providers (direct mode).
+    price_refresh_next: Option<std::time::Instant>,
+    /// Moved prices found by the periodic read, waiting to be announced once.
+    price_notice_inbox: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     probe_inbox: std::sync::Arc<std::sync::Mutex<Vec<app_probe::ProbeOutcome>>>,
 
     /// Durable swarm runtime used by the TUI host. The mailbox owns delivery;
@@ -775,6 +779,8 @@ impl Default for App {
             recap_inbox: std::sync::Arc::default(),
             recap_model_notice_shown: false,
             probe_busy: false,
+            price_refresh_next: None,
+            price_notice_inbox: std::sync::Arc::default(),
             probe_inbox: std::sync::Arc::default(),
             mailbox_hub: None,
             targeted_wakes: swarm_supervisor::TargetedWakeQueue::default(),

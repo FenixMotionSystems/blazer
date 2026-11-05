@@ -349,6 +349,7 @@ probe-first-token = primer token
 probe-cost-line = el proveedor dice { $said } · tokens × precio { $calc }
 probe-endpoints = Endpoints, del más barato al más caro (entrada / salida por millón · cuantización · disponibilidad · velocidad)
 probe-forgot = Olvidados { $n } precios guardados de { $provider }. Vuelve a valer el catálogo.
+price-changed = Ha cambiado un precio publicado por el proveedor: { $what }. Los apuntes anteriores del libro no cambian.
 probe-busy = Ya hay un sondeo en marcha.
 probe-no-model = No hay modelo activo que sondear. Prueba /probe endpoints <modelo>.
 probe-direct-only = El sondeo mide el proveedor activo y solo funciona en modo directo. /probe endpoints <modelo> sí funciona en cualquier modo.

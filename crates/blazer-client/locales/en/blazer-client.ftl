@@ -349,6 +349,7 @@ probe-first-token = first token
 probe-cost-line = the provider says { $said } · tokens × price { $calc }
 probe-endpoints = Endpoints, cheapest first (input / output per million · quantisation · uptime · speed)
 probe-forgot = Forgot { $n } saved prices for { $provider }. The catalogue applies again.
+price-changed = A provider-published price changed: { $what }. Earlier ledger entries are left as they were.
 probe-busy = A probe is already running.
 probe-no-model = There is no active model to probe. Try /probe endpoints <model>.
 probe-direct-only = The probe measures the active provider and only works in direct mode. /probe endpoints <model> works in any mode.
