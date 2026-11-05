@@ -1910,7 +1910,7 @@ impl Agent {
                     .get("id")
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| anyhow::anyhow!("skill_proposals save needs the proposal id"))?;
-                let (saved, dir) = store.save(id, &crate::session::blazer_dir())?;
+                let (saved, dir) = store.save_by_agent(id, &crate::session::blazer_dir())?;
                 Ok(format!(
                     "Saved skill '{}' at {} as proposed.",
                     saved.name,
@@ -8104,6 +8104,91 @@ mod host_reminder_tests {
         assert!(crate::session::blazer_dir()
             .join("skills/ops/deploy-server/SKILL.md")
             .is_file());
+    }
+
+    // The person accepts from the screen (`/skill si`, the web button): only
+    // the client heard of it, so "sí, guárdala" left the agent unaware of what
+    // was saved. It must hear it once, on its next turn, name and content.
+    #[tokio::test]
+    async fn a_skill_the_person_accepted_reaches_the_agent_next_turn() {
+        let _home = crate::test_support::blazer_home_guard();
+        let store_dir = tempfile::TempDir::new().unwrap();
+        let state = crate::session::session_state_dir(store_dir.path(), "s");
+        let store = crate::skill_proposals::SkillProposals::in_state_dir(&state);
+        store
+            .add(
+                "deploy-server",
+                "ops",
+                "Push the server.",
+                "## Steps\n1. git push",
+            )
+            .unwrap();
+        // The turn after the proposal: the agent is told, nothing is answered.
+        let build = || {
+            let (event_tx, _event_rx) = mpsc::channel(8);
+            AgentBuilder::new()
+                .main_provider(Arc::new(FakeLlmProvider {
+                    response: "ok".into(),
+                }))
+                .session_store_dir(store_dir.path().to_path_buf())
+                .session_id("s".into())
+                .build(event_tx)
+                .expect("agent builds")
+        };
+        let _ = build();
+        store
+            .save("P1", &crate::session::blazer_dir())
+            .expect("the person accepts");
+
+        let next_turn = build();
+        let note = next_turn
+            .pending_system_reminders
+            .iter()
+            .find(|n| n.contains("deploy-server"))
+            .expect("the agent is told the skill was saved");
+        assert!(note.contains("git push"), "with its content: {note}");
+        assert!(
+            !build()
+                .pending_system_reminders
+                .iter()
+                .any(|n| n.contains("deploy-server")),
+            "told once"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_agent_saving_a_skill_itself_is_not_told_again() {
+        let _home = crate::test_support::blazer_home_guard();
+        let store_dir = tempfile::TempDir::new().unwrap();
+        let state = crate::session::session_state_dir(store_dir.path(), "s");
+        crate::skill_proposals::SkillProposals::in_state_dir(&state)
+            .add("deploy-server", "ops", "Push.", "## Steps\n1. git push")
+            .unwrap();
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let agent = AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .session_store_dir(store_dir.path().to_path_buf())
+            .session_id("s".into())
+            .build(event_tx)
+            .expect("agent builds");
+        agent
+            .execute_skill_proposals(&serde_json::json!({"action": "save", "id": "P1"}))
+            .unwrap();
+        let (event_tx, _event_rx) = mpsc::channel(8);
+        let next = AgentBuilder::new()
+            .main_provider(Arc::new(FakeLlmProvider {
+                response: "ok".into(),
+            }))
+            .session_store_dir(store_dir.path().to_path_buf())
+            .session_id("s".into())
+            .build(event_tx)
+            .expect("agent builds");
+        assert!(!next
+            .pending_system_reminders
+            .iter()
+            .any(|n| n.contains("deploy-server")));
     }
 
     #[tokio::test]

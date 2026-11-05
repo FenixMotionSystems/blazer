@@ -761,14 +761,17 @@ impl AgentBuilder {
         // A skill the reflection proposed after the last turn: the agent is
         // told on this one turn only, so "sí, guárdala" can be acted on and an
         // unrelated reply lets it lapse (design 2026-10-31).
-        let skill_proposal_note = if is_subagent {
-            None
+        let (skill_proposal_note, skill_saved_note) = if is_subagent {
+            (None, None)
         } else {
-            crate::skill_proposals::proposal_note(
-                &crate::skill_proposals::SkillProposals::in_state_dir(
-                    &crate::session::session_state_dir(&base_dir, &sid),
-                )
-                .take_pending(),
+            let store = crate::skill_proposals::SkillProposals::in_state_dir(
+                &crate::session::session_state_dir(&base_dir, &sid),
+            );
+            (
+                crate::skill_proposals::proposal_note(&store.take_pending()),
+                // Accepted from the screen since the last turn: the agent
+                // never saw it happen.
+                crate::skill_proposals::saved_note(&store.take_saved_untold()),
             )
         };
         let free_lists_note = if todo_list.list_id().is_empty() {
@@ -1156,6 +1159,7 @@ impl AgentBuilder {
                 .chain(free_lists_note)
                 .chain(memory_note)
                 .chain(skills_note)
+                .chain(skill_saved_note)
                 .chain(skill_proposal_note)
                 .collect(),
             generation_tiers_seen,

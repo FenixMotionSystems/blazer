@@ -34,6 +34,16 @@ pub struct SkillProposal {
     pub body: String,
     pub status: ProposalStatus,
     pub created_at: String,
+    /// The agent knows this proposal was saved. False when the person
+    /// accepted it from the screen (`/skill si`, the button): only the client
+    /// heard, so the agent is told on its next turn. Files from before this
+    /// field read as told.
+    #[serde(default = "told")]
+    pub agent_told_saved: bool,
+}
+
+fn told() -> bool {
+    true
 }
 
 /// The proposals of one session, in `<state>/skill_proposals.json`.
@@ -79,6 +89,7 @@ impl SkillProposals {
             body: body.to_string(),
             status: ProposalStatus::Pending,
             created_at: chrono::Utc::now().to_rfc3339(),
+            agent_told_saved: true,
         };
         proposals.push(proposal.clone());
         self.write(&proposals)?;
@@ -127,7 +138,44 @@ impl SkillProposals {
         pending
     }
 
+    /// Skills the person saved from the screen that the agent has not heard
+    /// about, marked as told: each reaches it on exactly one turn.
+    pub fn take_saved_untold(&self) -> Vec<SkillProposal> {
+        let mut proposals = self.all();
+        let untold: Vec<SkillProposal> = proposals
+            .iter()
+            .filter(|p| p.status == ProposalStatus::Saved && !p.agent_told_saved)
+            .cloned()
+            .collect();
+        if !untold.is_empty() {
+            for p in proposals.iter_mut().filter(|p| !p.agent_told_saved) {
+                p.agent_told_saved = true;
+            }
+            let _ = self.write(&proposals);
+        }
+        untold
+    }
+
+    /// Like [`Self::save`], for the agent's own tool call: it saw the result,
+    /// so there is nothing to tell it next turn.
+    pub fn save_by_agent(&self, id_or_name: &str, base: &Path) -> Result<(SkillProposal, PathBuf)> {
+        let (saved, dir) = self.save(id_or_name, base)?;
+        let mut proposals = self.all();
+        if let Some(p) = proposals.iter_mut().find(|p| p.id == saved.id) {
+            p.agent_told_saved = true;
+        }
+        self.write(&proposals)?;
+        Ok((
+            SkillProposal {
+                agent_told_saved: true,
+                ..saved
+            },
+            dir,
+        ))
+    }
+
     /// Write the proposal into the skill library under `base`, as proposed.
+    /// This is the person's acceptance: the agent hears of it next turn.
     pub fn save(&self, id_or_name: &str, base: &Path) -> Result<(SkillProposal, PathBuf)> {
         let proposal = self
             .find(id_or_name)
@@ -142,7 +190,15 @@ impl SkillProposals {
             &proposal.description,
             &proposal.body,
         )?;
-        let saved = self.set_status(&proposal.id, ProposalStatus::Saved)?;
+        let mut proposals = self.all();
+        if let Some(p) = proposals.iter_mut().find(|p| p.id == proposal.id) {
+            p.status = ProposalStatus::Saved;
+            p.agent_told_saved = false;
+        }
+        self.write(&proposals)?;
+        let saved = self
+            .find(&proposal.id)
+            .ok_or_else(|| anyhow::anyhow!("proposal {} vanished", proposal.id))?;
         Ok((saved, dir))
     }
 }
@@ -163,6 +219,28 @@ skill_proposals with action \"save\" and its id, then go on with what they asked
 If their message does not mention it, ignore it and do not bring it up: it stays \
 listed for this session (skill_proposals action \"list\") in case they ask for it later.",
         lines.join("\n")
+    ))
+}
+
+/// What the agent reads on the turn after the person saved a skill from the
+/// screen: which one, and what it says, so it can build on it.
+pub fn saved_note(saved: &[SkillProposal]) -> Option<String> {
+    if saved.is_empty() {
+        return None;
+    }
+    let skills: Vec<String> = saved
+        .iter()
+        .map(|p| {
+            format!(
+                "- `{}` ({}) — {}\n{}",
+                p.name, p.category, p.description, p.body
+            )
+        })
+        .collect();
+    Some(format!(
+        "The person accepted the skill you proposed and Blazer saved it to the library \
+(no need to call skill_proposals). It is now available:\n{}",
+        skills.join("\n\n")
     ))
 }
 
