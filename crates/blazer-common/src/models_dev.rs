@@ -646,6 +646,31 @@ fn family_share(entry: &DirectProviderCatalogEntry, stem: &str) -> f64 {
     hits as f64 / entry.models.len() as f64
 }
 
+/// Catalogue ids of the labs that train and publish models themselves. When
+/// several entries list the same model, the lab's own numbers beat any
+/// reseller's: resellers cut context windows, re-label checkpoints and
+/// publish whatever their own wrapper allows. Deliberately short and about
+/// manufacturers only — never about the provider being served.
+const MODEL_MAKERS: &[&str] = &[
+    "xiaomi",
+    "deepseek",
+    "zai",
+    "zhipuai",
+    "moonshotai",
+    "alibaba",
+    "minimax",
+    "nvidia",
+    "mistral",
+    "anthropic",
+    "openai",
+    "google",
+    "meta",
+    "cohere",
+    "xai",
+    "stepfun",
+    "inception",
+];
+
 /// Find which catalogue entry actually carries per-model data for
 /// `model_id`, the served id of a model some OTHER (uncatalogued or
 /// partially catalogued) provider re-serves.
@@ -682,10 +707,21 @@ pub fn find_model_origin(
 
     let mut candidates = matches_for(&query);
     let mut matched_query = query;
-    if candidates.is_empty() {
+    let has_maker = |c: &[(&DirectProviderCatalogEntry, &String)]| {
+        c.iter().any(|(e, _)| MODEL_MAKERS.contains(&e.id.as_str()))
+    };
+    // No exact listing, or only resellers' listings: one suffix-stripped pass
+    // (`-rl`, a date). The lab's own base model beats a reseller's exact copy
+    // of a checkpoint (vultr's `mimo-v2.6-pro-rl` against xiaomi's
+    // `mimo-v2.6-pro`), but a stripped match never displaces an exact one
+    // from a lab.
+    if candidates.is_empty() || !has_maker(&candidates) {
         if let Some(stripped) = strip_known_suffix(&matched_query) {
-            candidates = matches_for(&stripped);
-            matched_query = stripped;
+            let alt = matches_for(&stripped);
+            if !alt.is_empty() && (candidates.is_empty() || has_maker(&alt)) {
+                candidates = alt;
+                matched_query = stripped;
+            }
         }
     }
     if candidates.is_empty() {
@@ -696,8 +732,11 @@ pub fn find_model_origin(
     candidates.sort_by(|(entry_a, model_a), (entry_b, model_b)| {
         let bare_a = !model_a.contains('/');
         let bare_b = !model_b.contains('/');
-        bare_b
-            .cmp(&bare_a) // bare (true) sorts before prefixed (false)
+        let maker_a = MODEL_MAKERS.contains(&entry_a.id.as_str());
+        let maker_b = MODEL_MAKERS.contains(&entry_b.id.as_str());
+        maker_b
+            .cmp(&maker_a) // the model's own lab (true) sorts first
+            .then(bare_b.cmp(&bare_a)) // bare (true) before prefixed (false)
             .then_with(|| {
                 family_share(entry_b, &stem)
                     .partial_cmp(&family_share(entry_a, &stem))
@@ -1506,6 +1545,41 @@ mod tests {
             models: models.iter().map(|s| s.to_string()).collect(),
             ..Default::default()
         }
+    }
+
+    /// 2026-11-05: GLM-5.3-Flash came out with 1M of context from a reseller
+    /// ("blueclaw") while its lab says 262K. The lab's entry must win even when
+    /// the reseller sorts first by every other rule (bare id, family share, name).
+    #[test]
+    fn the_models_own_lab_beats_a_reseller() {
+        let mut reseller = make_entry("blueclaw", &["glm-5.3-flash"]);
+        reseller
+            .model_context_sizes
+            .insert("glm-5.3-flash".into(), 1_000_000);
+        let mut lab = make_entry("zai", &["glm-5.3-flash", "glm-5.3", "other-3"]);
+        lab.model_context_sizes
+            .insert("glm-5.3-flash".into(), 262_144);
+        let catalog = vec![reseller, lab];
+        let meta = origin_model_metadata("PrimaLabs/GLM-5.3-Flash", &catalog).unwrap();
+        assert_eq!(meta.origin.provider_id, "zai");
+        assert_eq!(meta.context_size, Some(262_144));
+    }
+
+    /// `MiMo-V2.6-Pro-RL` used to take vultr's data because vultr lists the
+    /// `-rl` id verbatim; the lab's base model is the better source.
+    #[test]
+    fn a_labs_base_model_beats_a_resellers_exact_checkpoint() {
+        let mut reseller = make_entry("vultr", &["mimo-v2.6-pro-rl"]);
+        reseller
+            .model_context_sizes
+            .insert("mimo-v2.6-pro-rl".into(), 131_072);
+        let mut lab = make_entry("xiaomi", &["mimo-v2.6-pro"]);
+        lab.model_context_sizes
+            .insert("mimo-v2.6-pro".into(), 1_048_576);
+        let meta =
+            origin_model_metadata("primalabs-ai/MiMo-V2.6-Pro-RL", &[reseller, lab]).unwrap();
+        assert_eq!(meta.origin.source_label(), "xiaomi/mimo-v2.6-pro");
+        assert_eq!(meta.context_size, Some(1_048_576));
     }
 
     /// PrimaLabs (`primalabs`, not in models.dev at all) re-serves the exact
