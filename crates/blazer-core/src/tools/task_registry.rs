@@ -34,13 +34,45 @@ pub struct BackgroundTask {
 
 pub struct TaskRegistry {
     tasks: Mutex<HashMap<String, BackgroundTask>>,
+    /// Who hears about each task when it ends. The registry is global, so this
+    /// is what tells one agent's tasks from another's.
+    watchers: Mutex<HashMap<String, tokio::sync::mpsc::UnboundedSender<String>>>,
 }
 
 impl TaskRegistry {
     pub fn new() -> Self {
         Self {
             tasks: Mutex::new(HashMap::new()),
+            watchers: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Registers a task that will report to `watcher` when it ends.
+    pub fn insert_watched(
+        &self,
+        task: BackgroundTask,
+        watcher: Option<&tokio::sync::mpsc::UnboundedSender<String>>,
+    ) {
+        if let Some(watcher) = watcher {
+            self.watchers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(task.id.clone(), watcher.clone());
+        }
+        self.insert(task);
+    }
+
+    /// Is a task that reports to this channel still running? An agent waits for
+    /// its own tasks, never for another session's.
+    pub fn has_running_for(&self, channel: &tokio::sync::mpsc::UnboundedSender<String>) -> bool {
+        let watchers = self.watchers.lock().unwrap_or_else(|e| e.into_inner());
+        let tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
+        watchers.iter().any(|(id, watcher)| {
+            watcher.same_channel(channel)
+                && tasks
+                    .get(id)
+                    .is_some_and(|task| matches!(task.status, TaskStatus::Running))
+        })
     }
 
     pub fn insert(&self, task: BackgroundTask) {
@@ -101,6 +133,10 @@ impl TaskRegistry {
                 None
             }
         }; // lock released here
+        self.watchers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
 
         if let (Some((command, log_path)), Some(tx)) = (task_info, injection_tx) {
             let lines = std::fs::read_to_string(&log_path)

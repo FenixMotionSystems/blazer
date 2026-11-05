@@ -1170,7 +1170,7 @@ impl ToolExecutor {
                 }
             }
             ToolType::WorkspaceExec => {
-                workspace::execute(&args, effective.as_deref()).await
+                workspace::execute(&args, effective.as_deref(), self.injection_tx.clone()).await
             }
             ToolType::WorkspacePersist => {
                 workspace::persist(&args, effective.as_deref()).await

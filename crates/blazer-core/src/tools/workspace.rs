@@ -823,11 +823,15 @@ async fn write_log_file(path: &Path, content: &str) -> Result<()> {
 /// the 600 s cap. When the budget expires the command is cut with an error —
 /// unless the model configured no timeout, in which case the command falls to
 /// background (it keeps running and the model gets a task_id to poll).
-pub async fn execute(args: &Value, manifest: Option<&str>) -> Result<String> {
+pub async fn execute(
+    args: &Value,
+    manifest: Option<&str>,
+    injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+) -> Result<String> {
     let timeout_ms = blazer_common::tools::resolve_timeout_ms(
         args.get("timeout_ms").and_then(|value| value.as_u64()),
     );
-    run_workspace_exec(args, timeout_ms, manifest).await
+    run_workspace_exec(args, timeout_ms, manifest, injection_tx).await
 }
 
 /// Local core with an explicit budget, split out so tests can drive the
@@ -836,6 +840,7 @@ async fn run_workspace_exec(
     args: &Value,
     timeout_ms: u64,
     manifest: Option<&str>,
+    injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 ) -> Result<String> {
     let command = args
         .get("command")
@@ -1013,7 +1018,7 @@ async fn run_workspace_exec(
                     // can poll it.
                     let task_id = Uuid::new_v4().to_string();
                     let pid = child.id();
-                    crate::tools::task_registry::global_registry().insert(
+                    crate::tools::task_registry::global_registry().insert_watched(
                         crate::tools::task_registry::BackgroundTask {
                             id: task_id.clone(),
                             command: command.to_string(),
@@ -1023,6 +1028,7 @@ async fn run_workspace_exec(
                             started_at: Utc::now(),
                             completed_at: None,
                         },
+                        injection_tx.as_ref(),
                     );
                     let tid = task_id.clone();
                     tokio::spawn(async move {
@@ -1040,7 +1046,7 @@ async fn run_workspace_exec(
                                 &tid,
                                 task_status,
                                 Some(Utc::now()),
-                                None,
+                                injection_tx.as_ref(),
                             );
                     });
                     return Ok(format!(
@@ -1217,6 +1223,7 @@ mod tests {
         let err = execute(
             &serde_json::json!({"command": "sleep 2", "timeout_ms": 1000}),
             Some(&manifest),
+            None,
         )
         .await
         .expect_err("1000ms must cut a 2s sleep");
@@ -1237,6 +1244,7 @@ mod tests {
         let out = execute(
             &serde_json::json!({"command": "sleep 2", "timeout_ms": 5000}),
             Some(&manifest),
+            None,
         )
         .await
         .expect("sleep 2 must finish inside 5000ms");
@@ -1261,6 +1269,7 @@ mod tests {
             &serde_json::json!({"command": "sleep 2"}),
             1000,
             Some(&manifest),
+            None,
         )
         .await
         .expect("no configured timeout must fall to background, not error");

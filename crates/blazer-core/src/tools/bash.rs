@@ -689,7 +689,7 @@ async fn register_background_child(
         started_at: chrono::Utc::now(),
         completed_at: None,
     };
-    crate::tools::task_registry::global_registry().insert(task);
+    crate::tools::task_registry::global_registry().insert_watched(task, injection_tx.as_ref());
 
     let tid = task_id.clone();
     tokio::spawn(async move {

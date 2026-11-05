@@ -1695,6 +1695,13 @@ mod tests {
     // allows_tool_without_host_approval_pure) didn't, so a plain vector search
     // required a host approval prompt like a destructive tool would.
     #[test]
+    fn figma_export_writes_files_so_it_is_not_read_only() {
+        assert!(!is_read_only(&ToolType::FigmaExport));
+        assert!(!ToolType::FigmaExport.is_read_only());
+        assert!(is_read_only(&ToolType::FigmaInspect));
+    }
+
+    #[test]
     fn knowledge_search_is_read_only() {
         assert!(is_read_only(&ToolType::KnowledgeSearch));
     }
@@ -2045,7 +2052,6 @@ pub fn is_read_only(tool: &ToolType) -> bool {
             | ToolType::ContactsRead
             | ToolType::GithubRead
             | ToolType::FigmaInspect
-            | ToolType::FigmaExport
             | ToolType::MailRead
             | ToolType::ToolSearch
             | ToolType::HostCapabilities

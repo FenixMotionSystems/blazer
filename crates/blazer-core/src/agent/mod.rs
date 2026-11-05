@@ -1194,6 +1194,14 @@ fn notify_subagent_completion(
 /// The longest a parked parent waits for any sign of its children.
 const IDLE_WAKE_CAP: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
+/// The next note from the runtime. Without a channel it never ends, so a `select!` just ignores it.
+async fn next_runtime_note(rx: &mut Option<mpsc::UnboundedReceiver<String>>) -> Option<String> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
 /// How long the first retry waits, and the most any later one does.
 const MAILBOX_RETRY_MIN: std::time::Duration = std::time::Duration::from_secs(2);
 const MAILBOX_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(60);
@@ -2418,7 +2426,10 @@ impl Agent {
                 return Ok(());
             }
             let had_background = self.drain_background_events();
-            if had_background || hub.has_wakeable_pending(&session_id).unwrap_or(false) {
+            if had_background
+                || self.has_runtime_note_waiting()
+                || hub.has_wakeable_pending(&session_id).unwrap_or(false)
+            {
                 self.run_internal_mailbox_turn().await?;
                 if hub.has_wakeable_pending(&session_id).unwrap_or(false) {
                     tracing::warn!(
@@ -2430,7 +2441,7 @@ impl Agent {
                 }
                 continue;
             }
-            if !self.has_running_subagents() {
+            if !self.has_work_running() {
                 return Ok(());
             }
             let event = tokio::select! {
@@ -2442,6 +2453,11 @@ impl Agent {
                     None
                 }
                 event = self.background_event_rx.recv() => event,
+                note = next_runtime_note(&mut self.tool_injection_rx) => {
+                    self.append_runtime_note(note).await;
+                    self.run_internal_mailbox_turn().await?;
+                    None
+                }
                 _ = tokio::time::sleep(IDLE_WAKE_CAP) => return Ok(()),
             };
             if let Some(event) = event {
@@ -2451,17 +2467,38 @@ impl Agent {
         }
     }
 
+    /// A child or a background task of this agent is still working.
+    fn has_work_running(&self) -> bool {
+        self.has_running_subagents()
+            || crate::tools::task_registry::global_registry()
+                .has_running_for(&self.tool_injection_tx)
+    }
+
+    /// Something the runtime wrote (a background task ended) is waiting to be read.
+    fn has_runtime_note_waiting(&self) -> bool {
+        self.tool_injection_rx
+            .as_ref()
+            .is_some_and(|rx| !rx.is_empty())
+    }
+
+    async fn append_runtime_note(&mut self, note: Option<String>) {
+        if let Some(note) = note {
+            self.append_injected_message(note, Some(crate::session::INJECTED_KIND.to_string()))
+                .await;
+        }
+    }
+
     async fn serve_in_process_wakes(&mut self) -> anyhow::Result<()> {
         let cancel = self.cancel.clone();
         loop {
             if cancel.is_cancelled() {
                 return Ok(());
             }
-            if self.drain_background_events() {
+            if self.drain_background_events() || self.has_runtime_note_waiting() {
                 self.run_internal_mailbox_turn().await?;
                 continue;
             }
-            if !self.has_running_subagents() {
+            if !self.has_work_running() {
                 return Ok(());
             }
             tokio::select! {
@@ -2471,6 +2508,10 @@ impl Agent {
                         self.append_background_event(event);
                         self.run_internal_mailbox_turn().await?;
                     }
+                }
+                note = next_runtime_note(&mut self.tool_injection_rx) => {
+                    self.append_runtime_note(note).await;
+                    self.run_internal_mailbox_turn().await?;
                 }
                 _ = tokio::time::sleep(IDLE_WAKE_CAP) => return Ok(()),
             }
@@ -10442,6 +10483,93 @@ mod durable_event_delivery_tests {
             .history
             .last()
             .is_some_and(|m| m.role == "assistant"));
+    }
+
+    fn background_task(
+        id: &str,
+        log_path: std::path::PathBuf,
+    ) -> crate::tools::task_registry::BackgroundTask {
+        crate::tools::task_registry::BackgroundTask {
+            id: id.to_owned(),
+            command: format!("orden de {id}"),
+            status: crate::tools::task_registry::TaskStatus::Running,
+            log_path,
+            pid: None,
+            started_at: chrono::Utc::now(),
+            completed_at: None,
+        }
+    }
+
+    /// A background command ending must wake an idle agent, as a child does:
+    /// the model is told, and gets a turn, without the user typing.
+    #[tokio::test]
+    async fn an_idle_agent_wakes_when_its_background_task_ends() {
+        let mut harness = harness();
+        let id = uuid::Uuid::new_v4().to_string();
+        let log = std::env::temp_dir().join(format!("{id}.log"));
+        let registry = crate::tools::task_registry::global_registry();
+        let tx = harness.agent.tool_injection_tx.clone();
+        registry.insert_watched(background_task(&id, log), Some(&tx));
+        assert!(registry.has_running_for(&tx));
+
+        let finished = id.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            crate::tools::task_registry::global_registry().update_status_with_notification(
+                &finished,
+                crate::tools::task_registry::TaskStatus::Completed(0),
+                Some(chrono::Utc::now()),
+                Some(&tx),
+            );
+        });
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            harness.agent.serve_wakes_until_settled(),
+        )
+        .await
+        .expect("the wait must end once the task is done")
+        .unwrap();
+
+        assert_eq!(
+            times_in_history(&harness.agent, &format!("orden de {id}")),
+            1
+        );
+        assert!(harness
+            .agent
+            .history
+            .last()
+            .is_some_and(|m| m.role == "assistant"));
+    }
+
+    /// The registry is global: another session's long task must not keep this
+    /// agent parked.
+    #[tokio::test]
+    async fn another_agents_task_does_not_keep_this_one_waiting() {
+        let mut harness = harness();
+        let id = uuid::Uuid::new_v4().to_string();
+        let (other, _other_rx) = mpsc::unbounded_channel();
+        let registry = crate::tools::task_registry::global_registry();
+        registry.insert_watched(
+            background_task(&id, std::env::temp_dir().join(format!("{id}.log"))),
+            Some(&other),
+        );
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            harness.agent.serve_wakes_until_settled(),
+        )
+        .await
+        .expect("nothing of its own is running: it must not park")
+        .unwrap();
+
+        registry.update_status_with_notification(
+            &id,
+            crate::tools::task_registry::TaskStatus::Cancelled,
+            None,
+            None,
+        );
+        assert!(!registry.has_running_for(&other));
     }
 
     /// After a restart the result is already on disk and nobody is running: it

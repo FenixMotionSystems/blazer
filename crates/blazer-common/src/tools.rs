@@ -1037,7 +1037,6 @@ impl ToolType {
                 | Self::ContactsRead
                 | Self::GithubRead
                 | Self::FigmaInspect
-                | Self::FigmaExport
                 | Self::MailRead
                 | Self::ImageAnalysis
                 | Self::AskUser
