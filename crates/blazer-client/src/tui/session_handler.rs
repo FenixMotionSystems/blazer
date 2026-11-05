@@ -1029,7 +1029,7 @@ impl App {
                     &[("id", &id), ("name", &name), ("description", &description)],
                 )
                 .into_owned();
-                self.push_system_message(text);
+                self.offer_skill_proposal(&id, text);
             }
             AgentMessage::TodoUpdated { items } => {
                 if let Some(s) = self.active_session_mut() {

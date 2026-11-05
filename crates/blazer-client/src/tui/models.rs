@@ -578,6 +578,12 @@ pub enum ClickAction {
     ToggleThinking(String),
     ToggleTool(String),
     ToggleCompaction(String),
+    /// «guardar» / «rechazar» on a skill proposal message: the same as
+    /// `/skill si Pn` and `/skill no Pn`.
+    AnswerSkillProposal {
+        id: String,
+        accept: bool,
+    },
     OpenToolModal(ToolExecution),
     SelectCommand(usize),
     SelectMode(usize),

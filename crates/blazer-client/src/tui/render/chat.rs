@@ -182,6 +182,7 @@ fn message_render_key(
     MessageRenderKey {
         msg_id: msg.id.clone(),
         content_len: msg.content.len(),
+        kind: msg.kind.clone(),
         width,
         thinking_collapsed: collapsed_thinking.contains(&msg.id),
         compaction_collapsed: collapsed_compaction.contains(&msg.id),
@@ -858,6 +859,36 @@ fn build_message_lines(
         for rendered_line in rendered_body {
             current_y += visual_height_of(&rendered_line, inner.width as usize);
             lines.push(rendered_line);
+        }
+
+        // A skill proposal waiting for an answer: «guardar» and «rechazar»
+        // on a row each (a click region is a whole row), reaching the same
+        // code as `/skill si` and `/skill no`.
+        if let Some(id) = msg
+            .kind
+            .as_deref()
+            .and_then(|k| k.strip_prefix(crate::tui::app_skill::SKILL_PROPOSAL_KIND))
+        {
+            for (key, accept, color) in [
+                ("skill-proposal-save", true, theme.success),
+                ("skill-proposal-reject", false, theme.warning),
+            ] {
+                let label = i18n::t(&app.lang, key, &[("id", &id)]).into_owned();
+                let line = Line::from(Span::styled(
+                    label,
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                ));
+                pending_clickables.push(PendingClickable {
+                    y_offset: base_y + current_y,
+                    height: 1,
+                    action: ClickAction::AnswerSkillProposal {
+                        id: id.to_string(),
+                        accept,
+                    },
+                });
+                current_y += visual_height_of(&line, inner.width as usize);
+                lines.push(line);
+            }
         }
 
         // Render image attachments on user messages as chips. Each chip that
@@ -3056,6 +3087,52 @@ mod live_tool_result_tests {
             region.action,
             ClickAction::OpenToolModal(ref tool) if tool.id == "edit-live"
         )));
+    }
+}
+
+#[cfg(test)]
+mod skill_proposal_tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+    use crate::tui::theme::Theme;
+
+    #[test]
+    fn an_open_skill_proposal_has_clickable_save_and_reject() {
+        let mut app = App::default();
+        app.offer_skill_proposal("P1", "💡 Propuesta de skill P1: **x**".into());
+        app.active_session_mut().unwrap().scroll_offset = usize::MAX;
+        let theme = Theme::default();
+        let mut terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
+        terminal
+            .draw(|frame| render_chat_area(frame, frame.area(), &mut app, &theme))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        assert!(
+            screen.contains("Guardar skill") && screen.contains("Rechazar"),
+            "{screen}"
+        );
+        let answers: Vec<(String, bool)> = app
+            .clickable_regions
+            .iter()
+            .filter_map(|r| match &r.action {
+                ClickAction::AnswerSkillProposal { id, accept } => Some((id.clone(), *accept)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(answers, vec![("P1".into(), true), ("P1".into(), false)]);
+        let rows: Vec<u16> = app
+            .clickable_regions
+            .iter()
+            .filter(|r| matches!(r.action, ClickAction::AnswerSkillProposal { .. }))
+            .map(|r| r.rect.y)
+            .collect();
+        assert_ne!(rows[0], rows[1], "one row each");
     }
 }
 

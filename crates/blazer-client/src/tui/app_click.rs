@@ -363,6 +363,9 @@ impl App {
                             }
                         }
                     }
+                    ClickAction::AnswerSkillProposal { id, accept } => {
+                        self.answer_skill_proposal_click(id, *accept);
+                    }
                     ClickAction::ToggleCompaction(id) => {
                         if let Some(s) = self.active_session_mut() {
                             if s.collapsed_compaction.contains(id) {

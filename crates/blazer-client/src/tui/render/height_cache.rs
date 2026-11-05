@@ -7,6 +7,9 @@ use std::hash::{Hash, Hasher};
 pub struct MessageRenderKey {
     pub msg_id: String,
     pub content_len: usize,
+    /// A message that changes kind (a skill proposal once answered) draws
+    /// differently with the same length.
+    pub kind: Option<String>,
     pub width: u16,
     pub thinking_collapsed: bool,
     pub compaction_collapsed: bool,
@@ -98,6 +101,7 @@ mod tests {
         MessageRenderKey {
             msg_id: msg_id.to_string(),
             content_len,
+            kind: None,
             width,
             thinking_collapsed: false,
             compaction_collapsed: false,
