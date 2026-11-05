@@ -505,6 +505,11 @@ async fn run_coder_job_pipeline(
     if let Some(slug) = project_slug {
         builder = builder.project_slug(slug);
     }
+    // Without a durable mailbox a sub-agent that finishes after the parent's
+    // turn has closed has nowhere to leave its result: it was shown in the
+    // log and never read by the model.
+    builder =
+        builder.durable_event_root_opt(coder_durable_root(&state.config, &session_id).as_deref());
     // Name the provider and model for the ledger and session metadata, exactly
     // as the interactive web agent does (main.rs). Without these a coder job's
     // calls land in the ledger as "unknown"/"unknown", unpriced and
@@ -538,16 +543,25 @@ async fn run_coder_job_pipeline(
     let agent_branch_c2 = agent_branch.clone();
     let prompt_c2 = prompt.clone();
 
+    // The pipeline must not finish while the agent can still be woken by a
+    // child, so the agent task says when it is truly done.
+    let (agent_done_tx, mut agent_done_rx) = tokio::sync::oneshot::channel::<()>();
     tokio::spawn(async move {
         match builder.build(agent_tx) {
             Ok(mut agent) => {
                 let context = format!("[Autonomous task on {} branch {}]\n{}\n\nThe repo is already cloned at {repo} and you are on branch {branch}. Read and edit files DIRECTLY with your normal file tools (read_file/edit_file/write_file/list_dir/grep) using paths under {repo} — they work on the repo, do NOT copy it to scratch. Use bash (it runs in the same sandbox) for shell things like running `cargo test` (cd into {repo} first). When done, FINISH by: commit your changes, `git push -u origin {branch}`, and open a pull request with `gh pr create` (clear title + detailed body of what you changed and how you verified it). Auth for git and gh is already set up.", repo_c2, agent_branch_c2, prompt_c2, repo = repo_dir_clone.display(), branch = agent_branch_c2);
                 if let Err(e) = agent.run_autonomous_loop(context).await {
                     warn!("Agent loop failed: {}", e);
+                } else if let Err(e) = agent.serve_wakes_until_settled().await {
+                    // Sub-agents still working (or results waiting) after the
+                    // first turn: wake this agent for each, instead of leaving
+                    // their reports unread until someone types.
+                    warn!("Agent wake loop failed: {}", e);
                 }
             }
             Err(e) => warn!("Failed to build agent: {}", e),
         }
+        let _ = agent_done_tx.send(());
     });
 
     // Drain agent events and broadcast progress, waiting for completion.
@@ -572,7 +586,26 @@ async fn run_coder_job_pipeline(
         }
         buf.clear();
     };
-    while let Some(msg) = agent_rx.recv().await {
+    let mut agent_done = false;
+    loop {
+        let msg = if agent_done {
+            // Everything the agent sent before finishing is already queued.
+            match agent_rx.try_recv() {
+                Ok(msg) => msg,
+                Err(_) => break,
+            }
+        } else {
+            tokio::select! {
+                msg = agent_rx.recv() => match msg {
+                    Some(msg) => msg,
+                    None => break,
+                },
+                _ = &mut agent_done_rx => {
+                    agent_done = true;
+                    continue;
+                }
+            }
+        };
         match &msg {
             blazer_core::AgentMessage::ResponseChunk(text) => {
                 // Switching from thinking to answer: close the thinking block.
@@ -604,10 +637,12 @@ async fn run_coder_job_pipeline(
                 }
                 let _ = progress_tx.send(format!("[ask:{}]", q));
             }
+            // One per turn. It used to end the loop, which was right while a
+            // job was a single turn; now a woken parent runs more turns, and
+            // the loop ends when the agent task reports it is done.
             blazer_core::AgentMessage::ResponseComplete { .. } => {
                 flush_think(&mut think_buf, &progress_tx);
                 flush_text(&mut text_buf, &progress_tx);
-                break;
             }
             blazer_core::AgentMessage::Error { message } => {
                 anyhow::bail!("{}", agent_error_text(&provider_label, &message));
@@ -649,6 +684,9 @@ async fn run_coder_job_pipeline(
             _ => {}
         }
     }
+
+    flush_think(&mut think_buf, &progress_tx);
+    flush_text(&mut text_buf, &progress_tx);
 
     // Hard stop: the user pressed Stop. Leave the worktree on disk exactly as the
     // agent left it (changes preserved for a later resume/redirect) — do NOT
@@ -750,6 +788,20 @@ async fn run_coder_job_pipeline(
 /// real commits but didn't get as far as opening a PR" (auth/push/`gh`
 /// failure). `None` means the `git rev-list` check itself failed or didn't
 /// parse — falls back to the old generic message rather than guessing.
+/// Where the coder keeps its durable mailbox: INSIDE the sessions directory,
+/// because that is the one path the deployment mounts as a volume (the compose
+/// file mounts `data/sessions` only). A sibling directory would be lost with
+/// the container, and with it every result not yet read. Nothing lists the
+/// sessions root itself (sessions are found under a surface subdirectory), so
+/// the extra directory cannot show up as a session.
+///
+/// `None` when the session id is not a UUID: a mailbox is addressed by UUID and
+/// the builder refuses anything else, which would fail the whole job.
+fn coder_durable_root(config: &crate::config::Config, session_id: &str) -> Option<PathBuf> {
+    session_id.parse::<blazer_core::AgentSessionId>().ok()?;
+    Some(PathBuf::from(&config.storage.sessions_dir).join(".swarm-runtime"))
+}
+
 fn no_pr_message(commits_ahead: Option<usize>) -> String {
     match commits_ahead {
         Some(0) => "[done] El agente terminó sin proponer cambios (no hay commits nuevos sobre la rama base).".to_string(),
@@ -898,6 +950,18 @@ mod tests {
         assert!(jobs.contains_key("job-1"));
         drop(jobs);
         assert!(store_path.exists());
+    }
+
+    #[test]
+    fn the_coder_mailbox_lives_inside_the_persisted_sessions_volume() {
+        let mut config = crate::config::Config::default();
+        config.storage.sessions_dir = "/opt/blazer/data/sessions".into();
+        let id = uuid::Uuid::new_v4().to_string();
+        let root = coder_durable_root(&config, &id).expect("a UUID session gets a mailbox");
+        // The compose file mounts ONLY data/sessions; a sibling directory would
+        // vanish with the container and take undelivered results with it.
+        assert!(root.starts_with("/opt/blazer/data/sessions"), "{root:?}");
+        assert_eq!(coder_durable_root(&config, "not-a-uuid"), None);
     }
 
     #[test]
