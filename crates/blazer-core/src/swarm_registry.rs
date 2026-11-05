@@ -212,12 +212,17 @@ impl MemberHandle {
 #[derive(Default)]
 pub struct SwarmRegistry {
     members: Mutex<HashMap<String, MemberHandle>>,
+    /// Members that have stopped but whose result is still on its way to the
+    /// parent. They no longer count as reachable, yet a parent waiting "while a
+    /// child runs" must keep waiting: leaving then loses the wake.
+    reports_in_flight: std::sync::atomic::AtomicUsize,
 }
 
 impl SwarmRegistry {
     pub fn new() -> Self {
         Self {
             members: Mutex::new(HashMap::new()),
+            reports_in_flight: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -394,9 +399,25 @@ impl SwarmRegistry {
     /// members are reachable but NOT working — callers must not treat them as
     /// in-flight background work.
     pub fn has_running(&self) -> bool {
-        self.lock()
-            .values()
-            .any(|m| m.status == MemberStatus::Running)
+        self.reports_in_flight
+            .load(std::sync::atomic::Ordering::SeqCst)
+            > 0
+            || self
+                .lock()
+                .values()
+                .any(|m| m.status == MemberStatus::Running)
+    }
+
+    /// Call before a finished member changes state; `finish_report` once its
+    /// result has been handed to the parent.
+    pub fn begin_report(&self) {
+        self.reports_in_flight
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn finish_report(&self) {
+        self.reports_in_flight
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Resolve a member id by exact match or unique prefix.
@@ -696,6 +717,25 @@ mod tests {
         // Its own generation still cleans up normally.
         reg.close_if_token("r1", &fresh_token);
         assert!(!reg.is_reachable("r1"));
+    }
+
+    #[test]
+    fn a_stopped_member_counts_as_running_until_its_report_is_delivered() {
+        let reg = SwarmRegistry::new();
+        reg.insert(MemberHandle::new_subagent(
+            "s1",
+            "execute",
+            "work",
+            dummy_tx(),
+            CancellationToken::new(),
+            None,
+        ));
+        reg.begin_report();
+        reg.mark_idle("s1");
+        assert!(!reg.is_reachable("s1"), "it stopped: nothing can reach it");
+        assert!(reg.has_running(), "its result has not reached the parent");
+        reg.finish_report();
+        assert!(!reg.has_running());
     }
 
     #[test]

@@ -1010,21 +1010,13 @@ fn spawn_member_monitor(
                         },
                     ));
                 }
-                // The result goes out BEFORE the member stops counting as
-                // running. A parent that waits "while a child is running" must
-                // never see the child finished and the result still missing:
-                // that gap is a wake that never comes.
-                if !is_swarm || !has_typed_terminal {
-                    notify_subagent_completion(
-                        &sid,
-                        &parent_sid,
-                        &bridge_tx,
-                        &parent_background_tx,
-                        parent_mailbox.as_ref(),
-                        result,
-                        outcome,
-                    );
-                }
+                // The member changes state BEFORE its result goes out, so a
+                // parent acting on the result never finds the child still
+                // reachable. `begin_report` covers the gap the other way: a
+                // parent waiting "while a child is running" must not see the
+                // child finished with its result still missing, which would be
+                // a wake that never comes.
+                registry.begin_report();
                 if outcome.is_failure() {
                     // `Failed` is terminal for this live generation. Keep the
                     // durable record resumable, but do not leave an in-memory
@@ -1038,6 +1030,18 @@ fn spawn_member_monitor(
                     // make that message impossible to deliver.
                     registry.mark_idle(&sid);
                 }
+                if !is_swarm || !has_typed_terminal {
+                    notify_subagent_completion(
+                        &sid,
+                        &parent_sid,
+                        &bridge_tx,
+                        &parent_background_tx,
+                        parent_mailbox.as_ref(),
+                        result,
+                        outcome,
+                    );
+                }
+                registry.finish_report();
             }
         }
         // The member's event channel closed → its agent is gone for good.
