@@ -1805,6 +1805,23 @@ fn answer_skill_proposal(
     }
 }
 
+/// The proposal to put in front of the person again when they open a session
+/// they left without answering it.
+fn reopened_skill_proposal(
+    sessions_dir: &std::path::Path,
+    session_id: &str,
+) -> Option<ServerMessage> {
+    let store = blazer_core::skill_proposals::SkillProposals::in_state_dir(
+        &blazer_core::session_state_dir(sessions_dir, session_id),
+    );
+    store.unanswered().map(|p| ServerMessage::SkillProposal {
+        session_id: session_id.to_string(),
+        id: p.id,
+        name: p.name,
+        description: p.description,
+    })
+}
+
 /// A temporary chat outlives the connection that opened it: closing the tab,
 /// refreshing or a dropped socket used to cancel it mid-work and delete it
 /// (2026-10-31). It goes after this long without activity.
@@ -2166,15 +2183,18 @@ async fn handle_client_message(
                 info!("Reattaching live stream for session {id} to this connection");
                 state.live_sinks.bind(&id, tx.clone()).await;
             }
-            match load_protocol_session_with_index_workspace(
-                &sessions_dir_for_surface(&state.config, surface),
-                &id,
-            )? {
+            let sessions_dir = sessions_dir_for_surface(&state.config, surface);
+            match load_protocol_session_with_index_workspace(&sessions_dir, &id)? {
                 Some((session, messages)) => {
                     let _ = tx.send(WsMessage::Text(
                         serde_json::to_string(&ServerMessage::SessionLoaded { session, messages })?
                             .into(),
                     ));
+                    // A skill proposed and left unanswered: the notice lived
+                    // on the screen only, so offer it again here.
+                    if let Some(proposal) = reopened_skill_proposal(&sessions_dir, &id) {
+                        let _ = tx.send(WsMessage::Text(serde_json::to_string(&proposal)?.into()));
+                    }
                 }
                 None => {
                     let _ = tx.send(WsMessage::Text(
@@ -4940,6 +4960,23 @@ mod project_root_tests {
             store.find("P2").unwrap().status,
             blazer_core::skill_proposals::ProposalStatus::Rejected
         );
+    }
+
+    #[test]
+    fn an_unanswered_skill_proposal_is_offered_again_when_the_session_reopens() {
+        let sessions = tempfile::tempdir().unwrap();
+        assert!(super::reopened_skill_proposal(sessions.path(), "s1").is_none());
+        blazer_core::skill_proposals::SkillProposals::in_state_dir(
+            &blazer_core::session_state_dir(sessions.path(), "s1"),
+        )
+        .add("deploy-server", "ops", "Push.", "## Steps\n1. push")
+        .unwrap();
+        match super::reopened_skill_proposal(sessions.path(), "s1") {
+            Some(blazer_common::protocol::ServerMessage::SkillProposal { id, name, .. }) => {
+                assert_eq!((id.as_str(), name.as_str()), ("P1", "deploy-server"));
+            }
+            other => panic!("expected the proposal again, got {other:?}"),
+        }
     }
 
     // 2026-10-31: a page refresh closed the socket and the server cancelled a

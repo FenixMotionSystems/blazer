@@ -138,6 +138,18 @@ impl SkillProposals {
         pending
     }
 
+    /// The newest proposal the person has not seen answered on a turn: still
+    /// `Pending`, so no message has been sent since it appeared. A client that
+    /// (re)opens the session offers it again, because the notice that carried
+    /// it lived on the screen only and closing without answering lost it.
+    /// Once a turn has gone by without an answer it is `Offered` and lapses.
+    pub fn unanswered(&self) -> Option<SkillProposal> {
+        self.all()
+            .into_iter()
+            .rev()
+            .find(|p| p.status == ProposalStatus::Pending)
+    }
+
     /// Skills the person saved from the screen that the agent has not heard
     /// about, marked as told: each reaches it on exactly one turn.
     pub fn take_saved_untold(&self) -> Vec<SkillProposal> {
@@ -274,6 +286,22 @@ mod tests {
         assert_eq!(saved.status, ProposalStatus::Saved);
         assert!(dir.join("SKILL.md").is_file());
         assert!(store.save("P1", library.path()).is_err(), "not twice");
+    }
+
+    #[test]
+    fn an_unanswered_proposal_can_be_offered_again_until_a_turn_passes() {
+        let state = tempfile::tempdir().unwrap();
+        let store = SkillProposals::in_state_dir(state.path());
+        assert!(store.unanswered().is_none());
+        store.add("a", "general", "A.", "## Steps\n1. a").unwrap();
+        assert_eq!(store.unanswered().unwrap().id, "P1");
+        assert_eq!(
+            store.unanswered().unwrap().id,
+            "P1",
+            "reading does not consume"
+        );
+        store.take_pending();
+        assert!(store.unanswered().is_none(), "lapsed after a turn");
     }
 
     #[test]

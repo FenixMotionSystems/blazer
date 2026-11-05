@@ -415,6 +415,7 @@ impl App {
             // decides between nothing, the stored one, a fresh model call and
             // (last resort) the mechanical away summary.
             self.begin_resume_recap();
+            self.reoffer_skill_proposal(sessions_dir, &entry.id);
         }
 
         // Update UI status from the target session.

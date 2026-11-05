@@ -17,9 +17,89 @@ impl App {
         let sessions = Self::sessions_dir_for_workspace(&Self::current_workspace_dir());
         let store =
             SkillProposals::in_state_dir(&blazer_core::session_state_dir(&sessions, &session));
-        skill_command_on(&self.lang, &store, &blazer_core::blazer_dir(), args)
+        let out = skill_command_on(&self.lang, &store, &blazer_core::blazer_dir(), args);
+        self.settle_skill_proposal_messages(&store);
+        out
+    }
+
+    /// Put a proposal in the transcript with «guardar» and «rechazar» under
+    /// it. The message is tagged with the proposal id; offering the same one
+    /// twice (the session reopened while it was on screen) adds nothing.
+    pub(super) fn offer_skill_proposal(&mut self, id: &str, text: String) {
+        let kind = format!("{SKILL_PROPOSAL_KIND}{id}");
+        let already = self
+            .active_session()
+            .is_some_and(|s| s.messages.iter().any(|m| m.kind.as_deref() == Some(&kind)));
+        if already {
+            return;
+        }
+        self.push_system_message(text);
+        if let Some(message) = self
+            .active_session_mut()
+            .and_then(|s| s.messages.last_mut())
+        {
+            message.kind = Some(kind);
+        }
+    }
+
+    /// The reopened session's unanswered proposal, offered again: the notice
+    /// of the first time lived on the screen only.
+    pub(super) fn reoffer_skill_proposal(&mut self, sessions_dir: &Path, session_id: &str) {
+        let store =
+            SkillProposals::in_state_dir(&blazer_core::session_state_dir(sessions_dir, session_id));
+        if let Some(p) = store.unanswered() {
+            let text = i18n::t(
+                &self.lang,
+                "skill-proposal-notice",
+                &[
+                    ("id", &p.id),
+                    ("name", &p.name),
+                    ("description", &p.description),
+                ],
+            )
+            .into_owned();
+            self.offer_skill_proposal(&p.id, text);
+        }
+    }
+
+    /// A click on «guardar» / «rechazar»: exactly `/skill si Pn` / `/skill no Pn`.
+    pub(super) fn answer_skill_proposal_click(&mut self, id: &str, accept: bool) {
+        let word = if accept { "si" } else { "no" };
+        let message = self.skill_command(&[word, id]);
+        self.push_system_message(message);
+    }
+
+    /// A proposal answered (by command or by click) loses its buttons.
+    fn settle_skill_proposal_messages(&mut self, store: &SkillProposals) {
+        let lang = self.lang.clone();
+        let Some(session) = self.active_session_mut() else {
+            return;
+        };
+        for message in session.messages.iter_mut() {
+            let Some(id) = message
+                .kind
+                .as_deref()
+                .and_then(|k| k.strip_prefix(SKILL_PROPOSAL_KIND))
+            else {
+                continue;
+            };
+            let Some(p) = store.find(id) else { continue };
+            if matches!(p.status, ProposalStatus::Saved | ProposalStatus::Rejected) {
+                message.content = i18n::t(
+                    &lang,
+                    "skill-proposal-settled",
+                    &[("id", &p.id), ("name", &p.name)],
+                )
+                .into_owned();
+                message.kind = None;
+            }
+        }
     }
 }
+
+/// `ChatMessage.kind` of a skill proposal still waiting for an answer, followed
+/// by the proposal id.
+pub(super) const SKILL_PROPOSAL_KIND: &str = "skill-proposal:";
 
 /// The proposal a bare `/skill si` or `/skill no` means: the newest one not
 /// yet saved or dropped.
@@ -129,5 +209,65 @@ mod tests {
             listing.contains("P1") && listing.contains("P2"),
             "{listing}"
         );
+    }
+
+    #[test]
+    fn a_proposal_message_loses_its_buttons_once_answered() {
+        let state = tempfile::TempDir::new().unwrap();
+        let library = tempfile::TempDir::new().unwrap();
+        let store = SkillProposals::in_state_dir(state.path());
+        store
+            .add("deploy-server", "ops", "Push.", "## Steps\n1. push")
+            .unwrap();
+        let lang: LanguageIdentifier = "es".parse().unwrap();
+        let mut app = App::default();
+        app.offer_skill_proposal("P1", "propuesta".into());
+        app.offer_skill_proposal("P1", "propuesta".into());
+        let kinds = |app: &App| -> Vec<Option<String>> {
+            app.active_session()
+                .unwrap()
+                .messages
+                .iter()
+                .map(|m| m.kind.clone())
+                .collect()
+        };
+        assert_eq!(
+            kinds(&app),
+            vec![Some("skill-proposal:P1".to_string())],
+            "offered once"
+        );
+
+        // Still open: nothing changes.
+        app.settle_skill_proposal_messages(&store);
+        assert_eq!(kinds(&app), vec![Some("skill-proposal:P1".to_string())]);
+
+        // What the «guardar» click runs is `skill_command_on(["si", id])`.
+        skill_command_on(&lang, &store, library.path(), &["si", "P1"]);
+        app.settle_skill_proposal_messages(&store);
+        assert_eq!(kinds(&app), vec![None]);
+        assert!(app.active_session().unwrap().messages[0]
+            .content
+            .contains("ya respondida"));
+    }
+
+    #[test]
+    fn reopening_a_session_offers_its_unanswered_proposal_again() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        SkillProposals::in_state_dir(&blazer_core::session_state_dir(sessions.path(), "s1"))
+            .add("deploy-server", "ops", "Push.", "## Steps\n1. push")
+            .unwrap();
+        let mut app = App::default();
+        app.reoffer_skill_proposal(sessions.path(), "s1");
+        let session = app.active_session().unwrap();
+        assert_eq!(session.messages.len(), 1);
+        assert!(session.messages[0].content.contains("deploy-server"));
+        assert_eq!(
+            session.messages[0].kind.as_deref(),
+            Some("skill-proposal:P1")
+        );
+
+        let mut quiet = App::default();
+        quiet.reoffer_skill_proposal(sessions.path(), "other");
+        assert!(quiet.active_session().unwrap().messages.is_empty());
     }
 }
