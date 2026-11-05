@@ -1101,6 +1101,37 @@ async fn main() -> Result<()> {
         let _ = blazer_common::models_dev::refresh_cache_if_stale().await;
     });
 
+    // Prices and model data go stale (MiMo-V2.6-Pro went from $0.43 to $3.50
+    // while the book kept the old one): re-read each provider's own table now
+    // and then. Off the startup path, with a random head start.
+    {
+        use blazer_common::price_book as pb;
+        let hours = config
+            .backend
+            .price_refresh_hours
+            .unwrap_or(pb::DEFAULT_REFRESH_HOURS);
+        if hours > 0 {
+            if let Some(book_path) = pb::default_path() {
+                let backend = Arc::clone(&backend);
+                tokio::spawn(async move {
+                    let every = hours * 3600;
+                    tokio::time::sleep(std::time::Duration::from_secs(pb::jitter_secs(300))).await;
+                    loop {
+                        // Moved prices are logged where they are found.
+                        let _ = backend.refresh_published_data(&book_path, every).await;
+                        // Look again at most every half hour or a quarter of the
+                        // interval; `due` decides whether anything is asked.
+                        let tick = (every / 4).clamp(60, 1800);
+                        tokio::time::sleep(std::time::Duration::from_secs(
+                            tick + pb::jitter_secs(tick / 5),
+                        ))
+                        .await;
+                    }
+                });
+            }
+        }
+    }
+
     // Deep Research live settings: server.toml defaults overlaid with the
     // writable store (~/.blazer/research-settings.json) — the same
     // backend-config update path every other setting uses. Built before the

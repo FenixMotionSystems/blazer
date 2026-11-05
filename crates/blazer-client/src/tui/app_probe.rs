@@ -414,6 +414,75 @@ impl App {
         });
     }
 
+    /// Direct mode only (a server refreshes its own): every so often, ask each
+    /// configured provider that has a key for its own price table, once, off
+    /// the UI thread. Which provider is actually due, and not insisting after a
+    /// failure, is decided by the read-time file beside the price book. Cheap
+    /// to call every frame: it looks at a clock first. Interval in hours from
+    /// `BLAZER_PRICE_REFRESH_HOURS` (default 6, 0 turns it off). A price that
+    /// moved is announced once in the active chat. Returns whether the screen
+    /// changed.
+    pub(super) fn tick_price_refresh(&mut self) -> bool {
+        let now = std::time::Instant::now();
+        match self.price_refresh_next {
+            None => {
+                // A random head start, so the first read never sits in the
+                // startup path and a fleet of terminals does not arrive together.
+                let wait = price_book::jitter_secs(120) + 10;
+                self.price_refresh_next = Some(now + std::time::Duration::from_secs(wait));
+            }
+            Some(at) if now >= at => {
+                let hours = std::env::var("BLAZER_PRICE_REFRESH_HOURS")
+                    .ok()
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .unwrap_or(price_book::DEFAULT_REFRESH_HOURS);
+                let tick = if hours == 0 { 3600 } else { 1800 };
+                self.price_refresh_next = Some(now + std::time::Duration::from_secs(tick));
+                if hours > 0
+                    && Self::resolved_connection_mode_for(&self.connection_snapshot) != "server"
+                {
+                    if let Some(book_path) = price_book::default_path() {
+                        let providers = self.direct_provider_catalog_snapshot();
+                        let inbox = self.price_notice_inbox.clone();
+                        tokio::spawn(async move {
+                            for (id, config) in providers {
+                                let Some(key) = config.api_key.filter(|k| !k.trim().is_empty())
+                                else {
+                                    continue;
+                                };
+                                let outcome = price_book::refresh_provider_prices(
+                                    &book_path,
+                                    &id,
+                                    &config.base_url,
+                                    &key,
+                                    hours * 3600,
+                                    price_book::unix_now(),
+                                )
+                                .await;
+                                if let price_book::PriceRefresh::Read { changes, .. } = outcome {
+                                    ledger::forget_prices();
+                                    if let Ok(mut queue) = inbox.lock() {
+                                        queue.extend(changes.iter().map(|c| c.describe()));
+                                    }
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+            Some(_) => {}
+        }
+        let moved = match self.price_notice_inbox.lock() {
+            Ok(mut queue) if !queue.is_empty() => std::mem::take(&mut *queue),
+            _ => return false,
+        };
+        for what in moved {
+            let message = i18n::t(&self.lang, "price-changed", &[("what", &what)]);
+            self.push_system_message(message.into_owned());
+        }
+        true
+    }
+
     /// Drains finished probes into the chat. Returns whether anything changed.
     pub(super) fn poll_probe_inbox(&mut self) -> bool {
         let finished = match self.probe_inbox.lock() {

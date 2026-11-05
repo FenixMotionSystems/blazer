@@ -1323,6 +1323,49 @@ impl BackendManager {
         self.snapshot().await
     }
 
+    /// The periodic read: each provider that has a key is asked once for its own
+    /// table (if due: see `price_book::refresh_provider_prices`), prices go to
+    /// the book and windows/flags over what a catalogue guessed. Returns the
+    /// prices that moved. Never blocks a turn: it holds no lock across a request.
+    pub async fn refresh_published_data(
+        &self,
+        book_path: &std::path::Path,
+        every_secs: u64,
+    ) -> Vec<blazer_common::price_book::PriceChange> {
+        use blazer_common::price_book::{refresh_provider_prices, unix_now, PriceRefresh};
+        let targets: Vec<(String, String, String)> = {
+            let providers = self.providers.read().await;
+            providers
+                .iter()
+                .filter_map(|(id, runtime)| {
+                    let handle = runtime.config.to_provider_config_for(id);
+                    let key = handle.api_key.filter(|k| !k.trim().is_empty())?;
+                    Some((id.clone(), handle.base_url, key))
+                })
+                .collect()
+        };
+        let mut all = Vec::new();
+        for (id, base_url, key) in targets {
+            let outcome =
+                refresh_provider_prices(book_path, &id, &base_url, &key, every_secs, unix_now())
+                    .await;
+            match outcome {
+                PriceRefresh::NotDue => {}
+                PriceRefresh::Failed(why) => {
+                    tracing::debug!("{id} publishes no model table, not asking for a day: {why}");
+                }
+                PriceRefresh::Read { published, changes } => {
+                    blazer_common::ledger::forget_prices();
+                    if let Some(runtime) = self.providers.write().await.get_mut(&id) {
+                        apply_published_metadata(&mut runtime.config, &published);
+                    }
+                    all.extend(changes);
+                }
+            }
+        }
+        all
+    }
+
     pub async fn refresh_models(&self, request: RefreshModelsRequest) -> Result<BackendStateView> {
         let provider_id = request.provider_id.trim().to_string();
         if provider_id.is_empty() {

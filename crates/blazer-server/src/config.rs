@@ -1203,6 +1203,11 @@ pub struct BackendConfig {
     /// Enables cloud-only tools such as web/oracle escalation.
     #[serde(default)]
     pub allow_outbound_api: bool,
+    /// Hours between re-reads of each provider's own price and model table
+    /// (`/v1/model/info`, one GET per provider that has a key). Unset means 6;
+    /// 0 turns the re-reading off.
+    #[serde(default)]
+    pub price_refresh_hours: Option<u64>,
 }
 
 impl Default for BackendConfig {
@@ -1223,6 +1228,7 @@ impl Default for BackendConfig {
             web_filter_model: None,
             auth_namespace: Some("server".into()),
             allow_outbound_api: false,
+            price_refresh_hours: None,
         }
     }
 }
