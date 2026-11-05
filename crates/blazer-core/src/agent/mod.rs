@@ -1010,6 +1010,21 @@ fn spawn_member_monitor(
                         },
                     ));
                 }
+                // The result goes out BEFORE the member stops counting as
+                // running. A parent that waits "while a child is running" must
+                // never see the child finished and the result still missing:
+                // that gap is a wake that never comes.
+                if !is_swarm || !has_typed_terminal {
+                    notify_subagent_completion(
+                        &sid,
+                        &parent_sid,
+                        &bridge_tx,
+                        &parent_background_tx,
+                        parent_mailbox.as_ref(),
+                        result,
+                        outcome,
+                    );
+                }
                 if outcome.is_failure() {
                     // `Failed` is terminal for this live generation. Keep the
                     // durable record resumable, but do not leave an in-memory
@@ -1022,17 +1037,6 @@ fn spawn_member_monitor(
                     // asked for, and closing its handle here is what used to
                     // make that message impossible to deliver.
                     registry.mark_idle(&sid);
-                }
-                if !is_swarm || !has_typed_terminal {
-                    notify_subagent_completion(
-                        &sid,
-                        &parent_sid,
-                        &bridge_tx,
-                        &parent_background_tx,
-                        parent_mailbox.as_ref(),
-                        result,
-                        outcome,
-                    );
                 }
             }
         }
@@ -1182,6 +1186,9 @@ fn notify_subagent_completion(
         tokio::spawn(deliver_once_durable(hub, event));
     }
 }
+
+/// The longest a parked parent waits for any sign of its children.
+const IDLE_WAKE_CAP: std::time::Duration = std::time::Duration::from_secs(30 * 60);
 
 /// How long the first retry waits, and the most any later one does.
 const MAILBOX_RETRY_MIN: std::time::Duration = std::time::Duration::from_secs(2);
@@ -2373,6 +2380,97 @@ impl Agent {
     pub async fn run_internal_mailbox_turn(&mut self) -> anyhow::Result<()> {
         self.mark_durable_member_running();
         self.run_loop_from_history("").await
+    }
+
+    /// Keep a host-driven parent reachable after its turn has closed.
+    ///
+    /// A server hosts one `Agent` per job and has no UI loop to hear a child
+    /// finish: the TUI schedules the parent's next turn itself, the server did
+    /// not, so a child's result sat unread (in the in-process channel, or in the
+    /// durable mailbox) until the user typed. This is that missing loop, using
+    /// the same pieces the TUI uses: the mailbox hint stream and
+    /// [`Agent::run_internal_mailbox_turn`].
+    ///
+    /// It runs a turn when something wakeable is waiting (a durable event — also
+    /// one left on disk by an earlier process — or an in-process completion) and
+    /// otherwise parks, but ONLY while a child is still working. When nothing is
+    /// running and nothing is pending it returns, so a parent whose children are
+    /// all gone never lingers. Bounded three ways: cancel, a 30 minute silence,
+    /// and a turn that leaves a wakeable event behind (a refusing sink) ends the
+    /// wait instead of re-running forever.
+    pub async fn serve_wakes_until_settled(&mut self) -> anyhow::Result<()> {
+        let Some((hub, session_id)) = self.durable_events.clone() else {
+            // Without a mailbox the only wake path is the in-process channel,
+            // which the loop below still serves.
+            return self.serve_in_process_wakes().await;
+        };
+        // Subscribe BEFORE looking: a hint raised between the look and the
+        // subscription would otherwise be lost for good.
+        let mut hints = hub.subscribe();
+        let _ = hub.recover_pending(&session_id);
+        let cancel = self.cancel.clone();
+        loop {
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+            let had_background = self.drain_background_events();
+            if had_background || hub.has_wakeable_pending(&session_id).unwrap_or(false) {
+                self.run_internal_mailbox_turn().await?;
+                if hub.has_wakeable_pending(&session_id).unwrap_or(false) {
+                    tracing::warn!(
+                        target: "blazer::swarm",
+                        session = %session_id,
+                        "a mailbox event stayed pending after its turn; not re-running"
+                    );
+                    return Ok(());
+                }
+                continue;
+            }
+            if !self.has_running_subagents() {
+                return Ok(());
+            }
+            let event = tokio::select! {
+                _ = cancel.cancelled() => return Ok(()),
+                signal = hints.next() => {
+                    if matches!(signal, crate::swarm_runtime::WakeSignal::Closed) {
+                        return Ok(());
+                    }
+                    None
+                }
+                event = self.background_event_rx.recv() => event,
+                _ = tokio::time::sleep(IDLE_WAKE_CAP) => return Ok(()),
+            };
+            if let Some(event) = event {
+                self.append_background_event(event);
+                self.run_internal_mailbox_turn().await?;
+            }
+        }
+    }
+
+    async fn serve_in_process_wakes(&mut self) -> anyhow::Result<()> {
+        let cancel = self.cancel.clone();
+        loop {
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+            if self.drain_background_events() {
+                self.run_internal_mailbox_turn().await?;
+                continue;
+            }
+            if !self.has_running_subagents() {
+                return Ok(());
+            }
+            tokio::select! {
+                _ = cancel.cancelled() => return Ok(()),
+                event = self.background_event_rx.recv() => {
+                    if let Some(event) = event {
+                        self.append_background_event(event);
+                        self.run_internal_mailbox_turn().await?;
+                    }
+                }
+                _ = tokio::time::sleep(IDLE_WAKE_CAP) => return Ok(()),
+            }
+        }
     }
 
     /// A reusable member owns its persisted transition back to `Running` when
@@ -10237,6 +10335,140 @@ mod durable_event_delivery_tests {
                 .any(|entry| matches!(entry, SessionEntry::User { .. })),
             "a mailbox wake must never masquerade as user-authored input"
         );
+    }
+
+    fn running_child(harness: &Harness, id: &str) {
+        let (inject_tx, _inject_rx) = mpsc::unbounded_channel();
+        harness
+            .agent
+            .running_subagents
+            .insert(crate::swarm_registry::MemberHandle::new_subagent(
+                id,
+                "execute",
+                "work",
+                inject_tx,
+                CancellationToken::new(),
+                None,
+            ));
+    }
+
+    fn times_in_history(agent: &Agent, needle: &str) -> usize {
+        agent
+            .history
+            .iter()
+            .filter(|message| message.content.contains(needle))
+            .count()
+    }
+
+    /// The coder bug: the parent's turn is over, a child is still working, and
+    /// its result lands in the parent's mailbox. Nothing woke the parent, so
+    /// the result sat on disk until the user happened to type.
+    #[tokio::test]
+    async fn an_idle_parent_wakes_by_itself_for_a_durable_result() {
+        let mut harness = harness();
+        running_child(&harness, "child-1");
+        let hub = harness.hub.clone();
+        let registry = std::sync::Arc::clone(&harness.agent.running_subagents);
+        let event = message_for(&harness.session_id, "child says: parser done");
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            hub.send_event(&event).unwrap();
+            registry.mark_idle("child-1");
+        });
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            harness.agent.serve_wakes_until_settled(),
+        )
+        .await
+        .expect("the wait must end once the child is done")
+        .unwrap();
+
+        assert_eq!(
+            times_in_history(&harness.agent, "child says: parser done"),
+            1
+        );
+        assert!(
+            harness
+                .agent
+                .history
+                .last()
+                .is_some_and(|m| m.role == "assistant"),
+            "the model must have been given a turn to act on the result"
+        );
+        assert_eq!(
+            harness
+                .hub
+                .pending_for_session(&harness.session_id)
+                .unwrap(),
+            0
+        );
+    }
+
+    /// Same, for a result that travels in-process (the parent object is still
+    /// alive, so the monitor uses the background channel, not the mailbox).
+    #[tokio::test]
+    async fn an_idle_parent_wakes_by_itself_for_an_in_process_result() {
+        let mut harness = harness();
+        running_child(&harness, "child-2");
+        let tx = harness.agent.background_event_tx.clone();
+        let registry = std::sync::Arc::clone(&harness.agent.running_subagents);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            tx.send(BackgroundAgentEvent::SubagentCompletion {
+                session_id: "child-2".into(),
+                output: "in-process report".into(),
+                is_error: false,
+            })
+            .unwrap();
+            registry.mark_idle("child-2");
+        });
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            harness.agent.serve_wakes_until_settled(),
+        )
+        .await
+        .expect("the wait must end once the child is done")
+        .unwrap();
+
+        assert_eq!(times_in_history(&harness.agent, "in-process report"), 1);
+        assert!(harness
+            .agent
+            .history
+            .last()
+            .is_some_and(|m| m.role == "assistant"));
+    }
+
+    /// After a restart the result is already on disk and nobody is running: it
+    /// is delivered once, then the call returns. No children and nothing
+    /// pending must return at once rather than parking forever.
+    #[tokio::test]
+    async fn a_result_already_on_disk_is_delivered_once_and_an_empty_wait_ends() {
+        let mut harness = harness();
+        harness
+            .hub
+            .send_event(&message_for(&harness.session_id, "survived the restart"))
+            .unwrap();
+
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            harness.agent.serve_wakes_until_settled(),
+        )
+        .await
+        .expect("must not park")
+        .unwrap();
+        assert_eq!(times_in_history(&harness.agent, "survived the restart"), 1);
+
+        let before = harness.agent.history.len();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            harness.agent.serve_wakes_until_settled(),
+        )
+        .await
+        .expect("an idle parent with no children must return, not park")
+        .unwrap();
+        assert_eq!(harness.agent.history.len(), before, "no second turn");
     }
 
     /// Every boundary of every turn drains. An event must survive that without
