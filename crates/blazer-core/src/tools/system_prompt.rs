@@ -13,6 +13,7 @@ fn is_computer_use_tool(tool: &ToolType) -> bool {
             | ToolType::MouseClick
             | ToolType::KeyPress
             | ToolType::TypeText
+            | ToolType::DesktopUi
     )
 }
 

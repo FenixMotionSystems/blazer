@@ -365,6 +365,10 @@ pub enum ToolType {
     /// Requires `computer-use` feature.
     TypeText,
 
+    /// Read and operate the desktop's accessibility tree by control name.
+    /// Requires `computer-use` feature.
+    DesktopUi,
+
     // --- Browser (headed Chromium control) ---
     /// Open a headed Chromium browser, optionally navigating to an initial URL.
     /// Requires `browser` feature. Session persists across calls.
@@ -553,6 +557,7 @@ impl ToolType {
             Self::MouseClick => "mouse_click",
             Self::KeyPress => "key_press",
             Self::TypeText => "type_text",
+            Self::DesktopUi => "desktop_ui",
             Self::BrowserOpen => "browser_open",
             Self::BrowserNavigate => "browser_navigate",
             Self::BrowserScreenshot => "browser_screenshot",
@@ -699,6 +704,7 @@ impl ToolType {
             "mouse_click" | "MouseClick" => Some(Self::MouseClick),
             "key_press" | "KeyPress" => Some(Self::KeyPress),
             "type_text" | "TypeText" => Some(Self::TypeText),
+            "desktop_ui" | "DesktopUi" => Some(Self::DesktopUi),
             "browser_open" | "BrowserOpen" => Some(Self::BrowserOpen),
             "browser_navigate" | "BrowserNavigate" => Some(Self::BrowserNavigate),
             "browser_screenshot" | "BrowserScreenshot" => Some(Self::BrowserScreenshot),
@@ -869,6 +875,7 @@ impl ToolType {
             Self::MouseClick => "Click the mouse at absolute screen coordinates via the mk backend",
             Self::KeyPress => "Press a keyboard key or combination via the mk backend (e.g. 'ctrl+c', 'Return', 'Escape')",
             Self::TypeText => "Type a string of text as keyboard input via the mk backend",
+            Self::DesktopUi => "Read and operate desktop apps by control name through the accessibility tree, without coordinates",
             Self::BrowserOpen => "Open a headed Chromium browser, optionally loading an initial URL",
             Self::BrowserNavigate => "Navigate the open browser to a URL and return the page title",
             Self::BrowserScreenshot => "Capture a compact browser screenshot file path for a page or specific element",
@@ -989,6 +996,7 @@ impl ToolType {
             Self::MouseClick => "👆",
             Self::KeyPress => "🔡",
             Self::TypeText => "🔡",
+            Self::DesktopUi => "🪟",
             Self::BrowserOpen => "🌐",
             Self::BrowserNavigate => "🌐",
             Self::BrowserScreenshot => "📸",
@@ -1105,6 +1113,7 @@ impl ToolType {
                 | Self::MouseClick   // clicks arbitrary UI elements
                 | Self::KeyPress     // sends arbitrary keyboard input
                 | Self::TypeText // types arbitrary text
+                | Self::DesktopUi // reads screen content, presses controls, types text
                 | Self::BrowserOpen   // launches a browser process
                 | Self::BrowserNavigate // navigates to arbitrary URLs
                 | Self::BrowserClick  // clicks arbitrary page elements
@@ -1291,6 +1300,7 @@ impl ToolType {
             Self::MouseClick,
             Self::KeyPress,
             Self::TypeText,
+            Self::DesktopUi,
             Self::BrowserOpen,
             Self::BrowserNavigate,
             Self::BrowserScreenshot,
@@ -3262,6 +3272,29 @@ impl ToolType {
                 },
                 "required": ["text"]
             }),
+            Self::DesktopUi => serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["windows", "tree", "find", "value", "wait", "check", "click", "focus", "type"],
+                        "description": "windows: list windows. tree: list a window's controls. find: search every window. value: read a control's state. wait: wait for a control. check: test if acting is safe. click: press a control. focus: focus a control. type: enter text in a control, only if its window is active."
+                    },
+                    "window": { "type": "string", "description": "Window id from the windows action. Default: the active window" },
+                    "name": { "type": "string", "description": "Control name, exact and case-insensitive. Required by find, value, wait, click, focus and type unless id is set" },
+                    "id": { "type": "string", "description": "Control automation id, used instead of name" },
+                    "contains": { "type": "boolean", "description": "Treat name as a substring. For tree, filters by it" },
+                    "regex": { "type": "boolean", "description": "Treat name as a regular expression" },
+                    "role": { "type": "string", "description": "tree only: keep this role, such as button or edit" },
+                    "text": { "type": "string", "description": "type only: text to enter" },
+                    "clipboard": { "type": "boolean", "description": "type only: paste instead of typing. Replaces the clipboard, and handles accents and long text" },
+                    "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 60, "description": "wait only: seconds to wait, default 10" },
+                    "min_idle_secs": { "type": "integer", "minimum": 0, "description": "check only: seconds without user input" },
+                    "active_window": { "type": "string", "description": "check only: the active window's title must contain this" },
+                    "focused": { "type": "string", "description": "check only: the focused control's name must contain this" }
+                },
+                "required": ["action"]
+            }),
             Self::BrowserOpen => serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -3943,6 +3976,23 @@ impl ToolType {
                     { "text": "hello world" }
                 ]
             }),
+            Self::DesktopUi => serde_json::json!({
+                "summary": "Find, read and operate desktop controls by name, without coordinates.",
+                "whenToUse": [
+                    "Press a button or fill a field in a desktop app.",
+                    "Confirm what a window shows without taking a screenshot.",
+                    "Check nobody is using the computer before acting unattended."
+                ],
+                "avoidWhen": [
+                    "The windows action does not list the app: use screenshot and coordinates."
+                ],
+                "examples": [
+                    { "action": "tree", "role": "button" },
+                    { "action": "click", "name": "Send message" },
+                    { "action": "type", "name": "Message input", "text": "hello", "clipboard": true },
+                    { "action": "check", "min_idle_secs": 1800, "active_window": "Code" }
+                ]
+            }),
             Self::BrowserOpen => serde_json::json!({
                 "summary": "Launch a headed Chromium browser, or connect to an existing Chrome instance via remote debugging URL. Session persists across all browser_* calls until browser_close.",
                 "whenToUse": ["Starting browser automation, web debugging, or visual inspection of a website.", "Connecting to a user's running Chrome (use connect_url)."],
@@ -4124,6 +4174,7 @@ impl ToolType {
             Self::MouseClick => "x: int, y: int, button?: str",
             Self::KeyPress => "key: str",
             Self::TypeText => "text: str",
+            Self::DesktopUi => "action: str, window?: str, name?: str, id?: str, contains?: bool, regex?: bool, role?: str, text?: str, clipboard?: bool, timeout_secs?: int, min_idle_secs?: int, active_window?: str, focused?: str",
             Self::BrowserOpen => "url?: str, headless?: bool, connect_url?: str",
             Self::BrowserNavigate => "url: str",
             Self::BrowserScreenshot => "full_page?: bool, selector?: str",
@@ -4254,6 +4305,7 @@ impl ToolType {
             Self::MouseClick => "x: int, y: int, button?: str",
             Self::KeyPress => "key: str",
             Self::TypeText => "text: str",
+            Self::DesktopUi => "action: str, window?: str, name?: str, id?: str, contains?: bool, regex?: bool, role?: str, text?: str, clipboard?: bool, timeout_secs?: int, min_idle_secs?: int, active_window?: str, focused?: str",
             Self::BrowserOpen => "url?: str, headless?: bool, connect_url?: str",
             Self::BrowserNavigate => "url: str",
             Self::BrowserScreenshot => "full_page?: bool, selector?: str",
@@ -4583,6 +4635,15 @@ mod tests {
         assert_eq!(ToolType::MouseClick.name(), "mouse_click");
         assert_eq!(ToolType::KeyPress.name(), "key_press");
         assert_eq!(ToolType::TypeText.name(), "type_text");
+        assert_eq!(ToolType::DesktopUi.name(), "desktop_ui");
+    }
+
+    #[test]
+    fn desktop_ui_is_not_read_only() {
+        // It exposes screen content and presses real controls, like screenshot
+        // and mouse_click.
+        assert!(!ToolType::DesktopUi.is_read_only());
+        assert!(ToolType::all().contains(&ToolType::DesktopUi));
     }
 
     #[test]

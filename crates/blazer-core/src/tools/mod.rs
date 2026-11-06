@@ -1852,7 +1852,8 @@ impl ToolExecutor {
             | ToolType::MouseMove
             | ToolType::MouseClick
             | ToolType::KeyPress
-            | ToolType::TypeText => {
+            | ToolType::TypeText
+            | ToolType::DesktopUi => {
                 if !computer_use::is_computer_use_enabled() {
                     return Ok(ToolExecutionResult {
                         success: false,
@@ -1867,6 +1868,7 @@ impl ToolExecutor {
                     ToolType::MouseClick => computer_use::mouse_click(args).await,
                     ToolType::KeyPress => computer_use::key_press(args).await,
                     ToolType::TypeText => computer_use::type_text(args).await,
+                    ToolType::DesktopUi => computer_use::desktop_ui(args).await,
                     _ => unreachable!(),
                 }
             }

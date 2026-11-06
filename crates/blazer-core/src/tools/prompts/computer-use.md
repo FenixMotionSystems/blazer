@@ -1,8 +1,20 @@
 # Computer Use Skill
 
-Use this guide before any `screenshot`, `mouse_move`, `mouse_click`, `key_press`, or `type_text` call.
+Use this guide before any `desktop_ui`, `screenshot`, `mouse_move`, `mouse_click`, `key_press`, or `type_text` call.
 
-## Operating Loop
+## Name First
+
+Prefer `desktop_ui`: it is exact and costs far less than reading images.
+
+1. `windows` lists what the system exposes. Then `tree` with a `role`, or `find`, locates a control.
+2. `click`, `focus` and `type` act by name. `click` works even if the window is not active.
+3. Confirm with `value` or `tree`, not with a screenshot.
+4. `type` refuses when the control's window is not active, because keys would land elsewhere. Report that instead of working around it.
+5. Before acting unattended, use `check`. If it fails, do not act.
+
+Use screenshots and coordinates when the app is not listed or draws its own interface, or to check how something looks. On Linux, an Electron or Chromium app is only listed if it was started with `ACCESSIBILITY_ENABLED=1 <app> --force-renderer-accessibility`; tell the person when that is what is missing. On Wayland, element positions are relative to the window, so never turn them into `mouse_click` coordinates.
+
+## Operating Loop for Coordinates
 
 1. Observe first with `screenshot` unless the user has just given exact, current screen coordinates.
 2. Act once with the narrowest input tool.

@@ -121,6 +121,31 @@ pub struct TypeTextArgs {
     pub text: String,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct DesktopUiArgs {
+    pub action: String,
+    pub window: Option<String>,
+    pub name: Option<String>,
+    pub id: Option<String>,
+    pub contains: bool,
+    pub regex: bool,
+    pub role: Option<String>,
+    pub text: Option<String>,
+    pub clipboard: bool,
+    pub timeout_secs: Option<u64>,
+    pub min_idle_secs: Option<u64>,
+    pub active_window: Option<String>,
+    pub focused: Option<String>,
+}
+
+/// A whole Electron window runs to thousands of nodes, most of them unnamed
+/// layout. This keeps one tree call from eating the model's context.
+const DESKTOP_TREE_LINES: usize = 300;
+const DESKTOP_WAIT_DEFAULT_SECS: u64 = 10;
+const DESKTOP_WAIT_MAX_SECS: u64 = 60;
+const DESKTOP_WAIT_INTERVAL_MS: u64 = 250;
+
 fn default_button() -> String {
     "left".to_string()
 }
@@ -226,6 +251,118 @@ mod crosshair_tests {
         // Drawing at the very edges must clip, not panic.
         draw_crosshair(&mut img, 0, 0);
         draw_crosshair(&mut img, 199, 199);
+    }
+
+    fn element(role: &str, name: &str) -> mk::accessibility::UiElement {
+        mk::accessibility::UiElement {
+            role: role.into(),
+            name: name.into(),
+            x: 7,
+            y: 7,
+            width: 1,
+            height: 1,
+            is_enabled: true,
+            is_offscreen: false,
+            automation_id: String::new(),
+        }
+    }
+
+    #[test]
+    fn compact_tree_drops_layout_noise_and_applies_filters() {
+        let elements = [
+            element("section", ""),
+            element("button", "Send message"),
+            element("edit", "Message input"),
+        ];
+        let all = compact_tree(&elements, &DesktopUiArgs::default());
+        assert_eq!(all.lines().count(), 2, "unnamed nodes are left out: {all}");
+        assert!(
+            !all.contains("\"x\""),
+            "coordinates mislead on Wayland: {all}"
+        );
+
+        let buttons = DesktopUiArgs {
+            role: Some("BUTTON".into()),
+            ..Default::default()
+        };
+        assert!(compact_tree(&elements, &buttons).contains("Send message"));
+        assert!(!compact_tree(&elements, &buttons).contains("Message input"));
+
+        let named = DesktopUiArgs {
+            name: Some("message in".into()),
+            ..Default::default()
+        };
+        assert!(compact_tree(&elements, &named).contains("Message input"));
+
+        let none = DesktopUiArgs {
+            role: Some("slider".into()),
+            ..Default::default()
+        };
+        assert!(compact_tree(&elements, &none).starts_with("No named controls"));
+    }
+
+    #[test]
+    fn compact_tree_caps_its_output_and_says_so() {
+        let elements: Vec<_> = (0..DESKTOP_TREE_LINES + 5)
+            .map(|i| element("button", &format!("b{i}")))
+            .collect();
+        let out = compact_tree(&elements, &DesktopUiArgs::default());
+        assert_eq!(out.lines().count(), DESKTOP_TREE_LINES + 1);
+        assert!(out.ends_with("Narrow with role or name.]"), "{out}");
+    }
+
+    #[test]
+    fn desktop_target_prefers_id_and_honours_match_flags() {
+        use mk::accessibility::MatchMode;
+        let by_id = DesktopUiArgs {
+            action: "click".into(),
+            id: Some("btn".into()),
+            name: Some("ignored".into()),
+            ..Default::default()
+        };
+        let (query, mode) = desktop_target(&by_id).unwrap();
+        assert_eq!(query, "btn");
+        assert_eq!(mode, MatchMode::AutomationId);
+
+        let contains = DesktopUiArgs {
+            name: Some("send".into()),
+            contains: true,
+            ..Default::default()
+        };
+        assert_eq!(desktop_target(&contains).unwrap().1, MatchMode::Contains);
+
+        let empty = DesktopUiArgs {
+            action: "click".into(),
+            ..Default::default()
+        };
+        assert!(desktop_target(&empty)
+            .unwrap_err()
+            .to_string()
+            .contains("needs name or id"));
+    }
+
+    /// Needs a real desktop. Blocking D-Bus calls must survive inside the app's
+    /// tokio runtime, which no unit test can show.
+    #[tokio::test]
+    #[ignore = "needs a real desktop session"]
+    async fn windows_action_works_inside_the_runtime() {
+        let out = desktop_ui(serde_json::json!({ "action": "windows" }))
+            .await
+            .unwrap();
+        let windows: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert!(windows.is_array(), "{out}");
+    }
+
+    #[test]
+    fn unknown_action_lists_the_valid_ones() {
+        let args = DesktopUiArgs {
+            action: "explode".into(),
+            ..Default::default()
+        };
+        assert!(run_desktop_ui(&args)
+            .unwrap_err()
+            .to_string()
+            .contains("Expected windows"));
     }
 
     #[test]
@@ -391,7 +528,180 @@ pub async fn type_text(args: serde_json::Value) -> anyhow::Result<String> {
     ))
 }
 
+/// One compact JSON line per control, leaving out unnamed layout nodes.
+#[cfg(feature = "computer-use")]
+fn compact_tree(elements: &[mk::accessibility::UiElement], args: &DesktopUiArgs) -> String {
+    use mk::accessibility::{match_name, MatchMode};
+
+    let mode = if args.regex {
+        MatchMode::Regex
+    } else {
+        MatchMode::Contains
+    };
+    let rows: Vec<String> = elements
+        .iter()
+        .filter(|el| !el.name.trim().is_empty() || !el.automation_id.is_empty())
+        .filter(|el| {
+            args.role
+                .as_ref()
+                .is_none_or(|role| el.role.eq_ignore_ascii_case(role))
+        })
+        .filter(|el| {
+            args.name
+                .as_ref()
+                .is_none_or(|name| match_name(&el.name, name, &mode))
+        })
+        .map(|el| {
+            let mut row = serde_json::json!({
+                "role": el.role,
+                "name": el.name,
+                "enabled": el.is_enabled,
+                "visible": !el.is_offscreen,
+            });
+            if !el.automation_id.is_empty() {
+                row["id"] = serde_json::json!(el.automation_id);
+            }
+            row.to_string()
+        })
+        .collect();
+    if rows.is_empty() {
+        return "No named controls match. Check the filters or use screenshot.".to_string();
+    }
+    let total = rows.len();
+    let mut out = rows
+        .into_iter()
+        .take(DESKTOP_TREE_LINES)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if total > DESKTOP_TREE_LINES {
+        out.push_str(&format!(
+            "\n[{DESKTOP_TREE_LINES} of {total} controls shown. Narrow with role or name.]"
+        ));
+    }
+    out
+}
+
+#[cfg(feature = "computer-use")]
+fn desktop_target(args: &DesktopUiArgs) -> anyhow::Result<(String, mk::accessibility::MatchMode)> {
+    use mk::accessibility::MatchMode;
+
+    if let Some(id) = &args.id {
+        return Ok((id.clone(), MatchMode::AutomationId));
+    }
+    let name = args
+        .name
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("desktop_ui {} needs name or id", args.action))?;
+    let mode = if args.regex {
+        MatchMode::Regex
+    } else if args.contains {
+        MatchMode::Contains
+    } else {
+        MatchMode::Exact
+    };
+    Ok((name, mode))
+}
+
+#[cfg(feature = "computer-use")]
+fn desktop_window(args: &DesktopUiArgs) -> anyhow::Result<String> {
+    if let Some(window) = &args.window {
+        return Ok(window.clone());
+    }
+    mk::windows::active_window()
+        .map(|window| window.id)
+        .map_err(|e| anyhow::anyhow!("No window given and no active window is known: {e}"))
+}
+
+#[cfg(feature = "computer-use")]
+fn run_desktop_ui(args: &DesktopUiArgs) -> anyhow::Result<String> {
+    use mk::accessibility as ui;
+    use std::time::Duration;
+
+    fn json<T: serde::Serialize>(value: &T) -> anyhow::Result<String> {
+        Ok(serde_json::to_string(value)?)
+    }
+
+    match args.action.as_str() {
+        "windows" => json(&mk::windows::list_windows()?),
+        "tree" => Ok(compact_tree(
+            &ui::ui_tree_for_window(&desktop_window(args)?)?,
+            args,
+        )),
+        "find" => {
+            let (query, mode) = desktop_target(args)?;
+            json(&ui::ui_find(&query, &mode)?)
+        }
+        "value" => {
+            let (query, mode) = desktop_target(args)?;
+            json(&ui::ui_get_value(&desktop_window(args)?, &query, &mode)?)
+        }
+        "wait" => {
+            let (query, mode) = desktop_target(args)?;
+            let secs = args
+                .timeout_secs
+                .unwrap_or(DESKTOP_WAIT_DEFAULT_SECS)
+                .min(DESKTOP_WAIT_MAX_SECS);
+            json(&ui::ui_wait(
+                &desktop_window(args)?,
+                &query,
+                &mode,
+                Duration::from_secs(secs),
+                Duration::from_millis(DESKTOP_WAIT_INTERVAL_MS),
+                true,
+            )?)
+        }
+        "check" => json(&mk::check::run(&mk::check::CheckRequest {
+            min_idle: args.min_idle_secs.map(Duration::from_secs),
+            active_window: args.active_window.clone(),
+            focused: args.focused.clone(),
+        })),
+        "click" => {
+            let (query, mode) = desktop_target(args)?;
+            json(&ui::ui_click(&desktop_window(args)?, &query, &mode)?)
+        }
+        "focus" => {
+            let (query, mode) = desktop_target(args)?;
+            json(&ui::ui_focus(&desktop_window(args)?, &query, &mode)?)
+        }
+        "type" => {
+            let (query, mode) = desktop_target(args)?;
+            let text = args
+                .text
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("desktop_ui type needs text"))?;
+            json(&ui::ui_type(
+                &desktop_window(args)?,
+                &query,
+                &mode,
+                text,
+                args.clipboard,
+            )?)
+        }
+        other => Err(anyhow::anyhow!(
+            "Unknown desktop_ui action '{other}'. Expected windows, tree, find, value, wait, check, click, focus or type."
+        )),
+    }
+}
+
+#[cfg(feature = "computer-use")]
+pub async fn desktop_ui(args: serde_json::Value) -> anyhow::Result<String> {
+    let args: DesktopUiArgs =
+        serde_json::from_value(args).map_err(|e| anyhow::anyhow!("Bad desktop_ui args: {}", e))?;
+
+    // mk talks to the desktop with blocking calls.
+    tokio::task::spawn_blocking(move || run_desktop_ui(&args))
+        .await
+        .map_err(|e| anyhow::anyhow!("desktop_ui task panicked: {}", e))?
+}
+
 // ─── Stubs for when feature is not enabled ───────────────────────────────
+
+#[cfg(not(feature = "computer-use"))]
+pub async fn desktop_ui(_args: serde_json::Value) -> anyhow::Result<String> {
+    Err(anyhow::anyhow!(
+        "computer-use feature is not enabled. Rebuild blazer-core with --features computer-use"
+    ))
+}
 
 #[cfg(not(feature = "computer-use"))]
 pub async fn take_screenshot(_args: serde_json::Value) -> anyhow::Result<String> {
