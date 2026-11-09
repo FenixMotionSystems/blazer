@@ -226,7 +226,26 @@ pub(super) struct RepeatGuard {
     outputs: std::collections::HashMap<u64, u32>,
     /// The most times any one result has come back since then.
     worst_output_repeat: u32,
+    /// Which tool and target that most-repeated result came from, for the notice.
+    worst_output_label: String,
 }
+
+/// Tools whose completion changes what a read would return.
+const FILE_CHANGING_TOOLS: &[&str] = &["write_file", "edit_file", "move_file", "copy_file"];
+
+/// Arguments that say what a call is about. They are part of a result's
+/// identity: the same answer to two different questions is not a repeat.
+/// Shell commands have none on purpose (see `observe_output`).
+const OUTPUT_ANCHOR_KEYS: &[&str] = &[
+    "path",
+    "file_path",
+    "url",
+    "task_id",
+    "pattern",
+    "query",
+    "glob",
+    "file_pattern",
+];
 
 impl RepeatGuard {
     /// Record a completed call and return the advice the model should see, if
@@ -274,6 +293,14 @@ impl RepeatGuard {
         arguments: &serde_json::Value,
         body: &str,
     ) -> Option<String> {
+        // A change to files means the same read may now answer differently, so
+        // earlier results no longer count against what comes after.
+        if FILE_CHANGING_TOOLS.contains(&name) {
+            self.outputs.clear();
+            self.worst_output_repeat = 0;
+            self.worst_output_label.clear();
+            return None;
+        }
         if is_polling(arguments) {
             return None;
         }
@@ -286,9 +313,21 @@ impl RepeatGuard {
         // cosmetic change.
         // Same for waiting on two different background tasks: "Task
         // completed" five times for five builds stopped a turn (2026-10-26).
-        for key in ["path", "file_path", "url", "task_id"] {
-            if let Some(target) = arguments.get(key).and_then(|v| v.as_str()) {
-                target.hash(&mut hasher);
+        // And for searches: five different patterns in one folder that all
+        // find nothing are five questions, not one answer (09-11).
+        let targets: Vec<&str> = OUTPUT_ANCHOR_KEYS
+            .iter()
+            .filter_map(|key| arguments.get(*key).and_then(|v| v.as_str()))
+            .collect();
+        for target in &targets {
+            target.hash(&mut hasher);
+        }
+        // What the file holds now is part of the answer. An image read returns a
+        // placeholder that says nothing about the picture, and a file that bash
+        // re-renders keeps its path, so the path alone cannot tell two reads apart.
+        for key in ["path", "file_path"] {
+            if let Some(path) = arguments.get(key).and_then(|v| v.as_str()) {
+                file_state(path).hash(&mut hasher);
             }
         }
         for line in body.lines() {
@@ -300,7 +339,15 @@ impl RepeatGuard {
         let times = self.outputs.entry(hasher.finish()).or_insert(0);
         *times += 1;
         let times = *times;
-        self.worst_output_repeat = self.worst_output_repeat.max(times);
+        if times > self.worst_output_repeat {
+            self.worst_output_repeat = times;
+            // The stop has to say which result came back, and about what: the
+            // person sees the notice, not the earlier calls.
+            self.worst_output_label = std::iter::once(name.to_string())
+                .chain(targets.iter().map(|t| t.to_string()))
+                .collect::<Vec<_>>()
+                .join(" ");
+        }
         match times {
             OUTPUT_ADVICE_AT => Some(format!(
                 "[System note: `{name}` has now returned exactly this result {times} times in \
@@ -321,14 +368,15 @@ impl RepeatGuard {
     }
 
     /// `output_loop`, and if so start counting again, so a person who lets
-    /// the agent go on is not stopped again by the very next call.
-    pub(super) fn take_output_loop(&mut self) -> bool {
-        let stop = self.output_loop();
-        if stop {
-            self.outputs.clear();
-            self.worst_output_repeat = 0;
+    /// the agent go on is not stopped again by the very next call. Returns the
+    /// tool and target whose result repeated, which is what the stop names.
+    pub(super) fn take_output_loop(&mut self) -> Option<String> {
+        if !self.output_loop() {
+            return None;
         }
-        stop
+        self.outputs.clear();
+        self.worst_output_repeat = 0;
+        Some(std::mem::take(&mut self.worst_output_label))
     }
 
     /// The most times any one result has come back.
@@ -342,7 +390,36 @@ impl RepeatGuard {
         self.run = 0;
         self.outputs.clear();
         self.worst_output_repeat = 0;
+        self.worst_output_label.clear();
     }
+}
+
+/// Files up to this size are fingerprinted by their bytes; larger ones by size
+/// and modification time, so the check never reads a whole video on every call.
+const CONTENT_HASH_LIMIT: u64 = 8 * 1024 * 1024;
+
+/// What the file at `path` holds right now, as a fingerprint: its size plus a
+/// hash of its bytes (or of its modification time when it is large). `None` when
+/// the path is not a regular file, such as a directory being searched.
+fn file_state(path: &str) -> Option<(u64, u64)> {
+    use std::hash::{Hash, Hasher};
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let len = meta.len();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    if len <= CONTENT_HASH_LIMIT {
+        std::fs::read(path).ok()?.hash(&mut hasher);
+    } else {
+        meta.modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()?
+            .as_nanos()
+            .hash(&mut hasher);
+    }
+    Some((len, hasher.finish()))
 }
 
 /// Waiting on something prints the same thing until it changes; that is not a
@@ -433,8 +510,24 @@ mod tests {
             guard.output_loop(),
             "five identical outputs in one turn stop it"
         );
-        assert!(guard.take_output_loop());
+        assert!(guard.take_output_loop().is_some());
         assert!(!guard.output_loop(), "taken: the next stop needs five more");
+    }
+
+    /// 09-11, item 9: the stop names the result that repeated and the target it
+    /// came from. A bare "read_file" sends the person looking through calls
+    /// they cannot see from the notice.
+    #[test]
+    fn the_loop_names_the_result_that_repeated_and_its_target() {
+        let mut guard = RepeatGuard::default();
+        for _ in 0..5 {
+            guard.observe_output("read_file", &json!({"path": "src/a.rs"}), "same");
+        }
+        assert_eq!(
+            guard.take_output_loop().as_deref(),
+            Some("read_file src/a.rs")
+        );
+        assert!(guard.take_output_loop().is_none(), "taken, nothing to name");
     }
 
     /// The log line names a fresh file every call; it says nothing about the
@@ -474,6 +567,98 @@ mod tests {
             );
         }
         assert!(!guard.output_loop());
+    }
+
+    /// 09-11, item 9: five searches for five different things, in the same
+    /// folder, all answered "No matches found". Only the folder was compared,
+    /// so they counted as one result coming back five times and stopped the
+    /// turn. The pattern is what the search is for; it is part of its identity.
+    #[test]
+    fn different_searches_with_the_same_empty_answer_are_not_one_result() {
+        let mut guard = RepeatGuard::default();
+        for pattern in ["fn a", "fn b", "struct c", "enum d", "impl e"] {
+            guard.observe_output(
+                "grep",
+                &json!({"pattern": pattern, "path": "crates"}),
+                "No matches found",
+            );
+        }
+        assert!(
+            !guard.output_loop(),
+            "five different questions with no answer are not one answer repeated"
+        );
+    }
+
+    /// 09-11, item 9: the count ran over the whole autonomous turn, so reading
+    /// an unchanged file again after unrelated edits counted as the same result
+    /// coming back. An edit is a change in what the reads would answer, so it
+    /// starts the count again. The same reads with no change in between are
+    /// still a loop.
+    #[test]
+    fn an_edit_makes_earlier_reads_of_unchanged_files_new_again() {
+        let read = json!({"path": "src/unchanged.rs"});
+        let mut guard = RepeatGuard::default();
+        for _ in 0..4 {
+            guard.observe_output("read_file", &read, "same");
+        }
+        guard.observe_output("edit_file", &json!({"path": "src/other.rs"}), "ok");
+        for _ in 0..4 {
+            guard.observe_output("read_file", &read, "same");
+        }
+        assert!(
+            !guard.output_loop(),
+            "eight reads with an edit in the middle are not eight repeats of one answer"
+        );
+
+        let mut without_edit = RepeatGuard::default();
+        for _ in 0..8 {
+            without_edit.observe_output("read_file", &read, "same");
+        }
+        assert!(without_edit.output_loop());
+    }
+
+    /// Live case (09-11): an image read returns a placeholder text that does not
+    /// depend on the bytes ("[Image file, 143 KB: attached below ...]"), while
+    /// the attached picture changes every time the file is re-rendered by bash.
+    /// Same path plus same placeholder counted as the same result, five times
+    /// over. The file's content is part of what the read returned.
+    #[test]
+    fn re_rendered_image_with_the_same_placeholder_is_not_one_result() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("fix-icono.png");
+        let placeholder = "[Image file, 8 B: attached below so you can see it] path: fix-icono.png";
+        let mut guard = RepeatGuard::default();
+        for render in [b"render-1", b"render-2", b"render-3", b"render-4", b"render-5"] {
+            // Same length on purpose: only the content differs.
+            std::fs::write(&png, render).unwrap();
+            guard.observe_output(
+                "read_file",
+                &json!({"path": png.display().to_string()}),
+                placeholder,
+            );
+        }
+        assert!(
+            !guard.output_loop(),
+            "five different pictures behind one placeholder are five different reads"
+        );
+    }
+
+    /// The same bytes read again are still a repeat: the content check must not
+    /// make the detector blind to a real loop.
+    #[test]
+    fn an_unchanged_file_read_five_times_is_still_a_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("same.txt");
+        std::fs::write(&file, "same bytes").unwrap();
+        let mut guard = RepeatGuard::default();
+        for _ in 0..5 {
+            guard.observe_output(
+                "read_file",
+                &json!({"path": file.display().to_string()}),
+                "same bytes",
+            );
+        }
+        assert!(guard.output_loop());
     }
 
     #[test]
