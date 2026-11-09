@@ -35,6 +35,10 @@ impl App {
                     .and_then(|s| s.session.as_ref())
                     .and_then(|session| entries.iter().position(|entry| entry.id == session.id))
                     .unwrap_or(0);
+                // Sessions this process no longer needs stop blocking other
+                // windows before the rows are marked.
+                self.release_idle_session_owners();
+                let held_elsewhere = self.sessions_held_elsewhere(&entries, &sessions_dir);
 
                 self.modal = Some(AppModal::SessionPicker(SessionPickerModal {
                     title: i18n::t_simple(&self.lang, "session-picker-title").to_string(),
@@ -51,6 +55,7 @@ impl App {
                     selected,
                     scroll: 0,
                     pending_delete: None,
+                    held_elsewhere,
                 }));
                 self.modal_scroll = 0;
                 String::new()
@@ -104,6 +109,13 @@ impl App {
             return Some((
                 ToastKind::Warning,
                 i18n::t_simple(&self.lang, "session-delete-running").to_string(),
+            ));
+        }
+        if modal.held_elsewhere.contains(&highlighted) {
+            modal.pending_delete = None;
+            return Some((
+                ToastKind::Warning,
+                i18n::t_simple(&self.lang, "session-delete-elsewhere").to_string(),
             ));
         }
         if active_id.as_deref() == Some(highlighted.as_str()) {
@@ -363,8 +375,17 @@ impl App {
 
         // If the target session is already loaded in self.sessions, just switch to
         // it — do NOT reload or reset it (it may be generating in background).
-        if self.sessions.contains_key(&entry.id) {
+        let freshly_loaded = !self.sessions.contains_key(&entry.id);
+        if !freshly_loaded {
             self.active_session_id = Some(entry.id.clone());
+            // A read-only session is re-read on every open: the window that
+            // owns it may have written since. Reopening is the refresh.
+            if let Some(state) = self.sessions.get_mut(&entry.id) {
+                if state.read_only {
+                    state.messages = messages.clone();
+                    state.scroll_offset = usize::MAX;
+                }
+            }
         } else {
             // Create a fresh slot for the loaded session so the previously-active
             // session stays untouched in its own slot.
@@ -389,6 +410,15 @@ impl App {
             }
             self.sessions.insert(entry.id.clone(), state);
             self.active_session_id = Some(entry.id.clone());
+        }
+
+        // Taking ownership comes before anything that writes: the recap and the
+        // skill proposal below both append to the transcript, and a read-only
+        // session must not be written from here.
+        self.release_idle_session_owners();
+        let _ = self.claim_session_owner(&entry.id, sessions_dir, false);
+
+        if freshly_loaded && !self.active_session_is_read_only() {
             // Resuming a session from disk means the TUI had been closed: the
             // one moment a "where you left off" recap is wanted. The recap
             // decides between nothing, the stored one, a fresh model call and
@@ -504,6 +534,7 @@ mod delete_arming_tests {
             selected: 0,
             scroll: 0,
             pending_delete: None,
+            held_elsewhere: Default::default(),
         }
     }
 

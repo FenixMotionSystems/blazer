@@ -521,6 +521,16 @@ fn status_summary(app: &App, theme: &Theme) -> (&'static str, String, ratatui::s
         );
     }
 
+    // Another window runs this session. Its status belongs to that window, so
+    // this one says so instead of showing "Listo" for a session it cannot run.
+    if app.active_session_is_read_only() {
+        return (
+            "⧉",
+            tr!(app, "status-session-elsewhere").to_string(),
+            theme.warning,
+        );
+    }
+
     if app
         .active_session()
         .map_or(false, |s| !s.pending_approvals.is_empty())

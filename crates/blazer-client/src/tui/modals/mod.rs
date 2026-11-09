@@ -1709,6 +1709,9 @@ pub struct SessionPickerModal {
     /// index, means arrow keys or a new filter disarm it by simply no longer
     /// matching: you cannot arm one row and delete another.
     pub pending_delete: Option<String>,
+    /// Ids whose owner lock another process holds right now. Shown as
+    /// "en otra ventana" instead of ✓, which only means "finished" otherwise.
+    pub held_elsewhere: std::collections::HashSet<String>,
 }
 
 impl SessionPickerModal {
@@ -3141,6 +3144,7 @@ pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) 
     // Wall-clock-driven frame so the dot advances even across irregular redraws.
     let spinner = SESSION_SPINNER[((chrono::Local::now().timestamp_millis() / 150)
         .rem_euclid(SESSION_SPINNER.len() as i64)) as usize];
+    let elsewhere_label = crate::tui::i18n::t_simple(&lang, "session-picker-elsewhere").to_string();
 
     let modal = match app.modal.as_mut() {
         Some(AppModal::SessionPicker(m)) => m,
@@ -3251,6 +3255,7 @@ pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) 
             // In-progress → animated rotating circle (accent); finished → a
             // clear static green ✓ so the two states are unmistakable.
             let is_running = running_ids.contains(&entry.id);
+            let is_elsewhere = !is_running && modal.held_elsewhere.contains(&entry.id);
             let marker = if is_armed {
                 // Single-width on purpose: a 🗑 emoji renders two cells wide in
                 // most terminals and would shunt every armed row one column
@@ -3258,6 +3263,8 @@ pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) 
                 "✗ ".to_string()
             } else if is_running {
                 format!("{} ", spinner)
+            } else if is_elsewhere {
+                "⧉ ".to_string()
             } else {
                 "✓ ".to_string()
             };
@@ -3267,19 +3274,35 @@ pub fn render_session_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) 
                 Style::default()
                     .fg(theme.accent)
                     .add_modifier(Modifier::BOLD)
+            } else if is_elsewhere {
+                Style::default()
+                    .fg(theme.warning)
+                    .add_modifier(Modifier::BOLD)
             } else {
                 Style::default()
                     .fg(theme.success)
                     .add_modifier(Modifier::BOLD)
             };
 
+            let mut header = vec![
+                Span::styled(marker, marker_style),
+                Span::styled(format!("{:<28}", title), title_style),
+                Span::styled(format!(" [{}] ", age), date_style),
+                Span::styled(entry.last_updated.clone(), date_style),
+            ];
+            if is_elsewhere {
+                header.push(Span::styled(
+                    format!(" {}", elsewhere_label),
+                    if is_selected {
+                        Style::default().fg(theme.bg).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(theme.warning)
+                    },
+                ));
+            }
+
             ListItem::new(vec![
-                Line::from(vec![
-                    Span::styled(marker, marker_style),
-                    Span::styled(format!("{:<28}", title), title_style),
-                    Span::styled(format!(" [{}] ", age), date_style),
-                    Span::styled(entry.last_updated.clone(), date_style),
-                ]),
+                Line::from(header),
                 Line::from(vec![Span::styled(
                     format!("  {}", entry.preview.as_deref().unwrap_or("Sin resumen")),
                     preview_style,

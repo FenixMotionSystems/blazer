@@ -42,7 +42,8 @@ impl App {
         }
         // Saved with the session, or reopening it would show the creation-time
         // mode ("chat") instead of the one it was used in.
-        if let Some(id) = session_id {
+        // A read-only session belongs to another window, which owns its transcript.
+        if let Some(id) = session_id.filter(|_| !self.active_session_is_read_only()) {
             super::session_mode::persist_session_mode(&Self::local_sessions_dir(), &id, new_mode);
         }
     }
