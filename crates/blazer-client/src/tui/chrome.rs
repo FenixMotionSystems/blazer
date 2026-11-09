@@ -80,11 +80,7 @@ fn fit_path_tail(path: &str, max: usize) -> String {
 
 pub(super) fn render_top_bar(f: &mut ratatui::Frame, area: Rect, app: &mut App, theme: &Theme) {
     let session_name: String = app
-        .active_session()
-        .and_then(|s| s.session.as_ref())
-        .and_then(|s| s.title.as_deref())
-        .filter(|t| !t.trim().is_empty())
-        .map(|s| s.to_string())
+        .visible_session_title()
         .unwrap_or_else(|| tr!(app, "no-session").to_string());
     let time_str = chrono::Local::now().format("%H:%M").to_string();
 

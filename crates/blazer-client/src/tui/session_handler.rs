@@ -992,6 +992,13 @@ impl App {
                     self.status = AppStatus::Ready;
                 }
             }
+            AgentMessage::SessionMetadataFailed {
+                session_id: meta_session_id,
+                reason,
+                preview,
+            } => {
+                self.on_session_title_failed(&meta_session_id, &reason, preview);
+            }
             AgentMessage::SessionMetadataUpdated {
                 session_id: meta_session_id,
                 name,

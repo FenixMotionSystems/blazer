@@ -338,6 +338,14 @@ pub enum AgentMessage {
         preview: Option<String>,
     },
 
+    /// A title attempt ended without a title. The TUI releases its inflight
+    /// flag so a later turn can try again; `preview` is what the attempt got.
+    SessionMetadataFailed {
+        session_id: String,
+        reason: String,
+        preview: Option<String>,
+    },
+
     /// Swarm mode activated on this session (coordinator role).
     SwarmModeActivated { coordinator_session_id: String },
 
