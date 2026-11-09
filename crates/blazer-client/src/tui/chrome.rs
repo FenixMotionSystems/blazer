@@ -644,7 +644,7 @@ fn tool_status_label(tool_name: &str, app: &App) -> String {
         "browser_open" | "browser_navigate" => "tool-browser-nav",
         "browser_screenshot" | "screenshot" => "tool-browser-screenshot",
         "browser_type" | "type_text" | "key_press" => "tool-browser-type",
-        "browser_click" | "mouse_click" | "mouse_move" => "tool-browser-click",
+        "browser_click" | "mouse_click" | "mouse_move" | "desktop_ui" => "tool-browser-click",
         "browser_content" | "browser_console" | "browser_evaluate" => "tool-browser-inspect",
         "browser_resize" | "browser_close" => "tool-browser-control",
         // Vision
