@@ -11,6 +11,37 @@ pub(crate) fn tool_result_failed(precomputed_is_error: bool, result: &str) -> bo
     precomputed_is_error || result.starts_with("Error: ")
 }
 
+/// Shows a call the turn decided not to run as what it is: its request row,
+/// then a failed completion that says why. The person may have watched the
+/// call stream in, and a call that never ran must not be left reading as ok.
+/// Refusals already work this way; a stopped batch used to only write history.
+async fn announce_not_run(
+    event_tx: &mpsc::Sender<AgentMessage>,
+    call: &crate::tools::parser::ToolCallRequest,
+    tool_id: &str,
+    reason: &str,
+) {
+    let _ = event_tx
+        .send(AgentMessage::ToolRequest {
+            tool_id: tool_id.to_string(),
+            tool_name: call.name.clone(),
+            args: call.arguments.clone(),
+            requires_approval: false,
+            risk_warning: None,
+        })
+        .await;
+    let _ = event_tx
+        .send(AgentMessage::ToolCompleted {
+            tool_id: tool_id.to_string(),
+            result: ToolResult {
+                success: false,
+                output: String::new(),
+                error: Some(reason.to_string()),
+            },
+        })
+        .await;
+}
+
 #[cfg(test)]
 async fn receive_background_completion(agent: &mut Agent) -> (String, String, bool) {
     let event = tokio::time::timeout(
@@ -1647,14 +1678,17 @@ impl Agent {
                             .collect::<Vec<_>>()
                             .join(", ");
                         let mut block = String::new();
+                        let reason = "Not run: this turn ended because the agent asked for the \
+                                      same thing repeatedly.";
                         for (idx, call) in tool_calls.iter().enumerate() {
                             let native_call_id =
                                 effective_native_calls.get(idx).map(|c| c.id.clone());
+                            let tool_id = uuid::Uuid::new_v4().to_string();
+                            announce_not_run(&self.event_tx, call, &tool_id, reason).await;
                             self.record_tool_outcome(
                                 &mut block,
                                 &call.name,
-                                "Not run: this turn ended because the agent asked for the \
-                                 same thing repeatedly.",
+                                reason,
                                 native_call_id.as_deref(),
                             );
                         }
@@ -1701,10 +1735,12 @@ impl Agent {
                         || self.cancel.is_cancelled()
                         || self.turn_pause_reason.is_some()
                     {
+                        let reason = "Not run: the turn was interrupted (steer, cancel or pause) before this call started.";
+                        announce_not_run(&self.event_tx, &call, &tool_id, reason).await;
                         self.record_tool_outcome(
                             &mut tool_results_block,
                             &call.name,
-                            "Not run: the turn was interrupted (steer, cancel or pause) before this call started.",
+                            reason,
                             native_call_id.as_deref(),
                         );
                         continue;
@@ -3328,6 +3364,98 @@ pub(crate) mod native_loop_tests {
         }
         assert!(stopped, "the brake fired");
         assert!(ended, "and the turn said it was over");
+    }
+
+    /// The batch the repetition brake refused never ran. Each of its calls must
+    /// be shown as a failed row that says so, and those rows must land before
+    /// the notice that ends the turn. Otherwise the TUI keeps the rows as
+    /// streamed (or shows them after the notice) and reads as if they succeeded.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_repetition_stop_reports_the_refused_batch_as_not_run_before_the_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("same.txt");
+        std::fs::write(&target, "x").unwrap();
+        let same_call = || {
+            one_call(
+                "call_1",
+                "read_file",
+                serde_json::json!({"path": target.display().to_string()}),
+            )
+        };
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            same_call(),
+            same_call(),
+            same_call(),
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("refused-batch-not-run".into())
+            .permission_mode(PermissionMode::Yolo)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("agent builds");
+        let collector = tokio::spawn(async move {
+            let mut seen = Vec::new();
+            while let Some(msg) = event_rx.recv().await {
+                seen.push(msg);
+            }
+            seen
+        });
+        agent
+            .run_with_images("read it".into(), vec![])
+            .await
+            .unwrap();
+        drop(agent);
+        let seen = collector.await.unwrap();
+
+        let notice_at = seen
+            .iter()
+            .position(|m| {
+                matches!(m, AgentMessage::SkillNotice { text } if text.contains("Turno detenido"))
+            })
+            .expect("the brake fired");
+        let not_run: Vec<(usize, String)> = seen
+            .iter()
+            .enumerate()
+            .filter_map(|(i, m)| match m {
+                AgentMessage::ToolCompleted { tool_id, result }
+                    if !result.success
+                        && result
+                            .error
+                            .as_deref()
+                            .is_some_and(|e| e.starts_with("Not run")) =>
+                {
+                    Some((i, tool_id.clone()))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            not_run.len(),
+            1,
+            "the refused call is reported as not run: {seen:?}"
+        );
+        let (completed_at, tool_id) = &not_run[0];
+        assert!(
+            *completed_at < notice_at,
+            "the not-run result lands before the notice"
+        );
+        let requested_at = seen.iter().position(|m| {
+            matches!(m, AgentMessage::ToolRequest { tool_id: id, tool_name, .. }
+                if id == tool_id && tool_name == "read_file")
+        });
+        assert!(
+            requested_at.is_some_and(|i| i < *completed_at),
+            "the refused call has its request row before its not-run result"
+        );
+        assert!(
+            !seen.iter().any(|m| matches!(m,
+                AgentMessage::ToolCompleted { tool_id: id, result }
+                    if id == tool_id && result.success)),
+            "the refused call is never reported as succeeded"
+        );
     }
 
     fn one_call(id: &str, name: &str, arguments: serde_json::Value) -> Vec<StreamEvent> {

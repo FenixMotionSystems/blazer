@@ -1032,6 +1032,21 @@ impl App {
                 }
             }
             AgentMessage::SkillNotice { text } => {
+                // A notice that arrives while a reply is streaming belongs after
+                // that reply. Seal the reply first, or the notice lands above the
+                // message it closes and the calls that follow read as after it.
+                let reply_in_progress = self
+                    .sessions
+                    .get(session_id)
+                    .and_then(|s| s.streaming_response.as_ref())
+                    .is_some_and(|stream| {
+                        !stream.content.trim().is_empty()
+                            || !stream.thinking.trim().is_empty()
+                            || !stream.tool_results.is_empty()
+                    });
+                if reply_in_progress {
+                    self.seal_streaming_message(session_id, is_active);
+                }
                 self.push_system_message_to(session_id, text);
             }
             AgentMessage::SkillProposal {
@@ -1508,6 +1523,91 @@ mod routing_id_tests {
         assert!(
             delivered,
             "canonical session ids must route to their TUI panel"
+        );
+    }
+}
+
+#[cfg(test)]
+mod repetition_stop_display_tests {
+    use super::*;
+
+    /// A turn the repetition brake ended: the reply streamed, its batch was
+    /// refused and reported as not run, then the notice came. The notice must
+    /// follow the sealed reply, and the refused call must not read as a success.
+    #[test]
+    fn a_stop_notice_lands_after_the_reply_and_the_refused_call_is_not_ok() {
+        let mut app = App::default();
+        let sid = app.active_session_id.clone().expect("default session");
+        app.sessions.get_mut(&sid).unwrap().mode = "yolo".into();
+        let notice = "Turno detenido: prueba".to_string();
+
+        app.handle_session_agent_message(
+            &sid,
+            AgentMessage::ResponseChunk("Voy a editar.".into()),
+        );
+        app.handle_session_agent_message(
+            &sid,
+            AgentMessage::ToolRequest {
+                tool_id: "edit-1".into(),
+                tool_name: "edit_file".into(),
+                args: serde_json::json!({"path": "a.txt", "old_string": "x", "new_string": "y"}),
+                requires_approval: false,
+                risk_warning: None,
+            },
+        );
+        app.handle_session_agent_message(
+            &sid,
+            AgentMessage::ToolCompleted {
+                tool_id: "edit-1".into(),
+                result: blazer_core::protocol::ToolResult {
+                    success: false,
+                    output: String::new(),
+                    error: Some("Not run: this turn ended".into()),
+                },
+            },
+        );
+        app.handle_session_agent_message(
+            &sid,
+            AgentMessage::SkillNotice {
+                text: notice.clone(),
+            },
+        );
+
+        let session = &app.sessions[&sid];
+        assert!(
+            session.streaming_response.is_none(),
+            "the streamed reply is sealed by the notice"
+        );
+        let reply_at = session
+            .messages
+            .iter()
+            .position(|m| matches!(m.role, MessageRole::Assistant) && m.content == "Voy a editar.")
+            .expect("the reply is kept as its own message");
+        let notice_at = session
+            .messages
+            .iter()
+            .position(|m| m.content == notice)
+            .expect("the notice is shown");
+        assert!(
+            reply_at < notice_at,
+            "the notice follows the reply it closes: reply at {reply_at}, notice at {notice_at}"
+        );
+        // A tool request seals the text streamed before it, so the call sits in
+        // the message that follows the reply, still ahead of the notice.
+        let (tool_at, tool) = session
+            .messages
+            .iter()
+            .enumerate()
+            .find_map(|(i, m)| m.tools.iter().find(|t| t.id == "edit-1").map(|t| (i, t)))
+            .expect("the refused call is shown in the transcript");
+        assert!(
+            reply_at < tool_at && tool_at < notice_at,
+            "the call sits between the reply and the notice: {reply_at} {tool_at} {notice_at}"
+        );
+        assert!(
+            !matches!(tool.status, ToolStatus::Success { .. }),
+            "a call that did not run is not shown as ok: {:?}",
+            tool.status
         );
     }
 }
