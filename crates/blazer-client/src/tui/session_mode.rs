@@ -22,6 +22,18 @@ pub(crate) fn permission_mode_for(mode: &str) -> PermissionMode {
     }
 }
 
+/// Writes a mode change into the session's transcript, so reopening the session
+/// restores the mode it had. Only a session already on disk is written: an
+/// ephemeral or unsaved one must not get a folder created by a mode change.
+pub(crate) fn persist_session_mode(sessions_dir: &std::path::Path, session_id: &str, mode: &str) {
+    if !blazer_core::session_file_path(sessions_dir, session_id).exists() {
+        return;
+    }
+    if let Ok(mut store) = blazer_core::SessionStore::new_in_dir(sessions_dir, session_id) {
+        let _ = store.append_metadata(None, None, Some(mode));
+    }
+}
+
 /// Canonical id for what the user typed (`/mode question` is chat).
 pub(crate) fn canonical_mode(input: &str) -> Option<&'static str> {
     match input {
@@ -33,6 +45,33 @@ pub(crate) fn canonical_mode(input: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_mode_change_is_written_to_the_session_so_reopening_restores_it() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut store = blazer_core::SessionStore::new_in_dir(dir.path(), "sess-mode").unwrap();
+        store
+            .append(&blazer_core::SessionEntry::User {
+                content: "hola".into(),
+                ts: blazer_core::now_ts(),
+                kind: None,
+            })
+            .unwrap();
+
+        persist_session_mode(dir.path(), "sess-mode", "auto");
+
+        let (session, _) = blazer_core::load_protocol_session(dir.path(), "sess-mode")
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.mode, "auto");
+    }
+
+    #[test]
+    fn a_mode_change_does_not_create_a_session_that_is_not_on_disk() {
+        let dir = tempfile::TempDir::new().unwrap();
+        persist_session_mode(dir.path(), "sess-ephemeral", "auto");
+        assert!(!dir.path().join("sess-ephemeral").exists());
+    }
 
     #[test]
     fn yolo_is_a_selectable_mode_with_its_own_permission() {

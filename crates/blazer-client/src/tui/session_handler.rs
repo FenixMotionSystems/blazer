@@ -1115,8 +1115,16 @@ impl App {
                     _ => "chat",
                 };
                 if tui_mode != "swarm" {
+                    let session_id = self.active_session_id.clone();
                     if let Some(s) = self.active_session_mut() {
                         s.mode = tui_mode.to_string();
+                    }
+                    if let Some(id) = session_id {
+                        super::session_mode::persist_session_mode(
+                            &Self::local_sessions_dir(),
+                            &id,
+                            tui_mode,
+                        );
                     }
                 }
                 let msg = tr!(self, "mode-changed-to", mode = tui_mode).into_owned();
