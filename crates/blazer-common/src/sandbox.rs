@@ -81,7 +81,9 @@ impl ShellKind {
                  Remove-Item, Get-Location, Select-String, Measure-Object, Get-Process. \
                  Avoid pure-Unix syntax (find, sed, awk, grep -r) — they don't exist here. \
                  For file search use the Glob/Grep tools instead. \
-                 Paths: use / or \\. \
+                 Paths are Windows paths with a drive letter, e.g. E:\\fenix\\Deck \
+                 (E:/fenix/Deck also works). Git Bash paths such as /e/fenix/Deck do not \
+                 exist here. \
                  Cross-platform tools available: cargo, git, rg (ripgrep).",
             ShellKind::Bash =>
                 "Use bash syntax. Standard Unix commands available (ls, cat, find, grep, sed, awk). \

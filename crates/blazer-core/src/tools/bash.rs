@@ -50,9 +50,16 @@ pub struct BashArgs {
 
 /// Returns a one-line description of the execution environment for the system prompt.
 pub fn environment_info() -> String {
-    let os = std::env::consts::OS;
-    let arch = std::env::consts::ARCH;
-    let shell = ShellKind::detect();
+    environment_info_for(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        ShellKind::detect(),
+    )
+}
+
+/// The environment line for a given host. Split out so the text the model is
+/// given on Windows can be checked on any machine.
+fn environment_info_for(os: &str, arch: &str, shell: ShellKind) -> String {
     format!(
         "OS: {os} ({arch}) | Shell: {shell_name} | {hint}",
         shell_name = shell.name(),
@@ -991,6 +998,27 @@ impl PersistentShell {
 mod tests {
     use super::*;
     use blazer_common::tools::{BashConfig, BashPermission};
+
+    /// 09-11, item 10: on Windows the bash tool runs PowerShell, but models wrote
+    /// Git-Bash paths (`cd /e/fenix/Deck`) because the prompt never said what the
+    /// shell was or what a path looks like. The environment block must say so.
+    #[test]
+    fn the_windows_environment_says_powershell_and_drive_letter_paths() {
+        let text = environment_info_for("windows", "x86_64", ShellKind::PowerShell);
+        assert!(text.contains("Windows PowerShell 5"), "{text}");
+        assert!(text.contains(r"E:\fenix\Deck"), "shows the path form: {text}");
+        assert!(
+            text.contains("/e/fenix/Deck") && text.contains("do not exist"),
+            "says the Git-Bash form is not valid here: {text}"
+        );
+    }
+
+    #[test]
+    fn the_unix_environment_does_not_talk_about_drive_letters() {
+        let text = environment_info_for("linux", "x86_64", ShellKind::Bash);
+        assert!(text.contains("Shell: bash"), "{text}");
+        assert!(!text.contains(r"E:\"), "{text}");
+    }
 
     #[test]
     fn commits_are_cosigned_by_blazer_once() {
