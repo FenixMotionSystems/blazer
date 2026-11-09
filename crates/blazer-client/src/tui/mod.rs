@@ -82,6 +82,7 @@ mod app_revert_picker;
 mod app_scroll;
 mod app_server_backend;
 mod app_session_meta;
+mod app_session_owner;
 mod app_session_picker;
 mod app_session_spend;
 mod app_session_state;
@@ -1246,6 +1247,17 @@ impl App {
                 .map(|s| s.input.trim().to_string())
                 .unwrap_or_default()
         };
+        // Anything that starts a turn on the focused session needs its owner
+        // lock. This runs before the input is taken off the session, so a
+        // refused message stays in the box. Slash commands are checked where
+        // they run, since /new and friends never start a turn.
+        let first_token = raw.split_whitespace().next().unwrap_or_default();
+        let starts_turn =
+            internal_mailbox_turn || (!raw.is_empty() && resolve_command_token(first_token).is_none());
+        if starts_turn && !self.active_session_may_start_turn(internal_mailbox_turn) {
+            return;
+        }
+
         if !raw.is_empty() {
             let lower = raw.to_lowercase();
             if lower.starts_with("!reminder ")
@@ -1401,6 +1413,12 @@ impl App {
         }
 
         let session_id = self.ensure_session().id.clone();
+        // A brand-new session could not be held by anyone else, but it only
+        // gets its lock now, once it has an on-disk id. Existing sessions were
+        // claimed above and this is then a no-op.
+        if !self.active_session_may_start_turn(false) {
+            return;
+        }
 
         self.status = AppStatus::Generating;
         if kind != SubmitKind::Compact {

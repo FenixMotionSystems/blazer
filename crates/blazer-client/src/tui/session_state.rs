@@ -12,6 +12,15 @@ use super::models::{PendingApproval, PendingUserQuestion, StreamingResponse, Too
 pub struct TuiSessionState {
     pub id: String,
     pub session: Option<blazer_core::SessionIndexEntry>,
+    /// The owner lock on this session's directory. Held while this process
+    /// has the session open or is running it; released when it is idle and
+    /// the user has moved away. `None` for sessions this process does not own.
+    pub owner_lock: Option<blazer_core::SessionOwnerLock>,
+    /// Another process owns this session. It is shown and never written from
+    /// here: sends are refused and the transcript is only read.
+    pub read_only: bool,
+    /// Who holds the lock when `read_only`, when that could be read.
+    pub read_only_owner: Option<blazer_core::SessionOwnerInfo>,
     pub mode: String,
     pub messages: Vec<ChatMessage>,
     pub input: String,
@@ -114,6 +123,9 @@ impl TuiSessionState {
         Self {
             id,
             session: None,
+            owner_lock: None,
+            read_only: false,
+            read_only_owner: None,
             mode: "chat".into(),
             messages: vec![],
             input: String::new(),

@@ -143,7 +143,12 @@ impl App {
     pub(super) async fn handle_command_async(&mut self, cmd: &str) {
         match cmd.split_whitespace().next().unwrap_or_default() {
             "/compact" | "/cmp" => {
-                self.trigger_manual_compact().await;
+                // Compaction rewrites the transcript and runs a model turn on it.
+                if self.active_session_is_read_only() {
+                    self.push_read_only_session_notice();
+                } else {
+                    self.trigger_manual_compact().await;
+                }
             }
             "/mcp" => {
                 let message = self.handle_mcp_command_async(cmd).await;
@@ -1238,8 +1243,14 @@ impl App {
             self.reset_runtime_state();
         }
         if let Some(s) = self.active_session_mut() {
+            // Reusing the idle state for a new conversation: the lock on the
+            // old one is released with it. A new id is claimed on its first turn.
             s.session = Some(index_entry);
+            s.owner_lock = None;
+            s.read_only = false;
+            s.read_only_owner = None;
         }
+        self.release_idle_session_owners();
         self.add_welcome_message();
         if let Some(reason) = reason {
             self.push_system_message(reason);

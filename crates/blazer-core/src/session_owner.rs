@@ -1,0 +1,160 @@
+//! Owner lock per session: at most one process runs a session at a time.
+//!
+//! In direct mode every TUI process runs the sessions it has open. Two
+//! processes that both appended to one `conversation.jsonl` would interleave
+//! their turns, so a session is owned by whichever process holds the OS lock
+//! on `<session dir>/owner.lock`. Other processes open it read-only.
+//!
+//! The lock is an exclusive `std::fs::File` lock held by the open handle. The
+//! OS releases it when the handle is dropped or the process dies, so a crash
+//! never leaves a session stuck "in another window" and no heartbeat is needed.
+//! The PID and start time written into the file are for display only: the lock
+//! is the truth, the text is not.
+
+use std::fs::{File, OpenOptions, TryLockError};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use super::session::now_ts;
+
+pub const OWNER_LOCK_FILE: &str = "owner.lock";
+
+/// What the owner wrote into `owner.lock`. Display only.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionOwnerInfo {
+    pub pid: u32,
+    pub started_at: String,
+}
+
+/// A session this process owns. Dropping it releases the lock.
+#[derive(Debug)]
+pub struct SessionOwnerLock {
+    file: File,
+    path: PathBuf,
+}
+
+#[derive(Debug)]
+pub enum SessionOwnerClaim {
+    Owned(SessionOwnerLock),
+    /// Another handle holds the lock. The info is `None` when it could not be
+    /// read (on Windows the locked region cannot be read from another handle).
+    HeldElsewhere(Option<SessionOwnerInfo>),
+}
+
+/// Try to take the owner lock of the session stored in `session_dir`.
+///
+/// Never blocks. The directory must exist; callers create it first when a
+/// turn is about to write into it anyway.
+pub fn claim_session_owner(session_dir: &Path) -> std::io::Result<SessionOwnerClaim> {
+    let path = session_dir.join(OWNER_LOCK_FILE);
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)?;
+    match file.try_lock() {
+        Ok(()) => {
+            let mut lock = SessionOwnerLock { file, path };
+            lock.write_info()?;
+            Ok(SessionOwnerClaim::Owned(lock))
+        }
+        Err(TryLockError::WouldBlock) => {
+            drop(file);
+            Ok(SessionOwnerClaim::HeldElsewhere(read_owner_info(&path)))
+        }
+        Err(TryLockError::Error(error)) => Err(error),
+    }
+}
+
+/// Whether some handle currently holds the owner lock of `session_dir`.
+///
+/// A probe: it takes the lock and gives it straight back. In the process that
+/// owns the session it also reports `true`, so callers that hold a claim
+/// themselves must not ask this question about that session.
+pub fn session_owner_is_held(session_dir: &Path) -> std::io::Result<bool> {
+    let path = session_dir.join(OWNER_LOCK_FILE);
+    if !path.exists() {
+        return Ok(false);
+    }
+    let file = OpenOptions::new().read(true).write(true).open(&path)?;
+    match file.try_lock() {
+        Ok(()) => {
+            let _ = file.unlock();
+            Ok(false)
+        }
+        Err(TryLockError::WouldBlock) => Ok(true),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
+}
+
+impl SessionOwnerLock {
+    /// The file this lock lives in.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn write_info(&mut self) -> std::io::Result<()> {
+        let info = format!("pid={}\nstarted_at={}\n", std::process::id(), now_ts());
+        self.file.set_len(0)?;
+        self.file.seek(SeekFrom::Start(0))?;
+        self.file.write_all(info.as_bytes())?;
+        self.file.flush()
+    }
+}
+
+fn read_owner_info(path: &Path) -> Option<SessionOwnerInfo> {
+    let mut text = String::new();
+    File::open(path).ok()?.read_to_string(&mut text).ok()?;
+    let mut pid = None;
+    let mut started_at = None;
+    for line in text.lines() {
+        if let Some(value) = line.strip_prefix("pid=") {
+            pid = value.trim().parse::<u32>().ok();
+        } else if let Some(value) = line.strip_prefix("started_at=") {
+            started_at = Some(value.trim().to_string());
+        }
+    }
+    Some(SessionOwnerInfo {
+        pid: pid?,
+        started_at: started_at.unwrap_or_default(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn second_handle_fails_to_lock_until_the_first_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = match claim_session_owner(dir.path()).unwrap() {
+            SessionOwnerClaim::Owned(lock) => lock,
+            other => panic!("first claim must own the session, got {other:?}"),
+        };
+
+        // A second claim from the same process is a second File handle, which
+        // is exactly what another TUI process would be.
+        match claim_session_owner(dir.path()).unwrap() {
+            SessionOwnerClaim::HeldElsewhere(Some(info)) => {
+                assert_eq!(info.pid, std::process::id());
+            }
+            other => panic!("second claim must be refused, got {other:?}"),
+        }
+        assert!(session_owner_is_held(dir.path()).unwrap());
+
+        drop(first);
+
+        assert!(!session_owner_is_held(dir.path()).unwrap());
+        assert!(matches!(
+            claim_session_owner(dir.path()).unwrap(),
+            SessionOwnerClaim::Owned(_)
+        ));
+    }
+
+    #[test]
+    fn a_session_nobody_claimed_is_not_held() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!session_owner_is_held(dir.path()).unwrap());
+    }
+}
