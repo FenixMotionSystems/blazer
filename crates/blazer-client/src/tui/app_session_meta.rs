@@ -28,6 +28,7 @@ impl App {
     pub(super) fn set_active_session_mode(&mut self, new_mode: &str) {
         let is_coordinator =
             self.active_session_id.is_some() && self.swarm_coordinator_id == self.active_session_id;
+        let session_id = self.active_session_id.clone();
         if let Some(s) = self.active_session_mut() {
             s.mode = new_mode.to_string();
             if let Some(tx) = s.agent_host_tx.as_ref().filter(|_| !is_coordinator) {
@@ -35,6 +36,11 @@ impl App {
                     mode: super::session_mode::permission_mode_for(new_mode),
                 });
             }
+        }
+        // Saved with the session, or reopening it would show the creation-time
+        // mode ("chat") instead of the one it was used in.
+        if let Some(id) = session_id {
+            super::session_mode::persist_session_mode(&Self::local_sessions_dir(), &id, new_mode);
         }
     }
 

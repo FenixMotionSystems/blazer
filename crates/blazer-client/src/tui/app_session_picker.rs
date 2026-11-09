@@ -23,29 +23,8 @@ impl App {
             }
         }
         match blazer_core::load_session_index_in_dir(&sessions_dir) {
-            Ok(mut entries) => {
-                entries.sort_by(|a, b| b.last_updated.cmp(&a.last_updated));
-
-                // #7: collapse compaction continuations. A compacted session keeps
-                // its parent's title (see compact_current_session #5), so same-titled
-                // entries are one logical session continued — show only the most
-                // recent per title (entries are sorted newest first). Display-only:
-                // the underlying session .jsonl files on disk are untouched, so the
-                // parent is still loadable/referenced from the summary.
-                {
-                    let mut seen_titles = std::collections::HashSet::new();
-                    entries.retain(|entry| {
-                        match entry
-                            .title
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|title| !title.is_empty())
-                        {
-                            Some(title) => seen_titles.insert(title.to_string()),
-                            None => true,
-                        }
-                    });
-                }
+            Ok(entries) => {
+                let entries = order_picker_entries(entries);
 
                 if entries.is_empty() {
                     return i18n::t_simple(&self.lang, "no-saved-sessions").to_string();
@@ -448,6 +427,50 @@ impl App {
         };
         let idx = *modal.filtered_indices.get(modal.selected)?;
         modal.entries.get(idx).cloned()
+    }
+}
+
+/// Rows of the session picker: newest first, one row per session id.
+///
+/// Never collapsed by title. Two sessions can share a title (both were named
+/// from the same first message), and the picker used to drop the older one and
+/// report a smaller count than the index held.
+pub(super) fn order_picker_entries(mut entries: Vec<SessionIndexEntry>) -> Vec<SessionIndexEntry> {
+    entries.sort_by(|a, b| b.last_updated.cmp(&a.last_updated));
+    entries
+}
+
+#[cfg(test)]
+mod listing_tests {
+    use super::order_picker_entries;
+    use blazer_core::SessionIndexEntry;
+
+    fn entry(id: &str, title: &str, last_updated: &str) -> SessionIndexEntry {
+        SessionIndexEntry {
+            id: id.to_string(),
+            title: Some(title.to_string()),
+            preview: None,
+            project_dir: None,
+            agent_slug: None,
+            parent_session_id: None,
+            created_at: String::new(),
+            last_updated: last_updated.to_string(),
+        }
+    }
+
+    #[test]
+    fn sessions_with_the_same_title_are_all_listed() {
+        let rows = order_picker_entries(vec![
+            entry("ade04fa0", "En E:fenixDeckapp crea la worktree", "2026-11-09T21:20:00Z"),
+            entry("8a690756", "En E:fenixDeckapp crea la worktree", "2026-11-09T21:31:00Z"),
+            entry("2c496be4", "Otra sesion", "2026-11-09T20:00:00Z"),
+            entry("493b8fef", "Tercera", "2026-11-09T19:00:00Z"),
+        ]);
+        assert_eq!(rows.len(), 4);
+        let ids: Vec<&str> = rows.iter().map(|row| row.id.as_str()).collect();
+        assert!(ids.contains(&"ade04fa0"));
+        assert!(ids.contains(&"8a690756"));
+        assert_eq!(ids[0], "8a690756", "newest first");
     }
 }
 

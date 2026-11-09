@@ -409,6 +409,22 @@ impl SessionStore {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .insert(event_id);
         }
+        // The picker sorts by the index's `last_updated`, so a message has to move
+        // it. Once per message (a turn has a few), never per token; and a failed
+        // index write must not fail the message that was already saved.
+        if matches!(
+            entry,
+            SessionEntry::User { .. } | SessionEntry::Assistant { .. }
+        ) {
+            let _ = update_session_index_in_dir(
+                &self.base_dir,
+                &self.session_id,
+                None,
+                None,
+                None,
+                None,
+            );
+        }
         Ok(())
     }
 
@@ -2362,8 +2378,8 @@ fn protocol_session_from_entries(
                 if let Some(value) = meta_ephemeral {
                     ephemeral = value;
                 }
-                if let Some(clean_title) = meta_title.as_deref().and_then(sanitize_session_title) {
-                    title = Some(clean_title);
+                if let Some(shown_title) = meta_title.as_deref().and_then(shown_session_title) {
+                    title = Some(shown_title);
                 }
                 if let Some(clean_preview) =
                     meta_preview.as_deref().and_then(sanitize_session_preview)
@@ -2748,6 +2764,16 @@ fn to_plain_title(value: &str) -> String {
         })
         .collect();
     cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The title a reopened session shows: the stored text as written, whitespace
+/// collapsed. `sanitize_session_title` is the gate (placeholders and generic
+/// titles are still refused), but its output also turns `:` and `-` into
+/// spaces, so a stored `E:fenixspikesrune-deck` came back as
+/// `E fenixspikesrune deck`.
+fn shown_session_title(value: &str) -> Option<String> {
+    sanitize_session_title(value)?;
+    Some(value.split_whitespace().collect::<Vec<_>>().join(" "))
 }
 
 pub fn sanitize_session_title(value: &str) -> Option<String> {
@@ -3307,6 +3333,54 @@ mod asset_dir_tests {
             !index_path.with_extension("json.tmp").exists(),
             "atomic write must not leave a .tmp file behind"
         );
+    }
+
+    #[test]
+    fn appending_a_message_moves_the_index_last_updated() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let base = dir.path();
+        let mut store = SessionStore::new_in_dir(base, "sess-msg").unwrap();
+        store
+            .append(&SessionEntry::User {
+                content: "hola".into(),
+                ts: now_ts(),
+                kind: None,
+            })
+            .unwrap();
+        // Pin the stamp to a past moment so the next message has to move it.
+        let index_path = base.join("index.json");
+        let mut entries = load_session_index_in_dir(base).unwrap();
+        entries[0].last_updated = "2000-01-01T00:00:00+00:00".into();
+        write_index_atomic(&index_path, &entries).unwrap();
+
+        store
+            .append(&SessionEntry::Assistant {
+                content: "buenas".into(),
+                thinking: None,
+                ts: now_ts(),
+                input_tokens: None,
+                output_tokens: None,
+                model: None,
+                provider: None,
+                kind: None,
+            })
+            .unwrap();
+
+        let entries = load_session_index_in_dir(base).unwrap();
+        assert_ne!(entries[0].last_updated, "2000-01-01T00:00:00+00:00");
+    }
+
+    #[test]
+    fn a_stored_title_is_shown_as_written_not_sanitized() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let base = dir.path();
+        let mut store = SessionStore::new_in_dir(base, "sess-title").unwrap();
+        store.append_locked_title("E:fenixspikesrune-deck").unwrap();
+
+        let (session, _) = load_protocol_session(base, "sess-title")
+            .unwrap()
+            .unwrap();
+        assert_eq!(session.name, "E:fenixspikesrune-deck");
     }
 
     // Reported live 2026-07-01: a web chat session created inside project
