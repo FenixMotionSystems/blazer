@@ -1,4 +1,3 @@
-use super::app_recap::RecapRoute;
 use super::task_models::TaskSlot;
 use super::*;
 
@@ -11,10 +10,22 @@ pub(super) fn session_title_attempt_allowed(attempts: u32) -> bool {
     attempts < SESSION_TITLE_MAX_ATTEMPTS
 }
 
-/// Whether a background title may dial a model. An aggregator with no Title
-/// model is not dialed: the person chooses the model in `/models`.
-pub(super) fn background_title_may_call(route: &RecapRoute) -> bool {
-    !matches!(route, RecapRoute::NeedsModel { .. })
+/// Which model names a session in direct mode: the Title slot when one is
+/// configured, otherwise the session's own active model. The recap's
+/// aggregator refusal does not apply here, because the person chose the
+/// active model and nothing is picked for them.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum TitleModel {
+    Configured,
+    Active,
+}
+
+pub(super) fn title_model_choice(has_title_binding: bool) -> TitleModel {
+    if has_title_binding {
+        TitleModel::Configured
+    } else {
+        TitleModel::Active
+    }
 }
 
 /// What one title attempt produced. A failure carries no title, so nothing is
@@ -63,6 +74,28 @@ pub(super) async fn settle_title_task(
 }
 
 impl App {
+    /// The title the header shows for the active session. Display only: a
+    /// session with no title shows its first message once the title budget is
+    /// spent, and nothing is written. Before that, nothing is shown.
+    pub(crate) fn visible_session_title(&self) -> Option<String> {
+        let session = self.active_session()?;
+        let entry = session.session.as_ref()?;
+        if let Some(title) = entry.title.as_deref().filter(|t| !t.trim().is_empty()) {
+            return Some(title.to_string());
+        }
+        let attempts = self
+            .session_title_attempts
+            .get(&entry.id)
+            .copied()
+            .unwrap_or(0);
+        if session_title_attempt_allowed(attempts) {
+            return None;
+        }
+        naming_inputs(&session.messages)
+            .0
+            .map(|first| normalize_inline_text(&first))
+    }
+
     /// A title attempt ended without a title. Releases the inflight flag so a
     /// later turn can try again. A preview from the attempt is kept; no title
     /// is written, so the session is not marked as generated.
@@ -413,30 +446,10 @@ impl App {
         let requested_model = Self::task_binding(&connection, TaskSlot::Title)
             .filter(|_| Self::resolved_connection_mode_for(&connection) == "server")
             .map(|binding| binding.model().to_string());
-        // Naming a session is background work: it must not quietly run on the
-        // person's main model, least of all an expensive one. With no Title slot
-        // set, direct mode uses the cheapest paid model of a single-vendor
-        // provider, or the active one when nothing better is known, or — on an
-        // aggregator such as OpenRouter, where "cheapest" may be a free or
-        // uneven model — makes no call and names the session from its first
-        // message.
-        let background = (Self::resolved_connection_mode_for(&connection) != "server"
-            && Self::task_binding(&connection, TaskSlot::Title).is_none())
-        .then(|| self.background_route(&connection, TaskSlot::Title));
-        if !background.as_ref().is_none_or(background_title_may_call) {
-            tracing::warn!(
-                target: "blazer::naming",
-                session_id = %session_id,
-                "skip: no title model for this provider (choose one in /models)"
-            );
-            return;
-        }
-        let cheap_model = match background {
-            Some(RecapRoute::Cheapest(model)) => Some(model),
-            _ => None,
-        };
-        let requested_model = requested_model.or_else(|| cheap_model.clone());
-
+        // With no Title slot, direct mode names the session with the model the
+        // person already chose (`TitleModel::Active`), on any provider. Nothing
+        // is picked for them, so the aggregator refusal of the recap does not
+        // apply here.
         let attempts = self
             .session_title_attempts
             .get(&session_id)
@@ -490,7 +503,6 @@ impl App {
                 &connection,
                 representative_user,
                 Some(work_session.clone()),
-                cheap_model,
             )
             .await;
             if let Err(error) = &dedicated {
@@ -717,21 +729,83 @@ mod tests {
         );
     }
 
-    /// Cause: with no Title model on an aggregator (OpenCode), the old code
-    /// still spawned a task and persisted the first-message fallback. The
-    /// gate that decides whether to dial a model must refuse that case.
+    /// With no Title model, the title goes to the session's own model even on
+    /// an aggregator: the person chose that model, nothing is picked for them.
+    /// The recap's aggregator refusal does not apply to titles.
     #[test]
-    fn an_aggregator_without_a_title_model_is_not_dialed() {
-        assert!(!background_title_may_call(&RecapRoute::NeedsModel {
-            provider: "opencode-go".into()
-        }));
-        assert!(background_title_may_call(&RecapRoute::Active));
-        assert!(background_title_may_call(&RecapRoute::Cheapest(
-            "m".into()
-        )));
-        assert!(background_title_may_call(&RecapRoute::Slot {
-            server_model: None
-        }));
+    fn with_no_title_model_the_title_uses_the_active_model_on_an_aggregator() {
+        assert!(super::super::app_recap::looks_like_aggregator(
+            "https://opencode.ai/zen/go/v1",
+            &[]
+        ));
+        assert_eq!(title_model_choice(false), TitleModel::Active);
+    }
+
+    #[test]
+    fn a_configured_title_model_is_used() {
+        assert_eq!(title_model_choice(true), TitleModel::Configured);
+    }
+
+    /// Display only: once the budget is spent and there is still no title,
+    /// the header shows the first message. It is not written as a title, so
+    /// it never counts as generated.
+    #[test]
+    fn an_exhausted_title_shows_the_first_message_and_writes_no_title() {
+        let mut app = App::default();
+        {
+            let now = chrono::Utc::now().to_rfc3339();
+            let s = app.active_session_mut().expect("active session exists");
+            s.session = Some(SessionIndexEntry {
+                id: "s1".into(),
+                title: None,
+                preview: None,
+                project_dir: None,
+                agent_slug: None,
+                parent_session_id: None,
+                created_at: now.clone(),
+                last_updated: now,
+            });
+            s.messages = vec![
+                msg(MessageRole::User, "  hola,   arregla el bug  "),
+                msg(MessageRole::Assistant, "voy"),
+            ];
+        }
+        app.session_title_attempts
+            .insert("s1".into(), SESSION_TITLE_MAX_ATTEMPTS);
+        assert_eq!(
+            app.visible_session_title().as_deref(),
+            Some("hola, arregla el bug")
+        );
+
+        app.on_session_title_failed("s1", "HTTP 503", None);
+        let entry = app
+            .active_session()
+            .and_then(|s| s.session.as_ref())
+            .expect("session entry");
+        assert_eq!(entry.title, None, "a failed attempt must not write a title");
+    }
+
+    #[test]
+    fn before_the_budget_is_spent_the_header_shows_no_fallback() {
+        let mut app = App::default();
+        {
+            let now = chrono::Utc::now().to_rfc3339();
+            let s = app.active_session_mut().expect("active session exists");
+            s.session = Some(SessionIndexEntry {
+                id: "s1".into(),
+                title: None,
+                preview: None,
+                project_dir: None,
+                agent_slug: None,
+                parent_session_id: None,
+                created_at: now.clone(),
+                last_updated: now,
+            });
+            s.messages = vec![msg(MessageRole::User, "hola")];
+        }
+        app.session_title_attempts
+            .insert("s1".into(), SESSION_TITLE_MAX_ATTEMPTS - 1);
+        assert_eq!(app.visible_session_title(), None);
     }
 
     #[test]

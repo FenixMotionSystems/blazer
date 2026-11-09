@@ -1,3 +1,4 @@
+use super::app_session_meta::{title_model_choice, TitleModel};
 use super::task_models::{title_request_body, TaskSlot};
 use super::*;
 
@@ -172,7 +173,6 @@ impl App {
         connection: &BlazerClientTomlConnection,
         message: String,
         session_id: Option<String>,
-        model_override: Option<String>,
     ) -> std::result::Result<String, String> {
         let binding = Self::task_binding(connection, TaskSlot::Title);
         match Self::resolved_connection_mode_for(connection).as_str() {
@@ -201,7 +201,8 @@ impl App {
             }
             _ => {
                 // A binding for the Title slot dials that endpoint; without one
-                // the ACTIVE provider does it.
+                // the ACTIVE provider does it, on whatever model the person has
+                // chosen (`title_model_choice`).
                 //
                 // It used to give up here and return "title route requires
                 // server mode", so a direct-mode session fell back to naming
@@ -216,7 +217,13 @@ impl App {
                 // hand-built one carries neither — which sent OpenAI-shaped
                 // requests to Anthropic endpoints and no key at all to every
                 // `api_key_env` provider.
-                let config = match Self::task_provider_config(connection, TaskSlot::Title) {
+                let configured = match title_model_choice(binding.is_some()) {
+                    TitleModel::Configured => {
+                        Self::task_provider_config(connection, TaskSlot::Title)
+                    }
+                    TitleModel::Active => None,
+                };
+                let config = match configured {
                     Some(config) => config,
                     None => {
                         let mut config = Self::active_provider_config_for(connection)?;
@@ -228,11 +235,6 @@ impl App {
                         // thinking and return an empty string. Room to think
                         // costs nothing when the model answers in six words.
                         config.max_tokens = Some(DIRECT_TITLE_MAX_TOKENS);
-                        // A cheap model picked for background work, when no
-                        // Title slot was set.
-                        if let Some(model) = model_override {
-                            config.model_name = Some(model);
-                        }
                         config
                     }
                 };
