@@ -2,7 +2,88 @@ use super::app_recap::RecapRoute;
 use super::task_models::TaskSlot;
 use super::*;
 
+/// Title attempts a session gets per run of the TUI. A failed attempt releases
+/// the session for a later turn; after this many, it stays unnamed until the
+/// next start. Bounded so a dead endpoint is not called on every turn.
+pub(super) const SESSION_TITLE_MAX_ATTEMPTS: u32 = 3;
+
+pub(super) fn session_title_attempt_allowed(attempts: u32) -> bool {
+    attempts < SESSION_TITLE_MAX_ATTEMPTS
+}
+
+/// Whether a background title may dial a model. An aggregator with no Title
+/// model is not dialed: the person chooses the model in `/models`.
+pub(super) fn background_title_may_call(route: &RecapRoute) -> bool {
+    !matches!(route, RecapRoute::NeedsModel { .. })
+}
+
+/// What one title attempt produced. A failure carries no title, so nothing is
+/// written that would make the session look named.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum TitleAttempt {
+    Named(String),
+    Failed(String),
+}
+
+/// Pick the title from the dedicated call, else from the `<META>` reply of the
+/// summary call. Anything else is a failure with its reason.
+pub(super) fn title_attempt_outcome(
+    dedicated: Result<String, String>,
+    metadata_xml: Option<&str>,
+) -> TitleAttempt {
+    if let Ok(title) = &dedicated {
+        if !title.trim().is_empty() {
+            return TitleAttempt::Named(title.clone());
+        }
+    }
+    let from_metadata = metadata_xml
+        .and_then(|value| extract_meta_tag(value, "TITLE"))
+        .and_then(|value| blazer_core::sanitize_session_title(&value));
+    if let Some(title) = from_metadata {
+        return TitleAttempt::Named(title);
+    }
+    match dedicated {
+        Err(reason) => TitleAttempt::Failed(reason),
+        Ok(_) => TitleAttempt::Failed("no title in reply".to_string()),
+    }
+}
+
+/// Wait for the title work. A panic inside it is reported as a failure, so the
+/// inflight flag is always released.
+pub(super) async fn settle_title_task(
+    inner: tokio::task::JoinHandle<(TitleAttempt, Option<String>)>,
+) -> (TitleAttempt, Option<String>) {
+    match inner.await {
+        Ok(outcome) => outcome,
+        Err(error) => (
+            TitleAttempt::Failed(format!("title task ended early: {error}")),
+            None,
+        ),
+    }
+}
+
 impl App {
+    /// A title attempt ended without a title. Releases the inflight flag so a
+    /// later turn can try again. A preview from the attempt is kept; no title
+    /// is written, so the session is not marked as generated.
+    pub(super) fn on_session_title_failed(
+        &mut self,
+        session_id: &str,
+        reason: &str,
+        preview: Option<String>,
+    ) {
+        self.session_metadata_inflight.remove(session_id);
+        tracing::warn!(
+            target: "blazer::naming",
+            session_id = %session_id,
+            %reason,
+            "title not generated; will retry on a later turn"
+        );
+        if preview.is_some() {
+            self.apply_session_metadata(session_id, None, preview);
+        }
+    }
+
     pub(super) fn normalize_mode_value(mode: &str) -> String {
         match mode.trim().to_lowercase().as_str() {
             "question" => "chat".to_string(),
@@ -288,10 +369,6 @@ impl App {
             return;
         }
 
-        let existing_title = session
-            .title
-            .as_deref()
-            .and_then(blazer_core::sanitize_session_title);
         let existing_preview = session
             .preview
             .as_deref()
@@ -303,8 +380,6 @@ impl App {
             truncate_inline(&last_assistant, 700),
         );
         let tx = self.session_events_tx.clone();
-        self.session_metadata_inflight.insert(session_id.clone());
-        tracing::warn!(target: "blazer::naming", session_id = %session_id, "spawning metadata task");
 
         // Routing key for session_events_tx: handle_session_agent_message() gates
         // delivery on `self.sessions.contains_key(routing_id)` — the OUTER map key
@@ -348,75 +423,104 @@ impl App {
         let background = (Self::resolved_connection_mode_for(&connection) != "server"
             && Self::task_binding(&connection, TaskSlot::Title).is_none())
         .then(|| self.background_route(&connection, TaskSlot::Title));
-        let skip_llm = matches!(background, Some(RecapRoute::NeedsModel { .. }));
+        if !background.as_ref().is_none_or(background_title_may_call) {
+            tracing::warn!(
+                target: "blazer::naming",
+                session_id = %session_id,
+                "skip: no title model for this provider (choose one in /models)"
+            );
+            return;
+        }
         let cheap_model = match background {
             Some(RecapRoute::Cheapest(model)) => Some(model),
             _ => None,
         };
         let requested_model = requested_model.or_else(|| cheap_model.clone());
 
-        tokio::spawn(async move {
-            let meta_session = Some(session_id.clone());
-            let backend_result = if skip_llm {
-                Err("no background model configured".to_string())
-            } else {
-                Self::backend_complete(
-                    &connection,
-                    system,
-                    prompt,
-                    512,
-                    requested_model,
-                    meta_session,
-                )
-                .await
-            };
-            match &backend_result {
+        let attempts = self
+            .session_title_attempts
+            .get(&session_id)
+            .copied()
+            .unwrap_or(0);
+        if !session_title_attempt_allowed(attempts) {
+            tracing::warn!(
+                target: "blazer::naming",
+                session_id = %session_id,
+                attempts,
+                "skip: title attempts used up for this run"
+            );
+            return;
+        }
+        self.session_title_attempts
+            .insert(session_id.clone(), attempts + 1);
+        self.session_metadata_inflight.insert(session_id.clone());
+        tracing::warn!(
+            target: "blazer::naming",
+            session_id = %session_id,
+            attempt = attempts + 1,
+            "spawning metadata task"
+        );
+
+        // The work runs in its own task so a panic inside it is seen from
+        // outside (`settle_title_task`) and still reports back.
+        let work_session = session_id.clone();
+        let inner = tokio::spawn(async move {
+            let meta_session = Some(work_session.clone());
+            let metadata_result = Self::backend_complete(
+                &connection,
+                system,
+                prompt,
+                512,
+                requested_model,
+                meta_session,
+            )
+            .await;
+            match &metadata_result {
                 Ok(value) => {
-                    tracing::warn!(target: "blazer::naming", session_id = %session_id, len = value.len(), "backend_complete OK")
+                    tracing::warn!(target: "blazer::naming", session_id = %work_session, len = value.len(), "backend_complete OK")
                 }
                 Err(error) => {
-                    tracing::warn!(target: "blazer::naming", session_id = %session_id, %error, "backend_complete ERR (will use fallback title)")
+                    tracing::warn!(target: "blazer::naming", session_id = %work_session, %error, "backend_complete ERR")
                 }
             }
-            let metadata_xml = backend_result.ok();
+            let metadata_xml = metadata_result.ok();
             // Prefer the dedicated title route (separate provider → runs in
             // parallel with the main turn); fall back to the <META> parse.
-            let title_session = Some(session_id.clone());
-            let title_result = if skip_llm {
-                Err("no background model configured".to_string())
-            } else {
-                Self::backend_title(
-                    &connection,
-                    representative_user.clone(),
-                    title_session,
-                    cheap_model,
-                )
-                .await
-            };
-            let title = match title_result {
-                Ok(t) if !t.trim().is_empty() => t,
-                _ => metadata_xml
-                    .as_deref()
-                    .and_then(|value| extract_meta_tag(value, "TITLE"))
-                    .and_then(|value| blazer_core::sanitize_session_title(&value))
-                    .or(existing_title)
-                    .unwrap_or_else(|| metadata_fallback_session_title(&first_user)),
-            };
+            let dedicated = Self::backend_title(
+                &connection,
+                representative_user,
+                Some(work_session.clone()),
+                cheap_model,
+            )
+            .await;
+            if let Err(error) = &dedicated {
+                tracing::warn!(target: "blazer::naming", session_id = %work_session, %error, "backend_title ERR");
+            }
+            let attempt = title_attempt_outcome(dedicated, metadata_xml.as_deref());
             let preview = metadata_xml
                 .as_deref()
                 .and_then(|value| extract_meta_tag(value, "SUMMARY"))
                 .and_then(|value| blazer_core::sanitize_session_preview(&value))
                 .or(existing_preview)
                 .unwrap_or_else(|| truncate_inline(&last_assistant, 90));
+            (attempt, Some(preview))
+        });
 
-            let _ = tx.send((
-                routing_id,
-                AgentMessage::SessionMetadataUpdated {
+        tokio::spawn(async move {
+            let (attempt, preview) = settle_title_task(inner).await;
+            let event = match attempt {
+                TitleAttempt::Named(name) => AgentMessage::SessionMetadataUpdated {
                     session_id,
-                    name: title,
-                    preview: Some(preview),
+                    name,
+                    preview,
                 },
-            ));
+                TitleAttempt::Failed(reason) => AgentMessage::SessionMetadataFailed {
+                    session_id,
+                    reason,
+                    preview,
+                },
+            };
+            let _ = tx.send((routing_id, event));
         });
     }
 }
@@ -583,5 +687,78 @@ mod tests {
         assert_eq!(App::normalize_mode_value("  YOLO "), "yolo");
         // A typo is still chat rather than an unknown mode nobody handles.
         assert_eq!(App::normalize_mode_value("yol"), "chat");
+    }
+
+    /// A failed dedicated call must not turn into a name. The old code fell
+    /// back to the first message and wrote that as the session's title, which
+    /// then counted as "metadata already generated" and blocked every retry.
+    #[test]
+    fn a_failed_title_call_is_a_failure_not_a_name() {
+        assert_eq!(
+            title_attempt_outcome(Err("HTTP 401".into()), None),
+            TitleAttempt::Failed("HTTP 401".into())
+        );
+    }
+
+    #[test]
+    fn an_empty_dedicated_title_uses_the_metadata_reply() {
+        let xml = "<META><TITLE>Diseño del hypercar</TITLE><SUMMARY>x</SUMMARY></META>";
+        assert_eq!(
+            title_attempt_outcome(Ok(String::new()), Some(xml)),
+            TitleAttempt::Named("Diseño del hypercar".into())
+        );
+    }
+
+    #[test]
+    fn a_reply_without_a_usable_title_is_a_failure() {
+        assert_eq!(
+            title_attempt_outcome(Ok("   ".into()), Some("<META></META>")),
+            TitleAttempt::Failed("no title in reply".into())
+        );
+    }
+
+    /// Cause: with no Title model on an aggregator (OpenCode), the old code
+    /// still spawned a task and persisted the first-message fallback. The
+    /// gate that decides whether to dial a model must refuse that case.
+    #[test]
+    fn an_aggregator_without_a_title_model_is_not_dialed() {
+        assert!(!background_title_may_call(&RecapRoute::NeedsModel {
+            provider: "opencode-go".into()
+        }));
+        assert!(background_title_may_call(&RecapRoute::Active));
+        assert!(background_title_may_call(&RecapRoute::Cheapest(
+            "m".into()
+        )));
+        assert!(background_title_may_call(&RecapRoute::Slot {
+            server_model: None
+        }));
+    }
+
+    #[test]
+    fn title_attempts_stop_at_the_budget() {
+        assert!(session_title_attempt_allowed(0));
+        assert!(session_title_attempt_allowed(SESSION_TITLE_MAX_ATTEMPTS - 1));
+        assert!(!session_title_attempt_allowed(SESSION_TITLE_MAX_ATTEMPTS));
+    }
+
+    /// A failed attempt must release the inflight flag, or the session is
+    /// stuck and never gets another try.
+    #[test]
+    fn a_failed_attempt_clears_inflight_so_the_next_turn_can_retry() {
+        let mut app = App::default();
+        app.session_metadata_inflight.insert("s1".into());
+        app.on_session_title_failed("s1", "HTTP 503", None);
+        assert!(!app.session_metadata_inflight.contains("s1"));
+    }
+
+    /// A panic inside the title task used to vanish: nothing was sent, so the
+    /// inflight flag stayed set for good. It must still report back.
+    #[tokio::test]
+    async fn a_panicking_title_task_still_reports_a_failure() {
+        let inner: tokio::task::JoinHandle<(TitleAttempt, Option<String>)> =
+            tokio::spawn(async { panic!("boom") });
+        let (attempt, preview) = settle_title_task(inner).await;
+        assert!(matches!(attempt, TitleAttempt::Failed(_)));
+        assert_eq!(preview, None);
     }
 }

@@ -3269,6 +3269,29 @@ mod index_title_reconcile_tests {
         }
     }
 
+    // A failed title attempt in the TUI writes a preview with no title. Only a
+    // SessionMeta title may count as "generated", or the auto-namer would stop
+    // for good after one failure.
+    #[test]
+    fn a_preview_without_a_title_does_not_mark_the_session_generated() {
+        let dir = tmp_dir();
+        let id = "preview-only";
+        let path = session_file_path(&dir, id);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let meta = serde_json::to_string(&SessionEntry::SessionMeta {
+            title: None,
+            preview: Some("un resumen".into()),
+            mode: None,
+            ephemeral: None,
+            title_locked: None,
+            ts: "2026-07-01T00:00:00Z".into(),
+        })
+        .unwrap();
+        std::fs::write(&path, format!("{meta}\n")).unwrap();
+        assert!(!session_has_generated_meta(&dir, id));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     // Sessions named during the broken-apply era have a real SessionMeta title
     // in the .jsonl but a default title in the index — and because
     // session_has_generated_meta() sees the jsonl meta, the auto-namer skips

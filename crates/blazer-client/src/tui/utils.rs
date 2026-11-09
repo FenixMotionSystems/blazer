@@ -253,30 +253,6 @@ pub fn provider_kind_label(value: &str) -> &'static str {
     }
 }
 
-pub fn metadata_fallback_session_title(first_user: &str) -> String {
-    let normalized = normalize_inline_text(first_user).to_lowercase();
-    for greeting in [
-        "hola",
-        "hello",
-        "hi",
-        "buenas",
-        "buenos dias",
-        "buenas tardes",
-        "buenas noches",
-    ] {
-        if normalized == greeting || normalized.starts_with(&format!("{} ", greeting)) {
-            return "Saludo amistoso".to_string();
-        }
-    }
-    if normalized.starts_with("que es ")
-        || normalized.starts_with("qué es ")
-        || normalized.starts_with("what is ")
-    {
-        return "Consulta conceptual".to_string();
-    }
-    truncate_inline(first_user, 48)
-}
-
 pub fn metadata_needs_refresh(
     session_name: &str,
     session_preview: Option<&str>,

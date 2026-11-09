@@ -520,6 +520,8 @@ pub struct App {
     pub(crate) session_events_rx:
         tokio::sync::mpsc::UnboundedReceiver<(String, blazer_core::protocol::AgentMessage)>,
     pub(crate) session_metadata_inflight: std::collections::HashSet<String>,
+    /// Title attempts started per session in this run (see `SESSION_TITLE_MAX_ATTEMPTS`).
+    pub(crate) session_title_attempts: std::collections::HashMap<String, u32>,
 
     /// `/recap` (see `app_recap`).
     /// Sessions with a recap call in flight.
@@ -731,6 +733,7 @@ impl Default for App {
             session_events_tx,
             session_events_rx,
             session_metadata_inflight: std::collections::HashSet::new(),
+            session_title_attempts: std::collections::HashMap::new(),
             recap_inflight: std::collections::HashSet::new(),
             recap_inbox: std::sync::Arc::default(),
             recap_model_notice_shown: false,

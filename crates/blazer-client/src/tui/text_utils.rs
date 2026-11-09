@@ -26,6 +26,7 @@ pub fn agent_message_kind(msg: &AgentMessage) -> &'static str {
         AgentMessage::ResponseComplete { .. } => "ResponseComplete",
         AgentMessage::Error { .. } => "Error",
         AgentMessage::SessionMetadataUpdated { .. } => "SessionMetadataUpdated",
+        AgentMessage::SessionMetadataFailed { .. } => "SessionMetadataFailed",
         AgentMessage::SwarmModeActivated { .. } => "SwarmModeActivated",
         AgentMessage::PermissionModeChanged { .. } => "PermissionModeChanged",
         AgentMessage::GoalActivated { .. } => "GoalActivated",
