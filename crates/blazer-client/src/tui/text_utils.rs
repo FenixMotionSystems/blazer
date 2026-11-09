@@ -15,6 +15,8 @@ pub fn agent_message_kind(msg: &AgentMessage) -> &'static str {
         AgentMessage::CanvasPreview { .. } => "CanvasPreview",
         AgentMessage::ResponseChunk(_) => "ResponseChunk",
         AgentMessage::ToolRequest { .. } => "ToolRequest",
+        AgentMessage::ToolNotRun { .. } => "ToolNotRun",
+        AgentMessage::TurnStopped { .. } => "TurnStopped",
         AgentMessage::ToolCallPending { .. } => "ToolCallPending",
         AgentMessage::ToolProgress { .. } => "ToolProgress",
         AgentMessage::AskUserQuestion { .. } => "AskUserQuestion",

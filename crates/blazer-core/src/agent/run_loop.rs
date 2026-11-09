@@ -11,33 +11,24 @@ pub(crate) fn tool_result_failed(precomputed_is_error: bool, result: &str) -> bo
     precomputed_is_error || result.starts_with("Error: ")
 }
 
-/// Shows a call the turn decided not to run as what it is: its request row,
-/// then a failed completion that says why. The person may have watched the
-/// call stream in, and a call that never ran must not be left reading as ok.
-/// Refusals already work this way; a stopped batch used to only write history.
+/// Shows a call the turn decided not to run as an outcome, with the reason.
+/// It is deliberately not a `ToolRequest`: a client that runs tools treats a
+/// request as permission to run, so a refused call must never be sent as one.
+/// The person may have watched the call stream in, so the row it gets is
+/// marked as not run rather than left reading as ok.
 async fn announce_not_run(
     event_tx: &mpsc::Sender<AgentMessage>,
-    call: &crate::tools::parser::ToolCallRequest,
     tool_id: &str,
+    tool_name: &str,
+    args: &serde_json::Value,
     reason: &str,
 ) {
     let _ = event_tx
-        .send(AgentMessage::ToolRequest {
+        .send(AgentMessage::ToolNotRun {
             tool_id: tool_id.to_string(),
-            tool_name: call.name.clone(),
-            args: call.arguments.clone(),
-            requires_approval: false,
-            risk_warning: None,
-        })
-        .await;
-    let _ = event_tx
-        .send(AgentMessage::ToolCompleted {
-            tool_id: tool_id.to_string(),
-            result: ToolResult {
-                success: false,
-                output: String::new(),
-                error: Some(reason.to_string()),
-            },
+            tool_name: tool_name.to_string(),
+            args: args.clone(),
+            reason: reason.to_string(),
         })
         .await;
 }
@@ -1684,7 +1675,14 @@ impl Agent {
                             let native_call_id =
                                 effective_native_calls.get(idx).map(|c| c.id.clone());
                             let tool_id = uuid::Uuid::new_v4().to_string();
-                            announce_not_run(&self.event_tx, call, &tool_id, reason).await;
+                            announce_not_run(
+                                &self.event_tx,
+                                &tool_id,
+                                &call.name,
+                                &call.arguments,
+                                reason,
+                            )
+                            .await;
                             self.record_tool_outcome(
                                 &mut block,
                                 &call.name,
@@ -1700,7 +1698,7 @@ impl Agent {
                         };
                         let _ = self
                             .event_tx
-                            .send(AgentMessage::SkillNotice { text: notice })
+                            .send(AgentMessage::TurnStopped { text: notice })
                             .await;
                         tracing::warn!(
                             repeats,
@@ -1736,7 +1734,14 @@ impl Agent {
                         || self.turn_pause_reason.is_some()
                     {
                         let reason = "Not run: the turn was interrupted (steer, cancel or pause) before this call started.";
-                        announce_not_run(&self.event_tx, &call, &tool_id, reason).await;
+                        announce_not_run(
+                            &self.event_tx,
+                            &tool_id,
+                            &call.name,
+                            &call.arguments,
+                            reason,
+                        )
+                        .await;
                         self.record_tool_outcome(
                             &mut tool_results_block,
                             &call.name,
@@ -1784,28 +1789,17 @@ impl Agent {
                             //
                             // A refusal is an outcome. Show it like one: the
                             // request that was made, and the reason it did not
-                            // run.
-                            let _ = self
-                                .event_tx
-                                .send(AgentMessage::ToolRequest {
-                                    tool_id: tool_id.clone(),
-                                    tool_name: asked.to_string(),
-                                    args: call.arguments.clone(),
-                                    requires_approval: false,
-                                    risk_warning: None,
-                                })
-                                .await;
-                            let _ = self
-                                .event_tx
-                                .send(AgentMessage::ToolCompleted {
-                                    tool_id: tool_id.clone(),
-                                    result: ToolResult {
-                                        success: false,
-                                        output: String::new(),
-                                        error: Some(detail.clone()),
-                                    },
-                                })
-                                .await;
+                            // run. Never as a ToolRequest: `asked` can name a
+                            // real tool, and a client that runs tools would run
+                            // it with these arguments.
+                            announce_not_run(
+                                &self.event_tx,
+                                &tool_id,
+                                asked,
+                                &call.arguments,
+                                &detail,
+                            )
+                            .await;
                             self.record_tool_outcome(
                                 &mut tool_results_block,
                                 &call.name,
@@ -1826,27 +1820,16 @@ impl Agent {
                         .connector_refusal(&tool_type)
                         .or_else(|| self.research_step_out_of_order(tool_type.clone()))
                     {
-                        let _ = self
-                            .event_tx
-                            .send(AgentMessage::ToolRequest {
-                                tool_id: tool_id.clone(),
-                                tool_name: call.name.clone(),
-                                args: call.arguments.clone(),
-                                requires_approval: false,
-                                risk_warning: None,
-                            })
-                            .await;
-                        let _ = self
-                            .event_tx
-                            .send(AgentMessage::ToolCompleted {
-                                tool_id: tool_id.clone(),
-                                result: ToolResult {
-                                    success: false,
-                                    output: String::new(),
-                                    error: Some(detail.clone()),
-                                },
-                            })
-                            .await;
+                        // Refused, so it is announced as not run, never as a
+                        // request: a client that runs tools would run it.
+                        announce_not_run(
+                            &self.event_tx,
+                            &tool_id,
+                            &call.name,
+                            &call.arguments,
+                            &detail,
+                        )
+                        .await;
                         self.record_tool_outcome(
                             &mut tool_results_block,
                             &call.name,
@@ -3355,7 +3338,7 @@ pub(crate) mod native_loop_tests {
         let mut stopped = false;
         while let Some(event) = event_rx.recv().await {
             match event {
-                AgentMessage::SkillNotice { text } if text.contains("Turno detenido") => {
+                AgentMessage::TurnStopped { text } if text.contains("Turno detenido") => {
                     stopped = true
                 }
                 AgentMessage::ResponseComplete { .. } => ended = true,
@@ -3413,22 +3396,16 @@ pub(crate) mod native_loop_tests {
         let notice_at = seen
             .iter()
             .position(|m| {
-                matches!(m, AgentMessage::SkillNotice { text } if text.contains("Turno detenido"))
+                matches!(m, AgentMessage::TurnStopped { text } if text.contains("Turno detenido"))
             })
             .expect("the brake fired");
         let not_run: Vec<(usize, String)> = seen
             .iter()
             .enumerate()
             .filter_map(|(i, m)| match m {
-                AgentMessage::ToolCompleted { tool_id, result }
-                    if !result.success
-                        && result
-                            .error
-                            .as_deref()
-                            .is_some_and(|e| e.starts_with("Not run")) =>
-                {
-                    Some((i, tool_id.clone()))
-                }
+                AgentMessage::ToolNotRun {
+                    tool_id, reason, ..
+                } if reason.starts_with("Not run") => Some((i, tool_id.clone())),
                 _ => None,
             })
             .collect();
@@ -3437,24 +3414,44 @@ pub(crate) mod native_loop_tests {
             1,
             "the refused call is reported as not run: {seen:?}"
         );
-        let (completed_at, tool_id) = &not_run[0];
+        let (not_run_at, tool_id) = &not_run[0];
         assert!(
-            *completed_at < notice_at,
-            "the not-run result lands before the notice"
+            *not_run_at < notice_at,
+            "the not-run row lands before the notice"
         );
-        let requested_at = seen.iter().position(|m| {
-            matches!(m, AgentMessage::ToolRequest { tool_id: id, tool_name, .. }
-                if id == tool_id && tool_name == "read_file")
-        });
-        assert!(
-            requested_at.is_some_and(|i| i < *completed_at),
-            "the refused call has its request row before its not-run result"
-        );
+        // The refused call must never reach a client as a request: a client
+        // that runs tools would execute it.
         assert!(
             !seen.iter().any(|m| matches!(m,
-                AgentMessage::ToolCompleted { tool_id: id, result }
-                    if id == tool_id && result.success)),
-            "the refused call is never reported as succeeded"
+                AgentMessage::ToolRequest { tool_id: id, .. } if id == tool_id)),
+            "a refused call is not announced as a request"
+        );
+    }
+
+    /// Every refusal goes through `announce_not_run`. A client that runs tools
+    /// treats a `ToolRequest` as permission to run, so the helper must send the
+    /// outcome alone, never a request.
+    #[tokio::test]
+    async fn a_refused_call_is_announced_as_not_run_and_never_as_a_request() {
+        let (tx, mut rx) = mpsc::channel(8);
+        super::announce_not_run(
+            &tx,
+            "call-1",
+            "bash",
+            &serde_json::json!({"command": "rm -rf ."}),
+            "Error: refused",
+        )
+        .await;
+        drop(tx);
+        let mut seen = Vec::new();
+        while let Some(msg) = rx.recv().await {
+            seen.push(msg);
+        }
+        assert_eq!(seen.len(), 1, "one outcome and nothing else: {seen:?}");
+        assert!(
+            matches!(&seen[0], AgentMessage::ToolNotRun { tool_id, tool_name, reason, .. }
+                if tool_id == "call-1" && tool_name == "bash" && reason == "Error: refused"),
+            "the outcome names the call and the reason: {seen:?}"
         );
     }
 
@@ -3490,7 +3487,7 @@ pub(crate) mod native_loop_tests {
         drop(agent);
         let mut notices = Vec::new();
         while let Some(event) = event_rx.recv().await {
-            if let AgentMessage::SkillNotice { text } = event {
+            if let AgentMessage::SkillNotice { text } | AgentMessage::TurnStopped { text } = event {
                 notices.push(text);
             }
         }
@@ -3926,7 +3923,7 @@ pub(crate) mod native_loop_tests {
         let seen = collector.await.unwrap();
         assert!(
             seen.iter()
-                .any(|m| matches!(m, AgentMessage::SkillNotice { .. })),
+                .any(|m| matches!(m, AgentMessage::TurnStopped { .. })),
             "the repetition notice is what the person sees"
         );
         let full_context = seen.iter().any(|m| {

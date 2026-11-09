@@ -391,6 +391,17 @@ pub enum ServerMessage {
         session_id: String,
     },
 
+    // A call the turn decided not to run. Sent instead of `tool_request` to a
+    // client that runs tools: a request there is permission to run, and a
+    // refused call must never be one. Clients that do not know it ignore it.
+    ToolNotRun {
+        id: String,
+        name: String,
+        args: serde_json::Value,
+        reason: String,
+        session_id: String,
+    },
+
     // Server notifies about tool being executed — { "type": "tool_request", "id": "...", "name": "ReadFile", "args": {...}, "requires_approval": true, "session_id": "..." }
     ToolRequest {
         id: String,

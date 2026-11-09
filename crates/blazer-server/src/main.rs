@@ -4334,6 +4334,56 @@ async fn handle_client_message(
                                 Some(server_msg) // server executes (always for server-side tools)
                             }
                         }
+                        AgentMessage::ToolNotRun {
+                            tool_id,
+                            tool_name,
+                            args,
+                            reason,
+                        } => {
+                            let handle = state_c.session_manager.get(&sid).await;
+                            let client_runs =
+                                handle.as_ref().map_or(false, |h| h.client_executes_tools);
+                            if client_runs {
+                                // A client that runs tools gets the outcome, never a
+                                // request: a request there is permission to run.
+                                Some(ServerMessage::ToolNotRun {
+                                    id: tool_id,
+                                    name: tool_name,
+                                    args,
+                                    reason,
+                                    session_id: sid,
+                                })
+                            } else {
+                                // Nothing on this side runs a tool it is sent, so the
+                                // request is only a row for the web to show, followed
+                                // by the failed result that closes it.
+                                let request = ServerMessage::ToolRequest {
+                                    id: tool_id.clone(),
+                                    name: tool_name,
+                                    args,
+                                    requires_approval: false,
+                                    risk_warning: None,
+                                    session_id: sid.clone(),
+                                };
+                                match serde_json::to_string(&request) {
+                                    Ok(json) => {
+                                        let _ = tx_c.send(WsMessage::Text(json.into()));
+                                    }
+                                    Err(e) => warn!("Failed to serialize ToolRequest: {}", e),
+                                }
+                                Some(ServerMessage::ToolResult {
+                                    id: tool_id,
+                                    output: String::new(),
+                                    session_id: sid,
+                                    success: false,
+                                    error: Some(reason),
+                                })
+                            }
+                        }
+                        AgentMessage::TurnStopped { text } => Some(ServerMessage::SkillNotice {
+                            text,
+                            session_id: sid,
+                        }),
                         AgentMessage::ToolCompleted { tool_id, result } => {
                             Some(ServerMessage::ToolResult {
                                 id: tool_id,

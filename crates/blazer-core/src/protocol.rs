@@ -130,6 +130,22 @@ pub enum AgentMessage {
         risk_warning: Option<String>,
     },
 
+    /// A call the turn decided not to run (refused, or stopped before it
+    /// started). This is an outcome, not a request: it is never a
+    /// `ToolRequest`, because a client that runs tools would run a request.
+    /// The reason is what the person sees on the row.
+    ToolNotRun {
+        tool_id: String,
+        tool_name: String,
+        args: serde_json::Value,
+        reason: String,
+    },
+
+    /// The turn was ended by the agent, not finished by the model: the repetition
+    /// brake stopped it. Unlike a plain notice, the reply still streaming is
+    /// closed before this text, so the text lands after the reply it explains.
+    TurnStopped { text: String },
+
     /// P11 — early tool name announcement. Emitted as soon as the
     /// ThinkingParser sees the start of a `<tool_call>{"name": "X", …}`
     /// block, before the block is complete. Lets the client show

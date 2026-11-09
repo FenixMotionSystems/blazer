@@ -1032,9 +1032,13 @@ impl App {
                 }
             }
             AgentMessage::SkillNotice { text } => {
-                // A notice that arrives while a reply is streaming belongs after
-                // that reply. Seal the reply first, or the notice lands above the
-                // message it closes and the calls that follow read as after it.
+                self.push_system_message_to(session_id, text);
+            }
+            // The brake ended the turn. The reply and its not-run rows are still
+            // streaming, so close them first: the notice explains them and must
+            // land after them. Only this notice does that; an ordinary notice
+            // (a skill proposal, say) can arrive mid-reply and must not split it.
+            AgentMessage::TurnStopped { text } => {
                 let reply_in_progress = self
                     .sessions
                     .get(session_id)
@@ -1048,6 +1052,43 @@ impl App {
                     self.seal_streaming_message(session_id, is_active);
                 }
                 self.push_system_message_to(session_id, text);
+            }
+            // A call the turn decided not to run. It is shown as a finished row
+            // that failed with the reason. It is never a request: nothing here
+            // asks for approval or runs the tool.
+            AgentMessage::ToolNotRun {
+                tool_id,
+                tool_name,
+                args,
+                reason,
+            } => {
+                let reply_in_progress = self
+                    .sessions
+                    .get(session_id)
+                    .and_then(|s| s.streaming_response.as_ref())
+                    .is_some_and(|stream| {
+                        !stream.content.trim().is_empty() || !stream.thinking.trim().is_empty()
+                    });
+                if reply_in_progress {
+                    self.seal_streaming_message(session_id, is_active);
+                }
+                if let Some(s) = self.sessions.get_mut(session_id) {
+                    if s.streaming_response.is_none() {
+                        s.streaming_response = Some(StreamingResponse::new());
+                    }
+                    if let Some(ref mut stream) = s.streaming_response {
+                        let tool = Self::ensure_tool_entry(stream, &tool_id, &tool_name, args);
+                        tool.status = ToolStatus::Error {
+                            message: reason.clone(),
+                        };
+                        tool.result = Some(ToolExecutionResult {
+                            success: false,
+                            output: String::new(),
+                            error: Some(reason),
+                            metadata: ToolMetadata::default(),
+                        });
+                    }
+                }
             }
             AgentMessage::SkillProposal {
                 id,
@@ -1547,28 +1588,16 @@ mod repetition_stop_display_tests {
         );
         app.handle_session_agent_message(
             &sid,
-            AgentMessage::ToolRequest {
+            AgentMessage::ToolNotRun {
                 tool_id: "edit-1".into(),
                 tool_name: "edit_file".into(),
                 args: serde_json::json!({"path": "a.txt", "old_string": "x", "new_string": "y"}),
-                requires_approval: false,
-                risk_warning: None,
+                reason: "Not run: this turn ended".into(),
             },
         );
         app.handle_session_agent_message(
             &sid,
-            AgentMessage::ToolCompleted {
-                tool_id: "edit-1".into(),
-                result: blazer_core::protocol::ToolResult {
-                    success: false,
-                    output: String::new(),
-                    error: Some("Not run: this turn ended".into()),
-                },
-            },
-        );
-        app.handle_session_agent_message(
-            &sid,
-            AgentMessage::SkillNotice {
+            AgentMessage::TurnStopped {
                 text: notice.clone(),
             },
         );
@@ -1608,6 +1637,38 @@ mod repetition_stop_display_tests {
             !matches!(tool.status, ToolStatus::Success { .. }),
             "a call that did not run is not shown as ok: {:?}",
             tool.status
+        );
+        assert!(
+            session.pending_approvals.is_empty(),
+            "a call that did not run is never offered for approval"
+        );
+    }
+
+    /// A notice that is not the end of a turn (a skill proposal, say) arrives
+    /// mid-reply. It must not close the reply: the text that follows still
+    /// belongs to it.
+    #[test]
+    fn an_ordinary_notice_mid_reply_does_not_split_the_reply() {
+        let mut app = App::default();
+        let sid = app.active_session_id.clone().expect("default session");
+        app.handle_session_agent_message(&sid, AgentMessage::ResponseChunk("Sigo".into()));
+        app.handle_session_agent_message(
+            &sid,
+            AgentMessage::SkillNotice {
+                text: "aviso".into(),
+            },
+        );
+        app.handle_session_agent_message(&sid, AgentMessage::ResponseChunk(" pensando".into()));
+
+        let session = &app.sessions[&sid];
+        let stream = session
+            .streaming_response
+            .as_ref()
+            .expect("the reply is still streaming");
+        assert_eq!(stream.content, "Sigo pensando");
+        assert!(
+            session.messages.iter().all(|m| m.content != "Sigo"),
+            "the reply was not sealed early"
         );
     }
 }
