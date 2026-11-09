@@ -1612,12 +1612,15 @@ impl Agent {
 
                 // Doom-loop detection: if this batch of tool calls matches the previous
                 // two batches, the model is stuck. Force user approval to break the cycle.
-                let output_loop = self.repeat_guard.take_output_loop();
+                // `repeated_result` names the tool and target whose result came
+                // back too often. It is about the calls already run, not the
+                // batch below, so the stop must not blame that batch's tools.
+                let repeated_result = self.repeat_guard.take_output_loop();
                 let doom_loop_detected = {
                     let batch_sig = batch_signature(&tool_calls);
                     push_signature(&mut self.recent_toolcall_signatures, batch_sig);
                     is_doom_loop(&self.recent_toolcall_signatures)
-                } || output_loop;
+                } || repeated_result.is_some();
                 if doom_loop_detected {
                     tracing::warn!(
                         "doom loop detected: same tool batch repeated 3 times, forcing approval"
@@ -1656,8 +1659,8 @@ impl Agent {
                             );
                         }
                         self.history.push(ChatMessage::text("user", block));
-                        let notice = if output_loop {
-                            output_repetition_notice(&names)
+                        let notice = if let Some(repeated) = &repeated_result {
+                            output_repetition_notice(repeated)
                         } else {
                             repetition_notice(repeats, &names)
                         };
@@ -3325,6 +3328,120 @@ pub(crate) mod native_loop_tests {
         }
         assert!(stopped, "the brake fired");
         assert!(ended, "and the turn said it was over");
+    }
+
+    fn one_call(id: &str, name: &str, arguments: serde_json::Value) -> Vec<StreamEvent> {
+        vec![
+            StreamEvent::ToolCalls(vec![NativeToolCall {
+                id: id.into(),
+                name: name.into(),
+                arguments,
+            }]),
+            done(),
+        ]
+    }
+
+    /// Runs a scripted turn in Yolo and returns every notice the person sees,
+    /// and the provider, so a test can count the model calls that were made.
+    async fn notices_of_scripted_turn(
+        dir: &std::path::Path,
+        session: &str,
+        scripts: Vec<Vec<StreamEvent>>,
+    ) -> (Vec<String>, Arc<ScriptedProvider>) {
+        let provider = Arc::new(ScriptedProvider::new(scripts));
+        let (event_tx, mut event_rx) = mpsc::channel(512);
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.to_path_buf())
+            .session_id(session.into())
+            .permission_mode(PermissionMode::Yolo)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("agent builds");
+        agent.run_with_images("busca".into(), vec![]).await.unwrap();
+        drop(agent);
+        let mut notices = Vec::new();
+        while let Some(event) = event_rx.recv().await {
+            if let AgentMessage::SkillNotice { text } = event {
+                notices.push(text);
+            }
+        }
+        (notices, provider)
+    }
+
+    /// 09-11, item 9: the turn was stopped and the notice named `todo_create`,
+    /// which had never run. Five searches with five different patterns that
+    /// all came back empty were counted as one result repeated, because the
+    /// identity of a search ignored what it searched for. Different questions
+    /// with the same empty answer are not a loop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn different_searches_with_the_same_empty_answer_are_not_a_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("f.txt"), "hola\n").unwrap();
+        let path = dir.path().display().to_string();
+        let mut scripts: Vec<Vec<StreamEvent>> = ["fn a", "fn b", "struct c", "enum d", "impl e"]
+            .iter()
+            .enumerate()
+            .map(|(i, pattern)| {
+                one_call(
+                    &format!("call_{i}"),
+                    "grep",
+                    serde_json::json!({"pattern": pattern, "path": path}),
+                )
+            })
+            .collect();
+        scripts.push(one_call(
+            "call_todo",
+            "todo_create",
+            serde_json::json!({"list_name": "busqueda", "items": ["buscar"]}),
+        ));
+        let (notices, _) = notices_of_scripted_turn(dir.path(), "grep-empty", scripts).await;
+        assert!(
+            notices.iter().all(|n| !n.contains("Turno detenido")),
+            "nothing repeated: {notices:?}"
+        );
+    }
+
+    /// 09-11, item 9, the other half: when a result really does repeat, the
+    /// notice names the tool whose result repeated, not the batch that happened
+    /// to be pending when the stop was decided. Here bash returns the same
+    /// output for five different commands, and the pending call is
+    /// `todo_create`, which never runs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_repetition_stop_names_the_tool_whose_result_repeated() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut scripts: Vec<Vec<StreamEvent>> = [
+            "echo same",
+            "printf 'same\\n'",
+            "true && echo same",
+            "echo same #1",
+            "echo same #2",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, command)| {
+            one_call(
+                &format!("call_{i}"),
+                "bash",
+                serde_json::json!({"command": command}),
+            )
+        })
+        .collect();
+        scripts.push(one_call(
+            "call_todo",
+            "todo_create",
+            serde_json::json!({"list_name": "pendiente", "items": ["nada"]}),
+        ));
+        let (notices, _) = notices_of_scripted_turn(dir.path(), "repeat-names", scripts).await;
+        let stop = notices
+            .iter()
+            .find(|n| n.contains("Turno detenido"))
+            .unwrap_or_else(|| panic!("the repeated result stops the turn: {notices:?}"));
+        assert!(stop.contains("(bash)"), "names what repeated: {stop}");
+        assert!(
+            !stop.contains("todo_create"),
+            "must not blame the call that never ran: {stop}"
+        );
     }
 
     /// 2026-10-26: a prose compaction kept the summary AND the latest turns
