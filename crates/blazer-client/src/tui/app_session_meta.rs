@@ -28,9 +28,12 @@ impl App {
     pub(super) fn set_active_session_mode(&mut self, new_mode: &str) {
         let is_coordinator =
             self.active_session_id.is_some() && self.swarm_coordinator_id == self.active_session_id;
-        let session_id = self.active_session_id.clone();
+        // The transcript on disk is named by the session's own id
+        // (`TuiSessionState.session`), not by the TUI key in `active_session_id`.
+        let mut session_id = None;
         if let Some(s) = self.active_session_mut() {
             s.mode = new_mode.to_string();
+            session_id = s.session.as_ref().map(|entry| entry.id.clone());
             if let Some(tx) = s.agent_host_tx.as_ref().filter(|_| !is_coordinator) {
                 let _ = tx.send(blazer_core::protocol::HostMessage::SetPermissionMode {
                     mode: super::session_mode::permission_mode_for(new_mode),

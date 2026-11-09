@@ -825,6 +825,28 @@ impl App {
         self.scroll_to_bottom();
     }
 
+    /// A system notice for the session that emitted the event. Agent events
+    /// from a background session must not land in whichever session is
+    /// focused; only a focused session follows the bottom.
+    pub(super) fn push_system_message_to(&mut self, session_id: &str, content: impl Into<String>) {
+        let is_active = self.active_session_id.as_deref() == Some(session_id);
+        if let Some(s) = self.sessions.get_mut(session_id) {
+            s.messages.push(ChatMessage {
+                id: uuid::Uuid::new_v4().to_string(),
+                role: MessageRole::System,
+                content: content.into(),
+                thinking: None,
+                tools: vec![],
+                attachments: vec![],
+                kind: None,
+                timestamp: chrono::Local::now().into(),
+            });
+        }
+        if is_active {
+            self.scroll_to_bottom();
+        }
+    }
+
     pub(super) fn push_user_message(&mut self, content: impl Into<String>) {
         if let Some(s) = self.active_session_mut() {
             s.messages.push(ChatMessage {
@@ -956,6 +978,13 @@ impl App {
         self.last_response_tokens_used = 0;
         self.last_input_tokens = 0;
         self.last_output_tokens = 0;
+        self.reset_view_state();
+    }
+
+    /// The App-global view state a fresh conversation starts from. Nothing
+    /// here belongs to a running generation, so `start_new_session` may use it
+    /// while another session keeps generating.
+    pub(super) fn reset_view_state(&mut self) {
         self.modal = None;
         self.modal_scroll = 0;
         self.command_menu_selected = None;
@@ -1187,19 +1216,30 @@ impl App {
     pub(super) fn start_new_session(&mut self, reason: Option<&str>) {
         let name = format!("Blazer Session {}", chrono::Local::now().format("%H:%M"));
         let now = chrono::Utc::now().to_rfc3339();
-        if let Some(s) = self.active_session_mut() {
-            s.session = Some(SessionIndexEntry {
-                id: uuid::Uuid::new_v4().to_string(),
-                title: Some(name.clone()),
-                preview: None,
-                project_dir: Some(Self::current_workspace_dir().to_string_lossy().to_string()),
-                agent_slug: None,
-                parent_session_id: None,
-                created_at: now.clone(),
-                last_updated: now,
-            });
+        let index_entry = SessionIndexEntry {
+            id: uuid::Uuid::new_v4().to_string(),
+            title: Some(name.clone()),
+            preview: None,
+            project_dir: Some(Self::current_workspace_dir().to_string_lossy().to_string()),
+            agent_slug: None,
+            parent_session_id: None,
+            created_at: now.clone(),
+            last_updated: now,
+        };
+        if self.active_session().is_some_and(|s| s.is_agent_running) {
+            // A generation is still running in the focused session. Its events
+            // are routed by this session's key, so reusing that key made the
+            // running answer stream into the new, empty conversation. The new
+            // conversation gets a key of its own; the running one keeps its
+            // transcript, host channel and server stream and carries on.
+            self.new_session();
+            self.reset_view_state();
+        } else {
+            self.reset_runtime_state();
         }
-        self.reset_runtime_state();
+        if let Some(s) = self.active_session_mut() {
+            s.session = Some(index_entry);
+        }
         self.add_welcome_message();
         if let Some(reason) = reason {
             self.push_system_message(reason);

@@ -1032,7 +1032,7 @@ impl App {
                 }
             }
             AgentMessage::SkillNotice { text } => {
-                self.push_system_message(text);
+                self.push_system_message_to(session_id, text);
             }
             AgentMessage::SkillProposal {
                 id,
@@ -1045,15 +1045,15 @@ impl App {
                     &[("id", &id), ("name", &name), ("description", &description)],
                 )
                 .into_owned();
-                self.offer_skill_proposal(&id, text);
+                self.offer_skill_proposal_in(session_id, &id, text);
             }
             AgentMessage::TodoUpdated { items } => {
-                if let Some(s) = self.active_session_mut() {
+                if let Some(s) = self.sessions.get_mut(session_id) {
                     s.todos = items;
                 }
             }
             AgentMessage::Compacting => {
-                if let Some(s) = self.active_session_mut() {
+                if let Some(s) = self.sessions.get_mut(session_id) {
                     s.compacting_since = Some(std::time::Instant::now());
                 }
             }
@@ -1072,12 +1072,19 @@ impl App {
                 // (`tokens_after`), so that is what the header shows until
                 // the next real LLM turn produces a fresh real count
                 // (compaction redesign point 5, 2026-09-28).
-                self.last_input_tokens = tokens_after as u64;
-                self.last_output_tokens = 0;
-                self.last_response_tokens_used = tokens_after;
+                if let Some(s) = self.sessions.get_mut(session_id) {
+                    s.last_input_tokens = tokens_after as u64;
+                    s.last_output_tokens = 0;
+                    s.last_response_tokens_used = tokens_after;
+                }
+                if is_active {
+                    self.last_input_tokens = tokens_after as u64;
+                    self.last_output_tokens = 0;
+                    self.last_response_tokens_used = tokens_after;
+                }
                 let marker_content =
                     Self::compaction_marker_content(&self.lang, &summary, report.as_ref());
-                if let Some(s) = self.active_session_mut() {
+                if let Some(s) = self.sessions.get_mut(session_id) {
                     s.compacting_since = None;
                     // Exactly one marker entry appended — never a clear,
                     // truncate or replace of `s.messages` (point 2): the
@@ -1115,11 +1122,14 @@ impl App {
                     _ => "chat",
                 };
                 if tui_mode != "swarm" {
-                    let session_id = self.active_session_id.clone();
-                    if let Some(s) = self.active_session_mut() {
+                    // The transcript on disk is named by the session's own id
+                    // (`TuiSessionState.session`), not by this TUI key.
+                    let mut stored_id = None;
+                    if let Some(s) = self.sessions.get_mut(session_id) {
                         s.mode = tui_mode.to_string();
+                        stored_id = s.session.as_ref().map(|entry| entry.id.clone());
                     }
-                    if let Some(id) = session_id {
+                    if let Some(id) = stored_id {
                         super::session_mode::persist_session_mode(
                             &Self::local_sessions_dir(),
                             &id,
@@ -1128,12 +1138,12 @@ impl App {
                     }
                 }
                 let msg = tr!(self, "mode-changed-to", mode = tui_mode).into_owned();
-                self.push_system_message(msg);
+                self.push_system_message_to(session_id, msg);
             }
             AgentMessage::GoalActivated { objective } => {
                 self.active_goal_objective = Some(objective.clone());
                 let msg = tr!(self, "goal-activated", objective = objective).into_owned();
-                self.push_system_message(msg);
+                self.push_system_message_to(session_id, msg);
             }
             AgentMessage::GoalFinished {
                 objective,
@@ -1157,7 +1167,7 @@ impl App {
                     )
                 }
                 .into_owned();
-                self.push_system_message(msg);
+                self.push_system_message_to(session_id, msg);
             }
             AgentMessage::SwarmMemberAdded {
                 session_id: child_session_id,
@@ -2151,5 +2161,171 @@ impl App {
                 s.tool_start_times.clear();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod background_session_isolation_tests {
+    use super::*;
+    use crate::tui::session_state::TuiSessionState;
+    use blazer_core::todo::{TodoItem, TodoPriority, TodoStatus};
+
+    /// A top-level session with a generation in flight, as `handle_submit_kind`
+    /// leaves it. The receiver is returned so the host channel stays open.
+    fn start_running_generation(
+        app: &mut App,
+        key: &str,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<blazer_core::protocol::HostMessage> {
+        let (host_tx, host_rx) = tokio::sync::mpsc::unbounded_channel();
+        let s = app.sessions.get_mut(key).expect("session exists");
+        s.is_agent_running = true;
+        s.agent_host_tx = Some(host_tx);
+        s.streaming_response = Some(StreamingResponse::new());
+        app.status = AppStatus::Generating;
+        host_rx
+    }
+
+    fn todo(title: &str) -> TodoItem {
+        TodoItem {
+            id: 1,
+            title: title.into(),
+            status: TodoStatus::Pending,
+            priority: TodoPriority::Medium,
+            created_at: 0,
+            completed_at: None,
+        }
+    }
+
+    #[test]
+    fn slash_new_while_a_generation_runs_leaves_that_generation_in_its_own_session() {
+        let mut app = App::default();
+        let a = app.active_session_id.clone().expect("default session");
+        let _host_rx = start_running_generation(&mut app, &a);
+
+        app.handle_command("/new");
+
+        let b = app.active_session_id.clone().expect("active session");
+        assert_ne!(a, b, "/new must not reuse the running session's panel");
+
+        // A's agent keeps streaming into A, even while B is the focused session.
+        app.handle_session_agent_message(&a, AgentMessage::ResponseChunk("hola".into()));
+        assert_eq!(
+            app.sessions[&a]
+                .streaming_response
+                .as_ref()
+                .map(|s| s.content.as_str()),
+            Some("hola")
+        );
+
+        // B is clean and independent of A.
+        let fresh = &app.sessions[&b];
+        assert!(fresh.streaming_response.is_none(), "text leaked into B");
+        assert!(fresh.messages.iter().all(|m| !m.content.contains("hola")));
+        assert!(!fresh.is_agent_running);
+
+        // A is still running and still reachable for steering and cancel.
+        assert!(app.sessions[&a].is_agent_running);
+        assert!(app.sessions[&a].agent_host_tx.is_some());
+    }
+
+    #[test]
+    fn todo_update_lands_in_the_session_that_emitted_it() {
+        let mut app = App::default();
+        let a = app.active_session_id.clone().expect("default session");
+        let b = "fresh-session".to_string();
+        app.sessions
+            .insert(b.clone(), TuiSessionState::new(b.clone()));
+        app.active_session_id = Some(b.clone());
+
+        app.handle_session_agent_message(
+            &a,
+            AgentMessage::TodoUpdated {
+                items: vec![todo("tarea de A")],
+            },
+        );
+
+        assert_eq!(app.sessions[&a].todos.len(), 1, "A lost its todo list");
+        assert!(app.sessions[&b].todos.is_empty(), "A's todos leaked into B");
+    }
+
+    #[test]
+    fn skill_notices_and_proposals_land_in_the_session_that_emitted_them() {
+        let mut app = App::default();
+        let a = app.active_session_id.clone().expect("default session");
+        let b = "fresh-session".to_string();
+        app.sessions
+            .insert(b.clone(), TuiSessionState::new(b.clone()));
+        app.active_session_id = Some(b.clone());
+
+        app.handle_session_agent_message(
+            &a,
+            AgentMessage::SkillProposal {
+                id: "P1".into(),
+                name: "rune-gui-spike".into(),
+                description: "descripcion de A".into(),
+            },
+        );
+        app.handle_session_agent_message(
+            &a,
+            AgentMessage::SkillNotice {
+                text: "aviso de A".into(),
+            },
+        );
+
+        let a_messages = &app.sessions[&a].messages;
+        assert!(
+            a_messages
+                .iter()
+                .any(|m| m.content.contains("rune-gui-spike")),
+            "A's skill proposal is missing from A"
+        );
+        assert!(a_messages.iter().any(|m| m.content == "aviso de A"));
+        assert!(
+            app.sessions[&b].messages.is_empty(),
+            "A's skill proposal or notice leaked into B"
+        );
+    }
+
+    #[test]
+    fn compaction_events_land_in_the_session_that_compacted() {
+        let mut app = App::default();
+        let a = app.active_session_id.clone().expect("default session");
+        let b = "fresh-session".to_string();
+        app.sessions
+            .insert(b.clone(), TuiSessionState::new(b.clone()));
+        app.active_session_id = Some(b.clone());
+
+        app.handle_session_agent_message(&a, AgentMessage::Compacting);
+        assert!(app.sessions[&a].compacting_since.is_some());
+        assert!(app.sessions[&b].compacting_since.is_none());
+
+        app.handle_session_agent_message(
+            &a,
+            AgentMessage::Compacted {
+                messages_compacted: 4,
+                tokens_before: 90_000,
+                tokens_after: 12_000,
+                part: 1,
+                session_id: a.clone(),
+                summary: "resumen de A".into(),
+                report: None,
+            },
+        );
+
+        assert!(app.sessions[&a].compacting_since.is_none());
+        assert!(
+            app.sessions[&a]
+                .messages
+                .iter()
+                .any(|m| m.content.contains("resumen de A")),
+            "A's compaction marker is missing from A"
+        );
+        assert!(
+            app.sessions[&b].messages.is_empty(),
+            "A's compaction marker leaked into B"
+        );
+        // The focused session's header counters belong to B, so A's
+        // post-compaction size must not overwrite them.
+        assert_eq!(app.last_input_tokens, 0);
     }
 }

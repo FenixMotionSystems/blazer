@@ -26,16 +26,26 @@ impl App {
     /// it. The message is tagged with the proposal id; offering the same one
     /// twice (the session reopened while it was on screen) adds nothing.
     pub(super) fn offer_skill_proposal(&mut self, id: &str, text: String) {
+        if let Some(key) = self.active_session_id.clone() {
+            self.offer_skill_proposal_in(&key, id, text);
+        }
+    }
+
+    /// Offer a proposal in the session that proposed it (an agent event's
+    /// session), not in whichever session happens to be focused.
+    pub(super) fn offer_skill_proposal_in(&mut self, session_id: &str, id: &str, text: String) {
         let kind = format!("{SKILL_PROPOSAL_KIND}{id}");
         let already = self
-            .active_session()
+            .sessions
+            .get(session_id)
             .is_some_and(|s| s.messages.iter().any(|m| m.kind.as_deref() == Some(&kind)));
         if already {
             return;
         }
-        self.push_system_message(text);
+        self.push_system_message_to(session_id, text);
         if let Some(message) = self
-            .active_session_mut()
+            .sessions
+            .get_mut(session_id)
             .and_then(|s| s.messages.last_mut())
         {
             message.kind = Some(kind);
