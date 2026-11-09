@@ -369,6 +369,165 @@ mod altgr_tests {
     }
 }
 
+/// Pastes that arrive as a stream of key presses instead of one paste event.
+///
+/// On Windows crossterm reads the console API, which never reports bracketed
+/// paste: pasted text comes in as very fast key presses and every line break
+/// as Enter, so each line was sent as its own message. Nobody types three
+/// characters under 8 ms apart; once that happens, an Enter inside the burst
+/// (or shortly after it) is a line break, not "send". Same idea as Codex's
+/// paste-burst detection, written for Blazer.
+#[derive(Default)]
+struct PasteBurst {
+    last_char_at: Option<Instant>,
+    fast_chars: u16,
+    newline_until: Option<Instant>,
+}
+
+impl PasteBurst {
+    const CHAR_INTERVAL: Duration = Duration::from_millis(8);
+    const MIN_FAST_CHARS: u16 = 3;
+    const ENTER_WINDOW: Duration = Duration::from_millis(120);
+
+    fn classify(&mut self, key: KeyEvent, now: Instant) -> KeyEvent {
+        match key.code {
+            KeyCode::Char(_)
+                if !key.modifiers.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                let fast = self
+                    .last_char_at
+                    .is_some_and(|last| now.saturating_duration_since(last) <= Self::CHAR_INTERVAL);
+                self.fast_chars = if fast { self.fast_chars.saturating_add(1) } else { 1 };
+                self.last_char_at = Some(now);
+                if self.fast_chars >= Self::MIN_FAST_CHARS || self.in_window(now) {
+                    self.newline_until = Some(now + Self::ENTER_WINDOW);
+                }
+                key
+            }
+            KeyCode::Enter if key.modifiers == KeyModifiers::NONE && self.in_window(now) => {
+                self.newline_until = Some(now + Self::ENTER_WINDOW);
+                self.last_char_at = Some(now);
+                KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT)
+            }
+            _ => {
+                self.fast_chars = 0;
+                self.last_char_at = None;
+                self.newline_until = None;
+                key
+            }
+        }
+    }
+
+    fn in_window(&self, now: Instant) -> bool {
+        self.newline_until.is_some_and(|until| now <= until)
+    }
+}
+
+#[cfg(test)]
+mod paste_burst_tests {
+    use super::PasteBurst;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use std::time::{Duration, Instant};
+
+    fn ch(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE)
+    }
+    fn enter() -> KeyEvent {
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn enter_inside_a_fast_burst_is_a_line_break() {
+        let mut burst = PasteBurst::default();
+        let t0 = Instant::now();
+        for (i, c) in "hola".chars().enumerate() {
+            burst.classify(ch(c), t0 + Duration::from_millis(i as u64));
+        }
+        let key = burst.classify(enter(), t0 + Duration::from_millis(5));
+        assert_eq!(key.modifiers, KeyModifiers::SHIFT);
+        // The next pasted line keeps the window open, and so does its Enter.
+        for (i, c) in "adios".chars().enumerate() {
+            burst.classify(ch(c), t0 + Duration::from_millis(6 + i as u64));
+        }
+        let key = burst.classify(enter(), t0 + Duration::from_millis(12));
+        assert_eq!(key.modifiers, KeyModifiers::SHIFT);
+    }
+
+    #[test]
+    fn enter_after_normal_typing_still_sends() {
+        let mut burst = PasteBurst::default();
+        let t0 = Instant::now();
+        for (i, c) in "hola".chars().enumerate() {
+            burst.classify(ch(c), t0 + Duration::from_millis(150 * i as u64));
+        }
+        let key = burst.classify(enter(), t0 + Duration::from_millis(700));
+        assert_eq!(key.modifiers, KeyModifiers::NONE);
+    }
+
+    #[test]
+    fn enter_well_after_a_paste_sends() {
+        let mut burst = PasteBurst::default();
+        let t0 = Instant::now();
+        for (i, c) in "hola".chars().enumerate() {
+            burst.classify(ch(c), t0 + Duration::from_millis(i as u64));
+        }
+        let key = burst.classify(enter(), t0 + Duration::from_millis(500));
+        assert_eq!(key.modifiers, KeyModifiers::NONE);
+    }
+
+    #[test]
+    fn two_quick_chars_are_not_a_paste() {
+        let mut burst = PasteBurst::default();
+        let t0 = Instant::now();
+        burst.classify(ch('o'), t0);
+        burst.classify(ch('k'), t0 + Duration::from_millis(3));
+        let key = burst.classify(enter(), t0 + Duration::from_millis(6));
+        assert_eq!(key.modifiers, KeyModifiers::NONE);
+    }
+}
+
+/// `\` right before the cursor + Enter: the `\` becomes a line break and
+/// nothing is sent. `cursor` is a byte index, as everywhere in the input.
+fn backslash_enter_to_newline(input: &mut String, cursor: &mut usize) -> bool {
+    if *cursor == 0 || *cursor > input.len() || input.as_bytes()[*cursor - 1] != b'\\' {
+        return false;
+    }
+    input.replace_range(*cursor - 1..*cursor, "\n");
+    true
+}
+
+#[cfg(test)]
+mod backslash_enter_tests {
+    use super::backslash_enter_to_newline;
+
+    #[test]
+    fn a_trailing_backslash_becomes_a_line_break() {
+        let mut input = String::from("hola\\");
+        let mut cursor = input.len();
+        assert!(backslash_enter_to_newline(&mut input, &mut cursor));
+        assert_eq!(input, "hola\n");
+        assert_eq!(cursor, 5);
+    }
+
+    #[test]
+    fn a_backslash_in_the_middle_breaks_where_the_cursor_is() {
+        let mut input = String::from("ab\\cd");
+        let mut cursor = 3;
+        assert!(backslash_enter_to_newline(&mut input, &mut cursor));
+        assert_eq!(input, "ab\ncd");
+    }
+
+    #[test]
+    fn without_a_backslash_enter_still_sends() {
+        let mut input = String::from("E:\\fenix");
+        let mut cursor = input.len();
+        assert!(!backslash_enter_to_newline(&mut input, &mut cursor));
+        let mut empty = String::new();
+        let mut zero = 0;
+        assert!(!backslash_enter_to_newline(&mut empty, &mut zero));
+    }
+}
+
 /// Windows reports AltGr as CONTROL+ALT (sometimes with SHIFT). On a Spanish
 /// layout `\ @ # [ ] { } | €` are typed that way, and the text-input arms only
 /// accept plain or Shift-only characters, so they were silently dropped. A
@@ -432,6 +591,7 @@ where
     migrate_legacy_global_skills();
 
     let mut app = App::new();
+    let mut paste_burst = PasteBurst::default();
 
     // Resume a previous session if requested via --resume <id>
     if let Some(ref id) = resume_session_id {
@@ -1165,6 +1325,9 @@ where
                             // From here on every arm sees the key as the user meant
                             // it: AltGr punctuation is a plain character.
                             let key = normalize_altgr(key);
+                            // A paste that arrived as keystrokes (no bracketed paste,
+                            // e.g. Windows): its line breaks must not send the message.
+                            let key = paste_burst.classify(key, Instant::now());
                             {
                                 let now = Instant::now();
                                 // Sticky: promotes unarmed -> armed, never back.
@@ -1697,6 +1860,16 @@ where
                                             app.command_menu_selected = None;
                                         } else if let Some(selected) = app.mode_menu_selected {
                                             app.apply_mode_selection(selected);
+                                        } else if app.active_session().is_some_and(|s| {
+                                            s.pending_user_question.is_none()
+                                                && s.pending_approvals.is_empty()
+                                        }) && app.active_session_mut().is_some_and(|s| {
+                                            backslash_enter_to_newline(&mut s.input, &mut s.input_cursor)
+                                        }) {
+                                            // `\` + Enter is a line break (Claude Code's
+                                            // convention). Terminals that cannot tell
+                                            // Shift+Enter apart, such as VS Code's, are
+                                            // set up to send exactly that.
                                         } else if !app.prompt_armed
                                             && app.active_session().is_some_and(|s| {
                                                 s.pending_user_question.is_some()
