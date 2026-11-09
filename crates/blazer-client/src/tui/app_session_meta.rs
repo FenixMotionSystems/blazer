@@ -83,14 +83,9 @@ impl App {
         if let Some(title) = entry.title.as_deref().filter(|t| !t.trim().is_empty()) {
             return Some(title.to_string());
         }
-        let attempts = self
-            .session_title_attempts
-            .get(&entry.id)
-            .copied()
-            .unwrap_or(0);
-        if session_title_attempt_allowed(attempts) {
-            return None;
-        }
+        // Display only, and shown while a title is still pending too: the
+        // first message says more than a generic "no session" placeholder.
+        // Nothing is written, so later title attempts are not blocked.
         naming_inputs(&session.messages)
             .0
             .map(|first| normalize_inline_text(&first))
@@ -786,7 +781,7 @@ mod tests {
     }
 
     #[test]
-    fn before_the_budget_is_spent_the_header_shows_no_fallback() {
+    fn while_a_title_is_pending_the_header_shows_the_first_message() {
         let mut app = App::default();
         {
             let now = chrono::Utc::now().to_rfc3339();
@@ -805,7 +800,9 @@ mod tests {
         }
         app.session_title_attempts
             .insert("s1".into(), SESSION_TITLE_MAX_ATTEMPTS - 1);
-        assert_eq!(app.visible_session_title(), None);
+        assert_eq!(app.visible_session_title().as_deref(), Some("hola"));
+        // Display only: nothing was written as the session's title.
+        assert!(app.active_session().unwrap().session.as_ref().unwrap().title.is_none());
     }
 
     #[test]
