@@ -383,6 +383,11 @@ pub struct Agent {
     /// Set once we've proposed keeping the workspace this session, so the prompt
     /// to persist is offered at most once (no nagging every turn).
     workspace_keep_proposed: bool,
+    /// The distinct tool batches of this turn, by signature. The reflection gate
+    /// counts these, so one batch repeated five times is not "five steps".
+    turn_toolcall_batches: std::collections::HashSet<String>,
+    /// Rations the post-turn skill reflection across the session's turns.
+    skill_reflection_cadence: skill_reflection::ReflectionCadence,
 }
 
 #[derive(Debug, Clone)]

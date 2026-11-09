@@ -1234,6 +1234,8 @@ impl AgentBuilder {
             skills_used_this_turn: Vec::new(),
             workspace_exec_used_this_turn: false,
             workspace_keep_proposed: false,
+            turn_toolcall_batches: std::collections::HashSet::new(),
+            skill_reflection_cadence: Default::default(),
             oracle_used_this_turn: false,
         })
     }

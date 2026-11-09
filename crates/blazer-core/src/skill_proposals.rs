@@ -150,6 +150,16 @@ impl SkillProposals {
             .find(|p| p.status == ProposalStatus::Pending)
     }
 
+    /// True while a proposal still waits for the person's answer: offered or
+    /// not yet offered, and neither saved nor rejected. The skill reflection
+    /// holds back new proposals while this is true, so the person is never
+    /// asked two questions about skills at once.
+    pub fn has_unresolved(&self) -> bool {
+        self.all()
+            .iter()
+            .any(|p| matches!(p.status, ProposalStatus::Pending | ProposalStatus::Offered))
+    }
+
     /// Skills the person saved from the screen that the agent has not heard
     /// about, marked as told: each reaches it on exactly one turn.
     pub fn take_saved_untold(&self) -> Vec<SkillProposal> {
@@ -286,6 +296,19 @@ mod tests {
         assert_eq!(saved.status, ProposalStatus::Saved);
         assert!(dir.join("SKILL.md").is_file());
         assert!(store.save("P1", library.path()).is_err(), "not twice");
+    }
+
+    #[test]
+    fn a_proposal_awaits_an_answer_until_it_is_saved_or_rejected() {
+        let state = tempfile::tempdir().unwrap();
+        let store = SkillProposals::in_state_dir(state.path());
+        assert!(!store.has_unresolved(), "nothing proposed yet");
+        store.add("a", "general", "A.", "## Steps\n1. a").unwrap();
+        assert!(store.has_unresolved(), "just proposed");
+        store.take_pending();
+        assert!(store.has_unresolved(), "offered, but still not answered");
+        store.set_status("P1", ProposalStatus::Rejected).unwrap();
+        assert!(!store.has_unresolved(), "answered with no");
     }
 
     #[test]
