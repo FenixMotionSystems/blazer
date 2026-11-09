@@ -833,10 +833,59 @@ pub fn update_session_index(session_id: &str, project_dir: Option<&str>) -> anyh
 /// same tmp+rename discipline (see `Session::rewrite_all`).
 fn write_index_atomic(index_path: &Path, entries: &[SessionIndexEntry]) -> anyhow::Result<()> {
     let json = serde_json::to_string_pretty(entries)?;
-    let tmp = index_path.with_extension("json.tmp");
-    std::fs::write(&tmp, json)?;
-    std::fs::rename(&tmp, index_path)?;
+    // Unique per writer: a fixed name let two processes write the same tmp file
+    // and rename an interleaved result into place.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp = index_path.with_file_name(format!(
+        "index.json.{}.{nanos}.tmp",
+        std::process::id()
+    ));
+    if let Err(error) = std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, index_path))
+    {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error.into());
+    }
     Ok(())
+}
+
+/// Read the index for a WRITER. A missing file is an empty index; a file that
+/// exists but does not parse is an error, and the writer must leave it alone.
+/// Treating it as empty (what the readers do) would make the next write erase
+/// every other session from the index.
+fn read_index_for_write(index_path: &Path) -> anyhow::Result<Vec<SessionIndexEntry>> {
+    if !index_path.exists() {
+        return Ok(Vec::new());
+    }
+    let data = std::fs::read_to_string(index_path)
+        .map_err(|e| anyhow::anyhow!("reading {}: {e}", index_path.display()))?;
+    serde_json::from_str(&data).map_err(|e| {
+        anyhow::anyhow!(
+            "{} does not parse, left untouched: {e}",
+            index_path.display()
+        )
+    })
+}
+
+/// Run one read-modify-write of the index while holding an exclusive lock on a
+/// sidecar file. Several TUI processes share one `index.json`; without the lock
+/// two of them read the same version and the later write drops the other's entry.
+fn with_index_lock<T>(
+    base_dir: &Path,
+    body: impl FnOnce() -> anyhow::Result<T>,
+) -> anyhow::Result<T> {
+    std::fs::create_dir_all(base_dir)?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(base_dir.join("index.json.lock"))?;
+    lock.lock()?;
+    let result = body();
+    let _ = lock.unlock();
+    result
 }
 
 /// Delete one session: its directory and its index entry.
@@ -867,14 +916,17 @@ pub fn delete_session_in_dir(base_dir: impl AsRef<Path>, session_id: &str) -> an
 
     let index_path = base_dir.join("index.json");
     if index_path.exists() {
-        let data = std::fs::read_to_string(&index_path).unwrap_or_default();
-        let mut entries: Vec<SessionIndexEntry> = serde_json::from_str(&data).unwrap_or_default();
-        let before = entries.len();
-        entries.retain(|entry| entry.id != session_id);
-        if entries.len() != before {
+        let index_removed = with_index_lock(base_dir, || {
+            let mut entries = read_index_for_write(&index_path)?;
+            let before = entries.len();
+            entries.retain(|entry| entry.id != session_id);
+            if entries.len() == before {
+                return Ok(false);
+            }
             write_index_atomic(&index_path, &entries)?;
-            removed = true;
-        }
+            Ok(true)
+        })?;
+        removed |= index_removed;
     }
 
     Ok(removed)
@@ -900,48 +952,45 @@ pub fn update_session_index_in_dir(
     // below then preserves the existing value).
     let project_dir = project_dir.filter(|&s| is_safe_session_id(s));
 
-    let index_path = base_dir.as_ref().join("index.json");
+    let base_dir = base_dir.as_ref();
+    let index_path = base_dir.join("index.json");
 
-    let mut entries: Vec<SessionIndexEntry> = if index_path.exists() {
-        let data = std::fs::read_to_string(&index_path).unwrap_or_default();
-        serde_json::from_str(&data).unwrap_or_default()
-    } else {
-        Vec::new()
-    };
+    with_index_lock(base_dir, || {
+        let mut entries = read_index_for_write(&index_path)?;
 
-    let ts = now_ts();
-    let title = title.map(|s| s.to_string());
-    let preview = preview.map(|s| s.to_string());
+        let ts = now_ts();
+        let title = title.map(|s| s.to_string());
+        let preview = preview.map(|s| s.to_string());
 
-    if let Some(existing) = entries.iter_mut().find(|e| e.id == session_id) {
-        existing.last_updated = ts;
-        if title.is_some() {
-            existing.title = title;
+        if let Some(existing) = entries.iter_mut().find(|e| e.id == session_id) {
+            existing.last_updated = ts;
+            if title.is_some() {
+                existing.title = title;
+            }
+            if preview.is_some() {
+                existing.preview = preview;
+            }
+            if project_dir.is_some() {
+                existing.project_dir = project_dir.map(|s| s.to_string());
+            }
+            if agent_slug.is_some() {
+                existing.agent_slug = agent_slug.map(|s| s.to_string());
+            }
+        } else {
+            entries.push(SessionIndexEntry {
+                id: session_id.to_string(),
+                title,
+                preview,
+                project_dir: project_dir.map(|s| s.to_string()),
+                agent_slug: agent_slug.map(|s| s.to_string()),
+                parent_session_id: None,
+                created_at: ts.clone(),
+                last_updated: ts,
+            });
         }
-        if preview.is_some() {
-            existing.preview = preview;
-        }
-        if project_dir.is_some() {
-            existing.project_dir = project_dir.map(|s| s.to_string());
-        }
-        if agent_slug.is_some() {
-            existing.agent_slug = agent_slug.map(|s| s.to_string());
-        }
-    } else {
-        entries.push(SessionIndexEntry {
-            id: session_id.to_string(),
-            title,
-            preview,
-            project_dir: project_dir.map(|s| s.to_string()),
-            agent_slug: agent_slug.map(|s| s.to_string()),
-            parent_session_id: None,
-            created_at: ts.clone(),
-            last_updated: ts,
-        });
-    }
 
-    write_index_atomic(&index_path, &entries)?;
-    Ok(())
+        write_index_atomic(&index_path, &entries)
+    })
 }
 
 /// Remove a session from the index (call on deletion).
@@ -949,18 +998,20 @@ pub fn remove_from_session_index_in_dir(
     base_dir: impl AsRef<Path>,
     session_id: &str,
 ) -> anyhow::Result<()> {
-    let index_path = base_dir.as_ref().join("index.json");
+    let base_dir = base_dir.as_ref();
+    let index_path = base_dir.join("index.json");
     if !index_path.exists() {
         return Ok(());
     }
-    let data = std::fs::read_to_string(&index_path).unwrap_or_default();
-    let mut entries: Vec<SessionIndexEntry> = serde_json::from_str(&data).unwrap_or_default();
-    let before = entries.len();
-    entries.retain(|e| e.id != session_id);
-    if entries.len() != before {
-        write_index_atomic(&index_path, &entries)?;
-    }
-    Ok(())
+    with_index_lock(base_dir, || {
+        let mut entries = read_index_for_write(&index_path)?;
+        let before = entries.len();
+        entries.retain(|e| e.id != session_id);
+        if entries.len() != before {
+            write_index_atomic(&index_path, &entries)?;
+        }
+        Ok(())
+    })
 }
 
 /// Load the session index for the current working directory.
@@ -1046,54 +1097,55 @@ pub fn reconcile_index_titles_from_meta(base_dir: impl AsRef<Path>) -> anyhow::R
     if !index_path.exists() {
         return Ok(0);
     }
-    let data = std::fs::read_to_string(&index_path)?;
-    let mut entries: Vec<SessionIndexEntry> = serde_json::from_str(&data).unwrap_or_default();
-    let mut repaired = 0usize;
-    for entry in entries.iter_mut() {
-        let has_real_title = entry
-            .title
-            .as_deref()
-            .and_then(sanitize_session_title)
-            .is_some();
-        if has_real_title {
-            continue;
-        }
-        let path = session_file_path(base_dir, &entry.id);
-        if !path.exists() {
-            continue;
-        }
-        let Ok(jsonl_entries) = load_entries_from_path(&path) else {
-            continue;
-        };
-        let mut title = None;
-        let mut preview = None;
-        for e in &jsonl_entries {
-            if let SessionEntry::SessionMeta {
-                title: t,
-                preview: p,
-                ..
-            } = e
-            {
-                if let Some(t) = t.as_deref().and_then(sanitize_session_title) {
-                    title = Some(t);
-                }
-                if let Some(p) = p.as_deref().and_then(sanitize_session_preview) {
-                    preview = Some(p);
+    with_index_lock(base_dir, || {
+        let mut entries = read_index_for_write(&index_path)?;
+        let mut repaired = 0usize;
+        for entry in entries.iter_mut() {
+            let has_real_title = entry
+                .title
+                .as_deref()
+                .and_then(sanitize_session_title)
+                .is_some();
+            if has_real_title {
+                continue;
+            }
+            let path = session_file_path(base_dir, &entry.id);
+            if !path.exists() {
+                continue;
+            }
+            let Ok(jsonl_entries) = load_entries_from_path(&path) else {
+                continue;
+            };
+            let mut title = None;
+            let mut preview = None;
+            for e in &jsonl_entries {
+                if let SessionEntry::SessionMeta {
+                    title: t,
+                    preview: p,
+                    ..
+                } = e
+                {
+                    if let Some(t) = t.as_deref().and_then(sanitize_session_title) {
+                        title = Some(t);
+                    }
+                    if let Some(p) = p.as_deref().and_then(sanitize_session_preview) {
+                        preview = Some(p);
+                    }
                 }
             }
-        }
-        if let Some(title) = title {
-            entry.title = Some(title);
-            if entry.preview.is_none() {
-                entry.preview = preview;
+            if let Some(title) = title {
+                entry.title = Some(title);
+                if entry.preview.is_none() {
+                    entry.preview = preview;
+                }
+                repaired += 1;
             }
-            repaired += 1;
         }
-    }
-    if repaired > 0 {
-        write_index_atomic(&index_path, &entries)?;
-    }
-    Ok(repaired)
+        if repaired > 0 {
+            write_index_atomic(&index_path, &entries)?;
+        }
+        Ok(repaired)
+    })
 }
 
 /// Returns sessions for the given project directory (exact match).
@@ -3368,6 +3420,50 @@ mod asset_dir_tests {
 
         let entries = load_session_index_in_dir(base).unwrap();
         assert_ne!(entries[0].last_updated, "2000-01-01T00:00:00+00:00");
+    }
+
+    #[test]
+    fn a_corrupt_index_is_not_overwritten_by_a_writer() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let base = dir.path();
+        let index_path = base.join("index.json");
+        let broken = "[{\"id\": \"sess-a\", trunc";
+        std::fs::write(&index_path, broken).unwrap();
+
+        assert!(update_session_index_in_dir(base, "sess-b", None, Some("B"), None, None).is_err());
+        assert!(remove_from_session_index_in_dir(base, "sess-a").is_err());
+        assert!(delete_session_in_dir(base, "sess-a").is_err());
+
+        // The file is exactly as it was: no writer replaced it with an empty list.
+        assert_eq!(std::fs::read_to_string(&index_path).unwrap(), broken);
+    }
+
+    #[test]
+    fn concurrent_index_writers_keep_every_entry() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let base = dir.path().to_path_buf();
+        let handles: Vec<_> = (0..16)
+            .map(|i| {
+                let base = base.clone();
+                std::thread::spawn(move || {
+                    update_session_index_in_dir(
+                        &base,
+                        &format!("sess-{i:02}"),
+                        None,
+                        Some(&format!("Titulo {i}")),
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
+        }
+
+        let entries = load_session_index_in_dir(&base).unwrap();
+        assert_eq!(entries.len(), 16, "a racing writer dropped entries");
     }
 
     #[test]
