@@ -2,6 +2,7 @@ use super::skill_reflection::{
     run_skill_reflection, skill_reflection_should_run, SkillReflectionInput,
 };
 use super::*;
+use crate::skill_proposals::SkillProposals;
 
 /// Whether a finished call failed. Every branch above turns a tool's `Err`
 /// into "Error: …" text for the model; reporting those as success painted a
@@ -153,6 +154,7 @@ impl Agent {
         self.skills_used_this_turn.clear();
         self.oracle_used_this_turn = false;
         self.workspace_exec_used_this_turn = false;
+        self.turn_toolcall_batches.clear();
 
         // Outer loop lets us auto-continue past the per-batch iteration cap as
         // long as context budget remains, instead of hard-stopping mid-plan.
@@ -1433,15 +1435,40 @@ impl Agent {
                     // Auto-author a skill if the turn was non-trivial (gated by skills_enabled).
                     // Runs OFF the critical path: spawn it so the turn closes immediately and
                     // the proposal arrives out-of-band as a SkillNotice (web + TUI).
-                    if self.config.skills_enabled
+                    // This point is reached only by a turn that finished: error
+                    // returns, cancels and doom-loop stops all leave earlier.
+                    // The cancel check covers a cancel that landed as the turn closed.
+                    let turn_completed_cleanly = !self.cancel.is_cancelled();
+                    let state_dir = crate::session::session_state_dir(
+                        self.session.base_dir(),
+                        self.session.session_id(),
+                    );
+                    let qualifies = self.config.skills_enabled
                         && skill_reflection_should_run(
                             !self.skills_used_this_turn.is_empty(),
                             self.oracle_used_this_turn,
-                            self.recent_toolcall_signatures.len(),
+                            self.turn_toolcall_batches.len(),
+                            turn_completed_cleanly,
                             &self.permission_mode,
                             self.is_subagent,
-                        )
-                    {
+                        );
+                    // Counted per qualifying turn, whether or not it asks: a turn
+                    // held back by a pending proposal still counts toward the next call.
+                    let reflect_now = qualifies && {
+                        let awaiting = SkillProposals::in_state_dir(&state_dir).has_unresolved();
+                        match self.skill_reflection_cadence.on_qualifying_turn(awaiting) {
+                            None => true,
+                            Some(skip) => {
+                                tracing::debug!(
+                                    target: "blazer::skills",
+                                    outcome = ?skip,
+                                    "skill reflection skipped"
+                                );
+                                false
+                            }
+                        }
+                    };
+                    if reflect_now {
                         let propose_keep = self.workspace_exec_used_this_turn
                             && !self.workspace_keep_proposed
                             && runner_backed(self.host_capabilities_manifest.as_deref());
@@ -1456,10 +1483,7 @@ impl Agent {
                             used_now: self.skills_used_this_turn.clone(),
                             oracle_used: self.oracle_used_this_turn,
                             propose_keep,
-                            state_dir: crate::session::session_state_dir(
-                                self.session.base_dir(),
-                                self.session.session_id(),
-                            ),
+                            state_dir,
                             manifest: self.host_capabilities_manifest.clone(),
                             provider: std::sync::Arc::clone(&self.main_provider),
                             event_tx: self.event_tx.clone(),
@@ -1640,6 +1664,7 @@ impl Agent {
                 let repeated_result = self.repeat_guard.take_output_loop();
                 let doom_loop_detected = {
                     let batch_sig = batch_signature(&tool_calls);
+                    self.turn_toolcall_batches.insert(batch_sig.clone());
                     push_signature(&mut self.recent_toolcall_signatures, batch_sig);
                     is_doom_loop(&self.recent_toolcall_signatures)
                 } || repeated_result.is_some();

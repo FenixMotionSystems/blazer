@@ -906,10 +906,10 @@ pub fn build_skills_prompt(manifest: Option<&str>) -> Option<String> {
 /// collision the user's own blazer skills (global, then workspace) always win
 /// — import, never shadow. Built-in (in-code) skills go in even earlier, so a
 /// disk skill with the same name overrides them without a recompile.
-pub fn build_skills_prompt_with_options(
+pub(crate) fn installed_skill_map(
     manifest: Option<&str>,
     opts: &SkillDiscoveryOptions,
-) -> Option<String> {
+) -> Option<std::collections::BTreeMap<String, String>> {
     manifest?;
     let global_dir = global_skills_base();
     let workspace_dir = resolve_scope_dir("workspace", manifest).ok();
@@ -968,28 +968,39 @@ pub fn build_skills_prompt_with_options(
         }
     }
 
+    Some(skills_map)
+}
+
+/// One `- name — description` line per skill, for the system prompt.
+///
+/// Truncate HERE and not in `list_claude_skills_in` / `list_skills_in`: this
+/// is the one place the descriptions become system prompt, it covers every
+/// source at once (Claude imports, hand-placed or migrated SKILL.md files
+/// that never went through `skill_write`, built-ins), and the server's
+/// `/api/skills` listing keeps the full text for its UI.
+pub(crate) fn skill_listing_lines(
+    skills: &std::collections::BTreeMap<String, String>,
+) -> Vec<String> {
+    skills
+        .iter()
+        .map(|(name, desc)| format!("- {} — {}", name, truncate_skill_description(desc)))
+        .collect()
+}
+
+pub fn build_skills_prompt_with_options(
+    manifest: Option<&str>,
+    opts: &SkillDiscoveryOptions,
+) -> Option<String> {
+    let skills_map = installed_skill_map(manifest, opts)?;
     if skills_map.is_empty() {
         return None;
     }
-
     let mut lines = vec![
         "# Available skills".to_string(),
         "Skills hold specialized instructions and workflows for specific tasks. When a task matches a skill's description, load it with skill_read before starting, and follow it.".to_string(),
         "".to_string(),
     ];
-    // Truncate HERE and not in `list_claude_skills_in` / `list_skills_in`: this
-    // is the one place the descriptions become system prompt, it covers every
-    // source at once (Claude imports, hand-placed or migrated SKILL.md files
-    // that never went through `skill_write`, built-ins), and the server's
-    // `/api/skills` listing keeps the full text for its UI.
-    for (name, desc) in skills_map {
-        lines.push(format!(
-            "- {} — {}",
-            name,
-            truncate_skill_description(&desc)
-        ));
-    }
-
+    lines.extend(skill_listing_lines(&skills_map));
     Some(lines.join("\n"))
 }
 
@@ -1321,6 +1332,18 @@ mod tests {
         let prompt = build_skills_prompt(Some(&manifest)).unwrap();
         assert!(prompt.starts_with("# Available skills"));
         assert!(prompt.contains("- x — X skill."));
+    }
+
+    // The reflection's duplicate check reads names from this map, not from the
+    // prompt text, so the map itself must carry each name and description.
+    #[test]
+    fn installed_skill_map_names_each_skill_with_its_description() {
+        let home = blazer_home_guard();
+        write_skill_at(home.path(), "general", "x", "X skill.", "body").unwrap();
+        let manifest = serde_json::json!({ "memory": {} }).to_string();
+        let map = installed_skill_map(Some(&manifest), &SkillDiscoveryOptions::default()).unwrap();
+        assert_eq!(map.get("x").map(String::as_str), Some("X skill."));
+        assert!(installed_skill_map(None, &SkillDiscoveryOptions::default()).is_none());
     }
 
     #[test]
