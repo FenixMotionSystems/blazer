@@ -330,6 +330,63 @@ mod ctrl_c_event_tests {
     }
 }
 
+#[cfg(test)]
+mod altgr_tests {
+    use super::*;
+
+    #[test]
+    fn altgr_punctuation_becomes_a_plain_typed_char() {
+        let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        let key = normalize_altgr(KeyEvent::new(KeyCode::Char('\\'), altgr));
+        assert_eq!(key.code, KeyCode::Char('\\'));
+        assert_eq!(key.modifiers, KeyModifiers::NONE);
+    }
+
+    #[test]
+    fn altgr_with_shift_becomes_a_plain_typed_char() {
+        let modifiers = KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT;
+        let key = normalize_altgr(KeyEvent::new(KeyCode::Char('@'), modifiers));
+        assert_eq!(key.code, KeyCode::Char('@'));
+        assert_eq!(key.modifiers, KeyModifiers::NONE);
+    }
+
+    #[test]
+    fn ctrl_alt_letter_is_still_a_chord() {
+        let modifiers = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        let key = normalize_altgr(KeyEvent::new(KeyCode::Char('a'), modifiers));
+        assert_eq!(key.code, KeyCode::Char('a'));
+        assert_eq!(key.modifiers, modifiers);
+    }
+
+    #[test]
+    fn ctrl_alone_and_alt_alone_are_unchanged() {
+        let ctrl_c = normalize_altgr(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        assert_eq!(ctrl_c.modifiers, KeyModifiers::CONTROL);
+        let alt_1 = normalize_altgr(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::ALT));
+        assert_eq!(alt_1.modifiers, KeyModifiers::ALT);
+        let alt_dot = normalize_altgr(KeyEvent::new(KeyCode::Char('.'), KeyModifiers::ALT));
+        assert_eq!(alt_dot.modifiers, KeyModifiers::ALT);
+    }
+}
+
+/// Windows reports AltGr as CONTROL+ALT (sometimes with SHIFT). On a Spanish
+/// layout `\ @ # [ ] { } | €` are typed that way, and the text-input arms only
+/// accept plain or Shift-only characters, so they were silently dropped. A
+/// non-alphanumeric character with CONTROL+ALT can only be a typed character,
+/// never a chord, so it is turned into the plain key the terminal meant.
+/// Letters and digits keep their modifiers (Ctrl+Alt+a stays a chord).
+fn normalize_altgr(mut key: KeyEvent) -> KeyEvent {
+    if let KeyCode::Char(c) = key.code {
+        if key.modifiers.contains(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            && !c.is_ascii_alphanumeric()
+        {
+            key.modifiers
+                .remove(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SHIFT);
+        }
+    }
+    key
+}
+
 fn is_clear_queue_shortcut(code: KeyCode, modifiers: KeyModifiers) -> bool {
     matches!(code, KeyCode::Char('t' | 'T'))
         && modifiers.contains(KeyModifiers::CONTROL)
@@ -364,7 +421,7 @@ mod key_chord_tests {
     }
 }
 
-pub async fn run_app<B: Backend>(
+pub async fn run_app<B: Backend + std::io::Write>(
     terminal: &mut Terminal<B>,
     resume_session_id: Option<String>,
 ) -> Result<Option<String>>
@@ -763,7 +820,21 @@ where
                 terminal.clear()?;
             }
             render::timed(render::SECTION_TERMINAL_DRAW, || {
-                terminal.draw(|f| render::ui(f, &mut app)).map(|_| ())
+                // Synchronized update (DECSET 2026): the terminal holds the frame
+                // and paints it in one go, instead of showing it line by line
+                // under load (VS Code). Terminals that ignore it just skip it.
+                // End is sent even when the draw fails, so the terminal never
+                // stays frozen waiting for it.
+                let _ = crossterm::queue!(
+                    terminal.backend_mut(),
+                    crossterm::terminal::BeginSynchronizedUpdate
+                );
+                let drawn = terminal.draw(|f| render::ui(f, &mut app)).map(|_| ());
+                let _ = crossterm::execute!(
+                    terminal.backend_mut(),
+                    crossterm::terminal::EndSynchronizedUpdate
+                );
+                drawn
             })?;
             let terminal_title =
                 render::timed(render::SECTION_TERMINAL_TITLE, || app.terminal_title());
@@ -1091,6 +1162,9 @@ where
                                 state = ?key.state,
                                 "key pressed"
                             );
+                            // From here on every arm sees the key as the user meant
+                            // it: AltGr punctuation is a plain character.
+                            let key = normalize_altgr(key);
                             {
                                 let now = Instant::now();
                                 // Sticky: promotes unarmed -> armed, never back.
