@@ -23,8 +23,9 @@ pub enum ProviderErrorKind {
 /// 2026-11-11 case being OpenCode Go's "Failed to buffer the request body:
 /// length limit exceeded".
 const REQUEST_BODY_TOO_LARGE_PATTERNS: &[&str] = &[
-    "request body",
-    "length limit",
+    // Not a bare "request body": "invalid request body" is a 400 about the
+    // shape of the JSON, and lightening images cannot fix that.
+    "length limit exceeded",
     "payload too large",
     "entity too large",
     "body too large",
@@ -167,8 +168,11 @@ pub fn classify_with_attachments(
     // genuine overflow; the exact 2026-11-11 failure
     // ("Failed to buffer the request body: length limit exceeded") carries none
     // of the token/context phrases and is about bytes.
-    if matches_any(&lower, REQUEST_BODY_TOO_LARGE_PATTERNS)
-        && !matches_any(&lower, CONTEXT_OVERFLOW_PATTERNS)
+    // "request body" alone only counts under a 413: "HTTP 400: invalid request
+    // body" is about the shape of the JSON, not its weight.
+    let body_wording = matches_any(&lower, REQUEST_BODY_TOO_LARGE_PATTERNS)
+        || (http_status == Some(413) && lower.contains("request body"));
+    if body_wording && !matches_any(&lower, CONTEXT_OVERFLOW_PATTERNS)
     {
         return ProviderErrorKind::RequestTooLarge;
     }
@@ -488,6 +492,14 @@ mod tests {
         assert_eq!(
             classify(None, "HTTP 413: rejected"),
             ProviderErrorKind::ContextOverflow
+        );
+    }
+
+    #[test]
+    fn a_400_about_an_invalid_request_body_is_not_about_size() {
+        assert_ne!(
+            classify_with_attachments(None, "HTTP 400: invalid request body: missing field `model`", true),
+            ProviderErrorKind::RequestTooLarge
         );
     }
 

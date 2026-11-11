@@ -58,7 +58,11 @@ impl App {
     /// if there is one, otherwise insert the text. It goes to the NORMAL input
     /// box on purpose: while «Otra respuesta» is open that box is the answer.
     pub(super) fn paste_into_input_box(&mut self, text: &str) {
-        if let Ok(path) = attach_image(None) {
+        // Tests never read the machine's clipboard: with an image copied there
+        // (a screenshot, say) a text paste turned into "[Image 1]" and the
+        // suite failed depending on what the person had last copied.
+        let clipboard_image = if cfg!(test) { None } else { attach_image(None).ok() };
+        if let Some(path) = clipboard_image {
             self.push_undo();
             self.attach_image_at_cursor(path);
         } else {
