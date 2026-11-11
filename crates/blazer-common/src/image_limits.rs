@@ -188,8 +188,9 @@ pub fn prepare_image(mime: &str, original: Vec<u8>) -> Result<PreparedImage, Str
         }
     }
     Err(format!(
-        "it is still larger than the {} MB per-image limit after resizing and recompressing",
-        MAX_IMAGE_BYTES / (1024 * 1024)
+        "it is still larger than the {} MB per-image limit after resizing and recompressing (original {})",
+        MAX_IMAGE_BYTES / (1024 * 1024),
+        human_bytes(original_len as u64)
     ))
 }
 
@@ -445,22 +446,24 @@ mod tests {
 
     #[test]
     fn a_huge_image_comes_out_within_both_limits() {
-        let original = noisy_png(1900, 1700);
-        assert!(
-            original.len() > MAX_IMAGE_BYTES,
-            "fixture must be over the per-image limit, got {} bytes",
-            original.len()
-        );
-        let prepared = prepare_image("image/png", original).unwrap();
-        assert!(prepared.bytes.len() <= MAX_IMAGE_BYTES);
-        let (width, height) = dimensions(&prepared.bytes);
-        assert!(width.max(height) <= MAX_IMAGE_SIDE);
-        let expected_short = 1700 * MAX_IMAGE_SIDE / 1900;
-        assert!(
-            width.min(height).abs_diff(expected_short) <= 1,
-            "proportional resize expected ~{expected_short}, got {}",
-            width.min(height)
-        );
+        for (width, height) in [(1900, 1700), (1700, 1900)] {
+            let original = noisy_png(width, height);
+            assert!(
+                original.len() > MAX_IMAGE_BYTES,
+                "fixture must be over the per-image limit, got {} bytes",
+                original.len()
+            );
+            let prepared = prepare_image("image/png", original).unwrap();
+            assert!(prepared.bytes.len() <= MAX_IMAGE_BYTES);
+            let (got_width, got_height) = dimensions(&prepared.bytes);
+            assert!(got_width.max(got_height) <= MAX_IMAGE_SIDE);
+            let expected_short = height.min(width) * MAX_IMAGE_SIDE / width.max(height);
+            assert!(
+                got_width.min(got_height).abs_diff(expected_short) <= 1,
+                "proportional resize expected ~{expected_short}, got {}",
+                got_width.min(got_height)
+            );
+        }
     }
 
     #[test]
