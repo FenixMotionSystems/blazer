@@ -530,6 +530,17 @@ impl AgentNewModal {
     }
 }
 
+/// The name a `/models` row goes by, on screen and in the title of a borrowed
+/// picker.
+pub fn task_slot_label(slot: crate::tui::task_models::TaskSlot) -> &'static str {
+    match slot {
+        crate::tui::task_models::TaskSlot::Title => "Título",
+        crate::tui::task_models::TaskSlot::WebFilter => "Filtro web",
+        crate::tui::task_models::TaskSlot::Vision => "Visión",
+        crate::tui::task_models::TaskSlot::Recap => "Recap",
+    }
+}
+
 /// The `/models` per-task modal: three rows (Título, Filtro web, Visión), two
 /// columns (provider, model). Which mode the modal was opened in is carried as
 /// a bool plus a header string — the option lists arrive prebuilt
@@ -614,17 +625,6 @@ impl TaskModelsModal {
         self.model_text[self.selected].clear();
     }
 
-    /// Enter on the model cell: cycle the dropdown when the provider has a
-    /// cached model list, nothing when it does not — a provider that was never
-    /// refreshed falls back to free text (`type_char`), same as the agents modal.
-    pub fn cycle_or_edit_model(&mut self) {
-        let options = self.current_model_options();
-        if options.len() > 1 {
-            let n = options.len();
-            self.model_index[self.selected] = (self.model_index[self.selected] + 1) % n;
-        }
-    }
-
     /// Backspace on a row: back to `(heredado)` — nothing is destroyed, the
     /// row simply stops asking (and saving removes the stored key entirely).
     pub fn clear_selected_row(&mut self) {
@@ -665,10 +665,17 @@ impl TaskModelsModal {
     }
 
     pub fn current_model_options_for(&self, row: usize) -> Vec<String> {
+        let provider = self.provider_for(row);
+        self.model_options_for_provider(row, provider.as_deref())
+    }
+
+    /// The model list a row would offer for `provider` (`None` = inherited),
+    /// whether or not that is the row's current provider.
+    pub fn model_options_for_provider(&self, row: usize, provider: Option<&str>) -> Vec<String> {
         let mut out = vec!["(heredado)".to_string()];
-        if let Some(provider) = self.provider_for(row) {
+        if let Some(provider) = provider {
             if let Some(options) = self.models_by_provider.get(row) {
-                if let Some((_, models)) = options.iter().find(|(id, _)| id == &provider) {
+                if let Some((_, models)) = options.iter().find(|(id, _)| id == provider) {
                     out.extend(models.iter().cloned());
                 }
             }
@@ -676,8 +683,25 @@ impl TaskModelsModal {
         out
     }
 
-    pub fn current_model_options(&self) -> Vec<String> {
-        self.current_model_options_for(self.selected)
+    /// Put a provider and a model into a row, the way a borrow of the pickers
+    /// leaves it. `model` that is not in the provider's cached list becomes
+    /// free text, as a hand-typed id always was.
+    pub fn set_row(&mut self, row: usize, provider: Option<&str>, model: Option<&str>) {
+        let Some(providers) = self.provider_options.get(row) else {
+            return;
+        };
+        self.provider_index[row] = provider
+            .and_then(|wanted| providers.iter().position(|id| id == wanted))
+            .unwrap_or(0);
+        self.model_index[row] = 0;
+        self.model_text[row].clear();
+        if let Some(model) = model {
+            let offered = self.model_options_for_provider(row, provider);
+            match offered.iter().position(|id| id == model) {
+                Some(position) => self.model_index[row] = position,
+                None => self.model_text[row] = model.to_string(),
+            }
+        }
     }
 
     pub fn model_is_dropdown_mode_for(&self, row: usize) -> bool {
@@ -1000,6 +1024,18 @@ fn humanize_system_age(now: &std::time::SystemTime, past: &std::time::SystemTime
     }
 }
 
+/// Where a picker sends what was chosen. The provider and model lists are
+/// shared between the session's active model (`/provider`, `/model`) and a
+/// `/models` row, which is why the choice cannot be applied by the picker
+/// itself.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PickerTarget {
+    /// The session's active provider/model.
+    Active,
+    /// The `/models` row that opened the picker.
+    TaskRow,
+}
+
 #[derive(Clone)]
 pub struct ModelPickerModal {
     pub title: String,
@@ -1013,6 +1049,7 @@ pub struct ModelPickerModal {
     pub regex_error: Option<String>,
     pub selected: usize,
     pub scroll: usize,
+    pub target: PickerTarget,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1786,6 +1823,7 @@ pub struct ProviderPickerModal {
     pub scroll: usize,
     /// When Some, the modal is in "enter API key" mode for this provider.
     pub api_key_step: Option<ApiKeyStep>,
+    pub target: PickerTarget,
 }
 
 #[derive(Clone)]
@@ -2216,6 +2254,10 @@ pub enum ProviderPickerSource {
     /// flow instead of the API-key prompt: the credential is an account, and
     /// this provider cannot take a key at all.
     ChatGptAccount,
+    /// One of the providers already offered to a `/models` row. It carries no
+    /// key, no account and no add-flow: picking it only names the provider
+    /// that row should use.
+    TaskRow,
 }
 
 pub fn render_model_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
@@ -2716,6 +2758,13 @@ pub fn render_provider_picker_modal(f: &mut Frame, app: &mut App, theme: &Theme)
             ("Ctrl+K", "clave"),
             ("↑↓", "mover"),
             ("Esc", "cerrar"),
+        ],
+        // Borrowed by `/models` for one of its rows: there is nothing to add,
+        // activate or connect here, only a name to take back.
+        Some(ProviderPickerSource::TaskRow) => vec![
+            ("Enter", "elegir"),
+            ("↑↓", "mover"),
+            ("Esc", "volver"),
         ],
         _ => vec![
             ("Enter", "activar"),
@@ -4182,12 +4231,7 @@ pub fn render_task_models_modal(f: &mut Frame, app: &mut App, theme: &Theme) {
     );
 
     fn row_label(slot: crate::tui::task_models::TaskSlot) -> &'static str {
-        match slot {
-            crate::tui::task_models::TaskSlot::Title => "Título",
-            crate::tui::task_models::TaskSlot::WebFilter => "Filtro web",
-            crate::tui::task_models::TaskSlot::Vision => "Visión",
-            crate::tui::task_models::TaskSlot::Recap => "Recap",
-        }
+        task_slot_label(slot)
     }
 
     for (i, slot) in modal.rows.iter().enumerate() {

@@ -121,6 +121,7 @@ impl App {
             selected,
             scroll: 0,
             api_key_step: None,
+            target: super::modals::PickerTarget::Active,
         }));
         self.modal_scroll = 0;
         String::new()
@@ -259,6 +260,15 @@ impl App {
         if let Some(AppModal::ProviderPicker(modal)) = self.modal.as_ref() {
             if modal.api_key_step.is_some() {
                 return self.confirm_api_key_step().await;
+            }
+            // Borrowed by a `/models` row: the name goes back into that row
+            // (via its model list), never into the active provider.
+            if modal.target == PickerTarget::TaskRow {
+                let Some(entry) = self.current_provider_picker_entry() else {
+                    return false;
+                };
+                let provider = entry.provider_id.clone();
+                return self.apply_task_row_provider(&provider);
             }
         }
 
@@ -432,6 +442,9 @@ impl App {
             // Never reaches these: picking it opens the link flow, which
             // returns before any key handling.
             ProviderPickerSource::ChatGptAccount => String::new(),
+            // A provider borrowed by a `/models` row is a name, not a
+            // connection: its hints offer no Del, so nothing gets here.
+            ProviderPickerSource::TaskRow => String::new(),
             ProviderPickerSource::Custom => {
                 i18n::t_simple(&self.lang, "provider-custom-hint").to_string()
             }
@@ -591,6 +604,9 @@ impl App {
             // Never reaches these: picking it opens the link flow, which
             // returns before any key handling.
             ProviderPickerSource::ChatGptAccount => String::new(),
+            // Same as above: a `/models` row borrows the list, it never
+            // reaches the key step.
+            ProviderPickerSource::TaskRow => String::new(),
             ProviderPickerSource::Custom => {
                 self.close_modal();
                 i18n::t_simple(&self.lang, "provider-custom-hint-from-selector").to_string()
@@ -1386,6 +1402,7 @@ mod tests {
             selected: 0,
             scroll: 0,
             api_key_step: None,
+            target: PickerTarget::Active,
         };
         App::refilter_provider_picker(&mut modal);
         modal
@@ -1486,6 +1503,7 @@ mod tests {
             selected: 62,
             scroll: 55,
             api_key_step: None,
+            target: crate::tui::modals::PickerTarget::Active,
         }));
         app
     }
