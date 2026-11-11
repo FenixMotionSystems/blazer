@@ -303,12 +303,18 @@ impl App {
                 ToolStatus::Running { .. } => "running",
                 ToolStatus::Pending => "pending",
             };
-            parts.push(format!("{} ({})", tool.tool_name, status));
+            // The list marker belongs to the code, never to the locale: Fluent
+            // trims trailing whitespace off a value, so a "\n- " kept in the
+            // translated string arrived as "\n-" and welded itself to the
+            // first tool name, leaving only the later items as list entries.
+            parts.push(format!("- {} ({})", tool.tool_name, status));
         }
 
         let mut summary = i18n::t_simple(lang, "tool-activity-header").to_string();
-        summary.push_str(&parts.join("\n- "));
+        summary.push('\n');
+        summary.push_str(&parts.join("\n"));
         if tool_results.len() > 4 {
+            summary.push_str("\n- ");
             summary.push_str(&i18n::t(
                 lang,
                 "tool-activity-more",
@@ -635,5 +641,57 @@ mod reminder_dispatch_tests {
         assert!(!app.send_active_reminder("retry".into()));
         assert!(app.active_session().unwrap().messages.is_empty());
         assert_eq!(app.active_session().unwrap().pending_images.len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod tool_activity_summary_tests {
+    use super::*;
+
+    fn finished_tool(name: &str) -> ToolExecution {
+        ToolExecution {
+            id: name.into(),
+            tool_name: name.into(),
+            args: serde_json::json!({}),
+            status: ToolStatus::Success { duration_ms: 1 },
+            result: None,
+        }
+    }
+
+    #[test]
+    fn a_two_tool_summary_gives_both_lines_the_same_prefix() {
+        let lang = App::default().lang.clone();
+        let summary = App::summarize_tool_activity(
+            &lang,
+            &[finished_tool("edit_file"), finished_tool("read_file")],
+        );
+
+        let items: Vec<&str> = summary.lines().skip(1).collect();
+        assert_eq!(items.len(), 2, "one line per tool: {summary:?}");
+        assert!(
+            items.iter().all(|line| line.starts_with("- ")),
+            "both items must be list items with the same prefix: {summary:?}"
+        );
+    }
+
+    #[test]
+    fn the_more_line_carries_the_same_single_bullet() {
+        let lang = App::default().lang.clone();
+        let tools: Vec<ToolExecution> = ["a", "b", "c", "d", "e"]
+            .iter()
+            .map(|name| finished_tool(name))
+            .collect();
+        let summary = App::summarize_tool_activity(&lang, &tools);
+
+        let last = summary.lines().last().expect("a summary line");
+        assert!(
+            last.starts_with("- ") && !last.starts_with("- - "),
+            "the surplus line needs exactly one bullet: {summary:?}"
+        );
+        assert_eq!(
+            summary.matches("- ").count(),
+            5,
+            "four tools plus the surplus line: {summary:?}"
+        );
     }
 }

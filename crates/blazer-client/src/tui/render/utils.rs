@@ -777,6 +777,17 @@ mod copy_cleaning_tests {
         let copied = clean_terminal_text("kubectl get pods \\");
         assert_eq!(copied, "kubectl get pods \\");
     }
+
+    #[test]
+    fn the_tool_activity_header_is_still_recognised_as_metadata() {
+        // The header text in the locale no longer carries a trailing "\n-" for
+        // the copy cleaner to trip over: the marker is added by the code now,
+        // and the header line itself must still be dropped from a copy.
+        let copied = clean_terminal_text(
+            "▌ Actividad de herramientas:\n▌ • edit_file (ok)\n▌ • read_file (ok)\n▌ texto final",
+        );
+        assert_eq!(copied, "texto final");
+    }
 }
 
 #[cfg(test)]

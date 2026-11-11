@@ -461,8 +461,8 @@ empty-stream-diagnostic = diagnostic: stream ended without deltas or explicit pr
 # ==============================================================================
 # Tool activity summary
 # ==============================================================================
-tool-activity-header = Tool activity:\n-
-tool-activity-more = \n- … { $count } more
+tool-activity-header = Tool activity:
+tool-activity-more = … { $count } more
 
 # ==============================================================================
 # Agent profiles
