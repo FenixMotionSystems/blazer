@@ -216,15 +216,41 @@ const OUTPUT_ADVICE_AT: u32 = 3;
 /// …and at which the turn stops, through the same path as a repeated batch.
 const OUTPUT_STOP_AT: u32 = 5;
 
+/// How many recent results the repeat is measured over.
+///
+/// The count used to run over the whole turn and was cleared only when the
+/// person spoke or a file changed, so five copies of one answer spread across a
+/// hundred calls stopped a turn that was reading, not looping (2026-11-11). A
+/// repeat that means something is close together; twelve is well past the five
+/// that stops the turn.
+const OUTPUT_WINDOW: usize = 12;
+
+/// An output shorter than this says nothing by itself, so the command that
+/// produced it becomes part of its identity.
+///
+/// A shell command has no anchor of its own on purpose: comparing commands
+/// would miss the re-run with a cosmetic change, which is the loop worth
+/// catching. But a command that prints nothing returns `""`, and one that fails
+/// without printing returns `"[exit code 1]\n"` (see `tools/bash.rs`), so five
+/// different `rg` runs that found nothing read as one answer five times.
+const SHORT_OUTPUT_CHARS: usize = 200;
+
+/// A result the guard has seen, with the tool and target it came from.
+struct SeenOutput {
+    hash: u64,
+    /// What the notice names when this result is the repeated one.
+    label: String,
+}
+
 #[derive(Default)]
 pub(super) struct RepeatGuard {
     /// The call being repeated, as `name` plus key-sorted arguments.
     signature: Option<String>,
     /// How many times in a row it has now been made.
     run: u32,
-    /// Results seen since the person last spoke: hash of tool + result → times.
-    outputs: std::collections::HashMap<u64, u32>,
-    /// The most times any one result has come back since then.
+    /// The last [`OUTPUT_WINDOW`] results, oldest first.
+    outputs: std::collections::VecDeque<SeenOutput>,
+    /// The most times any one result has come back inside that window.
     worst_output_repeat: u32,
     /// Which tool and target that most-repeated result came from, for the notice.
     worst_output_label: String,
@@ -322,6 +348,17 @@ impl RepeatGuard {
         for target in &targets {
             target.hash(&mut hasher);
         }
+        // A short result is the exception: "" and "[exit code 1]" are the answer
+        // to anything, so the command joins the identity. A long one speaks for
+        // itself and the command stays out, which is what catches a re-run with
+        // only a cosmetic change (2026-10-08, and 2026-11-11 for the empty
+        // answers of five different searches).
+        let short = output_without_footer(body).chars().count() < SHORT_OUTPUT_CHARS;
+        if short {
+            if let Some(command) = arguments.get("command").and_then(|v| v.as_str()) {
+                command.hash(&mut hasher);
+            }
+        }
         // What the file holds now is part of the answer. An image read returns a
         // placeholder that says nothing about the picture, and a file that bash
         // re-renders keeps its path, so the path alone cannot tell two reads apart.
@@ -336,18 +373,19 @@ impl RepeatGuard {
                 line.trim_end().hash(&mut hasher);
             }
         }
-        let times = self.outputs.entry(hasher.finish()).or_insert(0);
-        *times += 1;
-        let times = *times;
-        if times > self.worst_output_repeat {
-            self.worst_output_repeat = times;
-            // The stop has to say which result came back, and about what: the
-            // person sees the notice, not the earlier calls.
-            self.worst_output_label = std::iter::once(name.to_string())
-                .chain(targets.iter().map(|t| t.to_string()))
-                .collect::<Vec<_>>()
-                .join(" ");
+        let hash = hasher.finish();
+        // The stop has to say which result came back, and about what: the
+        // person sees the notice, not the earlier calls.
+        let label = std::iter::once(name.to_string())
+            .chain(targets.iter().map(|t| t.to_string()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        self.outputs.push_back(SeenOutput { hash, label });
+        while self.outputs.len() > OUTPUT_WINDOW {
+            self.outputs.pop_front();
         }
+        self.refresh_worst_output();
+        let times = self.repeats_of(hash);
         match times {
             OUTPUT_ADVICE_AT => Some(format!(
                 "[System note: `{name}` has now returned exactly this result {times} times in \
@@ -360,6 +398,28 @@ impl RepeatGuard {
             )),
             _ => None,
         }
+    }
+
+    /// How many of the last [`OUTPUT_WINDOW`] results are `hash`.
+    fn repeats_of(&self, hash: u64) -> u32 {
+        self.outputs.iter().filter(|seen| seen.hash == hash).count() as u32
+    }
+
+    /// Which result has come back most often inside the window, and where from.
+    /// Recalculated as the window slides, so an old repeat falls out of it
+    /// instead of counting for the rest of the turn.
+    fn refresh_worst_output(&mut self) {
+        let mut worst = 0;
+        let mut label = String::new();
+        for seen in &self.outputs {
+            let times = self.repeats_of(seen.hash);
+            if times > worst {
+                worst = times;
+                label = seen.label.clone();
+            }
+        }
+        self.worst_output_repeat = worst;
+        self.worst_output_label = label;
     }
 
     /// Whether one result has come back often enough to stop the turn.
@@ -420,6 +480,19 @@ fn file_state(path: &str) -> Option<(u64, u64)> {
             .hash(&mut hasher);
     }
     Some((len, hasher.finish()))
+}
+
+/// The output without the lines the harness adds rather than the command
+/// printing: the spill footer, and the exit code `bash` prepends.
+fn output_without_footer(body: &str) -> String {
+    body.lines()
+        .filter(|line| {
+            let trimmed = line.trim_start();
+            !trimmed.starts_with("[Log: ")
+                && !(trimmed.starts_with("[exit code ") && trimmed.trim_end().ends_with(']'))
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Waiting on something prints the same thing until it changes; that is not a
@@ -492,7 +565,14 @@ mod tests {
     #[test]
     fn the_same_output_again_and_again_is_a_loop_whatever_the_arguments() {
         let mut guard = RepeatGuard::default();
-        let body = "8 TextEncodeQwenImage21 {...}\n9 KSampler {...}";
+        // The live answer was a long node table; only the slice changed. It has
+        // to stay above SHORT_OUTPUT_CHARS, or the command joins the identity
+        // (2026-11-11) and the repeat it is here to catch disappears.
+        let body = (0..12)
+            .map(|i| format!("{i} Nodo{i} {{ inputs: latent, model, positive, negative }}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let body = body.as_str();
         assert!(guard
             .observe_output("bash", &python_slice(200), body)
             .is_none());
@@ -535,11 +615,108 @@ mod tests {
     #[test]
     fn the_log_footer_does_not_make_an_output_new() {
         let mut guard = RepeatGuard::default();
+        // Above SHORT_OUTPUT_CHARS, so the command stays out of the identity
+        // and only the footer can be what makes the results look different.
+        let result = (0..12)
+            .map(|i| format!("| nodo-{i} | listo |"))
+            .collect::<Vec<_>>()
+            .join("\n");
         for i in 0..5 {
-            let body = format!("same result\n[Log: /home/u/.blazer/tmp/{i}.log (1 total lines). Use Bash with read_after to filter.]");
+            let body = format!("{result}\n[Log: /home/u/.blazer/tmp/{i}.log (1 total lines). Use Bash with read_after to filter.]");
             guard.observe_output("bash", &python_slice(i), &body);
         }
         assert!(guard.output_loop());
+    }
+
+    /// 2026-11-11: five different `rg` runs that find nothing return the same
+    /// "[exit code 1]" and nothing else. Only the output was compared, so they
+    /// counted as one answer back five times and stopped a turn that was
+    /// reading, not looping. A short output says nothing by itself.
+    #[test]
+    fn different_failing_commands_with_the_same_empty_error_are_not_one_result() {
+        let mut guard = RepeatGuard::default();
+        for i in 0..5 {
+            let command = json!({"command": format!("rg -n 'nada-{i}' crates/")});
+            guard.observe_output("bash", &command, "[exit code 1]\n");
+        }
+        assert!(
+            !guard.output_loop(),
+            "five different searches that found nothing are five questions"
+        );
+    }
+
+    /// Same shape with a command that succeeds silently.
+    #[test]
+    fn different_silent_commands_are_not_one_answer() {
+        let mut guard = RepeatGuard::default();
+        for i in 0..5 {
+            let command = json!({"command": format!("mkdir -p /tmp/scratch/{i}")});
+            guard.observe_output("bash", &command, "");
+        }
+        assert!(
+            !guard.output_loop(),
+            "five different silent commands are five questions"
+        );
+    }
+
+    /// The other half of it: one command run again and again is still a loop,
+    /// even when it prints nothing at all.
+    #[test]
+    fn the_same_silent_command_five_times_is_still_a_loop() {
+        let mut guard = RepeatGuard::default();
+        let command = json!({"command": "git status --short"});
+        for _ in 0..5 {
+            guard.observe_output("bash", &command, "");
+        }
+        assert!(guard.output_loop());
+    }
+
+    /// 2026-10-08, the case this guard was built for: the command changes (the
+    /// slice does) but the answer is the same long table. A long output does
+    /// say something by itself, so the command stays out of its identity.
+    #[test]
+    fn different_commands_with_the_same_long_output_are_still_one_result() {
+        let body = (0..12)
+            .map(|i| format!("| nodo-{i} | listo |"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(body.chars().count() > 200, "the fixture must be long");
+        let mut guard = RepeatGuard::default();
+        for i in 0..5 {
+            let command = json!({"command": format!("sed -n '{i}p' /tmp/w.json")});
+            guard.observe_output("bash", &command, &body);
+        }
+        assert!(
+            guard.output_loop(),
+            "the same long answer to five questions is one answer repeated"
+        );
+    }
+
+    /// The count used to run over the whole turn, so five copies of one result
+    /// spread across a hundred calls stopped it. It is measured over the recent
+    /// window now: a dozen unrelated results in between wash the repeat out.
+    #[test]
+    fn the_same_long_output_twelve_results_apart_is_not_a_loop() {
+        let body = (0..12)
+            .map(|i| format!("| nodo-{i} | listo |"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut guard = RepeatGuard::default();
+        for round in 0..5 {
+            let command = json!({"command": format!("cat /tmp/w.json # {round}")});
+            guard.observe_output("bash", &command, &body);
+            for i in 0..12 {
+                guard.observe_output(
+                    "read_file",
+                    &json!({"path": format!("/tmp/otro-{round}-{i}.txt")}),
+                    &format!("distinto {round} {i}"),
+                );
+            }
+        }
+        assert!(
+            !guard.output_loop(),
+            "the same answer a dozen unrelated results apart is not a loop"
+        );
     }
 
     /// Waiting on something legitimately prints the same thing until it
