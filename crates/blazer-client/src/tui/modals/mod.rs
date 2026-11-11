@@ -1450,9 +1450,135 @@ pub fn help_entries() -> Vec<HelpEntry> {
         },
         HelpEntry {
             category: HelpCategory::Atajo,
-            title_key: "help-key-tab-backtab-title",
-            summary_key: "help-key-tab-backtab-summary",
-            detail_key: "help-key-tab-backtab-detail",
+            title_key: "help-key-tab-title",
+            summary_key: "help-key-tab-summary",
+            detail_key: "help-key-tab-detail",
+        },
+        HelpEntry {
+            category: HelpCategory::Atajo,
+            title_key: "help-key-shift-tab-title",
+            summary_key: "help-key-shift-tab-summary",
+            detail_key: "help-key-shift-tab-detail",
+        },
+        HelpEntry {
+            category: HelpCategory::Atajo,
+            title_key: "help-key-alt-digit-title",
+            summary_key: "help-key-alt-digit-summary",
+            detail_key: "help-key-alt-digit-detail",
+        },
+        HelpEntry {
+            category: HelpCategory::Atajo,
+            title_key: "help-key-ctrl-t-title",
+            summary_key: "help-key-ctrl-t-summary",
+            detail_key: "help-key-ctrl-t-detail",
+        },
+        HelpEntry {
+            category: HelpCategory::Atajo,
+            title_key: "help-key-ctrl-shift-t-title",
+            summary_key: "help-key-ctrl-shift-t-summary",
+            detail_key: "help-key-ctrl-shift-t-detail",
+        },
+        HelpEntry {
+            category: HelpCategory::Atajo,
+            title_key: "help-key-ctrl-a-title",
+            summary_key: "help-key-ctrl-a-summary",
+            detail_key: "help-key-ctrl-a-detail",
+        },
+        HelpEntry {
+            category: HelpCategory::Atajo,
+            title_key: "help-key-ctrl-x-title",
+            summary_key: "help-key-ctrl-x-summary",
+            detail_key: "help-key-ctrl-x-detail",
+        },
+        HelpEntry {
+            category: HelpCategory::Atajo,
+            title_key: "help-key-ctrl-z-title",
+            summary_key: "help-key-ctrl-z-summary",
+            detail_key: "help-key-ctrl-z-detail",
+        },
+        HelpEntry {
+            category: HelpCategory::Atajo,
+            title_key: "help-key-ctrl-y-title",
+            summary_key: "help-key-ctrl-y-summary",
+            detail_key: "help-key-ctrl-y-detail",
+        },
+        HelpEntry {
+            category: HelpCategory::Atajo,
+            title_key: "help-key-ctrl-v-title",
+            summary_key: "help-key-ctrl-v-summary",
+            detail_key: "help-key-ctrl-v-detail",
+        },
+        HelpEntry {
+            category: HelpCategory::Atajo,
+            title_key: "help-key-ctrl-w-title",
+            summary_key: "help-key-ctrl-w-summary",
+            detail_key: "help-key-ctrl-w-detail",
+        },
+        HelpEntry {
+            category: HelpCategory::Atajo,
+            title_key: "help-key-ctrl-delete-title",
+            summary_key: "help-key-ctrl-delete-summary",
+            detail_key: "help-key-ctrl-delete-detail",
+        },
+        HelpEntry {
+            category: HelpCategory::Atajo,
+            title_key: "help-key-ctrl-arrows-title",
+            summary_key: "help-key-ctrl-arrows-summary",
+            detail_key: "help-key-ctrl-arrows-detail",
+        },
+        HelpEntry {
+            category: HelpCategory::Atajo,
+            title_key: "help-key-shift-arrows-title",
+            summary_key: "help-key-shift-arrows-summary",
+            detail_key: "help-key-shift-arrows-detail",
+        },
+        HelpEntry {
+            category: HelpCategory::Atajo,
+            title_key: "help-key-ctrl-m-title",
+            summary_key: "help-key-ctrl-m-summary",
+            detail_key: "help-key-ctrl-m-detail",
+        },
+        HelpEntry {
+            category: HelpCategory::Atajo,
+            title_key: "help-key-ctrl-k-title",
+            summary_key: "help-key-ctrl-k-summary",
+            detail_key: "help-key-ctrl-k-detail",
+        },
+        HelpEntry {
+            category: HelpCategory::Atajo,
+            title_key: "help-key-ctrl-l-title",
+            summary_key: "help-key-ctrl-l-summary",
+            detail_key: "help-key-ctrl-l-detail",
+        },
+        HelpEntry {
+            category: HelpCategory::Atajo,
+            title_key: "help-key-ctrl-shift-n-title",
+            summary_key: "help-key-ctrl-shift-n-summary",
+            detail_key: "help-key-ctrl-shift-n-detail",
+        },
+        HelpEntry {
+            category: HelpCategory::Atajo,
+            title_key: "help-key-backslash-enter-title",
+            summary_key: "help-key-backslash-enter-summary",
+            detail_key: "help-key-backslash-enter-detail",
+        },
+        HelpEntry {
+            category: HelpCategory::Atajo,
+            title_key: "help-key-mouse-wheel-title",
+            summary_key: "help-key-mouse-wheel-summary",
+            detail_key: "help-key-mouse-wheel-detail",
+        },
+        HelpEntry {
+            category: HelpCategory::Atajo,
+            title_key: "help-key-mouse-click-title",
+            summary_key: "help-key-mouse-click-summary",
+            detail_key: "help-key-mouse-click-detail",
+        },
+        HelpEntry {
+            category: HelpCategory::Atajo,
+            title_key: "help-key-mouse-drag-title",
+            summary_key: "help-key-mouse-drag-summary",
+            detail_key: "help-key-mouse-drag-detail",
         },
         HelpEntry {
             category: HelpCategory::Atajo,
@@ -5057,6 +5183,107 @@ mod help_tests {
             missing.is_empty(),
             "these commands have no help entry, so the help cannot launch or explain them: {missing:?}"
         );
+    }
+
+    /// Titles of the help entries, resolved in one language. A person looks
+    /// a key up by its title, so that is where a chord has to be named.
+    fn help_titles(lang_tag: &str) -> Vec<String> {
+        let lang: unic_langid::LanguageIdentifier = lang_tag.parse().expect("valid tag");
+        help_entries()
+            .iter()
+            .map(|e| crate::tui::i18n::t_simple(&lang, e.title_key).to_string())
+            .collect()
+    }
+
+    /// Every chord the run loop answers when no modal is open must be named
+    /// in the help. Checked by the titles, which is where a person looks.
+    /// Written against `run_loop.rs`: the 2026-11-11 audit found Ctrl+T,
+    /// Alt+0..9, Ctrl+A/X/Y/W/M and the rest answered by the code and absent
+    /// from the help.
+    #[test]
+    fn every_shortcut_the_handler_answers_is_named_in_the_help() {
+        let common = [
+            "Ctrl+T",
+            "Ctrl+Shift+T",
+            "Alt+0",
+            "Alt+9",
+            "Ctrl+A",
+            "Ctrl+X",
+            "Ctrl+Z",
+            "Ctrl+Y",
+            "Ctrl+Shift+Z",
+            "Ctrl+W",
+            "Ctrl+M",
+            "Ctrl+V",
+            "Ctrl+L",
+            "Ctrl+K",
+            "Ctrl+Shift+N",
+            "Ctrl+←",
+            "Ctrl+→",
+            "Shift+Tab",
+        ];
+        for (lang_tag, extra) in [("es", "Ctrl+Supr"), ("en", "Ctrl+Delete")] {
+            let titles = help_titles(lang_tag);
+            let missing: Vec<&str> = common
+                .iter()
+                .copied()
+                .chain(std::iter::once(extra))
+                .filter(|chord| !titles.iter().any(|t| t.contains(chord)))
+                .collect();
+            assert!(
+                missing.is_empty(),
+                "{lang_tag}: these chords are handled but have no help entry: {missing:?}"
+            );
+        }
+    }
+
+    /// Tab and Shift+Tab do different things (focus versus walking the
+    /// sub-agents full screen), so each needs its own entry.
+    #[test]
+    fn tab_and_shift_tab_each_have_their_own_entry() {
+        for lang_tag in ["es", "en"] {
+            let lang: unic_langid::LanguageIdentifier = lang_tag.parse().expect("valid tag");
+            let entries = help_entries();
+            let find = |title: &str| {
+                entries.iter().find(|e| {
+                    crate::tui::i18n::t_simple(&lang, e.title_key).to_string() == title
+                })
+            };
+            let tab = find("Tab").unwrap_or_else(|| panic!("{lang_tag}: no entry titled Tab"));
+            let shift = find("Shift+Tab")
+                .unwrap_or_else(|| panic!("{lang_tag}: no entry titled Shift+Tab"));
+            assert_ne!(
+                crate::tui::i18n::t_simple(&lang, tab.summary_key).to_string(),
+                crate::tui::i18n::t_simple(&lang, shift.summary_key).to_string(),
+                "{lang_tag}: Tab and Shift+Tab must not share a summary"
+            );
+        }
+    }
+
+    /// Every alias in the command table (`/m`, `/lm`, `/srv`, `/language`…)
+    /// must be named in the help as a token of its own. The older check
+    /// only looked for the full command name, so a short alias was invisible.
+    #[test]
+    fn every_menu_alias_is_named_in_the_help_as_its_own_token() {
+        for lang_tag in ["es", "en"] {
+            let titles = help_titles(lang_tag);
+            let tokens: Vec<&str> = titles
+                .iter()
+                .flat_map(|t| t.split(|c: char| c == ',' || c.is_whitespace()))
+                .collect();
+            let missing: Vec<&str> = crate::tui::utils::COMMANDS
+                .iter()
+                .map(|(_, short, _)| *short)
+                .filter(|short| {
+                    let wanted = format!("/{short}");
+                    !tokens.iter().any(|t| *t == wanted)
+                })
+                .collect();
+            assert!(
+                missing.is_empty(),
+                "{lang_tag}: these aliases are missing from the help titles: {missing:?}"
+            );
+        }
     }
 
     #[test]

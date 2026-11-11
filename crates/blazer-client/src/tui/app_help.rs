@@ -312,7 +312,7 @@ mod tests {
         // nothing, and fifty entries had to be read by eye.
         let hits = find_real("directo");
         assert!(
-            hits.iter().any(|t| t == "/server"),
+            hits.iter().any(|t| t.starts_with("/server")),
             "searching 'directo' did not surface /server; got {hits:?}"
         );
     }
@@ -323,7 +323,7 @@ mod tests {
         let some = find_real("SERVER");
         assert!(!all.is_empty());
         assert!(some.len() < all.len(), "filter did not narrow anything");
-        assert!(some.iter().any(|t| t == "/server"));
+        assert!(some.iter().any(|t| t.starts_with("/server")));
     }
 
     #[test]
@@ -333,7 +333,7 @@ mod tests {
         let one = find_real("modo");
         let two = find_real("modo server");
         assert!(two.len() <= one.len());
-        assert!(two.iter().any(|t| t == "/server"));
+        assert!(two.iter().any(|t| t.starts_with("/server")));
     }
 
     #[test]

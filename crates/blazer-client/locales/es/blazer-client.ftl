@@ -914,15 +914,15 @@ help-cmd-mcp-title = /mcp
 help-cmd-mcp-summary = Hub MCP con picker, registry y acciones del server.
 help-cmd-mcp-detail = Gestiona servidores Model Context Protocol. Subcomandos: status, connect, disconnect, restart, registry, resources, prompts.
 
-help-cmd-mode-title = /mode
+help-cmd-mode-title = /mode, /m
 help-cmd-mode-summary = Cambiar modo o abrir el picker de modos.
 help-cmd-mode-detail = Cambia el modo de permisos del agente: chat, ask, edit, auto o plan. Sin argumentos abre el selector de modos. El modo actual afecta qué tools requieren aprobación.
 
-help-cmd-model-title = /model
+help-cmd-model-title = /model, /lm
 help-cmd-model-summary = Cambiar el modelo LLM en caliente.
 help-cmd-model-detail = Abre un selector filtrable de modelos para cambiar el modelo LLM activo sin reiniciar.
 
-help-cmd-effort-title = /effort
+help-cmd-effort-title = /effort, /e
 help-cmd-effort-summary = Ver/cambiar nivel de esfuerzo de razonamiento.
 help-cmd-effort-detail = Controla la profundidad del razonamiento: auto, minimal, low, medium, high, max. Mayor esfuerzo usa más tokens pero produce mejor razonamiento.
 
@@ -930,17 +930,17 @@ help-cmd-generation-title = /generation, /gen
 help-cmd-generation-summary = Niveles de generación de imagen y vídeo (Ember, Bolt, Blaze).
 help-cmd-generation-detail = `/gen key` guarda la clave de fal en un campo privado (`/gen key openrouter` para otro servicio). Elige el modelo y el esfuerzo por defecto de cada nivel: coste (Ember), velocidad (Bolt) y calidad (Blaze), por separado para imagen y vídeo. El esfuerzo es la calidad en imagen y la resolución en vídeo, y solo se ofrece lo que admite cada modelo (Muse no tiene). Para uno que no está en la lista, escribe un endpoint de fal o «openrouter:<modelo>». La clave va en FAL_KEY / OPENROUTER_API_KEY o en el almacén de credenciales. Esc guarda en ~/.blazer/generation.json; una conversación abierta recibe un aviso del cambio en su siguiente turno.
 
-help-cmd-search-title = /search
+help-cmd-search-title = /search, /s
 help-cmd-search-summary = Ver los proveedores de búsqueda web y elegir su nivel.
 help-cmd-search-detail = Sin argumentos muestra la cadena en el orden en que se gasta, con qué proveedor tiene clave y qué nivel usa. `/search <proveedor> <nivel>` lo cambia — por ejemplo `/search parallel turbo`. El nivel es dinero: en Parallel, turbo cuesta la quinta parte que advanced. Requiere modo servidor, porque en ese modo la búsqueda la ejecuta el servidor y su ajuste es el que manda.
 
-help-cmd-provider-title = /provider
+help-cmd-provider-title = /provider, /p
 help-cmd-provider-summary = Abrir el selector de providers.
 help-cmd-provider-detail = Gestiona providers LLM. Subcomandos: models (listar), api-key (establecer/limpiar), disconnect, oracle. Sin argumentos abre el selector de providers. Para uno que no está en la lista (PrimaLabs, un llama.cpp local, cualquier endpoint compatible con OpenAI), elige «Proveedor personalizado…» al final del selector y rellena id, URL base (p. ej. https://api.primalabs.ai/v1), modelo y clave. En modo directo se guarda en ~/.blazer/providers.json y la clave aparte, en el almacén de credenciales; en modo server se añade al server.
 
 help-filter-hint = escribe para filtrar (regex)
 
-help-cmd-server-title = /server
+help-cmd-server-title = /server, /srv
 help-cmd-server-summary = Cambiar entre modo server y modo directo.
 help-cmd-server-detail =
     `/server on` pasa a modo server con la dirección que ya está guardada.
@@ -986,7 +986,7 @@ help-cmd-computer-use-detail = Habilita o deshabilita herramientas de automatiza
 help-cmd-goal-title = /goal, /g
 help-cmd-goal-summary = Fija un objetivo en el que el agente trabaja hasta cumplirlo de forma verificable.
 help-cmd-goal-detail = Da un objetivo en texto libre. El agente inspecciona el proyecto y propone condiciones duras (comandos reales, verificados por exit code) y criterios blandos (juzgados). Tú confirmas en un mensaje normal; entonces llama a la tool activate_goal y trabaja sin supervisión hasta cumplir el contrato o atascarse. Goal Mode es independiente de /mode: cambia qué significa "terminado", no los permisos de tools. Con /goal sin nada ves el estado del objetivo activo; /goal clear lo quita.
-help-cmd-extras-title = /extras, /conectores, /connectors
+help-cmd-extras-title = /extras, /ext, /conectores, /connectors
 help-cmd-extras-summary = Lista los conectores de Blazer y enciende o apaga cada uno.
 help-cmd-extras-detail = Los conectores son grupos de herramientas de un servicio externo (YouTube hoy) que vienen con Blazer y están apagados hasta que los enciendes, porque cada uno encendido añade texto a cada turno. /extras sin nada los lista; /extras youtube on los enciende y /extras youtube off los apaga. Se guardan en ~/.blazer/connectors.json.
 
@@ -994,7 +994,7 @@ help-cmd-browser-title = /browser, /br
 help-cmd-browser-summary = Toggle de herramientas de browser (automatización Chromium headed).
 help-cmd-browser-detail = Habilita o deshabilita herramientas de automatización de navegador. También disponible como flag --browser al iniciar.
 
-help-cmd-lang-title = /lang
+help-cmd-lang-title = /lang, /language
 help-cmd-lang-summary = Cambiar idioma entre español e inglés.
 help-cmd-lang-detail = Cambia el idioma de la interfaz. Usa /lang en para inglés o /lang es para español.
 
@@ -1006,9 +1006,9 @@ help-cmd-rename-title = /rename, /rn
 help-cmd-rename-summary = Renombrar la sesión actual (fijo, no se sobreescribe).
 help-cmd-rename-detail = Establece un título permanente para la sesión actual. El título se almacena y no se sobreescribe con títulos auto-generados.
 
-help-cmd-skills-title = /skills, /sk
+help-cmd-skills-title = /sk
 help-cmd-skills-summary = Activar o desactivar las skills del agente (sin argumento: estado actual).
-help-cmd-skills-detail = /skills on vuelve a inyectar el índice de skills en el system prompt. /skills off lo quita entero: el agente no ve el índice, así que no sabe que existen skills ni puede invocarlas — no es un filtro, es ceguera total. El ajuste se guarda en [ui] skills_enabled de blazer-client.toml y se aplica en el turno siguiente, sin reiniciar.
+help-cmd-skills-detail = /sk on vuelve a inyectar el índice de skills en el system prompt. /sk off lo quita entero: el agente no ve el índice, así que no sabe que existen skills ni puede invocarlas — no es un filtro, es ceguera total. El ajuste se guarda en [ui] skills_enabled de blazer-client.toml y se aplica en el turno siguiente, sin reiniciar. Ojo: /skills a secas es /skill (las propuestas), no este interruptor.
 help-cmd-exa-title = /exa
 help-cmd-exa-summary = Gestionar la API key de Exa (set, clear, status).
 help-cmd-exa-detail = Subcomandos: set <key> (guarda la key), clear (elimina la key), status (muestra la key enmascarada). Exa se usa para búsqueda y recuperación web.
@@ -1092,8 +1092,8 @@ help-key-ctrl-d-detail =
     sobre esa misma la borra: se van su carpeta y su entrada del indice.
     Moverse de fila o escribir en el filtro cancela. La sesion abierta no se
     puede borrar; cambia a otra primero.
-help-key-enter-summary = Enviar el input actual.
-help-key-enter-detail = Envía el texto de input actual al agente. Si un modal está abierto, confirma la selección.
+help-key-enter-summary = Enviar el input, o responder a una pregunta o aprobación pendiente.
+help-key-enter-detail = Envía el texto del input al agente. Si un modal está abierto, confirma la selección. Si el agente te pregunta algo, responde con la opción marcada; si pide aprobar una herramienta, aplica la opción marcada (aprobar, aprobar la sesión o denegar).
 
 help-key-shift-enter-title = Shift+Enter
 help-key-shift-enter-summary = Insertar un salto de línea en el input.
@@ -1101,11 +1101,11 @@ help-key-shift-enter-detail = Añade un salto de línea sin enviar. Útil para m
 
 help-key-ctrl-enter-title = Ctrl+Enter
 help-key-ctrl-enter-summary = Enviar como recordatorio (sin interrumpir).
-help-key-ctrl-enter-detail = Envía el texto y las imágenes adjuntas como un mensaje de recordatorio visible. No interrumpe la generación actual; el agente lo lee en el siguiente punto seguro.
+help-key-ctrl-enter-detail = Envía el texto y las imágenes adjuntas como un mensaje de recordatorio visible. No interrumpe la generación actual; el agente lo lee en el siguiente punto seguro. Si el agente no está trabajando, se envía como un mensaje normal.
 
 help-key-ctrl-shift-enter-title = Ctrl+Shift+Enter
 help-key-ctrl-shift-enter-summary = Redirigir: cancelar y reorientar la tarea actual.
-help-key-ctrl-shift-enter-detail = Cancela la generación actual e inyecta tu nuevo texto como un cambio de dirección explícito. Requiere un terminal con protocolo de teclado Kitty; en el terminal integrado de VSCode puede no registrarse — usa entonces "!steer <texto>" como texto normal, que funciona siempre.
+help-key-ctrl-shift-enter-detail = Cancela la generación actual e inyecta tu nuevo texto como un cambio de dirección explícito. Si el agente no está trabajando, se envía como un mensaje que sigue marcado como cambio de dirección. Requiere un terminal con protocolo de teclado Kitty; en el terminal integrado de VSCode puede no registrarse — usa entonces "!steer <texto>" como texto normal, que funciona siempre.
 
 help-key-bang-steer-title = !steer <texto>
 help-key-bang-steer-summary = Prefijo para redirigir la tarea actual del agente.
@@ -1117,11 +1117,11 @@ help-key-bang-reminder-detail = Envía el texto y las imágenes adjuntas como un
 
 help-key-esc-title = Esc
 help-key-esc-summary = Cerrar modal/menu, cancelar aprobación, o salir del detalle.
-help-key-esc-detail = Dependiendo del contexto: cierra modales abiertos, cancela aprobaciones de tools, limpia el input, o en el modal de ayuda sale de la vista de detalle antes de cerrar.
+help-key-esc-detail = Dependiendo del contexto: cierra modales abiertos, cancela aprobaciones de tools, cierra un aviso o menú abierto, limpia el input, o en el modal de ayuda sale de la vista de detalle antes de cerrar. Con el agente trabajando, cancela la generación en curso.
 
 help-key-ctrl-c-title = Ctrl+C
 help-key-ctrl-c-summary = Salir de la aplicación (presionar dos veces).
-help-key-ctrl-c-detail = La primera pulsación muestra una confirmación de salida. La segunda dentro de 2 segundos cierra la aplicación.
+help-key-ctrl-c-detail = Si hay texto seleccionado, en el input o en el chat, lo copia en vez de salir. Si no, la primera pulsación muestra una confirmación de salida y la segunda dentro de 2 segundos cierra la aplicación.
 
 help-key-up-down-title = Flechas arriba/abajo
 help-key-up-down-summary = Mover el cursor en el input; en los bordes, historial.
@@ -1131,20 +1131,104 @@ help-key-ctrl-up-down-summary = Mover la pantalla línea a línea.
 help-key-ctrl-up-down-detail = Desplaza la conversación una línea cada vez, sin tocar el cursor ni el historial. Para saltos grandes usa Re Pág / Av Pág.
 
 help-key-1-2-3-title = 1 / 2 / 3
-help-key-1-2-3-summary = Aprobar / Aprobar sesión / Denegar tool.
-help-key-1-2-3-detail = Durante la aprobación de tools: 1 permite una vez, 2 permite para toda la sesión, 3 deniega y opcionalmente envía una explicación.
+help-key-1-2-3-summary = Aprobar / Aprobar sesión / Denegar tool, o elegir una opción de una pregunta.
+help-key-1-2-3-detail = Durante la aprobación de tools: 1 permite una vez, 2 permite para toda la sesión, 3 deniega y opcionalmente envía una explicación. Durante una pregunta del agente, el número de la opción la responde al instante; si la opción es texto libre, el número se escribe en el texto. Si estás escribiendo un mensaje, el número va al texto y no responde: un aviso que aparece mientras escribes espera a que pares dos segundos.
 
 help-key-alt-w-title = Alt+W
 help-key-alt-w-summary = Alternar vista de grid de sub-agentes / volver.
 help-key-alt-w-detail = Abre o cierra el panel de grid de sub-agentes. Cuando estás en un panel de sub-agente, vuelve al coordinador.
 
-help-key-tab-backtab-title = Tab / Shift+Tab
-help-key-tab-backtab-summary = Ciclar entre paneles de sub-agentes.
-help-key-tab-backtab-detail = Cuando el grid de sub-agentes está abierto, rota el foco del teclado entre los paneles de sub-agentes.
+help-key-tab-title = Tab
+help-key-tab-summary = Completar el comando del menú o pasar el foco al siguiente sub-agente.
+help-key-tab-detail = Con el menú de comandos abierto, completa el seleccionado; la flecha derecha, con el cursor al final de la línea, hace lo mismo. En los selectores avanza la selección y en los formularios cambia de campo. Con sub-agentes: en el grid mueve el foco al siguiente panel en vivo; desde el coordinador pasa al siguiente sub-agente sin cambiar de vista. A pantalla completa no hace nada.
 
-help-key-pageup-pagedown-title = PageUp/PageDown, Home/End
+help-key-shift-tab-title = Shift+Tab
+help-key-shift-tab-summary = Recorrer los sub-agentes a pantalla completa.
+help-key-shift-tab-detail = Desde el coordinador o el grid, abre a pantalla completa el primer sub-agente. A pantalla completa, pasa al siguiente; después del último vuelve al grid. En los selectores, sube la selección.
+
+help-key-alt-digit-title = Alt+0 … Alt+9
+help-key-alt-digit-summary = Ir al coordinador (Alt+0) o al sub-agente número N (Alt+1 a Alt+9).
+help-key-alt-digit-detail = Alt+0 muestra el agente principal. Alt+1 a Alt+9 abren a pantalla completa el sub-agente en vivo con ese número, contando en el mismo orden que el grid. Si no hay tantos, no hace nada.
+
+help-key-ctrl-t-title = Ctrl+T
+help-key-ctrl-t-summary = Traer de vuelta el siguiente mensaje en cola al input.
+help-key-ctrl-t-detail = Saca el siguiente mensaje o comando que espera en la cola y lo pone en el input para editarlo. Lo que tuvieras escrito pasa al final de la cola, así que pulsar Ctrl+T varias veces recorre toda la cola sin perder el borrador. Con la cola vacía no hace nada.
+
+help-key-ctrl-shift-t-title = Ctrl+Shift+T
+help-key-ctrl-shift-t-summary = Vaciar la cola de mensajes pendientes.
+help-key-ctrl-shift-t-detail = Descarta todo lo que espera en la cola sin enviar: mensajes y comandos. Avisa si la cola ya estaba vacía.
+
+help-key-ctrl-a-title = Ctrl+A
+help-key-ctrl-a-summary = Seleccionar todo el texto del input.
+help-key-ctrl-a-detail = Selecciona todo lo escrito, para copiarlo con Ctrl+C, cortarlo con Ctrl+X o sustituirlo escribiendo encima. Con el input vacío no hace nada.
+
+help-key-ctrl-x-title = Ctrl+X
+help-key-ctrl-x-summary = Cortar el texto seleccionado del input.
+help-key-ctrl-x-detail = Copia al portapapeles la selección del input y la quita de la caja; Ctrl+Z la recupera. Sin selección no hace nada.
+
+help-key-ctrl-z-title = Ctrl+Z
+help-key-ctrl-z-summary = Deshacer el último cambio en el input.
+help-key-ctrl-z-detail = Vuelve atrás la última edición del texto del input: escribir, borrar, pegar o cortar.
+
+help-key-ctrl-y-title = Ctrl+Y / Ctrl+Shift+Z
+help-key-ctrl-y-summary = Rehacer el cambio que acabas de deshacer.
+help-key-ctrl-y-detail = Vuelve a aplicar la edición que Ctrl+Z acaba de deshacer en el input.
+
+help-key-ctrl-v-title = Ctrl+V
+help-key-ctrl-v-summary = Pegar: una imagen si el portapapeles la tiene, si no texto.
+help-key-ctrl-v-detail = Con una imagen en el portapapeles, la adjunta al siguiente mensaje. Con texto, lo pega en la posición del cursor. En el selector de providers pega también en el campo de la clave y en el formulario de proveedor personalizado.
+
+help-key-ctrl-w-title = Ctrl+W / Ctrl+Retroceso
+help-key-ctrl-w-summary = Borrar la palabra anterior al cursor.
+help-key-ctrl-w-detail = Borra la palabra a la izquierda del cursor en el input. Ctrl+Retroceso hace lo mismo y, además, borra la última palabra de los filtros y campos de los modales.
+
+help-key-ctrl-delete-title = Ctrl+Supr
+help-key-ctrl-delete-summary = Borrar la palabra siguiente al cursor.
+help-key-ctrl-delete-detail = Borra desde el cursor hasta el final de la palabra siguiente. Supr, sin Ctrl, borra solo la letra siguiente.
+
+help-key-ctrl-arrows-title = Ctrl+← / Ctrl+→
+help-key-ctrl-arrows-summary = Mover el cursor palabra a palabra.
+help-key-ctrl-arrows-detail = Salta a la palabra anterior o siguiente del input. Con Shift, la selección se extiende hasta allí.
+
+help-key-shift-arrows-title = Shift+flechas, Inicio y Fin
+help-key-shift-arrows-summary = Seleccionar texto del input.
+help-key-shift-arrows-detail = Con Shift, las flechas izquierda y derecha, Inicio y Fin extienden la selección del input. Cualquier tecla de texto la sustituye.
+
+help-key-ctrl-m-title = Ctrl+M
+help-key-ctrl-m-summary = Abrir el selector de modo.
+help-key-ctrl-m-detail = Abre el selector de modos (chat, ask, edit, auto, plan), igual que /mode sin argumentos.
+
+help-key-ctrl-k-title = Ctrl+K
+help-key-ctrl-k-summary = En el selector de providers: editar la clave del seleccionado.
+help-key-ctrl-k-detail = Abre el campo de la clave API del proveedor seleccionado, o el formulario si es uno personalizado. Dentro de ese campo, Ctrl+K muestra u oculta la clave. Fuera del selector no hace nada.
+
+help-key-ctrl-l-title = Ctrl+L
+help-key-ctrl-l-summary = Repintar la pantalla.
+help-key-ctrl-l-detail = Vuelve a dibujar toda la pantalla, por si quedan restos de otra ventana o el dibujo se ha descuadrado. No toca la sesión.
+
+help-key-ctrl-shift-n-title = Ctrl+Shift+N
+help-key-ctrl-shift-n-summary = Abrir una sesión nueva junto a las demás.
+help-key-ctrl-shift-n-detail = Crea una sesión nueva y la deja activa, sin pedir confirmación aunque la actual tenga mensajes. La anterior no se borra. A diferencia de /new, que sí pregunta.
+
+help-key-backslash-enter-title = \ + Enter
+help-key-backslash-enter-summary = Salto de línea sin enviar, alternativo a Shift+Enter.
+help-key-backslash-enter-detail = Si la barra invertida está justo antes del cursor y pulsas Enter, la barra se convierte en salto de línea y no se envía nada. Sirve en terminales que no distinguen Shift+Enter, como el integrado de VSCode. No funciona mientras el agente pregunta o pide aprobar algo.
+
+help-key-mouse-wheel-title = Rueda del ratón
+help-key-mouse-wheel-summary = Desplazar lo que hay bajo el puntero.
+help-key-mouse-wheel-detail = Sobre un modal, desplaza su lista o su contenido. Sobre un panel de sub-agente, desplaza ese panel. En cualquier otro sitio, desplaza la conversación.
+
+help-key-mouse-click-title = Clic
+help-key-mouse-click-summary = Abrir el resultado de una herramienta o elegir una opción.
+help-key-mouse-click-detail = Clic en la línea de una herramienta: abre su resultado completo. Clic en una opción de una pregunta del agente: la elige y responde al instante. En los selectores, selecciona la fila pulsada. En la barra de desplazamiento, salta a esa posición.
+
+help-key-mouse-drag-title = Arrastrar
+help-key-mouse-drag-summary = Seleccionar texto del chat; al soltar, se copia.
+help-key-mouse-drag-detail = Arrastra sobre la conversación para seleccionar. Al soltar el botón, si hay texto seleccionado se copia al portapapeles. Cerca del borde superior o inferior del chat, la selección sigue desplazándose. Arrastrar la barra de desplazamiento mueve la vista.
+
+help-key-pageup-pagedown-title = PageUp/PageDown
 help-key-pageup-pagedown-summary = Desplazar la vista de la conversación.
-help-key-pageup-pagedown-detail = Desplaza la transcripción del chat hacia arriba o abajo. Home va al inicio, End va al final.
+help-key-pageup-pagedown-detail = Desplaza la transcripción del chat hacia arriba o abajo. Para ir al inicio o al final del texto del input, usa Inicio y Fin.
 
 # Tools
 help-tool-read-file-title = read_file
