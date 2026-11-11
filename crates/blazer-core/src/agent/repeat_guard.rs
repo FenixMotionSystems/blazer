@@ -368,8 +368,10 @@ impl RepeatGuard {
             }
         }
         for line in body.lines() {
-            // The log footer names a fresh file every call.
-            if !line.trim_start().starts_with("[Log: ") {
+            // A harness footer names a fresh file (and, when truncating, a fresh
+            // uuid and count) every call. It is not part of the result, so it
+            // must not disguise a repeat.
+            if !crate::tools::bash::is_harness_footer(line) {
                 line.trim_end().hash(&mut hasher);
             }
         }
@@ -483,12 +485,13 @@ fn file_state(path: &str) -> Option<(u64, u64)> {
 }
 
 /// The output without the lines the harness adds rather than the command
-/// printing: the spill footer, and the exit code `bash` prepends.
+/// printing: the spill and truncation footers, and the exit code `bash`
+/// prepends.
 fn output_without_footer(body: &str) -> String {
     body.lines()
         .filter(|line| {
             let trimmed = line.trim_start();
-            !trimmed.starts_with("[Log: ")
+            !crate::tools::bash::is_harness_footer(line)
                 && !(trimmed.starts_with("[exit code ") && trimmed.trim_end().ends_with(']'))
         })
         .collect::<Vec<_>>()
@@ -626,6 +629,63 @@ mod tests {
             guard.observe_output("bash", &python_slice(i), &body);
         }
         assert!(guard.output_loop());
+    }
+
+    /// `read_after` replaces the log footer with `[Full log: <path>]`, and that
+    /// path also names a fresh file every call. The same long result must still
+    /// read as the same result.
+    #[test]
+    fn the_full_log_footer_does_not_make_an_output_new() {
+        let mut guard = RepeatGuard::default();
+        let result = (0..12)
+            .map(|i| format!("| nodo-{i} | listo |"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for i in 0..5 {
+            let body = format!("{result}\n[Full log: /tmp/full-{i}.log]");
+            guard.observe_output("bash", &python_slice(i), &body);
+        }
+        assert!(guard.output_loop());
+    }
+
+    /// Over 200 lines, `truncate_if_long` appends a footer naming a fresh uuid
+    /// and the line count. Both change every call, so the footer as a whole has
+    /// to be ignored, not just its path.
+    #[test]
+    fn the_truncated_output_footer_does_not_make_an_output_new() {
+        let mut guard = RepeatGuard::default();
+        let result = (0..12)
+            .map(|i| format!("| nodo-{i} | listo |"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for i in 0..5 {
+            let body = format!(
+                "{result}\n\n[Output truncated: 240 lines total. \
+                 Full output saved to /home/u/.blazer/tmp/{i}.txt — \
+                 use ReadFile with offset/limit to navigate.]"
+            );
+            guard.observe_output("bash", &python_slice(i), &body);
+        }
+        assert!(guard.output_loop());
+    }
+
+    /// The other half: ignoring the footer must not make every long output look
+    /// alike. Five different results stay five different results.
+    #[test]
+    fn a_genuinely_different_long_output_is_not_a_loop() {
+        let mut guard = RepeatGuard::default();
+        for i in 0..5 {
+            let result = (0..12)
+                .map(|j| format!("| nodo-{i}-{j} | listo |"))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let body = format!("{result}\n[Full log: /tmp/full-{i}.log]");
+            guard.observe_output("bash", &python_slice(i), &body);
+        }
+        assert!(
+            !guard.output_loop(),
+            "different long results are not one result repeated"
+        );
     }
 
     /// 2026-11-11: five different `rg` runs that find nothing return the same
