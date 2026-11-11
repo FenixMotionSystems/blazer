@@ -11,12 +11,18 @@ use unic_langid::LanguageIdentifier;
 
 impl App {
     pub(super) fn skill_command(&mut self, args: &[&str]) -> String {
-        let Some(session) = self.active_session_id.clone() else {
+        let sessions = Self::sessions_dir_for_workspace(&Self::current_workspace_dir());
+        self.skill_command_in(&sessions, args)
+    }
+
+    /// [`skill_command`] over an explicit sessions dir, so a test can point it
+    /// at a tempdir instead of the person's real one.
+    pub(super) fn skill_command_in(&mut self, sessions_dir: &Path, args: &[&str]) -> String {
+        let Some(session) = self.active_disk_session_id() else {
             return i18n::t_simple(&self.lang, "skill-cmd-none").into_owned();
         };
-        let sessions = Self::sessions_dir_for_workspace(&Self::current_workspace_dir());
         let store =
-            SkillProposals::in_state_dir(&blazer_core::session_state_dir(&sessions, &session));
+            SkillProposals::in_state_dir(&blazer_core::session_state_dir(sessions_dir, &session));
         let out = skill_command_on(&self.lang, &store, &blazer_core::blazer_dir(), args);
         self.settle_skill_proposal_messages(&store);
         out
@@ -258,6 +264,60 @@ mod tests {
         assert!(app.active_session().unwrap().messages[0]
             .content
             .contains("ya respondida"));
+    }
+
+    /// The panel's map key is not the id the session lives under on disk: after
+    /// `/new` the key stays on the conversation before. `/skill` must read the
+    /// proposals of `session.id`, or every pending one looks missing (11-11).
+    fn app_showing_disk_session(key: &str, disk_id: &str) -> App {
+        let mut app = App::default();
+        let mut state = crate::tui::session_state::TuiSessionState::new(key.to_string());
+        state.session = Some(blazer_core::SessionIndexEntry {
+            id: disk_id.to_string(),
+            title: None,
+            preview: None,
+            project_dir: None,
+            agent_slug: None,
+            parent_session_id: None,
+            created_at: "2026-11-11T00:00:00Z".into(),
+            last_updated: "2026-11-11T00:00:00Z".into(),
+        });
+        app.sessions.clear();
+        app.sessions.insert(key.to_string(), state);
+        app.active_session_id = Some(key.to_string());
+        app
+    }
+
+    #[test]
+    fn skill_command_answers_the_proposal_stored_under_the_disk_session_id() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let store = SkillProposals::in_state_dir(&blazer_core::session_state_dir(
+            sessions.path(),
+            "disco-1",
+        ));
+        store
+            .add("deploy-server", "ops", "Push.", "## Steps\n1. push")
+            .unwrap();
+
+        let mut app = app_showing_disk_session("panel-1", "disco-1");
+        app.offer_skill_proposal_in("panel-1", "P1", "propuesta".into());
+
+        let listing = app.skill_command_in(sessions.path(), &[]);
+        assert!(
+            listing.contains("deploy-server"),
+            "the proposal under the disk id: {listing}"
+        );
+
+        let rejected = app.skill_command_in(sessions.path(), &["no"]);
+        assert!(rejected.contains("deploy-server"), "{rejected}");
+        assert_eq!(store.find("P1").unwrap().status, ProposalStatus::Rejected);
+        let message = &app.active_session().unwrap().messages.last().unwrap();
+        assert_eq!(message.kind, None, "the buttons settle");
+        assert!(
+            message.content.contains("ya respondida"),
+            "{}",
+            message.content
+        );
     }
 
     #[test]

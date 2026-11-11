@@ -1295,33 +1295,10 @@ impl App {
                 if new_title.is_empty() {
                     let m = i18n::t_simple(&lang, "cmd-rename-usage").to_string();
                     self.push_system_message(m);
-                } else if let Some(s) = self.active_session_mut() {
-                    let session_id = s.id.clone();
+                } else if self.active_session_mut().is_some() {
                     let store_dir = Self::local_sessions_dir();
-                    match blazer_core::SessionStore::new_in_dir(&store_dir, &session_id) {
-                        Ok(mut store) => {
-                            if let Err(e) = store.append_locked_title(&new_title) {
-                                self.push_system_message(
-                                    i18n::t(&lang, "cmd-rename-save-failed", &[("error", &e)])
-                                        .to_string(),
-                                );
-                            } else {
-                                if let Some(ref mut session) = s.session {
-                                    session.title = Some(new_title.clone());
-                                }
-                                self.push_system_message(
-                                    i18n::t(&lang, "cmd-rename-set", &[("title", &new_title)])
-                                        .to_string(),
-                                );
-                            }
-                        }
-                        Err(e) => {
-                            self.push_system_message(
-                                i18n::t(&lang, "cmd-rename-open-failed", &[("error", &e)])
-                                    .to_string(),
-                            );
-                        }
-                    }
+                    let message = self.rename_active_session_in(&store_dir, &new_title);
+                    self.push_system_message(message);
                 }
             }
             "/theme" | "/th" => {
@@ -1379,6 +1356,36 @@ impl App {
             }
         }
         self.save_history();
+    }
+
+    /// `/rename` writes the title into the transcript on disk. That file is
+    /// named by `session.id`, not by the panel key: `/new` keeps the key on
+    /// the conversation before, so keying the store by the key renamed a
+    /// session that was not on screen (11-11).
+    pub(super) fn rename_active_session_in(
+        &mut self,
+        sessions_dir: &Path,
+        new_title: &str,
+    ) -> String {
+        let Some(disk_id) = self.active_disk_session_id() else {
+            return i18n::t_simple(&self.lang, "cmd-rename-usage").into_owned();
+        };
+        match blazer_core::SessionStore::new_in_dir(sessions_dir, &disk_id) {
+            Ok(mut store) => {
+                if let Err(e) = store.append_locked_title(new_title) {
+                    return i18n::t(&self.lang, "cmd-rename-save-failed", &[("error", &e)])
+                        .into_owned();
+                }
+                if let Some(session) = self.active_session_mut().and_then(|s| s.session.as_mut())
+                {
+                    session.title = Some(new_title.to_string());
+                }
+                i18n::t(&self.lang, "cmd-rename-set", &[("title", &new_title)]).into_owned()
+            }
+            Err(e) => {
+                i18n::t(&self.lang, "cmd-rename-open-failed", &[("error", &e)]).into_owned()
+            }
+        }
     }
 }
 
@@ -1477,6 +1484,63 @@ mod provider_switch_tests {
         assert_eq!(
             connection.model.as_deref(),
             Some("primalabs-ai/DeepSeek-V4-Flash-0731")
+        );
+    }
+}
+
+#[cfg(test)]
+mod rename_tests {
+    use super::*;
+
+    /// The panel's map key is not the id the session lives under on disk: after
+    /// `/new` the key stays on the conversation before. `/rename` must write to
+    /// the transcript of `session.id`, or the title lands on a session that is
+    /// not on screen (11-11).
+    fn app_showing_disk_session(key: &str, disk_id: &str) -> App {
+        let mut app = App::default();
+        let mut state = crate::tui::session_state::TuiSessionState::new(key.to_string());
+        state.session = Some(blazer_core::SessionIndexEntry {
+            id: disk_id.to_string(),
+            title: None,
+            preview: None,
+            project_dir: None,
+            agent_slug: None,
+            parent_session_id: None,
+            created_at: "2026-11-11T00:00:00Z".into(),
+            last_updated: "2026-11-11T00:00:00Z".into(),
+        });
+        app.sessions.clear();
+        app.sessions.insert(key.to_string(), state);
+        app.active_session_id = Some(key.to_string());
+        app
+    }
+
+    #[test]
+    fn rename_writes_the_title_to_the_disk_session_transcript() {
+        let sessions = tempfile::TempDir::new().unwrap();
+        let mut app = app_showing_disk_session("panel-1", "disco-1");
+
+        let message = app.rename_active_session_in(sessions.path(), "Nuevo titulo");
+        assert!(!message.is_empty(), "the person gets an answer");
+
+        assert!(
+            blazer_core::session_has_locked_title(sessions.path(), "disco-1"),
+            "the title is in the transcript of the disk id"
+        );
+        assert!(
+            !blazer_core::session_has_locked_title(sessions.path(), "panel-1"),
+            "nothing is written under the panel key"
+        );
+        assert_eq!(
+            app.active_session()
+                .unwrap()
+                .session
+                .as_ref()
+                .unwrap()
+                .title
+                .as_deref(),
+            Some("Nuevo titulo"),
+            "the header shows the new title"
         );
     }
 }

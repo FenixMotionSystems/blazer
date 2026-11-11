@@ -842,6 +842,25 @@ impl App {
             .and_then(|id| self.sessions.get_mut(id))
     }
 
+    /// The focused session's id **on disk** (`TuiSessionState.session.id`).
+    ///
+    /// `active_session_id` is only the key of the panel's slot in `sessions`:
+    /// `/new` mints a new conversation inside the same slot and the key keeps
+    /// pointing at the one before. Anything that names a directory, a
+    /// `SessionStore`, the state dir or the ledger has to use the inner id,
+    /// not the key (11-11: `/skill` and `/todo` read an empty folder). Falls
+    /// back to the key while the session has no index entry yet — nothing has
+    /// been written, so the key is the only id there is.
+    pub(crate) fn active_disk_session_id(&self) -> Option<String> {
+        let key = self.active_session_id.as_deref()?;
+        let inner = self
+            .sessions
+            .get(key)
+            .and_then(|state| state.session.as_ref())
+            .map(|entry| entry.id.clone());
+        Some(inner.unwrap_or_else(|| key.to_string()))
+    }
+
     /// Window/tab title. `/rename` already owns the durable manual session
     /// title, so the terminal follows that same source of truth rather than
     /// introducing a second setting that could drift from the top bar.

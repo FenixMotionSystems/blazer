@@ -15,7 +15,13 @@ impl App {
 
     pub(super) fn todo_command(&mut self, args: &[&str]) -> String {
         let store = Self::todo_store_for_workspace();
-        let active = self.active_session_id.clone().unwrap_or_default();
+        self.todo_command_with_store(&store, args)
+    }
+
+    /// [`todo_command`] over an explicit store, so a test can point it at a
+    /// tempdir instead of the person's real one.
+    pub(super) fn todo_command_with_store(&mut self, store: &TodoStore, args: &[&str]) -> String {
+        let active = self.active_disk_session_id().unwrap_or_default();
         let outcome = todo_command_on(&self.lang, &store, &active, args);
         if outcome.cleared_active {
             if let Some(s) = self.active_session_mut() {
@@ -115,6 +121,49 @@ pub(super) fn todo_command_on(
 mod tests {
     use super::*;
     use blazer_core::TodoPriority;
+
+    /// The panel's map key is not the id the session lives under on disk: after
+    /// `/new` the key stays on the conversation before. `/todo` must match the
+    /// owner of the list by `session.id`, or the person's own list looks
+    /// somebody else's (11-11).
+    fn app_showing_disk_session(key: &str, disk_id: &str) -> App {
+        let mut app = App::default();
+        let mut state = crate::tui::session_state::TuiSessionState::new(key.to_string());
+        state.session = Some(blazer_core::SessionIndexEntry {
+            id: disk_id.to_string(),
+            title: None,
+            preview: None,
+            project_dir: None,
+            agent_slug: None,
+            parent_session_id: None,
+            created_at: "2026-11-11T00:00:00Z".into(),
+            last_updated: "2026-11-11T00:00:00Z".into(),
+        });
+        app.sessions.clear();
+        app.sessions.insert(key.to_string(), state);
+        app.active_session_id = Some(key.to_string());
+        app
+    }
+
+    #[test]
+    fn todo_command_owns_the_list_hooked_by_the_disk_session_id() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = TodoStore::new(dir.path());
+        let mut list = store.create("disco-1", "Blazer").unwrap();
+        list.create("permisos".into(), TodoPriority::High);
+        store.save(&list, "disco-1").unwrap();
+
+        let mut app = app_showing_disk_session("panel-1", "disco-1");
+        app.active_session_mut().unwrap().todos = list.read().to_vec();
+
+        let out = app.todo_command_with_store(&store, &["release"]);
+        assert!(out.contains("L1"), "{}", out);
+        assert!(store.hooked_by("disco-1").is_none(), "the list is free");
+        assert!(
+            app.active_session().unwrap().todos.is_empty(),
+            "the panel empties"
+        );
+    }
 
     // Decided 2026-10-26: a list stuck on a hung session is let go with
     // `/todo release`; the person can also clear old lists for good.
