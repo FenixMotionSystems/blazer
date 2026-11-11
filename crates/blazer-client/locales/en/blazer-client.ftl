@@ -398,6 +398,7 @@ click-diff-hint = click [diff] to see full →
 edits-proposed = { $count } edit(s) proposed ↓
 subagent-result-hint = result available · click [diff] to see full
 click-preview = [click to preview]
+view-image = view image
 more-lines-hint = ... { $count } more line(s) · click [diff] to see full
 action-required = ⚠ Action Required
 input-required = ✋ Input Required

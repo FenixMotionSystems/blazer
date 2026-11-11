@@ -15,7 +15,7 @@ use crate::tui::render::utils::{
 use crate::tui::theme::{lerp_rgb, Theme};
 use crate::tui::utils::*;
 use crate::tui::{animation, App};
-use blazer_common::{ChatMessage, MessageRole, ToolStatus, ToolType};
+use blazer_common::{ChatMessage, MessageRole, ToolExecution, ToolStatus, ToolType};
 use ratatui::{
     layout::Rect,
     style::{Color, Modifier, Style},
@@ -277,6 +277,31 @@ fn transcript_look(theme: &Theme, lang: &unic_langid::LanguageIdentifier) -> u64
     format!("{theme:?}").hash(&mut hasher);
     lang.to_string().hash(&mut hasher);
     hasher.finish()
+}
+
+/// The image a tool result points at, if any.
+///
+/// One detector for every card that offers an image: the header label and
+/// the two inline chips (settled and live) must agree on what counts as an
+/// image, or a card could advertise a viewer the modal cannot open.
+fn tool_result_image_path(tool: &ToolExecution) -> Option<String> {
+    tool.result
+        .as_ref()
+        .and_then(|result| crate::tui::text_utils::detect_result_image_path(&result.output))
+}
+
+/// The "view image" affordance for a tool whose result names an image.
+///
+/// The settled transcript and the live tail render tool cards through
+/// separate code. They drifted once already: the live card kept the image
+/// preview while a settled `read_file` lost every hint that its result could
+/// be opened. Detection and wording live here so both paths always agree.
+fn image_view_label(app: &App, theme: &Theme, tool: &ToolExecution) -> Option<Span<'static>> {
+    tool_result_image_path(tool)?;
+    Some(Span::styled(
+        format!("  {}", tr!(app, "view-image")),
+        Style::default().fg(theme.accent),
+    ))
 }
 
 /// Render one message's lines + clickable regions in isolation. Called
@@ -556,6 +581,15 @@ fn build_message_lines(
                 ));
             }
 
+            // Image results advertise the viewer on both render paths. The
+            // card row already carries the OpenToolModal clickable below, and
+            // open_tool_modal routes an image result to the image viewer.
+            if skill_loaded.is_none() {
+                if let Some(label) = image_view_label(app, theme, tool) {
+                    header_spans.push(label);
+                }
+            }
+
             let tool_line = Line::from(header_spans);
 
             // All tool RESULTS are clickable to open the full modal. A note has
@@ -742,9 +776,7 @@ fn build_message_lines(
                 } else if let Some(result) = &tool.result {
                     // Any tool whose result references an image (screenshot,
                     // computer_use, browser capture, …): show a clickable image chip.
-                    if let Some(img_path) =
-                        crate::tui::text_utils::detect_result_image_path(&result.output)
-                    {
+                    if let Some(img_path) = tool_result_image_path(tool) {
                         let file_name = std::path::Path::new(&img_path)
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
@@ -1284,6 +1316,13 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                         action: ClickAction::OpenToolModal(tool.clone()),
                     });
                 }
+                // Must match the settled card: both call the same helper so
+                // an image result never loses its viewer hint on one path.
+                if skill_loaded.is_none() {
+                    if let Some(label) = image_view_label(app, theme, tool) {
+                        tool_spans.push(label);
+                    }
+                }
                 let tl = Line::from(tool_spans);
                 current_y += visual_height_of(&tl, inner.width as usize);
                 lines.push(tl);
@@ -1291,10 +1330,8 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                 // Render screenshot image chip for completed tool-results so the
                 // card is visible while the session is still streaming (not only
                 // after the response is finalized into a ChatMessage).
-                if let Some(result) = &tool.result {
-                    if let Some(img_path) =
-                        crate::tui::text_utils::detect_result_image_path(&result.output)
-                    {
+                if tool.result.is_some() {
+                    if let Some(img_path) = tool_result_image_path(tool) {
                         let file_name = std::path::Path::new(&img_path)
                             .file_name()
                             .map(|n| n.to_string_lossy().into_owned())
@@ -3196,6 +3233,143 @@ mod live_tool_result_tests {
             region.action,
             ClickAction::OpenToolModal(ref tool) if tool.id == "edit-live"
         )));
+    }
+}
+
+#[cfg(test)]
+mod image_result_card_tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    fn read_file_tool(output: &str) -> blazer_common::ToolExecution {
+        blazer_common::ToolExecution {
+            id: "read-img".into(),
+            tool_name: "read_file".into(),
+            args: serde_json::json!({"path": "/x/foto.png"}),
+            status: ToolStatus::Success { duration_ms: 3 },
+            result: Some(blazer_common::ToolExecutionResult {
+                success: true,
+                output: output.into(),
+                error: None,
+                metadata: blazer_common::ToolMetadata::default(),
+            }),
+        }
+    }
+
+    /// The row (screen buffer index) whose text contains `needle`.
+    fn row_with(terminal: &Terminal<TestBackend>, needle: &str) -> Option<u16> {
+        let buffer = terminal.backend().buffer();
+        let width = buffer.area.width as usize;
+        buffer
+            .content()
+            .chunks(width)
+            .position(|row| {
+                let text: String = row.iter().map(|cell| cell.symbol()).collect();
+                text.contains(needle)
+            })
+            .map(|row| row as u16)
+    }
+
+    fn draw(app: &mut App) -> (Terminal<TestBackend>, String) {
+        let theme = Theme::default();
+        let mut terminal = Terminal::new(TestBackend::new(100, 12)).unwrap();
+        terminal
+            .draw(|frame| render_chat_area(frame, frame.area(), app, &theme))
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+        (terminal, screen)
+    }
+
+    /// Reported live 2026-11-11: the image could only be reopened while the
+    /// turn was streaming. Once the message settled, the read_file card lost
+    /// the affordance even though its result still named the image.
+    #[test]
+    fn settled_read_file_image_result_shows_view_image_on_a_clickable_row() {
+        let mut app = App::default();
+        app.lang = "es".parse().expect("valid locale");
+        let msg = ChatMessage {
+            id: "img-msg".into(),
+            role: MessageRole::Assistant,
+            content: String::new(),
+            thinking: None,
+            tools: vec![read_file_tool("path: /x/foto.png\nmime_type: image/png")],
+            attachments: vec![],
+            kind: None,
+            timestamp: chrono::Utc::now(),
+        };
+        app.active_session_mut().unwrap().messages.push(msg);
+        app.active_session_mut().unwrap().scroll_offset = usize::MAX;
+
+        let (terminal, screen) = draw(&mut app);
+        assert!(screen.contains("ver imagen"), "screen: {screen}");
+
+        let label_row = row_with(&terminal, "ver imagen").expect("label row");
+        assert!(
+            app.clickable_regions.iter().any(|region| {
+                region.rect.y == label_row
+                    && matches!(
+                        region.action,
+                        ClickAction::OpenToolModal(ref tool) if tool.id == "read-img"
+                    )
+            }),
+            "the view-image label row must open the tool result"
+        );
+    }
+
+    /// Same card while the turn is still in flight.
+    #[test]
+    fn live_read_file_image_result_shows_view_image_on_a_clickable_row() {
+        let mut app = App::default();
+        app.lang = "es".parse().expect("valid locale");
+        let mut stream = StreamingResponse::new();
+        stream
+            .tool_results
+            .push(read_file_tool("path: /x/foto.png\nmime_type: image/png"));
+        app.active_session_mut().unwrap().streaming_response = Some(stream);
+        app.active_session_mut().unwrap().scroll_offset = usize::MAX;
+
+        let (terminal, screen) = draw(&mut app);
+        assert!(screen.contains("ver imagen"), "screen: {screen}");
+
+        let label_row = row_with(&terminal, "ver imagen").expect("label row");
+        assert!(
+            app.clickable_regions.iter().any(|region| {
+                region.rect.y == label_row
+                    && matches!(
+                        region.action,
+                        ClickAction::OpenToolModal(ref tool) if tool.id == "read-img"
+                    )
+            }),
+            "the live view-image label row must open the tool result"
+        );
+    }
+
+    /// A text read_file must keep its old card: no image affordance.
+    #[test]
+    fn text_read_file_result_shows_no_view_image_label() {
+        let mut app = App::default();
+        app.lang = "es".parse().expect("valid locale");
+        let msg = ChatMessage {
+            id: "text-msg".into(),
+            role: MessageRole::Assistant,
+            content: String::new(),
+            thinking: None,
+            tools: vec![read_file_tool("fn main() {}\n")],
+            attachments: vec![],
+            kind: None,
+            timestamp: chrono::Utc::now(),
+        };
+        app.active_session_mut().unwrap().messages.push(msg);
+        app.active_session_mut().unwrap().scroll_offset = usize::MAX;
+
+        let (_terminal, screen) = draw(&mut app);
+        assert!(!screen.contains("ver imagen"), "screen: {screen}");
     }
 }
 

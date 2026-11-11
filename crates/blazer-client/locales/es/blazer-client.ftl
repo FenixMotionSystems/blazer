@@ -398,6 +398,7 @@ click-diff-hint = click [diff] para ver completo →
 edits-proposed = { $count } cambio(s) propuestos ↓
 subagent-result-hint = resultado disponible · click [diff] para ver completo
 click-preview = [click para previsualizar]
+view-image = ver imagen
 more-lines-hint = ... { $count } línea(s) más · click [diff] para ver completo
 action-required = ⚠ Necesito permiso
 input-required = ✋ Necesito tu respuesta
