@@ -133,7 +133,7 @@ impl App {
             mode: self.resolved_connection_mode_snapshot(),
             workspace: super::effective_workspace_dir().display().to_string(),
             session_id: self
-                .active_session_id
+                .active_disk_session_id()
                 .as_deref()
                 .map(|id| id.chars().take(8).collect())
                 .unwrap_or_else(|| "—".to_string()),
@@ -405,6 +405,32 @@ mod tests {
         let mut app = App::default();
         app.handle_command("/st");
         assert!(matches!(app.modal, Some(AppModal::Status(_))));
+    }
+
+    #[test]
+    fn the_report_names_the_session_on_disk_not_the_panel_key() {
+        let mut app = App::default();
+        let mut state = crate::tui::session_state::TuiSessionState::new("panel-key".to_string());
+        state.session = Some(blazer_core::SessionIndexEntry {
+            id: "abcdef12-3456-7890".to_string(),
+            title: None,
+            preview: None,
+            project_dir: None,
+            agent_slug: None,
+            parent_session_id: None,
+            created_at: "2026-11-11T00:00:00Z".into(),
+            last_updated: "2026-11-11T00:00:00Z".into(),
+        });
+        app.sessions.clear();
+        app.sessions.insert("panel-key".to_string(), state);
+        app.active_session_id = Some("panel-key".to_string());
+
+        let report = app.build_status_report();
+
+        assert_eq!(
+            report.session_id, "abcdef12",
+            "the panel key is not the id the session lives under on disk"
+        );
     }
 
     #[test]
