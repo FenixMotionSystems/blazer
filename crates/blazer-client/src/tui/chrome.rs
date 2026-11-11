@@ -689,12 +689,13 @@ fn shortcut_text(app: &App, _width: u16) -> String {
         tr!(app, "user-input-hint").to_string()
     } else if !app.command_queue.is_empty() {
         format!(
-            "{} · Ctrl+T editar · Ctrl+Shift+T vaciar",
+            "{} {}",
             i18n::t(
                 &app.lang,
                 "queue-count",
                 &[("count", &app.command_queue.len())]
-            )
+            ),
+            tr!(app, "queue-edit-hint")
         )
     } else {
         "/help".to_string()

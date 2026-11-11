@@ -316,4 +316,28 @@ mod tests {
         assert_eq!(text, "Sondeo de prima · mimo");
         assert!(!text.contains(['\u{2068}', '\u{2069}']), "{text:?}");
     }
+
+    // Ctrl+Shift+T now recalls the queue instead of emptying it; the notice
+    // must say what happened in both languages, with the count filled in.
+    #[test]
+    fn queue_recovery_notices_resolve_in_both_languages() {
+        for lang in [lang_es(), lang_en()] {
+            for key in ["queue-recovered-all", "queue-nothing-recoverable"] {
+                let msg = if key == "queue-recovered-all" {
+                    t(&lang, key, &[("count", &2u32)])
+                } else {
+                    t_simple(&lang, key)
+                };
+                assert!(
+                    !msg.starts_with("{missing"),
+                    "{key} missing for {lang:?}: {msg}"
+                );
+            }
+            let msg = t(&lang, "queue-recovered-all", &[("count", &2u32)]);
+            assert!(
+                msg.contains('2'),
+                "queue-recovered-all must interpolate $count for {lang:?}: {msg}"
+            );
+        }
+    }
 }
