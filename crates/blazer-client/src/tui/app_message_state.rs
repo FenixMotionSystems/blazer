@@ -50,6 +50,72 @@ impl App {
         self.command_queue.clear();
     }
 
+    /// Bring every message the person queued back to the composer, in the
+    /// order it was going to be sent, and return how many came back. The
+    /// draft already in the box is kept after them. Commands and app-composed
+    /// wakes stay queued: they are not text the person wrote.
+    pub(super) fn recover_queued_user_messages(&mut self) -> usize {
+        // With no panel to put them in, leave the queue alone rather than
+        // draining it into nowhere.
+        if self.active_session().is_none() {
+            return 0;
+        }
+        let mut texts = Vec::new();
+        let mut images = Vec::new();
+        let mut recovered = 0;
+        for command in self.command_queue.take_user_messages() {
+            match command {
+                QueuedCommand::UserTurn { text, images: pasted } => {
+                    texts.push(text);
+                    images.extend(pasted);
+                    recovered += 1;
+                }
+                QueuedCommand::Reminder {
+                    id,
+                    text,
+                    images: pasted,
+                } => {
+                    // Recalled is not delivered: the reminder must leave the
+                    // box before the agent reads it.
+                    self.withdraw_reminder(&id);
+                    texts.push(text);
+                    images.extend(pasted);
+                    recovered += 1;
+                }
+                QueuedCommand::UserMessage(text) => {
+                    texts.push(text);
+                    recovered += 1;
+                }
+                _ => {}
+            }
+        }
+        if recovered == 0 {
+            return 0;
+        }
+        let Some(session) = self.active_session_mut() else {
+            return 0;
+        };
+        let draft = std::mem::take(&mut session.input);
+        let mut combined = texts.join("\n\n");
+        if !draft.is_empty() {
+            if !combined.is_empty() {
+                combined.push_str("\n\n");
+            }
+            combined.push_str(&draft);
+        }
+        session.input = combined;
+        session.input_cursor = session.input.len();
+        // The recalled pictures come before the draft's own, matching the
+        // order of their text in the box.
+        let mut all_images = images;
+        all_images.append(&mut session.pending_images);
+        session.pending_images = all_images;
+        self.clear_input_selection();
+        self.command_menu_selected = None;
+        self.mention_popup_selected = None;
+        recovered
+    }
+
     /// Take a reminder out of the box it waits in, so the agent cannot read it.
     /// The box is the panel's and the queue the app's: it may not be the panel
     /// in focus.
@@ -504,6 +570,113 @@ mod reminder_dispatch_tests {
         assert_eq!(app.active_session().unwrap().input, "A");
         assert!(app.command_queue.is_empty());
         assert!(app.active_session().unwrap().pending_images.is_empty());
+    }
+
+    // Reported 2026-11-11: Ctrl+Shift+T emptied the queue for good. It now
+    // brings every message the person wrote back to the composer, before the
+    // draft, and leaves commands and app wakes waiting in the queue.
+    #[test]
+    fn recovering_the_queue_returns_every_user_message_before_the_draft() {
+        let mut app = App::default();
+        app.command_queue.push(
+            QueuedCommand::UserTurn {
+                text: "A".into(),
+                images: Vec::new(),
+            },
+            CommandPriority::Normal,
+        );
+        app.command_queue.push(
+            QueuedCommand::UserTurn {
+                text: "B".into(),
+                images: vec![ImageAttachment {
+                    path: "/tmp/queued-b.png".into(),
+                    mime_type: "image/png".into(),
+                }],
+            },
+            CommandPriority::Normal,
+        );
+        app.command_queue.push(
+            QueuedCommand::SlashCommand("/compact".into()),
+            CommandPriority::High,
+        );
+        app.command_queue.push(
+            QueuedCommand::UserMessage("[wake] el miembro ha terminado".into()),
+            CommandPriority::Normal,
+        );
+        {
+            let session = app.active_session_mut().unwrap();
+            session.input = "borrador".into();
+            session.input_cursor = session.input.len();
+        }
+
+        assert_eq!(app.recover_queued_user_messages(), 2);
+
+        let session = app.active_session().unwrap();
+        assert_eq!(session.input, "A\n\nB\n\nborrador");
+        assert_eq!(session.pending_images.len(), 1);
+        assert_eq!(session.pending_images[0].path, "/tmp/queued-b.png");
+        assert_eq!(
+            queue_texts(&mut app),
+            ["/compact", "[wake] el miembro ha terminado"]
+        );
+    }
+
+    #[test]
+    fn recovering_the_queue_withdraws_the_waiting_reminders() {
+        let mut app = App::default();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        app.active_session_mut().unwrap().agent_host_tx = Some(tx);
+        assert!(app.send_active_reminder("no olvides los tests".into()));
+
+        assert_eq!(app.recover_queued_user_messages(), 1);
+
+        assert_eq!(
+            app.active_session().unwrap().input,
+            "no olvides los tests"
+        );
+        assert!(
+            app.active_session().unwrap().injection_box.is_empty(),
+            "recalled is not delivered"
+        );
+        assert!(app.command_queue.is_empty());
+    }
+
+    #[test]
+    fn recovering_a_queue_of_only_commands_leaves_the_draft_alone() {
+        let mut app = App::default();
+        app.command_queue.push(
+            QueuedCommand::SlashCommand("/compact".into()),
+            CommandPriority::High,
+        );
+        app.command_queue.push(
+            QueuedCommand::UserMessage("[wake] el miembro ha terminado".into()),
+            CommandPriority::Normal,
+        );
+        app.active_session_mut().unwrap().input = "borrador".into();
+
+        assert_eq!(app.recover_queued_user_messages(), 0);
+
+        assert_eq!(app.active_session().unwrap().input, "borrador");
+        assert_eq!(
+            queue_texts(&mut app),
+            ["/compact", "[wake] el miembro ha terminado"]
+        );
+    }
+
+    // A typed message (not one the app composed for /ask or /goal) is the
+    // person's own text even when the queue entry carries no origin yet.
+    #[test]
+    fn recovering_the_queue_takes_a_user_message_that_has_an_origin() {
+        let mut app = App::default();
+        app.command_queue.push_from(
+            QueuedCommand::UserMessage("mío".into()),
+            CommandPriority::Normal,
+            Some("panel"),
+        );
+
+        assert_eq!(app.recover_queued_user_messages(), 1);
+        assert_eq!(app.active_session().unwrap().input, "mío");
+        assert!(app.command_queue.is_empty());
     }
 
     // Reported 2026-09-23: reminders never entered the arrow-key history, so

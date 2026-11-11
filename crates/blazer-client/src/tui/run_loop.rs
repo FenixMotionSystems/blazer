@@ -546,7 +546,7 @@ fn normalize_altgr(mut key: KeyEvent) -> KeyEvent {
     key
 }
 
-fn is_clear_queue_shortcut(code: KeyCode, modifiers: KeyModifiers) -> bool {
+fn is_recover_queue_shortcut(code: KeyCode, modifiers: KeyModifiers) -> bool {
     matches!(code, KeyCode::Char('t' | 'T'))
         && modifiers.contains(KeyModifiers::CONTROL)
         && modifiers.contains(KeyModifiers::SHIFT)
@@ -557,23 +557,23 @@ mod key_chord_tests {
     use super::*;
 
     #[test]
-    fn clear_queue_shortcut_accepts_kitty_lowercase_and_uppercase_codes() {
+    fn recover_queue_shortcut_accepts_kitty_lowercase_and_uppercase_codes() {
         let modifiers = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
-        assert!(is_clear_queue_shortcut(KeyCode::Char('t'), modifiers));
-        assert!(is_clear_queue_shortcut(KeyCode::Char('T'), modifiers));
+        assert!(is_recover_queue_shortcut(KeyCode::Char('t'), modifiers));
+        assert!(is_recover_queue_shortcut(KeyCode::Char('T'), modifiers));
     }
 
     #[test]
-    fn clear_queue_shortcut_requires_both_modifiers() {
-        assert!(!is_clear_queue_shortcut(
+    fn recover_queue_shortcut_requires_both_modifiers() {
+        assert!(!is_recover_queue_shortcut(
             KeyCode::Char('t'),
             KeyModifiers::CONTROL
         ));
-        assert!(!is_clear_queue_shortcut(
+        assert!(!is_recover_queue_shortcut(
             KeyCode::Char('T'),
             KeyModifiers::SHIFT
         ));
-        assert!(!is_clear_queue_shortcut(
+        assert!(!is_recover_queue_shortcut(
             KeyCode::Char('x'),
             KeyModifiers::CONTROL | KeyModifiers::SHIFT
         ));
@@ -1519,7 +1519,7 @@ where
                                     }
                                 }
                                 (code, modifiers)
-                                    if is_clear_queue_shortcut(code, modifiers)
+                                    if is_recover_queue_shortcut(code, modifiers)
                                         && app.modal.is_none() =>
                                 {
                                     // Always answer: a silent no-op on an empty
@@ -1527,8 +1527,19 @@ where
                                     if app.command_queue.is_empty() {
                                         app.push_system_message(tr!(app, "queue-already-empty"));
                                     } else {
-                                        app.clear_command_queue();
-                                        app.push_system_message(tr!(app, "queue-emptied"));
+                                        let recovered = app.recover_queued_user_messages();
+                                        if recovered == 0 {
+                                            app.push_system_message(tr!(
+                                                app,
+                                                "queue-nothing-recoverable"
+                                            ));
+                                        } else {
+                                            app.push_system_message(tr!(
+                                                app,
+                                                "queue-recovered-all",
+                                                count = recovered
+                                            ));
+                                        }
                                     }
                                 }
                                 (KeyCode::Char('t'), modifiers)
