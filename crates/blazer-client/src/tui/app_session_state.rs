@@ -1003,6 +1003,9 @@ impl App {
         self.chat_area = None;
         self.selectable_chat_area = None;
         self.scroll_area = None;
+        self.scroll_areas.clear();
+        self.scrollbar_drag_session = None;
+        self.scrollbar_arrow_session = None;
         self.clear_selection();
         self.pending_selection_copy = false;
         self.mouse_dragged = false;

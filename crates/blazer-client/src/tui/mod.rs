@@ -400,6 +400,18 @@ pub struct App {
 
     // Scroll area info for click handling
     scroll_area: Option<ScrollArea>,
+    /// Geometry of every chat painted in the last frame, keyed by its session
+    /// key. `scroll_area` above only remembers the chat drawn LAST, and the
+    /// swarm grid draws one chat per panel: grabbing a bar has to use the
+    /// geometry of the panel under the pointer (reported live 11-11: in
+    /// `Alt+W` the bars painted but could not be grabbed).
+    scroll_areas: std::collections::HashMap<String, ScrollArea>,
+    /// Session whose bar is being dragged, captured on mouse-down so the drag
+    /// keeps moving the panel it grabbed even if the pointer crosses into a
+    /// neighbour.
+    scrollbar_drag_session: Option<String>,
+    /// Session whose ▲/▼ is held down, for the same reason.
+    scrollbar_arrow_session: Option<String>,
 
     // Modal state
     modal: Option<AppModal>,
@@ -690,6 +702,9 @@ impl Default for App {
             swarm_panel_rects: vec![],
             full_repaint_requested: false,
             scroll_area: None,
+            scroll_areas: std::collections::HashMap::new(),
+            scrollbar_drag_session: None,
+            scrollbar_arrow_session: None,
             modal: None,
             modal_scroll: 0,
             modal_rendered_area: None,

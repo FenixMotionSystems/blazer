@@ -103,7 +103,7 @@ impl App {
     }
 
     fn begin_scrollbar_arrow_repeat_at(&mut self, col: u16, row: u16, now: Instant) -> bool {
-        let Some(area) = self.scroll_area else {
+        let Some((key, area)) = self.scroll_panel_at(col, row) else {
             return false;
         };
         // One column in from the edge, matching `render_chat_area`: terminals
@@ -120,20 +120,24 @@ impl App {
             return false;
         };
 
-        if self.scrollbar_arrow_repeat == Some(direction) {
+        if self.scrollbar_arrow_repeat == Some(direction)
+            && self.scrollbar_arrow_session.as_deref() == Some(key.as_str())
+        {
             return true;
         }
         self.cancel_smooth_scroll();
         self.stop_selection_autoscroll();
         self.scrollbar_arrow_repeat = Some(direction);
         self.scrollbar_arrow_repeat_next = Some(now + SCROLLBAR_REPEAT_DELAY);
-        self.scrollbar_arrow_step(direction, SCROLLBAR_ARROW_LINES);
+        self.scrollbar_arrow_session = Some(key.clone());
+        self.scrollbar_arrow_step_for(&key, direction, SCROLLBAR_ARROW_LINES);
         true
     }
 
     pub(crate) fn stop_scrollbar_arrow_repeat(&mut self) -> bool {
         let was_active = self.scrollbar_arrow_repeat.take().is_some();
         self.scrollbar_arrow_repeat_next = None;
+        self.scrollbar_arrow_session = None;
         was_active
     }
 
@@ -160,19 +164,34 @@ impl App {
         .min(3) as usize;
         self.scrollbar_arrow_repeat_next =
             Some(next + SCROLLBAR_REPEAT_INTERVAL * u32::try_from(repeats).unwrap_or(3));
-        self.scrollbar_arrow_step(direction, SCROLLBAR_ARROW_LINES.saturating_mul(repeats))
+        let Some(key) = self
+            .scrollbar_arrow_session
+            .clone()
+            .or_else(|| self.active_session_id.clone())
+        else {
+            return false;
+        };
+        self.scrollbar_arrow_step_for(&key, direction, SCROLLBAR_ARROW_LINES.saturating_mul(repeats))
     }
 
-    pub(crate) fn scrollbar_arrow_step(
+    /// One ▲/▼ step on `key`'s own transcript: its max, its offset.
+    pub(crate) fn scrollbar_arrow_step_for(
         &mut self,
+        key: &str,
         direction: SelectionAutoscroll,
         lines: usize,
     ) -> bool {
+        let area = self.scroll_area_in(key);
         let max_scroll = self
-            .active_session()
+            .sessions
+            .get(key)
             .map_or(0, |session| session.last_max_scroll)
-            .max(self.scroll_area.map_or(0, |scroll| scroll.max_scroll));
-        let current = self.resolved_scroll_offset().min(max_scroll);
+            .max(area.map_or(0, |scroll| scroll.max_scroll));
+        let current = match area {
+            Some(scroll) => self.resolved_scroll_offset_in(key, scroll),
+            None => self.sessions.get(key).map_or(0, |s| s.scroll_offset),
+        }
+        .min(max_scroll);
         let next = match direction {
             SelectionAutoscroll::Up => current.saturating_sub(lines.max(1)),
             SelectionAutoscroll::Down => current.saturating_add(lines.max(1)).min(max_scroll),
@@ -181,7 +200,7 @@ impl App {
             return false;
         }
         self.cancel_smooth_scroll();
-        if let Some(session) = self.active_session_mut() {
+        if let Some(session) = self.sessions.get_mut(key) {
             session.scroll_offset = next;
         }
         true
@@ -488,7 +507,11 @@ impl App {
     /// only runs on mouse-up; the drag therefore began after the button had
     /// already been released and could never update live.
     pub(crate) fn begin_scrollbar_drag(&mut self, col: u16, row: u16) -> bool {
-        let Some((scrollbar_x, thumb_top, thumb_height)) = self.scrollbar_thumb_geometry() else {
+        let Some((key, area)) = self.scroll_panel_at(col, row) else {
+            return false;
+        };
+        let Some((scrollbar_x, thumb_top, thumb_height)) = self.scrollbar_thumb_geometry(&key, area)
+        else {
             return false;
         };
         // The column to the left of the bar grabs the thumb as well: kitty's
@@ -501,11 +524,48 @@ impl App {
         self.cancel_smooth_scroll();
         self.stop_selection_autoscroll();
         self.scrollbar_drag = Some((row - thumb_top) as isize);
+        self.scrollbar_drag_session = Some(key);
         true
     }
 
-    fn scrollbar_thumb_geometry(&self) -> Option<(u16, u16, u16)> {
-        let area = self.scroll_area?;
+    /// The chat panel a point can be over: the swarm panel painted there, else
+    /// the focused session's chat. The wheel already dispatches this way (see
+    /// `wheel_scroll_under_cursor`), and the bar needs it for the same reason:
+    /// one frame can paint several bars, and `scroll_area` only holds the last.
+    pub(crate) fn scroll_panel_at(&self, col: u16, row: u16) -> Option<(String, ScrollArea)> {
+        let inside = |rect: &Rect| {
+            col >= rect.x && col < rect.x + rect.width && row >= rect.y && row < rect.y + rect.height
+        };
+        if let Some((key, _)) = self
+            .swarm_panel_rects
+            .iter()
+            .find(|(_, rect)| inside(rect))
+        {
+            return Some((key.clone(), self.scroll_area_in(key)?));
+        }
+        let key = self.active_session_id.clone()?;
+        Some((key.clone(), self.scroll_area_in(&key)?))
+    }
+
+    /// Last painted geometry of `key`'s chat. The app-global `scroll_area` is
+    /// the fallback for callers that only set that one (and for the first
+    /// frame, before any panel recorded its own).
+    fn scroll_area_in(&self, key: &str) -> Option<ScrollArea> {
+        self.scroll_areas.get(key).copied().or(self.scroll_area)
+    }
+
+    /// A session's resolved offset: the pinned-at-bottom sentinel maps to the
+    /// `max_scroll` of ITS panel, never a neighbour's.
+    fn resolved_scroll_offset_in(&self, key: &str, area: ScrollArea) -> usize {
+        let raw = self.sessions.get(key).map_or(0, |s| s.scroll_offset);
+        if raw == usize::MAX {
+            area.max_scroll
+        } else {
+            raw
+        }
+    }
+
+    fn scrollbar_thumb_geometry(&self, key: &str, area: ScrollArea) -> Option<(u16, u16, u16)> {
         let track_height = area.area.height.saturating_sub(2) as usize;
         if track_height == 0 || area.max_scroll == 0 {
             return None;
@@ -514,7 +574,7 @@ impl App {
             .max(1)
             .min(track_height);
         let usable = track_height.saturating_sub(thumb_height);
-        let scroll = self.resolved_scroll_offset().min(area.max_scroll);
+        let scroll = self.resolved_scroll_offset_in(key, area).min(area.max_scroll);
         let thumb_pos = usable * scroll / area.max_scroll;
         Some((
             // Same column `render_chat_area` paints: one in from the edge.
@@ -533,7 +593,14 @@ impl App {
     /// (`▲`) and one row above the bottom button (`▼`), so we offset
     /// by `1`.
     pub(crate) fn drag_scrollbar_to(&mut self, row: u16) {
-        let Some(area) = self.scroll_area else {
+        let Some(key) = self
+            .scrollbar_drag_session
+            .clone()
+            .or_else(|| self.active_session_id.clone())
+        else {
+            return;
+        };
+        let Some(area) = self.scroll_area_in(&key) else {
             return;
         };
         let visible_height = area.visible_height.max(1);
@@ -555,7 +622,7 @@ impl App {
         let rel = (row as isize - area.area.y as isize - 1 - grab_offset).clamp(0, usable as isize)
             as usize;
         let new_scroll = (rel * max_scroll) / usable;
-        if let Some(s) = self.active_session_mut() {
+        if let Some(s) = self.sessions.get_mut(&key) {
             s.scroll_offset = new_scroll.min(max_scroll);
         }
     }
@@ -959,6 +1026,125 @@ mod reading_position_tests {
             app.sessions.get("background").unwrap().scroll_offset,
             usize::MAX,
             "background sessions still pin so switching lands on fresh content"
+        );
+    }
+}
+
+/// The scrollbar belongs to a panel, not to the app. In the swarm grid every
+/// panel paints its own bar; grabbing one has to move THAT panel's transcript,
+/// whatever the focused session happens to be (reported live 11-11: in `Alt+W`
+/// the bars painted and changed colour on hover, but could not be grabbed).
+#[cfg(test)]
+mod scrollbar_per_panel_tests {
+    use super::*;
+    use crate::tui::render::chat::render_chat_area;
+    use crate::tui::theme::Theme;
+    use ratatui::layout::Rect;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    fn long_session(key: &str) -> session_state::TuiSessionState {
+        let mut session = session_state::TuiSessionState::new(key.into());
+        for i in 0..40 {
+            session.messages.push(ChatMessage {
+                id: format!("{key}-{i}"),
+                role: MessageRole::User,
+                content: format!("línea {i} del transcript"),
+                thinking: None,
+                tools: vec![],
+                attachments: vec![],
+                kind: None,
+                timestamp: chrono::Utc::now(),
+            });
+        }
+        session.scroll_offset = 40;
+        session
+    }
+
+    /// What `render_subagent_panel` does: point the app at the panel's session
+    /// while its chat is painted, so the renderer records that panel's own
+    /// geometry.
+    fn render_panel(app: &mut App, rect: Rect, key: &str) {
+        let theme = Theme::default();
+        let mut terminal = Terminal::new(TestBackend::new(100, 40)).unwrap();
+        app.active_session_id = Some(key.to_string());
+        terminal
+            .draw(|frame| render_chat_area(frame, rect, app, &theme))
+            .unwrap();
+    }
+
+    /// Two panels side by side, each with its own long transcript, painted the
+    /// way the grid paints them. `sub-b` is the focused one, so the app-global
+    /// geometry and `active_session_id` both point at it.
+    fn two_panels() -> (App, Rect, Rect) {
+        let mut app = App::default();
+        app.sessions.insert("sub-a".into(), long_session("sub-a"));
+        app.sessions.insert("sub-b".into(), long_session("sub-b"));
+        let a = Rect::new(0, 0, 40, 16);
+        let b = Rect::new(50, 0, 40, 16);
+        render_panel(&mut app, a, "sub-a");
+        render_panel(&mut app, b, "sub-b");
+        app.swarm_panel_rects = vec![("sub-a".into(), a), ("sub-b".into(), b)];
+        app.active_session_id = Some("sub-b".into());
+        // A session's first frame always pins it to the bottom (`last_max_scroll`
+        // starts at 0, so any offset counts as "at the bottom"). Scroll both up
+        // afterwards, the way a person reading would leave them.
+        for key in ["sub-a", "sub-b"] {
+            app.sessions.get_mut(key).unwrap().scroll_offset = 40;
+        }
+        (app, a, b)
+    }
+
+    fn bar_x(rect: Rect) -> u16 {
+        rect.x + rect.width - 2
+    }
+
+    fn offset(app: &App, key: &str) -> usize {
+        app.sessions.get(key).unwrap().scroll_offset
+    }
+
+    #[test]
+    fn dragging_the_bar_of_an_unfocused_panel_moves_only_that_panel() {
+        let (mut app, a, _b) = two_panels();
+        let before_a = offset(&app, "sub-a");
+        let before_b = offset(&app, "sub-b");
+
+        // Grab the thumb wherever this panel's own geometry puts it.
+        let row = (a.y + 1..a.y + a.height - 1)
+            .find(|&row| app.begin_scrollbar_drag(bar_x(a), row))
+            .expect("the unfocused panel's bar must be grabbable");
+        app.drag_scrollbar_to(row + 1);
+
+        assert!(
+            offset(&app, "sub-a") > before_a,
+            "the grabbed panel scrolled: {} -> {}",
+            before_a,
+            offset(&app, "sub-a")
+        );
+        assert_eq!(
+            offset(&app, "sub-b"),
+            before_b,
+            "the focused panel was not the one grabbed"
+        );
+    }
+
+    #[test]
+    fn clicking_the_track_of_an_unfocused_panel_moves_that_panel() {
+        let (mut app, a, _b) = two_panels();
+        let before_a = offset(&app, "sub-a");
+        let before_b = offset(&app, "sub-b");
+
+        app.handle_click(bar_x(a), a.y + a.height - 2);
+
+        assert!(
+            offset(&app, "sub-a") > before_a,
+            "the clicked track belongs to the unfocused panel: {} -> {}",
+            before_a,
+            offset(&app, "sub-a")
+        );
+        assert_eq!(
+            offset(&app, "sub-b"),
+            before_b,
+            "the focused panel did not move"
         );
     }
 }
