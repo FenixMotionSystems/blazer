@@ -26,6 +26,7 @@ mod app_client_config;
 mod app_command_menu;
 mod commands;
 pub(crate) mod rehome;
+mod input_trace;
 mod run_loop;
 mod session_handler;
 mod swarm_message_card;
