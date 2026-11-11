@@ -639,7 +639,7 @@
             <div class="hint-box">Cargando…</div>
           {:else if settingsData.mcpError}
             <div class="hint-box" style="color:var(--red)">Error al cargar MCP: {settingsData.mcpError}</div>
-          {:else if !settingsData.mcpOverview || settingsData.mcpOverview.servers.length === 0}
+          {:else if !settingsData.mcpOverview?.servers?.length}
             <div class="hint-box" style="font-style:italic;color:var(--text-3)">No hay servidores MCP configurados aún</div>
           {:else}
             <div class="mcp-servers">
