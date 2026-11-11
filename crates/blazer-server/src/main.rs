@@ -86,13 +86,13 @@ use backend::BackendManager;
 use backend_handlers::{
     add_provider_handler, backend_complete_handler, backend_handler, backend_title_handler,
     capabilities_handler, delete_exa_key_handler, delete_search_key_handler, diagnostics_handler,
-    get_exa_key_handler, get_search_keys_handler, health_handler, provider_catalog_handler,
-    provider_models_handler, refresh_models_handler, remove_model_handler, remove_provider_handler,
-    research_settings_get_handler, research_settings_update_handler, select_backend_handler,
-    set_exa_key_handler, set_model_context_handler, set_model_output_tokens_handler,
-    set_model_reasoning_effort_handler, set_search_key_handler, set_search_tier_handler,
-    tool_schema_handler, tools_handler, update_backend_handler, update_backend_routes_handler,
-    valid_efforts_handler,
+    get_exa_key_handler, get_search_keys_handler, health_handler, model_metadata_handler,
+    provider_catalog_handler, provider_models_handler, refresh_models_handler, remove_model_handler,
+    remove_provider_handler, research_settings_get_handler, research_settings_update_handler,
+    select_backend_handler, set_exa_key_handler, set_model_context_handler,
+    set_model_metadata_handler, set_model_output_tokens_handler, set_model_reasoning_effort_handler,
+    set_search_key_handler, set_search_tier_handler, tool_schema_handler, tools_handler,
+    update_backend_handler, update_backend_routes_handler, valid_efforts_handler,
 };
 use blazer_mcp::McpDetectionHook;
 use config::Config;
@@ -1395,6 +1395,10 @@ async fn main() -> Result<()> {
             post(remove_provider_handler),
         )
         .route("/api/backend/remove-model", post(remove_model_handler))
+        .route(
+            "/api/backend/model-metadata",
+            get(model_metadata_handler).post(set_model_metadata_handler),
+        )
         .route(
             "/api/backend/set-model-context",
             post(set_model_context_handler),

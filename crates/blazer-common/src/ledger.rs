@@ -140,16 +140,86 @@ pub fn price_call(provider: &str, model: &str, usage: &TokenUsage) -> (Option<f6
     price_with(model_cost(provider, model), usage)
 }
 
+/// The hand-written override for one model, read from providers.json. The
+/// ledger consults this before the price book and the catalogue, so a price
+/// typed in the UI (or `plan: true`) takes effect immediately.
+fn provider_overrides(provider: &str) -> std::collections::BTreeMap<String, crate::llm::ModelOverride> {
+    let Some(path) = crate::llm::writable_providers_path() else {
+        return Default::default();
+    };
+    crate::providers_store::load_at(&path)
+        .into_iter()
+        .find(|entry| entry.id == provider)
+        .map(|entry| entry.model_overrides)
+        .unwrap_or_default()
+}
+
+fn override_for<'a>(
+    overrides: &'a std::collections::BTreeMap<String, crate::llm::ModelOverride>,
+    model: &str,
+) -> Option<&'a crate::llm::ModelOverride> {
+    if let Some(value) = overrides.get(model) {
+        return Some(value);
+    }
+    overrides.iter().find_map(|(known, value)| {
+        known
+            .rsplit_once('/')
+            .map(|(_, suffix)| suffix == model)
+            .or_else(|| {
+                model
+                    .rsplit_once('/')
+                    .map(|(_, suffix)| suffix == known.as_str())
+            })
+            .unwrap_or(false)
+            .then_some(value)
+    })
+}
+
+/// `Some(Some(cost))` = a complete manual rate card; `Some(None)` = covered by
+/// a plan, deliberately unpriced; `None` = this override says nothing about
+/// price, so the ordinary lookup continues.
+fn cost_from_override(
+    over: &crate::llm::ModelOverride,
+) -> Option<Option<ModelCost>> {
+    if over.plan == Some(true) {
+        return Some(None);
+    }
+    let cost = over.cost.as_ref()?;
+    Some(Some(ModelCost {
+        input: cost.input?,
+        output: cost.output?,
+        cache_read: cost.cache_read,
+        cache_write: cost.cache_write,
+    }))
+}
+
 /// [`model_cost`] for every model of one provider, reading the catalogue once
 /// for the ones not looked up yet. What the model picker lists.
 pub fn model_costs(
     provider: &str,
     models: &[String],
 ) -> std::collections::BTreeMap<String, ModelCost> {
+    let overrides = provider_overrides(provider);
+    let mut out = std::collections::BTreeMap::new();
+    let mut wanted: Vec<String> = Vec::new();
+    for model in models {
+        if let Some(over) = override_for(&overrides, model) {
+            match cost_from_override(over) {
+                Some(Some(cost)) => {
+                    out.insert(model.clone(), cost);
+                    continue;
+                }
+                Some(None) => continue, // plan: no per-token price
+                None => {}
+            }
+        }
+        wanted.push(model.clone());
+    }
+
     let memo = PRICES.get_or_init(Default::default);
     let missing: Vec<String> = {
         let m = memo.lock().ok();
-        models
+        wanted
             .iter()
             .filter(|model| {
                 m.as_ref()
@@ -169,22 +239,30 @@ pub fn model_costs(
         }
     }
     let m = memo.lock().ok();
-    models
-        .iter()
-        .filter_map(|model| {
-            let cost = m
-                .as_ref()?
-                .get(&(provider.to_string(), model.clone()))
-                .copied()??;
-            Some((model.clone(), cost))
-        })
-        .collect()
+    for model in wanted {
+        let cost = m
+            .as_ref()
+            .and_then(|m| m.get(&(provider.to_string(), model.clone())).copied().flatten());
+        if let Some(cost) = cost {
+            out.insert(model, cost);
+        }
+    }
+    out
 }
 
 /// The price `(provider, model)` is charged at, looked up once per pair for
 /// the life of the process (the lookup parses a large catalogue). The model
 /// picker shows this same figure, so what it lists is what the ledger bills.
+/// A hand-written price or `plan: true` wins over both the price book and the
+/// catalogue.
 pub fn model_cost(provider: &str, model: &str) -> Option<ModelCost> {
+    let overrides = provider_overrides(provider);
+    if let Some(over) = override_for(&overrides, model) {
+        match cost_from_override(over) {
+            Some(cost) => return cost,
+            None => {}
+        }
+    }
     let memo = PRICES.get_or_init(Default::default);
     let key = (provider.to_string(), model.to_string());
     let cached = memo.lock().ok().and_then(|m| m.get(&key).copied());

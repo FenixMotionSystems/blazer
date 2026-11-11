@@ -462,6 +462,11 @@ pub struct LlmConfig {
     /// entry, or from nowhere at all.
     #[serde(default)]
     pub model_metadata_source: BTreeMap<String, String>,
+    /// Hand-written facts per model, the user's layer over the catalogue.
+    /// Persisted to providers.json in this shape; every field absent means
+    /// "not set here" and resolution falls through.
+    #[serde(default)]
+    pub model_overrides: BTreeMap<String, blazer_common::llm::ModelOverride>,
     /// Raw LLM options, provider channel (apiKey, baseURL, organization, headers, body…).
     /// Lowered per dialect by blazer_common::provider_options::ConfigProviderOptionsV1.
     #[serde(default)]
@@ -526,6 +531,95 @@ impl LlmConfig {
         }
 
         self.context_size
+    }
+
+    /// Effective kind of one model: user override > catalogue output
+    /// modalities > chat. Never inferred from the model id.
+    pub fn model_kind(
+        &self,
+        provider_id: &str,
+        model: &str,
+    ) -> blazer_common::llm::ModelKind {
+        let catalog = blazer_common::cost::models_dev_entries();
+        self.model_kind_with_catalog(provider_id, model, &catalog)
+    }
+
+    fn model_kind_with_catalog(
+        &self,
+        provider_id: &str,
+        model: &str,
+        catalog: &[blazer_common::llm::DirectProviderCatalogEntry],
+    ) -> blazer_common::llm::ModelKind {
+        blazer_common::models_dev::resolve_model_kind(
+            provider_id,
+            &self.base_url,
+            model,
+            &self.model_overrides,
+            catalog,
+        )
+        .value
+        .unwrap_or(blazer_common::llm::ModelKind::Chat)
+    }
+
+    /// Every advertised model with its effective kind, for the model picker.
+    pub fn model_types(
+        &self,
+        provider_id: &str,
+    ) -> BTreeMap<String, blazer_common::llm::ModelKind> {
+        let catalog = blazer_common::cost::models_dev_entries();
+        self.model_types_with_catalog(provider_id, &catalog)
+    }
+
+    fn model_types_with_catalog(
+        &self,
+        provider_id: &str,
+        catalog: &[blazer_common::llm::DirectProviderCatalogEntry],
+    ) -> BTreeMap<String, blazer_common::llm::ModelKind> {
+        self.advertised_models()
+            .into_iter()
+            .map(|model| {
+                let kind = self.model_kind_with_catalog(provider_id, &model, catalog);
+                (model, kind)
+            })
+            .collect()
+    }
+
+    /// The subset of `models` that may be picked as a chat model. `models`
+    /// itself keeps every id because other routes (vision, embeddings) need
+    /// them; chat surfaces read this one.
+    pub fn chat_models(&self, provider_id: &str) -> Vec<String> {
+        let catalog = blazer_common::cost::models_dev_entries();
+        self.chat_models_with_catalog(provider_id, &catalog)
+    }
+
+    fn chat_models_with_catalog(
+        &self,
+        provider_id: &str,
+        catalog: &[blazer_common::llm::DirectProviderCatalogEntry],
+    ) -> Vec<String> {
+        self.advertised_models()
+            .into_iter()
+            .filter(|model| {
+                self.model_kind_with_catalog(provider_id, model, catalog)
+                    == blazer_common::llm::ModelKind::Chat
+            })
+            .collect()
+    }
+
+    /// One model resolved field by field, with where each value came from.
+    pub fn resolved_model_metadata(
+        &self,
+        provider_id: &str,
+        model: &str,
+    ) -> blazer_common::llm::ResolvedModelMetadata {
+        let catalog = blazer_common::cost::models_dev_entries();
+        blazer_common::models_dev::resolve_model_metadata(
+            provider_id,
+            &self.base_url,
+            model,
+            &self.model_overrides,
+            &catalog,
+        )
     }
 
     /// Max output tokens for the active model. `model_output_tokens` holds both
@@ -983,6 +1077,7 @@ impl LlmConfig {
         config.model_stop_sequences = entry.model_stop_sequences;
         config.model_reasoning_efforts = entry.model_reasoning_efforts;
         config.model_tool_call = entry.model_tool_call;
+        config.model_overrides = entry.model_overrides;
         config.model_tool_modes = entry
             .model_tool_modes
             .into_iter()
@@ -1099,6 +1194,7 @@ impl Default for LlmConfig {
             model_tool_modes: BTreeMap::new(),
             model_tool_call: BTreeMap::new(),
             model_metadata_source: BTreeMap::new(),
+            model_overrides: BTreeMap::new(),
             preserve_reasoning: None,
             provider_options: BTreeMap::new(),
             request_options: BTreeMap::new(),
@@ -1700,6 +1796,47 @@ impl Default for Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A model whose catalogue says it produces images is an image model and
+    // must not appear in the chat picker, even though its id is still served
+    // and stays in `models`. No name heuristics involved.
+    #[test]
+    fn catalog_output_modalities_classify_and_filter_models() {
+        let catalog = vec![blazer_common::llm::DirectProviderCatalogEntry {
+            id: "acme".into(),
+            base_url: "https://api.acme.test/v1".into(),
+            models: vec![
+                "talker".into(),
+                "painter".into(),
+                "filmmaker".into(),
+                "speaker".into(),
+            ],
+            model_output_modalities: BTreeMap::from([
+                ("talker".to_string(), vec!["text".to_string()]),
+                ("painter".to_string(), vec!["image".to_string()]),
+                ("filmmaker".to_string(), vec!["video".to_string()]),
+                ("speaker".to_string(), vec!["audio".to_string()]),
+            ]),
+            ..Default::default()
+        }];
+        let config = LlmConfig {
+            base_url: "https://api.acme.test/v1".into(),
+            model_name: Some("talker".into()),
+            models: catalog[0].models.clone(),
+            ..LlmConfig::default()
+        };
+
+        let types = config.model_types_with_catalog("acme", &catalog);
+        assert_eq!(types.get("talker"), Some(&blazer_common::llm::ModelKind::Chat));
+        assert_eq!(types.get("painter"), Some(&blazer_common::llm::ModelKind::Image));
+        assert_eq!(types.get("filmmaker"), Some(&blazer_common::llm::ModelKind::Video));
+        assert_eq!(types.get("speaker"), Some(&blazer_common::llm::ModelKind::Speech));
+
+        assert_eq!(
+            config.chat_models_with_catalog("acme", &catalog),
+            vec!["talker".to_string()]
+        );
+    }
 
     // The web's model picker had only the active model's vision flag to go
     // on, so every other model showed no capabilities at all — mimo-v2.6-pro
