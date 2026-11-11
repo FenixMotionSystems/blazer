@@ -422,13 +422,14 @@ impl LlmProvider for OpenAiResponsesClient {
 
     fn stream_completion(
         &self,
-        input: ChatInput,
+        mut input: ChatInput,
         cancel: CancellationToken,
     ) -> mpsc::Receiver<StreamEvent> {
         let (tx, rx) = mpsc::channel(64);
 
         let model = self.model();
         let url = self.responses_url();
+        input.apply_image_request_limits();
         let http = self.http.clone();
         let api_key = self.config.api_key.clone().unwrap_or_default();
         let preserve_reasoning = self.config.preserve_reasoning;

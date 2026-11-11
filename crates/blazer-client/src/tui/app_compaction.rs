@@ -270,6 +270,38 @@ impl App {
         }
     }
 
+    /// `/compact undo`: mark the last emergency compaction (and the useless
+    /// ones right before it) as undone. Append-only: nothing is deleted from
+    /// the JSONL, and the effect lands the next time the session is loaded.
+    pub(super) fn undo_last_emergency_compaction_command(&mut self) {
+        let Some(session_id) = self.active_disk_session_id() else {
+            self.push_system_message("No hay una sesión activa que recuperar.".to_string());
+            return;
+        };
+        match blazer_core::session::undo_last_emergency_compaction(
+            &Self::local_sessions_dir(),
+            &session_id,
+        ) {
+            Ok(Some(report)) => {
+                let parts = report
+                    .parts
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                self.push_system_message(format!(
+                    "Compactación de emergencia anulada (parte(s) {parts}). No se ha borrado nada del fichero: la sesión volverá al historial completo la próxima vez que la recargues."
+                ));
+            }
+            Ok(None) => self.push_system_message(
+                "No hay ninguna compactación de emergencia pendiente de anular.".to_string(),
+            ),
+            Err(error) => self.push_system_message(format!(
+                "No se pudo anular la compactación de emergencia: {error}"
+            )),
+        }
+    }
+
     /// Manual `/compact`: builds a fresh, session-scoped `Agent` — the same
     /// shape `handle_submit` builds for a real turn — and spawns
     /// `Agent::run_manual_compaction()` instead of a real turn. That runs the

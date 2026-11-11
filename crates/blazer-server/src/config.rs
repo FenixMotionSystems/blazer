@@ -409,6 +409,11 @@ pub struct LlmConfig {
     pub top_p: Option<f32>,
     #[serde(default)]
     pub stop_sequences: Vec<String>,
+    /// Ceiling for the image bytes one request may carry, before base64.
+    /// `None` uses blazer_common's default. Persisted to providers.json as
+    /// `maxRequestImageBytes`.
+    #[serde(default)]
+    pub max_request_image_bytes: Option<u64>,
     /// Per-model temperature override, keyed by model id. Beats the
     /// provider-wide `temperature` above — same per-model pattern as
     /// `model_output_tokens`.
@@ -818,6 +823,7 @@ impl LlmConfig {
                     // stale providers.json entry claims.
                     stream_limits: blazer_common::stream_guard::StreamLimits::CLOUD
                         .with_overrides(self.first_byte_timeout_secs, self.silence_timeout_secs),
+                    max_request_image_bytes: self.max_request_image_bytes,
                 };
             }
         }
@@ -841,6 +847,7 @@ impl LlmConfig {
             extra_headers,
             extra_body,
             stream_limits: self.stream_limits(),
+            max_request_image_bytes: self.max_request_image_bytes,
         }
     }
 
@@ -978,6 +985,7 @@ impl LlmConfig {
         config.temperature = entry.temperature.or(defaults.temperature);
         config.max_tokens = entry.max_tokens.or(defaults.max_tokens);
         config.top_p = entry.top_p.or(defaults.top_p);
+        config.max_request_image_bytes = entry.max_request_image_bytes;
         config.model_temperatures = entry.model_temperatures;
         config.model_top_p = entry.model_top_p;
         config.model_stop_sequences = entry.model_stop_sequences;
@@ -1090,6 +1098,7 @@ impl Default for LlmConfig {
             max_tokens: Some(8192),
             top_p: None,
             stop_sequences: Vec::new(),
+            max_request_image_bytes: None,
             model_temperatures: BTreeMap::new(),
             model_top_p: BTreeMap::new(),
             model_stop_sequences: BTreeMap::new(),

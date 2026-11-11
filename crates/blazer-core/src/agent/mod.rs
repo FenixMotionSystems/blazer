@@ -673,6 +673,139 @@ pub(crate) fn should_compact_and_retry(
         && history_len > keep_recent
 }
 
+/// Effective image budgets reduced after a provider 413, keyed by provider id
+/// and held for the life of the process only.
+///
+/// The 2026-11-11 session hit the same body limit on every send because the
+/// agent is rebuilt per message; a per-`Agent` field would forget the lesson
+/// between turns. Deliberately not persisted: the fix that lasts is the
+/// `maxRequestImageBytes` setting, and this only stops the process from
+/// colliding again while the person copies that value.
+fn remembered_image_budgets(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, blazer_common::image_limits::ImageRequestLimits>>
+{
+    static BUDGETS: std::sync::OnceLock<
+        std::sync::Mutex<
+            std::collections::HashMap<String, blazer_common::image_limits::ImageRequestLimits>,
+        >,
+    > = std::sync::OnceLock::new();
+    BUDGETS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+pub(crate) fn remember_image_budget(
+    provider_key: &str,
+    limits: blazer_common::image_limits::ImageRequestLimits,
+) {
+    if provider_key.is_empty() {
+        return;
+    }
+    if let Ok(mut budgets) = remembered_image_budgets().lock() {
+        budgets.insert(provider_key.to_string(), limits);
+    }
+}
+
+pub(crate) fn remembered_image_budget(
+    provider_key: &str,
+) -> Option<blazer_common::image_limits::ImageRequestLimits> {
+    if provider_key.is_empty() {
+        return None;
+    }
+    remembered_image_budgets()
+        .lock()
+        .ok()
+        .and_then(|budgets| budgets.get(provider_key).copied())
+}
+
+/// The configured ceiling for one request's image bytes. A provider's
+/// `maxRequestImageBytes` wins over the built-in 8 MB; the image COUNT stays
+/// at the built-in default because the setting is explicitly about bytes.
+pub(crate) fn configured_image_limits(
+    config: Option<&blazer_common::llm::ProviderConfig>,
+) -> blazer_common::image_limits::ImageRequestLimits {
+    blazer_common::image_limits::ImageRequestLimits {
+        max_bytes: config
+            .and_then(|config| config.max_request_image_bytes)
+            .unwrap_or(blazer_common::image_limits::DEFAULT_REQUEST_IMAGE_BYTES),
+        max_images: blazer_common::image_limits::DEFAULT_REQUEST_IMAGES,
+    }
+}
+
+/// Configured limit with the remembered reduction as a CEILING. Never below
+/// the configured value's own budget direction: a smaller configured setting
+/// still wins, and no remembered value can raise the configured ceiling.
+pub(crate) fn effective_image_limits(
+    configured: blazer_common::image_limits::ImageRequestLimits,
+    remembered: Option<blazer_common::image_limits::ImageRequestLimits>,
+) -> blazer_common::image_limits::ImageRequestLimits {
+    match remembered {
+        Some(remembered) => blazer_common::image_limits::ImageRequestLimits {
+            max_bytes: configured.max_bytes.min(remembered.max_bytes),
+            max_images: configured.max_images.min(remembered.max_images),
+        },
+        None => configured,
+    }
+}
+
+/// What the last emergency compaction of a session achieved.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EmergencyOutcome {
+    pub messages_before: usize,
+    pub messages_after: usize,
+}
+
+/// Emergency compactions that barely shrank the history, keyed by session id
+/// and held for the life of the process.
+///
+/// The 2026-11-11 loop ran emergency (267 messages → 11), the next send got
+/// the same 413, and emergency ran again (609 → 509) without freeing anything
+/// that mattered. The Agent is rebuilt per message, so the lesson has to
+/// outlive it; re-running a rung that just proved useless only destroys more
+/// of the transcript.
+fn emergency_outcomes(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, EmergencyOutcome>> {
+    static OUTCOMES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, EmergencyOutcome>>,
+    > = std::sync::OnceLock::new();
+    OUTCOMES.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Record an emergency rung. An effective reduction CLEARS the block so a
+/// later, genuine overflow can still use the rung.
+pub(crate) fn record_emergency_outcome(session_id: &str, before: usize, after: usize) {
+    if session_id.is_empty() {
+        return;
+    }
+    let appreciable = before.saturating_sub(after) * 4 >= before;
+    if let Ok(mut outcomes) = emergency_outcomes().lock() {
+        if appreciable {
+            outcomes.remove(session_id);
+        } else {
+            outcomes.insert(
+                session_id.to_string(),
+                EmergencyOutcome {
+                    messages_before: before,
+                    messages_after: after,
+                },
+            );
+        }
+    }
+}
+
+/// Whether the last emergency of this session was useless and nothing new has
+/// happened since. One extra message is tolerated: the next send always adds
+/// the person's prompt to the same history the rung just failed to shrink.
+pub(crate) fn emergency_is_exhausted(session_id: &str, history_len: usize) -> bool {
+    if session_id.is_empty() {
+        return false;
+    }
+    emergency_outcomes()
+        .lock()
+        .ok()
+        .and_then(|outcomes| outcomes.get(session_id).copied())
+        .is_some_and(|outcome| history_len <= outcome.messages_after.saturating_add(1))
+}
+
+
 /// Durable-terminal delivery context for one member. When present, the member
 /// supervisor records every turn outcome as a typed swarm event in the
 /// coordinator's mailbox BEFORE the member is marked idle, and persists the
@@ -3207,6 +3340,34 @@ impl Agent {
         }
     }
 
+    /// Key under which a reduced image budget is remembered for this process.
+    fn image_budget_key(&self) -> String {
+        self.provider_id
+            .clone()
+            .or_else(|| self.model_name.clone())
+            .unwrap_or_default()
+    }
+
+    /// The configured ceiling for one request's image bytes, with the default
+    /// image count. `maxRequestImageBytes` wins over the built-in 8 MB.
+    fn configured_image_limits(&self) -> blazer_common::image_limits::ImageRequestLimits {
+        let config = self
+            .provider_id
+            .as_deref()
+            .and_then(|id| self.provider_catalog.get(id));
+        crate::agent::configured_image_limits(config)
+    }
+
+    /// Configured ceiling with this process's remembered reduction on top.
+    /// The remembered value is a CEILING, never a reason to go below what the
+    /// configured setting allows; a smaller configured value still wins.
+    fn effective_image_limits(&self) -> blazer_common::image_limits::ImageRequestLimits {
+        crate::agent::effective_image_limits(
+            self.configured_image_limits(),
+            remembered_image_budget(&self.image_budget_key()),
+        )
+    }
+
     /// Ordinary threshold check: crossed a ladder rung on its own.
     async fn check_and_trigger_compaction(&mut self) -> anyhow::Result<()> {
         self.run_compaction_ladder(crate::session::CompactionTrigger::Threshold, None)
@@ -3263,6 +3424,22 @@ impl Agent {
         // threshold.
         let climb = uuid::Uuid::new_v4();
         let mut any_ran = false;
+        // A rung that just failed to free anything useful must not run again on
+        // the same history. Forward tracking keeps the (cheap, informative)
+        // Auto/Micro rungs available; only Emergency is held back.
+        let emergency_exhausted = trigger == crate::session::CompactionTrigger::Overflow
+            && crate::agent::emergency_is_exhausted(
+                self.session.session_id(),
+                self.history.len(),
+            );
+        if emergency_exhausted {
+            tracing::warn!(
+                target: "blazer::compaction",
+                session = self.session.session_id(),
+                messages = self.history.len(),
+                "last emergency compaction barely reduced the history; not repeating it"
+            );
+        }
         tracing::debug!(
             target: "blazer::compaction",
             %climb,
@@ -3280,6 +3457,9 @@ impl Agent {
             let Some(level) = ladder.next_step(measured, window) else {
                 break;
             };
+            if level == crate::context_metrics::CompactionLevel::Emergency && emergency_exhausted {
+                break;
+            }
             let tokens_before = self.real_or_estimated_context_tokens();
             let messages_before = self.history.len();
             let produced_summary = match level {
@@ -3326,6 +3506,14 @@ impl Agent {
                     self.history =
                         crate::compaction::emergency_compact_history(&self.history, &thresholds);
                     self.real_input_token_baseline = None;
+                    // Judge the rung by what it actually freed, not by the
+                    // fact that it ran: 609→509 proved Emergency can be a
+                    // no-op and must not be repeated on the same history.
+                    crate::agent::record_emergency_outcome(
+                        self.session.session_id(),
+                        messages_before,
+                        self.history.len(),
+                    );
                     let tokens_after = self.real_or_estimated_context_tokens();
                     let dropped = format!(
                         "{} mensajes descartados, quedan los {} más recientes",
@@ -3520,6 +3708,7 @@ impl Agent {
             max_tokens,
             extra_body: None,
             session_id: Some(self.session.session_id().to_string()),
+            image_request_limits: Some(self.effective_image_limits()),
         }
     }
 
@@ -9699,7 +9888,25 @@ mod activate_goal_tests {
 #[cfg(test)]
 mod overflow_recovery_tests {
     use super::should_compact_and_retry;
-    use blazer_common::provider_error::ProviderErrorKind;
+    use blazer_common::provider_error::{classify_with_attachments, ProviderErrorKind};
+
+    /// The 413 path that must NOT change: a text-only request refused by a
+    /// bare 413 is still a full context window and still compacts.
+    #[test]
+    fn a_413_without_attachments_still_compacts() {
+        let kind = classify_with_attachments(None, "HTTP 413: rejected", false);
+        assert_eq!(kind, ProviderErrorKind::ContextOverflow);
+        assert!(should_compact_and_retry(kind, 0, 20, 5));
+    }
+
+    /// And the new path: the same bare 413 on a request carrying images is a
+    /// body-size problem, so compacting must not run.
+    #[test]
+    fn a_413_with_attachments_does_not_compact() {
+        let kind = classify_with_attachments(None, "HTTP 413: rejected", true);
+        assert_eq!(kind, ProviderErrorKind::RequestTooLarge);
+        assert!(!should_compact_and_retry(kind, 0, 20, 5));
+    }
 
     #[test]
     fn overflow_retries_once_when_history_is_compactable() {
@@ -9739,6 +9946,54 @@ mod overflow_recovery_tests {
             20,
             5
         ));
+    }
+
+    /// 7, 2026-11-11: the provider's `maxRequestImageBytes` must beat the
+    /// built-in 8 MB, and a remembered reduction is a ceiling, never a floor
+    /// that raises a smaller configured value.
+    #[test]
+    fn the_configured_image_ceiling_beats_the_default() {
+        let mut config = blazer_common::llm::ProviderConfig::default();
+        config.max_request_image_bytes = Some(1_048_576);
+        let configured = super::configured_image_limits(Some(&config));
+        assert_eq!(configured.max_bytes, 1_048_576);
+        assert_eq!(
+            configured.max_images,
+            blazer_common::image_limits::DEFAULT_REQUEST_IMAGES
+        );
+
+        let default = super::configured_image_limits(None);
+        assert_eq!(
+            default.max_bytes,
+            blazer_common::image_limits::DEFAULT_REQUEST_IMAGE_BYTES
+        );
+
+        let remembered = blazer_common::image_limits::ImageRequestLimits {
+            max_bytes: 4 * 1024 * 1024,
+            max_images: 4,
+        };
+        let effective = super::effective_image_limits(configured, Some(remembered));
+        assert_eq!(effective.max_bytes, 1_048_576, "the smaller value wins");
+        assert_eq!(effective.max_images, 4);
+    }
+
+    /// E, 2026-11-11: emergency went 609 → 509 (16% fewer messages) and the
+    /// next send ran it again. A rung that proved useless on the same history
+    /// is not repeated; an effective one is not blocked in the future.
+    #[test]
+    fn an_emergency_that_barely_reduced_the_history_is_not_repeated() {
+        let session = "emergency-ineffective-test";
+        super::record_emergency_outcome(session, 609, 509);
+        assert!(super::emergency_is_exhausted(session, 509));
+        // The next send appends the person's message to the same history.
+        assert!(super::emergency_is_exhausted(session, 510));
+        // Real new material means the situation changed: allow it again.
+        assert!(!super::emergency_is_exhausted(session, 520));
+
+        // 267 → 11 freed most of the transcript. That is not a useless rung,
+        // and it must clear any previous block.
+        super::record_emergency_outcome(session, 267, 11);
+        assert!(!super::emergency_is_exhausted(session, 11));
     }
 }
 

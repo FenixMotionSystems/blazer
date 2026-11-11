@@ -112,6 +112,15 @@ impl Agent {
         let mut truncation_retries: usize = 0;
         let mut truncation_note_added = false;
         let mut overflow_retries: u32 = 0;
+        // Request-too-large (413 by bytes) retries. The budget starts at the
+        // provider's `maxRequestImageBytes` (or 8 MB/8 images) and halves on
+        // each refusal; the text history is never compacted for this.
+        let mut request_image_limits = self.effective_image_limits();
+        let mut request_too_large_retries: u32 = 0;
+        let mut last_image_report =
+            blazer_common::image_limits::TrimmedImages::default();
+        let mut last_request_body_bytes: u64 = 0;
+        let mut image_budget_notice_sent = false;
         // Rate-limit / transient server-error retries for the current run.
         // Reset per run (per new user input), like the other counters.
         let mut rate_limit_retries: u32 = 0;
@@ -391,7 +400,7 @@ impl Agent {
                     system.push_str("</system_reminders>");
                 }
 
-                let input = ChatInput {
+                let mut input = ChatInput {
                     system,
                     // Native mode: canonical text history for old turns + the
                     // per-turn native tail (assistant tool_calls + tool
@@ -431,7 +440,22 @@ impl Agent {
                     // from 2026-09-06; carried per-request because the
                     // provider client is shared across sessions.
                     session_id: Some(self.session.session_id().to_string()),
+                    // Bound the HTTP body before it leaves. Applied here as
+                    // well as in the client so the agent knows the measured
+                    // image bytes and can halve them on a 413.
+                    image_request_limits: Some(request_image_limits),
                 };
+                last_image_report = input.apply_image_request_limits();
+                let text_bytes: u64 = input.system.len() as u64
+                    + input
+                        .messages
+                        .iter()
+                        .map(|message| message.content.len() as u64)
+                        .sum::<u64>();
+                // Base64 is four bytes per three; +512 for JSON/role fields.
+                last_request_body_bytes = text_bytes
+                    .saturating_add(last_image_report.kept_bytes / 3 * 4)
+                    .saturating_add(512);
                 self.last_call_system = Some(input.system.clone());
 
                 // 3. Stream completion. The provider gets a per-call CHILD
@@ -807,13 +831,150 @@ impl Agent {
                             // left the fifth limit hours later with no retry
                             // left and no way to earn one back.
                             rate_limit_retries = 0;
+                            // A request that landed after lightening its images
+                            // proves this budget works for this provider. Keep
+                            // it for the process and tell the person the exact
+                            // value to pin in providers.json.
+                            if request_too_large_retries > 0 && !image_budget_notice_sent {
+                                image_budget_notice_sent = true;
+                                let provider = self.image_budget_key();
+                                crate::agent::remember_image_budget(
+                                    &provider,
+                                    request_image_limits,
+                                );
+                                let _ = self
+                                    .event_tx
+                                    .send(AgentMessage::SkillNotice {
+                                        text: format!(
+                                            "El proveedor aceptó la petición con {} de imágenes ({} imagen/es). Recordaré ese tope mientras dure el proceso; para fijarlo, pon \"maxRequestImageBytes\": {} en el proveedor '{}' de providers.json.",
+                                            blazer_common::image_limits::human_bytes(
+                                                request_image_limits.max_bytes
+                                            ),
+                                            request_image_limits.max_images,
+                                            request_image_limits.max_bytes,
+                                            provider,
+                                        ),
+                                    })
+                                    .await;
+                            }
                             // NOTE: do NOT send ResponseComplete here — the loop may continue
                             // with more tool calls. ResponseComplete is sent only when the
                             // entire agent loop finishes (below).
                             break;
                         }
                         StreamEvent::Error { message } => {
-                            let kind = blazer_common::provider_error::classify(None, &message);
+                            let has_attachments =
+                                self.history.iter().any(|m| !m.images.is_empty());
+                            let kind =
+                                blazer_common::provider_error::classify_with_attachments(
+                                    None,
+                                    &message,
+                                    has_attachments,
+                                );
+                            // A body that is too large is NOT a full context
+                            // window: compacting cannot remove bytes that are
+                            // not tokens, and doing it once emptied a 1M-token
+                            // session that was 13% full (2026-11-11). Lighten
+                            // the request instead, halving the image budget
+                            // until it fits or the floor is reached.
+                            if kind == blazer_common::provider_error::ProviderErrorKind::RequestTooLarge
+                            {
+                                let floor =
+                                    blazer_common::image_limits::FLOOR_REQUEST_IMAGE_BYTES;
+                                let at_floor = request_image_limits.max_bytes <= floor
+                                    && request_image_limits.max_images
+                                        <= blazer_common::image_limits::FLOOR_REQUEST_IMAGES;
+                                if !at_floor && last_image_report.kept_count > 0 {
+                                    let measured = last_image_report.kept_bytes;
+                                    let mut next_bytes = if measured > 0 {
+                                        (measured / 2).max(floor)
+                                    } else {
+                                        (request_image_limits.max_bytes / 2).max(floor)
+                                    };
+                                    if next_bytes >= request_image_limits.max_bytes {
+                                        next_bytes =
+                                            (request_image_limits.max_bytes / 2).max(floor);
+                                    }
+                                    let next_images = (last_image_report.kept_count / 2)
+                                        .max(1)
+                                        .min(request_image_limits.max_images);
+                                    let next = blazer_common::image_limits::ImageRequestLimits {
+                                        max_bytes: next_bytes,
+                                        max_images: next_images,
+                                    };
+                                    if next != request_image_limits {
+                                        request_image_limits = next;
+                                        request_too_large_retries += 1;
+                                        self.host_rx = host_rx;
+                                        let _ = self
+                                            .event_tx
+                                            .send(AgentMessage::SkillNotice {
+                                                text: format!(
+                                                    "La petición pesa demasiado para el proveedor (HTTP 413 por cuerpo, no por contexto). La aligero a {} de imágenes y {} imagen(es) y reintento.",
+                                                    blazer_common::image_limits::human_bytes(
+                                                        request_image_limits.max_bytes
+                                                    ),
+                                                    request_image_limits.max_images
+                                                ),
+                                            })
+                                            .await;
+                                        continue 'turn;
+                                    }
+                                }
+                                let provider = self.image_budget_key();
+                                let mut lines: Vec<String> = last_image_report
+                                    .kept
+                                    .iter()
+                                    .map(|(path, bytes)| {
+                                        format!(
+                                            "- {path} ({})",
+                                            blazer_common::image_limits::human_bytes(*bytes)
+                                        )
+                                    })
+                                    .collect();
+                                let mut carried = if lines.is_empty() {
+                                    "La petición no llevaba imágenes adjuntas".to_string()
+                                } else {
+                                    format!(
+                                        "La petición llevaba {} imagen(es) adjunta(s):",
+                                        last_image_report.kept_count
+                                    )
+                                };
+                                if !last_image_report.dropped.is_empty() {
+                                    lines.push(format!(
+                                        "Pasaron a nota {} imagen(es) que no cabían:",
+                                        last_image_report.dropped.len()
+                                    ));
+                                    lines.extend(last_image_report.dropped.iter().map(
+                                        |(path, bytes)| {
+                                            format!(
+                                                "- {path} ({})",
+                                                blazer_common::image_limits::human_bytes(*bytes)
+                                            )
+                                        },
+                                    ));
+                                }
+                                if !lines.is_empty() {
+                                    carried.push('\n');
+                                    carried.push_str(&lines.join("\n"));
+                                }
+                                let text = format!(
+                                    "El proveedor rechazó la petición porque su cuerpo es demasiado grande (~{}). {carried}\nEl historial de texto NO se ha compactado ni recortado. Para fijar el límite, pon \"maxRequestImageBytes\": {} o menos en el proveedor '{}' de providers.json, o lee menos capturas a la vez.",
+                                    blazer_common::image_limits::human_bytes(
+                                        last_request_body_bytes
+                                    ),
+                                    request_image_limits.max_bytes.max(floor),
+                                    provider,
+                                );
+                                let _ = self
+                                    .event_tx
+                                    .send(AgentMessage::Error {
+                                        message: text.clone(),
+                                    })
+                                    .await;
+                                let _ = self.set_state(AgentState::Error { message: text }).await;
+                                return Ok(());
+                            }
                             if crate::agent::should_compact_and_retry(
                                 kind,
                                 overflow_retries,
@@ -4984,7 +5145,7 @@ pub(crate) mod native_loop_tests {
     async fn mid_generation_reminder_forces_a_followup_even_after_final_answer() {
         let dir = tempfile::TempDir::new().unwrap();
         let image_path = dir.path().join("mid-turn.png");
-        std::fs::write(&image_path, b"fake image bytes").unwrap();
+        std::fs::write(&image_path, b"\x89PNG\r\n\x1a\n\0\0\0\0IEND\xaeB`\x82").unwrap();
         let provider = Arc::new(DelayedReminderProvider {
             inputs: Mutex::new(Vec::new()),
             calls: std::sync::atomic::AtomicUsize::new(0),
@@ -5036,7 +5197,7 @@ pub(crate) mod native_loop_tests {
         let dir = tempfile::TempDir::new().unwrap();
         let session_id = "reminder-image-e2e";
         let image_path = dir.path().join("incoming.png");
-        std::fs::write(&image_path, b"fake image bytes").unwrap();
+        std::fs::write(&image_path, b"\x89PNG\r\n\x1a\n\0\0\0\0IEND\xaeB`\x82").unwrap();
         let provider = Arc::new(ScriptedProvider::new(vec![vec![
             StreamEvent::Token {
                 content: "seen".into(),
@@ -8411,6 +8572,174 @@ pub(crate) mod native_loop_tests {
             attachment_at < user_at,
             "the attachment must precede the message it belongs to"
         );
+    }
+
+    /// E, 2026-11-11: after an emergency that barely reduced the transcript,
+    /// the next send ran it again on the same (now even larger) history. The
+    /// second send must show the error instead of destroying another slice.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_useless_emergency_is_not_run_again_on_the_next_send() {
+        let dir = tempfile::tempdir().unwrap();
+        let overflow = || {
+            vec![StreamEvent::Error {
+                message: "HTTP 413: prompt is too long: 250000 tokens > 200000 maximum".into(),
+            }]
+        };
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            overflow(),
+            overflow(),
+            overflow(),
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("emergency-not-repeated".into())
+            .permission_mode(PermissionMode::Yolo)
+            .build(event_tx)
+            .expect("agent builds");
+
+        // 12 messages: emergency keeps the last 10 plus a header, a 1-message
+        // reduction (8%), exactly the "barely reduced" shape of the bug.
+        agent.history = (0..12)
+            .map(|index| ChatMessage::text("user", format!("mensaje {index}")))
+            .collect();
+
+        agent.run_with_images("primero".into(), vec![]).await.unwrap();
+        let after_first = agent.history.len();
+        assert!(
+            agent
+                .session
+                .load()
+                .unwrap()
+                .iter()
+                .any(|entry| matches!(
+                    entry,
+                    SessionEntry::Compaction {
+                        rung: Some(crate::context_metrics::CompactionLevel::Emergency),
+                        ..
+                    }
+                )),
+            "the first overflow ran emergency"
+        );
+
+        agent.run_with_images("segundo".into(), vec![]).await.unwrap();
+        assert_eq!(
+            agent.history.len(),
+            after_first + 1,
+            "the second send added only the person's message"
+        );
+        let emergencies = agent
+            .session
+            .load()
+            .unwrap()
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry,
+                    SessionEntry::Compaction {
+                        rung: Some(crate::context_metrics::CompactionLevel::Emergency),
+                        ..
+                    }
+                )
+            })
+            .count();
+        assert_eq!(
+            emergencies, 1,
+            "the useless emergency must not run a second time"
+        );
+    }
+
+    /// 2026-11-11: three ~0.8 MB screenshots made OpenCode Go answer a 413
+    /// about the request BODY. The old code classified it as a context
+    /// overflow and emergency-compacted 267 messages down to 11. The retry
+    /// must instead drop the oldest images to notes and leave every text
+    /// message where it was.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_413_by_bytes_drops_the_oldest_images_and_never_the_text() {
+        const TINY_PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\0IEND\xaeB`\x82";
+        let dir = tempfile::tempdir().unwrap();
+        let mut images = Vec::new();
+        for name in ["vieja.png", "media.png", "nueva.png"] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, TINY_PNG).unwrap();
+            images.push(path.to_string_lossy().into_owned());
+        }
+
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![StreamEvent::Error {
+                message: "HTTP 413 (payload too large): Failed to buffer the request body: length limit exceeded".into(),
+            }],
+            vec![
+                StreamEvent::Token {
+                    content: "listo".into(),
+                },
+                done(),
+            ],
+        ]));
+        let (event_tx, mut event_rx) = mpsc::channel(64);
+        tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("413-images-keep-text".into())
+            .provider_id("413-image-test".into())
+            .permission_mode(PermissionMode::Yolo)
+            .build(event_tx)
+            .expect("agent builds");
+
+        agent.history = vec![
+            ChatMessage::text("user", "este texto no se toca"),
+            ChatMessage::with_images(
+                "user",
+                "primera",
+                vec![blazer_common::llm::ImageAttachment::from_path(&images[0])],
+            ),
+            ChatMessage::with_images(
+                "user",
+                "segunda",
+                vec![blazer_common::llm::ImageAttachment::from_path(&images[1])],
+            ),
+            ChatMessage::with_images(
+                "user",
+                "tercera",
+                vec![blazer_common::llm::ImageAttachment::from_path(&images[2])],
+            ),
+        ];
+
+        agent.run_with_images("adelante".into(), vec![]).await.unwrap();
+
+        let inputs = provider.inputs.lock().unwrap();
+        assert_eq!(inputs.len(), 2, "exactly one lightened retry");
+        let count_images = |input: &ChatInput| -> usize {
+            input.messages.iter().map(|m| m.images.len()).sum()
+        };
+        assert_eq!(count_images(&inputs[0]), 3);
+        assert_eq!(count_images(&inputs[1]), 1, "only the newest survives");
+        assert_eq!(
+            inputs[0].messages.len(),
+            inputs[1].messages.len(),
+            "no message was removed"
+        );
+        assert!(
+            inputs[1]
+                .messages
+                .iter()
+                .any(|m| m.content == "este texto no se toca"),
+            "the text history is untouched"
+        );
+        assert_eq!(inputs[1].messages[3].images[0].path, images[2]);
+        for (index, name) in ["vieja.png", "media.png"].iter().enumerate() {
+            assert!(
+                inputs[1].messages[index + 1]
+                    .content
+                    .contains("no longer attached"),
+                "{} must leave a note",
+                name
+            );
+            assert!(inputs[1].messages[index + 1].images.is_empty());
+        }
     }
 }
 

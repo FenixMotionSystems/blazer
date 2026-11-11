@@ -9,6 +9,7 @@ pub mod connectors;
 pub mod cost;
 pub mod env;
 pub mod generation;
+pub mod image_limits;
 pub mod ledger;
 pub mod llm;
 pub mod models_dev;

@@ -432,6 +432,22 @@ pub struct ChatInput {
     /// so a caller that does not know its session still sends a well-formed
     /// header instead of none at all.
     pub session_id: Option<String>,
+    /// How much image data this REQUEST may carry. `None` uses the defaults
+    /// (8 images, 8 MB). Per-request by nature: the agent loop lowers it while
+    /// retrying a 413 and may remember a smaller effective ceiling for the
+    /// provider, without changing the shared provider client.
+    pub image_request_limits: Option<crate::image_limits::ImageRequestLimits>,
+}
+
+impl ChatInput {
+    /// Enforce the request-level image budget, replacing the oldest images
+    /// that do not fit with a text note. Idempotent: removed images are gone,
+    /// so a second call sees only what still travels. The conversation text is
+    /// untouched.
+    pub fn apply_image_request_limits(&mut self) -> crate::image_limits::TrimmedImages {
+        let limits = self.image_request_limits.unwrap_or_default();
+        crate::image_limits::trim_images_to_limits(&mut self.messages, limits)
+    }
 }
 
 /// Health status from a provider's health check.
@@ -628,6 +644,11 @@ pub struct ProviderConfig {
     /// resolved from its `source` and any per-provider override (see
     /// `stream_guard`). The default is the generous local one.
     pub stream_limits: crate::stream_guard::StreamLimits,
+    /// Ceiling for the image bytes one request may carry, before base64. `None`
+    /// uses [`crate::image_limits::DEFAULT_REQUEST_IMAGE_BYTES`]. The agent
+    /// loop may lower this in memory after a 413; this is the configured
+    /// value from `providers.json`.
+    pub max_request_image_bytes: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -783,6 +804,11 @@ pub struct DirectProviderCatalogEntry {
     /// snake_case names.
     #[serde(default, alias = "model_costs")]
     pub model_costs: BTreeMap<String, crate::cost::ModelCost>,
+    /// Ceiling for the image bytes one request may carry, before base64.
+    /// Overrides [`crate::image_limits::DEFAULT_REQUEST_IMAGE_BYTES`]. Written
+    /// as `maxRequestImageBytes` in providers.json.
+    #[serde(default)]
+    pub max_request_image_bytes: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1048,6 +1074,7 @@ pub fn provider_config_for_entry(
             .and_then(|name| entry.model_tool_modes.get(name).copied()),
         model_name: model,
         stream_limits: stream_limits_for_entry(entry),
+        max_request_image_bytes: entry.max_request_image_bytes,
         ..ProviderConfig::default()
     }
 }
@@ -1150,6 +1177,7 @@ fn seed_direct_provider_catalog() -> Vec<DirectProviderCatalogEntry> {
             model_tool_modes: BTreeMap::new(),
             model_tool_call: BTreeMap::new(),
             model_costs: BTreeMap::new(),
+            max_request_image_bytes: None,
         })
         .collect()
 }
@@ -1737,6 +1765,7 @@ impl Default for ProviderConfig {
             extra_headers: Vec::new(),
             extra_body: None,
             stream_limits: crate::stream_guard::StreamLimits::default(),
+            max_request_image_bytes: None,
         }
     }
 }
@@ -2761,6 +2790,18 @@ pub(crate) fn vision_unsupported_note(img: &ImageAttachment) -> String {
 /// it here as a text note keeps the session alive, and it heals sessions that
 /// were already broken, because the attachment is re-read on every request.
 pub(crate) fn image_base64(img: &ImageAttachment) -> Result<(String, String), String> {
+    let prepared = prepared_image_bytes(img)?;
+    Ok((prepared.mime, B64.encode(&prepared.bytes)))
+}
+
+/// Read an image and reduce it to the per-image limits (side and bytes).
+///
+/// Split out from [`image_base64`] because the request-level budget needs the
+/// prepared SIZE without base64-encoding every image twice. The error text is
+/// already a note the model can read, exactly as before.
+pub(crate) fn prepared_image_bytes(
+    img: &ImageAttachment,
+) -> Result<crate::image_limits::PreparedImage, String> {
     if let Some(rest) = img.path.strip_prefix("data:") {
         let (_, data) = rest.split_once(";base64,").ok_or_else(|| {
             "[Inline image could not be read: not a base64 data URI. It was discarded and not sent to the model.]"
@@ -2772,7 +2813,9 @@ pub(crate) fn image_base64(img: &ImageAttachment) -> Result<(String, String), St
         let mime = sniff_image_mime(&bytes).map_err(|reason| {
             format!("[Inline image was discarded: {reason}. It was not sent to the model.]")
         })?;
-        return Ok((mime.to_string(), data.trim().to_string()));
+        return crate::image_limits::prepare_image(mime, bytes).map_err(|reason| {
+            format!("[Inline image was discarded: {reason}. It was not sent to the model.]")
+        });
     }
     let bytes = std::fs::read(&img.path)
         .map_err(|e| format!("[Image '{}' could not be read: {}]", img.path, e))?;
@@ -2782,7 +2825,12 @@ pub(crate) fn image_base64(img: &ImageAttachment) -> Result<(String, String), St
             img.path
         )
     })?;
-    Ok((mime.to_string(), B64.encode(&bytes)))
+    crate::image_limits::prepare_image(mime, bytes).map_err(|reason| {
+        format!(
+            "[Image '{}' was discarded: {reason}. It was not sent to the model.]",
+            img.path
+        )
+    })
 }
 
 /// The real MIME type of image bytes, from their signature, or why they are
@@ -2975,12 +3023,15 @@ impl LlmProvider for OpenAiCompatClient {
 
     fn stream_completion(
         &self,
-        input: ChatInput,
+        mut input: ChatInput,
         cancel: CancellationToken,
     ) -> mpsc::Receiver<StreamEvent> {
         let (tx, rx) = mpsc::channel(64);
 
         let model = self.model();
+        // Bound the body before anything is encoded: images that do not fit
+        // become notes, and the text conversation is never touched.
+        input.apply_image_request_limits();
         // Per-request wins, then the resolved provider/model/family value;
         // `None` all the way down means the key is omitted from the request
         // and the upstream API applies its own default (see
@@ -4580,13 +4631,14 @@ impl LlmProvider for AnthropicCompatClient {
 
     fn stream_completion(
         &self,
-        input: ChatInput,
+        mut input: ChatInput,
         cancel: CancellationToken,
     ) -> mpsc::Receiver<StreamEvent> {
         let (tx, rx) = mpsc::channel(64);
 
         let url = self.messages_url();
         let model = self.model();
+        input.apply_image_request_limits();
         let temperature = input.temperature.or(self.config.temperature);
         let max_tokens = input.max_tokens.or(self.config.max_tokens);
         let api_key = self.config.api_key.clone().unwrap_or_default();
@@ -5439,6 +5491,34 @@ mod native_tool_tests {
         assert_eq!(defaults.top_p, None);
         assert_eq!(defaults.top_k, None);
         assert!(defaults.stop_sequences.is_empty());
+    }
+
+    /// The per-provider image ceiling is written by hand in providers.json
+    /// (camelCase) and must reach the ProviderConfig the agent reads. Without
+    /// this the value would be ignored and the built-in 8 MB would win.
+    #[test]
+    fn max_request_image_bytes_round_trips_and_reaches_the_provider_config() {
+        let entry: DirectProviderCatalogEntry = serde_json::from_str(
+            r#"{"id":"opencode-go","baseUrl":"https://example.invalid/v1","maxRequestImageBytes":1048576}"#,
+        )
+        .unwrap();
+        assert_eq!(entry.max_request_image_bytes, Some(1_048_576));
+        let json = serde_json::to_value(&entry).unwrap();
+        assert_eq!(json["maxRequestImageBytes"], 1_048_576);
+
+        let config = provider_config_for_entry(&entry, Some("deepseek-v4.1-flash"), None);
+        assert_eq!(config.max_request_image_bytes, Some(1_048_576));
+
+        // Absent means the built-in default, not zero.
+        let without: DirectProviderCatalogEntry = serde_json::from_str(
+            r#"{"id":"x","baseUrl":"https://example.invalid/v1"}"#,
+        )
+        .unwrap();
+        assert_eq!(without.max_request_image_bytes, None);
+        assert_eq!(
+            provider_config_for_entry(&without, None, None).max_request_image_bytes,
+            None
+        );
     }
 
     // ── family_sampling_defaults ────────────────────────────────────────────
