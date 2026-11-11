@@ -118,36 +118,55 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
 
     let has_queue = !app.command_queue.is_empty();
 
-    let (queue_area, input_area) = if !has_queue || inner.height <= 1 {
+    // Up to three messages, one per row, as long as the box keeps a row for
+    // the input itself. With no room, the first message alone is shown.
+    let queue_rows = if !has_queue || inner.height <= 1 {
+        0
+    } else {
+        inner.height.saturating_sub(1).min(3)
+    };
+
+    let (queue_area, input_area) = if queue_rows == 0 {
         (None, inner)
     } else {
         let split = Layout::default()
             .direction(Direction::Vertical)
-            .constraints([Constraint::Length(1), Constraint::Min(1)])
+            .constraints([Constraint::Length(queue_rows), Constraint::Min(1)])
             .split(inner);
         (Some(split[0]), split[1])
     };
 
     if let Some(queue_area) = queue_area {
-        let preview = app
-            .queued_command_preview()
-            .unwrap_or_else(|| tr!(app, "queue-empty").into());
-        let queue_line = Line::from(vec![
-            Span::styled("⏳ ", Style::default().fg(theme.warning)),
-            // The space belongs here, not in the locale: Fluent trims trailing
-            // whitespace off a value, so "En cola: " arrived as "En cola:" and
-            // the preview came out welded to the colon.
-            Span::styled(
-                format!("{} ", tr!(app, "in-queue")),
-                Style::default().fg(theme.warning),
-            ),
-            Span::styled(preview, Style::default().fg(theme.fg)),
-            Span::styled(
-                format!("  {}", tr!(app, "queue-edit-hint")),
-                Style::default().fg(theme.fg_dim),
-            ),
-        ]);
-        f.render_widget(Paragraph::new(queue_line), queue_area);
+        let previews = app.queued_command_previews(queue_area.height as usize);
+        let mut lines = Vec::with_capacity(previews.len());
+        for (index, preview) in previews.into_iter().enumerate() {
+            if index == 0 {
+                lines.push(Line::from(vec![
+                    Span::styled("⏳ ", Style::default().fg(theme.warning)),
+                    // The space belongs here, not in the locale: Fluent trims
+                    // trailing whitespace off a value, so "En cola: " arrived
+                    // as "En cola:" and the preview came out welded to the
+                    // colon.
+                    Span::styled(
+                        format!("{} ", tr!(app, "in-queue")),
+                        Style::default().fg(theme.warning),
+                    ),
+                    // The first row is the one Ctrl+T would bring into the box.
+                    Span::styled("▶ ", Style::default().fg(theme.warning)),
+                    Span::styled(preview, Style::default().fg(theme.fg)),
+                    Span::styled(
+                        format!("  {}", tr!(app, "queue-edit-hint")),
+                        Style::default().fg(theme.fg_dim),
+                    ),
+                ]));
+            } else {
+                lines.push(Line::from(vec![
+                    Span::styled("   ", Style::default()),
+                    Span::styled(preview, Style::default().fg(theme.fg)),
+                ]));
+            }
+        }
+        f.render_widget(Paragraph::new(lines), queue_area);
     }
 
     let available = input_area.width.saturating_sub(2).max(1) as usize;
@@ -657,6 +676,86 @@ mod input_render_tests {
         // ImageAttachment::from_path falls back to image/png.
         assert_eq!(attachment_icon(""), "📷");
         assert_eq!(attachment_icon("application/pdf"), "📷");
+    }
+
+    // Reported 2026-11-11: the queue line showed only the first message, so
+    // with several waiting there was no way to see what else was in it.
+    #[test]
+    fn the_queue_rows_show_up_to_three_messages_with_their_images() {
+        use blazer_common::llm::ImageAttachment;
+        use blazer_core::command_queue::{CommandPriority, QueuedCommand};
+
+        let mut app = App::default();
+        app.command_queue.push(
+            QueuedCommand::UserMessage("primera".into()),
+            CommandPriority::Normal,
+        );
+        app.command_queue.push(
+            QueuedCommand::UserTurn {
+                text: "segunda".into(),
+                images: vec![
+                    ImageAttachment::from_path("/tmp/una.png"),
+                    ImageAttachment::from_path("/tmp/otra.png"),
+                ],
+            },
+            CommandPriority::Normal,
+        );
+        app.command_queue.push(
+            QueuedCommand::UserMessage("tercera".into()),
+            CommandPriority::Normal,
+        );
+
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, 80, 7);
+        let backend = TestBackend::new(area.width, area.height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| render_input_area(f, area, &mut app, &theme))
+            .unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+
+        assert!(text.contains("▶ primera"), "first row marks the next out: {text}");
+        assert!(text.contains("segunda (+2 img)"), "{text}");
+        assert!(text.contains("tercera"), "{text}");
+    }
+
+    #[test]
+    fn without_room_the_queue_rows_show_only_the_first_message() {
+        use blazer_core::command_queue::{CommandPriority, QueuedCommand};
+
+        let mut app = App::default();
+        for message in ["primera", "segunda", "tercera"] {
+            app.command_queue.push(
+                QueuedCommand::UserMessage(message.into()),
+                CommandPriority::Normal,
+            );
+        }
+
+        let theme = Theme::default();
+        // Inner height 2: one row for the queue, one for the input.
+        let area = Rect::new(0, 0, 80, 4);
+        let backend = TestBackend::new(area.width, area.height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| render_input_area(f, area, &mut app, &theme))
+            .unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+
+        assert!(text.contains("primera"), "{text}");
+        assert!(!text.contains("segunda"), "no room, only the first: {text}");
+        assert!(!text.contains("tercera"), "no room, only the first: {text}");
     }
 
     #[test]
