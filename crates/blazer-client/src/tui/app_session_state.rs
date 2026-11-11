@@ -2136,7 +2136,11 @@ mod queued_message_origin_tests {
             Some("coord"),
         );
 
-        let preview = app.queued_command_preview().expect("something is queued");
+        let preview = app
+            .queued_command_previews(3)
+            .into_iter()
+            .next()
+            .expect("something is queued");
         assert!(
             preview.contains("esperando al chat principal"),
             "{preview}"
