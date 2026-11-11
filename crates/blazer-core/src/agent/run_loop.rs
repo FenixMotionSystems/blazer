@@ -3560,12 +3560,15 @@ pub(crate) mod native_loop_tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_repetition_stop_names_the_tool_whose_result_repeated() {
         let dir = tempfile::tempdir().unwrap();
+        // The output has to be long (over 200 characters): a short one now
+        // counts the command as part of its identity (2026-11-11), and five
+        // different commands would no longer be one result repeated.
         let mut scripts: Vec<Vec<StreamEvent>> = [
-            "echo same",
-            "printf 'same\\n'",
-            "true && echo same",
-            "echo same #1",
-            "echo same #2",
+            "printf '%0250d\\n' 0",
+            "printf '%0250d\\n' 00",
+            "true && printf '%0250d\\n' 0",
+            "printf '%0250d\\n' 0 #1",
+            "printf '%0250d\\n' 0 #2",
         ]
         .iter()
         .enumerate()
