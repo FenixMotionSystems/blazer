@@ -1,4 +1,5 @@
 use super::*;
+use crate::tr;
 use crate::tui::messages::line_for_cursor;
 
 impl App {
@@ -268,6 +269,14 @@ impl App {
                 }
             }
             QueuedCommand::Steer(text) => format!("steer: {}", text),
+        };
+        // Saying why it has not gone yet, rather than looking stuck: the queue
+        // is shared by the app and this entry belongs to another panel.
+        let summary = match self.command_queue.peek_origin() {
+            Some(origin) if Some(&origin) != self.active_session_id.as_ref() => {
+                format!("{summary} · {}", tr!(self, "queue-waiting-elsewhere"))
+            }
+            _ => summary,
         };
         Some(truncate_inline(&summary, 120))
     }

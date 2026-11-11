@@ -1352,6 +1352,26 @@ impl App {
             }
         }
 
+        // Same for a message the person typed: it belongs to the panel they
+        // typed it in. Alt+W moves the focus to an idle swarm member, the queue
+        // drains there and the member gets the coordinator's note (2026-11-11).
+        // It waits for its own panel instead. The wait is checked against the
+        // panel the message came from, not the one being looked at; the status
+        // gate above is per focused session and re-checks itself once they are
+        // the same panel again.
+        if let Some(origin) = self.command_queue.peek_origin() {
+            if Some(&origin) != self.active_session_id.as_ref() {
+                if !self.sessions.contains_key(&origin) {
+                    // The panel it was typed in is gone. The words go back to
+                    // the composer being looked at, never to another agent.
+                    if let Some((command, _)) = self.command_queue.pop_with_origin() {
+                        self.return_command_to_input(command);
+                    }
+                }
+                return;
+            }
+        }
+
         let Some(next) = self.command_queue.pop() else {
             return;
         };
@@ -1434,6 +1454,28 @@ impl App {
                     CommandPriority::Interrupt,
                 );
             }
+        }
+    }
+
+    /// Put queued words back in the composer, ahead of whatever is half-written
+    /// there. Used when the panel they were typed for no longer exists: losing
+    /// them or sending them to another agent are both worse than a full box.
+    fn return_command_to_input(&mut self, command: QueuedCommand) {
+        let (text, images) = match command {
+            QueuedCommand::UserTurn { text, images }
+            | QueuedCommand::Reminder { text, images, .. } => (text, images),
+            QueuedCommand::UserMessage(text)
+            | QueuedCommand::SlashCommand(text)
+            | QueuedCommand::Steer(text) => (text, Vec::new()),
+        };
+        if let Some(s) = self.active_session_mut() {
+            s.input = if s.input.trim().is_empty() {
+                text
+            } else {
+                format!("{text}\n{}", s.input)
+            };
+            s.input_cursor = s.input.len();
+            s.pending_images.extend(images);
         }
     }
 }
@@ -1891,5 +1933,230 @@ mod new_session_reset_tests {
             .expect("the old list must stay hooked to the old session");
         assert_eq!(on_disk.read().len(), 1, "the disk list was touched");
         assert_eq!(store.all().len(), 1, "the disk list was removed");
+    }
+}
+
+#[cfg(test)]
+mod queued_message_origin_tests {
+    use crate::tui::session_state::TuiSessionState;
+    use crate::tui::{App, AppStatus};
+    use blazer_core::command_queue::{CommandPriority, QueuedCommand};
+    use blazer_core::MailboxHub;
+    use std::sync::Arc;
+    use tempfile::TempDir;
+
+    fn state_with_canonical_id(key: &str, session_id: &blazer_core::AgentSessionId) -> TuiSessionState {
+        let mut state = TuiSessionState::new(key.to_string());
+        let now = chrono::Utc::now().to_rfc3339();
+        state.session = Some(blazer_core::SessionIndexEntry {
+            id: session_id.to_string(),
+            title: None,
+            preview: None,
+            project_dir: None,
+            agent_slug: None,
+            parent_session_id: None,
+            created_at: now.clone(),
+            last_updated: now,
+        });
+        state
+    }
+
+    /// A coordinator and one of its swarm members, both with an on-disk id so
+    /// the member's mailbox can be read.
+    fn coordinator_and_member() -> (
+        App,
+        TempDir,
+        Arc<MailboxHub>,
+        blazer_core::AgentSessionId,
+        blazer_core::AgentSessionId,
+    ) {
+        let root = TempDir::new().unwrap();
+        let hub = MailboxHub::for_root(root.path()).unwrap();
+        let coordinator_id = blazer_core::AgentSessionId::new();
+        let member_id = blazer_core::AgentSessionId::new();
+        let mut app = App::default();
+        app.sessions.clear();
+        app.sessions.insert(
+            "coord".into(),
+            state_with_canonical_id("coord", &coordinator_id),
+        );
+        let mut member = state_with_canonical_id("member", &member_id);
+        member.is_subagent = true;
+        member.parent_session_id = Some("coord".into());
+        app.sessions.insert("member".into(), member);
+        app.active_session_id = Some("coord".into());
+        app.attach_mailbox_hub(hub.clone());
+        (app, root, hub, coordinator_id, member_id)
+    }
+
+    /// The reported path: the coordinator is busy, the person leaves a message
+    /// for it, presses Alt+W to look at an idle member, and the queue drains —
+    /// into the member, as a direct user message, with only an audit copy left
+    /// for the coordinator, so nothing was painted in the coordinator's chat
+    /// (2026-11-11).
+    #[tokio::test]
+    async fn a_queued_message_waits_for_the_panel_it_was_typed_in() {
+        let (mut app, _root, hub, _coordinator_id, member_id) = coordinator_and_member();
+        app.status = AppStatus::Generating;
+        {
+            let coordinator = app.active_session_mut().unwrap();
+            coordinator.is_agent_running = true;
+            coordinator.input = "revisa el informe".into();
+            coordinator.input_cursor = coordinator.input.len();
+        }
+        app.handle_submit().await;
+        assert_eq!(app.command_queue.len(), 1, "busy: it waits in the queue");
+        assert_eq!(
+            app.command_queue.peek_origin().as_deref(),
+            Some("coord"),
+            "the entry remembers the panel it was typed in"
+        );
+
+        // Alt+W: the first member takes the focus, and it is idle.
+        app.active_session_id = Some("member".into());
+        app.process_next_queued_command().await;
+
+        assert_eq!(
+            app.command_queue.len(),
+            1,
+            "it waits for its own panel instead of going to the member"
+        );
+        assert!(
+            hub.claim_next(&member_id).unwrap().is_none(),
+            "the member must not receive the coordinator's note"
+        );
+        assert!(
+            app.sessions["member"].messages.is_empty(),
+            "nothing is painted in the member's chat either"
+        );
+    }
+
+    /// …and when the person is back in the coordinator and it is free, the
+    /// message goes out there, as a user message, once.
+    #[tokio::test]
+    async fn it_goes_out_in_its_own_chat_when_it_is_free_again() {
+        let (mut app, _root, hub, _coordinator_id, member_id) = coordinator_and_member();
+        app.command_queue.push_from(
+            QueuedCommand::UserTurn {
+                text: "revisa el informe".into(),
+                images: Vec::new(),
+            },
+            CommandPriority::Normal,
+            Some("coord"),
+        );
+
+        app.active_session_id = Some("member".into());
+        app.process_next_queued_command().await;
+        assert_eq!(app.command_queue.len(), 1);
+
+        app.active_session_id = Some("coord".into());
+        app.status = AppStatus::Ready;
+        app.process_next_queued_command().await;
+
+        assert!(app.command_queue.is_empty(), "it left the queue");
+        let delivered = app.sessions["coord"]
+            .messages
+            .iter()
+            .filter(|message| message.content == "revisa el informe")
+            .count();
+        assert_eq!(delivered, 1, "once, in its own chat");
+        assert!(
+            hub.claim_next(&member_id).unwrap().is_none(),
+            "still nothing for the member"
+        );
+    }
+
+    /// A note typed in a member's own panel keeps going to that member.
+    #[tokio::test]
+    async fn a_message_typed_in_a_member_panel_still_goes_to_that_member() {
+        let (mut app, _root, hub, _coordinator_id, member_id) = coordinator_and_member();
+        app.active_session_id = Some("member".into());
+        app.status = AppStatus::Ready;
+        app.command_queue.push_from(
+            QueuedCommand::UserTurn {
+                text: "hazlo así".into(),
+                images: Vec::new(),
+            },
+            CommandPriority::Normal,
+            Some("member"),
+        );
+
+        app.process_next_queued_command().await;
+
+        let direct = hub.claim_next(&member_id).unwrap().expect("the member's mailbox");
+        assert_eq!(direct.event().body, "hazlo así");
+        assert!(app.command_queue.is_empty());
+        assert!(app.sessions["member"].messages.is_empty(), "delivered, not started here");
+    }
+
+    /// The panel it was typed in is gone: the words go back to the composer
+    /// being looked at, and are not sent anywhere.
+    #[tokio::test]
+    async fn a_message_whose_panel_is_gone_returns_to_the_box() {
+        let (mut app, _root, _hub, _coordinator_id, _member_id) = coordinator_and_member();
+        app.active_session_id = Some("member".into());
+        app.status = AppStatus::Ready;
+        app.sessions.get_mut("member").unwrap().input = "borrador a medias".into();
+        app.command_queue.push_from(
+            QueuedCommand::UserTurn {
+                text: "no lo pierdas".into(),
+                images: Vec::new(),
+            },
+            CommandPriority::Normal,
+            Some("panel-que-ya-no-existe"),
+        );
+
+        app.process_next_queued_command().await;
+
+        assert!(app.command_queue.is_empty(), "it did not wait forever");
+        let member = &app.sessions["member"];
+        assert!(
+            member.input.contains("no lo pierdas") && member.input.contains("borrador a medias"),
+            "the words are back in the box: {:?}",
+            member.input
+        );
+        assert!(
+            member.messages.is_empty(),
+            "handed back, never sent on its own"
+        );
+    }
+
+    /// The queue line says why it has not gone yet.
+    #[test]
+    fn the_queue_line_says_it_is_waiting_for_its_own_chat() {
+        let (mut app, _root, _hub, _coordinator_id, _member_id) = coordinator_and_member();
+        app.lang = crate::tui::i18n::lang_es();
+        app.active_session_id = Some("member".into());
+        app.command_queue.push_from(
+            QueuedCommand::UserTurn {
+                text: "revisa el informe".into(),
+                images: Vec::new(),
+            },
+            CommandPriority::Normal,
+            Some("coord"),
+        );
+
+        let preview = app.queued_command_preview().expect("something is queued");
+        assert!(
+            preview.contains("esperando al chat principal"),
+            "{preview}"
+        );
+    }
+
+    /// The mailbox wake the app composes itself has no origin, so it drains the
+    /// panel it is aimed at exactly as before.
+    #[tokio::test]
+    async fn an_internal_message_without_origin_drains_as_before() {
+        let (mut app, _root, _hub, _coordinator_id, _member_id) = coordinator_and_member();
+        app.active_session_id = Some("member".into());
+        app.status = AppStatus::Ready;
+        app.command_queue.push(
+            QueuedCommand::UserMessage("[wake] el miembro ha terminado".into()),
+            CommandPriority::High,
+        );
+
+        app.process_next_queued_command().await;
+
+        assert!(app.command_queue.is_empty(), "no origin, no wait");
     }
 }
