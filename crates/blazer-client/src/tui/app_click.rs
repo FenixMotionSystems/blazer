@@ -196,8 +196,10 @@ impl App {
         // Check scrollbar clicks first
         if let Some(scroll_area) = self.scroll_area {
             let area = scroll_area.area;
-            // Scrollbar is on the right edge
-            let scrollbar_x = area.x + area.width - 1;
+            // One column in from the right edge, where `render_chat_area`
+            // paints it and `begin_scrollbar_drag` grabs it (kitty owns the
+            // outer column).
+            let scrollbar_x = area.x + area.width.saturating_sub(2);
 
             if x == scrollbar_x && y >= area.y && y < area.y + area.height {
                 // Scrollbar jumps are instant by design — cancel any in-flight
