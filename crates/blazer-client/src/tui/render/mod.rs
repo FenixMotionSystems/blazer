@@ -912,8 +912,13 @@ mod ask_user_screen_tests {
             options: (1..=7).map(|i| format!("Opción {i}")).collect(),
             allow_freeform: true,
             selected_option: Some(0),
-            freeform_input: String::new(),
-            freeform_cursor: 0,
+            freeform_active: false,
+            freeform_answer: String::new(),
+            freeform_answer_cursor: 0,
+            freeform_answer_images: vec![],
+            parked_input: None,
+            parked_input_cursor: 0,
+            parked_images: vec![],
         });
     }
 

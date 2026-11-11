@@ -456,74 +456,155 @@ impl App {
         }
     }
 
-    /// A character typed while a question is on screen. Digits are the answer
-    /// now, not just a move of the highlight: option 1 is preselected, so
-    /// pressing «1» (or clicking it) used to do nothing visible at all
-    /// (2026-11-11). The free-form row only takes the focus — a digit typed
-    /// there belongs in the text. Returns true when the question consumed it,
-    /// which is every case: nothing may leak to the composer.
+    /// A character typed while a question is on screen. In the options view a
+    /// digit is the answer and the free-form row moves the answer into the
+    /// normal input box. While that answer is being written the question takes
+    /// nothing: the character belongs to the composer (and to its undo,
+    /// history and paste paths). Returns true when the question consumed it.
     pub(super) fn type_into_pending_question(&mut self, c: char) -> bool {
-        let Some(question) = self
-            .active_session_mut()
-            .and_then(|s| s.pending_user_question.as_mut())
-        else {
+        let (select_freeform, answer_with) = {
+            let Some(question) = self
+                .active_session_mut()
+                .and_then(|s| s.pending_user_question.as_mut())
+            else {
+                return false;
+            };
+            if question.freeform_active {
+                return false;
+            }
+            let freeform_idx = question.options.len();
+            let total = freeform_idx + usize::from(question.allow_freeform);
+            let Some(digit) = c.to_digit(10).map(|n| n as usize) else {
+                // The options own the keyboard in this view, but a stray letter
+                // is not text for an answer that is not open.
+                return true;
+            };
+            if digit < 1 || digit > total {
+                return true;
+            }
+            question.selected_option = Some(digit - 1);
+            let select_freeform = question.allow_freeform && digit - 1 == freeform_idx;
+            (select_freeform, !select_freeform)
+        };
+        if select_freeform {
+            self.enter_pending_question_freeform();
+        } else if answer_with {
+            self.submit_pending_user_answer();
+        }
+        true
+    }
+
+    /// «Otra respuesta» takes over the normal input box: the draft that was
+    /// there is parked (text, cursor and pending attachments), the box is
+    /// cleared and any answer kept from a previous Esc comes back. One box, so
+    /// paste, multi-line, history, undo and pasted images all work unchanged.
+    pub(super) fn enter_pending_question_freeform(&mut self) {
+        let Some(s) = self.active_session_mut() else {
+            return;
+        };
+        let Some(question) = s.pending_user_question.as_mut() else {
+            return;
+        };
+        if !question.allow_freeform || question.freeform_active {
+            return;
+        }
+        if question.parked_input.is_none() {
+            // First time: the composer belongs to the draft until now.
+            question.parked_input = Some(std::mem::take(&mut s.input));
+            question.parked_input_cursor = s.input_cursor;
+            question.parked_images = std::mem::take(&mut s.pending_images);
+        }
+        s.input = std::mem::take(&mut question.freeform_answer);
+        s.input_cursor = question.freeform_answer_cursor.min(s.input.len());
+        s.pending_images = std::mem::take(&mut question.freeform_answer_images);
+        question.freeform_active = true;
+        question.selected_option = Some(question.options.len());
+        self.clear_input_selection();
+    }
+
+    /// Esc from the answer: the text goes back to the question (kept for the
+    /// next time the row is chosen) and the options own the screen again. The
+    /// original draft stays parked until the question is answered or cancelled.
+    pub(super) fn exit_pending_question_freeform(&mut self) -> bool {
+        let Some(s) = self.active_session_mut() else {
             return false;
         };
-        let freeform_idx = question.options.len();
-        let total = freeform_idx + usize::from(question.allow_freeform);
-        let is_freeform_sel =
-            question.allow_freeform && question.selected_option == Some(freeform_idx);
-        if is_freeform_sel {
-            question
-                .freeform_input
-                .insert(question.freeform_cursor, c);
-            question.freeform_cursor += c.len_utf8();
-            return true;
-        }
-        let Some(digit) = c.to_digit(10).map(|n| n as usize) else {
-            return true;
+        let Some(question) = s.pending_user_question.as_mut() else {
+            return false;
         };
-        if digit < 1 || digit > total {
-            return true;
+        if !question.freeform_active {
+            return false;
         }
-        question.selected_option = Some(digit - 1);
-        if question.allow_freeform && digit - 1 == freeform_idx {
-            return true;
+        question.freeform_answer = std::mem::take(&mut s.input);
+        question.freeform_answer_cursor = s.input_cursor.min(question.freeform_answer.len());
+        question.freeform_answer_images = std::mem::take(&mut s.pending_images);
+        s.input_cursor = 0;
+        question.freeform_active = false;
+        self.clear_input_selection();
+        true
+    }
+
+    /// The question is gone (answered elsewhere or cancelled): put the parked
+    /// composer draft back exactly as it was.
+    pub(super) fn cancel_pending_user_question(&mut self) -> bool {
+        let Some(s) = self.active_session_mut() else {
+            return false;
+        };
+        let Some(question) = s.pending_user_question.take() else {
+            return false;
+        };
+        if let Some(text) = question.parked_input {
+            s.input = text;
+            s.input_cursor = question.parked_input_cursor.min(s.input.len());
+            s.pending_images = question.parked_images;
         }
-        self.submit_pending_user_answer();
+        self.clear_input_selection();
         true
     }
 
     /// Choosing an option with the pointer selects it and answers with it, the
-    /// same as pressing its number: a click that only highlighted a row already
-    /// highlighted looked like a dead button (2026-11-11). The free-form row
-    /// only takes the focus.
+    /// same as pressing its number. The free-form row hands the composer over
+    /// to the answer instead of sending anything yet.
     pub(super) fn select_user_question_option(&mut self, index: usize) {
-        let Some(question) = self
+        let freeform = {
+            let Some(question) = self
+                .active_session_mut()
+                .and_then(|s| s.pending_user_question.as_mut())
+            else {
+                return;
+            };
+            question.selected_option = Some(index);
+            question.allow_freeform && index == question.options.len()
+        };
+        if freeform {
+            self.enter_pending_question_freeform();
+            return;
+        }
+        if let Some(question) = self
             .active_session_mut()
             .and_then(|s| s.pending_user_question.as_mut())
-        else {
-            return;
-        };
-        question.selected_option = Some(index);
-        if question.allow_freeform && index == question.options.len() {
-            return;
+        {
+            question.freeform_active = false;
         }
         self.submit_pending_user_answer();
     }
 
     pub(super) fn submit_pending_user_answer(&mut self) {
-        let Some(question) = self
-            .active_session()
-            .and_then(|s| s.pending_user_question.as_ref())
-        else {
+        let Some(session) = self.active_session() else {
+            return;
+        };
+        let Some(question) = session.pending_user_question.as_ref() else {
             return;
         };
 
         let is_freeform_selected =
             question.allow_freeform && question.selected_option == Some(question.options.len());
-        let answer = if is_freeform_selected {
-            question.freeform_input.trim().to_string()
+        // While the answer is open the composer IS the answer. After Esc it is
+        // empty and the text kept in the question is the answer.
+        let answer = if question.freeform_active {
+            session.input.trim().to_string()
+        } else if is_freeform_selected {
+            question.freeform_answer.trim().to_string()
         } else if let Some(index) = question.selected_option {
             question.options.get(index).cloned().unwrap_or_default()
         } else {
@@ -560,9 +641,15 @@ impl App {
         // Nothing is pushed to the transcript here: the call's own record
         // (question and answer) is what draws the card, live and on reload.
         if let Some(s) = self.active_session_mut() {
-            s.pending_user_question = None;
-            s.input.clear();
-            s.input_cursor = 0;
+            if let Some(question) = s.pending_user_question.take() {
+                // The answer borrowed the composer. Give back the message the
+                // person was writing when the question arrived.
+                if let Some(text) = question.parked_input {
+                    s.input = text;
+                    s.input_cursor = question.parked_input_cursor.min(s.input.len());
+                    s.pending_images = question.parked_images;
+                }
+            }
         }
         self.clear_input_selection();
         self.status = AppStatus::Generating;
@@ -669,10 +756,197 @@ mod prompt_answer_tests {
             options: options.iter().map(|option| option.to_string()).collect(),
             allow_freeform,
             selected_option: Some(0),
-            freeform_input: String::new(),
-            freeform_cursor: 0,
+            freeform_active: false,
+            freeform_answer: String::new(),
+            freeform_answer_cursor: 0,
+            freeform_answer_images: vec![],
+            parked_input: None,
+            parked_input_cursor: 0,
+            parked_images: vec![],
         });
         app
+    }
+
+    fn host_channel(app: &mut App) -> tokio::sync::mpsc::UnboundedReceiver<HostMessage> {
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        app.active_session_mut().unwrap().agent_host_tx = Some(tx);
+        rx
+    }
+
+    /// A question arrives while a message is half-written. The draft belongs
+    /// to the person, not to the prompt: it must survive the question.
+    #[test]
+    fn a_question_does_not_wipe_the_message_being_written() {
+        let mut app = App::default();
+        let session_id = app.active_session_id.clone().unwrap();
+        app.active_session_mut().unwrap().input = "a medio escribir".into();
+        app.active_session_mut().unwrap().input_cursor = 7;
+
+        app.handle_session_agent_message(
+            &session_id,
+            AgentMessage::AskUserQuestion {
+                question: "¿Sigo?".into(),
+                options: vec!["sí".into()],
+                allow_freeform: true,
+            },
+        );
+
+        let session = app.active_session().unwrap();
+        assert_eq!(session.input, "a medio escribir");
+        assert_eq!(session.input_cursor, 7);
+        assert!(session.pending_user_question.is_some());
+    }
+
+    /// Reported live 2026-11-11: choosing «Otra respuesta» and pasting put the
+    /// pasted text in the composer, not in the answer. The answer now IS the
+    /// composer: three pasted lines go out whole, and the draft that was there
+    /// before the question comes back afterwards.
+    #[test]
+    fn pasting_three_lines_answers_the_question_and_the_prior_draft_returns() {
+        use blazer_common::llm::ImageAttachment;
+
+        let mut app = app_with_question(&["uno", "dos"], true);
+        let mut rx = host_channel(&mut app);
+        let draft_image = ImageAttachment::from_path("/tmp/borrador.png");
+        {
+            let session = app.active_session_mut().unwrap();
+            session.input = "borrador previo".into();
+            session.input_cursor = 6;
+            session.pending_images = vec![draft_image.clone()];
+        }
+
+        // «Otra respuesta» is the row after the two options.
+        app.select_user_question_option(2);
+        {
+            let session = app.active_session().unwrap();
+            assert!(session.pending_user_question.as_ref().unwrap().freeform_active);
+            assert_eq!(session.input, "", "the answer owns the composer now");
+            assert!(session.pending_images.is_empty(), "the draft's image waits outside");
+        }
+
+        // The same path Event::Paste feeds.
+        app.paste_into_input_box("uno\ndos\ntres");
+        assert_eq!(app.active_session().unwrap().input, "uno\ndos\ntres");
+
+        app.submit_pending_user_answer();
+
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Ok(HostMessage::UserInputResponse(answer)) if answer == "uno\ndos\ntres"
+            ),
+            "the whole pasted answer must reach the question"
+        );
+        let session = app.active_session().unwrap();
+        assert!(session.pending_user_question.is_none());
+        assert_eq!(session.input, "borrador previo", "the prior draft comes back");
+        assert_eq!(session.input_cursor, 6);
+        assert_eq!(session.pending_images, vec![draft_image]);
+    }
+
+    /// Esc from the answer goes back to the options without losing either
+    /// side: the answer is kept for the next time the row is chosen, and the
+    /// original draft stays parked until the question is answered or cancelled.
+    #[test]
+    fn esc_goes_back_to_the_options_and_rechoosing_brings_the_answer_back() {
+        let mut app = app_with_question(&["uno", "dos"], true);
+        {
+            let session = app.active_session_mut().unwrap();
+            session.input = "borrador".into();
+            session.input_cursor = 4;
+        }
+        app.select_user_question_option(2);
+        app.insert_text_at_cursor("respuesta larga");
+        app.active_session_mut().unwrap().pending_images.push(
+            blazer_common::llm::ImageAttachment::from_path("/tmp/respuesta.png"),
+        );
+
+        assert!(app.exit_pending_question_freeform());
+
+        {
+            let session = app.active_session().unwrap();
+            let question = session.pending_user_question.as_ref().unwrap();
+            assert!(!question.freeform_active);
+            assert_eq!(question.freeform_answer, "respuesta larga");
+            assert_eq!(question.freeform_answer_images.len(), 1);
+            assert_eq!(question.parked_input.as_deref(), Some("borrador"));
+            assert_eq!(session.input, "", "the options own the screen again");
+            assert!(
+                session.pending_images.is_empty(),
+                "the answer's attachment does not leak into the options"
+            );
+        }
+
+        // Choosing «Otra respuesta» again brings back what was written.
+        app.select_user_question_option(2);
+
+        let session = app.active_session().unwrap();
+        let question = session.pending_user_question.as_ref().unwrap();
+        assert!(question.freeform_active);
+        assert_eq!(session.input, "respuesta larga");
+        assert_eq!(session.pending_images.len(), 1);
+        assert_eq!(question.parked_input.as_deref(), Some("borrador"));
+    }
+
+    /// Esc from the options cancels the question: the original draft is
+    /// returned, still intact.
+    #[test]
+    fn cancelling_the_question_returns_the_parked_draft() {
+        let mut app = app_with_question(&["uno", "dos"], true);
+        app.active_session_mut().unwrap().input = "borrador".into();
+        app.active_session_mut().unwrap().input_cursor = 8;
+        app.select_user_question_option(2);
+        app.insert_text_at_cursor("respuesta");
+        app.exit_pending_question_freeform();
+
+        assert!(app.cancel_pending_user_question());
+
+        let session = app.active_session().unwrap();
+        assert!(session.pending_user_question.is_none());
+        assert_eq!(session.input, "borrador");
+        assert_eq!(session.input_cursor, 8);
+    }
+
+    /// Choosing a listed option after Esc answers with it and still returns
+    /// the parked draft.
+    #[test]
+    fn answering_an_option_after_esc_returns_the_parked_draft() {
+        let mut app = app_with_question(&["uno", "dos"], true);
+        let mut rx = host_channel(&mut app);
+        app.active_session_mut().unwrap().input = "borrador".into();
+        app.select_user_question_option(2);
+        app.insert_text_at_cursor("respuesta");
+        app.exit_pending_question_freeform();
+
+        app.select_user_question_option(0);
+
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(HostMessage::UserInputResponse(answer)) if answer == "uno"
+        ));
+        let session = app.active_session().unwrap();
+        assert!(session.pending_user_question.is_none());
+        assert_eq!(session.input, "borrador");
+    }
+
+    /// Typed characters while the answer is being written belong to the
+    /// composer (the Windows keystroke burst arrives this way), and a number
+    /// while the options are back re-opens the answer row.
+    #[test]
+    fn typing_while_answering_reaches_the_composer_and_a_digit_reopens_the_row() {
+        let mut app = app_with_question(&["uno", "dos"], true);
+        app.select_user_question_option(2);
+        assert!(
+            !app.type_into_pending_question('7'),
+            "the question must not swallow a character meant for the answer"
+        );
+        app.insert_text_at_cursor("7");
+        app.exit_pending_question_freeform();
+
+        assert!(app.type_into_pending_question('3'));
+        let session = app.active_session().unwrap();
+        assert!(session.pending_user_question.as_ref().unwrap().freeform_active);
+        assert_eq!(session.input, "7");
     }
 
     /// Option 1 is preselected, so pressing «1» — or any number — used to move a
@@ -699,43 +973,21 @@ mod prompt_answer_tests {
         );
     }
 
-    /// With the free-form row in focus a digit is text, not an option number.
+    /// Picking the free-form row — by number or with the pointer — moves the
+    /// answer into the normal input box: there is no answer to send yet.
     #[test]
-    fn a_digit_goes_into_the_text_when_the_free_form_row_is_selected() {
-        let mut app = app_with_question(&["uno", "dos"], true);
-        app.active_session_mut()
-            .unwrap()
-            .pending_user_question
-            .as_mut()
-            .unwrap()
-            .selected_option = Some(2);
-
-        assert!(app.type_into_pending_question('7'));
-
-        let question = app
-            .active_session()
-            .unwrap()
-            .pending_user_question
-            .as_ref()
-            .expect("still waiting for the text");
-        assert_eq!(question.freeform_input, "7");
-        assert_eq!(question.selected_option, Some(2), "the row keeps the focus");
-    }
-
-    /// Picking the free-form row — by number or with the pointer — only takes
-    /// the focus: there is no answer to send yet.
-    #[test]
-    fn picking_the_free_form_row_only_takes_the_focus() {
+    fn picking_the_free_form_row_hands_the_focus_to_the_composer() {
         let mut app = app_with_question(&["uno"], true);
 
         app.select_user_question_option(1);
 
-        let question = app
-            .active_session()
-            .unwrap()
+        let session = app.active_session().unwrap();
+        let question = session
             .pending_user_question
             .as_ref()
             .expect("the row takes the focus and waits");
         assert_eq!(question.selected_option, Some(1));
+        assert!(question.freeform_active);
+        assert_eq!(session.input, "");
     }
 }

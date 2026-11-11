@@ -1565,6 +1565,15 @@ where
                                     }
                                 }
                                 (KeyCode::Esc, _) => {
+                                    // Writing «Otra respuesta» in the normal
+                                    // box: Esc goes back to the options and
+                                    // keeps the text for the next time. It
+                                    // must not cancel the turn from here.
+                                    if app.modal.is_none()
+                                        && app.exit_pending_question_freeform()
+                                    {
+                                        continue;
+                                    }
                                     if app.modal.is_some() {
                                         // Check if ProviderPicker has api_key_step open (dismiss step only)
                                         let was_api_step =
@@ -1644,9 +1653,10 @@ where
                                         // 20:52, messages at 20:56 and 20:58,
                                         // still idle at 20:59).
                                         app.abandon_active_turn();
-                                        if let Some(s) = app.active_session_mut() {
-                                            s.pending_user_question = None;
-                                        }
+                                        // If «Otra respuesta» had borrowed the
+                                        // composer, the parked draft comes back
+                                        // with the cancelled turn.
+                                        app.cancel_pending_user_question();
                                         app.deny_input = None;
                                         app.active_goal_objective = None;
                                         app.push_system_message(tr!(app, "generation-cancelled"));
@@ -1901,8 +1911,15 @@ where
                                             // set up to send exactly that.
                                         } else if !app.prompt_armed
                                             && app.active_session().is_some_and(|s| {
-                                                s.pending_user_question.is_some()
-                                                    || !s.pending_approvals.is_empty()
+                                                !s.pending_approvals.is_empty()
+                                                    || s.pending_user_question.as_ref().is_some_and(
+                                                        // The answer is being
+                                                        // written in the box:
+                                                        // Enter sends it, it
+                                                        // is not the prompt
+                                                        // stealing a keystroke.
+                                                        |question| !question.freeform_active,
+                                                    )
                                             })
                                         {
                                             // A prompt just appeared, or the person is mid-typing:
@@ -2289,25 +2306,17 @@ where
                                         }
                                         continue;
                                     }
-                                    // Backspace inside ask_user freeform field
-                                    if app.modal.is_none() {
-                                        if let Some(question) = app
-                                            .active_session_mut()
-                                            .and_then(|s| s.pending_user_question.as_mut())
-                                        {
-                                            let freeform_idx = question.options.len();
-                                            let is_freeform_sel = question.allow_freeform
-                                                && question.selected_option == Some(freeform_idx);
-                                            if is_freeform_sel && question.freeform_cursor > 0 {
-                                                let new_cur = prev_char_boundary(
-                                                    &question.freeform_input,
-                                                    question.freeform_cursor,
-                                                );
-                                                question.freeform_input.remove(new_cur);
-                                                question.freeform_cursor = new_cur;
-                                            }
-                                            continue; // block s.input backspace while question is active
-                                        }
+                                    // The options view blocks composer editing.
+                                    // While «Otra respuesta» is being written
+                                    // in that same box, Backspace belongs to it.
+                                    let question_owns_keyboard = app.modal.is_none()
+                                        && app.active_session().is_some_and(|s| {
+                                            s.pending_user_question
+                                                .as_ref()
+                                                .is_some_and(|q| !q.freeform_active)
+                                        });
+                                    if question_owns_keyboard {
+                                        continue; // block s.input backspace while the options are up
                                     }
                                     if app.modal.is_none() && app.delete_input_selection() {
                                         continue;
@@ -2814,6 +2823,9 @@ where
                                     } else if let Some(question) = app
                                         .active_session_mut()
                                         .and_then(|s| s.pending_user_question.as_mut())
+                                        // While the answer is being written in
+                                        // the composer, arrows move its cursor.
+                                        .filter(|q| !q.freeform_active)
                                     {
                                         let total = question.options.len()
                                             + if question.allow_freeform { 1 } else { 0 };
@@ -2906,6 +2918,9 @@ where
                                     } else if let Some(question) = app
                                         .active_session_mut()
                                         .and_then(|s| s.pending_user_question.as_mut())
+                                        // While the answer is being written in
+                                        // the composer, arrows move its cursor.
+                                        .filter(|q| !q.freeform_active)
                                     {
                                         let total = question.options.len()
                                             + if question.allow_freeform { 1 } else { 0 };
@@ -3025,15 +3040,7 @@ where
                                 ) {
                                     app.provider_custom_paste_text(&text);
                                 } else if app.modal.is_none() {
-                                    // Check clipboard for image first — if found, attach it and
-                                    // discard the text (which would be binary garbage from the terminal)
-                                    if let Ok(path) = attach_image(None) {
-                                        app.push_undo();
-                                        app.attach_image_at_cursor(path);
-                                    } else {
-                                        app.push_undo();
-                                        app.insert_text_at_cursor(&text);
-                                    }
+                                    app.paste_into_input_box(&text);
                                 }
                             }
                         }

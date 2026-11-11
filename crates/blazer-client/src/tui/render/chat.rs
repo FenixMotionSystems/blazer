@@ -1649,25 +1649,25 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             lines.push(option_line);
             current_y += rows;
 
-            // Show text input below when freeform option is selected
-            if is_freeform_sel {
-                let cursor_ch = if cursor_blink_on { "█" } else { " " };
-                let fi = &question.freeform_input;
-                let fc = question.freeform_cursor;
-                let before = &fi[..fc];
-                let after = &fi[fc..];
-                let input_display = format!("{}{}{}", before, cursor_ch, after);
-                let line = Line::from(vec![
-                    Span::styled("     ↳ ", Style::default().fg(theme.warning)),
-                    Span::styled(input_display, Style::default().fg(theme.fg)),
-                ]);
+            // There is no second text box: the answer is written in the normal
+            // composer below. This line points there so it is obvious that
+            // Enter will answer the question, not send a chat message.
+            if is_freeform_sel && question.freeform_active {
+                let line = Line::from(vec![Span::styled(
+                    format!("     ↳ {}", tr!(app, "user-question-answer-in-box")),
+                    Style::default()
+                        .fg(theme.warning)
+                        .add_modifier(Modifier::ITALIC),
+                )]);
                 current_y += tail_line_rows(&line, inner.width);
                 lines.push(line);
             }
         }
 
         let has_options = !question.options.is_empty() || question.allow_freeform;
-        let hint = if has_options {
+        let hint = if question.freeform_active {
+            tr!(app, "user-question-hint-answering")
+        } else if has_options {
             tr!(app, "user-question-hint-options")
         } else {
             tr!(app, "user-question-hint-freeform")
@@ -3813,10 +3813,43 @@ mod prompt_option_geometry_tests {
             options: options.iter().map(|option| option.to_string()).collect(),
             allow_freeform,
             selected_option: Some(0),
-            freeform_input: String::new(),
-            freeform_cursor: 0,
+            freeform_active: false,
+            freeform_answer: String::new(),
+            freeform_answer_cursor: 0,
+            freeform_answer_images: vec![],
+            parked_input: None,
+            parked_input_cursor: 0,
+            parked_images: vec![],
         });
         app
+    }
+
+    /// «Otra respuesta» no longer paints a second text box: the question panel
+    /// points at the normal composer, which is what Enter will send.
+    #[test]
+    fn the_answer_is_announced_in_the_message_box_not_a_second_text_box() {
+        let mut app = question_app(&["Dejarla como está"], true);
+        {
+            let question = app
+                .active_session_mut()
+                .unwrap()
+                .pending_user_question
+                .as_mut()
+                .unwrap();
+            question.selected_option = Some(1);
+            question.freeform_active = true;
+        }
+        let terminal = render(&mut app, 80, 22);
+        let painted = rows(&terminal).join("\n");
+
+        assert!(
+            painted.contains("escribe la respuesta en el cuadro del mensaje de abajo"),
+            "the question must point at the composer:\n{painted}"
+        );
+        assert!(
+            painted.contains("La respuesta se escribe en el cuadro del mensaje"),
+            "the hint must say Enter answers the question:\n{painted}"
+        );
     }
 
     fn approval_region(app: &App, index: usize) -> (u16, u16) {
