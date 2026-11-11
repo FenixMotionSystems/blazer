@@ -462,8 +462,8 @@ empty-stream-diagnostic = diagnóstico: el stream terminó sin deltas ni error e
 # ==============================================================================
 # Tool activity summary
 # ==============================================================================
-tool-activity-header = Actividad de herramientas:\n-
-tool-activity-more = \n- … { $count } más
+tool-activity-header = Actividad de herramientas:
+tool-activity-more = … { $count } más
 
 # ==============================================================================
 # Agent profiles
