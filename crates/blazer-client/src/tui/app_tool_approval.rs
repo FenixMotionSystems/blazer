@@ -451,6 +451,62 @@ impl App {
         }
     }
 
+    /// A character typed while a question is on screen. Digits are the answer
+    /// now, not just a move of the highlight: option 1 is preselected, so
+    /// pressing «1» (or clicking it) used to do nothing visible at all
+    /// (2026-11-11). The free-form row only takes the focus — a digit typed
+    /// there belongs in the text. Returns true when the question consumed it,
+    /// which is every case: nothing may leak to the composer.
+    pub(super) fn type_into_pending_question(&mut self, c: char) -> bool {
+        let Some(question) = self
+            .active_session_mut()
+            .and_then(|s| s.pending_user_question.as_mut())
+        else {
+            return false;
+        };
+        let freeform_idx = question.options.len();
+        let total = freeform_idx + usize::from(question.allow_freeform);
+        let is_freeform_sel =
+            question.allow_freeform && question.selected_option == Some(freeform_idx);
+        if is_freeform_sel {
+            question
+                .freeform_input
+                .insert(question.freeform_cursor, c);
+            question.freeform_cursor += c.len_utf8();
+            return true;
+        }
+        let Some(digit) = c.to_digit(10).map(|n| n as usize) else {
+            return true;
+        };
+        if digit < 1 || digit > total {
+            return true;
+        }
+        question.selected_option = Some(digit - 1);
+        if question.allow_freeform && digit - 1 == freeform_idx {
+            return true;
+        }
+        self.submit_pending_user_answer();
+        true
+    }
+
+    /// Choosing an option with the pointer selects it and answers with it, the
+    /// same as pressing its number: a click that only highlighted a row already
+    /// highlighted looked like a dead button (2026-11-11). The free-form row
+    /// only takes the focus.
+    pub(super) fn select_user_question_option(&mut self, index: usize) {
+        let Some(question) = self
+            .active_session_mut()
+            .and_then(|s| s.pending_user_question.as_mut())
+        else {
+            return;
+        };
+        question.selected_option = Some(index);
+        if question.allow_freeform && index == question.options.len() {
+            return;
+        }
+        self.submit_pending_user_answer();
+    }
+
     pub(super) fn submit_pending_user_answer(&mut self) {
         let Some(question) = self
             .active_session()
@@ -593,5 +649,88 @@ mod auto_approval_routing_tests {
             child_rx.try_recv().is_err(),
             "the approval was delivered to the session on screen instead"
         );
+    }
+}
+
+#[cfg(test)]
+mod prompt_answer_tests {
+    use super::*;
+    use crate::tui::models::PendingUserQuestion;
+
+    fn app_with_question(options: &[&str], allow_freeform: bool) -> App {
+        let mut app = App::default();
+        app.active_session_mut().unwrap().pending_user_question = Some(PendingUserQuestion {
+            question: "¿Cómo sigo?".into(),
+            options: options.iter().map(|option| option.to_string()).collect(),
+            allow_freeform,
+            selected_option: Some(0),
+            freeform_input: String::new(),
+            freeform_cursor: 0,
+        });
+        app
+    }
+
+    /// Option 1 is preselected, so pressing «1» — or any number — used to move a
+    /// highlight that was already there: the prompt looked dead (2026-11-11).
+    /// A digit is the answer now.
+    #[test]
+    fn a_digit_answers_the_question_instead_of_only_moving_the_highlight() {
+        let mut app = app_with_question(&["uno", "dos", "tres"], false);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.active_session_mut().unwrap().agent_host_tx = Some(tx);
+
+        assert!(app.type_into_pending_question('2'));
+
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Ok(HostMessage::UserInputResponse(answer)) if answer == "dos"
+            ),
+            "the number has to send the option it names"
+        );
+        assert!(
+            app.active_session().unwrap().pending_user_question.is_none(),
+            "answered, not merely highlighted"
+        );
+    }
+
+    /// With the free-form row in focus a digit is text, not an option number.
+    #[test]
+    fn a_digit_goes_into_the_text_when_the_free_form_row_is_selected() {
+        let mut app = app_with_question(&["uno", "dos"], true);
+        app.active_session_mut()
+            .unwrap()
+            .pending_user_question
+            .as_mut()
+            .unwrap()
+            .selected_option = Some(2);
+
+        assert!(app.type_into_pending_question('7'));
+
+        let question = app
+            .active_session()
+            .unwrap()
+            .pending_user_question
+            .as_ref()
+            .expect("still waiting for the text");
+        assert_eq!(question.freeform_input, "7");
+        assert_eq!(question.selected_option, Some(2), "the row keeps the focus");
+    }
+
+    /// Picking the free-form row — by number or with the pointer — only takes
+    /// the focus: there is no answer to send yet.
+    #[test]
+    fn picking_the_free_form_row_only_takes_the_focus() {
+        let mut app = app_with_question(&["uno"], true);
+
+        app.select_user_question_option(1);
+
+        let question = app
+            .active_session()
+            .unwrap()
+            .pending_user_question
+            .as_ref()
+            .expect("the row takes the focus and waits");
+        assert_eq!(question.selected_option, Some(1));
     }
 }

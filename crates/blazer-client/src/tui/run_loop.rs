@@ -2128,26 +2128,10 @@ where
                                             }
                                             continue;
                                         }
-                                        if let Some(question) = app
-                                            .active_session_mut()
-                                            .and_then(|s| s.pending_user_question.as_mut())
-                                        {
-                                            let freeform_idx = question.options.len(); // virtual index
-                                            let total =
-                                                freeform_idx + if question.allow_freeform { 1 } else { 0 };
-                                            let is_freeform_sel = question.allow_freeform
-                                                && question.selected_option == Some(freeform_idx);
-                                            if is_freeform_sel {
-                                                // Type into the dedicated freeform buffer
-                                                question.freeform_input.insert(question.freeform_cursor, c);
-                                                question.freeform_cursor += c.len_utf8();
-                                            } else if let Some(n) = c.to_digit(10).map(|n| n as usize) {
-                                                // 1-9 shortcut to jump to an option
-                                                if n >= 1 && n <= total {
-                                                    question.selected_option = Some(n - 1);
-                                                }
-                                            }
-                                            // Always consume — never let keystrokes leak to main input
+                                        // A question on screen takes every character:
+                                        // a digit is the answer, typing goes into the
+                                        // free-form box (2026-11-11).
+                                        if app.type_into_pending_question(c) {
                                             continue;
                                         }
                                         // While an approval is pending, block ALL chars from
@@ -3197,6 +3181,15 @@ where
                                     // the pointer, so it is drawn at the input rate
                                     // (60/s) and not at the idle-hover rate (25/s).
                                     // It fires per ROW crossed, not per cell.
+                                    needs_redraw = true;
+                                }
+                                // A prompt in the chat highlights the option under
+                                // the pointer as well, and only once it has moved:
+                                // the keyboard keeps the highlight otherwise.
+                                if target_changed
+                                    && app.modal.is_none()
+                                    && app.handle_prompt_hover(mouse.column, mouse.row)
+                                {
                                     needs_redraw = true;
                                 }
                                 // With a modal open nothing behind it reacts to the
