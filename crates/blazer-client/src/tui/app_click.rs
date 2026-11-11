@@ -382,11 +382,7 @@ impl App {
                         self.pending_approval_click = Some(*opt);
                     }
                     ClickAction::SelectUserQuestionOption(idx) => {
-                        if let Some(s) = self.active_session_mut() {
-                            if let Some(question) = s.pending_user_question.as_mut() {
-                                question.selected_option = Some(*idx);
-                            }
-                        }
+                        self.select_user_question_option(*idx);
                     }
                     ClickAction::RemoveImage(idx) => {
                         self.remove_pending_image(*idx);
@@ -419,6 +415,60 @@ impl App {
                 break;
             }
         }
+    }
+
+    /// The pointer over an approval or question option makes it the selected
+    /// one, the way a modal's list does. Called only when the pointer actually
+    /// MOVED, so a prompt that appears under a resting pointer does not take the
+    /// highlight away from the keyboard.
+    pub(super) fn handle_prompt_hover(&mut self, x: u16, y: u16) -> bool {
+        let Some(action) = self.prompt_option_at(x, y) else {
+            return false;
+        };
+        match action {
+            ClickAction::SelectApproval(index) => {
+                if self.approval_selected == index {
+                    return false;
+                }
+                self.approval_selected = index;
+                true
+            }
+            ClickAction::SelectUserQuestionOption(index) => {
+                let Some(question) = self
+                    .active_session_mut()
+                    .and_then(|s| s.pending_user_question.as_mut())
+                else {
+                    return false;
+                };
+                if question.selected_option == Some(index) {
+                    return false;
+                }
+                question.selected_option = Some(index);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The option under the pointer, hit-tested against the regions the last
+    /// frame drew — the same test the click uses, so the two cannot disagree.
+    fn prompt_option_at(&self, x: u16, y: u16) -> Option<ClickAction> {
+        let area = self.chat_area?;
+        if x < area.x || x >= area.x + area.width || y < area.y || y >= area.y + area.height {
+            return None;
+        }
+        self.clickable_regions
+            .iter()
+            .find(|region| {
+                matches!(
+                    region.action,
+                    ClickAction::SelectApproval(_) | ClickAction::SelectUserQuestionOption(_)
+                ) && x >= region.rect.x
+                    && x < region.rect.x + region.rect.width
+                    && y >= region.rect.y
+                    && y < region.rect.y + region.rect.height
+            })
+            .map(|region| region.action.clone())
     }
 
     pub(super) fn handle_modal_hover(&mut self, x: u16, y: u16) -> bool {

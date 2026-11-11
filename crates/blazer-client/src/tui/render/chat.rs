@@ -63,6 +63,24 @@ struct PendingClickable {
     action: ClickAction,
 }
 
+/// How many screen rows a tail line takes at `width`.
+///
+/// The tail is drawn by one `Paragraph` with `Wrap { trim: false }`, so a line
+/// that does not fit takes more than one row and pushes everything under it
+/// down. Counting one row per `Line` left the click regions over the option
+/// BELOW the one under the pointer: clicking «2» opened «3, deny with a reason»
+/// (2026-11-11). ratatui's `line_count` is the measure the paint uses, so it is
+/// the measure the regions have to use too.
+fn tail_line_rows(line: &Line<'static>, width: u16) -> u16 {
+    if width == 0 {
+        return 1;
+    }
+    Paragraph::new(line.clone())
+        .wrap(Wrap { trim: false })
+        .line_count(width)
+        .max(1) as u16
+}
+
 /// Everything `build_message_lines` needs to render ONE message in
 /// isolation. All fields are references or Copy scalars, so the whole
 /// struct is Copy — cheap to construct fresh at each call site (Pass 1
@@ -1375,19 +1393,21 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
 
         lines.push(Line::from(""));
         current_y += 1;
-        lines.push(Line::from(Span::styled(
+        let divider = Line::from(Span::styled(
             "─".repeat(inner.width as usize),
             Style::default().fg(theme.warning),
-        )));
-        current_y += 1;
-        lines.push(Line::from(vec![Span::styled(
+        ));
+        current_y += tail_line_rows(&divider, inner.width);
+        lines.push(divider);
+        let heading = Line::from(vec![Span::styled(
             format!("  {}", tr!(app, "action-required")),
             Style::default()
                 .fg(theme.warning)
                 .add_modifier(Modifier::BOLD),
-        )]));
-        current_y += 1;
-        lines.push(Line::from(vec![
+        )]);
+        current_y += tail_line_rows(&heading, inner.width);
+        lines.push(heading);
+        let about = Line::from(vec![
             Span::styled(
                 format!("  ? {} ", tool_icon),
                 Style::default().fg(theme.warning),
@@ -1398,16 +1418,18 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             ),
             Span::raw(" "),
             Span::styled(path, Style::default().fg(theme.fg_dim)),
-        ]));
-        current_y += 1;
+        ]);
+        current_y += tail_line_rows(&about, inner.width);
+        lines.push(about);
         if let Some(what) = what_it_does {
             let room = (inner.width as usize).saturating_sub(6);
             let shown: String = what.chars().take(room).collect();
-            lines.push(Line::from(vec![Span::styled(
+            let line = Line::from(vec![Span::styled(
                 format!("    {shown}"),
                 Style::default().fg(theme.fg).add_modifier(Modifier::BOLD),
-            )]));
-            current_y += 1;
+            )]);
+            current_y += tail_line_rows(&line, inner.width);
+            lines.push(line);
         }
 
         // Show risk warning if present
@@ -1415,11 +1437,12 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             .and_then(|s| s.pending_approvals.first())
             .and_then(|a| a.risk_warning.clone());
         if let Some(ref warning) = risk_warning {
-            lines.push(Line::from(vec![Span::styled(
+            let line = Line::from(vec![Span::styled(
                 format!("  {}", warning),
                 Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-            )]));
-            current_y += 1;
+            )]);
+            current_y += tail_line_rows(&line, inner.width);
+            lines.push(line);
         }
 
         // The 3 options — highlighted by approval_selected
@@ -1441,14 +1464,16 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                     Style::default().fg(theme.fg),
                 )])
             };
-            // Register click region for this option
+            // The region covers the rows the option actually takes, so a label
+            // that wraps is clickable on all of them.
+            let rows = tail_line_rows(&line, inner.width);
             pending_clickables.push(PendingClickable {
                 y_offset: tail_start_y + current_y,
-                height: 1,
+                height: rows,
                 action: ClickAction::SelectApproval(i),
             });
             lines.push(line);
-            current_y += 1;
+            current_y += rows;
         }
 
         // Deny-with-reason input box (shown when option 3 is active)
@@ -1457,45 +1482,50 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             let before = &di[..deny_input_cursor];
             let after = &di[deny_input_cursor..];
             let input_display = format!("{}{}{}", before, cursor_char, after);
-            lines.push(Line::from(vec![
+            let line = Line::from(vec![
                 Span::styled(
                     format!("  {} ", tr!(app, "deny-reason-prompt")),
                     Style::default().fg(theme.warning),
                 ),
                 Span::styled(input_display, Style::default().fg(theme.fg)),
-            ]));
-            current_y += 1;
-            lines.push(Line::from(vec![Span::styled(
+            ]);
+            current_y += tail_line_rows(&line, inner.width);
+            lines.push(line);
+            let hint = Line::from(vec![Span::styled(
                 format!("    {}", tr!(app, "enter-send-esc-cancel")),
                 Style::default()
                     .fg(theme.fg_dim)
                     .add_modifier(Modifier::ITALIC),
-            )]));
-            current_y += 1;
+            )]);
+            current_y += tail_line_rows(&hint, inner.width);
+            lines.push(hint);
         }
 
-        lines.push(Line::from(vec![Span::styled(
+        let cancel = Line::from(vec![Span::styled(
             format!("   {}             ", tr!(app, "esc-cancel")),
             Style::default().fg(theme.fg_dim),
-        )]));
-        current_y += 1;
+        )]);
+        current_y += tail_line_rows(&cancel, inner.width);
+        lines.push(cancel);
     }
     let question_opt = session.and_then(|s| s.pending_user_question.as_ref().cloned());
     if let Some(question) = question_opt {
         lines.push(Line::from(""));
         current_y += 1;
-        lines.push(Line::from(Span::styled(
+        let divider = Line::from(Span::styled(
             "─".repeat(inner.width as usize),
             Style::default().fg(theme.warning),
-        )));
-        current_y += 1;
-        lines.push(Line::from(vec![Span::styled(
+        ));
+        current_y += tail_line_rows(&divider, inner.width);
+        lines.push(divider);
+        let heading = Line::from(vec![Span::styled(
             format!("  {}", tr!(app, "input-required")),
             Style::default()
                 .fg(theme.warning)
                 .add_modifier(Modifier::BOLD),
-        )]));
-        current_y += 1;
+        )]);
+        current_y += tail_line_rows(&heading, inner.width);
+        lines.push(heading);
 
         for question_line in question.question.lines() {
             push_wrapped_prefixed_lines(
@@ -1523,13 +1553,14 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                     Style::default().fg(theme.fg),
                 )])
             };
+            let rows = tail_line_rows(&line, inner.width);
             pending_clickables.push(PendingClickable {
                 y_offset: tail_start_y + current_y,
-                height: 1,
+                height: rows,
                 action: ClickAction::SelectUserQuestionOption(idx),
             });
             lines.push(line);
-            current_y += 1;
+            current_y += rows;
         }
 
         // Freeform option — rendered as a numbered selectable entry (always last)
@@ -1553,12 +1584,14 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                     Style::default().fg(theme.fg),
                 )])
             };
+            let rows = tail_line_rows(&option_line, inner.width);
             pending_clickables.push(PendingClickable {
                 y_offset: tail_start_y + current_y,
-                height: 1,
+                height: rows,
                 action: ClickAction::SelectUserQuestionOption(freeform_idx),
             });
             lines.push(option_line);
+            current_y += rows;
 
             // Show text input below when freeform option is selected
             if is_freeform_sel {
@@ -1568,10 +1601,12 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                 let before = &fi[..fc];
                 let after = &fi[fc..];
                 let input_display = format!("{}{}{}", before, cursor_ch, after);
-                lines.push(Line::from(vec![
+                let line = Line::from(vec![
                     Span::styled("     ↳ ", Style::default().fg(theme.warning)),
                     Span::styled(input_display, Style::default().fg(theme.fg)),
-                ]));
+                ]);
+                current_y += tail_line_rows(&line, inner.width);
+                lines.push(line);
             }
         }
 
@@ -1581,12 +1616,14 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
         } else {
             tr!(app, "user-question-hint-freeform")
         };
-        lines.push(Line::from(vec![Span::styled(
+        let line = Line::from(vec![Span::styled(
             hint,
             Style::default()
                 .fg(theme.fg_dim)
                 .add_modifier(Modifier::ITALIC),
-        )]));
+        )]);
+        current_y += tail_line_rows(&line, inner.width);
+        lines.push(line);
     }
 
     // Measure the tail exactly like a message: ratatui's own line_count is
@@ -3455,5 +3492,245 @@ mod icon_width_tests {
                 "{what}: {icon:?} needs U+FE0F to be wide, and not every terminal honours it"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod prompt_option_geometry_tests {
+    use super::*;
+    use crate::tui::i18n::lang_es;
+    use crate::tui::models::{PendingApproval, PendingUserQuestion};
+    use ratatui::{backend::TestBackend, Terminal};
+
+    fn render(app: &mut App, width: u16, height: u16) -> Terminal<TestBackend> {
+        let theme = Theme::default();
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|f| render_chat_area(f, f.area(), app, &theme))
+            .unwrap();
+        terminal
+    }
+
+    fn rows(terminal: &Terminal<TestBackend>) -> Vec<String> {
+        let buffer = terminal.backend().buffer();
+        (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    fn row_with(rows: &[String], needle: &str) -> u16 {
+        rows.iter()
+            .position(|row| row.contains(needle))
+            .unwrap_or_else(|| panic!("no row painted {needle:?}:\n{}", rows.join("\n"))) as u16
+    }
+
+    fn approval_app(command: &str, risk: Option<&str>) -> App {
+        let mut app = App::default();
+        app.lang = lang_es();
+        app.active_session_mut()
+            .unwrap()
+            .pending_approvals
+            .push(PendingApproval {
+                id: "a1".into(),
+                tool_name: "bash".into(),
+                args: serde_json::json!({ "command": command }),
+                risk_warning: risk.map(str::to_string),
+            });
+        app
+    }
+
+    fn question_app(options: &[&str], allow_freeform: bool) -> App {
+        let mut app = App::default();
+        app.lang = lang_es();
+        app.active_session_mut().unwrap().pending_user_question = Some(PendingUserQuestion {
+            question: "¿Cómo sigo con esto?".into(),
+            options: options.iter().map(|option| option.to_string()).collect(),
+            allow_freeform,
+            selected_option: Some(0),
+            freeform_input: String::new(),
+            freeform_cursor: 0,
+        });
+        app
+    }
+
+    fn approval_region(app: &App, index: usize) -> (u16, u16) {
+        app.clickable_regions
+            .iter()
+            .find(|region| matches!(region.action, ClickAction::SelectApproval(i) if i == index))
+            .map(|region| (region.rect.y, region.rect.height))
+            .unwrap_or_else(|| panic!("no click region for approval option {index}"))
+    }
+
+    fn question_region(app: &App, index: usize) -> (u16, u16) {
+        app.clickable_regions
+            .iter()
+            .find(|region| {
+                matches!(region.action, ClickAction::SelectUserQuestionOption(i) if i == index)
+            })
+            .map(|region| (region.rect.y, region.rect.height))
+            .unwrap_or_else(|| panic!("no click region for question option {index}"))
+    }
+
+    const APPROVAL_LABELS: [&str; 3] = [
+        "Permitir una vez",
+        "Permitir en esta sesión",
+        "No, y te digo por qué",
+    ];
+
+    /// The live bug (2026-11-11): a command too long for the panel wraps onto
+    /// two rows, every option below moves down, and the click regions stayed
+    /// one row above — so clicking «2» opened «3, deny with a reason».
+    #[test]
+    fn a_wrapped_command_line_keeps_the_options_under_their_paint() {
+        let mut app = approval_app(
+            "rg -n --glob '!target' 'una-cadena-de-busqueda-larga' crates/blazer-client/src/tui",
+            None,
+        );
+        let terminal = render(&mut app, 46, 26);
+        let painted = rows(&terminal);
+        for (index, label) in APPROVAL_LABELS.iter().enumerate() {
+            let row = row_with(&painted, label);
+            let (region_y, height) = approval_region(&app, index);
+            assert_eq!(
+                (region_y, height),
+                (row, 1),
+                "option {} («{label}») is painted on row {row} but its region is {region_y}+{height}\n{}",
+                index + 1,
+                painted.join("\n")
+            );
+        }
+    }
+
+    /// Same shape, with the risk warning carrying the extra rows.
+    #[test]
+    fn a_long_risk_warning_keeps_the_options_under_their_paint() {
+        let mut app = approval_app(
+            "rm -rf build",
+            Some("Esto borra el directorio build entero y no se puede deshacer desde aquí."),
+        );
+        let terminal = render(&mut app, 44, 26);
+        let painted = rows(&terminal);
+        for (index, label) in APPROVAL_LABELS.iter().enumerate() {
+            let row = row_with(&painted, label);
+            assert_eq!(
+                approval_region(&app, index),
+                (row, 1),
+                "option {} («{label}») is painted on row {row}\n{}",
+                index + 1,
+                painted.join("\n")
+            );
+        }
+    }
+
+    /// A question three rows tall moves its options down exactly as much.
+    #[test]
+    fn a_question_that_takes_three_rows_keeps_its_options_under_their_paint() {
+        let mut app = question_app(
+            &["Dejarla como está", "Reiniciarla", "Preguntarme luego"],
+            false,
+        );
+        app.active_session_mut()
+            .unwrap()
+            .pending_user_question
+            .as_mut()
+            .unwrap()
+            .question =
+            "¿Qué hago con la rama que quedó a medias: la dejo tal cual, la reinicio desde origin/main, o te pregunto luego con más calma?"
+                .into();
+        let terminal = render(&mut app, 40, 26);
+        let painted = rows(&terminal);
+        let options = ["Dejarla como está", "Reiniciarla", "Preguntarme luego"];
+        for (index, option) in options.iter().enumerate() {
+            let row = row_with(&painted, option);
+            assert_eq!(
+                question_region(&app, index),
+                (row, 1),
+                "option {} («{option}») is painted on row {row}\n{}",
+                index + 1,
+                painted.join("\n")
+            );
+        }
+    }
+
+    /// With room for everything on one row nothing moves: the measure must not
+    /// invent rows where there are none.
+    #[test]
+    fn when_everything_fits_the_regions_are_one_row_each_on_their_option() {
+        let mut app = approval_app("ls", None);
+        let terminal = render(&mut app, 200, 24);
+        let painted = rows(&terminal);
+        for (index, label) in APPROVAL_LABELS.iter().enumerate() {
+            assert_eq!(approval_region(&app, index), (row_with(&painted, label), 1));
+        }
+    }
+
+    /// Clicking the second row of an option that takes two rows must send THAT
+    /// option, not the one painted above it.
+    #[test]
+    fn clicking_the_second_row_of_a_two_row_option_answers_with_it() {
+        let mut app = question_app(
+            &[
+                "uno",
+                "Reiniciarla desde origin/main y perder el trabajo a medias",
+                "tres",
+            ],
+            false,
+        );
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        app.active_session_mut().unwrap().agent_host_tx = Some(tx);
+        let terminal = render(&mut app, 40, 26);
+        let painted = rows(&terminal);
+        let question_rows = painted
+            .iter()
+            .position(|row| row.contains("Reiniciarla desde origin/main"))
+            .expect("the option's first row");
+        let second_row = (question_rows + 1) as u16;
+
+        app.handle_click(4, second_row);
+
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(blazer_core::HostMessage::UserInputResponse(answer))
+                if answer == "Reiniciarla desde origin/main y perder el trabajo a medias"
+        ));
+    }
+
+    /// The pointer over an option selects it, and it follows the option's own
+    /// rows: the second row belongs to the same option, the row after it to the
+    /// next one.
+    #[test]
+    fn hovering_a_two_row_option_spans_both_rows_and_the_next_row_is_the_next_option() {
+        let mut app = question_app(
+            &[
+                "uno",
+                "Reiniciarla desde origin/main y perder el trabajo a medias",
+                "tres",
+            ],
+            false,
+        );
+        app.active_session_mut()
+            .unwrap()
+            .pending_user_question
+            .as_mut()
+            .unwrap()
+            .selected_option = None;
+        let terminal = render(&mut app, 40, 26);
+        let painted = rows(&terminal);
+        let first_row = row_with(&painted, "Reiniciarla desde origin/main");
+
+        assert!(app.handle_prompt_hover(4, first_row + 1), "second row of the same option");
+        assert_eq!(
+            app.active_session().unwrap().pending_user_question.as_ref().unwrap().selected_option,
+            Some(1)
+        );
+        assert!(app.handle_prompt_hover(4, first_row + 2), "the row after it");
+        assert_eq!(
+            app.active_session().unwrap().pending_user_question.as_ref().unwrap().selected_option,
+            Some(2)
+        );
     }
 }
