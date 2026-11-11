@@ -11,6 +11,27 @@ use tokio::process::Command;
 use tokio::time::{timeout, Duration};
 use uuid::Uuid;
 
+/// Fields of a `workspace_exec` record that change on every run: the start
+/// stamp, the elapsed time, and the three log paths (which carry the UTC run
+/// stamp and a uuid). They are not part of the command's answer, so anything
+/// comparing results has to drop those lines.
+const PER_RUN_RESULT_FIELDS: &[&str] = &[
+    "\"startedAt\":",
+    "\"durationMs\":",
+    "\"stdoutPath\":",
+    "\"stderrPath\":",
+    "\"recordPath\":",
+];
+
+/// Whether this line of the `workspace_exec` result is a per-run field rather
+/// than part of the answer. Used by the repeat guard.
+pub(crate) fn is_output_footer(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    PER_RUN_RESULT_FIELDS
+        .iter()
+        .any(|field| trimmed.starts_with(field))
+}
+
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 

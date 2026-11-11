@@ -267,6 +267,28 @@ mod tests {
         }
     }
 
+    /// `/skill` and `/skills` are the proposals; the switch is `/sk`. The help
+    /// used to teach `/skills on|off`, which the dispatcher never sent here.
+    #[test]
+    fn the_skills_switch_help_names_sk_not_skills() {
+        for lang in [lang_es(), lang_en()] {
+            let usage = t_simple(&lang, "cmd-skills-usage");
+            assert!(
+                usage.contains("/sk on") && usage.contains("/sk off"),
+                "the switch usage must name /sk, not /skills: {usage}"
+            );
+            assert!(
+                !usage.contains("/skills on"),
+                "the switch usage still claims /skills: {usage}"
+            );
+            let desc = t_simple(&lang, "cmddesc-skills");
+            assert!(
+                desc.contains("/sk"),
+                "the command menu must show the switch as /sk: {desc}"
+            );
+        }
+    }
+
     // Keys added when the last hardcoded system-message strings were migrated
     // to Fluent (2026-07-08): each must resolve in both languages, and the
     // parameterized ones must interpolate their argument.

@@ -581,6 +581,60 @@ mod key_chord_tests {
     }
 }
 
+/// The one thing Alt+digit does: jump to that live sub-agent (P9). The old
+/// «switch to session N» arm carried the identical guard and came later in the
+/// same match, so no key could ever reach it. Keeping the decision here makes
+/// the routing testable and leaves the chord a single meaning.
+fn alt_digit_jump_index(
+    code: KeyCode,
+    modifiers: KeyModifiers,
+    modal_open: bool,
+) -> Option<usize> {
+    if modal_open || !modifiers.contains(KeyModifiers::ALT) {
+        return None;
+    }
+    match code {
+        KeyCode::Char(c) if c.is_ascii_digit() => c.to_digit(10).map(|n| n as usize),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod alt_digit_tests {
+    use super::*;
+
+    /// Alt+digit is the sub-agent jump (P9). The old «switch to session N» arm
+    /// had this exact guard and sat later in the same match, so no key could
+    /// ever reach it: it was dead code. This pins the only action the chord has.
+    #[test]
+    fn alt_digit_routes_to_the_subagent_jump() {
+        assert_eq!(
+            alt_digit_jump_index(KeyCode::Char('1'), KeyModifiers::ALT, false),
+            Some(1)
+        );
+        assert_eq!(
+            alt_digit_jump_index(KeyCode::Char('0'), KeyModifiers::ALT, false),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn the_chord_is_ignored_with_a_modal_open_or_without_alt() {
+        assert_eq!(
+            alt_digit_jump_index(KeyCode::Char('1'), KeyModifiers::ALT, true),
+            None
+        );
+        assert_eq!(
+            alt_digit_jump_index(KeyCode::Char('1'), KeyModifiers::NONE, false),
+            None
+        );
+        assert_eq!(
+            alt_digit_jump_index(KeyCode::Char('a'), KeyModifiers::ALT, false),
+            None
+        );
+    }
+}
+
 pub async fn run_app<B: Backend + std::io::Write>(
     terminal: &mut Terminal<B>,
     resume_session_id: Option<String>,
@@ -2638,13 +2692,11 @@ where
                                 // in the status bar as an optional
                                 // signal; skipping it keeps the diff
                                 // small).
-                                (KeyCode::Char(c), modifiers)
-                                    if app.modal.is_none()
-                                        && c.is_ascii_digit()
-                                        && modifiers.contains(KeyModifiers::ALT) =>
+                                (code, modifiers)
+                                    if let Some(index) =
+                                        alt_digit_jump_index(code, modifiers, app.modal.is_none()) =>
                                 {
-                                    let digit = c.to_digit(10).unwrap_or(0) as usize;
-                                    app.jump_to_subagent_by_index(digit);
+                                    app.jump_to_subagent_by_index(index);
                                 }
                                 (KeyCode::Right, modifiers)
                                     if app.modal.is_none()
@@ -2959,16 +3011,6 @@ where
                                         && app.modal.is_none() =>
                                 {
                                     app.new_session();
-                                }
-                                // Alt+1 through Alt+9 = switch to session N (0-indexed)
-                                (KeyCode::Char(c), modifiers)
-                                    if modifiers.contains(KeyModifiers::ALT)
-                                        && c.is_ascii_digit()
-                                        && app.modal.is_none() =>
-                                {
-                                    if let Some(n) = c.to_digit(10) {
-                                        app.switch_to_session((n as usize).saturating_sub(1));
-                                    }
                                 }
                                 // Alt+W — toggle between Coordinator and SubAgents view
                                 (KeyCode::Char('w'), modifiers)

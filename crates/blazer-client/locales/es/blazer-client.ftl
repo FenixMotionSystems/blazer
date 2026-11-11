@@ -814,20 +814,20 @@ cmddesc-recap = Resumen de dónde lo dejaste, con un modelo barato configurable
 cmddesc-cost = Pantalla de gasto: por modelo, día, periodo y cuenta
 cmddesc-probe = Pregunta al proveedor sus precios y mide una llamada
 cmddesc-maxoutput = Ver/declarar el max output (tokens) del modelo activo
-cmddesc-skills = Activar/desactivar las skills del agente (sin args: estado)
+cmddesc-skills = Activar/desactivar las skills del agente con /sk (sin args: estado)
 cmddesc-theme = Listar/cambiar el tema de color (sin args: selector)
 cmddesc-lang = Cambiar el idioma de la interfaz: /lang en | es
 cmddesc-matrix = Reponer la lluvia Matrix (2s)
 cmddesc-help = Mostrar comandos disponibles
 
 # ==============================================================================
-# /skills command
+# /sk command (the master switch; /skill and /skills are the proposals)
 # ==============================================================================
-cmd-skills-status-on = Skills: ACTIVADAS. El agente ve el índice de sus skills y puede leerlas.  Uso: /skills on | /skills off
-cmd-skills-status-off = Skills: DESACTIVADAS. El agente no ve el índice: no sabe siquiera que existen skills.  Uso: /skills on | /skills off
+cmd-skills-status-on = Skills: ACTIVADAS. El agente ve el índice de sus skills y puede leerlas.  Uso: /sk on | /sk off
+cmd-skills-status-off = Skills: DESACTIVADAS. El agente no ve el índice: no sabe siquiera que existen skills.  Uso: /sk on | /sk off
 cmd-skills-on = Skills ACTIVADAS. Desde el próximo turno el agente vuelve a ver el índice de sus skills. Guardado en { $path }
 cmd-skills-off = Skills DESACTIVADAS. Desde el próximo turno el agente deja de ver el índice: no sabrá que existen skills ni podrá invocarlas. Guardado en { $path }
-cmd-skills-usage = Uso: /skills on | /skills off (sin argumento muestra el estado)
+cmd-skills-usage = Uso: /sk on | /sk off (sin argumento muestra el estado)
 cmd-skills-save-failed = No se pudo guardar el ajuste de skills: { $error }
 
 # ==============================================================================
@@ -1008,8 +1008,8 @@ help-cmd-rename-summary = Renombrar la sesión actual (fijo, no se sobreescribe)
 help-cmd-rename-detail = Establece un título permanente para la sesión actual. El título se almacena y no se sobreescribe con títulos auto-generados.
 
 help-cmd-skills-title = /sk
-help-cmd-skills-summary = Activar o desactivar las skills del agente (sin argumento: estado actual).
-help-cmd-skills-detail = /sk on vuelve a inyectar el índice de skills en el system prompt. /sk off lo quita entero: el agente no ve el índice, así que no sabe que existen skills ni puede invocarlas — no es un filtro, es ceguera total. El ajuste se guarda en [ui] skills_enabled de blazer-client.toml y se aplica en el turno siguiente, sin reiniciar. Ojo: /skills a secas es /skill (las propuestas), no este interruptor.
+help-cmd-skills-summary = Activar o desactivar las skills del agente (solo /sk; sin argumento: estado actual).
+help-cmd-skills-detail = /sk on vuelve a inyectar el índice de skills en el system prompt. /sk off lo quita entero: el agente no ve el índice, así que no sabe que existen skills ni puede invocarlas — no es un filtro, es ceguera total. El ajuste se guarda en [ui] skills_enabled de blazer-client.toml y se aplica en el turno siguiente, sin reiniciar. /skill y /skills listan y gestionan las propuestas de skill; este interruptor es solo /sk.
 help-cmd-exa-title = /exa
 help-cmd-exa-summary = Gestionar la API key de Exa (set, clear, status).
 help-cmd-exa-detail = Subcomandos: set <key> (guarda la key), clear (elimina la key), status (muestra la key enmascarada). Exa se usa para búsqueda y recuperación web.

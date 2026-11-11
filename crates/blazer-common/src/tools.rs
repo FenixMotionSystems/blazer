@@ -3155,6 +3155,10 @@ impl ToolType {
                     "offset": {
                         "type": "integer",
                         "description": "Line offset"
+                    },
+                    "context_lines": {
+                        "type": "integer",
+                        "description": "With query: lines of context before and after each match (default 2, max 50)"
                     }
                 }
             }),
@@ -4161,7 +4165,7 @@ impl ToolType {
             Self::SkillRefine => "name: str, notes: str, scope?: str",
             Self::SkillDelete => "name: str, scope?: str",
             Self::SkillProposals => "action: \"list\"|\"save\", id?: str",
-            Self::ReadTaskOutput => "task_id: str, offset?: int",
+            Self::ReadTaskOutput => "task_id: str, offset?: int, query?: str, context_lines?: int",
             Self::WaitTask => "task_id: str, timeout_ms?: int",
             Self::KillTask => "task_id: str",
             Self::SuperShellSpawn => "name?: str",
@@ -4292,7 +4296,7 @@ impl ToolType {
             Self::SkillRefine => "name: str, notes: str, scope?: str",
             Self::SkillDelete => "name: str, scope?: str",
             Self::SkillProposals => "action: \"list\"|\"save\", id?: str",
-            Self::ReadTaskOutput => "task_id: str, offset?: int",
+            Self::ReadTaskOutput => "task_id: str, offset?: int, query?: str, context_lines?: int",
             Self::WaitTask => "task_id: str, timeout_ms?: int",
             Self::KillTask => "task_id: str",
             Self::SuperShellSpawn => "name?: str",

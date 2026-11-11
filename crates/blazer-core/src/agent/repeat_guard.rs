@@ -353,7 +353,7 @@ impl RepeatGuard {
         // itself and the command stays out, which is what catches a re-run with
         // only a cosmetic change (2026-10-08, and 2026-11-11 for the empty
         // answers of five different searches).
-        let short = output_without_footer(body).chars().count() < SHORT_OUTPUT_CHARS;
+        let short = output_without_footer(name, body).chars().count() < SHORT_OUTPUT_CHARS;
         if short {
             if let Some(command) = arguments.get("command").and_then(|v| v.as_str()) {
                 command.hash(&mut hasher);
@@ -369,9 +369,12 @@ impl RepeatGuard {
         }
         for line in body.lines() {
             // A harness footer names a fresh file (and, when truncating, a fresh
-            // uuid and count) every call. It is not part of the result, so it
-            // must not disguise a repeat.
-            if !crate::tools::bash::is_harness_footer(line) {
+            // uuid and count) every call. A tool footer such as the browser's
+            // spill pointer or workspace_exec's run paths does the same. Neither
+            // is part of the result, so it must not disguise a repeat.
+            if !crate::tools::bash::is_harness_footer(line)
+                && !is_tool_output_footer(name, line)
+            {
                 line.trim_end().hash(&mut hasher);
             }
         }
@@ -484,14 +487,28 @@ fn file_state(path: &str) -> Option<(u64, u64)> {
     Some((len, hasher.finish()))
 }
 
+/// Lines a tool appends or emits that name a fresh file or timestamp on every
+/// call and are not part of its answer. One function per tool, each shared
+/// with the code that writes the line, so the writer and the comparison
+/// cannot drift apart.
+fn is_tool_output_footer(name: &str, line: &str) -> bool {
+    match name {
+        "screenshot" => crate::tools::computer_use::is_output_footer(line),
+        "workspace_exec" => crate::tools::workspace::is_output_footer(line),
+        name if name.starts_with("browser_") => crate::tools::browser::is_output_footer(line),
+        _ => false,
+    }
+}
+
 /// The output without the lines the harness adds rather than the command
 /// printing: the spill and truncation footers, and the exit code `bash`
 /// prepends.
-fn output_without_footer(body: &str) -> String {
+fn output_without_footer(name: &str, body: &str) -> String {
     body.lines()
         .filter(|line| {
             let trimmed = line.trim_start();
             !crate::tools::bash::is_harness_footer(line)
+                && !is_tool_output_footer(name, line)
                 && !(trimmed.starts_with("[exit code ") && trimmed.trim_end().ends_with(']'))
         })
         .collect::<Vec<_>>()
@@ -665,6 +682,77 @@ mod tests {
                  use ReadFile with offset/limit to navigate.]"
             );
             guard.observe_output("bash", &python_slice(i), &body);
+        }
+        assert!(guard.output_loop());
+    }
+
+    /// The browser's spill footer names a fresh `.txt` per call. The preview
+    /// above it is the answer; the pointer is not.
+    #[test]
+    fn the_browser_spill_footer_does_not_make_an_output_new() {
+        let mut guard = RepeatGuard::default();
+        let result = (0..12)
+            .map(|i| format!("| nodo-{i} | listo |"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for i in 0..5 {
+            let body = format!(
+                "{result}\n\n[Output truncated to 4000 of 900000 chars. \
+                 FULL output saved to /home/u/.blazer/tmp/blazer-browser-content-{i}.txt — \
+                 read a window with read_file (offset/limit), or for a very large file \
+                 hand the path to a sub_agent (type=explore) to grep/extract just what \
+                 you need instead of reading it all yourself.]"
+            );
+            guard.observe_output("browser_content", &json!({}), &body);
+        }
+        assert!(guard.output_loop());
+    }
+
+    /// `screenshot` answers only with the path of a uuid-named PNG. Two
+    /// screenshots of the same screen are the same result.
+    #[test]
+    fn the_screenshot_path_does_not_make_an_output_new() {
+        let mut guard = RepeatGuard::default();
+        for i in 0..5 {
+            let body =
+                format!("path: /home/u/.blazer/tmp/screenshot-0000000{i}-1111-2222-3333-444444444444.png");
+            guard.observe_output("screenshot", &json!({}), &body);
+        }
+        assert!(guard.output_loop());
+    }
+
+    /// `workspace_exec` returns pretty JSON whose start stamp, elapsed time and
+    /// log paths name a fresh date and uuid every run. The command's answer is
+    /// the rest of the record.
+    #[test]
+    fn the_workspace_exec_run_paths_do_not_make_an_output_new() {
+        let mut guard = RepeatGuard::default();
+        for i in 0..5 {
+            let body = serde_json::to_string_pretty(&json!({
+                "status": "ok",
+                "sandboxMode": "process_workspace",
+                "profile": "general",
+                "command": "ls -la",
+                "cwd": "/workspaces/sess/repo",
+                "relativeCwd": ".",
+                "workspaceRoot": "/workspaces/sess",
+                "repoDir": "/workspaces/sess/repo",
+                "attachmentsDir": "/workspaces/sess/attachments",
+                "artifactsDir": "/workspaces/sess/artifacts",
+                "scratchDir": "/workspaces/sess/scratch",
+                "logsDir": "/workspaces/sess/logs",
+                "startedAt": format!("2026-11-11T10:00:{i:02}Z"),
+                "durationMs": 100 + i,
+                "exitCode": 0,
+                "stdoutPath": format!("20261111T100000Z-0000000{i}-1111-2222-3333-444444444444.stdout.log"),
+                "stderrPath": format!("20261111T100000Z-0000000{i}-1111-2222-3333-444444444444.stderr.log"),
+                "recordPath": format!("20261111T100000Z-0000000{i}-1111-2222-3333-444444444444.json"),
+                "stdoutPreview": "total 0\ndrwxr-xr-x 2 u u 40 Nov 11 10:00 .\n",
+                "stderrPreview": "",
+                "notes": ["Use scratch for intermediate files."]
+            }))
+            .unwrap();
+            guard.observe_output("workspace_exec", &json!({"command": "ls -la"}), &body);
         }
         assert!(guard.output_loop());
     }

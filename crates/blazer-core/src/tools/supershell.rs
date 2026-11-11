@@ -534,7 +534,7 @@ fn content_since(content: &str, last_read_pos: usize) -> &str {
 
 /// Strip ANSI/VT100 escape sequences from a string.
 /// Handles the common `\x1b[...m` (SGR) and `\x1b[...J/K/H` (cursor) forms.
-fn strip_ansi(s: &str) -> String {
+pub(crate) fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {

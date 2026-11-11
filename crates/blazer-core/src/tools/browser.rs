@@ -952,6 +952,16 @@ pub mod session {
     }
 }
 
+/// Prefix of the pointer appended when a browser tool spills its full output.
+/// The uuid inside changes on every call, so the repeat guard drops the line:
+/// it names a file, it is not part of the answer.
+pub(crate) const SPILL_FOOTER_PREFIX: &str = "[Output truncated to ";
+
+/// Whether this line is the browser's spill pointer rather than result text.
+pub(crate) fn is_output_footer(line: &str) -> bool {
+    line.trim_start().starts_with(SPILL_FOOTER_PREFIX)
+}
+
 /// Return `text` inline if it fits `max_chars`; otherwise spill the FULL output
 /// to a temp file and return a bounded preview + a pointer, so the model reads
 /// the rest incrementally with read_file instead of a huge dump at once (the
@@ -977,7 +987,7 @@ fn render_or_spill(text: String, max_chars: usize, label: &str) -> String {
     if std::fs::write(&path, text.as_bytes()).is_ok() {
         let head = super::web::truncate_chars(text, max_chars);
         format!(
-            "{head}\n\n[Output truncated to {max_chars} of {total} chars. FULL output saved to {} — read a window with read_file (offset/limit), or for a very large file hand the path to a sub_agent (type=explore) to grep/extract just what you need instead of reading it all yourself.]",
+            "{head}\n\n{SPILL_FOOTER_PREFIX}{max_chars} of {total} chars. FULL output saved to {} — read a window with read_file (offset/limit), or for a very large file hand the path to a sub_agent (type=explore) to grep/extract just what you need instead of reading it all yourself.]",
             path.display()
         )
     } else {

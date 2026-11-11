@@ -154,6 +154,47 @@ type BrowserSlot = std::sync::Arc<tokio::sync::Mutex<browser::session::BrowserSl
 #[cfg(not(feature = "browser"))]
 type BrowserSlot = std::sync::Arc<tokio::sync::Mutex<Option<()>>>;
 
+/// The window of a background task log that `read_task_output` returns.
+///
+/// ANSI escapes are stripped first: the child wrote them for a terminal, not
+/// for the model's context, and they arrive as literal tokens. With `query`,
+/// return the matching lines plus `context_lines` around each match, so a
+/// filter on `-->` keeps the warning under the location instead of losing it;
+/// without it, page from `offset` as before.
+fn task_output_window(
+    content: &str,
+    offset: usize,
+    query: Option<&str>,
+    context_lines: usize,
+) -> String {
+    let cleaned = supershell::strip_ansi(content);
+    let lines: Vec<&str> = cleaned.lines().collect();
+    let query = query.map(str::trim).filter(|query| !query.is_empty());
+    let Some(query) = query else {
+        return lines[offset.min(lines.len())..].join("\n");
+    };
+
+    let mut keep = vec![false; lines.len()];
+    for (i, line) in lines.iter().enumerate() {
+        if line.contains(query) {
+            let start = i.saturating_sub(context_lines);
+            let end = (i + context_lines).min(lines.len().saturating_sub(1));
+            for slot in &mut keep[start..=end] {
+                *slot = true;
+            }
+        }
+    }
+    let out: Vec<&str> = lines
+        .iter()
+        .zip(keep)
+        .filter_map(|(line, keep)| keep.then_some(*line))
+        .collect();
+    if out.is_empty() {
+        return format!("(no lines matched {query:?})");
+    }
+    out.join("\n")
+}
+
 /// Manages tool execution lifecycle
 pub struct ToolExecutor {
     host_capabilities_manifest: Option<String>,
@@ -1703,16 +1744,21 @@ impl ToolExecutor {
                     .and_then(|v| v.as_str())
                     .ok_or_else(|| anyhow::anyhow!("Missing task_id"))?;
                 let offset = args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                let query = args.get("query").and_then(|v| v.as_str());
+                let context_lines = args
+                    .get("context_lines")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(2)
+                    .min(50) as usize;
                 let task = crate::tools::task_registry::global_registry()
                     .get(task_id)
                     .ok_or_else(|| anyhow::anyhow!("Task not found: {}", task_id))?;
                 let content = tokio::fs::read_to_string(&task.log_path)
                     .await
                     .unwrap_or_default();
-                let lines: Vec<&str> = content.lines().collect();
-                let slice = &lines[offset.min(lines.len())..];
+                let body = task_output_window(&content, offset, query, context_lines);
                 let status_str = serde_json::to_string(&task.status).unwrap_or_default();
-                Ok(format!("Status: {}\n{}", status_str, slice.join("\n")))
+                Ok(format!("Status: {}\n{}", status_str, body))
             }
             ToolType::WaitTask => {
                 let task_id = args
@@ -2756,5 +2802,45 @@ mod workspace_guide_flow_tests {
             !out.contains(workspace_guide::GUIDE_HEADER),
             "the per-turn rebuild must not re-show a guide the session already has: {out}"
         );
+    }
+}
+
+#[cfg(test)]
+mod task_output_tests {
+    use super::task_output_window;
+
+    /// Background logs keep the colour codes the child wrote. The model (and
+    /// the panel) must not pay for `\x1b[7m` tokens.
+    #[test]
+    fn task_output_strips_ansi_before_returning() {
+        let raw = "build ok\n\x1b[7mtest result\x1b[0m\n\x1b[7m-->\x1b[0m src/main.rs:10";
+        let out = task_output_window(raw, 0, None, 0);
+        assert!(!out.contains('\x1b'), "ANSI escape left in: {out:?}");
+        assert!(out.contains("test result"), "{out:?}");
+        assert!(out.contains("--> src/main.rs:10"), "{out:?}");
+    }
+
+    /// Matching `-->` used to leave only the location. A small context window
+    /// keeps the warning line under it, without repeats where ranges overlap.
+    #[test]
+    fn task_output_context_keeps_the_lines_around_each_match() {
+        let raw = "l1\nl2\nl3\n--> src/main.rs:10 warning: x\nl5\nl6\n--> src/lib.rs:20 warning: y\nl8";
+        let out = task_output_window(raw, 0, Some("-->"), 1);
+        assert!(out.contains("l3"), "{out:?}");
+        assert!(out.contains("warning: x"), "{out:?}");
+        assert!(out.contains("l6"), "{out:?}");
+        assert!(out.contains("warning: y"), "{out:?}");
+        assert!(!out.contains("l1"), "context does not reach that far: {out:?}");
+        assert_eq!(
+            out.matches("warning: x").count(),
+            1,
+            "overlapping windows must not repeat a line: {out:?}"
+        );
+    }
+
+    #[test]
+    fn task_output_offset_still_pages_when_there_is_no_query() {
+        let raw = "l1\nl2\nl3\nl4";
+        assert_eq!(task_output_window(raw, 2, None, 0), "l3\nl4");
     }
 }
