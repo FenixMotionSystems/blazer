@@ -662,6 +662,207 @@ pub struct DirectProviderPreset {
     pub provider: Option<&'static str>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelKind {
+    #[default]
+    Chat,
+    Image,
+    Video,
+    Speech,
+    Embedding,
+}
+
+impl ModelKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Image => "image",
+            Self::Video => "video",
+            Self::Speech => "speech",
+            Self::Embedding => "embedding",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModalityOverrides {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CostOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_read: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write: Option<f64>,
+}
+
+/// One model's hand-written facts. Every field is optional on purpose:
+/// `None` means "not set here", so resolution falls through to the catalogue
+/// and then to the built-in default. Removing the field is how a user undoes
+/// an override, which is why `{}` is a meaningful, empty override.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_size: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inputs: Option<ModalityOverrides>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_values: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<CostOverride>,
+    /// true = «va en un plan, sin precio por token».
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ModelKind>,
+}
+
+impl ModelOverride {
+    /// True when the user has not set any field. `{}` is a valid request that
+    /// means "remove the override", so callers must not store an empty entry.
+    pub fn is_empty(&self) -> bool {
+        self == &Self::default()
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ModelMetadataSourceKind {
+    Manual,
+    Inherited,
+    #[default]
+    Default,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelMetadataSource {
+    pub kind: ModelMetadataSourceKind,
+    /// Only present for `kind: "inherited"`: `models.dev:<provider>/<model>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
+}
+
+impl ModelMetadataSource {
+    pub fn manual() -> Self {
+        Self {
+            kind: ModelMetadataSourceKind::Manual,
+            from: None,
+        }
+    }
+
+    pub fn default_source() -> Self {
+        Self {
+            kind: ModelMetadataSourceKind::Default,
+            from: None,
+        }
+    }
+
+    pub fn inherited(from: impl Into<String>) -> Self {
+        Self {
+            kind: ModelMetadataSourceKind::Inherited,
+            from: Some(from.into()),
+        }
+    }
+}
+
+/// A resolved value together with where it came from. `None` means there is no
+/// data at any layer; the source still says "default", so a UI can tell "not
+/// set" from "set to false".
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MetadataValue<T> {
+    pub value: Option<T>,
+    pub source: ModelMetadataSource,
+}
+
+impl<T> Default for MetadataValue<T> {
+    fn default() -> Self {
+        Self {
+            value: None,
+            source: ModelMetadataSource::default_source(),
+        }
+    }
+}
+
+impl<T> MetadataValue<T> {
+    pub fn manual(value: T) -> Self {
+        Self {
+            value: Some(value),
+            source: ModelMetadataSource::manual(),
+        }
+    }
+
+    pub fn inherited(value: T, from: impl Into<String>) -> Self {
+        Self {
+            value: Some(value),
+            source: ModelMetadataSource::inherited(from),
+        }
+    }
+
+    pub fn default_with(value: T) -> Self {
+        Self {
+            value: Some(value),
+            source: ModelMetadataSource::default_source(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModalityMetadata {
+    pub image: MetadataValue<bool>,
+    pub audio: MetadataValue<bool>,
+    pub video: MetadataValue<bool>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CostMetadata {
+    /// true = covered by a plan, so no per-token price applies.
+    pub plan: MetadataValue<bool>,
+    pub input: MetadataValue<f64>,
+    pub output: MetadataValue<f64>,
+    pub cache_read: MetadataValue<f64>,
+    pub cache_write: MetadataValue<f64>,
+}
+
+/// One model with every field resolved and its origin. This is the shape the
+/// `/api/backend/model-metadata` route serializes (minus providerId/model,
+/// which the route wraps around it).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedModelMetadata {
+    pub kind: MetadataValue<ModelKind>,
+    pub context_size: MetadataValue<u32>,
+    pub output_tokens: MetadataValue<u32>,
+    pub inputs: ModalityMetadata,
+    pub tool_call: MetadataValue<bool>,
+    pub reasoning: MetadataValue<bool>,
+    pub effort_values: MetadataValue<Vec<String>>,
+    pub cost: CostMetadata,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct DirectProviderCatalogEntry {
@@ -703,13 +904,13 @@ pub struct DirectProviderCatalogEntry {
     /// callers fall back to the id.
     #[serde(default)]
     pub model_names: BTreeMap<String, String>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_context_sizes: BTreeMap<String, u32>,
     /// Per-model maximum output tokens, keyed by model id. Holds both
     /// models.dev `limit.output` values (catalog entries) and user overrides
     /// (persisted to providers.json) — same per-model pattern as
     /// `model_context_sizes`. Beats the provider-level `max_tokens` below.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_output_tokens: BTreeMap<String, u32>,
     /// Per-model wire format ("responses", "anthropic", "openai"), keyed by
     /// model id.
@@ -740,7 +941,7 @@ pub struct DirectProviderCatalogEntry {
     ///
     /// Empty means the catalogue says nothing, and the full built-in ladder
     /// stays on offer — absence of information is not a restriction.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_effort_values: BTreeMap<String, Vec<String>>,
     #[serde(default)]
     pub temperature: Option<f32>,
@@ -772,7 +973,7 @@ pub struct DirectProviderCatalogEntry {
     pub model_reasoning_efforts: BTreeMap<String, String>,
     #[serde(default)]
     pub vision_supported: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_vision_support: BTreeMap<String, bool>,
     /// What every model of this provider accepts as input ("text", "image",
     /// "audio", "video", "pdf"), declared by hand for providers the catalogue
@@ -781,10 +982,19 @@ pub struct DirectProviderCatalogEntry {
     #[serde(default)]
     pub input_modalities: Option<Vec<String>>,
     /// Per-model input modalities, from models.dev `modalities.input`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_input_modalities: BTreeMap<String, Vec<String>>,
+    /// Per-model OUTPUT modalities, from models.dev `modalities.output`.
+    /// Catalogue-only: it classifies a model as image/video/speech without
+    /// ever guessing from its name. Never persisted to providers.json.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_output_modalities: BTreeMap<String, Vec<String>>,
+    /// Hand-written facts per model. Wins over the catalogue field by field;
+    /// absent means "not set" and lets the catalogue (or the default) speak.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub model_overrides: BTreeMap<String, ModelOverride>,
     /// Per-model reasoning capability from models.dev (`reasoning: bool`).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_reasoning_support: BTreeMap<String, bool>,
     /// Per-model tool-calling mode override ("text" | "native" | "auto"),
     /// keyed by model id. Same per-model pattern as `model_vision_support`.
@@ -792,7 +1002,7 @@ pub struct DirectProviderCatalogEntry {
     pub model_tool_modes: BTreeMap<String, ToolMode>,
     /// Per-model native tool-calling capability from models.dev (`tool_call: bool`).
     /// Only consulted when the resolved mode is `ToolMode::Auto`.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub model_tool_call: BTreeMap<String, bool>,
     /// Per-model prices (dollars per million tokens) from models.dev's `cost`,
     /// and the place a hand-written providers.json pins its own. A model absent
@@ -802,7 +1012,11 @@ pub struct DirectProviderCatalogEntry {
     /// The `alias` accepts the snake_case spelling too, because these entries
     /// get written by hand and the rest of the cost fields are models.dev's
     /// snake_case names.
-    #[serde(default, alias = "model_costs")]
+    #[serde(
+        default,
+        alias = "model_costs",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
     pub model_costs: BTreeMap<String, crate::cost::ModelCost>,
     /// Ceiling for the image bytes one request may carry, before base64.
     /// Overrides [`crate::image_limits::DEFAULT_REQUEST_IMAGE_BYTES`]. Written
@@ -1173,6 +1387,8 @@ fn seed_direct_provider_catalog() -> Vec<DirectProviderCatalogEntry> {
             model_vision_support: BTreeMap::new(),
             input_modalities: None,
             model_input_modalities: BTreeMap::new(),
+            model_output_modalities: BTreeMap::new(),
+            model_overrides: BTreeMap::new(),
             model_reasoning_support: BTreeMap::new(),
             model_tool_modes: BTreeMap::new(),
             model_tool_call: BTreeMap::new(),
@@ -1180,6 +1396,90 @@ fn seed_direct_provider_catalog() -> Vec<DirectProviderCatalogEntry> {
             max_request_image_bytes: None,
         })
         .collect()
+}
+
+/// Fold the flat per-model maps written by older versions into
+/// `model_overrides`. Those maps mixed hand-written values with gap-filled
+/// catalogue data and had no way to tell them apart; from now on the file is
+/// the user's, so anything already there is read as manual. The maps are left
+/// in place for readers that still expect them, but `persist_provider_config`
+/// stops writing them.
+pub fn fold_legacy_model_maps(entry: &mut DirectProviderCatalogEntry) {
+    let mut models: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    models.extend(entry.model_context_sizes.keys().cloned());
+    models.extend(entry.model_output_tokens.keys().cloned());
+    models.extend(entry.model_vision_support.keys().cloned());
+    models.extend(entry.model_input_modalities.keys().cloned());
+    models.extend(entry.model_tool_call.keys().cloned());
+    models.extend(entry.model_reasoning_support.keys().cloned());
+    models.extend(entry.model_effort_values.keys().cloned());
+    models.extend(entry.model_costs.keys().cloned());
+
+    for model in models {
+        let mut over = entry.model_overrides.remove(&model).unwrap_or_default();
+        if over.context_size.is_none() {
+            over.context_size = entry.model_context_sizes.get(&model).copied();
+        }
+        if over.output_tokens.is_none() {
+            over.output_tokens = entry.model_output_tokens.get(&model).copied();
+        }
+        let mut inputs = over.inputs.take().unwrap_or_default();
+        if inputs.image.is_none() {
+            inputs.image = entry.model_vision_support.get(&model).copied();
+        }
+        if let Some(list) = entry.model_input_modalities.get(&model) {
+            if inputs.image.is_none() {
+                inputs.image = Some(list.iter().any(|m| m == "image"));
+            }
+            if inputs.audio.is_none() {
+                inputs.audio = Some(list.iter().any(|m| m == "audio"));
+            }
+            if inputs.video.is_none() {
+                inputs.video = Some(list.iter().any(|m| m == "video"));
+            }
+        }
+        if inputs != ModalityOverrides::default() {
+            over.inputs = Some(inputs);
+        }
+        if over.tool_call.is_none() {
+            over.tool_call = entry.model_tool_call.get(&model).copied();
+        }
+        if over.reasoning.is_none() {
+            over.reasoning = entry.model_reasoning_support.get(&model).copied();
+        }
+        if over.effort_values.is_none() {
+            over.effort_values = entry.model_effort_values.get(&model).cloned();
+        }
+        if let Some(cost) = entry.model_costs.get(&model) {
+            let mut override_cost = over.cost.take().unwrap_or_default();
+            override_cost.input.get_or_insert(cost.input);
+            override_cost.output.get_or_insert(cost.output);
+            if let Some(value) = cost.cache_read {
+                override_cost.cache_read.get_or_insert(value);
+            }
+            if let Some(value) = cost.cache_write {
+                override_cost.cache_write.get_or_insert(value);
+            }
+            over.cost = Some(override_cost);
+        }
+        if !over.is_empty() {
+            entry.model_overrides.insert(model, over);
+        }
+    }
+}
+
+/// Forget the flat per-model maps after folding them into `model_overrides`.
+/// Called on the write path so a file never goes back to carrying inherited
+/// data in the old shape.
+pub fn clear_legacy_model_maps(entry: &mut DirectProviderCatalogEntry) {
+    entry.model_context_sizes.clear();
+    entry.model_output_tokens.clear();
+    entry.model_vision_support.clear();
+    entry.model_input_modalities.clear();
+    entry.model_tool_call.clear();
+    entry.model_reasoning_support.clear();
+    entry.model_effort_values.clear();
+    entry.model_costs.clear();
 }
 
 fn normalize_direct_provider_entry(
@@ -1432,7 +1732,10 @@ fn build_direct_provider_catalog(anchor: Option<&Path>) -> Vec<DirectProviderCat
         if !path.is_file() {
             continue;
         }
-        for entry in parse_provider_catalog_file(&path) {
+        for mut entry in parse_provider_catalog_file(&path) {
+            // Providers files are the user's own; their flat per-model maps
+            // were written by older versions and are manual by definition.
+            fold_legacy_model_maps(&mut entry);
             merged.insert(entry.id.clone(), entry);
         }
     }

@@ -750,6 +750,30 @@ pub(crate) async fn set_model_output_tokens_handler(
     }
 }
 
+pub(crate) async fn set_model_metadata_handler(
+    State(state): State<Arc<AppState>>,
+    Json(request): Json<backend::SetModelMetadataRequest>,
+) -> impl IntoResponse {
+    match state.backend.set_model_metadata(request).await {
+        Ok(metadata) => axum::Json(serde_json::json!(metadata)),
+        Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
+pub(crate) async fn model_metadata_handler(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<backend::ModelMetadataQuery>,
+) -> impl IntoResponse {
+    match state
+        .backend
+        .model_metadata(&query.provider_id, &query.model)
+        .await
+    {
+        Ok(metadata) => axum::Json(serde_json::json!(metadata)),
+        Err(e) => axum::Json(serde_json::json!({ "error": e.to_string() })),
+    }
+}
+
 pub(crate) async fn set_model_reasoning_effort_handler(
     State(state): State<Arc<AppState>>,
     Json(req): Json<SetModelReasoningEffortRequest>,

@@ -181,6 +181,10 @@ fn wire_format_for_model_npm(npm: &str) -> Option<&'static str> {
 struct MdModalities {
     #[serde(default)]
     input: Vec<String>,
+    /// What the model produces. This is the only honest source for the model
+    /// type (image/video/speech): the served id is not evidence.
+    #[serde(default)]
+    output: Vec<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -229,6 +233,7 @@ pub fn map_models_dev(api_json: &str) -> Result<Vec<DirectProviderCatalogEntry>>
         let mut model_effort_values = BTreeMap::new();
         let mut model_vision_support = BTreeMap::new();
         let mut model_input_modalities = BTreeMap::new();
+        let mut model_output_modalities = BTreeMap::new();
         let mut model_reasoning_support = BTreeMap::new();
         let mut model_tool_call = BTreeMap::new();
         let mut model_names = BTreeMap::new();
@@ -253,6 +258,9 @@ pub fn map_models_dev(api_json: &str) -> Result<Vec<DirectProviderCatalogEntry>>
             model_vision_support.insert(mid.clone(), vision);
             if !m.modalities.input.is_empty() {
                 model_input_modalities.insert(mid.clone(), m.modalities.input.clone());
+            }
+            if !m.modalities.output.is_empty() {
+                model_output_modalities.insert(mid.clone(), m.modalities.output.clone());
             }
             model_reasoning_support.insert(mid.clone(), m.reasoning);
             model_tool_call.insert(mid.clone(), m.tool_call);
@@ -318,6 +326,8 @@ pub fn map_models_dev(api_json: &str) -> Result<Vec<DirectProviderCatalogEntry>>
             model_vision_support,
             input_modalities: None,
             model_input_modalities,
+            model_output_modalities,
+            model_overrides: BTreeMap::new(),
             model_reasoning_support,
             model_tool_modes: BTreeMap::new(),
             model_tool_call,
@@ -417,8 +427,9 @@ pub fn cache_schema_is_outdated(schema_version: u32) -> bool {
 /// `model_effort_values`, each time presenting as "the fix did not work" when
 /// the fix was fine and the cache was simply written by yesterday's parser.
 ///
-/// 1 = pre-versioning (absent field), 2 = per-model wire format + effort ladder.
-const CACHE_SCHEMA_VERSION: u32 = 2;
+/// 1 = pre-versioning (absent field), 2 = per-model wire format + effort ladder,
+/// 3 = per-model output modalities (model kind).
+const CACHE_SCHEMA_VERSION: u32 = 3;
 
 /// The refreshed cache contents (entries + the unix timestamp we wrote it).
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -765,10 +776,380 @@ pub struct OriginModelMetadata {
     pub context_size: Option<u32>,
     pub output_tokens: Option<u32>,
     pub input_modalities: Option<Vec<String>>,
+    pub output_modalities: Option<Vec<String>>,
     pub vision_support: Option<bool>,
     pub reasoning_support: Option<bool>,
     pub effort_values: Option<Vec<String>>,
     pub tool_call: Option<bool>,
+}
+
+/// models.dev's entry for a configured provider: exact id first, then matching
+/// endpoint (same criterion the server has always used for enrichment). Pure,
+/// so every surface resolves a provider the same way.
+pub fn catalog_entry_for_provider<'a>(
+    provider_id: &str,
+    base_url: &str,
+    candidates: &'a [DirectProviderCatalogEntry],
+) -> Option<&'a DirectProviderCatalogEntry> {
+    let normalize = |url: &str| url.trim_end_matches('/').to_ascii_lowercase();
+    let wanted_url = normalize(base_url);
+    candidates
+        .iter()
+        .find(|entry| entry.id == provider_id)
+        .or_else(|| {
+            candidates.iter().find(|entry| {
+                !entry.base_url.is_empty() && normalize(&entry.base_url) == wanted_url
+            })
+        })
+}
+
+/// Look a model up in a per-model map, exact first and then by the id's bare
+/// suffix (`provider/model` ~ `model`), mirroring `LlmConfig`'s lookup. Returns
+/// the stored key too, because an inherited value must name the key the
+/// catalogue actually used.
+fn model_entry<'a, T>(
+    map: &'a BTreeMap<String, T>,
+    model: &str,
+) -> Option<(&'a String, &'a T)> {
+    if let Some((key, value)) = map.get_key_value(model) {
+        return Some((key, value));
+    }
+    map.iter().find(|(known, _)| {
+        known
+            .rsplit_once('/')
+            .map(|(_, suffix)| suffix == model)
+            .or_else(|| {
+                model
+                    .rsplit_once('/')
+                    .map(|(_, suffix)| suffix == known.as_str())
+            })
+            .unwrap_or(false)
+    })
+}
+
+/// The model type implied by models.dev's `modalities.output`, or `None` when
+/// the catalogue says nothing. Never derives from the id.
+fn kind_from_outputs(outputs: &[String]) -> Option<crate::llm::ModelKind> {
+    use crate::llm::ModelKind;
+    if outputs.iter().any(|m| m == "image") {
+        Some(ModelKind::Image)
+    } else if outputs.iter().any(|m| m == "video") {
+        Some(ModelKind::Video)
+    } else if outputs.iter().any(|m| m == "audio") {
+        Some(ModelKind::Speech)
+    } else {
+        None
+    }
+}
+
+fn source_label(entry: &DirectProviderCatalogEntry, key: &str) -> String {
+    format!("models.dev:{}/{}", entry.id, key)
+}
+
+/// Kind-only resolution, for the model picker, which asks about every model of
+/// every provider on each snapshot. Unlike [`resolve_model_metadata`] it does
+/// not walk the whole catalogue looking for an origin when the provider's own
+/// entry already lists the model: that entry is the model's own listing and
+/// another lab cannot know it better. This keeps a snapshot from doing an
+/// O(models²) scan just to know which ids are chat.
+pub fn resolve_model_kind(
+    provider_id: &str,
+    base_url: &str,
+    model: &str,
+    overrides: &BTreeMap<String, crate::llm::ModelOverride>,
+    catalog: &[DirectProviderCatalogEntry],
+) -> crate::llm::MetadataValue<crate::llm::ModelKind> {
+    use crate::llm::{MetadataValue, ModelKind};
+
+    if let Some(kind) = model_entry(overrides, model).and_then(|(_, over)| over.kind) {
+        return MetadataValue::manual(kind);
+    }
+    let own = catalog_entry_for_provider(provider_id, base_url, catalog);
+    if let Some(entry) = own {
+        if let Some((key, outputs)) = model_entry(&entry.model_output_modalities, model) {
+            if let Some(kind) = kind_from_outputs(outputs) {
+                return MetadataValue::inherited(kind, source_label(entry, key));
+            }
+        }
+        // The provider is in models.dev: if it lists this model, its own entry
+        // is the authority even when it published no `modalities.output`.
+        if entry.models.iter().any(|listed| listed == model)
+            || entry.model_context_sizes.contains_key(model)
+            || entry.model_input_modalities.contains_key(model)
+        {
+            return MetadataValue::default_with(ModelKind::Chat);
+        }
+    }
+    let origin = origin_model_metadata(model, catalog);
+    if let Some(kind) = origin
+        .as_ref()
+        .and_then(|meta| meta.output_modalities.as_deref())
+        .and_then(kind_from_outputs)
+    {
+        return MetadataValue::inherited(
+            kind,
+            format!(
+                "models.dev:{}",
+                origin.as_ref().unwrap().origin.source_label()
+            ),
+        );
+    }
+    MetadataValue::default_with(ModelKind::Chat)
+}
+
+/// Resolve every fact about one model, field by field: hand-written override >
+/// catalogue (the provider's own entry, then the model's origin elsewhere) >
+/// built-in default. The one place the precedence lives, shared by the server
+/// route and by runtime enrichment.
+pub fn resolve_model_metadata(
+    provider_id: &str,
+    base_url: &str,
+    model: &str,
+    overrides: &BTreeMap<String, crate::llm::ModelOverride>,
+    catalog: &[DirectProviderCatalogEntry],
+) -> crate::llm::ResolvedModelMetadata {
+    use crate::llm::{
+        CostMetadata, MetadataValue, ModalityMetadata, ModelKind, ResolvedModelMetadata,
+    };
+
+    let own = catalog_entry_for_provider(provider_id, base_url, catalog);
+    let override_ = model_entry(overrides, model).map(|(_, value)| value);
+    let origin_meta = origin_model_metadata(model, catalog);
+
+    let context_size = match override_.and_then(|o| o.context_size) {
+        Some(value) => MetadataValue::manual(value),
+        None => match own.and_then(|entry| {
+            model_entry(&entry.model_context_sizes, model)
+                .map(|(key, value)| (*value, source_label(entry, key)))
+        }) {
+            Some((value, from)) => MetadataValue::inherited(value, from),
+            None => match origin_meta.as_ref().and_then(|meta| meta.context_size) {
+                Some(value) => MetadataValue::inherited(
+                    value,
+                    format!("models.dev:{}", origin_meta.as_ref().unwrap().origin.source_label()),
+                ),
+                None => MetadataValue::default(),
+            },
+        },
+    };
+
+    let output_tokens = match override_.and_then(|o| o.output_tokens) {
+        Some(value) => MetadataValue::manual(value),
+        None => match own.and_then(|entry| {
+            model_entry(&entry.model_output_tokens, model)
+                .map(|(key, value)| (*value, source_label(entry, key)))
+        }) {
+            Some((value, from)) => MetadataValue::inherited(value, from),
+            None => match origin_meta.as_ref().and_then(|meta| meta.output_tokens) {
+                Some(value) => MetadataValue::inherited(
+                    value,
+                    format!("models.dev:{}", origin_meta.as_ref().unwrap().origin.source_label()),
+                ),
+                None => MetadataValue::default(),
+            },
+        },
+    };
+
+    let own_inputs = own.and_then(|entry| {
+        model_entry(&entry.model_input_modalities, model)
+            .map(|(key, values)| (entry, key.as_str(), values.as_slice()))
+    });
+    let origin_inputs = origin_meta
+        .as_ref()
+        .and_then(|meta| meta.input_modalities.as_deref());
+    let modality = |name: &str,
+                    selected: Option<bool>,
+                    origin_values: Option<&[String]>,
+                    own_values: Option<(&DirectProviderCatalogEntry, &str, &[String])>,
+                    own_vision: Option<(bool, String)>|
+     -> MetadataValue<bool> {
+        if let Some(value) = selected {
+            return MetadataValue::manual(value);
+        }
+        if let Some((entry, key, values)) = own_values {
+            return MetadataValue::inherited(
+                values.iter().any(|m| m == name),
+                source_label(entry, key),
+            );
+        }
+        if name == "image" {
+            if let Some((value, from)) = own_vision {
+                return MetadataValue::inherited(value, from);
+            }
+        }
+        if let Some(values) = origin_values {
+            return MetadataValue::inherited(
+                values.iter().any(|m| m == name),
+                format!("models.dev:{}", origin_meta.as_ref().unwrap().origin.source_label()),
+            );
+        }
+        if name == "image" {
+            if let Some(value) = origin_meta.as_ref().and_then(|meta| meta.vision_support) {
+                return MetadataValue::inherited(
+                    value,
+                    format!("models.dev:{}", origin_meta.as_ref().unwrap().origin.source_label()),
+                );
+            }
+        }
+        MetadataValue::default()
+    };
+    let own_vision = own.and_then(|entry| {
+        model_entry(&entry.model_vision_support, model)
+            .map(|(key, value)| (*value, source_label(entry, key)))
+    });
+    let inputs = ModalityMetadata {
+        image: modality(
+            "image",
+            override_.and_then(|o| o.inputs.as_ref()).and_then(|i| i.image),
+            origin_inputs,
+            own_inputs,
+            own_vision,
+        ),
+        audio: modality(
+            "audio",
+            override_.and_then(|o| o.inputs.as_ref()).and_then(|i| i.audio),
+            origin_inputs,
+            own_inputs,
+            None,
+        ),
+        video: modality(
+            "video",
+            override_.and_then(|o| o.inputs.as_ref()).and_then(|i| i.video),
+            origin_inputs,
+            own_inputs,
+            None,
+        ),
+    };
+
+    let tool_call = match override_.and_then(|o| o.tool_call) {
+        Some(value) => MetadataValue::manual(value),
+        None => match own.and_then(|entry| {
+            model_entry(&entry.model_tool_call, model)
+                .map(|(key, value)| (*value, source_label(entry, key)))
+        }) {
+            Some((value, from)) => MetadataValue::inherited(value, from),
+            None => match origin_meta.as_ref().and_then(|meta| meta.tool_call) {
+                Some(value) => MetadataValue::inherited(
+                    value,
+                    format!("models.dev:{}", origin_meta.as_ref().unwrap().origin.source_label()),
+                ),
+                None => MetadataValue::default_with(false),
+            },
+        },
+    };
+
+    let reasoning = match override_.and_then(|o| o.reasoning) {
+        Some(value) => MetadataValue::manual(value),
+        None => match own.and_then(|entry| {
+            model_entry(&entry.model_reasoning_support, model)
+                .map(|(key, value)| (*value, source_label(entry, key)))
+        }) {
+            Some((value, from)) => MetadataValue::inherited(value, from),
+            None => match origin_meta.as_ref().and_then(|meta| meta.reasoning_support) {
+                Some(value) => MetadataValue::inherited(
+                    value,
+                    format!("models.dev:{}", origin_meta.as_ref().unwrap().origin.source_label()),
+                ),
+                None => MetadataValue::default_with(false),
+            },
+        },
+    };
+
+    let effort_values = match override_.and_then(|o| o.effort_values.clone()) {
+        Some(value) => MetadataValue::manual(value),
+        None => match own.and_then(|entry| {
+            model_entry(&entry.model_effort_values, model)
+                .map(|(key, value)| (value.clone(), source_label(entry, key)))
+        }) {
+            Some((value, from)) => MetadataValue::inherited(value, from),
+            None => match origin_meta.as_ref().and_then(|meta| meta.effort_values.clone()) {
+                Some(value) => MetadataValue::inherited(
+                    value,
+                    format!("models.dev:{}", origin_meta.as_ref().unwrap().origin.source_label()),
+                ),
+                None => MetadataValue::default(),
+            },
+        },
+    };
+
+    let kind = match override_.and_then(|o| o.kind) {
+        Some(value) => MetadataValue::manual(value),
+        None => match own.and_then(|entry| {
+            model_entry(&entry.model_output_modalities, model)
+                .and_then(|(key, outputs)| {
+                    kind_from_outputs(outputs).map(|kind| (kind, source_label(entry, key)))
+                })
+        }) {
+            Some((value, from)) => MetadataValue::inherited(value, from),
+            None => match origin_meta.as_ref().and_then(|meta| {
+                meta.output_modalities
+                    .as_deref()
+                    .and_then(kind_from_outputs)
+            }) {
+                Some(value) => MetadataValue::inherited(
+                    value,
+                    format!("models.dev:{}", origin_meta.as_ref().unwrap().origin.source_label()),
+                ),
+                None => MetadataValue::default_with(ModelKind::Chat),
+            },
+        },
+    };
+
+    let own_cost = own.and_then(|entry| {
+        model_entry(&entry.model_costs, model).map(|(key, cost)| (*cost, source_label(entry, key)))
+    });
+    let cost_override = override_.and_then(|o| o.cost.as_ref());
+    let cost_field = |manual: Option<f64>,
+                      inherited: Option<f64>,
+                      own_cost: &Option<(crate::cost::ModelCost, String)>|
+     -> MetadataValue<f64> {
+        if let Some(value) = manual {
+            return MetadataValue::manual(value);
+        }
+        if let Some(value) = inherited {
+            if let Some((_, from)) = own_cost.as_ref() {
+                return MetadataValue::inherited(value, from.clone());
+            }
+        }
+        MetadataValue::default()
+    };
+    let cost = CostMetadata {
+        plan: match override_.and_then(|o| o.plan) {
+            Some(value) => MetadataValue::manual(value),
+            None => MetadataValue::default_with(false),
+        },
+        input: cost_field(
+            cost_override.and_then(|c| c.input),
+            own_cost.as_ref().map(|(cost, _)| cost.input),
+            &own_cost,
+        ),
+        output: cost_field(
+            cost_override.and_then(|c| c.output),
+            own_cost.as_ref().map(|(cost, _)| cost.output),
+            &own_cost,
+        ),
+        cache_read: cost_field(
+            cost_override.and_then(|c| c.cache_read),
+            own_cost.as_ref().and_then(|(cost, _)| cost.cache_read),
+            &own_cost,
+        ),
+        cache_write: cost_field(
+            cost_override.and_then(|c| c.cache_write),
+            own_cost.as_ref().and_then(|(cost, _)| cost.cache_write),
+            &own_cost,
+        ),
+    };
+
+    ResolvedModelMetadata {
+        kind,
+        context_size,
+        output_tokens,
+        inputs,
+        tool_call,
+        reasoning,
+        effort_values,
+        cost,
+    }
 }
 
 /// `find_model_origin` plus the actual per-model values at that origin.
@@ -783,6 +1164,7 @@ pub fn origin_model_metadata(
         context_size: entry.model_context_sizes.get(key).copied(),
         output_tokens: entry.model_output_tokens.get(key).copied(),
         input_modalities: entry.model_input_modalities.get(key).cloned(),
+        output_modalities: entry.model_output_modalities.get(key).cloned(),
         vision_support: entry.model_vision_support.get(key).copied(),
         reasoning_support: entry.model_reasoning_support.get(key).copied(),
         effort_values: entry.model_effort_values.get(key).cloned(),
@@ -909,6 +1291,179 @@ mod tests {
                 .model_input_modalities
                 .get("text-only")
                 .map(Vec::as_slice),
+            Some(["text".to_string()].as_slice())
+        );
+    }
+
+    // The read route has to name where every value came from: what the user
+    // typed here, what models.dev says (own entry or another lab's), or
+    // nothing at all.
+    #[test]
+    fn model_metadata_resolution_reports_manual_inherited_and_default_sources() {
+        use crate::llm::{ModelKind, ModelMetadataSourceKind, ModelOverride};
+
+        let catalog = vec![DirectProviderCatalogEntry {
+            id: "acme".into(),
+            base_url: "https://api.acme.test/v1/".into(),
+            models: vec!["chat-model".into()],
+            model_context_sizes: [("chat-model".to_string(), 1_000u32)].into(),
+            model_input_modalities: [(
+                "chat-model".to_string(),
+                vec!["text".to_string(), "image".to_string()],
+            )]
+            .into(),
+            ..Default::default()
+        }];
+        let mut overrides = BTreeMap::new();
+        overrides.insert(
+            "chat-model".to_string(),
+            ModelOverride {
+                context_size: Some(2_000),
+                ..Default::default()
+            },
+        );
+
+        let resolved = resolve_model_metadata(
+            "acme",
+            "https://api.acme.test/v1",
+            "chat-model",
+            &overrides,
+            &catalog,
+        );
+        assert_eq!(resolved.context_size.value, Some(2_000));
+        assert_eq!(
+            resolved.context_size.source.kind,
+            ModelMetadataSourceKind::Manual
+        );
+        assert_eq!(resolved.output_tokens.value, None);
+        assert_eq!(
+            resolved.output_tokens.source.kind,
+            ModelMetadataSourceKind::Default
+        );
+        assert_eq!(resolved.inputs.image.value, Some(true));
+        assert_eq!(
+            resolved.inputs.image.source.kind,
+            ModelMetadataSourceKind::Inherited
+        );
+        assert_eq!(
+            resolved.inputs.image.source.from.as_deref(),
+            Some("models.dev:acme/chat-model")
+        );
+        assert_eq!(resolved.kind.value, Some(ModelKind::Chat));
+
+        // Wire shape the web consumes: camelCase fields, lowercase source
+        // kind, `from` only on inherited values, null when there is no data.
+        let json = serde_json::to_value(&resolved).unwrap();
+        assert_eq!(json["contextSize"]["value"], 2_000);
+        assert_eq!(json["contextSize"]["source"]["kind"], "manual");
+        assert!(json["contextSize"]["source"].get("from").is_none());
+        assert_eq!(json["outputTokens"]["value"], serde_json::Value::Null);
+        assert_eq!(json["outputTokens"]["source"]["kind"], "default");
+        assert_eq!(json["inputs"]["image"]["source"]["kind"], "inherited");
+        assert_eq!(
+            json["inputs"]["image"]["source"]["from"],
+            "models.dev:acme/chat-model"
+        );
+        assert_eq!(json["inputs"]["video"]["value"], false);
+        assert_eq!(json["inputs"]["video"]["source"]["kind"], "inherited");
+        assert_eq!(json["kind"]["value"], "chat");
+    }
+
+    #[test]
+    fn model_metadata_resolution_falls_back_to_the_models_origin() {
+        use crate::llm::ModelMetadataSourceKind;
+
+        let catalog = vec![DirectProviderCatalogEntry {
+            id: "xiaomi".into(),
+            base_url: "https://api.xiaomimimo.com/v1".into(),
+            models: vec!["mimo-v2.6-pro".into()],
+            model_context_sizes: [("mimo-v2.6-pro".to_string(), 1_048_576u32)].into(),
+            model_input_modalities: [(
+                "mimo-v2.6-pro".to_string(),
+                vec!["text".to_string(), "image".to_string()],
+            )]
+            .into(),
+            ..Default::default()
+        }];
+
+        let resolved = resolve_model_metadata(
+            "reseller",
+            "https://reseller.test/v1",
+            "mimo-v2.6-pro",
+            &BTreeMap::new(),
+            &catalog,
+        );
+        assert_eq!(resolved.context_size.value, Some(1_048_576));
+        assert_eq!(
+            resolved.context_size.source.kind,
+            ModelMetadataSourceKind::Inherited
+        );
+        assert_eq!(
+            resolved.context_size.source.from.as_deref(),
+            Some("models.dev:xiaomi/mimo-v2.6-pro")
+        );
+    }
+
+    // The type is read from `modalities.output`, never guessed from the name.
+    #[test]
+    fn model_kind_comes_from_the_catalogs_output_modalities() {
+        use crate::llm::ModelKind;
+
+        let catalog = vec![DirectProviderCatalogEntry {
+            id: "acme".into(),
+            base_url: "https://api.acme.test/v1".into(),
+            models: vec!["picture-maker".into(), "movie-maker".into()],
+            model_output_modalities: [
+                ("picture-maker".to_string(), vec!["image".to_string()]),
+                ("movie-maker".to_string(), vec!["video".to_string()]),
+            ]
+            .into(),
+            ..Default::default()
+        }];
+
+        let picture = resolve_model_metadata(
+            "acme",
+            "https://api.acme.test/v1",
+            "picture-maker",
+            &BTreeMap::new(),
+            &catalog,
+        );
+        assert_eq!(picture.kind.value, Some(ModelKind::Image));
+        let movie = resolve_model_metadata(
+            "acme",
+            "https://api.acme.test/v1",
+            "movie-maker",
+            &BTreeMap::new(),
+            &catalog,
+        );
+        assert_eq!(movie.kind.value, Some(ModelKind::Video));
+    }
+
+    // `modalities.output` is the only honest source for a model's type. The
+    // parser used to read only `input`, so an image/video model looked like a
+    // chat one.
+    #[test]
+    fn keeps_output_modalities_per_model() {
+        let json = r#"{"acme": {"id": "acme", "api": "https://api.acme.test/v1",
+            "models": {
+              "painter": {"modalities": {"input": ["text"], "output": ["image"]}},
+              "filmmaker": {"modalities": {"input": ["text"], "output": ["text", "video"]}},
+              "talker": {"modalities": {"input": ["text"], "output": ["text"]}}
+            }}}"#;
+        let entries = map_models_dev(json).expect("parse");
+        let acme = entries.iter().find(|e| e.id == "acme").expect("acme");
+        assert_eq!(
+            acme.model_output_modalities.get("painter").map(Vec::as_slice),
+            Some(["image".to_string()].as_slice())
+        );
+        assert_eq!(
+            acme.model_output_modalities
+                .get("filmmaker")
+                .map(Vec::as_slice),
+            Some(["text".to_string(), "video".to_string()].as_slice())
+        );
+        assert_eq!(
+            acme.model_output_modalities.get("talker").map(Vec::as_slice),
             Some(["text".to_string()].as_slice())
         );
     }

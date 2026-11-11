@@ -90,6 +90,55 @@ fn fill_metadata_gaps(
     let entry = select_catalog_enrichment(provider_id, &config.base_url, candidates).cloned();
     enrich_provider_metadata(config, entry);
     enrich_provider_metadata_from_origins(config, candidates);
+    apply_model_overrides(config);
+}
+
+/// Put the user's hand-written values on top of whatever the catalogue filled.
+/// Runs after both gap-fill passes, so a manual value always wins; a field the
+/// override leaves unset keeps the catalogue's value.
+fn apply_model_overrides(config: &mut LlmConfig) {
+    for (model, over) in &config.model_overrides {
+        if let Some(value) = over.context_size {
+            config.model_context_sizes.insert(model.clone(), value);
+        }
+        if let Some(value) = over.output_tokens {
+            config.model_output_tokens.insert(model.clone(), value);
+        }
+        if let Some(inputs) = &over.inputs {
+            let mut list = config
+                .model_input_modalities
+                .get(model)
+                .cloned()
+                .unwrap_or_default();
+            for (name, selected) in [
+                ("image", inputs.image),
+                ("audio", inputs.audio),
+                ("video", inputs.video),
+            ] {
+                if let Some(value) = selected {
+                    if value {
+                        if !list.iter().any(|m| m == name) {
+                            list.push(name.to_string());
+                        }
+                    } else {
+                        list.retain(|m| m != name);
+                    }
+                }
+            }
+            config.model_input_modalities.insert(model.clone(), list);
+            if let Some(image) = inputs.image {
+                config
+                    .model_vision_support
+                    .insert(model.clone(), image);
+            }
+        }
+        if let Some(value) = over.tool_call {
+            config.model_tool_call.insert(model.clone(), value);
+        }
+        if let Some(value) = over.reasoning {
+            config.model_reasoning_support.insert(model.clone(), value);
+        }
+    }
 }
 
 /// models.dev as gap-fill candidates: fresh cache first, then the baked
@@ -212,26 +261,50 @@ fn apply_published_metadata(
             continue;
         };
         let automatic = config.model_metadata_source.contains_key(&model);
+        let manual = config.model_overrides.get(&model);
         let mut touched = false;
         let mut set_all = 0;
         macro_rules! put {
-            ($map:ident, $value:expr) => {
+            ($map:ident, $value:expr, $manual:expr) => {
                 if let Some(v) = $value {
                     set_all += 1;
-                    if automatic || !config.$map.contains_key(&model) {
+                    if $manual.is_none() && (automatic || !config.$map.contains_key(&model)) {
                         config.$map.insert(model.clone(), v);
                         touched = true;
                     }
                 }
             };
         }
-        put!(model_context_sizes, info.context_size);
-        put!(model_output_tokens, info.output_tokens);
-        put!(model_vision_support, info.vision);
-        put!(model_tool_call, info.tool_call);
-        put!(model_reasoning_support, info.reasoning);
+        put!(
+            model_context_sizes,
+            info.context_size,
+            manual.and_then(|o| o.context_size)
+        );
+        put!(
+            model_output_tokens,
+            info.output_tokens,
+            manual.and_then(|o| o.output_tokens)
+        );
+        put!(
+            model_vision_support,
+            info.vision,
+            manual.and_then(|o| o.inputs.as_ref()).and_then(|i| i.image)
+        );
+        put!(
+            model_tool_call,
+            info.tool_call,
+            manual.and_then(|o| o.tool_call)
+        );
+        put!(
+            model_reasoning_support,
+            info.reasoning,
+            manual.and_then(|o| o.reasoning)
+        );
         // Hearing is the one modality the flags name that the list may lack.
-        if let (Some(hears), true) = (info.audio_input, automatic) {
+        let manual_audio = manual
+            .and_then(|o| o.inputs.as_ref())
+            .and_then(|i| i.audio);
+        if let (Some(hears), true) = (info.audio_input, manual_audio.is_none() && automatic) {
             if let Some(list) = config.model_input_modalities.get_mut(&model) {
                 let has = list.iter().any(|m| m == "audio");
                 if hears && !has {
@@ -353,6 +426,15 @@ pub struct BackendProviderView {
     pub base_url: String,
     pub active_model: Option<String>,
     pub models: Vec<String>,
+    /// The subset of `models` that may be chosen as the chat model. `models`
+    /// keeps every id (vision/embeddings routes need them); chat pickers read
+    /// this one so an image/video/speech model never appears there.
+    #[serde(default)]
+    pub chat_models: Vec<String>,
+    /// Effective type of every advertised model, for surfaces that want to
+    /// group or badge them.
+    #[serde(default)]
+    pub model_types: BTreeMap<String, blazer_common::llm::ModelKind>,
     pub context_size: u32,
     pub model_context_sizes: BTreeMap<String, u32>,
     /// Per-model max output tokens (user overrides + gap-filled models.dev
@@ -486,6 +568,33 @@ pub struct SelectBackendRequest {
 #[serde(rename_all = "camelCase")]
 pub struct RefreshModelsRequest {
     pub provider_id: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelMetadataQuery {
+    pub provider_id: String,
+    pub model: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SetModelMetadataRequest {
+    pub provider_id: String,
+    pub model: String,
+    /// The complete override for this model. `{}` removes it; a field left
+    /// out goes back to the catalogue/default value.
+    #[serde(default)]
+    pub r#override: blazer_common::llm::ModelOverride,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelMetadataResponse {
+    pub provider_id: String,
+    pub model: String,
+    #[serde(flatten)]
+    pub metadata: blazer_common::llm::ResolvedModelMetadata,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -1177,6 +1286,8 @@ impl BackendManager {
                 base_url: runtime.config.base_url.clone(),
                 active_model: runtime.config.model_name.clone(),
                 models: runtime.config.advertised_models(),
+                chat_models: runtime.config.chat_models(id),
+                model_types: runtime.config.model_types(id),
                 context_size: runtime.config.context_size_for_active_model(),
                 model_context_sizes: runtime.config.model_context_sizes.clone(),
                 model_output_tokens: runtime.config.model_output_tokens.clone(),
@@ -1308,6 +1419,14 @@ impl BackendManager {
                 .map(|value| value.trim().to_string())
                 .filter(|value| !value.is_empty())
             {
+                let kind = runtime.config.model_kind(&provider_id, &model_name);
+                if kind != blazer_common::llm::ModelKind::Chat {
+                    return Err(anyhow!(
+                        "model '{}' is a {} model; only chat models can be selected",
+                        model_name,
+                        kind.as_str()
+                    ));
+                }
                 runtime.config.model_name = Some(model_name.clone());
                 let mut models = runtime.config.models.clone();
                 if !models.iter().any(|value| value == &model_name) {
@@ -1930,6 +2049,7 @@ impl BackendManager {
                 model_tool_modes: BTreeMap::new(),
                 model_tool_call: BTreeMap::new(),
                 model_metadata_source: BTreeMap::new(),
+                model_overrides: BTreeMap::new(),
                 preserve_reasoning: None,
                 provider_options: BTreeMap::new(),
                 request_options: BTreeMap::new(),
@@ -1981,6 +2101,7 @@ impl BackendManager {
                 model_tool_modes: BTreeMap::new(),
                 model_tool_call: BTreeMap::new(),
                 model_metadata_source: BTreeMap::new(),
+                model_overrides: BTreeMap::new(),
                 preserve_reasoning: None,
                 provider_options: BTreeMap::new(),
                 request_options: BTreeMap::new(),
@@ -2117,18 +2238,31 @@ impl BackendManager {
                 .ok_or_else(|| anyhow!("provider '{}' not found", provider_id))?
         };
 
-        // Update the per-model context map.
+        // Update the hand-written override and the effective map the runtime
+        // uses. The override is the only thing persisted.
         match context_tokens {
             Some(v) => {
+                config
+                    .model_overrides
+                    .entry(model.to_string())
+                    .or_default()
+                    .context_size = Some(v);
                 config.model_context_sizes.insert(model.to_string(), v);
             }
             None => {
+                if let Some(over) = config.model_overrides.get_mut(model) {
+                    over.context_size = None;
+                    if over.is_empty() {
+                        config.model_overrides.remove(model);
+                    }
+                }
                 config.model_context_sizes.remove(model);
             }
         }
 
         // Persist + rebuild runtime.
         persist_provider_config(provider_id, &config)?;
+        blazer_common::ledger::forget_prices();
         let runtime = Self::build_runtime_provider(provider_id, config, &self.auth_namespaces)?;
         {
             let mut providers = self.providers.write().await;
@@ -2217,18 +2351,31 @@ impl BackendManager {
                 .ok_or_else(|| anyhow!("provider '{}' not found", provider_id))?
         };
 
-        // Update the per-model output-tokens map.
+        // Update the hand-written override and the effective map. The
+        // override is the only thing persisted.
         match output_tokens {
             Some(v) => {
+                config
+                    .model_overrides
+                    .entry(model.to_string())
+                    .or_default()
+                    .output_tokens = Some(v);
                 config.model_output_tokens.insert(model.to_string(), v);
             }
             None => {
+                if let Some(over) = config.model_overrides.get_mut(model) {
+                    over.output_tokens = None;
+                    if over.is_empty() {
+                        config.model_overrides.remove(model);
+                    }
+                }
                 config.model_output_tokens.remove(model);
             }
         }
 
         // Persist + rebuild runtime.
         persist_provider_config(provider_id, &config)?;
+        blazer_common::ledger::forget_prices();
         let runtime = Self::build_runtime_provider(provider_id, config, &self.auth_namespaces)?;
         {
             let mut providers = self.providers.write().await;
@@ -2236,6 +2383,82 @@ impl BackendManager {
         }
 
         self.snapshot().await
+    }
+
+    /// One model's facts with the origin of each value. Read-only; the
+    /// provider must exist, the model may be any id it serves (including one
+    /// typed by hand that is not in `models` yet).
+    pub async fn model_metadata(
+        &self,
+        provider_id: &str,
+        model: &str,
+    ) -> Result<ModelMetadataResponse> {
+        let provider_id = provider_id.trim();
+        let model = model.trim();
+        if provider_id.is_empty() || model.is_empty() {
+            return Err(anyhow!("providerId and model are required"));
+        }
+        let providers = self.providers.read().await;
+        let runtime = providers
+            .get(provider_id)
+            .ok_or_else(|| anyhow!("provider '{}' is not found", provider_id))?;
+        Ok(ModelMetadataResponse {
+            provider_id: provider_id.to_string(),
+            model: model.to_string(),
+            metadata: runtime.config.resolved_model_metadata(provider_id, model),
+        })
+    }
+
+    /// Replace the whole hand-written override for one model (a missing field
+    /// means "not set"; `{}` removes the override). The effective metadata is
+    /// rebuilt from scratch, so removing a field gives the catalogue value
+    /// back instead of leaving a stale one behind.
+    pub async fn set_model_metadata(
+        &self,
+        request: SetModelMetadataRequest,
+    ) -> Result<ModelMetadataResponse> {
+        let provider_id = request.provider_id.trim().to_string();
+        let model = request.model.trim().to_string();
+        if provider_id.is_empty() || model.is_empty() {
+            return Err(anyhow!("providerId and model are required"));
+        }
+
+        let mut config = {
+            let providers = self.providers.read().await;
+            providers
+                .get(&provider_id)
+                .map(|runtime| runtime.config.clone())
+                .ok_or_else(|| anyhow!("provider '{}' is not found", provider_id))?
+        };
+
+        // Delete everything this model inherited from an earlier resolution so
+        // `build_runtime_provider` fills it again from the catalogue, then
+        // re-apply the new override on top.
+        config.model_context_sizes.remove(&model);
+        config.model_output_tokens.remove(&model);
+        config.model_vision_support.remove(&model);
+        config.model_input_modalities.remove(&model);
+        config.model_tool_call.remove(&model);
+        config.model_reasoning_support.remove(&model);
+        config.model_metadata_source.remove(&model);
+
+        if request.r#override.is_empty() {
+            config.model_overrides.remove(&model);
+        } else {
+            config
+                .model_overrides
+                .insert(model.clone(), request.r#override);
+        }
+
+        persist_provider_config(&provider_id, &config)?;
+        blazer_common::ledger::forget_prices();
+        let runtime = Self::build_runtime_provider(&provider_id, config, &self.auth_namespaces)?;
+        {
+            let mut providers = self.providers.write().await;
+            providers.insert(provider_id.clone(), runtime);
+        }
+
+        self.model_metadata(&provider_id, &model).await
     }
 }
 
@@ -2262,11 +2485,12 @@ fn persist_provider_config(id: &str, config: &LlmConfig) -> Result<()> {
         first_byte_timeout_secs: config.first_byte_timeout_secs,
         silence_timeout_secs: config.silence_timeout_secs,
         context_size: Some(config.context_size_for_active_model()),
-        model_context_sizes: config.model_context_sizes.clone(),
-        model_output_tokens: config.model_output_tokens.clone(),
-        model_vision_support: config.model_vision_support.clone(),
+        // Per-model facts are written in ONE place from now on: the override
+        // map. The flat maps above used to mix inherited catalogue values with
+        // the user's, and persisting them made a later catalogue refresh
+        // indistinguishable from a manual edit.
+        model_overrides: config.model_overrides.clone(),
         input_modalities: config.input_modalities.clone(),
-        model_input_modalities: config.model_input_modalities.clone(),
         model_reasoning_efforts: config.model_reasoning_efforts.clone(),
         vision_supported: Some(config.vision_supported),
         temperature: config.temperature,
@@ -2280,6 +2504,18 @@ fn persist_provider_config(id: &str, config: &LlmConfig) -> Result<()> {
         model_temperatures: config.model_temperatures.clone(),
         model_top_p: config.model_top_p.clone(),
         model_stop_sequences: config.model_stop_sequences.clone(),
+        model_tool_modes: config
+            .model_tool_modes
+            .iter()
+            .map(|(model, mode)| {
+                let mode = match mode.trim().to_ascii_lowercase().as_str() {
+                    "native" => blazer_common::llm::ToolMode::Native,
+                    "auto" => blazer_common::llm::ToolMode::Auto,
+                    _ => blazer_common::llm::ToolMode::Text,
+                };
+                (model.clone(), mode)
+            })
+            .collect(),
         ..Default::default()
     };
     blazer_common::providers_store::upsert_at(&path, entry)?;
@@ -3159,9 +3395,15 @@ pub(crate) mod tests {
         let persisted = blazer_common::providers_store::load_at(&providers_path);
         let entry = persisted.iter().find(|e| e.id == "local").unwrap();
         assert_eq!(
-            entry.model_context_sizes.get("ornith-1.0-35b"),
-            Some(&262_144)
+            entry
+                .model_overrides
+                .get("ornith-1.0-35b")
+                .and_then(|over| over.context_size),
+            Some(262_144)
         );
+        // New writes never put inherited/manual per-model data back into the
+        // flat map that used to mix both.
+        assert!(entry.model_context_sizes.is_empty());
         assert_eq!(entry.temperature, Some(0.6));
         assert_eq!(entry.max_tokens, Some(32_768));
         assert_eq!(entry.top_p, Some(0.95));
@@ -3226,9 +3468,13 @@ pub(crate) mod tests {
         let persisted = blazer_common::providers_store::load_at(&providers_path);
         let entry = persisted.iter().find(|e| e.id == "local").unwrap();
         assert_eq!(
-            entry.model_output_tokens.get("ornith-1.0-35b"),
-            Some(&8_192)
+            entry
+                .model_overrides
+                .get("ornith-1.0-35b")
+                .and_then(|over| over.output_tokens),
+            Some(8_192)
         );
+        assert!(entry.model_output_tokens.is_empty());
         // Sibling fields preserved (the regression the context test locks).
         assert_eq!(entry.temperature, Some(0.6));
         assert_eq!(entry.max_tokens, Some(32_768));
@@ -3262,6 +3508,360 @@ pub(crate) mod tests {
             handle.config.max_output_tokens_for_active_model(),
             Some(32_768)
         );
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    #[test]
+    fn manual_metadata_wins_over_the_catalog_and_survives_refresh_enrichment() {
+        use blazer_common::llm::{ModelOverride, ModalityOverrides};
+
+        let catalog = vec![blazer_common::llm::DirectProviderCatalogEntry {
+            id: "acme".into(),
+            base_url: "https://api.acme.test/v1".into(),
+            models: vec!["m".into()],
+            model_context_sizes: [("m".to_string(), 1_000u32)].into(),
+            model_output_tokens: [("m".to_string(), 100u32)].into(),
+            model_tool_call: [("m".to_string(), true)].into(),
+            model_input_modalities: [(
+                "m".to_string(),
+                vec!["text".to_string(), "image".to_string()],
+            )]
+            .into(),
+            ..Default::default()
+        }];
+        let mut config = LlmConfig {
+            base_url: "https://api.acme.test/v1".into(),
+            model_name: Some("m".into()),
+            models: vec!["m".into()],
+            model_overrides: BTreeMap::from([(
+                "m".to_string(),
+                ModelOverride {
+                    context_size: Some(2_000),
+                    inputs: Some(ModalityOverrides {
+                        audio: Some(false),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )]),
+            ..LlmConfig::default()
+        };
+
+        fill_metadata_gaps("acme", &mut config, &catalog);
+        assert_eq!(config.model_context_sizes.get("m"), Some(&2_000));
+        assert_eq!(config.model_output_tokens.get("m"), Some(&100));
+        assert_eq!(config.model_tool_call.get("m"), Some(&true));
+        assert_eq!(
+            config.model_input_modalities.get("m"),
+            Some(&vec!["text".to_string(), "image".to_string()])
+        );
+
+        // «Refrescar modelos» runs this same enrichment again; the hand value
+        // must still be the one that wins, not the catalogue's.
+        fill_metadata_gaps("acme", &mut config, &catalog);
+        assert_eq!(config.model_context_sizes.get("m"), Some(&2_000));
+    }
+
+    #[test]
+    fn clearing_the_manual_value_returns_the_catalog_value() {
+        use blazer_common::llm::ModelOverride;
+
+        let catalog = vec![blazer_common::llm::DirectProviderCatalogEntry {
+            id: "acme".into(),
+            base_url: "https://api.acme.test/v1".into(),
+            models: vec!["m".into()],
+            model_context_sizes: [("m".to_string(), 1_000u32)].into(),
+            ..Default::default()
+        }];
+        let mut config = LlmConfig {
+            base_url: "https://api.acme.test/v1".into(),
+            model_name: Some("m".into()),
+            models: vec!["m".into()],
+            model_overrides: BTreeMap::from([(
+                "m".to_string(),
+                ModelOverride {
+                    context_size: Some(2_000),
+                    ..Default::default()
+                },
+            )]),
+            ..LlmConfig::default()
+        };
+        fill_metadata_gaps("acme", &mut config, &catalog);
+        assert_eq!(config.model_context_sizes.get("m"), Some(&2_000));
+
+        // The same steps `set_model_metadata` takes for an empty override:
+        // drop the override, forget the effective value, resolve again.
+        config.model_overrides.remove("m");
+        config.model_context_sizes.remove("m");
+        fill_metadata_gaps("acme", &mut config, &catalog);
+        assert_eq!(config.model_context_sizes.get("m"), Some(&1_000));
+    }
+
+    #[tokio::test]
+    async fn a_non_chat_model_is_hidden_from_chat_models_and_cannot_be_selected() {
+        use blazer_common::llm::{ModelKind, ModelOverride};
+
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-kind.json");
+        let auth_path = unique_temp_path("auth-kind.json");
+        let routes_path = unique_temp_path("routes-kind.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("local".into());
+        let mut provider = local_provider("Local", "chat-model");
+        provider.models = vec!["chat-model".into(), "voice-model".into()];
+        provider.model_overrides.insert(
+            "voice-model".into(),
+            ModelOverride {
+                kind: Some(ModelKind::Speech),
+                ..Default::default()
+            },
+        );
+        config.providers.insert("local".into(), provider);
+
+        let manager = BackendManager::new(&config).unwrap();
+        let view = manager.snapshot().await.unwrap();
+        let local = view.providers.iter().find(|p| p.id == "local").unwrap();
+        // `models` still lists both — other routes may need the speech model.
+        assert!(local.models.contains(&"voice-model".to_string()));
+        assert_eq!(local.chat_models, vec!["chat-model".to_string()]);
+        assert_eq!(
+            local.model_types.get("voice-model"),
+            Some(&ModelKind::Speech)
+        );
+
+        let error = manager
+            .select_backend(SelectBackendRequest {
+                provider_id: "local".into(),
+                model_name: Some("voice-model".into()),
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("speech"),
+            "clear error expected, got: {error}"
+        );
+
+        // The chat model is still selectable.
+        manager
+            .select_backend(SelectBackendRequest {
+                provider_id: "local".into(),
+                model_name: Some("chat-model".into()),
+            })
+            .await
+            .unwrap();
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    #[tokio::test]
+    async fn model_metadata_reports_manual_inherited_and_default_and_survives_refresh() {
+        use blazer_common::llm::{ModelMetadataSourceKind, ModelOverride};
+
+        let _guard = env_lock().lock().unwrap();
+        let home = tempfile::tempdir().unwrap();
+        let providers_path = home.path().join("providers.json");
+        let auth_path = home.path().join("auth.json");
+        let routes_path = home.path().join("routes.json");
+        let _home_env = EnvOverride::set("HOME", home.path());
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        // Pick a real baked catalogue entry so this does not depend on the
+        // network or on whatever cache the machine happens to have.
+        let catalog = blazer_common::models_dev::baked_snapshot();
+        let entry = catalog
+            .iter()
+            .find(|entry| {
+                !entry.id.is_empty()
+                    && !entry.base_url.is_empty()
+                    && !entry.model_context_sizes.is_empty()
+            })
+            .expect("baked catalogue has at least one model with a window")
+            .clone();
+        let (model, inherited_context) = entry
+            .model_context_sizes
+            .iter()
+            .next()
+            .map(|(model, context)| (model.clone(), *context))
+            .unwrap();
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some(entry.id.clone());
+        config.providers.insert(
+            entry.id.clone(),
+            LlmConfig {
+                label: Some("Catalog provider".into()),
+                provider: "openai_compat".into(),
+                base_url: entry.base_url.clone(),
+                model_name: Some(model.clone()),
+                models: vec![model.clone()],
+                ..LlmConfig::default()
+            },
+        );
+        let manager = BackendManager::new(&config).unwrap();
+
+        // Inherited: the catalogue's window, and it names the entry.
+        let inherited = manager.model_metadata(&entry.id, &model).await.unwrap();
+        assert_eq!(
+            inherited.metadata.context_size.value,
+            Some(inherited_context)
+        );
+        assert_eq!(
+            inherited.metadata.context_size.source.kind,
+            ModelMetadataSourceKind::Inherited
+        );
+        assert_eq!(
+            inherited.metadata.context_size.source.from.as_deref(),
+            Some(format!("models.dev:{}/{}", entry.id, model).as_str())
+        );
+
+        // Manual: the user's number wins and says so.
+        let manual = manager
+            .set_model_metadata(SetModelMetadataRequest {
+                provider_id: entry.id.clone(),
+                model: model.clone(),
+                r#override: ModelOverride {
+                    context_size: Some(123_456),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+        assert_eq!(manual.metadata.context_size.value, Some(123_456));
+        assert_eq!(
+            manual.metadata.context_size.source.kind,
+            ModelMetadataSourceKind::Manual
+        );
+
+        // Only the override is written; the flat inherited map stays empty.
+        let persisted = blazer_common::providers_store::load_at(&providers_path);
+        let persisted_entry = persisted.iter().find(|e| e.id == entry.id).unwrap();
+        assert!(persisted_entry.model_context_sizes.is_empty());
+        assert_eq!(
+            persisted_entry
+                .model_overrides
+                .get(&model)
+                .and_then(|o| o.context_size),
+            Some(123_456)
+        );
+
+        // «Refrescar modelos» repeats the enrichment; manual still wins.
+        {
+            let mut providers = manager.providers.write().await;
+            let runtime = providers.get_mut(&entry.id).unwrap();
+            fill_metadata_gaps(&entry.id, &mut runtime.config, &models_dev_candidates());
+        }
+        let after_refresh = manager.model_metadata(&entry.id, &model).await.unwrap();
+        assert_eq!(after_refresh.metadata.context_size.value, Some(123_456));
+        assert_eq!(
+            after_refresh.metadata.context_size.source.kind,
+            ModelMetadataSourceKind::Manual
+        );
+
+        // Default: a model nobody knows has no value and says "default".
+        let unknown = manager
+            .model_metadata(&entry.id, "__no_such_model_for_this_test__")
+            .await
+            .unwrap();
+        assert_eq!(unknown.metadata.context_size.value, None);
+        assert_eq!(
+            unknown.metadata.context_size.source.kind,
+            ModelMetadataSourceKind::Default
+        );
+
+        // Clearing gives the catalogue value back.
+        let cleared = manager
+            .set_model_metadata(SetModelMetadataRequest {
+                provider_id: entry.id.clone(),
+                model: model.clone(),
+                r#override: ModelOverride::default(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            cleared.metadata.context_size.value,
+            Some(inherited_context)
+        );
+        assert_eq!(
+            cleared.metadata.context_size.source.kind,
+            ModelMetadataSourceKind::Inherited
+        );
+
+        let _ = std::fs::remove_file(providers_path);
+        let _ = std::fs::remove_file(auth_path);
+        let _ = std::fs::remove_file(routes_path);
+    }
+
+    #[tokio::test]
+    async fn a_plan_covered_model_has_no_per_token_price() {
+        use blazer_common::llm::{CostOverride, ModelOverride};
+
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-plan.json");
+        let auth_path = unique_temp_path("auth-plan.json");
+        let routes_path = unique_temp_path("routes-plan.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let mut config = Config::default();
+        config.backend.active_provider = Some("local".into());
+        let mut provider = local_provider("Local", "priced-model");
+        provider.models = vec!["priced-model".into(), "plan-model".into()];
+        config.providers.insert("local".into(), provider);
+
+        let manager = BackendManager::new(&config).unwrap();
+        manager
+            .set_model_metadata(SetModelMetadataRequest {
+                provider_id: "local".into(),
+                model: "priced-model".into(),
+                r#override: ModelOverride {
+                    cost: Some(CostOverride {
+                        input: Some(0.4),
+                        output: Some(1.6),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+        manager
+            .set_model_metadata(SetModelMetadataRequest {
+                provider_id: "local".into(),
+                model: "plan-model".into(),
+                r#override: ModelOverride {
+                    plan: Some(true),
+                    ..Default::default()
+                },
+            })
+            .await
+            .unwrap();
+
+        // The memo must have been invalidated by the save, or this reads the
+        // pre-save (unknown) prices.
+        let prices = blazer_common::ledger::model_costs(
+            "local",
+            &["priced-model".to_string(), "plan-model".to_string()],
+        );
+        let priced = prices.get("priced-model").expect("manual price listed");
+        assert_eq!(priced.input, 0.4);
+        assert_eq!(priced.output, 1.6);
+        assert!(
+            !prices.contains_key("plan-model"),
+            "plan-covered model must not carry a token price: {prices:?}"
+        );
+        assert_eq!(blazer_common::ledger::model_cost("local", "plan-model"), None);
 
         let _ = std::fs::remove_file(providers_path);
         let _ = std::fs::remove_file(auth_path);
@@ -3967,6 +4567,8 @@ pub(crate) mod tests {
             base_url: String::new(),
             active_model: None,
             models: vec![],
+            chat_models: vec![],
+            model_types: std::collections::BTreeMap::new(),
             context_size: 2048,
             model_context_sizes: std::collections::BTreeMap::new(),
             model_output_tokens: std::collections::BTreeMap::new(),
