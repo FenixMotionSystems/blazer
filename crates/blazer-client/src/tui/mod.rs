@@ -1183,12 +1183,13 @@ impl App {
         // were pasted beside it. Queuing the text alone sent the `[Image N]`
         // markers without the images (the same bug class `UserTurn` was added
         // for on the normal path).
-        self.command_queue.push(
+        self.command_queue.push_from(
             QueuedCommand::UserTurn {
                 text: steer_msg,
                 images,
             },
             CommandPriority::Interrupt,
+            self.active_session_id.as_deref(),
         );
     }
 
@@ -1354,12 +1355,15 @@ impl App {
         // idle, and that must not re-queue an auto-wake into a loop that only
         // the user's next keystroke could break.
         if self.active_input_should_wait() {
-            self.command_queue.push(
+            // The panel is remembered: the queue is shared by the whole app,
+            // and Alt+W can move the focus before this drains (2026-11-11).
+            self.command_queue.push_from(
                 QueuedCommand::UserTurn {
                     text: user_input,
                     images: pending_images,
                 },
                 CommandPriority::Normal,
+                self.active_session_id.as_deref(),
             );
             return;
         }
