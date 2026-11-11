@@ -1156,8 +1156,8 @@ help-key-ctrl-t-summary = Traer de vuelta el siguiente mensaje en cola al input.
 help-key-ctrl-t-detail = Saca el siguiente mensaje o comando que espera en la cola y lo pone en el input para editarlo. Lo que tuvieras escrito pasa al final de la cola, así que pulsar Ctrl+T varias veces recorre toda la cola sin perder el borrador. Con la cola vacía no hace nada.
 
 help-key-ctrl-shift-t-title = Ctrl+Shift+T
-help-key-ctrl-shift-t-summary = Vaciar la cola de mensajes pendientes.
-help-key-ctrl-shift-t-detail = Descarta todo lo que espera en la cola sin enviar: mensajes y comandos. Avisa si la cola ya estaba vacía.
+help-key-ctrl-shift-t-summary = Recuperar todos tus mensajes en cola en el cuadro de entrada.
+help-key-ctrl-shift-t-detail = Devuelve al cuadro de entrada, en el orden en que iban a salir y separados por una línea en blanco, todos los mensajes que escribiste y siguen en cola, con sus imágenes, delante de lo que tuvieras escrito. No se pierde nada. Los comandos y los avisos internos siguen en cola. Avisa si la cola ya estaba vacía.
 
 help-key-ctrl-a-title = Ctrl+A
 help-key-ctrl-a-summary = Seleccionar todo el texto del input.

@@ -1156,8 +1156,8 @@ help-key-ctrl-t-summary = Bring the next queued message back into the input.
 help-key-ctrl-t-detail = Takes the next message or command waiting in the queue and puts it in the input to edit. Whatever you had typed goes to the back of the queue, so pressing Ctrl+T repeatedly walks the whole queue without losing your draft. With an empty queue, nothing happens.
 
 help-key-ctrl-shift-t-title = Ctrl+Shift+T
-help-key-ctrl-shift-t-summary = Empty the queue of pending messages.
-help-key-ctrl-shift-t-detail = Discards everything waiting in the queue unsent: messages and commands. Tells you if the queue was already empty.
+help-key-ctrl-shift-t-summary = Recover all your queued messages into the input box.
+help-key-ctrl-shift-t-detail = Puts every message you typed that is still queued back into the input box, in the order they were going to leave and separated by a blank line, with their images, ahead of whatever you had typed. Nothing is lost. Commands and internal wake-ups stay queued. Tells you if the queue was already empty.
 
 help-key-ctrl-a-title = Ctrl+A
 help-key-ctrl-a-summary = Select all the text in the input.
