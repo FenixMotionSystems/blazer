@@ -230,7 +230,7 @@
   width: 340px; max-width: calc(100vw - 32px);
   padding: 8px; z-index: 30;
   background: var(--surface); border: 1px solid var(--border);
-  border-radius: 16px; box-shadow: 0 12px 40px rgba(0,0,0,0.35);
+  border-radius: var(--r); box-shadow: 0 12px 40px rgba(0,0,0,0.35);
   animation: chip-pop .16s ease-out;
 }
 @keyframes chip-pop { from { opacity: 0; translate: 0 4px; } }
@@ -238,7 +238,7 @@
 .empty { font-size: 12px; color: var(--text-3); padding: 6px 10px 10px; }
 .opt {
   width: 100%; display: flex; align-items: center; gap: 10px;
-  padding: 8px 10px; border: 0; border-radius: 10px;
+  padding: 8px 10px; border: 0; border-radius: var(--r-sm);
   background: transparent; color: var(--text); text-align: left; font: inherit; font-size: 14px; cursor: pointer;
 }
 .opt:hover { background: var(--surface-2); }

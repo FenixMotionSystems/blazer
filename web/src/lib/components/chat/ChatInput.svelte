@@ -697,7 +697,7 @@
   display: flex; flex-direction: column; gap: 10px;
   background: var(--surface);
   border: 1px solid var(--border);
-  border-radius: 22px;
+  border-radius: var(--r-lg);
   padding: 14px 12px 10px 18px;
   transition: all 0.25s ease;
   box-shadow: 0 2px 12px rgba(0,0,0,0.08);

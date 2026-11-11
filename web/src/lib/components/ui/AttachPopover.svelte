@@ -121,7 +121,9 @@
 
 .attach-btn {
   display: flex; align-items: center; gap: 7px;
-  padding: 6px 12px; border-radius: 12px;
+  /* An action, so a control's corner: at this height 12px made it a pill, and
+     pills are for status (see "Corners" in app.css). */
+  padding: 6px 12px; border-radius: var(--r-sm);
   background: rgba(255, 255, 255, 0.03); border: 1px solid var(--border);
   color: var(--text-2); font-size: 13px; font-weight: 500; cursor: pointer;
   font-family: inherit; transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
@@ -137,7 +139,7 @@
   backdrop-filter: blur(28px) saturate(180%);
   -webkit-backdrop-filter: blur(28px) saturate(180%);
   border: 1px solid rgba(255, 255, 255, 0.08);
-  border-radius: 16px;
+  border-radius: var(--r);
   padding: 8px; width: 280px;
   box-shadow: 
     0 20px 50px rgba(0,0,0,0.3),
@@ -150,7 +152,7 @@
 
 .pop-item {
   display: flex; align-items: start; gap: 14px;
-  padding: 10px 12px; border-radius: 10px; cursor: pointer;
+  padding: 10px 12px; border-radius: var(--r-sm); cursor: pointer;
   transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1);
   width: 100%; background: transparent; border: none; text-align: left;
   font-family: inherit;
@@ -165,7 +167,7 @@
 
 .pop-icon-box {
   width: 32px; height: 32px;
-  border-radius: 8px;
+  border-radius: var(--r-xs);
   background: var(--surface-2);
   display: flex; align-items: center; justify-content: center;
   color: var(--text-3);

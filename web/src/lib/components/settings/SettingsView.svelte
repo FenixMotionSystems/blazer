@@ -948,6 +948,14 @@
    the input shrink instead of pushing its neighbour out. */
 .s-panel :global(.input-row) { display: flex; flex-wrap: wrap; gap: 6px; }
 .s-panel :global(.input-row) > :global(*) { min-width: 0; }
+/* A button beside a field is as tall as the field, whatever its own size is
+   elsewhere: "Guardar" one step shorter than its input looked misaligned. */
+.s-panel :global(.input-row > .preset-btn),
+.s-panel :global(.input-row > .btn-danger),
+.s-panel :global(.preset-row:has(> .finput, > .select-wrap) > .preset-btn) {
+  height: var(--ctl-h); min-width: var(--ctl-h); padding: 0 14px; font-size: 13px;
+}
+.s-panel :global(.preset-row:has(> .finput, > .select-wrap)) { align-items: center; }
 /* Has a height of its own. It used to have none and relied on stretching
    beside an input; alone under a form ("Añadir provider") it collapsed to the
    height of its text and was the smallest thing on the screen. */
