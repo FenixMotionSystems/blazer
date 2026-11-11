@@ -974,6 +974,9 @@ impl App {
             s.collapsed_thinking.clear();
             s.collapsed_tools.clear();
             s.session_approved.clear();
+            // The todo strip belongs to this conversation; the old list stays
+            // on disk hooked to its own session.
+            s.todos.clear();
             // A new conversation has no messages waiting for the old one.
             s.injection_box =
                 std::sync::Arc::new(blazer_core::injection_box::InjectionBox::default());
@@ -1842,5 +1845,51 @@ mod rebuilt_transcript_tests {
             messages[0].content
         );
         assert!(messages[0].content.starts_with("Leo el fichero."));
+    }
+}
+
+#[cfg(test)]
+mod new_session_reset_tests {
+    use crate::tui::App;
+    use blazer_core::todo::{TodoItem, TodoPriority, TodoStatus, TodoStore};
+
+    fn todo(title: &str) -> TodoItem {
+        TodoItem {
+            id: 1,
+            title: title.into(),
+            status: TodoStatus::Pending,
+            priority: TodoPriority::Medium,
+            created_at: 0,
+            completed_at: None,
+        }
+    }
+
+    // Reported 2026-11-11: /new on an idle session reused its state but kept
+    // painting the previous conversation's todo list. On disk the list still
+    // belongs to the old session, so only the in-memory copy may go.
+    #[test]
+    fn a_new_conversation_starts_without_the_previous_todo_list() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let store = TodoStore::new(dir.path());
+
+        let mut app = App::default();
+        let old_key = app.active_session_id.clone().expect("default session");
+        app.active_session_mut().unwrap().todos = vec![todo("lo de antes")];
+
+        let mut list = store.create(&old_key, "Blazer").unwrap();
+        list.create("tarea vieja".into(), TodoPriority::Medium);
+        store.save(&list, &old_key).unwrap();
+
+        app.start_new_session(None);
+
+        assert!(
+            app.active_session().unwrap().todos.is_empty(),
+            "the previous conversation's todo list is still painted"
+        );
+        let on_disk = store
+            .hooked_by(&old_key)
+            .expect("the old list must stay hooked to the old session");
+        assert_eq!(on_disk.read().len(), 1, "the disk list was touched");
+        assert_eq!(store.all().len(), 1, "the disk list was removed");
     }
 }
