@@ -966,6 +966,15 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
         .border_style(Style::default().fg(theme.bg_alt))
         .inner(area);
 
+    // The outermost column stays empty: kitty (and other terminals that bring
+    // an interactive scrollbar of their own) paints and grabs the mouse there,
+    // so a bar drawn on the right border could not be dragged. Text keeps the
+    // remaining columns and the bar takes the one before the border.
+    let inner = Rect {
+        width: inner.width.saturating_sub(1),
+        ..inner
+    };
+
     f.render_widget(
         Block::default()
             .borders(Borders::LEFT | Borders::RIGHT)
@@ -1825,7 +1834,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
 
     // ── Scrollbar proporcional (custom) ───────────────────────────────
     if total_visual_lines > visible_height {
-        let scrollbar_x = area.x + area.width - 1;
+        let scrollbar_x = area.x + area.width.saturating_sub(2);
         let track_height = area.height.saturating_sub(2) as usize; // sin ▲▼
         if track_height > 0 {
             let thumb_height = ((track_height * visible_height) / total_visual_lines).max(1);
@@ -2423,8 +2432,8 @@ mod scroll_bottom_tests {
                 .unwrap();
         }
 
-        // inner.width = 64 - 2 (borders) = 62
-        let inner_width = 62u16;
+        // inner.width = 64 - 2 (borders) - 1 (the scrollbar's margin column)
+        let inner_width = 61u16;
         let msg_count = app.active_session().unwrap().messages.len();
         let show_thinking = app.active_session().unwrap().show_thinking;
         let empty_set: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -2578,6 +2587,69 @@ mod scroll_bottom_tests {
         assert!(
             screen.contains("BULK-LAST-MARKER"),
             "the transcript tail must be visible with 200 long messages"
+        );
+    }
+
+    // Reported 2026-11-11: in kitty the scrollbar could not be dragged, and
+    // the ↕ cursor appeared when reaching for it. kitty 0.49 brings an
+    // interactive scrollbar in the last terminal column (`scrollbar_interactive
+    // yes` by default) and swallows the click, so Blazer's bar now sits one
+    // column in, leaving that column to the terminal.
+    #[test]
+    fn the_scrollbar_lives_one_column_in_from_the_right_edge() {
+        let mut app = App::default();
+        if let Some(s) = app.active_session_mut() {
+            for i in 0..40 {
+                s.messages.push(ChatMessage {
+                    id: format!("bar{i}"),
+                    role: MessageRole::Assistant,
+                    content: format!("line {i}"),
+                    thinking: None,
+                    tools: vec![],
+                    attachments: vec![],
+                    timestamp: chrono::Utc::now(),
+                    kind: None,
+                });
+            }
+        }
+        let theme = Theme::default();
+        let width = 40u16;
+        let height = 12u16;
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        // Twice, so `scroll_area` is primed exactly like a live frame.
+        terminal
+            .draw(|f| render_chat_area(f, f.area(), &mut app, &theme))
+            .unwrap();
+        terminal
+            .draw(|f| render_chat_area(f, f.area(), &mut app, &theme))
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let column = |x: u16| -> String {
+            (0..height)
+                .map(|y| {
+                    buffer
+                        .content[(y as usize) * (width as usize) + (x as usize)]
+                        .symbol()
+                })
+                .collect()
+        };
+
+        assert!(
+            column(width - 2).contains('┃'),
+            "the thumb sits one column in, got {:?}",
+            column(width - 2)
+        );
+        assert!(
+            !column(width - 1).contains('┃'),
+            "the outer column belongs to the terminal, got {:?}",
+            column(width - 1)
+        );
+        assert_eq!(
+            buffer.content[(width as usize) - 1].symbol(),
+            "│",
+            "the right border keeps the outer column"
         );
     }
 
@@ -2790,7 +2862,7 @@ mod scroll_bottom_tests {
         let msg = &session.messages[0];
         let key = message_render_key(
             msg,
-            98,
+            97,
             &session.collapsed_thinking,
             &session.collapsed_tools,
             &session.collapsed_compaction,
@@ -2852,7 +2924,7 @@ mod scroll_bottom_tests {
         let empty_set: std::collections::HashSet<String> = std::collections::HashSet::new();
         let msg0 = app.active_session().unwrap().messages[0].clone();
         let show_thinking = app.active_session().unwrap().show_thinking;
-        let key0 = message_render_key(&msg0, 62, &empty_set, &empty_set, &empty_set, show_thinking);
+        let key0 = message_render_key(&msg0, 61, &empty_set, &empty_set, &empty_set, show_thinking);
         assert!(
             app.transcript_height_cache.get(&key0).is_some(),
             "message 0 must be cached after the first draw"

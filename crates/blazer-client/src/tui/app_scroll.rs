@@ -106,7 +106,9 @@ impl App {
         let Some(area) = self.scroll_area else {
             return false;
         };
-        let scrollbar_x = area.area.x + area.area.width.saturating_sub(1);
+        // One column in from the edge, matching `render_chat_area`: terminals
+        // with an interactive scrollbar of their own (kitty) own the outer one.
+        let scrollbar_x = area.area.x + area.area.width.saturating_sub(2);
         if col != scrollbar_x {
             return false;
         }
@@ -489,7 +491,11 @@ impl App {
         let Some((scrollbar_x, thumb_top, thumb_height)) = self.scrollbar_thumb_geometry() else {
             return false;
         };
-        if col != scrollbar_x || row < thumb_top || row >= thumb_top.saturating_add(thumb_height) {
+        // The column to the left of the bar grabs the thumb as well: kitty's
+        // interactive scrollbar expands its hitbox into the bar's column, so a
+        // click aimed at the bar can land one column short of it.
+        let on_bar = col == scrollbar_x || col == scrollbar_x.saturating_sub(1);
+        if !on_bar || row < thumb_top || row >= thumb_top.saturating_add(thumb_height) {
             return false;
         }
         self.cancel_smooth_scroll();
@@ -511,7 +517,8 @@ impl App {
         let scroll = self.resolved_scroll_offset().min(area.max_scroll);
         let thumb_pos = usable * scroll / area.max_scroll;
         Some((
-            area.area.x + area.area.width.saturating_sub(1),
+            // Same column `render_chat_area` paints: one in from the edge.
+            area.area.x + area.area.width.saturating_sub(2),
             area.area.y + 1 + thumb_pos as u16,
             thumb_height as u16,
         ))
@@ -753,8 +760,9 @@ mod live_scrollbar_drag_tests {
     fn mouse_down_on_thumb_starts_drag_and_keeps_grab_offset() {
         let mut app = draggable_app();
         // track=10, thumb=4, usable=6, scroll=30/60 => thumb top row 4.
-        // Grab its third cell so a live drag must preserve offset 2.
-        assert!(app.begin_scrollbar_drag(79, 6));
+        // Grab its third cell so a live drag must preserve offset 2. The bar
+        // sits one column in from the right edge (see `render_chat_area`).
+        assert!(app.begin_scrollbar_drag(78, 6));
         assert_eq!(app.scrollbar_drag, Some(2));
 
         app.drag_scrollbar_to(7);
@@ -767,10 +775,20 @@ mod live_scrollbar_drag_tests {
     }
 
     #[test]
+    fn the_column_left_of_the_bar_starts_the_drag_too() {
+        let mut app = draggable_app();
+        // kitty's interactive scrollbar claims the outer column and expands
+        // its hitbox into the bar's, so a near miss has to grab the thumb.
+        assert!(app.begin_scrollbar_drag(77, 6));
+        assert_eq!(app.scrollbar_drag, Some(2));
+    }
+
+    #[test]
     fn mouse_down_outside_thumb_does_not_start_drag() {
         let mut app = draggable_app();
-        assert!(!app.begin_scrollbar_drag(78, 6));
-        assert!(!app.begin_scrollbar_drag(79, 2));
+        // Two columns in is text, not the thumb.
+        assert!(!app.begin_scrollbar_drag(76, 6));
+        assert!(!app.begin_scrollbar_drag(78, 2));
         assert!(app.scrollbar_drag.is_none());
     }
 }
@@ -799,11 +817,11 @@ mod scrollbar_arrow_repeat_tests {
         let mut app = repeat_app();
         let now = Instant::now();
 
-        assert!(app.begin_scrollbar_arrow_repeat_at(79, 11, now));
+        assert!(app.begin_scrollbar_arrow_repeat_at(78, 11, now));
         assert_eq!(app.active_session().unwrap().scroll_offset, 33);
 
         // Extra Down events neither add steps nor postpone the repeat.
-        assert!(app.begin_scrollbar_arrow_repeat_at(79, 11, now + Duration::from_millis(20)));
+        assert!(app.begin_scrollbar_arrow_repeat_at(78, 11, now + Duration::from_millis(20)));
         assert_eq!(app.active_session().unwrap().scroll_offset, 33);
         assert!(!app.tick_scrollbar_arrow_repeat_at(
             now + SCROLLBAR_REPEAT_DELAY - Duration::from_millis(1)
@@ -820,7 +838,7 @@ mod scrollbar_arrow_repeat_tests {
         let mut app = repeat_app();
         app.active_session_mut().unwrap().scroll_offset = usize::MAX;
 
-        assert!(app.begin_scrollbar_arrow_repeat_at(79, 0, Instant::now()));
+        assert!(app.begin_scrollbar_arrow_repeat_at(78, 0, Instant::now()));
 
         assert_eq!(app.active_session().unwrap().scroll_offset, 57);
     }
