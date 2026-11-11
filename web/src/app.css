@@ -20,9 +20,20 @@
   --red:          #f87171;
   --red-soft:     rgba(248, 113, 113, 0.08);
   --blue:         #60a5fa;
-  --r:            10px;
-  --r-sm:         7px;
-  --r-xs:         5px;
+  /* Corners, one per kind of thing (2026-11-11). Before this the app had
+     fifteen different radii and no rule for which went where.
+       --r-lg  modals and sheets
+       --r     containers: cards, lists, panels
+       --r-sm  controls: buttons, inputs, selects, segmented choices
+       --r-xs  small marks inside a control: icons, tags, code
+     A full pill (999px) is for status and counters only, never for an action. */
+  --r-lg:         18px;
+  --r:            12px;
+  --r-sm:         9px;
+  --r-xs:         6px;
+  /* Height of a control. A button beside an input is exactly as tall as it. */
+  --ctl-h:        36px;
+  --ctl-h-sm:     30px;
   --sidebar-w:    256px;
   --font:         'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
   --font-mono:    'JetBrains Mono', 'Fira Code', 'Cascadia Code', monospace;
@@ -88,6 +99,88 @@ html, body {
   position: absolute; width: 1px; height: 1px;
   padding: 0; margin: -1px; overflow: hidden;
   clip: rect(0,0,0,0); white-space: nowrap; border: 0;
+}
+
+/* ─── Controls ───
+   The one set of buttons the app has. Three weights and one danger, by what the
+   action does, not by where it sits:
+     .btn            a normal action
+     .btn-primary    the one action a form or dialog exists for
+     .btn-quiet      a minor action that must not compete (cancel, show, more)
+     .btn-danger     removes or disconnects something
+   Sizes: default (--ctl-h) lines up with inputs; .btn-sm for rows and toolbars;
+   .btn-icon is a square holding one icon. */
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+  height: var(--ctl-h); padding: 0 14px; flex-shrink: 0;
+  background: var(--surface-2); color: var(--text);
+  border: 1px solid var(--border-2); border-radius: var(--r-sm);
+  font: 500 13px/1 var(--font); white-space: nowrap;
+  cursor: pointer; user-select: none;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
+}
+.btn:hover:not(:disabled) {
+  background: var(--surface-3);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border-2));
+}
+.btn:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 70%, transparent);
+  outline-offset: 2px;
+}
+.btn:disabled { opacity: 0.45; cursor: default; }
+.btn svg { width: 14px; height: 14px; flex-shrink: 0; }
+
+.btn-primary {
+  background: var(--accent); border-color: transparent;
+  color: #14121f; font-weight: 600;
+}
+:root.light .btn-primary { color: #fff; }
+.btn-primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 88%, white);
+  border-color: transparent;
+}
+
+.btn-quiet { background: transparent; border-color: transparent; color: var(--text-2); }
+.btn-quiet:hover:not(:disabled) {
+  background: var(--surface-2); border-color: transparent; color: var(--text);
+}
+
+.btn-danger {
+  background: var(--red-soft); color: var(--red);
+  border-color: color-mix(in srgb, var(--red) 35%, transparent);
+}
+.btn-danger:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--red) 16%, transparent);
+  border-color: color-mix(in srgb, var(--red) 60%, transparent);
+}
+
+.btn-sm { height: var(--ctl-h-sm); padding: 0 11px; font-size: 12.5px; }
+.btn-icon { width: var(--ctl-h); padding: 0; }
+.btn-icon.btn-sm { width: var(--ctl-h-sm); }
+
+/* A choice between a few exclusive options (theme, language, key or no key).
+   One box with the options inside, so it reads as one setting with a value —
+   a row of separate buttons reads as several actions. */
+.seg {
+  display: inline-flex; gap: 2px; padding: 3px;
+  background: var(--bg); border: 1px solid var(--border-2);
+  border-radius: var(--r-sm); max-width: 100%;
+}
+.seg > button {
+  height: calc(var(--ctl-h-sm) - 2px); padding: 0 13px;
+  background: transparent; color: var(--text-2);
+  border: 0; border-radius: calc(var(--r-sm) - 3px);
+  font: 500 12.5px/1 var(--font); white-space: nowrap; cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+.seg > button:hover { color: var(--text); }
+.seg > button.active {
+  background: var(--surface-3); color: var(--text);
+  box-shadow: 0 0 0 1px var(--border-2);
+}
+.seg > button:focus-visible {
+  outline: 2px solid color-mix(in srgb, var(--accent) 70%, transparent);
+  outline-offset: 1px;
 }
 
 /* ─── Global Animations ─── */

@@ -187,7 +187,7 @@
 .modal {
   background: var(--surface);
   border: 1px solid var(--border-2);
-  border-radius: 14px;
+  border-radius: var(--r-lg);
   max-width: 720px; width: 100%;
   max-height: 80vh;
   display: flex; flex-direction: column;

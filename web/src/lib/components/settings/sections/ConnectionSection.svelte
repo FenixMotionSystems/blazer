@@ -87,7 +87,7 @@
           bind:value={conn.config.apiToken}
           placeholder="BLAZER_API_TOKEN"
         />
-        <button class="icon-btn" onclick={() => showApiToken = !showApiToken}>
+        <button class="test-btn" type="button" onclick={() => showApiToken = !showApiToken}>
           {showApiToken ? copy.hide : copy.show}
         </button>
       </div>

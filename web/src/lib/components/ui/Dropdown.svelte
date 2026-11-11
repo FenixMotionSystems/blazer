@@ -94,21 +94,28 @@
     justify-content: space-between;
     gap: 8px;
     width: 100%;
-    padding: 8px 10px;
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    border-radius: 8px;
+    /* A field, so it is drawn like the text inputs it sits among: same
+       height, fill, border and corner (see "Controls" in app.css). */
+    min-height: var(--ctl-h);
+    padding: 0 12px;
+    background: var(--bg);
+    border: 1px solid var(--border-2);
+    border-radius: var(--r-sm);
     color: var(--text);
-    font-size: 12.5px;
+    font-size: 13px;
     font-family: inherit;
     cursor: pointer;
-    transition: all 0.15s ease;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
   }
 
-  .dropdown-trigger:hover,
-  .dropdown-trigger.open {
-    background: var(--surface-3);
-    border-color: var(--accent);
+  .dropdown-trigger:hover {
+    border-color: color-mix(in srgb, var(--accent) 45%, var(--border-2));
+  }
+  .dropdown-trigger.open,
+  .dropdown-trigger:focus-visible {
+    outline: none;
+    border-color: color-mix(in srgb, var(--accent) 50%, transparent);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 6%, transparent);
   }
 
   .dropdown-value {
@@ -140,7 +147,7 @@
     list-style: none;
     background: var(--surface-2);
     border: 1px solid var(--border-2);
-    border-radius: 8px;
+    border-radius: var(--r-sm);
     box-shadow: 0 8px 24px rgba(0, 0, 0, 0.25);
     max-height: 220px;
     overflow-y: auto;
@@ -149,12 +156,12 @@
   .dropdown-option {
     display: block;
     width: 100%;
-    padding: 7px 9px;
+    padding: 8px 10px;
     background: none;
     border: none;
-    border-radius: 6px;
+    border-radius: var(--r-xs);
     color: var(--text);
-    font-size: 12.5px;
+    font-size: 13px;
     font-family: inherit;
     text-align: left;
     cursor: pointer;
@@ -164,8 +171,11 @@
     background: var(--surface-3);
   }
 
+  /* The chosen one is marked, not shouted: a solid accent bar with white
+     text was the loudest thing in any form it opened in. */
   .dropdown-option.active {
-    background: var(--accent);
-    color: white;
+    background: var(--accent-soft);
+    color: var(--accent);
+    font-weight: 500;
   }
 </style>

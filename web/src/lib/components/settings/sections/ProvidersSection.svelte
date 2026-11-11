@@ -447,7 +447,8 @@
 
     <div class="input-row">
       <button
-        class="test-btn"
+        class="test-btn primary"
+        type="button"
         onclick={createBackendProvider}
         disabled={newProviderBusy}
       >

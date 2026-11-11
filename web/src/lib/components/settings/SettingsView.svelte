@@ -860,8 +860,9 @@
 .s-panel :global(.skills-switch input) { cursor: pointer; margin: 0; }
 .s-panel :global(.finput) {
   background: var(--bg); border: 1px solid var(--border-2);
-  color: var(--text); padding: 8px 10px; border-radius: var(--r-sm);
-  font-size: 12.5px; font-family: inherit; outline: none;
+  color: var(--text); padding: 0 12px; min-height: var(--ctl-h);
+  border-radius: var(--r-sm);
+  font-size: 13px; font-family: inherit; outline: none;
   transition: border-color 0.2s, box-shadow 0.2s; appearance: none; flex: 1;
   /* force text color on <select> in all browsers */
   color-scheme: dark;
@@ -872,6 +873,7 @@
   box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 6%, transparent);
 }
 .s-panel :global(.finput::placeholder) { color: var(--text-3); }
+.s-panel :global(textarea.finput) { padding: 9px 12px; line-height: 1.5; }
 .s-panel :global(.select-wrap) {
   position: relative;
 }
@@ -895,25 +897,49 @@
   flex-wrap: wrap;
   gap: 8px;
 }
+/* The settings sections were written with their own button names. They keep
+   them, but each is now one of the app's buttons (see "Controls" in app.css)
+   and shares its sizes: `.preset-btn` is a small button, `.test-btn` a normal
+   one, `.test-btn.primary` the form's main action. */
 .s-panel :global(.preset-btn) {
-  padding: 6px 10px;
+  display: inline-flex; align-items: center; justify-content: center;
+  height: var(--ctl-h-sm); padding: 0 11px;
   background: var(--surface-2);
   border: 1px solid var(--border-2);
-  color: var(--text-2);
+  color: var(--text);
   border-radius: var(--r-sm);
   cursor: pointer;
-  font-size: 12px;
-  font-family: inherit;
-  transition: all 0.15s;
+  font: 500 12.5px/1 var(--font);
+  white-space: nowrap;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
 }
 .s-panel :global(.preset-btn:hover) {
-  border-color: var(--accent);
-  color: var(--accent);
+  background: var(--surface-3);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border-2));
 }
-.s-panel :global(.preset-btn.active-pill) {
-  border-color: var(--accent);
-  color: var(--accent);
-  background: var(--accent-soft);
+/* A row where one button is the chosen one is not a row of actions, it is one
+   setting with a value (theme, language, key or no key). It is drawn as a
+   single segmented box — same look as `.seg` in app.css — so it cannot be
+   mistaken for the action buttons that share the screen. Keyed on the row
+   holding a chosen button, so every such row in every section gets it. */
+.s-panel :global(.preset-row:has(> .active-pill)) {
+  display: inline-flex; flex-wrap: nowrap; gap: 2px; padding: 3px;
+  width: fit-content; max-width: 100%;
+  background: var(--bg); border: 1px solid var(--border-2);
+  border-radius: var(--r-sm);
+}
+.s-panel :global(.preset-row:has(> .active-pill) > .preset-btn) {
+  height: calc(var(--ctl-h-sm) - 2px); padding: 0 13px;
+  background: transparent; border-color: transparent;
+  border-radius: calc(var(--r-sm) - 3px);
+  color: var(--text-2);
+}
+.s-panel :global(.preset-row:has(> .active-pill) > .preset-btn:hover) {
+  background: transparent; border-color: transparent; color: var(--text);
+}
+.s-panel :global(.preset-row:has(> .active-pill) > .preset-btn.active-pill) {
+  background: var(--surface-3); color: var(--text);
+  border-color: var(--border-2);
 }
 /* Wraps, unlike before. This row is "a field plus a button" and on a phone
    there is no width for both: without wrapping the button simply left the
@@ -922,19 +948,36 @@
    the input shrink instead of pushing its neighbour out. */
 .s-panel :global(.input-row) { display: flex; flex-wrap: wrap; gap: 6px; }
 .s-panel :global(.input-row) > :global(*) { min-width: 0; }
+/* Has a height of its own. It used to have none and relied on stretching
+   beside an input; alone under a form ("Añadir provider") it collapsed to the
+   height of its text and was the smallest thing on the screen. */
 .s-panel :global(.test-btn) {
-  padding: 0 14px; background: var(--surface-2);
-  border: 1px solid var(--border-2); color: var(--text-2);
-  border-radius: var(--r-sm); cursor: pointer; font-size: 12.5px;
-  font-family: inherit; white-space: nowrap; flex-shrink: 0;
-  transition: all 0.18s;
+  display: inline-flex; align-items: center; justify-content: center;
+  min-height: var(--ctl-h); padding: 0 14px; background: var(--surface-2);
+  border: 1px solid var(--border-2); color: var(--text);
+  border-radius: var(--r-sm); cursor: pointer;
+  font: 500 13px/1 var(--font); white-space: nowrap; flex-shrink: 0;
+  transition: background 0.15s, border-color 0.15s, color 0.15s;
 }
 .s-panel :global(.test-btn:hover:not(:disabled)) {
-  border-color: var(--accent); color: var(--accent);
+  background: var(--surface-3);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border-2));
 }
-.s-panel :global(.test-btn:disabled) { opacity: .4; cursor: default; }
+.s-panel :global(.test-btn:disabled) { opacity: .45; cursor: default; }
+.s-panel :global(.test-btn.primary) {
+  background: var(--accent); border-color: transparent;
+  color: #14121f; font-weight: 600; padding: 0 18px;
+}
+:root.light .s-panel :global(.test-btn.primary) { color: #fff; }
+.s-panel :global(.test-btn.primary:hover:not(:disabled)) {
+  background: color-mix(in srgb, var(--accent) 88%, white);
+  border-color: transparent;
+}
+/* Holds an icon and nothing else. Text does not fit in it: "Mostrar" used to
+   be put in one and spilled out of both sides. */
 .s-panel :global(.icon-btn) {
-  width: 36px; background: var(--surface-2); border: 1px solid var(--border-2);
+  width: var(--ctl-h); min-height: var(--ctl-h);
+  background: var(--surface-2); border: 1px solid var(--border-2);
   border-radius: var(--r-sm); cursor: pointer; color: var(--text-3);
   display: flex; align-items: center; justify-content: center;
   flex-shrink: 0; transition: all 0.15s;
@@ -1062,19 +1105,20 @@
   color: var(--text-3);
 }
 .s-panel :global(.btn-danger) {
-  padding: 6px 12px;
+  display: inline-flex; align-items: center; justify-content: center;
+  height: var(--ctl-h-sm); padding: 0 11px; flex-shrink: 0;
   border-radius: var(--r-sm);
-  border: 1px solid rgba(248, 113, 113, 0.3);
-  background: rgba(248, 113, 113, 0.1);
+  border: 1px solid color-mix(in srgb, var(--red) 35%, transparent);
+  background: var(--red-soft);
   color: var(--red);
-  font-size: 12px;
-  font-weight: 600;
+  font: 500 12.5px/1 var(--font);
+  white-space: nowrap;
   cursor: pointer;
-  transition: all 0.15s;
+  transition: background 0.15s, border-color 0.15s;
 }
 .s-panel :global(.btn-danger:hover) {
-  background: rgba(248, 113, 113, 0.2);
-  border-color: rgba(248, 113, 113, 0.5);
+  background: color-mix(in srgb, var(--red) 16%, transparent);
+  border-color: color-mix(in srgb, var(--red) 60%, transparent);
 }
 
 /* The min-width:auto trap.

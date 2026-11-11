@@ -641,7 +641,7 @@
   flex-direction: column;
   gap: 14px;
   padding: 20px 22px 16px;
-  border-radius: 20px;
+  border-radius: var(--r-lg);
   border: 1px solid var(--border);
   background: var(--surface);
   box-shadow: 0 24px 80px rgba(0,0,0,0.6), inset 0 1px 0 rgba(255,255,255,0.05);
@@ -673,7 +673,7 @@
 .close-btn {
   width: 34px;
   height: 34px;
-  border-radius: 12px;
+  border-radius: var(--r-sm);
   border: 1px solid var(--border);
   background: rgba(255,255,255,0.02);
   color: var(--text-2);
@@ -734,14 +734,15 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  border-radius: 12px;
-  border: 1px solid var(--border);
-  background: color-mix(in srgb, var(--surface-2) 88%, black 12%);
+  min-height: var(--ctl-h);
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border-2);
+  background: var(--bg);
   color: var(--text);
-  padding: 8px 30px 8px 12px;
+  padding: 0 30px 0 12px;
   font: inherit;
-  font-weight: 600;
-  font-size: 12.5px;
+  font-weight: 500;
+  font-size: 13px;
   cursor: pointer;
   text-align: left;
 }
@@ -782,7 +783,7 @@
   min-width: 100%;
   padding: 6px;
   border: 1px solid var(--border);
-  border-radius: 14px;
+  border-radius: var(--r-sm);
   background: var(--surface);
   box-shadow: 0 10px 30px rgba(0,0,0,0.5);
   animation: slide-up 0.2s ease;
@@ -794,7 +795,7 @@
   align-items: center;
   min-height: 34px;
   padding: 8px 10px;
-  border-radius: 10px;
+  border-radius: var(--r-xs);
   border: 1px solid transparent;
   background: transparent;
   color: var(--text);
@@ -825,12 +826,15 @@
 .manual-input {
   width: 100%;
   min-width: 0;
-  border-radius: 14px;
-  border: 1px solid var(--border);
-  background: color-mix(in srgb, var(--surface-2) 88%, black 12%);
+  /* Same field as everywhere else in the app (see "Controls" in app.css). */
+  min-height: var(--ctl-h);
+  border-radius: var(--r-sm);
+  border: 1px solid var(--border-2);
+  background: var(--bg);
   color: var(--text);
-  padding: 11px 13px;
+  padding: 0 12px;
   font: inherit;
+  font-size: 13px;
 }
 
 .selector-search::placeholder,
@@ -845,17 +849,38 @@
   box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 11%, transparent);
 }
 
+/* The app's buttons (see "Controls" in app.css): Refrescar is a normal action,
+   Aplicar is what the dialog is for. They used to share one tinted look, so
+   nothing said which of the two was the point. */
 .refresh-btn,
 .apply-btn {
-  border: 1px solid color-mix(in srgb, var(--accent) 32%, var(--border) 68%);
-  background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 14%, transparent), color-mix(in srgb, var(--accent) 6%, transparent));
+  min-height: var(--ctl-h);
+  border: 1px solid var(--border-2);
+  background: var(--surface-2);
   color: var(--text);
-  border-radius: 14px;
+  border-radius: var(--r-sm);
   padding: 0 14px;
   font: inherit;
-  font-weight: 600;
+  font-size: 13px;
+  font-weight: 500;
   cursor: pointer;
   white-space: nowrap;
+  transition: background 0.15s, border-color 0.15s;
+}
+.refresh-btn:hover:not(:disabled) {
+  background: var(--surface-3);
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border-2));
+}
+.apply-btn {
+  background: var(--accent);
+  border-color: transparent;
+  color: #14121f;
+  font-weight: 600;
+  padding: 0 18px;
+}
+:global(:root.light) .apply-btn { color: #fff; }
+.apply-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 88%, white);
 }
 
 .refresh-btn:disabled,
@@ -887,7 +912,7 @@
   width: 100%;
   padding: 9px 11px;
   border: 1px solid transparent;
-  border-radius: 12px;
+  border-radius: var(--r-sm);
   background: transparent;
   color: var(--text-2);
   font: inherit;
@@ -915,7 +940,7 @@
   /* No top padding: the sticky header pins to the padding edge, and rows
      scrolling under it showed through that strip. */
   padding: 0 4px 4px;
-  border-radius: 16px;
+  border-radius: var(--r);
   border: 1px solid var(--border);
   background: color-mix(in srgb, var(--surface-2) 82%, black 18%);
 }
@@ -926,7 +951,7 @@
   align-items: center;
   gap: 10px;
   padding: 8px 8px 8px 12px;
-  border-radius: 12px;
+  border-radius: var(--r-sm);
   border: 1px solid transparent;
 }
 .thead {
@@ -983,7 +1008,7 @@
   height: 22px;
   align-items: center;
   justify-content: center;
-  border-radius: 7px;
+  border-radius: var(--r-xs);
   color: color-mix(in srgb, var(--accent) 75%, var(--text-2));
   background: color-mix(in srgb, var(--accent) 10%, transparent);
 }
@@ -997,7 +1022,7 @@
   width: 30px;
   height: 30px;
   border: 0;
-  border-radius: 10px;
+  border-radius: var(--r-sm);
   background: transparent;
   color: var(--text-3);
   font-size: 17px;
@@ -1052,7 +1077,7 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  border-radius: 10px;
+  border-radius: var(--r-sm);
   border: 1px solid transparent;
   padding: 4px 10px;
   font-size: 12px;
