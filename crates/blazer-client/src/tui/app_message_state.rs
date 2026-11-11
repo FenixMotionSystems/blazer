@@ -340,8 +340,8 @@ mod reminder_dispatch_tests {
         // the model. It waits below, in the queue, like any queued message.
         assert!(app.active_session().unwrap().messages.is_empty());
         assert_eq!(
-            app.queued_command_preview().as_deref(),
-            Some("Mira esta captura (+1 img)")
+            app.queued_command_previews(1).as_slice(),
+            ["Mira esta captura (+1 img)"]
         );
         let waiting = app.active_session().unwrap().injection_box.take_ready();
         assert_eq!(waiting.len(), 1);
@@ -401,6 +401,109 @@ mod reminder_dispatch_tests {
             "recalled is not delivered"
         );
         assert!(app.command_queue.is_empty());
+    }
+
+    /// Queue labels in delivery order. Draining and pushing back in that order
+    /// keeps the queue as it was (same priorities, same FIFO order).
+    fn queue_texts(app: &mut App) -> Vec<String> {
+        let drained = app.command_queue.drain();
+        let labels = drained
+            .iter()
+            .map(|command| match command {
+                QueuedCommand::SlashCommand(text)
+                | QueuedCommand::UserMessage(text)
+                | QueuedCommand::Steer(text) => text.clone(),
+                QueuedCommand::UserTurn { text, .. }
+                | QueuedCommand::Reminder { text, .. } => text.clone(),
+            })
+            .collect();
+        for command in drained {
+            app.command_queue.push(command, CommandPriority::Normal);
+        }
+        labels
+    }
+
+    // Reported 2026-11-11: Ctrl+T overwrote whatever the person was writing,
+    // so the draft was lost. It now rotates: the box goes to the back of the
+    // queue and the first queued item comes into the box.
+    #[test]
+    fn rotating_the_queue_walks_every_message_and_keeps_the_draft() {
+        let mut app = App::default();
+        app.command_queue.push(
+            QueuedCommand::UserMessage("A".into()),
+            CommandPriority::Normal,
+        );
+        app.command_queue.push(
+            QueuedCommand::UserMessage("B".into()),
+            CommandPriority::Normal,
+        );
+        {
+            let session = app.active_session_mut().unwrap();
+            session.input = "borrador".into();
+            session.input_cursor = session.input.len();
+        }
+
+        assert!(app.queue_next_command_into_input());
+        assert_eq!(app.active_session().unwrap().input, "A");
+        assert_eq!(queue_texts(&mut app), ["B", "borrador"]);
+
+        assert!(app.queue_next_command_into_input());
+        assert_eq!(app.active_session().unwrap().input, "B");
+        assert_eq!(queue_texts(&mut app), ["borrador", "A"]);
+
+        assert!(app.queue_next_command_into_input());
+        assert_eq!(app.active_session().unwrap().input, "borrador");
+        assert_eq!(queue_texts(&mut app), ["A", "B"]);
+
+        // Another press starts the lap over, with nothing lost or repeated.
+        assert!(app.queue_next_command_into_input());
+        assert_eq!(app.active_session().unwrap().input, "A");
+        assert_eq!(queue_texts(&mut app), ["B", "borrador"]);
+    }
+
+    #[test]
+    fn rotating_keeps_the_drafts_pending_image_with_it() {
+        let mut app = App::default();
+        app.command_queue.push(
+            QueuedCommand::UserMessage("A".into()),
+            CommandPriority::Normal,
+        );
+        {
+            let session = app.active_session_mut().unwrap();
+            session.input = "con imagen".into();
+            session.input_cursor = session.input.len();
+            session.pending_images.push(ImageAttachment {
+                path: "/tmp/draft.png".into(),
+                mime_type: "image/png".into(),
+            });
+        }
+
+        assert!(app.queue_next_command_into_input());
+        assert_eq!(app.active_session().unwrap().input, "A");
+        assert!(
+            app.active_session().unwrap().pending_images.is_empty(),
+            "the image travelled with the draft"
+        );
+
+        assert!(app.queue_next_command_into_input());
+        let session = app.active_session().unwrap();
+        assert_eq!(session.input, "con imagen");
+        assert_eq!(session.pending_images.len(), 1);
+        assert_eq!(session.pending_images[0].path, "/tmp/draft.png");
+    }
+
+    #[test]
+    fn with_an_empty_box_ctrl_t_still_just_takes_the_first() {
+        let mut app = App::default();
+        app.command_queue.push(
+            QueuedCommand::UserMessage("A".into()),
+            CommandPriority::Normal,
+        );
+
+        assert!(app.queue_next_command_into_input());
+        assert_eq!(app.active_session().unwrap().input, "A");
+        assert!(app.command_queue.is_empty());
+        assert!(app.active_session().unwrap().pending_images.is_empty());
     }
 
     // Reported 2026-09-23: reminders never entered the arrow-key history, so

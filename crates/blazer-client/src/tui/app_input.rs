@@ -255,36 +255,52 @@ impl App {
         true
     }
 
-    pub(super) fn queued_command_preview(&self) -> Option<String> {
-        let queued = self.command_queue.peek()?;
-        let summary = match queued {
-            QueuedCommand::SlashCommand(cmd) => format!("slash {}", cmd),
-            QueuedCommand::UserMessage(message) => message,
-            QueuedCommand::UserTurn { text, images }
-            | QueuedCommand::Reminder { text, images, .. } => {
-                if images.is_empty() {
-                    text
-                } else {
-                    format!("{text} (+{} img)", images.len())
-                }
+    /// The next `limit` queued commands, already shortened for the queue rows.
+    pub(super) fn queued_command_previews(&self, limit: usize) -> Vec<String> {
+        let mut previews: Vec<String> = self
+            .command_queue
+            .peek_up_to(limit)
+            .iter()
+            .map(queued_command_summary)
+            .collect();
+        // Saying why the next one has not gone yet, rather than looking stuck:
+        // the queue is shared by the app and this entry belongs to another panel.
+        if let (Some(first), Some(origin)) = (previews.first_mut(), self.command_queue.peek_origin())
+        {
+            if Some(&origin) != self.active_session_id.as_ref() {
+                *first = format!("{first} · {}", tr!(self, "queue-waiting-elsewhere"));
             }
-            QueuedCommand::Steer(text) => format!("steer: {}", text),
-        };
-        // Saying why it has not gone yet, rather than looking stuck: the queue
-        // is shared by the app and this entry belongs to another panel.
-        let summary = match self.command_queue.peek_origin() {
-            Some(origin) if Some(&origin) != self.active_session_id.as_ref() => {
-                format!("{summary} · {}", tr!(self, "queue-waiting-elsewhere"))
-            }
-            _ => summary,
-        };
-        Some(truncate_inline(&summary, 120))
+        }
+        previews
     }
 
     pub(super) fn queue_next_command_into_input(&mut self) -> bool {
+        // Nothing to rotate in: leave the box exactly as the person left it.
         let Some(next) = self.command_queue.pop() else {
             return false;
         };
+
+        // Take the box out before putting the next item in it, and send it to
+        // the back of the queue so Ctrl+T can walk the whole queue without
+        // losing the draft. Images travel with their text.
+        let (draft_text, draft_images) = match self.active_session_mut() {
+            Some(session) => (
+                std::mem::take(&mut session.input),
+                std::mem::take(&mut session.pending_images),
+            ),
+            None => (String::new(), Vec::new()),
+        };
+        if !draft_text.is_empty() || !draft_images.is_empty() {
+            // The draft was being written in this panel, so it belongs to it.
+            self.command_queue.push_from(
+                QueuedCommand::UserTurn {
+                    text: draft_text,
+                    images: draft_images,
+                },
+                CommandPriority::Normal,
+                self.active_session_id.as_deref(),
+            );
+        }
 
         match next {
             QueuedCommand::SlashCommand(cmd) | QueuedCommand::UserMessage(cmd) => {
@@ -312,6 +328,23 @@ impl App {
         }
         true
     }
+}
+
+fn queued_command_summary(queued: &QueuedCommand) -> String {
+    let summary = match queued {
+        QueuedCommand::SlashCommand(cmd) => format!("slash {}", cmd),
+        QueuedCommand::UserMessage(message) => message.clone(),
+        QueuedCommand::UserTurn { text, images }
+        | QueuedCommand::Reminder { text, images, .. } => {
+            if images.is_empty() {
+                text.clone()
+            } else {
+                format!("{text} (+{} img)", images.len())
+            }
+        }
+        QueuedCommand::Steer(text) => format!("steer: {}", text),
+    };
+    truncate_inline(&summary, 120)
 }
 
 /// Title and body of the held-arrow hint, in the session's language. Pure, so
