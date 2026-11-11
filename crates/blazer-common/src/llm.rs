@@ -2413,6 +2413,36 @@ pub struct OpenAiCompatModelEntry {
     pub id: String,
 }
 
+/// A provider answered `/models` with a non-success HTTP status. Kept as a
+/// concrete type (instead of folding the status into a message) so callers can
+/// tell "this provider has no /models endpoint" (404/405) from a real failure
+/// (401/403, server error) without parsing text.
+#[derive(Debug)]
+pub struct ProviderModelsHttpError {
+    pub status: u16,
+    pub body: String,
+}
+
+impl ProviderModelsHttpError {
+    /// The provider simply does not expose a model list. Adding it should
+    /// still work; the user types the model by hand.
+    pub fn is_missing_endpoint(&self) -> bool {
+        matches!(self.status, 404 | 405)
+    }
+}
+
+impl std::fmt::Display for ProviderModelsHttpError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "provider returned HTTP {}: {}",
+            self.status, self.body
+        )
+    }
+}
+
+impl std::error::Error for ProviderModelsHttpError {}
+
 /// The model list plus whatever context sizes the endpoint declared.
 ///
 /// Split from `fetch_openai_compat_models` rather than replacing it: most
@@ -2463,11 +2493,11 @@ async fn fetch_models_inner(
     let body = response.text().await.unwrap_or_default();
     if !status.is_success() {
         let snippet = body.chars().take(240).collect::<String>();
-        return Err(anyhow!(
-            "provider returned HTTP {}: {}",
-            status.as_u16(),
-            snippet
-        ));
+        return Err(ProviderModelsHttpError {
+            status: status.as_u16(),
+            body: snippet,
+        }
+        .into());
     }
 
     let parsed: OpenAiCompatModelsResponse = serde_json::from_str(&body)

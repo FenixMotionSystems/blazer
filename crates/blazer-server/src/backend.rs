@@ -8,7 +8,7 @@ use tokio::sync::RwLock;
 
 use blazer_common::llm::{
     create_provider, fetch_openai_compat_models, DirectProviderCatalogEntry, LlmProvider,
-    DIRECT_PROVIDER_PRESETS,
+    ProviderModelsHttpError, DIRECT_PROVIDER_PRESETS,
 };
 use blazer_common::{remove_provider_credential, resolve_provider_api_key, store_provider_api_key};
 
@@ -644,6 +644,22 @@ pub struct AddProviderRequest {
     /// "video"). Needed for providers the catalogue does not list.
     #[serde(default)]
     pub input_modalities: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AddProviderResponse {
+    pub provider_id: String,
+    /// What the provider's `/models` answered. Empty when a model was named
+    /// explicitly (nothing was fetched) or when the provider has no such
+    /// endpoint (see `needs_manual_model`).
+    pub models: Vec<String>,
+    /// The provider answered 404/405 to `/models`, so it was saved without a
+    /// model and the user has to type one by hand.
+    pub needs_manual_model: bool,
+    /// The whole backend snapshot, nested so readers of the previous
+    /// add-provider body still find what they expect.
+    pub state: BackendStateView,
 }
 
 fn deserialize_provider_source_hint<'de, D>(
@@ -1934,7 +1950,7 @@ impl BackendManager {
 
     /// Añade un preset conocido (de `DIRECT_PROVIDER_PRESETS`) al runtime del server,
     /// o crea un provider custom/local/LAN con endpoint configurable.
-    pub async fn add_provider(&self, request: AddProviderRequest) -> Result<BackendStateView> {
+    pub async fn add_provider(&self, request: AddProviderRequest) -> Result<AddProviderResponse> {
         let id = request.id.trim().to_lowercase();
         if id.is_empty() {
             return Err(anyhow!("provider id cannot be empty"));
@@ -1998,15 +2014,11 @@ impl BackendManager {
             || model_name.is_some()
             || api_key_env.is_some();
 
-        if let Some(ref key) = api_key {
-            let _ = store_provider_api_key(&self.auth_primary_namespace, &id, key);
-        }
-
         let mut config = if manual_provider {
             let base_url = base_url
                 .ok_or_else(|| anyhow!("base_url is required when creating a custom provider"))?;
-            let model_name = model_name
-                .ok_or_else(|| anyhow!("model_name is required when creating a custom provider"))?;
+            // No model is fine: the provider is saved empty and `/models` is
+            // asked for its list below.
             let source = request
                 .source
                 .unwrap_or_else(|| ProviderSource::infer_from_base_url(&base_url));
@@ -2018,8 +2030,8 @@ impl BackendManager {
                 first_byte_timeout_secs: None,
                 silence_timeout_secs: None,
                 base_url,
-                model_name: Some(model_name.clone()),
-                models: vec![model_name],
+                models: model_name.iter().cloned().collect(),
+                model_name: model_name.clone(),
                 removed_models: Vec::new(),
                 model_context_sizes: BTreeMap::new(),
                 model_output_tokens: BTreeMap::new(),
@@ -2119,6 +2131,32 @@ impl BackendManager {
             }
         }
 
+        // With no model chosen, ask the provider for its list before saving
+        // anything. A real failure (bad key, dead host, timeout) aborts the add
+        // with the provider's own message so no half-configured record is left
+        // behind; only "this provider has no /models endpoint" saves it empty.
+        let mut fetched_models = Vec::new();
+        let mut needs_manual_model = false;
+        if config.model_name.is_none() {
+            let provider_config = config.to_provider_config_for(&id);
+            match fetch_openai_compat_models(&provider_config).await {
+                Ok(models) => {
+                    fetched_models =
+                        merge_fetched_models(Vec::new(), models, &config.removed_models);
+                    config.models = fetched_models.clone();
+                }
+                Err(error) => {
+                    let missing_endpoint = error
+                        .downcast_ref::<ProviderModelsHttpError>()
+                        .is_some_and(ProviderModelsHttpError::is_missing_endpoint);
+                    if !missing_endpoint {
+                        return Err(error);
+                    }
+                    needs_manual_model = true;
+                }
+            }
+        }
+
         let runtime = Self::build_runtime_provider(&id, config.clone(), &self.auth_namespaces)?;
 
         {
@@ -2127,15 +2165,32 @@ impl BackendManager {
         }
 
         persist_provider_config(&id, &config)?;
+
+        // Only now that the provider is known to be saved: a failed add must
+        // not leave a credential for a provider that does not exist.
+        if let Some(ref key) = api_key {
+            let _ = store_provider_api_key(&self.auth_primary_namespace, &id, key);
+        }
+
         self.configured_provider_ids
             .write()
             .await
             .insert(id.clone());
 
-        // Activar el nuevo provider
-        *self.active_provider_id.write().await = id;
+        // A provider with no model cannot be the active one: a chat request
+        // would fall back to the client's "local-model" and fail in a way that
+        // points nowhere. Leave the previous active provider in place.
+        if config.model_name.is_some() {
+            *self.active_provider_id.write().await = id.clone();
+        }
 
-        self.snapshot().await
+        let state = self.snapshot().await?;
+        Ok(AddProviderResponse {
+            provider_id: id,
+            models: fetched_models,
+            needs_manual_model,
+            state,
+        })
     }
 
     pub async fn remove_provider(&self, id: &str) -> Result<BackendStateView> {
@@ -2930,6 +2985,255 @@ pub(crate) mod tests {
                 "video".to_string()
             ])
         );
+    }
+
+    // ── add-provider without a model ────────────────────────────────────────
+
+    /// A local stand-in for a provider's `/v1/models` endpoint, so no test
+    /// touches the network.
+    async fn fake_models_endpoint(status: &'static str, body: &'static str) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(reply.as_bytes()).await;
+            }
+        });
+        format!("http://{addr}/v1")
+    }
+
+    fn add_without_model_request(id: &str, base_url: String) -> AddProviderRequest {
+        AddProviderRequest {
+            id: id.to_string(),
+            label: Some(id.to_string()),
+            provider: Some("openai_compat".to_string()),
+            source: None,
+            base_url: Some(base_url),
+            model_name: None,
+            api_key: Some("sk-secret".to_string()),
+            api_key_env: None,
+            vision_supported: None,
+            input_modalities: None,
+        }
+    }
+
+    fn manager_with_local_provider() -> BackendManager {
+        let mut config = Config::default();
+        config.backend.active_provider = Some("local".into());
+        config
+            .providers
+            .insert("local".into(), local_provider("Local", "ornith-1.0-35b"));
+        BackendManager::new(&config).unwrap()
+    }
+
+    #[tokio::test]
+    async fn adding_a_provider_without_a_model_fetches_its_models_and_keeps_the_active_one() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-no-model.json");
+        let auth_path = unique_temp_path("auth-no-model.json");
+        let routes_path = unique_temp_path("routes-no-model.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        // The API repeats `alpha`: the list must come back deduplicated.
+        let base_url = fake_models_endpoint(
+            "200 OK",
+            r#"{"data":[{"id":"alpha"},{"id":"beta"},{"id":"alpha"}]}"#,
+        )
+        .await;
+        let manager = manager_with_local_provider();
+
+        let response = manager
+            .add_provider(add_without_model_request("fresh", base_url))
+            .await
+            .unwrap();
+
+        assert_eq!(response.provider_id, "fresh");
+        assert_eq!(
+            response.models,
+            vec!["alpha".to_string(), "beta".to_string()]
+        );
+        assert!(!response.needs_manual_model);
+        assert_eq!(response.state.active_provider_id, "local");
+
+        let fresh = response
+            .state
+            .providers
+            .iter()
+            .find(|provider| provider.id == "fresh")
+            .expect("the provider was added");
+        assert_eq!(fresh.active_model, None);
+        assert_eq!(
+            fresh.models,
+            vec!["alpha".to_string(), "beta".to_string()]
+        );
+
+        let persisted = blazer_common::providers_store::load_at(&providers_path);
+        let entry = persisted
+            .iter()
+            .find(|entry| entry.id == "fresh")
+            .expect("the provider was persisted");
+        assert_eq!(entry.default_model, None);
+        assert_eq!(
+            entry.models,
+            vec!["alpha".to_string(), "beta".to_string()]
+        );
+
+        // The wire shape the web will read: the old snapshot under `state`
+        // plus the new fields at the top level.
+        let value = serde_json::to_value(&response).unwrap();
+        assert!(value.get("providerId").is_some());
+        assert!(value.get("models").is_some());
+        assert!(value.get("needsManualModel").is_some());
+        assert_eq!(
+            value
+                .get("state")
+                .and_then(|state| state.get("activeProviderId"))
+                .and_then(|id| id.as_str()),
+            Some("local")
+        );
+    }
+
+    #[tokio::test]
+    async fn adding_a_provider_without_a_model_and_a_bad_key_saves_nothing() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-bad-key.json");
+        let auth_path = unique_temp_path("auth-bad-key.json");
+        let routes_path = unique_temp_path("routes-bad-key.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let base_url = fake_models_endpoint(
+            "401 Unauthorized",
+            r#"{"error":"invalid api key"}"#,
+        )
+        .await;
+        let manager = manager_with_local_provider();
+
+        let error = manager
+            .add_provider(add_without_model_request("fresh", base_url))
+            .await
+            .expect_err("a real provider failure must not be swallowed");
+
+        // The provider's own message, not a generic "could not add".
+        assert!(error.to_string().contains("HTTP 401"), "{error}");
+        assert!(error.to_string().contains("invalid api key"), "{error}");
+
+        assert!(
+            !manager
+                .configured_provider_ids
+                .read()
+                .await
+                .contains("fresh"),
+            "a failed add must not leave the provider configured"
+        );
+        assert!(
+            !manager.providers.read().await.contains_key("fresh"),
+            "a failed add must not leave the provider in memory"
+        );
+        let persisted = blazer_common::providers_store::load_at(&providers_path);
+        assert!(!persisted.iter().any(|entry| entry.id == "fresh"));
+        let auth = std::fs::read_to_string(&auth_path).unwrap_or_default();
+        assert!(
+            !auth.contains("sk-secret"),
+            "a failed add must not store the credential either"
+        );
+    }
+
+    #[tokio::test]
+    async fn adding_a_provider_with_a_model_still_activates_it_without_fetching() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-with-model.json");
+        let auth_path = unique_temp_path("auth-with-model.json");
+        let routes_path = unique_temp_path("routes-with-model.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let manager = manager_with_local_provider();
+        // Port 9 is the discard port: if this path tried to fetch `/models`
+        // the add would fail instead of activating the provider.
+        let request = AddProviderRequest {
+            id: "fresh".into(),
+            label: Some("Fresh".into()),
+            provider: Some("openai_compat".into()),
+            source: None,
+            base_url: Some("http://127.0.0.1:9/v1".into()),
+            model_name: Some("alpha".into()),
+            api_key: None,
+            api_key_env: None,
+            vision_supported: None,
+            input_modalities: None,
+        };
+
+        let response = manager.add_provider(request).await.unwrap();
+
+        assert_eq!(response.state.active_provider_id, "fresh");
+        assert_eq!(response.state.active_model.as_deref(), Some("alpha"));
+        assert!(response.models.is_empty());
+        assert!(!response.needs_manual_model);
+    }
+
+    #[tokio::test]
+    async fn adding_a_provider_without_a_models_endpoint_saves_it_and_asks_for_a_manual_model() {
+        let _guard = env_lock().lock().unwrap();
+        let providers_path = unique_temp_path("providers-no-models.json");
+        let auth_path = unique_temp_path("auth-no-models.json");
+        let routes_path = unique_temp_path("routes-no-models.json");
+        let _providers_env = EnvOverride::set("BLAZER_PROVIDERS_FILE", &providers_path);
+        let _auth_env = EnvOverride::set("BLAZER_AUTH_FILE", &auth_path);
+        let _routes_env = EnvOverride::set("BLAZER_ROUTES_FILE", &routes_path);
+
+        let manager = manager_with_local_provider();
+
+        // Both "this endpoint does not exist" statuses mean the same thing.
+        for (index, status) in ["404 Not Found", "405 Method Not Allowed"]
+            .into_iter()
+            .enumerate()
+        {
+            let id = format!("fresh-{index}");
+            let base_url = fake_models_endpoint(status, "{}").await;
+            let response = manager
+                .add_provider(add_without_model_request(&id, base_url))
+                .await
+                .unwrap();
+
+            assert_eq!(response.provider_id, id);
+            assert!(
+                response.needs_manual_model,
+                "a provider without /models needs a model typed by hand"
+            );
+            assert!(response.models.is_empty());
+            assert_eq!(response.state.active_provider_id, "local");
+
+            let added = response
+                .state
+                .providers
+                .iter()
+                .find(|provider| provider.id == id)
+                .expect("the provider was saved anyway");
+            assert_eq!(added.active_model, None);
+            assert!(added.models.is_empty());
+
+            let persisted = blazer_common::providers_store::load_at(&providers_path);
+            let entry = persisted
+                .iter()
+                .find(|entry| entry.id == id)
+                .expect("the provider was persisted anyway");
+            assert_eq!(entry.default_model, None);
+            assert!(entry.models.is_empty());
+        }
     }
 
     fn catalog_entry(
