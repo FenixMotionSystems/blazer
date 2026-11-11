@@ -641,6 +641,9 @@ impl AgentBuilder {
         // back at 240k — bigger. The token counters had always started here
         // (`last_compaction_index`); this loader was the one place that did not.
         let conversation_start = crate::session::last_compaction_index(&entries).unwrap_or(0);
+        // Undone compactions are still present in the file; the reload must
+        // skip them exactly as the start index does.
+        let undone_compactions = crate::session::undone_compaction_parts(&entries);
         let mut pending_images: Vec<ImageAttachment> = Vec::new();
         // Where the turn being rebuilt began: its `WireTurn`, when there is
         // one, replaces everything rebuilt from here (see SessionEntry::WireTurn).
@@ -718,9 +721,13 @@ impl AgentBuilder {
                 }
                 SessionEntry::Compaction {
                     summary,
+                    part,
                     replay_history,
                     ..
                 } => {
+                    if undone_compactions.contains(part) {
+                        continue;
+                    }
                     // The history is replaced: a turn begun before this has no
                     // place left to put its wire copy.
                     wire_turn_mark = None;
@@ -749,7 +756,8 @@ impl AgentBuilder {
                 | SessionEntry::SessionMeta { .. }
                 | SessionEntry::Migration { .. }
                 | SessionEntry::LlmCallUsage { .. }
-                | SessionEntry::CompactionLink { .. } => {}
+                | SessionEntry::CompactionLink { .. }
+                | SessionEntry::CompactionUndo { .. } => {}
             }
         }
         let persisted_entries = session.load()?;
@@ -2322,6 +2330,95 @@ mod tests {
         assert!(
             tokens < agent.compaction_config.max_context_tokens,
             "reloaded history must not be over the window: {tokens} tokens"
+        );
+    }
+
+    /// F, 2026-11-11: the emergency threw the session away; the JSONL still
+    /// has everything. `/compact undo` appends a marker and the next load
+    /// starts above the undone emergencies again. Two consecutive emergencies
+    /// (the real shape: the second one did not help) must both be undone by
+    /// one command, or the reload would still start from the first one's
+    /// truncated replay.
+    #[test]
+    fn undoing_the_emergencies_brings_back_the_267_messages() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let session_id = "undo-emergency-267";
+        let mut store = crate::session::SessionStore::new_in_dir(dir.path(), session_id).unwrap();
+
+        for index in 0..267 {
+            store
+                .append(&SessionEntry::User {
+                    content: format!("mensaje {index}"),
+                    ts: format!("t{index}"),
+                    kind: None,
+                })
+                .unwrap();
+        }
+        let post_emergency: Vec<blazer_common::llm::ChatMessage> = (257..267)
+            .map(|index| blazer_common::llm::ChatMessage::text("user", format!("mensaje {index}")))
+            .collect();
+        for part in 1..=2 {
+            store
+                .append(&SessionEntry::Compaction {
+                    summary: String::new(),
+                    part,
+                    ts: format!("compaction-{part}"),
+                    rung: Some(crate::context_metrics::CompactionLevel::Emergency),
+                    trigger: Some(crate::session::CompactionTrigger::Overflow),
+                    report: Some(crate::session::CompactionReport {
+                        rung: crate::context_metrics::CompactionLevel::Emergency,
+                        trigger: crate::session::CompactionTrigger::Overflow,
+                        messages_before: if part == 1 { 267 } else { 609 },
+                        messages_after: 11,
+                        tokens_before: 134_298,
+                        tokens_after: 604,
+                        dropped: "emergencia".into(),
+                        error: None,
+                    }),
+                    replay_history: Some(post_emergency.clone()),
+                })
+                .unwrap();
+        }
+
+        let build = || {
+            let (event_tx, _event_rx) = mpsc::channel(8);
+            AgentBuilder::new()
+                .main_provider(Arc::new(FakeLlmProvider {
+                    response: "ok".into(),
+                }))
+                .session_store_dir(dir.path().to_path_buf())
+                .session_id(session_id.to_string())
+                .workspace_dir(dir.path().to_path_buf())
+                .build(event_tx)
+                .expect("agent rebuilds from the stored session")
+        };
+
+        let before = build();
+        assert_eq!(
+            before.history.len(),
+            post_emergency.len(),
+            "without undo the reload starts at the last emergency"
+        );
+
+        let report = crate::session::undo_last_emergency_compaction(dir.path(), session_id)
+            .unwrap()
+            .expect("there is an emergency to undo");
+        assert_eq!(report.parts, vec![1, 2]);
+
+        let after = build();
+        assert_eq!(
+            after.history.len(),
+            267,
+            "the original conversation is back"
+        );
+        assert_eq!(after.history[0].content, "mensaje 0");
+        assert_eq!(after.history[266].content, "mensaje 266");
+
+        // And a second undo has nothing left to do.
+        assert!(
+            crate::session::undo_last_emergency_compaction(dir.path(), session_id)
+                .unwrap()
+                .is_none()
         );
     }
 }

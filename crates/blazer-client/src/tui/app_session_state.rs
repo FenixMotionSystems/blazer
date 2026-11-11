@@ -144,7 +144,9 @@ impl App {
         match cmd.split_whitespace().next().unwrap_or_default() {
             "/compact" | "/cmp" => {
                 // Compaction rewrites the transcript and runs a model turn on it.
-                if self.active_session_is_read_only() {
+                if cmd.split_whitespace().nth(1) == Some("undo") {
+                    self.undo_last_emergency_compaction_command();
+                } else if self.active_session_is_read_only() {
                     self.push_read_only_session_notice();
                 } else {
                     self.trigger_manual_compact().await;

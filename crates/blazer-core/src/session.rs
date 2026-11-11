@@ -233,6 +233,13 @@ pub enum SessionEntry {
         parent_session_id: String,
         ts: String,
     },
+    /// Marks one or more persisted compactions as undone, without deleting
+    /// anything from the JSONL (the file is append-only by design).
+    ///
+    /// Written by `/compact undo` after an emergency emptied a session by
+    /// mistake. The reload skips the named parts, so the conversation starts
+    /// above the undone marker again and the original text comes back whole.
+    CompactionUndo { parts: Vec<u32>, ts: String },
 }
 
 // =============================================================================
@@ -1763,9 +1770,96 @@ pub struct SessionLatestTokenUsage {
 /// the history loader did not, which is why compaction freed nothing that
 /// outlived the turn.
 pub fn last_compaction_index(entries: &[SessionEntry]) -> Option<usize> {
+    let undone = undone_compaction_parts(entries);
+    entries.iter().rposition(|e| match e {
+        SessionEntry::Compaction { part, .. } => !undone.contains(part),
+        _ => false,
+    })
+}
+
+/// Which compaction `part`s the session has explicitly undone.
+///
+/// Undo is an appended marker, never a deletion: the JSONL is the only copy of
+/// what the emergency threw away, so the original entries must stay intact.
+pub fn undone_compaction_parts(entries: &[SessionEntry]) -> std::collections::HashSet<u32> {
     entries
         .iter()
-        .rposition(|e| matches!(e, SessionEntry::Compaction { .. }))
+        .filter_map(|entry| match entry {
+            SessionEntry::CompactionUndo { parts, .. } => Some(parts.iter().copied()),
+            _ => None,
+        })
+        .flatten()
+        .collect()
+}
+
+/// What `/compact undo` did, for the message shown to the person.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompactionUndoReport {
+    /// The compaction `part`s now marked as undone.
+    pub parts: Vec<u32>,
+}
+
+/// Mark the last emergency compaction — and the useless emergency rungs that
+/// immediately preceded it — as undone.
+///
+/// The 2026-11-11 session got three emergencies in a row (267 → 11, then
+/// 609 → 509, then another). Undoing only the last one would leave the reload
+/// starting from the previous truncated replay, so the whole consecutive run
+/// is undone together: that is the unit a person means by "put my session
+/// back". Nothing is deleted; a `CompactionUndo` entry is appended and the
+/// next load skips the named parts.
+pub fn undo_last_emergency_compaction(
+    base_dir: &Path,
+    session_id: &str,
+) -> anyhow::Result<Option<CompactionUndoReport>> {
+    let mut store = SessionStore::new_in_dir(base_dir, session_id)?;
+    let entries = store.load()?;
+    let already_undone = undone_compaction_parts(&entries);
+    let Some(last) = entries.iter().rposition(|entry| {
+        matches!(
+            entry,
+            SessionEntry::Compaction {
+                rung: Some(crate::context_metrics::CompactionLevel::Emergency),
+                part,
+                ..
+            } if !already_undone.contains(part)
+        )
+    }) else {
+        return Ok(None);
+    };
+
+    let mut parts = Vec::new();
+    for entry in entries[..=last].iter().rev() {
+        match entry {
+            SessionEntry::Compaction {
+                rung: Some(crate::context_metrics::CompactionLevel::Emergency),
+                part,
+                ..
+            } if !already_undone.contains(part) => parts.push(*part),
+            // Bookkeeping does not break the run of emergencies.
+            SessionEntry::SkillLoaded { .. }
+            | SessionEntry::Migration { .. }
+            | SessionEntry::LlmCallUsage { .. }
+            | SessionEntry::SessionMeta { .. }
+            | SessionEntry::SessionStart { .. }
+            | SessionEntry::CompactionUndo { .. }
+            | SessionEntry::CompactionLink { .. }
+            | SessionEntry::Artifact { .. }
+            | SessionEntry::Attachment { .. } => {}
+            // Anything that actually took part in the conversation means the
+            // run is over; do not undo a mixed Auto/Emergency climb blindly.
+            _ => break,
+        }
+    }
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    parts.sort_unstable();
+    store.append(&SessionEntry::CompactionUndo {
+        parts: parts.clone(),
+        ts: now_ts(),
+    })?;
+    Ok(Some(CompactionUndoReport { parts }))
 }
 
 /// Sum all token counts from `SessionEntry::Assistant` entries.
@@ -2659,7 +2753,9 @@ fn protocol_session_from_entries(
                     timestamp: updated_at,
                 });
             }
-            SessionEntry::CompactionLink { .. } | SessionEntry::LlmCallUsage { .. } => {}
+            SessionEntry::CompactionLink { .. }
+            | SessionEntry::LlmCallUsage { .. }
+            | SessionEntry::CompactionUndo { .. } => {}
         }
     }
 
