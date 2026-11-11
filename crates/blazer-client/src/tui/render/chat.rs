@@ -71,7 +71,7 @@ struct PendingClickable {
 /// BELOW the one under the pointer: clicking «2» opened «3, deny with a reason»
 /// (2026-11-11). ratatui's `line_count` is the measure the paint uses, so it is
 /// the measure the regions have to use too.
-fn tail_line_rows(line: &Line<'static>, width: u16) -> u16 {
+fn tail_line_rows(line: &Line<'_>, width: u16) -> u16 {
     if width == 0 {
         return 1;
     }
@@ -79,6 +79,18 @@ fn tail_line_rows(line: &Line<'static>, width: u16) -> u16 {
         .wrap(Wrap { trim: false })
         .line_count(width)
         .max(1) as u16
+}
+
+/// Rows a run of lines paints at `width`. A card's zone has to match what the
+/// paragraph paints, not what `visual_height_of` estimates: dividing the
+/// display width undercounts the moment word wrapping leaves a gap at the end
+/// of a row, and the card's last row then fell outside its own clickable.
+fn painted_rows(lines: &[Line<'_>], width: u16) -> u16 {
+    lines
+        .iter()
+        .map(|line| tail_line_rows(line, width))
+        .sum::<u16>()
+        .max(1)
 }
 
 /// Everything `build_message_lines` needs to render ONE message in
@@ -567,14 +579,10 @@ fn build_message_lines(
             if skill_loaded.is_some() {
                 // A note has nothing behind it: no fold, no [diff].
             } else if is_read_only {
-                // ReadFile: no toggle, no diff - just shows inline content always
+                // ReadFile: no diff button - just shows inline content always
             } else {
-                // Other tools: toggle arrow + [diff] button
-                let arrow = if is_collapsed { "▶" } else { "▼" };
-                header_spans.insert(
-                    0,
-                    Span::styled(format!("{} ", arrow), Style::default().fg(status_color)),
-                );
+                // Other tools: the [diff] hint, now only a label: the whole
+                // card opens the result, so it needs no zone of its own.
                 header_spans.push(Span::styled(
                     format!("  {}", tr!(app, "diff-label")),
                     Style::default().fg(theme.accent),
@@ -592,25 +600,8 @@ fn build_message_lines(
 
             let tool_line = Line::from(header_spans);
 
-            // All tool RESULTS are clickable to open the full modal. A note has
-            // no result to open, so it stays inert: a line that pops a modal
-            // full of raw JSON would be a broken promise, not a note.
-            if skill_loaded.is_none() {
-                pending_clickables.push(PendingClickable {
-                    y_offset: base_y + current_y,
-                    height: 1,
-                    action: ClickAction::OpenToolModal(tool.clone()),
-                });
-                // Non-read-only tools also get a toggle region for inline expand
-                if !is_read_only {
-                    pending_clickables.push(PendingClickable {
-                        y_offset: base_y + current_y,
-                        height: 1,
-                        action: ClickAction::ToggleTool(tool.id.clone()),
-                    });
-                }
-            }
-
+            let card_start_y = current_y;
+            let card_line_start = lines.len();
             current_y += visual_height_of(&tool_line, inner.width as usize);
             lines.push(tool_line);
 
@@ -837,6 +828,19 @@ fn build_message_lines(
                         }
                     } // end else (non-image tool results)
                 }
+            }
+
+            // The whole card is one affordance (Javiju, 11-11: the cards are
+            // already compact, so there is no fold to offer). One zone over
+            // every row it painted, pushed after the chips inside it so an
+            // image chip keeps its own action. A skill note has nothing to
+            // open, so it stays inert.
+            if skill_loaded.is_none() {
+                pending_clickables.push(PendingClickable {
+                    y_offset: base_y + card_start_y,
+                    height: painted_rows(&lines[card_line_start..], inner.width),
+                    action: ClickAction::OpenToolModal(tool.clone()),
+                });
             }
         }
 
@@ -1310,11 +1314,6 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                         format!("  {}", tr!(app, "diff-label")),
                         Style::default().fg(theme.accent),
                     ));
-                    pending_clickables.push(PendingClickable {
-                        y_offset: tail_start_y + current_y,
-                        height: 1,
-                        action: ClickAction::OpenToolModal(tool.clone()),
-                    });
                 }
                 // Must match the settled card: both call the same helper so
                 // an image result never loses its viewer hint on one path.
@@ -1323,6 +1322,8 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                         tool_spans.push(label);
                     }
                 }
+                let card_start_y = current_y;
+                let card_line_start = lines.len();
                 let tl = Line::from(tool_spans);
                 current_y += visual_height_of(&tl, inner.width as usize);
                 lines.push(tl);
@@ -1357,6 +1358,15 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
                         current_y += visual_height_of(&indicator_line, inner.width as usize);
                         lines.push(indicator_line);
                     }
+                }
+
+                // Same whole-card affordance as the settled transcript.
+                if skill_loaded.is_none() && tool.result.is_some() {
+                    pending_clickables.push(PendingClickable {
+                        y_offset: tail_start_y + card_start_y,
+                        height: painted_rows(&lines[card_line_start..], inner.width),
+                        action: ClickAction::OpenToolModal(tool.clone()),
+                    });
                 }
             }
 
@@ -3978,5 +3988,153 @@ mod prompt_option_geometry_tests {
             app.active_session().unwrap().pending_user_question.as_ref().unwrap().selected_option,
             Some(2)
         );
+    }
+}
+
+/// Javiju, 11-11: the cards are compact enough that folding earns nothing.
+/// The whole card is one affordance — every row it paints opens its result.
+#[cfg(test)]
+mod whole_card_click_tests {
+    use super::*;
+    use ratatui::{backend::TestBackend, Terminal};
+
+    fn bash_tool(result: bool) -> blazer_common::ToolExecution {
+        blazer_common::ToolExecution {
+            id: "bash-card".into(),
+            tool_name: "bash".into(),
+            args: serde_json::json!({
+                "command": "cargo test -p blazer-client --bin blazer a_very_long_test_name"
+            }),
+            status: ToolStatus::Success { duration_ms: 7 },
+            result: result.then(|| blazer_common::ToolExecutionResult {
+                success: true,
+                output: "test result: ok. 1 passed".into(),
+                error: None,
+                metadata: blazer_common::ToolMetadata::default(),
+            }),
+        }
+    }
+
+    fn draw(width: u16, tool: blazer_common::ToolExecution) -> (App, Vec<String>) {
+        let mut app = App::default();
+        app.active_session_mut().unwrap().messages.push(ChatMessage {
+            id: "card-msg".into(),
+            role: MessageRole::Assistant,
+            content: String::new(),
+            thinking: None,
+            tools: vec![tool],
+            attachments: vec![],
+            kind: None,
+            timestamp: chrono::Utc::now(),
+        });
+        app.active_session_mut().unwrap().scroll_offset = usize::MAX;
+        let theme = Theme::default();
+        let mut terminal = Terminal::new(TestBackend::new(width, 16)).unwrap();
+        terminal
+            .draw(|frame| render_chat_area(frame, frame.area(), &mut app, &theme))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        let w = buffer.area.width as usize;
+        let rows = buffer
+            .content()
+            .chunks(w)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect();
+        (app, rows)
+    }
+
+    /// Rows the card paints: from its header down to the last row with text
+    /// inside the chat border.
+    fn card_rows(rows: &[String]) -> (usize, usize) {
+        let painted = |row: &String| {
+            row.chars()
+                .any(|c| !c.is_whitespace() && c != '│' && c != '▌')
+        };
+        let first = rows
+            .iter()
+            .position(|row| row.contains("bash"))
+            .expect("tool header row");
+        let last = (first..rows.len())
+            .take_while(|&i| painted(&rows[i]))
+            .last()
+            .expect("a header row is not blank");
+        (first, last)
+    }
+
+    fn no_fold_affordance(app: &App, rows: &[String], first: usize, last: usize) {
+        for row in &rows[first..=last] {
+            assert!(
+                !row.contains('▶') && !row.contains('▼'),
+                "the card must not promise a fold it no longer has: {row}"
+            );
+        }
+        // Nothing else claims the card's rows: opening the result is the only
+        // thing a click there can mean (an image chip inside keeps its own).
+        for region in &app.clickable_regions {
+            let top = region.rect.y as usize;
+            let bottom = top + region.rect.height as usize;
+            if top <= last && bottom > first {
+                assert!(
+                    matches!(
+                        region.action,
+                        ClickAction::OpenToolModal(_) | ClickAction::OpenImagePreview(_)
+                    ),
+                    "only the whole card may claim its rows"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_card_wrapped_over_several_rows_opens_its_result_from_any_of_them() {
+        let (mut app, rows) = draw(30, bash_tool(true));
+        let (first, last) = card_rows(&rows);
+        assert!(
+            last > first,
+            "the narrow card must wrap: {:?}",
+            &rows[first..=last]
+        );
+
+        let card = app
+            .clickable_regions
+            .iter()
+            .find(|r| matches!(&r.action, ClickAction::OpenToolModal(t) if t.id == "bash-card"))
+            .expect("the card opens its result");
+        assert!(
+            card.rect.y <= first as u16 && card.rect.y + card.rect.height > last as u16,
+            "the zone must cover every card row: {:?} for rows {first}..{last}: {:?}",
+            card.rect,
+            &rows[first..=last]
+        );
+        no_fold_affordance(&app, &rows, first, last);
+
+        for row in first..=last {
+            app.modal = None;
+            app.handle_click(2, row as u16);
+            assert!(
+                app.modal.is_some(),
+                "row {row} of the card must open the result"
+            );
+        }
+    }
+
+    #[test]
+    fn a_one_row_card_opens_its_result_from_that_row() {
+        let (mut app, rows) = draw(120, bash_tool(false));
+        let (first, last) = card_rows(&rows);
+        assert_eq!(last, first, "this card is one row: {:?}", &rows[first..=last]);
+
+        let regions: Vec<_> = app
+            .clickable_regions
+            .iter()
+            .filter(|r| matches!(&r.action, ClickAction::OpenToolModal(t) if t.id == "bash-card"))
+            .collect();
+        assert_eq!(regions.len(), 1, "one zone, not one per row");
+        assert_eq!(regions[0].rect.y, first as u16);
+        assert_eq!(regions[0].rect.height, 1);
+        no_fold_affordance(&app, &rows, first, last);
+
+        app.handle_click(2, first as u16);
+        assert!(app.modal.is_some(), "the row must open the result");
     }
 }

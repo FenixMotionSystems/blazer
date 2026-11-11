@@ -356,15 +356,6 @@ impl App {
                             }
                         }
                     }
-                    ClickAction::ToggleTool(id) => {
-                        if let Some(s) = self.active_session_mut() {
-                            if s.collapsed_tools.contains(id) {
-                                s.collapsed_tools.remove(id);
-                            } else {
-                                s.collapsed_tools.insert(id.clone());
-                            }
-                        }
-                    }
                     ClickAction::AnswerSkillProposal { id, accept } => {
                         self.answer_skill_proposal_click(id, *accept);
                     }
