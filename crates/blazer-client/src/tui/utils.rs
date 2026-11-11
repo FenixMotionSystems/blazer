@@ -67,7 +67,9 @@ pub const COMMANDS: &[(&str, &str, &str)] = &[
     ("probe", "pb", "cmddesc-probe"),
     ("key", "k", "cmddesc-key"),
     ("maxoutput", "mo", "cmddesc-maxoutput"),
-    ("skills", "sk", "cmddesc-skills"),
+    // `/skill` and `/skills` already own the proposals row above; this row is
+    // the `/sk` master switch alone, or the menu would offer `/skills` twice.
+    ("sk", "sk", "cmddesc-skills"),
     ("theme", "th", "cmddesc-theme"),
     ("lang", "language", "cmddesc-lang"),
     ("matrix", "mx", "cmddesc-matrix"),
@@ -875,6 +877,16 @@ mod command_wiring_tests {
             "these commands have code but no row in COMMANDS, so typing them \
              sends the text to the model instead: {unreachable:?}"
         );
+    }
+
+    /// `/skill` and `/skills` manage the proposals; the master switch is
+    /// `/sk`. The menu used to list `/skills` as the switch too, while the
+    /// dispatcher sent it to the proposals — so the row named the wrong one.
+    #[test]
+    fn skills_is_proposals_and_sk_is_the_switch() {
+        assert_eq!(resolve_command_token("/skill"), Some("skill"));
+        assert_eq!(resolve_command_token("/skills"), Some("skill"));
+        assert_eq!(resolve_command_token("/sk"), Some("sk"));
     }
 
     /// And if the menu offers a command, something must happen when it is run.

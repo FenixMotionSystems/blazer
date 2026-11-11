@@ -1187,7 +1187,7 @@ impl App {
             // The master skills switch. OFF is not a filter: `build_skills_prompt`
             // is never called, so the index never reaches the system prompt and
             // the agent has no idea skills exist. The messages say exactly that.
-            "/skills" | "/sk" => {
+            "/sk" => {
                 use crate::tui::utils::{parse_skills_command, SkillsCommand};
                 let msg = match parse_skills_command(cmd) {
                     SkillsCommand::Status => {
