@@ -576,7 +576,6 @@ pub enum SelectionAutoscroll {
 #[derive(Clone)]
 pub enum ClickAction {
     ToggleThinking(String),
-    ToggleTool(String),
     ToggleCompaction(String),
     /// «guardar» / «rechazar» on a skill proposal message: the same as
     /// `/skill si Pn` and `/skill no Pn`.
