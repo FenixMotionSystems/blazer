@@ -18,6 +18,24 @@ const MAX_OUTPUT_LINES: usize = 200;
 const HEAD_LINES: usize = 20;
 const TAIL_LINES: usize = 80;
 
+// Footers appended by the harness, not printed by the command. The path and
+// the line count inside them change on every call, so anything that compares
+// results (the repeat guard) has to drop the whole line; `is_harness_footer`
+// is the one place that decides which lines those are, and the code below
+// builds every footer from these same prefixes so the two cannot drift apart.
+const LOG_FOOTER_PREFIX: &str = "[Log: ";
+const FULL_LOG_FOOTER_PREFIX: &str = "[Full log: ";
+const TRUNCATED_FOOTER_PREFIX: &str = "[Output truncated: ";
+
+/// Whether this line is a footer the harness appended rather than output from
+/// the command itself.
+pub(crate) fn is_harness_footer(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    [LOG_FOOTER_PREFIX, FULL_LOG_FOOTER_PREFIX, TRUNCATED_FOOTER_PREFIX]
+        .iter()
+        .any(|prefix| trimmed.starts_with(prefix))
+}
+
 /// Arguments for the BashWithLog tool.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BashArgs {
@@ -567,7 +585,10 @@ async fn run_foreground_with_log(
                 Err(e) => format!("[read_after error: {}]", e),
             }
         };
-        Ok(format!("{}\n[Full log: {}]", result, log_path.display()))
+        Ok(format!(
+            "{result}\n{FULL_LOG_FOOTER_PREFIX}{}",
+            log_path.display()
+        ))
     } else {
         let content = tokio::fs::read_to_string(&log_path)
             .await
@@ -576,9 +597,9 @@ async fn run_foreground_with_log(
         let tail_start = lines.len().saturating_sub(20);
         let tail = lines[tail_start..].join("\n");
         Ok(format!(
-            "{}\n[Log: {} ({} total lines). Use Bash with read_after to filter.]",
+            "{}\n{} ({} total lines). Use Bash with read_after to filter.]",
             tail,
-            log_path.display(),
+            LOG_FOOTER_PREFIX,
             lines.len()
         ))
     }
@@ -814,7 +835,7 @@ pub(crate) async fn truncate_if_long(output: String) -> anyhow::Result<String> {
 
     Ok(format!(
         "{head}\n\n...[{omitted} lines omitted]...\n\n{tail}\n\n\
-        [Output truncated: {total} lines total. \
+        {TRUNCATED_FOOTER_PREFIX}{total} lines total. \
         Full output saved to {path} — use ReadFile with offset/limit to navigate.]",
         path = tmp_path.display()
     ))
