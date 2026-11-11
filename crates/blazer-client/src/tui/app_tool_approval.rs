@@ -216,6 +216,11 @@ impl App {
         self.modal = None;
         self.modal_scroll = 0;
         self.modal_rendered_area = None;
+        // A borrowed picker closed by anything other than its own keys leaves
+        // nothing to return to: drop the `/models` it was standing in for.
+        self.parked_task_models = None;
+        self.task_picker_row = None;
+        self.task_picker_provider = None;
     }
 
     /// Move the cursor inside the batch swarm-spawn approval modal.

@@ -11,6 +11,13 @@ impl App {
                 // These two say «Esc guarda»; a click outside is the other way
                 // out, and losing the typed endpoint there is how «escribí el
                 // modelo y no se guardó» happens.
+                //
+                // A picker borrowed by `/models` is not a modal of its own: a
+                // click outside steps back like Esc, so the rows edited there
+                // survive the look.
+                if self.return_to_task_models_from_picker() {
+                    return;
+                }
                 match self.modal {
                     Some(AppModal::GenerationTiers(_)) => {
                         self.close_and_save_generation_tiers();
@@ -965,6 +972,7 @@ mod list_pointer_tests {
             regex_error: None,
             selected,
             scroll: 0,
+            target: crate::tui::modals::PickerTarget::Active,
         }));
         app
     }

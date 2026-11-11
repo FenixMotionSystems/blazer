@@ -10,7 +10,7 @@ impl App {
     /// the picker is handed a list of ids with no provider attached, and an id
     /// like `k2p7` is unambiguous anyway. Anything the catalog does not carry
     /// stays `None` and shows as its id, which is the honest fallback.
-    fn catalog_model_labels(models: &[String]) -> Vec<Option<String>> {
+    pub(super) fn catalog_model_labels(models: &[String]) -> Vec<Option<String>> {
         let cwd = std::env::current_dir().ok();
         let catalog = load_direct_provider_catalog(cwd.as_deref());
         models
@@ -104,6 +104,7 @@ impl App {
             regex_error: None,
             selected,
             scroll: 0,
+            target: super::modals::PickerTarget::Active,
         }));
         self.modal_scroll = 0;
         i18n::t_simple(&self.lang, "model-picker-opened-hint").into()
@@ -279,6 +280,29 @@ impl App {
         let Some(AppModal::ModelPicker(_)) = self.modal.as_ref() else {
             return false;
         };
+        // Borrowed by a `/models` row: the choice fills that row and comes
+        // back, instead of switching the session's active model.
+        let task_row = matches!(
+            self.modal.as_ref(),
+            Some(AppModal::ModelPicker(modal)) if modal.target == PickerTarget::TaskRow
+        );
+        if task_row {
+            let Some(model) = self.current_model_picker_model() else {
+                self.push_system_message(i18n::t_simple(
+                    &self.lang,
+                    "model-picker-no-matching-models",
+                ));
+                return true;
+            };
+            let Some(row) = self.task_picker_row else {
+                return false;
+            };
+            let provider = self
+                .task_picker_provider
+                .clone()
+                .filter(|provider| provider != "(heredado)");
+            return self.finish_task_row(row, provider.as_deref(), Some(&model));
+        }
         let Some(model) = self.current_model_picker_model() else {
             self.push_system_message(i18n::t_simple(
                 &self.lang,

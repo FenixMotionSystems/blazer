@@ -1,6 +1,9 @@
 //! App-level handlers for the `/models` per-task model modal.
 
-use super::modals::{AppModal, TaskModelsModal};
+use super::modals::{
+    task_slot_label, AppModal, ModelPickerModal, PickerTarget, ProviderPickerEntry,
+    ProviderPickerModal, ProviderPickerSource, TaskModelsModal,
+};
 use super::models::TaskModelPref;
 use super::task_models::{task_model_options, TaskSlot};
 use super::App;
@@ -115,6 +118,19 @@ impl App {
         if matches!(self.modal, Some(AppModal::GenerationTiers(_))) {
             return self.handle_generation_tiers_key(key);
         }
+        let Some(AppModal::TaskModels(modal)) = self.modal.as_ref() else {
+            return false;
+        };
+        let row = modal.selected;
+        match key.code {
+            // Enter borrows the provider and model pickers, with the search
+            // and the mouse they already have, instead of cycling one model
+            // at a time (Javiju, 11-11). The row is written only at the end of
+            // the trip, so Escaping out of it changes nothing.
+            crossterm::event::KeyCode::Enter => return self.open_task_row_provider_picker(row),
+            crossterm::event::KeyCode::Esc => return self.close_and_save_task_models(),
+            _ => {}
+        }
         let Some(AppModal::TaskModels(modal)) = self.modal.as_mut() else {
             return false;
         };
@@ -126,14 +142,150 @@ impl App {
             // at an unrelated model — or out of bounds.
             crossterm::event::KeyCode::Left => modal.cycle_provider(-1),
             crossterm::event::KeyCode::Right => modal.cycle_provider(1),
-            // Dropdown when the provider has a cached model list, free text when
-            // it does not. Same fallback as the agents modal — a provider that was
-            // never refreshed must not block the choice.
-            crossterm::event::KeyCode::Enter => modal.cycle_or_edit_model(),
+            // Backspace: back to `(heredado)`. A provider that never had a
+            // cached list still takes a hand-typed id (`type_char`).
             crossterm::event::KeyCode::Backspace => modal.clear_selected_row(),
-            crossterm::event::KeyCode::Esc => return self.close_and_save_task_models(),
             _ => return false,
         }
+        true
+    }
+
+    /// Enter on a row: set `/models` aside and open that row's provider list.
+    fn open_task_row_provider_picker(&mut self, row: usize) -> bool {
+        let Some(AppModal::TaskModels(modal)) = self.modal.take() else {
+            return false;
+        };
+        self.parked_task_models = Some(modal);
+        self.task_picker_row = Some(row);
+        self.task_picker_provider = None;
+        self.open_provider_picker_for_parked_row()
+    }
+
+    /// The provider list of the parked row, built from the row's own options.
+    /// Not `/provider`'s list: that one carries keys, accounts and add-flows,
+    /// none of which mean anything inside `/models`.
+    fn open_provider_picker_for_parked_row(&mut self) -> bool {
+        let (Some(row), Some(modal)) = (self.task_picker_row, self.parked_task_models.as_ref())
+        else {
+            return false;
+        };
+        let Some(providers) = modal.provider_options.get(row) else {
+            return false;
+        };
+        let current = self
+            .task_picker_provider
+            .clone()
+            .or_else(|| modal.provider_for(row));
+        let entries: Vec<ProviderPickerEntry> = providers
+            .iter()
+            .map(|id| ProviderPickerEntry {
+                label: id.clone(),
+                // A borrow from `/models` has nothing to add, connect or
+                // unlock: the provider is already known to this row.
+                detail: String::new(),
+                provider_id: id.clone(),
+                current: current.as_deref() == Some(id.as_str())
+                    || (current.is_none() && id == "(heredado)"),
+                source: ProviderPickerSource::TaskRow,
+                api_key_configured: true,
+                api_key_env: None,
+                provider_kind: None,
+                base_url: None,
+                model_name: None,
+                configured: true,
+            })
+            .collect();
+        let selected = entries.iter().position(|entry| entry.current).unwrap_or(0);
+        self.modal = Some(AppModal::ProviderPicker(ProviderPickerModal {
+            title: format!("Proveedor · {}", task_slot_label(modal.rows[row])),
+            subtitle: modal.header.clone(),
+            filtered_indices: (0..entries.len()).collect(),
+            entries,
+            filter: String::new(),
+            regex_error: None,
+            selected,
+            scroll: 0,
+            api_key_step: None,
+            target: PickerTarget::TaskRow,
+        }));
+        self.modal_scroll = 0;
+        true
+    }
+
+    /// The provider list's Enter: keep the name and open its models. A
+    /// provider with no cached list has nothing to pick from, so the provider
+    /// is the whole choice and the rows come back.
+    pub(super) fn apply_task_row_provider(&mut self, provider: &str) -> bool {
+        let Some(row) = self.task_picker_row else {
+            return false;
+        };
+        let Some(modal) = self.parked_task_models.as_ref() else {
+            return false;
+        };
+        self.task_picker_provider = Some(provider.to_string());
+        let chosen = (provider != "(heredado)").then_some(provider);
+        let models = modal.model_options_for_provider(row, chosen);
+        if models.len() <= 1 {
+            return self.finish_task_row(row, chosen, None);
+        }
+        self.modal = Some(AppModal::ModelPicker(ModelPickerModal {
+            title: format!("Modelo · {}", task_slot_label(modal.rows[row])),
+            subtitle: modal.header.clone(),
+            model_labels: Self::catalog_model_labels(&models),
+            filtered_indices: (0..models.len()).collect(),
+            all_models: models,
+            filter: String::new(),
+            regex_error: None,
+            selected: 0,
+            scroll: 0,
+            target: PickerTarget::TaskRow,
+        }));
+        self.modal_scroll = 0;
+        true
+    }
+
+    /// Back to `/models` with the row settled.
+    pub(super) fn finish_task_row(
+        &mut self,
+        row: usize,
+        provider: Option<&str>,
+        model: Option<&str>,
+    ) -> bool {
+        let Some(mut modal) = self.parked_task_models.take() else {
+            return false;
+        };
+        modal.set_row(row, provider, model);
+        modal.selected = row;
+        self.task_picker_row = None;
+        self.task_picker_provider = None;
+        self.modal = Some(AppModal::TaskModels(modal));
+        self.modal_scroll = 0;
+        true
+    }
+
+    /// Esc on a picker borrowed by `/models`: one step back, and the row
+    /// untouched until a choice is complete.
+    pub(super) fn return_to_task_models_from_picker(&mut self) -> bool {
+        let target = match self.modal.as_ref() {
+            Some(AppModal::ModelPicker(modal)) => modal.target,
+            Some(AppModal::ProviderPicker(modal)) => modal.target,
+            _ => return false,
+        };
+        if target != PickerTarget::TaskRow {
+            return false;
+        }
+        if matches!(self.modal, Some(AppModal::ModelPicker(_))) {
+            // The model step does not exist on its own: back to the provider
+            // list of the same row, with the provider just chosen highlighted.
+            return self.open_provider_picker_for_parked_row();
+        }
+        let Some(modal) = self.parked_task_models.take() else {
+            return false;
+        };
+        self.task_picker_row = None;
+        self.task_picker_provider = None;
+        self.modal = Some(AppModal::TaskModels(modal));
+        self.modal_scroll = 0;
         true
     }
 
@@ -246,5 +398,218 @@ mod tests {
             workloads.direct["web_filter"].model.as_deref(),
             Some("small-chat")
         );
+    }
+}
+
+/// `/models` borrows the provider and model pickers, with their search and
+/// their mouse, instead of growing a third list of its own (Javiju, 11-11).
+/// Enter on a row opens the provider list; the model list of the chosen
+/// provider follows, and the choice lands in the row — never in the active
+/// model, which is what those pickers change on their own.
+#[cfg(test)]
+mod task_row_picker_tests {
+    use super::*;
+    use crossterm::event::{KeyCode, KeyEvent};
+
+    fn app_with_modal() -> App {
+        let mut app = App::default();
+        let options = vec![
+            (
+                vec!["(heredado)".to_string(), "local".into(), "otro".into()],
+                vec![
+                    ("local".to_string(), vec!["m1".into(), "m2".into()]),
+                    ("otro".to_string(), vec!["o1".into(), "o2".into()]),
+                ],
+            ),
+            (
+                vec!["(heredado)".to_string(), "sinlista".into()],
+                vec![],
+            ),
+            (vec!["(heredado)".to_string()], vec![]),
+            (vec!["(heredado)".to_string()], vec![]),
+        ];
+        app.modal = Some(AppModal::TaskModels(TaskModelsModal::new(
+            false,
+            "configuración local de esta TUI".into(),
+            options,
+        )));
+        app
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        assert!(
+            app.handle_task_models_key(KeyEvent::from(code)),
+            "the /models modal must consume {code:?}"
+        );
+    }
+
+    fn picker_entries(app: &App) -> Vec<String> {
+        match app.modal.as_ref() {
+            Some(AppModal::ProviderPicker(m)) => m.entries.iter().map(|e| e.label.clone()).collect(),
+            _ => panic!("expected the provider picker"),
+        }
+    }
+
+    #[tokio::test]
+    async fn enter_opens_the_provider_list_and_the_choice_fills_the_row() {
+        let mut app = app_with_modal();
+        if let Some(AppModal::TaskModels(modal)) = app.modal.as_mut() {
+            modal.selected = 0;
+            modal.provider_index[0] = 1;
+            modal.model_index[0] = 2;
+        }
+
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(
+            picker_entries(&app),
+            vec!["(heredado)", "local", "otro"],
+            "the row's own providers, in their order"
+        );
+
+        app.move_provider_picker_selection(2); // "otro"
+        assert!(app.confirm_provider_picker().await);
+        match app.modal.as_ref() {
+            Some(AppModal::ModelPicker(m)) => {
+                assert_eq!(m.all_models, vec!["(heredado)", "o1", "o2"], "that provider's models")
+            }
+            _ => panic!("expected the model picker"),
+        }
+
+        app.move_model_picker_selection(2); // "o2"
+        assert!(app.confirm_model_picker().await);
+        let Some(AppModal::TaskModels(modal)) = app.modal.as_ref() else {
+            panic!("the choice must come back to /models");
+        };
+        assert_eq!(modal.selected, 0, "the row keeps the highlight");
+        assert_eq!(modal.selected_model(), Some("o2".to_string()));
+        assert_eq!(modal.selected_provider().as_deref(), Some("otro"));
+        assert_eq!(
+            modal.provider_index[1], 0,
+            "the row nobody touched is untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn esc_from_the_models_goes_back_to_providers_and_then_changes_nothing() {
+        let mut app = app_with_modal();
+        press(&mut app, KeyCode::Enter);
+        app.move_provider_picker_selection(1); // "local"
+        assert!(app.confirm_provider_picker().await);
+        assert!(matches!(app.modal, Some(AppModal::ModelPicker(_))));
+
+        assert!(app.return_to_task_models_from_picker());
+        assert_eq!(
+            picker_entries(&app),
+            vec!["(heredado)", "local", "otro"],
+            "Esc on the models does not leave the provider list"
+        );
+
+        assert!(app.return_to_task_models_from_picker());
+        let Some(AppModal::TaskModels(modal)) = app.modal.as_ref() else {
+            panic!("Esc on the providers returns to /models");
+        };
+        assert_eq!(modal.selected_provider(), None, "and changes nothing");
+        assert_eq!(modal.selected_model(), None);
+    }
+
+    #[tokio::test]
+    async fn a_provider_with_no_model_list_fills_the_row_and_returns() {
+        let mut app = app_with_modal();
+        if let Some(AppModal::TaskModels(modal)) = app.modal.as_mut() {
+            modal.selected = 1;
+        }
+        press(&mut app, KeyCode::Enter);
+        app.move_provider_picker_selection(1); // "sinlista"
+        assert!(app.confirm_provider_picker().await);
+
+        let Some(AppModal::TaskModels(modal)) = app.modal.as_ref() else {
+            panic!("no model list to choose from: straight back to /models");
+        };
+        assert_eq!(modal.selected, 1);
+        assert_eq!(modal.selected_provider().as_deref(), Some("sinlista"));
+        assert_eq!(modal.selected_model(), None);
+    }
+
+    #[tokio::test]
+    async fn the_borrowed_provider_list_paints_the_rows_providers() {
+        let mut app = app_with_modal();
+        press(&mut app, KeyCode::Enter);
+
+        let theme = crate::tui::theme::Theme::default();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| {
+                crate::tui::modals::render_provider_picker_modal(frame, &mut app, &theme)
+            })
+            .unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+
+        assert!(
+            screen.contains("local") && screen.contains("otro"),
+            "the row's providers are on screen: {screen}"
+        );
+        assert!(
+            screen.contains("Título"),
+            "the title names the row it will fill: {screen}"
+        );
+        assert!(
+            screen.contains("elegir"),
+            "the hint says what Enter does here: {screen}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_click_outside_steps_back_instead_of_losing_the_rows() {
+        let mut app = app_with_modal();
+        if let Some(AppModal::TaskModels(modal)) = app.modal.as_mut() {
+            modal.selected = 0;
+            modal.provider_index[0] = 1;
+        }
+        press(&mut app, KeyCode::Enter);
+        assert!(
+            matches!(app.modal, Some(AppModal::ProviderPicker(_))),
+            "Enter must have opened the provider list first"
+        );
+        app.modal_rendered_area = Some(ratatui::layout::Rect::new(10, 5, 40, 20));
+
+        app.handle_click(0, 0);
+
+        let Some(AppModal::TaskModels(modal)) = app.modal.as_ref() else {
+            panic!("a click outside is an Esc: back to /models, not gone");
+        };
+        assert_eq!(
+            modal.provider_index[0], 1,
+            "the rows edited before the trip are still there"
+        );
+        assert!(app.parked_task_models.is_none(), "nothing left parked");
+    }
+
+    #[tokio::test]
+    async fn the_pickers_opened_for_the_active_model_are_left_alone() {
+        // Their Esc belongs to them: only a picker that came from /models
+        // hands Esc back to the rows.
+        let mut app = app_with_modal();
+        app.modal = Some(AppModal::ModelPicker(crate::tui::modals::ModelPickerModal {
+            title: "Modelo".into(),
+            subtitle: String::new(),
+            all_models: vec!["m1".into()],
+            model_labels: vec![None],
+            filtered_indices: vec![0],
+            filter: String::new(),
+            regex_error: None,
+            selected: 0,
+            scroll: 0,
+            target: crate::tui::modals::PickerTarget::Active,
+        }));
+
+        assert!(!app.return_to_task_models_from_picker());
+        assert!(matches!(app.modal, Some(AppModal::ModelPicker(_))));
     }
 }

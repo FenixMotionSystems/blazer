@@ -1596,6 +1596,9 @@ where
                                             if !app.close_help_detail() {
                                                 app.modal = None;
                                             }
+                                        } else if app.return_to_task_models_from_picker() {
+                                            // Esc on a picker borrowed by /models:
+                                            // one step back, choosing nothing.
                                         } else if app.handle_task_models_key(key) {
                                             // TaskModels Esc: save and close.
                                         } else {

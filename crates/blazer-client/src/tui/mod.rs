@@ -418,6 +418,15 @@ pub struct App {
     modal: Option<AppModal>,
     modal_scroll: usize,
     modal_rendered_area: Option<Rect>,
+    /// The `/models` modal, set aside while one of its rows borrows the
+    /// provider/model pickers. `modal` is a single slot, and the rows already
+    /// edited there must survive the trip (Esc on `/models` is what saves).
+    parked_task_models: Option<modals::TaskModelsModal>,
+    /// The row that borrowed the pickers, and the provider it chose on the way
+    /// to the model list — the row itself is only written when the choice is
+    /// complete, so Escaping out leaves it exactly as it was.
+    task_picker_row: Option<usize>,
+    task_picker_provider: Option<String>,
 
     // Permissions
 
@@ -709,6 +718,9 @@ impl Default for App {
             modal: None,
             modal_scroll: 0,
             modal_rendered_area: None,
+            parked_task_models: None,
+            task_picker_row: None,
+            task_picker_provider: None,
             command_menu_selected: None,
             mention_popup_selected: None,
             file_index: vec![],
