@@ -315,6 +315,7 @@ model-picker-no-matching-models = No models match the current filter.
 # Input area
 # ==============================================================================
 input-title = Message
+input-title-answer = Answer to the question
 input-title-reminder = Reminder
 reminder-label = Reminder
 recap-label = Recap
@@ -408,6 +409,8 @@ enter-send-esc-cancel = Enter send  Esc cancel
 esc-cancel = Esc Cancel
 user-question-hint-options = ↑↓ or 1..9 or click to answer · Enter send · Esc cancel
 user-question-hint-freeform = Type your response · Enter send · Esc cancel
+user-question-hint-answering = The answer is written in the message box · Enter send · Esc back to the options
+user-question-answer-in-box = write the answer in the message box below
 user-question-need-answer = I need an answer before continuing.
 agent-fallback = agent
 subagent-type-fallback = sub-agent

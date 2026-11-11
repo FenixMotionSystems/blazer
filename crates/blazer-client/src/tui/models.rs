@@ -29,9 +29,22 @@ pub struct PendingUserQuestion {
     pub options: Vec<String>,
     pub allow_freeform: bool,
     pub selected_option: Option<usize>,
-    /// Text typed by the user when the freeform option is selected.
-    pub freeform_input: String,
-    pub freeform_cursor: usize,
+    /// True while the free-form answer is being written in the normal input
+    /// box. There is no second text box: choosing «Otra respuesta» hands the
+    /// composer over to the answer (2026-11-11).
+    pub freeform_active: bool,
+    /// The answer is kept here while Esc shows the options again, so choosing
+    /// «Otra respuesta» a second time brings it back.
+    pub freeform_answer: String,
+    pub freeform_answer_cursor: usize,
+    /// Attachments pasted into the answer; moved out of the composer while Esc
+    /// shows the options, never merged into the parked draft.
+    pub freeform_answer_images: Vec<blazer_common::llm::ImageAttachment>,
+    /// Composer draft parked when the answer took the box over. It is restored
+    /// when the question is answered or cancelled, never merged into the answer.
+    pub parked_input: Option<String>,
+    pub parked_input_cursor: usize,
+    pub parked_images: Vec<blazer_common::llm::ImageAttachment>,
 }
 
 #[derive(Deserialize)]

@@ -54,6 +54,19 @@ impl App {
         self.refresh_command_menu();
     }
 
+    /// What a terminal paste does to the composer: attach the clipboard image
+    /// if there is one, otherwise insert the text. It goes to the NORMAL input
+    /// box on purpose: while «Otra respuesta» is open that box is the answer.
+    pub(super) fn paste_into_input_box(&mut self, text: &str) {
+        if let Ok(path) = attach_image(None) {
+            self.push_undo();
+            self.attach_image_at_cursor(path);
+        } else {
+            self.push_undo();
+            self.insert_text_at_cursor(text);
+        }
+    }
+
     /// Attach an image and leave a marker in the text exactly where it was
     /// pasted.
     ///

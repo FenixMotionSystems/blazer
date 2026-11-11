@@ -52,7 +52,23 @@ pub fn render_input_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme
     } else {
         String::new()
     };
-    let (title_text, title_color) = if lower.starts_with("!reminder") {
+    // «Otra respuesta» borrowed this box: the title says the text is the answer
+    // to the pending question, not a chat message (2026-11-11).
+    let answering_question = app
+        .active_session()
+        .and_then(|s| s.pending_user_question.as_ref())
+        .is_some_and(|question| question.freeform_active);
+    let (title_text, title_color) = if answering_question {
+        (
+            format!(
+                " {}{}{} ",
+                spinner,
+                tr!(app, "input-title-answer"),
+                image_chip
+            ),
+            theme.warning,
+        )
+    } else if lower.starts_with("!reminder") {
         (
             format!(
                 " {}{}{} ",
@@ -756,6 +772,46 @@ mod input_render_tests {
         assert!(text.contains("primera"), "{text}");
         assert!(!text.contains("segunda"), "no room, only the first: {text}");
         assert!(!text.contains("tercera"), "no room, only the first: {text}");
+    }
+
+    /// 2026-11-11: «Otra respuesta» no longer has a second text box. The
+    /// composer is the answer, and its title has to say so.
+    #[test]
+    fn the_composer_title_says_the_text_answers_the_pending_question() {
+        let mut app = App::default();
+        app.active_session_mut().unwrap().pending_user_question = Some(
+            crate::tui::models::PendingUserQuestion {
+                question: "¿Cómo sigo?".into(),
+                options: vec!["uno".into()],
+                allow_freeform: true,
+                selected_option: Some(1),
+                freeform_active: true,
+                freeform_answer: String::new(),
+                freeform_answer_cursor: 0,
+                freeform_answer_images: vec![],
+                parked_input: Some(String::new()),
+                parked_input_cursor: 0,
+                parked_images: vec![],
+            },
+        );
+        let expected = crate::tui::i18n::t_simple(&app.lang, "input-title-answer").into_owned();
+
+        let area = Rect::new(0, 0, 40, 4);
+        let theme = Theme::default();
+        let backend = TestBackend::new(area.width, area.height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|f| render_input_area(f, area, &mut app, &theme))
+            .unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content
+            .iter()
+            .map(|cell| cell.symbol())
+            .collect();
+
+        assert!(text.contains(&expected), "missing {expected:?} in: {text}");
     }
 
     #[test]

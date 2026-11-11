@@ -735,11 +735,17 @@ impl App {
                         selected_option: initial_selected,
                         options,
                         allow_freeform,
-                        freeform_input: String::new(),
-                        freeform_cursor: 0,
+                        freeform_active: false,
+                        freeform_answer: String::new(),
+                        freeform_answer_cursor: 0,
+                        freeform_answer_images: vec![],
+                        parked_input: None,
+                        parked_input_cursor: 0,
+                        parked_images: vec![],
                     });
-                    s.input.clear();
-                    s.input_cursor = 0;
+                    // The composer is NOT cleared here: a half-written message
+                    // belongs to the person. «Otra respuesta» parks it when it
+                    // borrows the box (2026-11-11).
                 }
                 self.clear_input_selection();
                 self.command_menu_selected = None;

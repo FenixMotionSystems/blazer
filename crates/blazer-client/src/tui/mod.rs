@@ -2938,8 +2938,13 @@ mod swarm_panel_visibility_tests {
             selected_option: Some(0),
             options: vec![],
             allow_freeform: false,
-            freeform_input: String::new(),
-            freeform_cursor: 0,
+            freeform_active: false,
+            freeform_answer: String::new(),
+            freeform_answer_cursor: 0,
+            freeform_answer_images: vec![],
+            parked_input: None,
+            parked_input_cursor: 0,
+            parked_images: vec![],
         });
         assert!(sub_agent_panel_is_live(&s));
     }

@@ -315,6 +315,7 @@ model-picker-no-matching-models = No hay modelos que coincidan con el filtro act
 # Input area
 # ==============================================================================
 input-title = Mensaje
+input-title-answer = Respuesta a la pregunta
 input-title-reminder = Recordatorio
 reminder-label = Recordatorio
 recap-label = Resumen
@@ -408,6 +409,8 @@ enter-send-esc-cancel = Enter enviar  Esc cancelar
 esc-cancel = Esc Cancel
 user-question-hint-options = ↑↓ o 1..9 o clic para responder · Enter enviar · Esc cancelar
 user-question-hint-freeform = Escribe tu respuesta · Enter enviar · Esc cancelar
+user-question-hint-answering = La respuesta se escribe en el cuadro del mensaje · Enter enviar · Esc volver a las opciones
+user-question-answer-in-box = escribe la respuesta en el cuadro del mensaje de abajo
 user-question-need-answer = Necesito una respuesta antes de continuar.
 agent-fallback = agent
 subagent-type-fallback = sub-agente
