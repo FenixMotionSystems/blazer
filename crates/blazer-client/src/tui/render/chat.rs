@@ -1856,13 +1856,19 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
         s.last_max_scroll = max_scroll;
     }
 
-    // Store scroll info for click handling
-    app.scroll_area = Some(ScrollArea {
+    // Store scroll info for click handling. The app-global slot keeps the last
+    // chat drawn (the coordinator's), and every panel also gets its own entry
+    // so a click on its bar can be resolved against the panel it belongs to.
+    let painted_area = ScrollArea {
         area,
         total_lines: total_visual_lines,
         visible_height,
         max_scroll,
-    });
+    };
+    app.scroll_area = Some(painted_area);
+    if let Some(key) = session_id.clone() {
+        app.scroll_areas.insert(key, painted_area);
+    }
 
     app.clickable_regions = pending_clickables
         .into_iter()

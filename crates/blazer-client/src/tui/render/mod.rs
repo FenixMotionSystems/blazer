@@ -145,6 +145,9 @@ pub fn ui(f: &mut Frame, app: &mut App) {
     // al volver al padre", and only in the padre, because in the grid the
     // rects still matched the panels under them.
     app.swarm_panel_rects.clear();
+    // Panel geometry is per frame too: a panel that left the grid must not
+    // keep answering for the bar at its old coordinates.
+    app.scroll_areas.clear();
 
     if !app.startup_complete {
         render_startup(f, app, &theme);

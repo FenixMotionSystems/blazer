@@ -193,8 +193,10 @@ impl App {
             return;
         }
 
-        // Check scrollbar clicks first
-        if let Some(scroll_area) = self.scroll_area {
+        // Check scrollbar clicks first, against the panel the pointer is on:
+        // a grid frame paints one bar per panel, so the app-global geometry
+        // alone would answer for whichever panel happened to be drawn last.
+        if let Some((panel, scroll_area)) = self.scroll_panel_at(x, y) {
             let area = scroll_area.area;
             // One column in from the right edge, where `render_chat_area`
             // paints it and `begin_scrollbar_drag` grabs it (kitty owns the
@@ -209,12 +211,12 @@ impl App {
 
                 // Top button (▲)
                 if relative_y == 0 {
-                    self.scrollbar_arrow_step(SelectionAutoscroll::Up, 3);
+                    self.scrollbar_arrow_step_for(&panel, SelectionAutoscroll::Up, 3);
                     return;
                 }
                 // Bottom button (▼)
                 if relative_y == area.height - 1 {
-                    self.scrollbar_arrow_step(SelectionAutoscroll::Down, 3);
+                    self.scrollbar_arrow_step_for(&panel, SelectionAutoscroll::Down, 3);
                     return;
                 }
                 // Click on track - jump to position
@@ -222,7 +224,7 @@ impl App {
                 if track_height > 0 {
                     let click_pos = (relative_y - 1) as usize; // -1 for top button
                     let new_scroll = (click_pos * scroll_area.max_scroll) / track_height;
-                    if let Some(s) = self.active_session_mut() {
+                    if let Some(s) = self.sessions.get_mut(&panel) {
                         s.scroll_offset = new_scroll.min(scroll_area.max_scroll);
                     }
                 }

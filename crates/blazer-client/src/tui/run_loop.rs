@@ -3216,6 +3216,7 @@ where
                                 // otherwise re-trigger a focus or
                                 // selection).
                                 if app.scrollbar_drag.take().is_some() {
+                                    app.scrollbar_drag_session = None;
                                     app.mouse_dragged = false;
                                     continue;
                                 }
