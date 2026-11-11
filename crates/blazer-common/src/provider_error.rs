@@ -7,11 +7,29 @@
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProviderErrorKind {
     ContextOverflow,
+    /// The provider refused the request because the HTTP BODY was too big
+    /// (bytes), not because the conversation ran out of context tokens.
+    /// Images travel base64-encoded and do not count as tokens, so the two
+    /// look identical at the status line and need opposite reactions:
+    /// compacting the text cannot fix a body made heavy by attachments.
+    RequestTooLarge,
     RateLimit,
     Auth,
     ServerError,
     Other,
 }
+
+/// Wording providers use when they mean "this HTTP body is too big", the
+/// 2026-11-11 case being OpenCode Go's "Failed to buffer the request body:
+/// length limit exceeded".
+const REQUEST_BODY_TOO_LARGE_PATTERNS: &[&str] = &[
+    "request body",
+    "length limit",
+    "payload too large",
+    "entity too large",
+    "body too large",
+];
+
 
 const CONTEXT_OVERFLOW_PATTERNS: &[&str] = &[
     "prompt is too long",
@@ -122,6 +140,21 @@ fn matches_any(haystack_lower: &str, patterns: &[&str]) -> bool {
 /// Pattern-matching on the message wins over HTTP status alone: a 400 with
 /// "exceeds the context window" is an overflow, not a generic bad request.
 pub fn classify(http_status: Option<u16>, message: &str) -> ProviderErrorKind {
+    classify_with_attachments(http_status, message, false)
+}
+
+/// Same as [`classify`], with the one fact the text cannot carry: whether the
+/// request has attachments. A bare 413 is ambiguous — providers use it both
+/// for "context window full" and for "the HTTP body is too big" — and the
+/// presence of images is the only local evidence that separates them.
+///
+/// An explicit token/context phrase always wins: providers word a full window
+/// as 413 too, and those must still compact.
+pub fn classify_with_attachments(
+    http_status: Option<u16>,
+    message: &str,
+    has_attachments: bool,
+) -> ProviderErrorKind {
     let lower = message.to_ascii_lowercase();
     // The agent loop classifies from the error text alone: the status code does
     // not travel with `StreamEvent::Error`. Every client writes it into the text
@@ -129,6 +162,16 @@ pub fn classify(http_status: Option<u16>, message: &str) -> ProviderErrorKind {
     // no pattern, came out as `Other`, and was never retried.
     let http_status = http_status.or_else(|| status_in_text(&lower));
 
+    // Bytes before tokens, but only when the body is unambiguous. "request body
+    // too large for the context window" carries both kinds of wording and is a
+    // genuine overflow; the exact 2026-11-11 failure
+    // ("Failed to buffer the request body: length limit exceeded") carries none
+    // of the token/context phrases and is about bytes.
+    if matches_any(&lower, REQUEST_BODY_TOO_LARGE_PATTERNS)
+        && !matches_any(&lower, CONTEXT_OVERFLOW_PATTERNS)
+    {
+        return ProviderErrorKind::RequestTooLarge;
+    }
     if matches_any(&lower, CONTEXT_OVERFLOW_PATTERNS) {
         return ProviderErrorKind::ContextOverflow;
     }
@@ -186,7 +229,17 @@ pub fn classify(http_status: Option<u16>, message: &str) -> ProviderErrorKind {
         Some(401) => ProviderErrorKind::Auth,
         Some(403) => ProviderErrorKind::RateLimit,
         Some(429) => ProviderErrorKind::RateLimit,
-        Some(413) => ProviderErrorKind::ContextOverflow,
+        // A bare 413 could be either. With images in the request, bytes are
+        // the far more likely cause: an image contributes no tokens but its
+        // base64 body can be megabytes. Without images, keep the old answer so
+        // text-only overflows still compact.
+        Some(413) => {
+            if has_attachments {
+                ProviderErrorKind::RequestTooLarge
+            } else {
+                ProviderErrorKind::ContextOverflow
+            }
+        }
         Some(s) if (500..600).contains(&s) => ProviderErrorKind::ServerError,
         _ => ProviderErrorKind::Other,
     }
@@ -196,6 +249,7 @@ pub fn classify(http_status: Option<u16>, message: &str) -> ProviderErrorKind {
 pub fn describe(kind: ProviderErrorKind) -> &'static str {
     match kind {
         ProviderErrorKind::ContextOverflow => "context window exceeded",
+        ProviderErrorKind::RequestTooLarge => "request body too large",
         ProviderErrorKind::RateLimit => "rate limit / quota",
         ProviderErrorKind::Auth => "authentication failed",
         ProviderErrorKind::ServerError => "provider server error",
@@ -206,7 +260,9 @@ pub fn describe(kind: ProviderErrorKind) -> &'static str {
 /// Whether this error class is worth retrying with the same payload.
 ///
 /// Context overflow and auth are NEVER retryable (will just fail again).
-/// Rate limit and server errors ARE retryable with backoff.
+/// Rate limit and server errors ARE retryable with backoff. A body that is
+/// too large is retryable only after the request is lightened, which the agent
+/// loop does explicitly — so the generic same-payload retry must not take it.
 pub fn is_retryable(kind: ProviderErrorKind) -> bool {
     matches!(
         kind,
@@ -386,6 +442,70 @@ mod tests {
     #[test]
     fn overflow_is_not_retryable() {
         assert!(!is_retryable(ProviderErrorKind::ContextOverflow));
+    }
+
+    /// 2026-11-11, Windows: reading a few ~0.8 MB PNGs made OpenCode Go answer
+    /// `HTTP 413 … Failed to buffer the request body: length limit exceeded`.
+    /// The text is about the request's BYTES, not the context window, but the
+    /// old 413 branch called it ContextOverflow and emergency compaction threw
+    /// away a session that was only 13% full.
+    #[test]
+    fn a_413_about_the_request_body_is_not_a_context_overflow() {
+        let body = "HTTP 413 (payload too large): Failed to buffer the request body: length limit exceeded";
+        assert_eq!(
+            classify(None, body),
+            ProviderErrorKind::RequestTooLarge
+        );
+        assert!(!is_retryable(ProviderErrorKind::RequestTooLarge));
+    }
+
+    #[test]
+    fn a_413_that_names_tokens_or_context_is_still_an_overflow() {
+        for body in [
+            "HTTP 413: prompt is too long: 250000 tokens > 200000 maximum",
+            "HTTP 413: maximum context length is 128000 tokens",
+            "HTTP 413: request body too large for the context window",
+        ] {
+            assert_eq!(
+                classify(None, body),
+                ProviderErrorKind::ContextOverflow,
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_413_without_a_hint_uses_the_presence_of_attachments() {
+        assert_eq!(
+            classify_with_attachments(None, "HTTP 413: rejected", true),
+            ProviderErrorKind::RequestTooLarge
+        );
+        assert_eq!(
+            classify_with_attachments(None, "HTTP 413: rejected", false),
+            ProviderErrorKind::ContextOverflow
+        );
+        // The old entry point keeps its old answer: no attachments known.
+        assert_eq!(
+            classify(None, "HTTP 413: rejected"),
+            ProviderErrorKind::ContextOverflow
+        );
+    }
+
+    #[test]
+    fn every_body_size_wording_is_recognised() {
+        for body in [
+            "HTTP 413: request body is too big",
+            "HTTP 413: length limit exceeded",
+            "HTTP 413: payload too large",
+            "HTTP 413: request entity too large",
+            "HTTP 413: body too large",
+        ] {
+            assert_eq!(
+                classify_with_attachments(None, body, false),
+                ProviderErrorKind::RequestTooLarge,
+                "{body}"
+            );
+        }
     }
 
     #[test]
