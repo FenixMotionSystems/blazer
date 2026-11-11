@@ -322,6 +322,7 @@ pub fn map_models_dev(api_json: &str) -> Result<Vec<DirectProviderCatalogEntry>>
             model_tool_modes: BTreeMap::new(),
             model_tool_call,
             model_costs,
+            max_request_image_bytes: None,
         });
     }
     out.sort_by(|a, b| a.id.cmp(&b.id));

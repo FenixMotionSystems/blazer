@@ -724,6 +724,7 @@ dependencies = [
  "chrono",
  "dotenvy",
  "futures",
+ "image",
  "jsonwebtoken",
  "libc",
  "rand 0.9.5",

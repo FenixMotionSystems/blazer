@@ -745,7 +745,7 @@ impl App {
         // active provider — the same three things picking a catalogue entry
         // and typing its key does.
         if direct {
-            let entry = direct_custom_provider_entry(
+            let mut entry = direct_custom_provider_entry(
                 &provider_id,
                 &label,
                 &base_url,
@@ -753,6 +753,17 @@ impl App {
                 &provider_kind,
                 (auth == ProviderCustomAuth::Env).then_some(api_key_env.as_str()),
             );
+            // A re-save replaces the whole entry. Keep the provider's image
+            // ceiling (which this form does not expose) instead of silently
+            // dropping it back to the default.
+            if let Some(path) = blazer_common::llm::writable_providers_path() {
+                if let Some(existing) = blazer_common::providers_store::load_at(&path)
+                    .into_iter()
+                    .find(|existing| existing.id == entry.id)
+                {
+                    entry.max_request_image_bytes = existing.max_request_image_bytes;
+                }
+            }
             let saved = blazer_common::llm::writable_providers_path()
                 .ok_or_else(|| "no se encuentra ~/.blazer".to_string())
                 .and_then(|path| {
