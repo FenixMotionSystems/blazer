@@ -162,6 +162,15 @@ pub fn screenshot_filename() -> String {
     format!("screenshot-{}.png", uuid::Uuid::new_v4())
 }
 
+/// Prefix of a `screenshot` result: the path of the PNG and nothing else. The
+/// path carries a fresh uuid every call, so the repeat guard drops the line.
+pub(crate) const SCREENSHOT_PATH_PREFIX: &str = "path: ";
+
+/// Whether this line is the screenshot's uuid-named path rather than an answer.
+pub(crate) fn is_output_footer(line: &str) -> bool {
+    line.trim_start().starts_with(SCREENSHOT_PATH_PREFIX)
+}
+
 /// Resolve output path for a screenshot.
 /// `assets_dir` should be the SESSION ASSETS ROOT (e.g. `~/.blazer/sessions/abc/assets`),
 /// NOT the computer_use subdir — this function appends `computer_use/` automatically.
@@ -443,7 +452,7 @@ pub async fn take_screenshot(args: serde_json::Value) -> anyhow::Result<String> 
     // Return the path only. `extract_tool_result_images` in the agent lifts it into a
     // vision image block — embedding base64 here would be tokenised as text (a huge
     // token waste) before being stripped again.
-    Ok(format!("path: {}", output_path.display()))
+    Ok(format!("{SCREENSHOT_PATH_PREFIX}{}", output_path.display()))
 }
 
 #[cfg(feature = "computer-use")]
