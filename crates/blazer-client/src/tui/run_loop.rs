@@ -1,3 +1,4 @@
+use super::input_trace::InputTrace;
 use super::*;
 use crate::tr;
 use crossterm::event::KeyEvent;
@@ -583,6 +584,10 @@ mod key_chord_tests {
 pub async fn run_app<B: Backend + std::io::Write>(
     terminal: &mut Terminal<B>,
     resume_session_id: Option<String>,
+    // Whether the kitty keyboard enhancement protocol was actually pushed.
+    // The input dump header records it: a key that never arrives as CSI-u is
+    // usually explained by this being false.
+    keyboard_enhancement_enabled: bool,
 ) -> Result<Option<String>>
 where
     B::Error: Send + Sync + 'static,
@@ -640,6 +645,10 @@ where
         // This says which section of the frame it went in.
         crate::tui::render::enable_section_timing();
     }
+    // Opt-in raw input dump for the terminal bugs that cannot be diagnosed by
+    // guessing. Opened once: with the variable unset this is `None` and no
+    // per-event environment lookup happens.
+    let mut input_trace = InputTrace::from_env(keyboard_enhancement_enabled);
     let mut trace_frame_ms: Vec<u64> = Vec::new();
     let mut trace_hover_frames = 0usize;
     // Persists across iterations: set by events/state changes, cleared after draw.
@@ -1281,6 +1290,12 @@ where
                     }
                     maybe_evt = reader.next() => {
                         if let Some(Ok(evt)) = maybe_evt {
+                            // Before normalize_altgr/paste_burst: the point of
+                            // the dump is what the terminal sent, not what we
+                            // made of it.
+                            if let Some(trace) = input_trace.as_mut() {
+                                trace.record(&evt);
+                            }
                             // Hover has its own 25 fps budget. Marking every
                             // MouseMoved as an urgent redraw bypassed that
                             // budget, making long transcripts progressively

@@ -246,7 +246,12 @@ async fn main() -> Result<()> {
             Ok(None)
         }
     } else {
-        tui::run_app(&mut terminal, resume_session_id).await
+        tui::run_app(
+            &mut terminal,
+            resume_session_id,
+            keyboard_enhancement_supported,
+        )
+        .await
     };
 
     // Close any live swarm members / async subagents so their parked
