@@ -558,6 +558,15 @@ mod frame_budget_tests {
         );
     }
 
+    /// The pointer keeps its own pace while a tool runs: a hover highlight
+    /// that trails the hand by a quarter of a second reads as lag.
+    #[test]
+    fn hover_keeps_its_pace_at_the_waiting_rate() {
+        let need = FrameNeed::Waiting;
+        assert!(should_draw_now(need, false, true, false, Duration::from_millis(40)));
+        assert!(!should_draw_now(need, false, true, false, Duration::from_millis(30)));
+    }
+
     /// With text arriving the budget is the old 40 ms one, unchanged.
     #[test]
     fn the_fast_rate_keeps_the_25_fps_budget() {

@@ -51,6 +51,10 @@ pub(crate) fn should_draw_now(
         // Waiting: the slow budget, except for whatever asked for a frame.
         animation::FrameNeed::Waiting => {
             (needs_redraw && since_last_frame >= INPUT_REDRAW_MIN)
+                // The pointer still moves while a tool runs: the hover
+                // highlight keeps its own pace instead of the slow one.
+                || (hover_dirty
+                    && since_last_frame >= Duration::from_millis(animation::ANIM_FRAME_MS))
                 || since_last_frame >= Duration::from_millis(animation::WAITING_FRAME_MS)
         }
         animation::FrameNeed::Idle => {
