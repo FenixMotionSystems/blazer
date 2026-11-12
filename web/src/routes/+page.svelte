@@ -2,7 +2,6 @@
   import Sidebar      from '$lib/components/Sidebar.svelte';
   import ChatView     from '$lib/components/chat/ChatView.svelte';
   import CoderView    from '$lib/components/coder/CoderView.svelte';
-  import SettingsView from '$lib/components/settings/SettingsView.svelte';
   import Modal        from '$lib/components/ui/Modal.svelte';
   import AuthGate     from '$lib/components/auth/AuthGate.svelte';
   import { app } from '$lib/stores/app.svelte';
@@ -52,9 +51,6 @@
     </div>
     <div class="view" class:active={app.mode === 'coder'}>
       <CoderView />
-    </div>
-    <div class="view" class:active={app.mode === 'settings'}>
-      <SettingsView />
     </div>
   </main>
 </div>
