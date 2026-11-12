@@ -38,13 +38,30 @@ pub(super) fn touches_the_list(tool: &ToolType) -> bool {
 
 pub(super) struct TodoReminder {
     calls_since_touch: usize,
+    /// Tool calls of this run that were work, not list upkeep.
+    work_calls_this_run: usize,
 }
 
 impl TodoReminder {
     pub(super) fn new() -> Self {
         Self {
             calls_since_touch: 0,
+            work_calls_this_run: 0,
         }
+    }
+
+    /// A new run starts: what the previous one did no longer counts.
+    pub(super) fn start_run(&mut self) {
+        self.work_calls_this_run = 0;
+    }
+
+    /// Whether this run did any work. The closing note is for a run that
+    /// worked and left the list behind. A run that only answered — a passing
+    /// question in a session whose list is still open from earlier — did
+    /// nothing to mark, and nagging it would cost a model call on every turn
+    /// and push it to resume work nobody asked for.
+    pub(super) fn worked_this_run(&self) -> bool {
+        self.work_calls_this_run > 0
     }
 
     /// Called for every finished tool call. `None` when there is nothing to
@@ -59,6 +76,7 @@ impl TodoReminder {
             self.calls_since_touch = 0;
             return None;
         }
+        self.work_calls_this_run += 1;
         if list.is_empty() || list.is_finished() {
             self.calls_since_touch = 0;
             return None;
@@ -214,6 +232,21 @@ mod tests {
         assert!(note.contains("#2 a medias"), "{note}");
         assert!(note.contains("#3 sin empezar"), "{note}");
         assert!(!note.contains("hecho"), "{note}");
+    }
+
+    /// The closing note is for a run that worked. Upkeep of the list is not
+    /// work, and a new run starts from zero.
+    #[test]
+    fn only_a_run_that_did_work_counts_as_having_worked() {
+        let list = list(&["uno", "dos"]);
+        let mut reminder = TodoReminder::new();
+        assert!(!reminder.worked_this_run());
+        reminder.after_tool_call(Some(&ToolType::TodoComplete), &list);
+        assert!(!reminder.worked_this_run(), "list upkeep is not work");
+        reminder.after_tool_call(Some(&ToolType::ReadFile), &list);
+        assert!(reminder.worked_this_run());
+        reminder.start_run();
+        assert!(!reminder.worked_this_run(), "a new run starts clean");
     }
 
     #[test]

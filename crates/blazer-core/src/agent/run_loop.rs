@@ -247,6 +247,7 @@ impl Agent {
         // The closing todo note is worth one extra call, not a loop: a model
         // that answers twice with the same open list closes the turn.
         let mut todo_close_note_sent = false;
+        self.todo_reminder.start_run();
         // What the model is told when its own reply came back as one line
         // repeated to death. Wording follows the other system notes in this
         // file: say what happened, say what is not acceptable, say what to do.
@@ -1726,7 +1727,13 @@ impl Agent {
                     // gets a turn to close them or to say why they stay open, and
                     // a model that answers with the same open list twice closes
                     // the turn instead of looping.
-                    if !todo_close_note_sent {
+                    // Only for a run that did work, and never in plan mode,
+                    // where "finish them now" would mean acting before the
+                    // plan is approved.
+                    if !todo_close_note_sent
+                        && self.todo_reminder.worked_this_run()
+                        && self.permission_mode != PermissionMode::Plan
+                    {
                         if let Some(note) = TodoReminder::closing_note(&self.todo_list) {
                             todo_close_note_sent = true;
                             tracing::info!(
