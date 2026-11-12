@@ -50,7 +50,7 @@ mod helpers;
 #[cfg(test)]
 mod prompt_inventory;
 use helpers::{
-    canonical_text_response, elapsed_ms_u64, filter_native_calls, fold_subagent_result,
+    canonical_text_response, elapsed_ms_u64, filter_native_calls_detailed, fold_subagent_result,
     is_model_internal_only_response, looks_like_malformed_tool_call,
     mcp_arguments_without_transport_fields, parse_json_string_value, render_tool_call_block,
     repair_native_pairs, split_mcp_tool_reference, string_field, strip_model_internal_blocks,

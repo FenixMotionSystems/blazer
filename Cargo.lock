@@ -773,6 +773,7 @@ dependencies = [
  "tokio-util",
  "toml",
  "tracing",
+ "tracing-subscriber",
  "urlencoding",
  "uuid",
  "walkdir",

@@ -34,6 +34,104 @@ async fn announce_not_run(
         .await;
 }
 
+/// What one call to the model left behind, on the way to the log.
+///
+/// Written because a turn that ended on an announcement with no call was
+/// indistinguishable in `tui.log` from one that had finished honestly: the log
+/// carried the usage and the completion, and nothing about what the provider
+/// said or what the stream held.
+///
+/// The line is written by `Drop`, not by hand at the exit: the iteration
+/// leaves by six different doors (pause, cancel, degenerate reply, retry,
+/// truncation, ordinary end) and each one that forgot to log would be a call
+/// missing from the record — which is the one thing this log exists to avoid.
+struct CallRecord {
+    index: usize,
+    native: bool,
+    finish_reason: Option<String>,
+    /// `ToolCallDelta` events: fragments, often several per call.
+    deltas: usize,
+    /// Calls the provider completed and the stream delivered whole.
+    complete_calls: usize,
+    /// Calls that survived the prompt allowlist and are about to run.
+    kept_calls: usize,
+    /// Names of the calls dropped, for the case where the model did call
+    /// something and the host refused it.
+    dropped_names: Vec<String>,
+    visible_chars: usize,
+    reasoning_chars: usize,
+    /// The turn goes on to another call instead of closing on this one.
+    continues: bool,
+    /// Set once the decision point has filled in everything and written.
+    written: bool,
+}
+
+impl CallRecord {
+    fn new(index: usize, native: bool) -> Self {
+        Self {
+            index,
+            native,
+            finish_reason: None,
+            deltas: 0,
+            complete_calls: 0,
+            kept_calls: 0,
+            dropped_names: Vec::new(),
+            visible_chars: 0,
+            reasoning_chars: 0,
+            continues: false,
+            written: false,
+        }
+    }
+
+    fn write(&mut self) {
+        self.written = true;
+        tracing::info!(target: "blazer::agent", "{}", self.line());
+    }
+
+    /// One line, fields only, no conversation text — safe to leave on at
+    /// `info` and cheap to read with grep.
+    fn line(&self) -> String {
+        let mode = if self.native { "native" } else { "text" };
+        // A dropped name is provider output and can carry the markup the model
+        // glued onto it, newlines included; a log line must stay one line.
+        let dropped = if self.dropped_names.is_empty() {
+            "0".to_string()
+        } else {
+            let names = self
+                .dropped_names
+                .iter()
+                .map(|name| {
+                    name.chars()
+                        .map(|c| if c.is_whitespace() { ' ' } else { c })
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{}({names})", self.dropped_names.len())
+        };
+        format!(
+            "model call {}: mode={mode} finish_reason={} deltas={} calls={} kept={} dropped={} visible_chars={} reasoning_chars={} continues={}",
+            self.index,
+            self.finish_reason.as_deref().unwrap_or("none"),
+            self.deltas,
+            self.complete_calls,
+            self.kept_calls,
+            dropped,
+            self.visible_chars,
+            self.reasoning_chars,
+            if self.continues { "yes" } else { "no" },
+        )
+    }
+}
+
+impl Drop for CallRecord {
+    fn drop(&mut self) {
+        if !self.written {
+            self.write();
+        }
+    }
+}
+
 #[cfg(test)]
 async fn receive_background_completion(agent: &mut Agent) -> (String, String, bool) {
     let event = tokio::time::timeout(
@@ -144,6 +242,8 @@ impl Agent {
         // 8,192 tokens before anything noticed.
         const MAX_DEGENERATE_RETRIES: usize = 2;
         let mut degenerate_retries: usize = 0;
+        // Which call of this run this is, counted for the per-call log line.
+        let mut call_index: usize = 0;
         // What the model is told when its own reply came back as one line
         // repeated to death. Wording follows the other system notes in this
         // file: say what happened, say what is not acceptable, say what to do.
@@ -487,11 +587,15 @@ impl Agent {
                 }
                 self.set_state(AgentState::Processing).await?;
                 self.trace_request(&input);
+                call_index += 1;
                 let call_cancel = self.turn_token.child_token();
                 let mut rx = self
                     .main_provider
                     .stream_completion(input, call_cancel.clone());
 
+                // One log line for this call, written on every way out of the
+                // iteration (see `CallRecord`).
+                let mut record = CallRecord::new(call_index, native);
                 let mut full_response = String::new();
                 let mut full_thinking = String::new();
                 let mut native_calls: Vec<blazer_common::llm::NativeToolCall> = Vec::new();
@@ -652,6 +756,7 @@ impl Agent {
                             name,
                             fragment,
                         } => {
+                            record.deltas += 1;
                             if name == ToolType::Canvas.name() {
                                 let so_far = canvas_args.entry(index).or_default();
                                 so_far.push_str(&fragment);
@@ -824,7 +929,8 @@ impl Agent {
                                 );
                             }
                             total_duration_ms += duration_ms;
-                            last_finish_reason = finish_reason;
+                            last_finish_reason = finish_reason.clone();
+                            record.finish_reason = finish_reason;
                             // A call that landed clears the rate-limit budget.
                             // Without this the counter spanned the whole session,
                             // so a provider that rate-limited four times early
@@ -1091,6 +1197,14 @@ impl Agent {
                 }
                 self.host_rx = host_rx;
 
+                // The sizes belong to the call, not to the decision: a call cut
+                // mid-stream (pause, cancel, degenerate reply) never reaches
+                // the decision point below and must still say how much it had
+                // produced when it was cut.
+                record.visible_chars =
+                    strip_model_internal_blocks(&full_response).chars().count();
+                record.reasoning_chars = full_thinking.chars().count();
+
                 // A pause or a lifetime abort ended the generation mid-stream.
                 // Persist the partial text so the transcript is honest, but end
                 // the turn WITHOUT a completion event: a pause is not a report,
@@ -1302,7 +1416,10 @@ impl Agent {
                 // allowlist the text parser applies, then enter the SAME
                 // pipeline below (approval, hooks, dispatch) unchanged.
                 let effective_native_calls: Vec<blazer_common::llm::NativeToolCall> = if native {
-                    filter_native_calls(&native_calls, &self.callable_tools)
+                    let filtered =
+                        filter_native_calls_detailed(&native_calls, &self.callable_tools);
+                    record.dropped_names = filtered.dropped;
+                    filtered.kept
                 } else {
                     Vec::new()
                 };
@@ -1340,7 +1457,11 @@ impl Agent {
                     // calls stay in the text protocol: they become text-mode
                     // calls here and are rendered canonically below.
                     if parsed.is_empty() && !native_calls.is_empty() {
-                        filter_native_calls(&native_calls, &self.callable_tools)
+                        let filtered =
+                            filter_native_calls_detailed(&native_calls, &self.callable_tools);
+                        record.dropped_names = filtered.dropped;
+                        filtered
+                            .kept
                             .iter()
                             .map(|call| crate::tools::parser::ToolCallRequest {
                                 name: call.name.clone(),
@@ -1450,6 +1571,13 @@ impl Agent {
                     full_response.trim().is_empty(),
                     truncation_retries,
                 );
+                // Everything this decision rests on is known here, so this is
+                // where the call gets its line — before the turn can leave on
+                // any of the doors below.
+                record.complete_calls = native_calls.len();
+                record.kept_calls = effective_native_calls.len();
+                record.continues = !tool_calls.is_empty() || will_continue_after_truncation;
+                record.write();
                 let _ = self.append_session_entry(&SessionEntry::Assistant {
                     content: canonical_response.clone(),
                     thinking: thinking_opt.clone(),
@@ -4215,6 +4343,190 @@ pub(crate) mod native_loop_tests {
             "and said why"
         );
         assert_eq!(provider.inputs.lock().unwrap().len(), 1);
+    }
+
+    /// The line, written by the real subscriber machinery at `info`, carries
+    /// the figures the 12-11 log was missing: this is the test that would have
+    /// caught the line being emitted at a level the default filter drops.
+    #[test]
+    fn the_call_line_reaches_the_log_with_the_figures_it_promised() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![vec![
+            StreamEvent::Token {
+                content: "Ya está.".into(),
+            },
+            StreamEvent::Done {
+                tokens_predicted: 3,
+                tokens_evaluated: 10,
+                duration_ms: 5,
+                finish_reason: Some("stop".into()),
+            },
+        ]]));
+        let captured = capture_log(|| async {
+            let (event_tx, mut event_rx) = mpsc::channel(64);
+            tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+            let mut agent = AgentBuilder::new()
+                .main_provider(provider)
+                .session_store_dir(dir.path().to_path_buf())
+                .session_id("per-call-log-line".into())
+                .permission_mode(PermissionMode::BypassPermissions)
+                .tool_mode(blazer_common::llm::ToolMode::Native)
+                .build(event_tx)
+                .expect("agent builds");
+            agent
+                .run_with_images("hola".into(), vec![])
+                .await
+                .expect("turn completes");
+        });
+
+        let line = captured
+            .lines()
+            .find(|line| line.contains("model call 1:"))
+            .unwrap_or_else(|| panic!("no per-call line in:\n{captured}"));
+        assert!(line.contains("mode=native"), "{line}");
+        assert!(line.contains("finish_reason=stop"), "{line}");
+        assert!(line.contains("deltas=0"), "{line}");
+        assert!(line.contains("calls=0"), "{line}");
+        assert!(line.contains("kept=0"), "{line}");
+        assert!(line.contains("continues=no"), "{line}");
+        assert_eq!(
+            captured.matches("model call ").count(),
+            1,
+            "one call, one line:\n{captured}"
+        );
+    }
+
+    /// Two calls in one turn: the first runs a tool and says it continues, the
+    /// second closes the turn. Each call gets its own line.
+    #[test]
+    fn each_call_of_a_tool_turn_gets_its_own_line() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let target = dir.path().join("note.txt");
+        std::fs::write(&target, "file-body").unwrap();
+        let provider = Arc::new(ScriptedProvider::new(vec![
+            vec![
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: "call_1".into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": target.display().to_string()}),
+                }]),
+                StreamEvent::Done {
+                    tokens_predicted: 2,
+                    tokens_evaluated: 10,
+                    duration_ms: 3,
+                    finish_reason: Some("tool_calls".into()),
+                },
+            ],
+            vec![
+                StreamEvent::Token {
+                    content: "Dice file-body.".into(),
+                },
+                StreamEvent::Done {
+                    tokens_predicted: 4,
+                    tokens_evaluated: 20,
+                    duration_ms: 3,
+                    finish_reason: Some("stop".into()),
+                },
+            ],
+        ]));
+        let captured = capture_log(|| async {
+            let (event_tx, mut event_rx) = mpsc::channel(256);
+            tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+            let mut agent = AgentBuilder::new()
+                .main_provider(provider)
+                .session_store_dir(dir.path().to_path_buf())
+                .session_id("per-call-log-lines".into())
+                .permission_mode(PermissionMode::BypassPermissions)
+                .tool_mode(blazer_common::llm::ToolMode::Native)
+                .build(event_tx)
+                .expect("agent builds");
+            agent
+                .run_with_images("lee note.txt".into(), vec![])
+                .await
+                .expect("turn completes");
+        });
+
+        let first = captured
+            .lines()
+            .find(|line| line.contains("model call 1:"))
+            .unwrap_or_else(|| panic!("no line for the first call in:\n{captured}"));
+        assert!(first.contains("finish_reason=tool_calls"), "{first}");
+        assert!(first.contains("deltas=0"), "{first}");
+        assert!(first.contains("calls=1"), "{first}");
+        assert!(first.contains("kept=1"), "{first}");
+        assert!(first.contains("continues=yes"), "{first}");
+
+        let second = captured
+            .lines()
+            .find(|line| line.contains("model call 2:"))
+            .unwrap_or_else(|| panic!("no line for the second call in:\n{captured}"));
+        assert!(second.contains("finish_reason=stop"), "{second}");
+        assert!(second.contains("calls=0"), "{second}");
+        assert!(second.contains("continues=no"), "{second}");
+    }
+
+    /// Runs `body` on its own current-thread runtime and returns what was
+    /// logged at `info` and above while it ran on THIS thread.
+    ///
+    /// The subscriber is installed once, globally, so `tracing` decides the
+    /// interest of the call sites with a real subscriber in place — a
+    /// per-test `with_default` races that decision against every other test
+    /// asking the same call site at the same time, and the line silently
+    /// never arrives. What is per-test is the buffer: the sink writes into a
+    /// thread-local one, so tests running in parallel cannot read each
+    /// other's lines, and a test that is not capturing writes nowhere.
+    fn capture_log<F, Fut>(body: F) -> String
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        use std::cell::RefCell;
+        use std::sync::Once;
+        use tracing_subscriber::prelude::*;
+
+        thread_local! {
+            static CAPTURED: RefCell<Option<Vec<u8>>> = const { RefCell::new(None) };
+        }
+
+        #[derive(Clone)]
+        struct Sink;
+
+        impl std::io::Write for Sink {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                CAPTURED.with(|cell| {
+                    if let Some(buffer) = cell.borrow_mut().as_mut() {
+                        buffer.extend_from_slice(buf);
+                    }
+                });
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        static INSTALL: Once = Once::new();
+        INSTALL.call_once(|| {
+            let subscriber = tracing_subscriber::registry().with(
+                tracing_subscriber::fmt::layer()
+                    .with_ansi(false)
+                    .with_writer(|| Sink)
+                    .with_filter(tracing_subscriber::filter::LevelFilter::INFO),
+            );
+            let _ = tracing::subscriber::set_global_default(subscriber);
+            tracing::callsite::rebuild_interest_cache();
+        });
+
+        CAPTURED.with(|cell| *cell.borrow_mut() = Some(Vec::new()));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        runtime.block_on(body());
+        let bytes = CAPTURED
+            .with(|cell| cell.borrow_mut().take())
+            .unwrap_or_default();
+        String::from_utf8_lossy(&bytes).into_owned()
     }
 
     pub(crate) fn done() -> StreamEvent {
@@ -12781,6 +13093,78 @@ mod swarm_scope_tests {
             crate::swarm_store::SwarmStatus::Active,
             "the source swarm stays open"
         );
+    }
+}
+
+#[cfg(test)]
+mod call_record_tests {
+    use super::CallRecord;
+
+    /// `written: true` keeps the guard from logging when the test ends: the
+    /// line is what is under test here, not the `Drop` that writes it.
+    fn record(finish_reason: Option<&str>, continues: bool) -> CallRecord {
+        CallRecord {
+            index: 1,
+            native: true,
+            finish_reason: finish_reason.map(str::to_string),
+            deltas: 0,
+            complete_calls: 0,
+            kept_calls: 0,
+            dropped_names: Vec::new(),
+            visible_chars: 412,
+            reasoning_chars: 0,
+            continues,
+            written: true,
+        }
+    }
+
+    /// The line the 12-11 log needed: a call that came back finished on `stop`
+    /// with no call in it says so on its own, so a turn that ends there can be
+    /// told apart from one that never got an answer at all.
+    #[test]
+    fn a_call_that_finished_on_stop_without_tools_says_so() {
+        let line = record(Some("stop"), false).line();
+        assert!(line.starts_with("model call 1:"), "{line}");
+        assert!(line.contains("mode=native"), "{line}");
+        assert!(line.contains("finish_reason=stop"), "{line}");
+        assert!(line.contains("deltas=0"), "{line}");
+        assert!(line.contains("calls=0"), "{line}");
+        assert!(line.contains("kept=0"), "{line}");
+        assert!(line.contains("dropped=0"), "{line}");
+        assert!(line.contains("visible_chars=412"), "{line}");
+        assert!(line.contains("reasoning_chars=0"), "{line}");
+        assert!(line.contains("continues=no"), "{line}");
+    }
+
+    /// A provider that says nothing about why it stopped is not `stop`: the
+    /// difference is exactly what tells a transport cut from a finished reply.
+    #[test]
+    fn a_missing_finish_reason_is_worded_as_none() {
+        assert!(record(None, false).line().contains("finish_reason=none"));
+    }
+
+    /// `continues=yes` is what a turn that goes on to another call looks like.
+    #[test]
+    fn a_call_the_loop_carries_on_from_says_it_continues() {
+        assert!(record(Some("tool_calls"), true).line().contains("continues=yes"));
+    }
+
+    /// Dropped names come from the provider and may carry the markup the model
+    /// glued onto them — newlines included. The line stays one line.
+    #[test]
+    fn dropped_names_are_counted_and_cannot_break_the_line() {
+        let mut record = record(Some("tool_calls"), true);
+        record.deltas = 3;
+        record.complete_calls = 2;
+        record.kept_calls = 1;
+        record.dropped_names = vec!["web_search</parameter>\n</invoke".to_string()];
+        let line = record.line();
+        assert_eq!(line.lines().count(), 1, "{line}");
+        assert!(line.contains("deltas=3"), "{line}");
+        assert!(line.contains("calls=2"), "{line}");
+        assert!(line.contains("kept=1"), "{line}");
+        assert!(line.contains("dropped=1("), "{line}");
+        assert!(line.contains("web_search"), "{line}");
     }
 }
 
