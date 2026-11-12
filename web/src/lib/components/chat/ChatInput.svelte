@@ -379,12 +379,15 @@
     };
   }
 
-  function pushSystemNote(note: string) {
+  /** The answer to a slash command, kept with the command that asked for it. */
+  function pushSystemNote(note: string, command: string) {
     app.messages.push({
       id: crypto.randomUUID(),
       role: 'system',
       content: note,
-      timestamp: new Date().toISOString(),
+      command,
+      // Same clock format as every other message in the list.
+      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
     });
   }
 
@@ -417,7 +420,7 @@
     if (slashCommands && text.trim().startsWith('/')) {
       const result = await runSlash(text.trim(), slashDeps(), app.locale);
       if (result.kind !== 'passthrough') {
-        if (result.kind === 'answer') pushSystemNote(result.text);
+        if (result.kind === 'answer') pushSystemNote(result.text, text.trim());
         else openModelModal();
         // Only the command text goes: attachments waiting in the composer stay.
         text = '';
