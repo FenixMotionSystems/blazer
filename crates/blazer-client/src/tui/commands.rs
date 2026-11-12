@@ -11,6 +11,30 @@ fn next_turn_note(busy: bool) -> &'static str {
     }
 }
 
+/// The chat message that `/server on` and `/server <address>` leave behind.
+///
+/// `ws_url` is the one string in it that carries a credential: the server API
+/// token rides in its `?token=` query. This message is written to
+/// `conversation.jsonl` and uploaded by `/sync push`, so it is redacted the
+/// same way the `/server` status block is — shape and last four characters,
+/// never the token.
+fn server_activated_message(
+    url: &str,
+    config_path: &str,
+    ws_url: &str,
+    backend_note: &str,
+    busy_note: &str,
+) -> String {
+    format!(
+        "Modo server activado\nserver_url: {}\nconfig: {}\nWS chat: {}{}{}",
+        url.trim(),
+        config_path,
+        crate::tui::utils::redact_url_token(ws_url),
+        backend_note,
+        busy_note
+    )
+}
+
 impl App {
     pub(crate) fn handle_command(&mut self, cmd: &str) {
         let parts: Vec<&str> = cmd.split_whitespace().collect();
@@ -953,14 +977,13 @@ impl App {
                                             )
                                         }
                                     };
-                                    format!(
-                                    "Modo server activado\nserver_url: {}\nconfig: {}\nWS chat: {}{}{}",
-                                    url.trim(),
-                                    path,
-                                    Self::server_chat_ws_url(url.trim()),
-                                    refresh_note,
-                                    next_turn_note(self.is_agent_busy())
-                                )
+                                    server_activated_message(
+                                        url,
+                                        &path,
+                                        &Self::server_chat_ws_url(url.trim()),
+                                        &refresh_note,
+                                        next_turn_note(self.is_agent_busy()),
+                                    )
                                 }
                                 Err(error) => format!("No se pudo guardar server_url: {}", error),
                             }
@@ -1430,6 +1453,36 @@ pub(super) fn switch_connection_to_catalog_provider(
     if blank(&connection.model) {
         connection.model = entry.default_model.clone();
         connection.model_name = None;
+    }
+}
+
+#[cfg(test)]
+mod server_activation_tests {
+    use super::server_activated_message;
+
+    /// `/server on` and `/server <address>` print a WS URL that carries the
+    /// server API token in its query string. That message is persisted to
+    /// `conversation.jsonl` and uploaded by `/sync push`, so the token leaves
+    /// the machine unless it is redacted here — the `/server` status block
+    /// already did it, and this path did not.
+    #[test]
+    fn the_activation_message_never_carries_the_token() {
+        let token = "blazer_notARealTokenOnlyForTests_TAIL";
+        let ws = format!("ws://h:8181/ws/chat?token={token}");
+        let msg = server_activated_message("http://h:8181", "/tmp/client.toml", &ws, "", "");
+
+        assert!(
+            !msg.contains(token),
+            "the whole token went into the chat: {msg}"
+        );
+        assert!(
+            msg.contains("…TAIL"),
+            "the last four characters are how two tokens are told apart: {msg}"
+        );
+        assert!(
+            msg.contains("ws://h:8181/ws/chat?token="),
+            "the shape of the URL is still useful: {msg}"
+        );
     }
 }
 
