@@ -412,6 +412,7 @@ user-question-hint-freeform = Escribe tu respuesta · Enter enviar · Esc cancel
 user-question-hint-answering = La respuesta se escribe en el cuadro del mensaje · Enter enviar · Esc volver a las opciones
 user-question-answer-in-box = escribe la respuesta en el cuadro del mensaje de abajo
 user-question-need-answer = Necesito una respuesta antes de continuar.
+prompt-waiting-hint = Termina de escribir: el aviso se activa al parar · F2 lo activa ya
 agent-fallback = agent
 subagent-type-fallback = sub-agente
 

@@ -412,6 +412,7 @@ user-question-hint-freeform = Type your response · Enter send · Esc cancel
 user-question-hint-answering = The answer is written in the message box · Enter send · Esc back to the options
 user-question-answer-in-box = write the answer in the message box below
 user-question-need-answer = I need an answer before continuing.
+prompt-waiting-hint = Finish typing: the prompt activates when you stop · F2 activates it now
 agent-fallback = agent
 subagent-type-fallback = sub-agent
 

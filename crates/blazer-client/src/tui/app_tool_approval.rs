@@ -844,6 +844,60 @@ mod prompt_answer_tests {
         assert_eq!(session.pending_images, vec![draft_image]);
     }
 
+    /// The guard follows the prompt through `pending_prompt_id`, and once the
+    /// answer is being written in the box the composer keeps the keyboard.
+    #[test]
+    fn the_answer_in_the_composer_keeps_the_keyboard() {
+        let mut app = app_with_question(&["uno", "dos"], true);
+        let id = app.pending_prompt_id();
+        assert!(
+            id.as_deref().unwrap_or_default().starts_with("question:"),
+            "a question is identified by its text: {id:?}"
+        );
+        app.prompt_guard
+            .observe(id.as_deref(), std::time::Instant::now());
+        assert!(
+            app.prompt_has_keyboard(),
+            "nobody was typing: the prompt is live"
+        );
+
+        app.select_user_question_option(2);
+        assert!(
+            !app.prompt_has_keyboard(),
+            "the answer is written in the composer: Enter sends it there"
+        );
+    }
+
+    /// The same promise for a permission: approving a tool must not eat the
+    /// message being written behind the prompt.
+    #[test]
+    fn approving_a_tool_keeps_the_message_being_written() {
+        let mut app = App::default();
+        app.active_session_mut().unwrap().pending_approvals = vec![
+            crate::tui::models::PendingApproval {
+                id: "tool-1".into(),
+                tool_name: "run_command".into(),
+                args: serde_json::json!({ "command": "cargo test" }),
+                risk_warning: None,
+            },
+        ];
+        {
+            let session = app.active_session_mut().unwrap();
+            session.input = "esto se estaba escribiendo".into();
+            session.input_cursor = 4;
+        }
+
+        app.approve_pending_tool();
+
+        let session = app.active_session().unwrap();
+        assert!(session.pending_approvals.is_empty());
+        assert_eq!(
+            session.input, "esto se estaba escribiendo",
+            "the draft belongs to the person, not to the prompt"
+        );
+        assert_eq!(session.input_cursor, 4);
+    }
+
     /// Esc from the answer goes back to the options without losing either
     /// side: the answer is kept for the next time the row is chosen, and the
     /// original draft stays parked until the question is answered or cancelled.

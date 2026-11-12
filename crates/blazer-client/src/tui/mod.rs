@@ -97,6 +97,7 @@ mod app_todo;
 mod app_tool_approval;
 mod app_undo_redo;
 mod app_usage;
+mod prompt_guard;
 pub mod chrome;
 mod clipboard;
 mod config_paths;
@@ -445,13 +446,9 @@ pub struct App {
 
     // Exit confirmation: set on first Ctrl+C, exit on second within 2 s
     exit_prompt_until: Option<Instant>,
-    /// When the current approval / ask_user prompt appeared (None: none).
-    prompt_shown_at: Option<Instant>,
-    /// When the previous key was pressed, to tell typing from a decision.
-    last_key_at: Option<Instant>,
-    /// Whether the key being handled may act on a pending prompt — see
-    /// `prompt_takes_key`.
-    prompt_armed: bool,
+    /// Who owns the keyboard while an approval or ask_user prompt is on
+    /// screen — see `prompt_guard`.
+    prompt_guard: prompt_guard::PromptGuard,
     /// Memoised active-model label for the header, with the instant it was
     /// resolved. See `MODEL_LABEL_TTL` in app_context_metrics: resolving it
     /// re-reads the configuration from disk, and the top bar asked for it
@@ -727,9 +724,7 @@ impl Default for App {
             file_index_root: None,
             server_ws_tx: None,
             exit_prompt_until: None,
-            prompt_shown_at: None,
-            last_key_at: None,
-            prompt_armed: false,
+            prompt_guard: Default::default(),
             cached_model_label: std::cell::RefCell::new(None),
             command_queue: CommandQueue::new(),
             last_response_tokens_used: 0,

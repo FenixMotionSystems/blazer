@@ -281,6 +281,38 @@ impl TranscriptLineCache {
     }
 }
 
+/// Paint a prompt that does not have the keyboard yet.
+///
+/// While it waits, its keys belong to the message being written, so the prompt
+/// must look like it is waiting: everything it drew so far goes dim, and one
+/// line says why and how to hand it over without waiting out the two seconds.
+/// `block_start` is the index in `lines` where this prompt began.
+fn draw_prompt_waiting_line(
+    app: &App,
+    lines: &mut Vec<Line<'static>>,
+    current_y: &mut u16,
+    block_start: usize,
+    width: u16,
+    theme: &Theme,
+) {
+    if app.prompt_has_keyboard() {
+        return;
+    }
+    for line in lines[block_start..].iter_mut() {
+        *line = line
+            .clone()
+            .patch_style(Style::default().add_modifier(Modifier::DIM));
+    }
+    let line = Line::from(vec![Span::styled(
+        format!("   {}", tr!(app, "prompt-waiting-hint")),
+        Style::default()
+            .fg(theme.warning)
+            .add_modifier(Modifier::ITALIC),
+    )]);
+    *current_y += tail_line_rows(&line, width);
+    lines.push(line);
+}
+
 /// Fingerprint of everything that colors or words a message without changing
 /// its size: the theme and the interface language.
 fn transcript_look(theme: &Theme, lang: &unic_langid::LanguageIdentifier) -> u64 {
@@ -1426,6 +1458,7 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
     // ── Pending approval prompt (estilo Gemini CLI) ──────────────────
     if session.map_or(true, |s| s.pending_approvals.is_empty()) {
     } else {
+        let prompt_block_start = lines.len();
         let (tool_name, tool_icon, path, what_it_does) = {
             let a = &session.unwrap().pending_approvals[0];
             let icon = ToolType::from_name(&a.tool_name)
@@ -1563,9 +1596,19 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
         )]);
         current_y += tail_line_rows(&cancel, inner.width);
         lines.push(cancel);
+
+        draw_prompt_waiting_line(
+            app,
+            lines,
+            &mut current_y,
+            prompt_block_start,
+            inner.width,
+            theme,
+        );
     }
     let question_opt = session.and_then(|s| s.pending_user_question.as_ref().cloned());
     if let Some(question) = question_opt {
+        let prompt_block_start = lines.len();
         lines.push(Line::from(""));
         current_y += 1;
         let divider = Line::from(Span::styled(
@@ -1680,6 +1723,15 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
         )]);
         current_y += tail_line_rows(&line, inner.width);
         lines.push(line);
+
+        draw_prompt_waiting_line(
+            app,
+            lines,
+            &mut current_y,
+            prompt_block_start,
+            inner.width,
+            theme,
+        );
     }
 
     // Measure the tail exactly like a message: ratatui's own line_count is
