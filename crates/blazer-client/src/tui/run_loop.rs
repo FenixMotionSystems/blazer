@@ -1329,39 +1329,31 @@ where
                                     if modifiers.contains(KeyModifiers::CONTROL)
                                         && !modifiers.contains(KeyModifiers::SHIFT) =>
                                 {
-                                    // Route to provider picker API key step if active
-                                    let in_api_key_step = matches!(
-                                        app.modal.as_ref(),
-                                        Some(AppModal::ProviderPicker(m)) if m.api_key_step.is_some()
-                                    );
-                                    if in_api_key_step {
-                                        if let Some(text) = try_paste_from_clipboard() {
-                                            if let Some(AppModal::ProviderPicker(modal)) =
-                                                app.modal.as_mut()
-                                            {
-                                                if let Some(ref mut step) = modal.api_key_step {
-                                                    step.input.insert_str(step.cursor, &text);
-                                                    step.cursor += text.len();
-                                                }
-                                            }
-                                        }
-                                    } else if matches!(
-                                        app.modal.as_ref(),
-                                        Some(AppModal::ProviderCustom(_))
-                                    ) {
-                                        if let Some(text) = try_paste_from_clipboard() {
-                                            app.provider_custom_paste_text(&text);
-                                        }
-                                    } else if app.modal.is_none() {
-                                        // Smart paste: attach image if clipboard has image data, else paste text
-                                        if clipboard_has_image() {
-                                            if let Ok(path) = attach_image(None) {
-                                                app.push_undo();
-                                                app.attach_image_at_cursor(path);
-                                            }
-                                        } else if let Some(text) = try_paste_from_clipboard() {
-                                            app.push_undo();
-                                            app.insert_text_at_cursor(&text);
+                                    // The terminal may keep this chord for itself
+                                    // (Windows Terminal, VS Code): Alt+V below is
+                                    // the one that always arrives.
+                                    let text = try_paste_from_clipboard().unwrap_or_default();
+                                    app.paste_text_key(&text);
+                                }
+                                (KeyCode::Char('v' | 'V'), modifiers)
+                                    if modifiers.contains(KeyModifiers::ALT) =>
+                                {
+                                    // Alt+V: attach the clipboard's image even
+                                    // when the clipboard also holds text, and
+                                    // even when the terminal never sent a paste.
+                                    let mut clipboard = crate::tui::paste::SystemClipboard;
+                                    if app.modal.is_none() {
+                                        if let Err(error) =
+                                            app.paste_clipboard_image(&mut clipboard)
+                                        {
+                                            app.toasts.push(
+                                                crate::tui::toast::ToastKind::Warning,
+                                                "Blazer",
+                                                error,
+                                            );
+                                            needs_redraw = true;
+                                        } else {
+                                            needs_redraw = true;
                                         }
                                     }
                                 }
@@ -2885,25 +2877,7 @@ where
                                 {
                                     continue;
                                 }
-                                let in_api_key_step = matches!(
-                                    app.modal.as_ref(),
-                                    Some(AppModal::ProviderPicker(m)) if m.api_key_step.is_some()
-                                );
-                                if in_api_key_step {
-                                    if let Some(AppModal::ProviderPicker(modal)) = app.modal.as_mut() {
-                                        if let Some(ref mut step) = modal.api_key_step {
-                                            step.input.insert_str(step.cursor, &text);
-                                            step.cursor += text.len();
-                                        }
-                                    }
-                                } else if matches!(
-                                    app.modal.as_ref(),
-                                    Some(AppModal::ProviderCustom(_))
-                                ) {
-                                    app.provider_custom_paste_text(&text);
-                                } else if app.modal.is_none() {
-                                    app.paste_into_input_box(&text);
-                                }
+                                app.paste_text_key(&text);
                             }
                         }
                         Event::Mouse(mouse) => match mouse.kind {

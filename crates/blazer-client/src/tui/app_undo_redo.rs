@@ -44,7 +44,7 @@ impl App {
         self.refresh_command_menu();
     }
 
-    /// Insert text at cursor, replacing any active selection. Used for paste.
+    /// Insert text at cursor, replacing any active selection.
     pub(super) fn insert_text_at_cursor(&mut self, text: &str) {
         self.delete_input_selection();
         if let Some(s) = self.active_session_mut() {
@@ -52,23 +52,6 @@ impl App {
             s.input_cursor += text.len();
         }
         self.refresh_command_menu();
-    }
-
-    /// What a terminal paste does to the composer: attach the clipboard image
-    /// if there is one, otherwise insert the text. It goes to the NORMAL input
-    /// box on purpose: while «Otra respuesta» is open that box is the answer.
-    pub(super) fn paste_into_input_box(&mut self, text: &str) {
-        // Tests never read the machine's clipboard: with an image copied there
-        // (a screenshot, say) a text paste turned into "[Image 1]" and the
-        // suite failed depending on what the person had last copied.
-        let clipboard_image = if cfg!(test) { None } else { attach_image(None).ok() };
-        if let Some(path) = clipboard_image {
-            self.push_undo();
-            self.attach_image_at_cursor(path);
-        } else {
-            self.push_undo();
-            self.insert_text_at_cursor(text);
-        }
     }
 
     /// Attach an image and leave a marker in the text exactly where it was

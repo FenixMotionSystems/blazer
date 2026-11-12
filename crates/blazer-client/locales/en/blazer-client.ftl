@@ -516,7 +516,10 @@ reminder-saved = 📌 Reminder queued for the next safe step (current work is no
 attach-file-not-found = File not found: { $path }
 attach-clipboard-no-image-linux = No image in clipboard. Copy an image and try again, or use /attach /path/image.png
 attach-clipboard-no-image-macos = No image in clipboard (install pngpaste with brew).
-attach-clipboard-no-image-windows = No image in clipboard or PowerShell not available.
+attach-clipboard-no-image-windows = No image in the clipboard.
+attach-clipboard-error = Could not read the clipboard: { $error }
+attach-save-error = Could not save the pasted image: { $error }
+paste-empty-hint = The paste arrived empty. To attach the clipboard image use Alt+V (Windows Terminal and VS Code keep Ctrl+V for themselves).
 attach-not-supported = /attach is not supported on this operating system.
 attach-not-an-image = /attach does not take { $path }. It takes images (png, jpg, jpeg, webp, gif), audio (mp3, wav, ogg, flac, m4a) and video (mp4, mov, webm, avi, wmv, mkv). For other files, write the path with @ and the agent will read it.
 attach-too-big = { $path } is { $size } MB and /attach takes up to { $max } MB: the file travels whole inside the request to the model.
@@ -1206,8 +1209,12 @@ help-key-ctrl-y-summary = Redo the change you just undid.
 help-key-ctrl-y-detail = Reapplies the edit that Ctrl+Z just undid in the input.
 
 help-key-ctrl-v-title = Ctrl+V
-help-key-ctrl-v-summary = Paste: an image if the clipboard has one, otherwise text.
-help-key-ctrl-v-detail = With an image on the clipboard, attaches it to the next message. With text, pastes it at the cursor. In the provider picker it also pastes into the key field and into the custom provider form.
+help-key-ctrl-v-summary = Paste: text wins; with no text, the clipboard image.
+help-key-ctrl-v-detail = With text on the clipboard, pastes it at the cursor. If the text is one or more image paths that exist (quoted or not, one per line), it attaches them instead of typing them. With no text, it attaches the clipboard image. Note: Windows Terminal and VS Code's terminal keep Ctrl+V for themselves; use Alt+V there. In the provider picker it also pastes into the key field and into the custom provider form.
+
+help-key-alt-v-title = Alt+V
+help-key-alt-v-summary = Attach the clipboard image, without depending on Ctrl+V.
+help-key-alt-v-detail = Attaches the clipboard image to the next message even when the clipboard also holds text. It is the shortcut that works in Windows Terminal and in VS Code's terminal, which keep Ctrl+V for themselves: with a screenshot and no text, the terminal sends no paste at all and this shortcut still arrives.
 
 help-key-ctrl-w-title = Ctrl+W / Ctrl+Backspace
 help-key-ctrl-w-summary = Delete the word before the cursor.

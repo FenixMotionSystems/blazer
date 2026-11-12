@@ -516,7 +516,10 @@ reminder-saved = 📌 Recordatorio en cola para el siguiente paso (no interrumpe
 attach-file-not-found = Archivo no encontrado: { $path }
 attach-clipboard-no-image-linux = No hay imagen en el portapapeles. Copia una imagen y vuelve a intentarlo, o usa /attach /ruta/imagen.png
 attach-clipboard-no-image-macos = No hay imagen en el portapapeles (instala pngpaste con brew).
-attach-clipboard-no-image-windows = No hay imagen en el portapapeles o PowerShell no disponible.
+attach-clipboard-no-image-windows = No hay imagen en el portapapeles.
+attach-clipboard-error = No se pudo leer el portapapeles: { $error }
+attach-save-error = No se pudo guardar la imagen pegada: { $error }
+paste-empty-hint = El pegado llegó vacío. Para adjuntar la imagen del portapapeles usa Alt+V (Windows Terminal y VS Code se quedan Ctrl+V).
 attach-not-supported = /attach no está soportado en este sistema operativo.
 attach-not-an-image = /attach no admite { $path }. Acepta imágenes (png, jpg, jpeg, webp, gif), audio (mp3, wav, ogg, flac, m4a) y vídeo (mp4, mov, webm, avi, wmv, mkv). Para otros ficheros, escribe su ruta con @ y el agente la leerá.
 attach-too-big = { $path } ocupa { $size } MB y /attach admite hasta { $max } MB: el fichero viaja entero dentro de la petición al modelo.
@@ -1205,8 +1208,12 @@ help-key-ctrl-y-summary = Rehacer el cambio que acabas de deshacer.
 help-key-ctrl-y-detail = Vuelve a aplicar la edición que Ctrl+Z acaba de deshacer en el input.
 
 help-key-ctrl-v-title = Ctrl+V
-help-key-ctrl-v-summary = Pegar: una imagen si el portapapeles la tiene, si no texto.
-help-key-ctrl-v-detail = Con una imagen en el portapapeles, la adjunta al siguiente mensaje. Con texto, lo pega en la posición del cursor. En el selector de providers pega también en el campo de la clave y en el formulario de proveedor personalizado.
+help-key-ctrl-v-summary = Pegar: el texto manda; sin texto, la imagen del portapapeles.
+help-key-ctrl-v-detail = Con texto en el portapapeles, lo pega en la posición del cursor. Si el texto es una o varias rutas de imágenes que existen (con o sin comillas, una por línea), las adjunta en vez de escribirlas. Sin texto, adjunta la imagen del portapapeles. Ojo: Windows Terminal y la terminal de VS Code se quedan Ctrl+V; ahí usa Alt+V. En el selector de providers pega también en el campo de la clave y en el formulario de proveedor personalizado.
+
+help-key-alt-v-title = Alt+V
+help-key-alt-v-summary = Adjuntar la imagen del portapapeles, sin depender de Ctrl+V.
+help-key-alt-v-detail = Adjunta la imagen del portapapeles al siguiente mensaje aunque el portapapeles tenga también texto. Es el atajo que funciona en Windows Terminal y en la terminal de VS Code, que se quedan Ctrl+V para ellas: con una captura y nada de texto, la terminal no manda ningún pegado y este atajo llega igual.
 
 help-key-ctrl-w-title = Ctrl+W / Ctrl+Retroceso
 help-key-ctrl-w-summary = Borrar la palabra anterior al cursor.
