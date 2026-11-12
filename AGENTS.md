@@ -1,0 +1,55 @@
+# Notes for agents working in this repository
+
+Read this before changing anything in `crates/` or `web/`.
+
+## Who executes tools
+
+This is the rule agents get wrong most often. It is not negotiable.
+
+**The TUI executes its own tools, always. Also when it is connected to a server.** It does not send its tools to the server to be run there, and the server never becomes the TUI's executor.
+
+| Surface | Where the agent loop runs | Where tools run |
+|---|---|---|
+| TUI, direct mode | In the TUI process | In the TUI process, on the user's machine |
+| TUI, server mode | In the TUI process | In the TUI process, on the user's machine (see the one exception below) |
+| Web chat | In `blazer-server` | In `blazer-server`; sandboxed commands in `blazer-runner` |
+| Coder jobs | In `blazer-server` | In `blazer-server` and `blazer-runner` |
+
+What the server is to a TUI in server mode:
+
+- **A model relay.** `POST /v1/chat/completions` (`crates/blazer-server/src/relay.rs`) forwards the request to the provider with the server's credentials and streams the answer back. It routes; it does not decide and it does not act.
+- **Server-only features**: session sync, memory and project data, provider and model configuration, the spending ledger.
+
+The agent is built locally in both modes (`AgentBuilder` in `crates/blazer-client/src/tui/mod.rs`). Files, shell commands, git, memory, skills and media generation all run on the user's machine.
+
+### The one exception: tools that belong to the server
+
+A fixed set of tools is the server's own: they reach external services with keys and accounts that live on the server. In server mode the TUI asks the server to run exactly these, through `POST /api/tools/execute`:
+
+web search and fetch, YouTube, storage, contacts, GitHub, Figma and mail.
+
+The list is `ToolType::is_server_side()` in `crates/blazer-common/src/tools.rs`, and the server refuses anything outside it. This is deliberate: the credentials stay on the server, every client gets the same integrations, and the server offers something a lone TUI does not.
+
+These tools never touch the user's files or run commands on the user's machine. If a change makes the server read, write or execute something on behalf of a TUI session outside that list, the change is wrong.
+
+### What follows from the rule
+
+- **Remote control** of a TUI session is a channel for reading and writing messages. The server relays; it executes nothing and calls no model for that session.
+- A feature that needs the user's files or shell belongs in the client, not behind a server endpoint.
+- Do not describe server mode as "the turn runs on the server" or "the server executes the TUI's tools". Older documents that say so are out of date.
+
+## Where code lives
+
+- `crates/blazer-common` — shared types, provider clients, the wire protocol.
+- `crates/blazer-core` — the agent loop and the tools.
+- `crates/blazer-client` — the TUI.
+- `crates/blazer-server` — the web backend, the relay and server-side tools.
+- `crates/blazer-runner` — the sandbox the server runs commands in.
+- `web/` — the web frontend.
+
+## Working rules
+
+- Write the failing test before the code, and watch it fail.
+- Run the full suites before calling anything done: `-p blazer-common`, `-p blazer-core --lib`, `-p blazer-client --bin blazer`, `-p blazer-server`.
+- A push to `main` deploys. Do not push or merge unless you were asked to.
+- Never undo work with `git checkout <file>`, `git restore` or `git reset`: other people's uncommitted changes live in the same tree. Edit the file back instead.
