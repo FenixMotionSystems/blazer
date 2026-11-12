@@ -6883,6 +6883,97 @@ mod native_tool_tests {
         assert!(messages[2].get("tool_calls").is_none());
     }
 
+    /// A native exchange as the relay hands it over (and as the agent builds
+    /// it directly) must reach the wire whole: every `tool` turn carrying the
+    /// id of the call it answers, and that call present on the assistant turn
+    /// right before it. A `tool` turn whose call is missing — or carrying an
+    /// empty id, which is what an unknown `tool_call_id` became — is refused
+    /// by the provider, so the turn dies at the first tool call.
+    #[test]
+    fn a_native_exchange_serializes_with_each_result_behind_its_call() {
+        let input = ChatInput {
+            system: "sys".into(),
+            messages: vec![
+                ChatMessage::text("user", "mira /a"),
+                ChatMessage::assistant_tool_calls(
+                    "voy",
+                    vec![NativeToolCall {
+                        id: "call_1".into(),
+                        name: "read_file".into(),
+                        arguments: serde_json::json!({"path": "/a"}),
+                    }],
+                ),
+                ChatMessage::tool_result("call_1", "AAA"),
+                ChatMessage::assistant_tool_calls(
+                    "",
+                    vec![
+                        NativeToolCall {
+                            id: "call_2".into(),
+                            name: "bash".into(),
+                            arguments: serde_json::json!({"command": "ls"}),
+                        },
+                        NativeToolCall {
+                            id: "call_3".into(),
+                            name: "glob".into(),
+                            arguments: serde_json::json!({"pattern": "*.rs"}),
+                        },
+                    ],
+                ),
+                ChatMessage::tool_result("call_2", "b.rs"),
+                ChatMessage::tool_result("call_3", "c.rs"),
+            ],
+            ..Default::default()
+        };
+
+        let (messages, _) = OpenAiCompatClient::build_messages(
+            &input,
+            MediaInputs {
+                vision: false,
+                audio: false,
+                video: false,
+            },
+            &Default::default(),
+        );
+        let body = serde_json::to_value(&messages).unwrap();
+        let sent = body.as_array().expect("a list of messages");
+        assert_eq!(sent.len(), 7, "system + 6 turns: {body}");
+
+        // The text-and-call assistant: content present, call attached.
+        assert_eq!(sent[2]["role"], "assistant");
+        assert_eq!(sent[2]["content"], "voy");
+        assert_eq!(sent[2]["tool_calls"][0]["id"], "call_1");
+
+        // The call-only assistant: content explicitly null, both calls there.
+        assert_eq!(sent[4]["role"], "assistant");
+        assert!(sent[4]["content"].is_null(), "{}", sent[4]);
+        let ids: Vec<&str> = sent[4]["tool_calls"]
+            .as_array()
+            .expect("two calls")
+            .iter()
+            .map(|call| call["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["call_2", "call_3"]);
+
+        // Every result carries a non-empty id, and the assistant right before
+        // it offers exactly that call.
+        for index in [3usize, 5, 6] {
+            let result = &sent[index];
+            assert_eq!(result["role"], "tool", "{result}");
+            let id = result["tool_call_id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .unwrap_or_else(|| panic!("empty tool_call_id: {result}"));
+            let answerable_by = sent[..index]
+                .iter()
+                .rev()
+                .find(|message| message["role"] == "assistant")
+                .and_then(|assistant| assistant["tool_calls"].as_array())
+                .map(|calls| calls.iter().any(|call| call["id"] == id))
+                .unwrap_or(false);
+            assert!(answerable_by, "no call {id} before: {result}");
+        }
+    }
+
     #[tokio::test]
     async fn openai_body_omits_temperature_top_p_and_stop_when_nothing_declares_them() {
         // An unknown model, `test_config` (no provider-level sampling values

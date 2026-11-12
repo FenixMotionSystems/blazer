@@ -77,6 +77,74 @@ struct OpenAiChatMessage {
     /// `split_messages`.
     #[serde(default)]
     reasoning_content: Option<String>,
+    /// Native calls the assistant made, as a Chat Completions client sends
+    /// them back. Without these the turn arrives at the provider as a reply
+    /// that never called anything, and the `tool` messages answering it are
+    /// refused.
+    #[serde(default)]
+    tool_calls: Vec<OpenAiToolCall>,
+    /// On a `tool` message: the call it answers.
+    #[serde(default)]
+    tool_call_id: Option<String>,
+}
+
+/// One assistant call on the way in, in OpenAI's shape: the arguments are a
+/// JSON *string*, and the model is free to emit something that is not JSON.
+#[derive(Debug, Deserialize)]
+struct OpenAiToolCall {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    function: Option<OpenAiFunctionCall>,
+}
+
+#[derive(Debug, Deserialize)]
+struct OpenAiFunctionCall {
+    #[serde(default)]
+    name: String,
+    /// A JSON string in the canonical shape, but some clients hand back the
+    /// object itself. Both are accepted; a raw string is kept as text.
+    #[serde(default)]
+    arguments: serde_json::Value,
+}
+
+impl OpenAiToolCall {
+    fn into_native(self) -> Option<blazer_common::llm::NativeToolCall> {
+        let function = self.function?;
+        let name = function.name.trim().to_string();
+        if name.is_empty() {
+            return None;
+        }
+        let arguments = match function.arguments {
+            serde_json::Value::String(raw) => parse_tool_arguments_relayed(&raw, &name),
+            serde_json::Value::Null => serde_json::json!({}),
+            other => other,
+        };
+        Some(blazer_common::llm::NativeToolCall {
+            id: self.id,
+            name,
+            arguments,
+        })
+    }
+}
+
+/// The way in has to agree with the way out (`native_call_to_openai_tool_call`):
+/// arguments that are not JSON survive as the raw text, never dropped.
+fn parse_tool_arguments_relayed(raw: &str, tool_name: &str) -> serde_json::Value {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return serde_json::json!({});
+    }
+    match serde_json::from_str(trimmed) {
+        Ok(value) => value,
+        Err(error) => {
+            warn!(
+                "relayed tool call '{tool_name}': arguments are not valid JSON ({error}); \
+                 passing raw string"
+            );
+            serde_json::Value::String(raw.to_string())
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -464,6 +532,26 @@ impl SseState {
     }
 }
 
+/// What the terminal chunk (and the aggregated body) says about why the answer
+/// ended.
+///
+/// The provider's own word wins when it gave one: `length` is the only signal
+/// a client gets that the answer was cut off, and the relay used to replace
+/// every reason with its own "stop" or "tool_calls". The single exception is a
+/// provider that said `stop` while emitting calls — the calls are the more
+/// specific truth, and the TUI decides what to do by this value.
+fn relay_finish_reason(provider: Option<String>, had_tool_calls: bool) -> String {
+    let provider = provider
+        .map(|reason| reason.trim().to_string())
+        .filter(|reason| !reason.is_empty());
+    match provider {
+        Some(reason) if had_tool_calls && reason == "stop" => "tool_calls".to_string(),
+        Some(reason) => reason,
+        None if had_tool_calls => "tool_calls".to_string(),
+        None => "stop".to_string(),
+    }
+}
+
 /// The `usage.prompt_tokens_details` object, when there is anything to put in
 /// it. Absent otherwise: a client must be able to tell "the relay said
 /// nothing" from "the relay said zero". Shared by the streaming terminal
@@ -557,13 +645,10 @@ fn sse_payload_for_event(event: Option<StreamEvent>, state: &mut SseState) -> Ss
         Some(StreamEvent::Done {
             tokens_predicted,
             tokens_evaluated,
+            finish_reason: provider_finish_reason,
             ..
         }) => {
-            let finish_reason = if state.had_tool_calls {
-                "tool_calls"
-            } else {
-                "stop"
-            };
+            let finish_reason = relay_finish_reason(provider_finish_reason, state.had_tool_calls);
             let mut usage = serde_json::json!({
                 "prompt_tokens": tokens_evaluated,
                 "completion_tokens": tokens_predicted,
@@ -602,6 +687,7 @@ async fn aggregate_completion(mut rx: mpsc::Receiver<StreamEvent>) -> Response {
     let mut completion_tokens = 0usize;
     let mut cached_tokens: Option<u64> = None;
     let mut cache_written_tokens: Option<u64> = None;
+    let mut provider_finish_reason: Option<String> = None;
     while let Some(event) = rx.recv().await {
         match event {
             StreamEvent::Token { content: chunk } => content.push_str(&chunk),
@@ -624,10 +710,12 @@ async fn aggregate_completion(mut rx: mpsc::Receiver<StreamEvent>) -> Response {
             StreamEvent::Done {
                 tokens_predicted,
                 tokens_evaluated,
+                finish_reason,
                 ..
             } => {
                 prompt_tokens = tokens_evaluated;
                 completion_tokens = tokens_predicted;
+                provider_finish_reason = finish_reason;
             }
             StreamEvent::Error { message } => {
                 return (
@@ -639,11 +727,7 @@ async fn aggregate_completion(mut rx: mpsc::Receiver<StreamEvent>) -> Response {
         }
     }
 
-    let finish_reason = if tool_calls.is_empty() {
-        "stop"
-    } else {
-        "tool_calls"
-    };
+    let finish_reason = relay_finish_reason(provider_finish_reason, !tool_calls.is_empty());
     let mut message = serde_json::json!({
         "role": "assistant",
         "content": content,
@@ -802,6 +886,22 @@ fn error_only_receiver(message: String) -> mpsc::Receiver<StreamEvent> {
     rx
 }
 
+/// The plain text of a message whose content may be absent or split into
+/// parts. An assistant that only called a tool has no content at all, and that
+/// is not a reason to lose the turn.
+fn content_text(content: Option<OpenAiContent>) -> String {
+    match content {
+        None => String::new(),
+        Some(OpenAiContent::Text(text)) => text,
+        Some(OpenAiContent::Parts(parts)) => parts
+            .into_iter()
+            .filter_map(|part| part.text)
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    }
+}
+
 fn split_messages(messages: Vec<OpenAiChatMessage>) -> (String, Vec<ChatMessage>) {
     let mut system_parts = Vec::new();
     let mut turns = Vec::new();
@@ -819,6 +919,29 @@ fn split_messages(messages: Vec<OpenAiChatMessage>) -> (String, Vec<ChatMessage>
         let lift = |msg: &mut ChatMessage| {
             msg.reasoning_trace = reasoning.clone();
         };
+        // A `tool` turn is a result, not prose: it keeps its id and is never
+        // merged into the system prompt whatever its content.
+        if role == "tool" {
+            let id = message.tool_call_id.unwrap_or_default();
+            let mut msg = ChatMessage::tool_result(id, content_text(message.content));
+            lift(&mut msg);
+            turns.push(msg);
+            continue;
+        }
+        // An assistant that called a tool carries little or no text. It is a
+        // real turn even when `content` is null or empty — dropping it is what
+        // left its results orphaned upstream.
+        let calls: Vec<blazer_common::llm::NativeToolCall> = message
+            .tool_calls
+            .into_iter()
+            .filter_map(OpenAiToolCall::into_native)
+            .collect();
+        if !calls.is_empty() {
+            let mut msg = ChatMessage::assistant_tool_calls(content_text(message.content), calls);
+            lift(&mut msg);
+            turns.push(msg);
+            continue;
+        }
         match message.content {
             None => {}
             Some(OpenAiContent::Text(text)) => {
@@ -1027,6 +1150,337 @@ mod tests {
         }
     }
 
+    // ── The native history the TUI hands over, and the provider's own end ───
+
+    fn split_request(json: serde_json::Value) -> (String, Vec<ChatMessage>) {
+        let request: OpenAiChatRequest = serde_json::from_value(json).unwrap();
+        split_messages(request.messages)
+    }
+
+    /// A server-mode turn carries the whole native exchange: an assistant that
+    /// replied with text and a call, the result answering it, an assistant that
+    /// called twice with no text at all, and both results. Every one of those
+    /// has to reach the provider, or the call a result answers is not there and
+    /// the provider refuses the request.
+    #[test]
+    fn the_relay_keeps_native_tool_calls_and_their_results() {
+        let (system, turns) = split_request(serde_json::json!({
+            "messages": [
+                {"role": "system", "content": "eres un agente"},
+                {"role": "user", "content": "mira /a"},
+                {"role": "assistant", "content": "voy", "tool_calls": [
+                    {"id": "call_1", "type": "function",
+                     "function": {"name": "read_file", "arguments": "{\"path\":\"/a\"}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "call_1", "content": "AAA"},
+                {"role": "assistant", "content": null,
+                 "reasoning_content": "dos cosas a la vez",
+                 "tool_calls": [
+                    {"id": "call_2", "type": "function",
+                     "function": {"name": "bash", "arguments": "{\"command\":\"ls\"}"}},
+                    {"id": "call_3", "type": "function",
+                     "function": {"name": "glob", "arguments": "{\"pattern\":\"*.rs\"}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "call_2", "content": "b.rs"},
+                {"role": "tool", "tool_call_id": "call_3", "content": "c.rs"}
+            ]
+        }));
+
+        assert_eq!(system, "eres un agente");
+        assert_eq!(turns.len(), 6, "no message may be dropped: {turns:#?}");
+        assert_eq!(turns[0].role, "user");
+
+        // Assistant with text AND a call: both survive.
+        assert_eq!(turns[1].role, "assistant");
+        assert_eq!(turns[1].content, "voy");
+        let calls = turns[1].tool_calls.as_ref().expect("the call must survive");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].id, "call_1");
+        assert_eq!(calls[0].name, "read_file");
+        assert_eq!(calls[0].arguments, serde_json::json!({"path": "/a"}));
+
+        // The result answering it, keyed by the same id.
+        assert_eq!(turns[2].role, "tool");
+        assert_eq!(turns[2].tool_call_id.as_deref(), Some("call_1"));
+        assert_eq!(turns[2].content, "AAA");
+
+        // Assistant with NO content: not discarded, and its reasoning still
+        // rides on it.
+        assert_eq!(turns[3].role, "assistant");
+        assert_eq!(turns[3].content, "");
+        let calls = turns[3]
+            .tool_calls
+            .as_ref()
+            .expect("a call-only assistant is a real turn");
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].id, "call_2");
+        assert_eq!(calls[0].name, "bash");
+        assert_eq!(calls[0].arguments, serde_json::json!({"command": "ls"}));
+        assert_eq!(calls[1].id, "call_3");
+        assert_eq!(calls[1].name, "glob");
+        assert_eq!(calls[1].arguments, serde_json::json!({"pattern": "*.rs"}));
+        assert_eq!(
+            turns[3].reasoning_trace,
+            Some(blazer_common::llm::ReasoningTrace::Plain {
+                text: "dos cosas a la vez".into()
+            })
+        );
+
+        assert_eq!(turns[4].tool_call_id.as_deref(), Some("call_2"));
+        assert_eq!(turns[4].content, "b.rs");
+        assert_eq!(turns[5].tool_call_id.as_deref(), Some("call_3"));
+        assert_eq!(turns[5].content, "c.rs");
+    }
+
+    // ── End to end: what the TUI sends is what the provider gets ────────────
+
+    /// Upstream SSE fixture: one token, then the provider's own end.
+    const UPSTREAM_LENGTH_SSE: &str = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":null}]}\n\n",
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+
+    /// A one-shot OpenAI-compatible upstream: answers any probe with a 404 and
+    /// the first POST with `sse`, resolving to the body of that POST.
+    async fn spawn_upstream(sse: &'static str) -> (String, tokio::task::JoinHandle<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let mut captured = String::new();
+            for _ in 0..4 {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 8192];
+                let head_end = loop {
+                    match socket.read(&mut chunk).await {
+                        Ok(0) => break buf.len(),
+                        Ok(n) => {
+                            buf.extend_from_slice(&chunk[..n]);
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                break pos + 4;
+                            }
+                        }
+                        Err(_) => break buf.len(),
+                    }
+                };
+                let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+                let length: usize = head
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .and_then(|value| value.trim().parse().ok())
+                    })
+                    .unwrap_or(0);
+                while buf.len() < head_end + length {
+                    match socket.read(&mut chunk).await {
+                        Ok(0) => break,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        Err(_) => break,
+                    }
+                }
+                if !head.starts_with("POST") {
+                    socket
+                        .write_all(
+                            b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                    let _ = socket.shutdown().await;
+                    continue;
+                }
+                captured =
+                    String::from_utf8_lossy(&buf[head_end..(head_end + length).min(buf.len())])
+                        .to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{sse}"
+                );
+                socket.write_all(response.as_bytes()).await.unwrap();
+                let _ = socket.shutdown().await;
+                break;
+            }
+            captured
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    /// The whole path of this module, with a real HTTP client in the middle: a
+    /// server-mode request with native tool calls becomes the provider's
+    /// request (calls attached, results answering them), and the provider's
+    /// own `length` comes back out to the client.
+    #[tokio::test]
+    async fn a_native_turn_reaches_the_provider_whole_and_its_length_comes_back() {
+        let (base_url, upstream) = spawn_upstream(UPSTREAM_LENGTH_SSE).await;
+        let request: OpenAiChatRequest = serde_json::from_value(serde_json::json!({
+            "messages": [
+                {"role": "user", "content": "mira /a"},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call_1", "type": "function",
+                     "function": {"name": "read_file", "arguments": "{\"path\":\"/a\"}"}}
+                ]},
+                {"role": "tool", "tool_call_id": "call_1", "content": "AAA"}
+            ],
+            "tools": [{"type": "function", "function": {
+                "name": "read_file", "description": "Read a file",
+                "parameters": {"type": "object", "properties": {"path": {"type": "string"}}}
+            }}]
+        }))
+        .unwrap();
+        let (system, messages) = split_messages(request.messages);
+        let input = ChatInput {
+            system,
+            messages,
+            tools: request.tools.as_deref().map(openai_tools_to_native),
+            ..Default::default()
+        };
+
+        let provider: Arc<dyn blazer_common::llm::LlmProvider> =
+            blazer_common::llm::create_provider(blazer_common::llm::ProviderConfig {
+                base_url,
+                model_name: Some("test-model".into()),
+                ..Default::default()
+            });
+        let mut rx = stream_with_retry(provider, input, relay_backstop(StreamLimits::CLOUD)).await;
+
+        let mut terminal = String::new();
+        let mut state = SseState::default();
+        while let Some(event) = rx.recv().await {
+            match sse_payload_for_event(Some(event), &mut state) {
+                SsePayload::Chunk(_) | SsePayload::Skip => {}
+                SsePayload::Terminal(frame) => {
+                    terminal = frame;
+                    break;
+                }
+            }
+        }
+
+        // What the provider received.
+        let body: serde_json::Value =
+            serde_json::from_str(&upstream.await.expect("upstream task panicked")).unwrap();
+        let sent = body["messages"].as_array().expect("messages array");
+        assert_eq!(sent.len(), 3, "user + assistant + tool: {body}");
+        assert_eq!(sent[1]["role"], "assistant");
+        assert_eq!(sent[1]["tool_calls"][0]["id"], "call_1");
+        assert_eq!(sent[1]["tool_calls"][0]["function"]["name"], "read_file");
+        assert_eq!(
+            sent[1]["tool_calls"][0]["function"]["arguments"],
+            "{\"path\":\"/a\"}"
+        );
+        assert_eq!(sent[2]["role"], "tool");
+        assert_eq!(sent[2]["tool_call_id"], "call_1");
+        assert_eq!(sent[2]["content"], "AAA");
+        assert_eq!(body["tools"][0]["function"]["name"], "read_file");
+
+        // What came back: the provider's word, not the relay's guess.
+        assert!(
+            terminal.contains("\"finish_reason\":\"length\""),
+            "the provider said length and the client must hear it: {terminal}"
+        );
+    }
+
+    /// Arguments are a JSON *string* on this wire, and the model is free to
+    /// emit something that is not JSON. Nothing is dropped: the raw text is
+    /// kept, exactly as the way back stringifies it.
+    #[test]
+    fn arguments_that_are_not_json_survive_as_raw_text() {
+        let (_, turns) = split_request(serde_json::json!({
+            "messages": [
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": "call_1", "type": "function",
+                     "function": {"name": "bash", "arguments": "not json{"}}
+                ]},
+                {"role": "tool", "tool_call_id": "call_1", "content": "?"}
+            ]
+        }));
+
+        let calls = turns[0].tool_calls.as_ref().expect("the call survives");
+        assert_eq!(
+            calls[0].arguments,
+            serde_json::Value::String("not json{".into())
+        );
+        // And the way back out leaves it unescaped, as it arrived.
+        let wire = native_call_to_openai_tool_call(&calls[0]);
+        assert_eq!(wire["function"]["arguments"], "not json{");
+    }
+
+    /// `finish_reason` is the provider's word, not the relay's guess. The TUI
+    /// reads it to decide what to do with a truncated answer (`length`), and
+    /// nothing on this wire ever said it.
+    #[test]
+    fn the_provider_finish_reason_reaches_the_terminal_chunk() {
+        let terminal_for = |provider: Option<String>, calls: bool| {
+            let mut state = SseState::default();
+            state.had_tool_calls = calls;
+            let SsePayload::Terminal(frame) = sse_payload_for_event(
+                Some(StreamEvent::Done {
+                    tokens_predicted: 1,
+                    tokens_evaluated: 2,
+                    duration_ms: 0,
+                    finish_reason: provider,
+                }),
+                &mut state,
+            ) else {
+                panic!("done must be terminal");
+            };
+            first_frame(&frame)["choices"][0]["finish_reason"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+
+        let reason = |text: &str| Some(text.to_string());
+        assert_eq!(terminal_for(reason("length"), false), "length");
+        assert_eq!(terminal_for(reason("length"), true), "length");
+        assert_eq!(terminal_for(None, false), "stop");
+        assert_eq!(terminal_for(None, true), "tool_calls");
+        // A provider that said "stop" while emitting calls is the one case
+        // where the relay's knowledge wins: the TUI decides by this value.
+        assert_eq!(terminal_for(reason("stop"), true), "tool_calls");
+        assert_eq!(terminal_for(reason("stop"), false), "stop");
+    }
+
+    #[tokio::test]
+    async fn the_provider_finish_reason_reaches_the_aggregated_completion() {
+        let body_for = |provider: Option<String>, tool_calls: bool| async move {
+            let (tx, rx) = mpsc::channel(8);
+            if tool_calls {
+                tx.send(StreamEvent::ToolCalls(vec![tool_call(
+                    "call_1",
+                    "read_file",
+                    serde_json::json!({"path": "/a"}),
+                )]))
+                .await
+                .unwrap();
+            }
+            tx.send(StreamEvent::Done {
+                tokens_predicted: 1,
+                tokens_evaluated: 2,
+                duration_ms: 0,
+                finish_reason: provider,
+            })
+            .await
+            .unwrap();
+            drop(tx);
+
+            let response = aggregate_completion(rx).await;
+            let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            body["choices"][0]["finish_reason"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+
+        assert_eq!(body_for(Some("length".to_string()), false).await, "length");
+        assert_eq!(body_for(None, false).await, "stop");
+        assert_eq!(body_for(None, true).await, "tool_calls");
+        assert_eq!(body_for(Some("stop".to_string()), true).await, "tool_calls");
+    }
+
     fn first_frame(terminal: &str) -> serde_json::Value {
         let data = terminal
             .split("\n\n")
@@ -1199,11 +1653,15 @@ mod tests {
                 role: "user".into(),
                 content: Some(OpenAiContent::Text("hi".into())),
                 reasoning_content: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
             },
             OpenAiChatMessage {
                 role: "assistant".into(),
                 content: Some(OpenAiContent::Text("hello".into())),
                 reasoning_content: Some("the plan is to check the cache".into()),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
             },
         ]);
         assert_eq!(system, "");
@@ -1223,6 +1681,8 @@ mod tests {
             role: "assistant".into(),
             content: Some(OpenAiContent::Text("hello".into())),
             reasoning_content: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
         }]);
         assert_eq!(turns.len(), 1);
         assert!(turns[0].reasoning_trace.is_none());
