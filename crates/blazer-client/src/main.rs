@@ -261,6 +261,12 @@ async fn main() -> Result<()> {
     // Done BEFORE the terminal teardown so even a teardown error can't hang.
     blazer_core::swarm_registry::close_all_sessions();
 
+    // Stop what the tools left running — background tasks the model started on
+    // purpose included. Once Blazer is gone nobody can read their status, and a
+    // build left behind keeps the machine busy for hours (its log stays in
+    // ~/.blazer/tmp). Polite signal first, then the final one.
+    blazer_core::tools::process_tree::stop_all().await;
+
     // Restore terminal
     disable_raw_mode()?;
     if keyboard_enhancement_supported {

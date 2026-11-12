@@ -90,6 +90,7 @@ pub(crate) mod mcp_job;
 pub mod memory;
 pub mod parser;
 pub mod propose_plan;
+pub mod process_tree;
 pub mod rewind;
 #[cfg(any(feature = "browser", feature = "computer-use"))]
 pub mod screenshot_util;
@@ -1101,6 +1102,18 @@ impl ToolExecutor {
         tool: ToolType,
         args: serde_json::Value,
     ) -> anyhow::Result<ToolExecutionResult> {
+        self.execute_with_cancel(tool, args, None).await
+    }
+
+    /// Same as [`ToolExecutor::execute`], with the turn's cancellation token:
+    /// a command that is still running when the person stops the turn is
+    /// stopped with everything it started.
+    pub async fn execute_with_cancel(
+        &self,
+        tool: ToolType,
+        args: serde_json::Value,
+        cancel: Option<tokio_util::sync::CancellationToken>,
+    ) -> anyhow::Result<ToolExecutionResult> {
         let start = std::time::Instant::now();
         // One snapshot for the whole call: a workspace switch lands between
         // calls, never halfway through one.
@@ -1176,8 +1189,12 @@ impl ToolExecutor {
                         )
                         .and_then(|policy| policy.workspace_root);
                     }
-                    bash::execute_bash_with_log_and_notify(&bash_args, self.injection_tx.clone())
-                        .await
+                    bash::execute_bash_with_log_and_notify(
+                        &bash_args,
+                        self.injection_tx.clone(),
+                        cancel.clone(),
+                    )
+                    .await
                 }
             }
             ToolType::Git => {
@@ -1224,11 +1241,17 @@ impl ToolExecutor {
                             }
                         }
                     }
-                    bash::execute_git(&git_args, self.injection_tx.clone()).await
+                    bash::execute_git(&git_args, self.injection_tx.clone(), cancel.clone()).await
                 }
             }
             ToolType::WorkspaceExec => {
-                workspace::execute(&args, effective.as_deref(), self.injection_tx.clone()).await
+                workspace::execute(
+                    &args,
+                    effective.as_deref(),
+                    self.injection_tx.clone(),
+                    cancel.clone(),
+                )
+                .await
             }
             ToolType::WorkspacePersist => {
                 workspace::persist(&args, effective.as_deref()).await

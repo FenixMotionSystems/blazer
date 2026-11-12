@@ -9,7 +9,10 @@ use tokio::fs;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::time::{timeout, Duration};
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+use super::process_tree::ChildTree;
 
 /// Fields of a `workspace_exec` record that change on every run: the start
 /// stamp, the elapsed time, and the three log paths (which carry the UTC run
@@ -31,9 +34,6 @@ pub(crate) fn is_output_footer(line: &str) -> bool {
         .iter()
         .any(|field| trimmed.starts_with(field))
 }
-
-#[cfg(target_os = "windows")]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 use blazer_common::sandbox::{
     bubblewrap_supported, build_bwrap_command, normalize_path, path_is_within,
@@ -820,10 +820,6 @@ fn build_workspace_command(command: &str) -> Command {
             c
         }
     };
-    #[cfg(target_os = "windows")]
-    let mut cmd = cmd;
-    #[cfg(target_os = "windows")]
-    cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
 }
 
@@ -848,11 +844,12 @@ pub async fn execute(
     args: &Value,
     manifest: Option<&str>,
     injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    cancel: Option<CancellationToken>,
 ) -> Result<String> {
     let timeout_ms = blazer_common::tools::resolve_timeout_ms(
         args.get("timeout_ms").and_then(|value| value.as_u64()),
     );
-    run_workspace_exec(args, timeout_ms, manifest, injection_tx).await
+    run_workspace_exec(args, timeout_ms, manifest, injection_tx, cancel).await
 }
 
 /// Local core with an explicit budget, split out so tests can drive the
@@ -862,6 +859,7 @@ async fn run_workspace_exec(
     timeout_ms: u64,
     manifest: Option<&str>,
     injection_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    cancel: Option<CancellationToken>,
 ) -> Result<String> {
     let command = args
         .get("command")
@@ -956,7 +954,6 @@ async fn run_workspace_exec(
         }
         cmd
     };
-    cmd.kill_on_drop(true);
 
     // The command writes straight to its log files; the record reads them back
     // below, and a command that falls to background keeps writing where the
@@ -968,7 +965,7 @@ async fn run_workspace_exec(
 
     let started = Instant::now();
 
-    let (status, exit_code, stdout, stderr, notes) = match cmd.spawn() {
+    let (status, exit_code, stdout, stderr, notes) = match ChildTree::spawn(cmd) {
         Err(error) => (
             "spawn_error".to_string(),
             None,
@@ -980,7 +977,16 @@ async fn run_workspace_exec(
             ],
         ),
         Ok(mut child) => {
-            match timeout(Duration::from_millis(timeout_ms), child.wait()).await {
+            let cancel = cancel.unwrap_or_default();
+            let waited = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    child.stop().await;
+                    bail!("workspace_exec cancelled: the turn was stopped.");
+                }
+                waited = timeout(Duration::from_millis(timeout_ms), child.wait()) => waited,
+            };
+            match waited {
                 Ok(Ok(exit_status)) => {
                     let stdout = fs::read_to_string(&stdout_path).await.unwrap_or_default();
                     let stderr = fs::read_to_string(&stderr_path).await.unwrap_or_default();
@@ -1022,9 +1028,10 @@ async fn run_workspace_exec(
                 }
                 Err(_) => {
                     if configured {
-                        // The model chose this budget: kill the child so it
-                        // doesn't become an orphan, and report the applied limit.
-                        let _ = child.kill().await;
+                        // The model chose this budget: stop the whole tree so
+                        // it doesn't become an orphan, and report the applied
+                        // limit.
+                        child.stop().await;
                         bail!(
                             "{}",
                             blazer_common::tools::timeout_error_message(
@@ -1245,6 +1252,7 @@ mod tests {
             &serde_json::json!({"command": "sleep 2", "timeout_ms": 1000}),
             Some(&manifest),
             None,
+            None,
         )
         .await
         .expect_err("1000ms must cut a 2s sleep");
@@ -1265,6 +1273,7 @@ mod tests {
         let out = execute(
             &serde_json::json!({"command": "sleep 2", "timeout_ms": 5000}),
             Some(&manifest),
+            None,
             None,
         )
         .await
@@ -1290,6 +1299,7 @@ mod tests {
             &serde_json::json!({"command": "sleep 2"}),
             1000,
             Some(&manifest),
+            None,
             None,
         )
         .await

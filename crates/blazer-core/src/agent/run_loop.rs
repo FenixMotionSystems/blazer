@@ -3007,7 +3007,11 @@ impl Agent {
                             Some(reason) => Err(anyhow::anyhow!(reason)),
                             None => {
                                 self.tool_executor
-                                    .execute(tool_type.clone(), execute_args)
+                                    .execute_with_cancel(
+                                        tool_type.clone(),
+                                        execute_args,
+                                        self.current_tool_cancel.clone(),
+                                    )
                                     .await
                             }
                         };

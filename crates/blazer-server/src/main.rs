@@ -1655,7 +1655,15 @@ async fn main() -> Result<()> {
     info!("Blazer server listening on {}", addr);
 
     let listener = tokio::net::TcpListener::bind(&addr).await?;
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async {
+            // Ctrl+C: stop the commands the tools were running (and everything
+            // they started) before the process goes away, or they outlive it
+            // with nothing pointing at them.
+            let _ = tokio::signal::ctrl_c().await;
+            blazer_core::tools::process_tree::stop_all().await;
+        })
+        .await?;
 
     Ok(())
 }

@@ -7,6 +7,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+use super::process_tree;
+
 // =============================================================================
 // ExecEntry — tracks each command sent to the shell
 // =============================================================================
@@ -934,8 +936,33 @@ pub async fn supershell_kill(shell_id: &str) -> anyhow::Result<String> {
 
     // Force-kill if `exit` didn't take. A shell BLOCKED on a foreground process (or
     // waiting on stdin) never processes the `exit` above and would survive — dropping
-    // the PTY master alone does not guarantee the child dies. Escalate to SIGKILL.
+    // the PTY master alone does not guarantee the child dies. The shell runs with
+    // job control in a session of its own, so the foreground job is in a group of
+    // its own: stopping the tree means signalling the session, not the shell alone.
     {
+        let pid = {
+            let mut child = handle._child.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(child.try_wait(), Ok(Some(_))) {
+                None
+            } else {
+                child.process_id()
+            }
+        };
+        if let Some(pid) = pid {
+            process_tree::signal_session(pid, true);
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+            while tokio::time::Instant::now() < deadline {
+                let exited = {
+                    let mut child = handle._child.lock().unwrap_or_else(|e| e.into_inner());
+                    matches!(child.try_wait(), Ok(Some(_)))
+                };
+                if exited {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            process_tree::signal_session(pid, false);
+        }
         let mut child = handle._child.lock().unwrap_or_else(|e| e.into_inner());
         if !matches!(child.try_wait(), Ok(Some(_))) {
             let _ = child.kill();
