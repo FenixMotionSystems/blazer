@@ -30,6 +30,39 @@ fn is_modifier_only(key: &KeyEvent) -> bool {
     matches!(key.code, KeyCode::Modifier(_))
 }
 
+/// Whether this iteration draws a frame.
+///
+/// The animation budget decides how often the screen moves on its own; it must
+/// never decide when something the person did shows up. A keystroke asks for a
+/// frame and gets one at the input cap (60 fps) even at the waiting rate, or a
+/// quarter of a second would pass between the letter and the letter.
+pub(crate) fn should_draw_now(
+    need: animation::FrameNeed,
+    needs_redraw: bool,
+    hover_dirty: bool,
+    is_streaming: bool,
+    since_last_frame: Duration,
+) -> bool {
+    match need {
+        // Text arriving, an easing scroll, a flash: the fast rate, as before.
+        animation::FrameNeed::Animation => {
+            since_last_frame >= Duration::from_millis(animation::ANIM_FRAME_MS)
+        }
+        // Waiting: the slow budget, except for whatever asked for a frame.
+        animation::FrameNeed::Waiting => {
+            (needs_redraw && since_last_frame >= INPUT_REDRAW_MIN)
+                || since_last_frame >= Duration::from_millis(animation::WAITING_FRAME_MS)
+        }
+        animation::FrameNeed::Idle => {
+            (needs_redraw && since_last_frame >= INPUT_REDRAW_MIN)
+                || (hover_dirty
+                    && since_last_frame >= Duration::from_millis(animation::ANIM_FRAME_MS))
+                || (is_streaming && since_last_frame >= Duration::from_millis(100))
+                || since_last_frame >= Duration::from_millis(1000)
+        }
+    }
+}
+
 /// Whether a key held down keeps acting. With the kitty keyboard protocol
 /// (REPORT_EVENT_TYPES) a held key arrives as `Repeat`, and only ↑/↓ were let
 /// through: holding Backspace, Delete, ←/→ or a letter did nothing after the
@@ -807,7 +840,7 @@ where
         if app.tick_scrollbar_arrow_repeat() {
             needs_redraw = true;
         }
-        let wants_anim = app.wants_animation_frame();
+        let frame_need = app.animation_need();
 
         // Streaming: throttle to 100ms to avoid flicker on fast token streams.
         // Idle: only redraw when something changed (input, agent msg, etc.) or
@@ -826,19 +859,13 @@ where
                 needs_redraw = true;
             }
         }
-        let should_draw = if wants_anim {
-            // Covers streaming too (shimmer wants frames while generating).
-            last_draw_time.elapsed() >= Duration::from_millis(animation::ANIM_FRAME_MS)
-        } else if is_streaming {
-            last_draw_time.elapsed() >= Duration::from_millis(100)
-        } else {
-            // Input is capped at 60 redraws/s so a terminal that sends paste
-            // as individual key events cannot force one full frame per char.
-            (needs_redraw && last_draw_time.elapsed() >= INPUT_REDRAW_MIN)
-                || (hover_dirty
-                    && last_draw_time.elapsed() >= Duration::from_millis(animation::ANIM_FRAME_MS))
-                || last_draw_time.elapsed() >= Duration::from_millis(1000)
-        };
+        let should_draw = should_draw_now(
+            frame_need,
+            needs_redraw,
+            hover_dirty,
+            is_streaming,
+            last_draw_time.elapsed(),
+        );
         if should_draw {
             let trace_started = trace_render.then(Instant::now);
             let was_hover_frame = hover_dirty && !needs_redraw;
@@ -1025,18 +1052,32 @@ where
 
         let mut timeout_duration = if !app.startup_complete {
             Duration::from_millis(100)
-        } else if wants_anim {
-            Duration::from_millis(animation::ANIM_FRAME_MS)
-        } else if is_streaming {
-            Duration::from_millis(100)
         } else {
-            Duration::from_millis(250)
+            match frame_need {
+                animation::FrameNeed::Animation => Duration::from_millis(animation::ANIM_FRAME_MS),
+                animation::FrameNeed::Waiting => {
+                    Duration::from_millis(animation::WAITING_FRAME_MS)
+                }
+                animation::FrameNeed::Idle => {
+                    if is_streaming {
+                        Duration::from_millis(100)
+                    } else {
+                        Duration::from_millis(250)
+                    }
+                }
+            }
         };
-        if needs_redraw && !wants_anim && !is_streaming {
+        if needs_redraw
+            && matches!(
+                frame_need,
+                animation::FrameNeed::Idle | animation::FrameNeed::Waiting
+            )
+            && !is_streaming
+        {
             timeout_duration =
                 timeout_duration.min(INPUT_REDRAW_MIN.saturating_sub(last_draw_time.elapsed()));
         }
-        if hover_dirty && !wants_anim && !is_streaming {
+        if hover_dirty && frame_need == animation::FrameNeed::Idle && !is_streaming {
             timeout_duration = timeout_duration.min(
                 Duration::from_millis(animation::ANIM_FRAME_MS)
                     .saturating_sub(last_draw_time.elapsed()),

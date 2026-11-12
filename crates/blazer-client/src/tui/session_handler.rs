@@ -76,6 +76,9 @@ impl App {
             // The TUI has no canvas; the live preview is for the web.
             AgentMessage::CanvasPreview { .. } => {}
             AgentMessage::ThinkingChunk(content) => {
+                // Text is landing on screen: the frame budget goes back to
+                // 25 fps for as long as it keeps coming.
+                self.note_stream_text();
                 let should_roll = self
                     .sessions
                     .get(session_id)
@@ -99,6 +102,9 @@ impl App {
                 }
             }
             AgentMessage::ResponseChunk(content) => {
+                // Same as thinking: the answer being written is what needs the
+                // fast frame budget.
+                self.note_stream_text();
                 let should_roll = self
                     .sessions
                     .get(session_id)

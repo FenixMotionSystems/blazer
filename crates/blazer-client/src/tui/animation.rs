@@ -12,6 +12,33 @@ use std::time::{Duration, Instant};
 
 /// Redraw budget while any animation is active (~25 fps).
 pub(crate) const ANIM_FRAME_MS: u64 = 40;
+/// Redraw budget while the interface is only WAITING (~4 fps): a tool running,
+/// the model thinking with no text arriving.
+///
+/// 25 fps here bought nothing. The only things alive in that state are a
+/// four-glyph spinner and a slow brightness pulse, and neither reads better at
+/// 25 than at 4 — but every frame still costs a full repaint, which on a
+/// Windows console is much more than the 1 ms a Linux frame costs. Measured on
+/// Windows 12-11: 1,033 s of CPU in 3.5 h, almost all of it waiting on a
+/// `cargo test`.
+pub(crate) const WAITING_FRAME_MS: u64 = 250;
+/// How recently text must have arrived for the interface to count as
+/// "streaming". Text arrives in bursts; a gap longer than a couple of frames
+/// means the model went quiet or a tool took over, which is waiting, not
+/// animating.
+pub(crate) const STREAM_ACTIVITY_WINDOW: Duration = Duration::from_millis(500);
+
+/// What the interface needs frames for right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FrameNeed {
+    /// Something has to move smoothly: text arriving, a scroll easing, a
+    /// tool's success flash, a toast draining. ~25 fps.
+    Animation,
+    /// Only an in-progress indicator is alive — a spinner, a pulse. ~4 fps.
+    Waiting,
+    /// Nothing animates: frames come from input and the 1 Hz clock.
+    Idle,
+}
 /// Smooth-scroll easing duration. P4a makes this adaptive to the delta
 /// magnitude (see `scroll_anim_duration`); this constant is the default
 /// fallback when no delta is known yet (e.g. tests use it to wait for
@@ -27,10 +54,16 @@ pub(crate) const SCROLL_EASING: ScrollEasing = ScrollEasing::Quad;
 /// Green flash on a freshly succeeded tool before it settles.
 pub(crate) const TOOL_FLASH_DUR: Duration = Duration::from_millis(300);
 /// Brightness pulse period for a running tool's status icon.
-pub(crate) const TOOL_PULSE_PERIOD_SECS: f32 = 1.2;
-/// Step (ms) between spinner frames for a running tool. 150ms reads as
-/// "in motion" at 25fps redraws (4 glyphs ≈ 600ms full revolution).
-pub(crate) const TOOL_SPINNER_STEP_MS: u64 = 150;
+///
+/// 2.4 s, not 1.2: a pulse that only gets four samples a second (the waiting
+/// frame budget, `WAITING_FRAME_MS`) needs a long period to read as breathing
+/// instead of as steps. ~10 samples per cycle is enough.
+pub(crate) const TOOL_PULSE_PERIOD_SECS: f32 = 2.4;
+/// Step (ms) between spinner frames for a running tool. Matched to
+/// `WAITING_FRAME_MS` on purpose: while waiting, each frame advances exactly
+/// one glyph, so the rotation is even instead of skipping a glyph now and then.
+/// A full revolution takes 1 s.
+pub(crate) const TOOL_SPINNER_STEP_MS: u64 = 250;
 /// 4-frame half-circle spinner used for running tools. Brightness pulses
 /// independently of the rotation; both together make the running state
 /// unmistakable.
@@ -214,82 +247,97 @@ impl App {
             / ANIM_FRAME_MS
     }
 
-    pub(crate) fn wants_animation_frame(&self) -> bool {
+    /// What `wants_animation_frame` used to be, decided in one place with the
+    /// reason attached: see `FrameNeed`.
+    pub(crate) fn animation_need(&self) -> FrameNeed {
+        self.animation_need_at(Instant::now())
+    }
+
+    pub(crate) fn animation_need_at(&self, now: Instant) -> FrameNeed {
         if !self.startup_complete {
-            return true;
+            return FrameNeed::Animation;
         }
         if self.scroll_anim.is_some() {
-            return true;
+            return FrameNeed::Animation;
         }
         if self.selection_autoscroll.is_some() {
-            return true;
+            return FrameNeed::Animation;
         }
         if self.scrollbar_arrow_repeat.is_some() {
-            return true;
+            return FrameNeed::Animation;
         }
         // A draining progress bar is an animation. Without this the bar would
         // only move on the idle 1s redraw, which on a 3s toast is three visible
         // jumps — and the toast could outlive its TTL until something else
         // asked for a frame.
         if self.toasts.needs_animation() {
-            return true;
+            return FrameNeed::Animation;
         }
         if self
             .matrix_started
             .is_some_and(|t| t.elapsed() < MATRIX_DUR)
         {
-            return true;
+            return FrameNeed::Animation;
         }
         if self
             .badge_sweep_started
             .is_some_and(|t| t.elapsed() < BADGE_SWEEP_DUR)
         {
-            return true;
+            return FrameNeed::Animation;
         }
-        if let Some(s) = self.active_session() {
-            // Compacting spinner (point 7 of the compaction redesign,
-            // 2026-09-28): keep the ~25fps redraw ticking for as long as
-            // `compacting_since` is set, same as every other in-progress
-            // indicator below.
-            if s.compacting_since.is_some() {
-                return true;
-            }
-            // Streaming label shimmer.
-            if s.streaming_response.is_some() {
-                return true;
-            }
-            // P5b — keep the 25fps redraw ticking while the agent is
-            // generically running (covers the "waiting for the model
-            // before any tool arrives" gap that the streaming /
-            // running-tool checks above miss). The status-bar pulse
-            // and the input title spinner both read `is_agent_running`
-            // for their own animations.
-            if s.is_agent_running {
-                return true;
-            }
-            // Running tool pulse: live tools sit in the streaming response or,
-            // once the message is finalized, in the last transcript message.
-            let running_tool = s.streaming_response.as_ref().is_some_and(|st| {
-                st.tool_results
-                    .iter()
-                    .any(|t| matches!(t.status, ToolStatus::Running { .. }))
-            }) || s.messages.last().is_some_and(|m| {
-                m.tools
-                    .iter()
-                    .any(|t| matches!(t.status, ToolStatus::Running { .. }))
-            });
-            if running_tool {
-                return true;
-            }
-            // Success flash on recently completed tools.
-            if s.tool_completed_at
-                .values()
-                .any(|t| t.elapsed() < TOOL_FLASH_DUR)
-            {
-                return true;
-            }
+        let Some(s) = self.active_session() else {
+            return FrameNeed::Idle;
+        };
+        // The one thing that genuinely needs 25 fps: the text and its shimmer
+        // landing on screen. It is also what makes a burst of tokens look like
+        // typing instead of a stutter.
+        if self.stream_text_recent(now) {
+            return FrameNeed::Animation;
         }
-        false
+        // Success flash on recently completed tools: short, and it must be
+        // seen, so it keeps the fast budget.
+        if s.tool_completed_at
+            .values()
+            .any(|t| t.elapsed() < TOOL_FLASH_DUR)
+        {
+            return FrameNeed::Animation;
+        }
+        // Everything else that is alive while a turn runs is an indicator:
+        // the input title's spinner, the running tool's spinner and pulse, the
+        // status bar's pulse, the compaction spinner. Four frames a second
+        // keeps them moving, and both pulses have had their periods stretched
+        // (TOOL_SPINNER_STEP_MS, TOOL_PULSE_PERIOD_SECS) so they read as steady
+        // at that rate instead of stepping.
+        let running_tool = s.streaming_response.as_ref().is_some_and(|st| {
+            st.tool_results
+                .iter()
+                .any(|t| matches!(t.status, ToolStatus::Running { .. }))
+        }) || s.messages.last().is_some_and(|m| {
+            m.tools
+                .iter()
+                .any(|t| matches!(t.status, ToolStatus::Running { .. }))
+        });
+        if s.is_agent_running || s.compacting_since.is_some() || running_tool {
+            return FrameNeed::Waiting;
+        }
+        FrameNeed::Idle
+    }
+
+    /// Whether any animation source is alive. Kept for the call sites that
+    /// only ask yes/no; `animation_need` is where the decision lives.
+    pub(crate) fn wants_animation_frame(&self) -> bool {
+        self.animation_need() != FrameNeed::Idle
+    }
+
+    /// The model's text grew. Called from the message handler so the frame
+    /// budget can tell "typing" from "thinking".
+    pub(crate) fn note_stream_text(&mut self) {
+        self.last_stream_text_at = Some(Instant::now());
+    }
+
+    fn stream_text_recent(&self, now: Instant) -> bool {
+        self.last_stream_text_at
+            .is_some_and(|at| now.saturating_duration_since(at) < STREAM_ACTIVITY_WINDOW)
     }
 
     /// Smooth-scroll request for the chat transcript, in wrapped lines
@@ -420,6 +468,102 @@ impl App {
     /// keyboard line scrolls) so the animation never fights them.
     pub(crate) fn cancel_smooth_scroll(&mut self) {
         self.scroll_anim = None;
+    }
+}
+
+#[cfg(test)]
+mod frame_budget_tests {
+    use super::*;
+    use crate::tui::run_loop::should_draw_now;
+    use std::time::Duration;
+
+    fn running_app() -> App {
+        let mut app = App::default();
+        app.startup_complete = true;
+        app.active_session_mut().unwrap().is_agent_running = true;
+        app
+    }
+
+    /// The report: a `cargo test` of five minutes only moves an indicator, and
+    /// the TUI repainted 25 times a second for all of it. With the agent
+    /// running and no text arriving, the budget is the waiting one.
+    #[test]
+    fn a_running_agent_without_text_asks_for_the_slow_rate() {
+        let app = running_app();
+        assert_eq!(app.animation_need(), FrameNeed::Waiting);
+    }
+
+    /// Text arriving is the one thing that genuinely needs 25 fps.
+    #[test]
+    fn text_arriving_asks_for_the_fast_rate() {
+        let mut app = running_app();
+        app.note_stream_text();
+        assert_eq!(app.animation_need(), FrameNeed::Animation);
+    }
+
+    /// The text stopped landing 2 s ago: back to the waiting rate. Without
+    /// this, one token would keep the fast budget for the rest of the turn.
+    #[test]
+    fn text_that_stopped_arriving_goes_back_to_the_slow_rate() {
+        let mut app = running_app();
+        app.last_stream_text_at = Some(Instant::now() - Duration::from_secs(2));
+        assert_eq!(app.animation_need(), FrameNeed::Waiting);
+    }
+
+    /// A sub-agent's chunks arrive through the same handler; the main screen
+    /// shows their panels live, so they count as text arriving too.
+    #[test]
+    fn a_chunk_from_the_agent_marks_text_as_arriving() {
+        let mut app = running_app();
+        let id = app.active_session_id.clone().unwrap();
+        app.handle_session_agent_message(
+            &id,
+            blazer_core::AgentMessage::ResponseChunk("hola".into()),
+        );
+        assert_eq!(app.animation_need(), FrameNeed::Animation);
+    }
+
+    /// A finished tool's green flash is short and must be seen: it keeps the
+    /// fast budget even with no text.
+    #[test]
+    fn a_fresh_tool_flash_still_asks_for_the_fast_rate() {
+        let mut app = running_app();
+        app.active_session_mut()
+            .unwrap()
+            .tool_completed_at
+            .insert("tool-1".into(), Instant::now());
+        assert_eq!(app.animation_need(), FrameNeed::Animation);
+    }
+
+    /// The waiting budget must not delay what the person typed: a keystroke
+    /// draws at the input cap, not every quarter of a second.
+    #[test]
+    fn a_key_redraws_immediately_even_at_the_waiting_rate() {
+        let need = FrameNeed::Waiting;
+        assert!(
+            should_draw_now(need, true, false, false, Duration::from_millis(16)),
+            "a key 16 ms after the last frame must draw"
+        );
+        assert!(
+            !should_draw_now(need, true, false, false, Duration::from_millis(10)),
+            "the 60 fps input cap still applies"
+        );
+        assert!(
+            !should_draw_now(need, false, false, false, Duration::from_millis(200)),
+            "with nothing to draw, the spinner frame waits for its budget"
+        );
+        assert!(
+            should_draw_now(need, false, false, false, Duration::from_millis(250)),
+            "the indicator moves four times a second"
+        );
+    }
+
+    /// With text arriving the budget is the old 40 ms one, unchanged.
+    #[test]
+    fn the_fast_rate_keeps_the_25_fps_budget() {
+        let need = FrameNeed::Animation;
+        assert!(!should_draw_now(need, true, false, true, Duration::from_millis(30)));
+        assert!(should_draw_now(need, true, false, true, Duration::from_millis(40)));
     }
 }
 

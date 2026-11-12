@@ -164,10 +164,11 @@ fn tool_status_display(
         ToolStatus::Running { .. } => {
             let t = now.saturating_duration_since(app.anim_epoch).as_secs_f32();
             let s = animation::pulse(t, animation::TOOL_PULSE_PERIOD_SECS);
-            // P3 — rotate a 4-glyph half-circle spinner (150ms step) so
-            // the running state is unmistakable; brightness still pulses
-            // with the warning color, now with a deeper swing (0.75) so
-            // it actually reads against the chat background.
+            // P3 — rotate a 4-glyph half-circle spinner (250 ms step, matched
+            // to the waiting frame budget) so the running state is
+            // unmistakable; brightness still pulses with the warning color,
+            // now with a deeper swing (0.75) so it actually reads against the
+            // chat background.
             let step = (now.saturating_duration_since(app.anim_epoch).as_millis()
                 / animation::TOOL_SPINNER_STEP_MS as u128) as usize
                 % animation::TOOL_SPINNER.len();
@@ -3499,7 +3500,7 @@ mod tool_pulse_tests {
     // oscillating only 55% toward the background, which the user
     // reported as "no se nota".
     #[test]
-    fn running_tool_glyph_rotates_across_150ms_steps() {
+    fn running_tool_glyph_rotates_one_step_per_frame() {
         let app = App::default();
         let theme = Theme::default();
         let status = ToolStatus::Running {
@@ -3508,10 +3509,13 @@ mod tool_pulse_tests {
         };
         let epoch = app.anim_epoch;
 
+        // The step is the spinner's own constant: it is matched to the
+        // waiting frame budget, so one frame advances exactly one glyph.
+        let step = std::time::Duration::from_millis(animation::TOOL_SPINNER_STEP_MS);
         let t0 = epoch;
-        let t1 = epoch + std::time::Duration::from_millis(150);
-        let t2 = epoch + std::time::Duration::from_millis(300);
-        let t3 = epoch + std::time::Duration::from_millis(450);
+        let t1 = epoch + step;
+        let t2 = epoch + step * 2;
+        let t3 = epoch + step * 3;
 
         let g0 = tool_status_display(&app, &theme, "tool", &status, t0).0;
         let g1 = tool_status_display(&app, &theme, "tool", &status, t1).0;
@@ -3523,7 +3527,7 @@ mod tool_pulse_tests {
         assert!(animation::TOOL_SPINNER.contains(&g1));
         assert!(animation::TOOL_SPINNER.contains(&g2));
         assert!(animation::TOOL_SPINNER.contains(&g3));
-        // Adjacent 150ms steps must advance by exactly one frame.
+        // Adjacent steps must advance by exactly one frame.
         let idx = |g: &str| {
             animation::TOOL_SPINNER
                 .iter()

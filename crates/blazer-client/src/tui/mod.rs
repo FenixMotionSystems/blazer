@@ -333,6 +333,10 @@ pub struct App {
     /// startup; effects compute `(Instant::now() - anim_epoch)` so their sine
     /// phase is stable across frames.
     anim_epoch: Instant,
+    /// When the model's text last grew. The frame budget uses it to keep the
+    /// 25 fps rate for an answer being written and drop to the waiting rate
+    /// when the agent is only thinking or running a tool.
+    last_stream_text_at: Option<Instant>,
     /// In-flight smooth-scroll animation (wheel / PgUp-PgDn). The run loop
     /// ticks it and writes eased values into the session's `scroll_offset`.
     scroll_anim: Option<animation::ScrollAnim>,
@@ -690,6 +694,7 @@ impl Default for App {
             lang: i18n::resolve_lang(),
             cursor_blink_on: true,
             anim_epoch: Instant::now(),
+            last_stream_text_at: None,
             scroll_anim: None,
             matrix_started: None,
             badge_sweep_started: None,
