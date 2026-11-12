@@ -81,8 +81,11 @@ struct OpenAiChatMessage {
     /// them back. Without these the turn arrives at the provider as a reply
     /// that never called anything, and the `tool` messages answering it are
     /// refused.
+    /// `Option`, not a bare `Vec`: other Chat Completions clients send an
+    /// explicit `"tool_calls": null` on a plain reply, and a field that
+    /// refuses null would reject the whole request.
     #[serde(default)]
-    tool_calls: Vec<OpenAiToolCall>,
+    tool_calls: Option<Vec<OpenAiToolCall>>,
     /// On a `tool` message: the call it answers.
     #[serde(default)]
     tool_call_id: Option<String>,
@@ -93,7 +96,7 @@ struct OpenAiChatMessage {
 #[derive(Debug, Deserialize)]
 struct OpenAiToolCall {
     #[serde(default)]
-    id: String,
+    id: Option<String>,
     #[serde(default)]
     function: Option<OpenAiFunctionCall>,
 }
@@ -121,7 +124,7 @@ impl OpenAiToolCall {
             other => other,
         };
         Some(blazer_common::llm::NativeToolCall {
-            id: self.id,
+            id: self.id.unwrap_or_default(),
             name,
             arguments,
         })
@@ -933,6 +936,7 @@ fn split_messages(messages: Vec<OpenAiChatMessage>) -> (String, Vec<ChatMessage>
         // left its results orphaned upstream.
         let calls: Vec<blazer_common::llm::NativeToolCall> = message
             .tool_calls
+            .unwrap_or_default()
             .into_iter()
             .filter_map(OpenAiToolCall::into_native)
             .collect();
@@ -1155,6 +1159,26 @@ mod tests {
     fn split_request(json: serde_json::Value) -> (String, Vec<ChatMessage>) {
         let request: OpenAiChatRequest = serde_json::from_value(json).unwrap();
         split_messages(request.messages)
+    }
+
+    /// Other Chat Completions clients spell "no calls" as an explicit null, and
+    /// a call's id may be null too. Neither may reject the request.
+    #[test]
+    fn explicit_nulls_in_tool_fields_do_not_reject_the_request() {
+        let (_, turns) = split_request(serde_json::json!({
+            "messages": [
+                {"role": "user", "content": "hola"},
+                {"role": "assistant", "content": "hola", "tool_calls": null, "tool_call_id": null},
+                {"role": "assistant", "content": null, "tool_calls": [
+                    {"id": null, "type": "function", "function": {"name": "bash", "arguments": null}}
+                ]}
+            ]
+        }));
+        assert_eq!(turns.len(), 3);
+        assert!(turns[1].tool_calls.is_none());
+        let calls = turns[2].tool_calls.as_ref().expect("the call survives");
+        assert_eq!(calls[0].name, "bash");
+        assert_eq!(calls[0].arguments, serde_json::json!({}));
     }
 
     /// A server-mode turn carries the whole native exchange: an assistant that
@@ -1653,14 +1677,14 @@ mod tests {
                 role: "user".into(),
                 content: Some(OpenAiContent::Text("hi".into())),
                 reasoning_content: None,
-                tool_calls: Vec::new(),
+                tool_calls: None,
                 tool_call_id: None,
             },
             OpenAiChatMessage {
                 role: "assistant".into(),
                 content: Some(OpenAiContent::Text("hello".into())),
                 reasoning_content: Some("the plan is to check the cache".into()),
-                tool_calls: Vec::new(),
+                tool_calls: None,
                 tool_call_id: None,
             },
         ]);
@@ -1681,7 +1705,7 @@ mod tests {
             role: "assistant".into(),
             content: Some(OpenAiContent::Text("hello".into())),
             reasoning_content: None,
-            tool_calls: Vec::new(),
+            tool_calls: None,
             tool_call_id: None,
         }]);
         assert_eq!(turns.len(), 1);
