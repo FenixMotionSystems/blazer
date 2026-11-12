@@ -23,6 +23,7 @@ use crate::{AgentDefinition, GenerationConfig, UserAgentGenerationConfig};
 
 use super::helpers::build_profile_listing;
 use super::types::*;
+use super::todo_reminder::TodoReminder;
 use super::{Agent, BackgroundAgentEvent};
 
 /// Where an agent's plans and todo list live.
@@ -1158,6 +1159,7 @@ impl AgentBuilder {
             agent_definition,
             is_subagent,
             todo_list,
+            todo_reminder: TodoReminder::new(),
             todo_store,
             plans_dir,
             compaction_config,

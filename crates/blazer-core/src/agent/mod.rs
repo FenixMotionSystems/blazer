@@ -46,6 +46,8 @@ use repeat_guard::{is_degenerate_repetition, DEGENERATE_REPEAT_LINES};
 mod thinking_parser;
 pub use thinking_parser::visible_answer_text;
 use thinking_parser::ThinkingParser;
+mod todo_reminder;
+use todo_reminder::TodoReminder;
 mod helpers;
 #[cfg(test)]
 mod prompt_inventory;
@@ -195,6 +197,10 @@ pub struct Agent {
     /// The list hooked to this session; unstored (empty id) until the first
     /// todo_create or todo_take.
     todo_list: TodoList,
+    /// How long the list has gone untouched, counted in tool calls. The prompt
+    /// already asks the model to keep it current; this is the harness noticing
+    /// when it does not, which is what a model deep in a tool loop needs.
+    todo_reminder: TodoReminder,
     todo_store: TodoStore,
     plans_dir: PathBuf,
 
@@ -9247,6 +9253,15 @@ impl Agent {
             ToolType::from_name(name).and_then(|tool| self.research_tick_reminder(tool))
         {
             tracing::info!(tool = %name, "research run has closed nothing; reminding it to tick");
+            text.push_str(&reminder);
+            text.push_str("\n\n");
+        }
+        // The list was written at the start and then left behind (12-11). The
+        // note rides this same funnel so it can never miss a call site.
+        if let Some(reminder) = self
+            .todo_reminder
+            .after_tool_call(ToolType::from_name(name).as_ref(), &self.todo_list)
+        {
             text.push_str(&reminder);
             text.push_str("\n\n");
         }

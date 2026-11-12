@@ -244,6 +244,9 @@ impl Agent {
         let mut degenerate_retries: usize = 0;
         // Which call of this run this is, counted for the per-call log line.
         let mut call_index: usize = 0;
+        // The closing todo note is worth one extra call, not a loop: a model
+        // that answers twice with the same open list closes the turn.
+        let mut todo_close_note_sent = false;
         // What the model is told when its own reply came back as one line
         // repeated to death. Wording follows the other system notes in this
         // file: say what happened, say what is not acceptable, say what to do.
@@ -1717,6 +1720,25 @@ impl Agent {
                     self.check_and_trigger_compaction().await?;
                     if force_new_turn {
                         continue;
+                    }
+                    // The turn is closing with work still open (12-11: the whole
+                    // point of the complaint). One note, once per run: the model
+                    // gets a turn to close them or to say why they stay open, and
+                    // a model that answers with the same open list twice closes
+                    // the turn instead of looping.
+                    if !todo_close_note_sent {
+                        if let Some(note) = TodoReminder::closing_note(&self.todo_list) {
+                            todo_close_note_sent = true;
+                            tracing::info!(
+                                target: "blazer::reminders",
+                                "todo list still open at turn close; asking for it"
+                            );
+                            self.history.push(ChatMessage::text("user", &note));
+                            if native {
+                                self.native_turn_tail.push(ChatMessage::text("user", &note));
+                            }
+                            continue;
+                        }
                     }
                     // No more tool calls → agent loop is truly done
                     let visible_response = strip_model_internal_blocks(&full_response);
@@ -4463,6 +4485,145 @@ pub(crate) mod native_loop_tests {
         assert!(second.contains("finish_reason=stop"), "{second}");
         assert!(second.contains("calls=0"), "{second}");
         assert!(second.contains("continues=no"), "{second}");
+    }
+
+    /// The list was created at the start and then left behind: the harness
+    /// puts the note in a tool result after N calls with items open, and stops
+    /// as soon as the list moves.
+    #[tokio::test]
+    async fn a_stale_todo_list_earns_a_note_after_the_configured_calls() {
+        let dir = tempfile::TempDir::new().unwrap();
+        // A different file per round: the same read three times is a doom loop,
+        // and the turn would stop for that reason instead of this one.
+        let calls_before = crate::agent::todo_reminder::CALLS_BEFORE_REMINDER;
+        let mut scripts = vec![vec![
+            StreamEvent::ToolCalls(vec![NativeToolCall {
+                id: "call_0".into(),
+                name: "todo_create".into(),
+                arguments: serde_json::json!({"items": [{"title": "uno"}, {"title": "dos"}]}),
+            }]),
+            done(),
+        ]];
+        for index in 1..=calls_before {
+            let path = dir.path().join(format!("note-{index}.txt"));
+            std::fs::write(&path, "body").unwrap();
+            scripts.push(vec![
+                StreamEvent::ToolCalls(vec![NativeToolCall {
+                    id: format!("call_{index}"),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": path.display().to_string()}),
+                }]),
+                done(),
+            ]);
+        }
+        scripts.push(vec![
+            StreamEvent::Token {
+                content: "listo".into(),
+            },
+            done(),
+        ]);
+        let provider = Arc::new(ScriptedProvider::new(scripts));
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("todo-note".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("agent builds");
+        agent
+            .run_with_images("hazlo".into(), vec![])
+            .await
+            .expect("turn completes");
+
+        let inputs = provider.inputs.lock().unwrap();
+        // The request is cumulative, so the last one carries the whole
+        // conversation: counting there counts each note once.
+        let last = inputs.last().expect("the turn made at least one call");
+        let notes = last
+            .messages
+            .iter()
+            .filter(|message| message.content.contains("todo list has not moved"))
+            .count();
+        assert_eq!(
+            notes, 1,
+            "one note for a list ignored across {calls_before} calls, not one per call"
+        );
+        assert!(
+            last.messages
+                .iter()
+                .any(|message| message.content.contains("todo item(s) still open")),
+            "closing with items open asks for them, too"
+        );
+    }
+
+    /// A list that moves needs no chasing: the note must not appear just
+    /// because many calls went by.
+    #[tokio::test]
+    async fn a_list_that_is_kept_current_earns_no_note() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let calls_before = crate::agent::todo_reminder::CALLS_BEFORE_REMINDER;
+        let mut scripts = vec![vec![
+            StreamEvent::ToolCalls(vec![NativeToolCall {
+                id: "call_0".into(),
+                name: "todo_create".into(),
+                arguments: serde_json::json!({"items": [{"title": "uno"}]}),
+            }]),
+            done(),
+        ]];
+        // Every round marks the list, so the interval never runs out.
+        for index in 1..=calls_before * 2 {
+            let path = dir.path().join(format!("note-{index}.txt"));
+            std::fs::write(&path, "body").unwrap();
+            scripts.push(vec![
+                StreamEvent::ToolCalls(vec![
+                    NativeToolCall {
+                        id: format!("read_{index}"),
+                        name: "read_file".into(),
+                        arguments: serde_json::json!({"path": path.display().to_string()}),
+                    },
+                    NativeToolCall {
+                        id: format!("mark_{index}"),
+                        name: "todo_read".into(),
+                        arguments: serde_json::json!({}),
+                    },
+                ]),
+                done(),
+            ]);
+        }
+        scripts.push(vec![
+            StreamEvent::Token {
+                content: "listo".into(),
+            },
+            done(),
+        ]);
+        let provider = Arc::new(ScriptedProvider::new(scripts));
+        let (event_tx, mut event_rx) = mpsc::channel(256);
+        tokio::spawn(async move { while event_rx.recv().await.is_some() {} });
+        let mut agent = AgentBuilder::new()
+            .main_provider(provider.clone())
+            .session_store_dir(dir.path().to_path_buf())
+            .session_id("todo-note-clean".into())
+            .permission_mode(PermissionMode::BypassPermissions)
+            .tool_mode(blazer_common::llm::ToolMode::Native)
+            .build(event_tx)
+            .expect("agent builds");
+        agent
+            .run_with_images("hazlo".into(), vec![])
+            .await
+            .expect("turn completes");
+
+        let inputs = provider.inputs.lock().unwrap();
+        let last = inputs.last().expect("the turn made at least one call");
+        assert!(
+            !last
+                .messages
+                .iter()
+                .any(|message| message.content.contains("todo list has not moved")),
+            "a list that is touched needs no note"
+        );
     }
 
     /// Runs `body` on its own current-thread runtime and returns what was
