@@ -296,7 +296,11 @@ fn draw_prompt_waiting_line(
     width: u16,
     theme: &Theme,
 ) {
-    if app.prompt_has_keyboard() {
+    // The guard's own state, not `prompt_has_keyboard`: that one is also false
+    // while a question is being answered in the composer, and a question in
+    // the middle of being answered must not be drawn as "waiting for you to
+    // stop typing".
+    if !app.prompt_guard.is_waiting() {
         return;
     }
     for line in lines[block_start..].iter_mut() {

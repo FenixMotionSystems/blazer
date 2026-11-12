@@ -84,6 +84,16 @@ impl PromptGuard {
         }
     }
 
+    /// Is there a prompt on screen that has not been given the keyboard yet?
+    ///
+    /// This is what the "finish typing" look is drawn from — not from who gets
+    /// the next key. A question being answered in the composer does not take
+    /// keys either, but it is not waiting for anything: the person is in the
+    /// middle of answering it.
+    pub(super) fn is_waiting(&self) -> bool {
+        self.pending.is_some() && !self.takes_key()
+    }
+
     /// Hand the keyboard to the prompt now, whatever the clock says. Returns
     /// true when that changed something, so the caller can redraw.
     pub(super) fn force_arm(&mut self) -> bool {
@@ -262,5 +272,23 @@ mod tests {
         // before it, it waits.
         r.key(1000).frame(1050, Some("question:¿sigo?"));
         assert!(!r.owns_keyboard());
+    }
+
+    /// "Waiting" is what the dimmed look is drawn from: a prompt on screen
+    /// that the guard has not released. No prompt is not waiting, and neither
+    /// is one that already has the keyboard — whatever the composer is doing.
+    #[test]
+    fn only_an_unreleased_prompt_counts_as_waiting() {
+        let mut r = Replay::new();
+        assert!(!r.guard.is_waiting(), "nothing on screen");
+        // Interrupted mid-sentence: on screen and held back.
+        r.key(0).frame(80, Some("approval:call_1"));
+        assert!(r.guard.is_waiting());
+        // Two quiet seconds later it has the keyboard and stops waiting.
+        r.frame(2100, Some("approval:call_1"));
+        assert!(!r.guard.is_waiting());
+        // Answered: gone, so nothing waits.
+        r.frame(2200, None);
+        assert!(!r.guard.is_waiting());
     }
 }
