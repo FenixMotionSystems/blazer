@@ -63,20 +63,39 @@
     modelOutputOverrides[`${backendProviderDraft}:${backendModelDraft}`] === true
   );
 
+  // Follow the server's active provider/model only when THAT changes. Every
+  // save refreshes `conn.backend`, and resetting the form on each refresh threw
+  // the user back to the active model right after saving a limit for another.
+  let lastActiveKey = '';
   $effect(() => {
     const activeProviderId = conn.backend?.activeProviderId;
     if (!activeProviderId) return;
-    backendProviderDraft = activeProviderId;
-    backendModelDraft = conn.backend?.activeModel ?? '';
-    const activeProvider = conn.backend?.providers.find((provider) => provider.id === activeProviderId);
     const activeModel = conn.backend?.activeModel ?? '';
-    const ctxSizes = activeProvider?.modelContextSizes ?? {};
-    modelContextDraft = ctxSizes[activeModel] ? String(ctxSizes[activeModel]) : '';
-    const outTokens = activeProvider?.modelOutputTokens ?? {};
-    modelOutputDraft = outTokens[activeModel] ? String(outTokens[activeModel]) : '';
+    const key = `${activeProviderId}:${activeModel}`;
+    if (key === lastActiveKey) return;
+    lastActiveKey = key;
+    backendProviderDraft = activeProviderId;
+    backendModelDraft = activeModel;
     backendMsg = '';
     backendMsgKind = 'idle';
     backendSyncedProviderId = activeProviderId;
+  });
+
+  // The two limit fields show what is stored for the provider and model picked
+  // in the form, not for the active one. Re-read when the selection changes or
+  // when the stored value does (after a save); never while the user types.
+  let limitsKey = '';
+  $effect(() => {
+    const provider = selectedBackendProvider;
+    const model = backendModelDraft;
+    if (!provider) return;
+    const ctx = provider.modelContextSizes?.[model];
+    const out = provider.modelOutputTokens?.[model];
+    const key = `${provider.id}:${model}:${ctx ?? ''}:${out ?? ''}`;
+    if (key === limitsKey) return;
+    limitsKey = key;
+    modelContextDraft = ctx ? String(ctx) : '';
+    modelOutputDraft = out ? String(out) : '';
   });
 
   $effect(() => {
@@ -425,7 +444,7 @@
         </button>
       </div>
       <div class="hint-box">
-        Tamaño de ventana de contexto para el modelo activo. Vacío = auto (models.dev).
+        Tamaño de ventana de contexto para el modelo elegido arriba. Vacío = auto (models.dev).
       </div>
     </div>
 
@@ -458,7 +477,7 @@
         </button>
       </div>
       <div class="hint-box">
-        Máximo de tokens de salida por respuesta para el modelo activo. Vacío = auto (models.dev · provider · sin tope).{#if modelOutputOverrideActive} <code>override del usuario</code>{/if}
+        Máximo de tokens de salida por respuesta para el modelo elegido arriba. Vacío = auto (models.dev · provider · sin tope).{#if modelOutputOverrideActive} <code>override del usuario</code>{/if}
       </div>
     </div>
 
