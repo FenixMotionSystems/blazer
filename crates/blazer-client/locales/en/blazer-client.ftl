@@ -294,6 +294,29 @@ server-model-context-error = server returned { $status }
 server-model-output-error = server returned { $status }
 server-http-status = HTTP { $status }
 
+# /server — what it is connected to, and how to change it. The `ws:` URL and the
+# config path live in /status.
+cmd-server-connection-direct = Connection: direct
+cmd-server-connection-server = Connection: server · { $url }
+cmd-server-saved-unused = Saved server: { $url } (unused right now)
+cmd-server-saved-none = Saved server: — (no address saved yet)
+cmd-server-provider = Provider: { $provider }
+cmd-server-model = Model: { $model }
+cmd-server-hint-on = /server on            connect to that server
+cmd-server-hint-url = /server <address>    connect to another one and save it
+cmd-server-hint-direct = /server direct        go back to direct
+cmd-server-hint-first = /server <address>    connect to a server for the first time
+cmd-server-no-url = No server address is saved. Use /server <http://host:8080> the first time; after that /server on is enough.
+cmd-server-connected = Connected to { $url }
+cmd-server-connect-failed = Cannot connect to { $url }: { $error }
+cmd-server-failed-saved = The address is saved, but you are still in direct mode. Once the server is up, /server on connects to it.
+cmd-server-failed-kept = I changed nothing: what you had still stands. Check that the server is up and that the address is right.
+cmd-server-direct-on = Connection: direct
+cmd-server-direct-saved =  · server { $url } is saved and unused
+cmd-server-direct-error = Could not switch to direct mode: { $error }
+cmd-server-save-error = Could not save the address: { $error }
+cmd-server-next-turn =  ·  applies on the next turn (the run in progress keeps the previous one)
+
 # ==============================================================================
 # Model picker (app_model_picker.rs)
 # ==============================================================================
@@ -795,7 +818,7 @@ cmddesc-effort = Change the model's thinking effort
 cmddesc-provider = Open the providers picker and configuration
 cmddesc-search = Set the server's web-search provider and tier (server mode only)
 cmddesc-apiformat = Change API format (openai / anthropic)
-cmddesc-server = Go through the server (/server on) or back to direct (/server direct)
+cmddesc-server = Connect to the server (/server on; `connect` is an alias) or back to direct (/server direct)
 cmddesc-login = Log into the blazer-server and store the token
 cmddesc-link = Bind this project to a remote slug (no arg: list slugs)
 cmddesc-sync = Sync sessions: list | pull <ids|all> | push <ids|all>
@@ -948,13 +971,16 @@ help-filter-hint = type to filter (regex)
 help-cmd-server-title = /server, /srv
 help-cmd-server-summary = Switch between server mode and direct mode.
 help-cmd-server-detail =
-    `/server on` switches to server mode with the address already saved.
-    `/server <url>` switches to server mode and saves that endpoint (the first
-    time, or to change it).
+    `/server` with no arguments shows what you are connected to and the three
+    orders.
+    `/server on` connects to the address already saved (`connect` and `enable`
+    are aliases).
+    `/server <url>` connects to that endpoint and saves it (the first time, or
+    to change it). If the server does not answer, nothing changes and the
+    message says so.
     `/server direct` (or `off`, `disable`) returns to direct mode, where the
     TUI talks to the provider itself.
-    The summary used to say only "save the URL", which left the way back to
-    direct mode undocumented.
+    The WebSocket URL and the config file live in `/status`.
 
 help-cmd-login-title = /login
 help-cmd-login-summary = Log in to blazer-server (saves the JWT).

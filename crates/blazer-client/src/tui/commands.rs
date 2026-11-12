@@ -11,28 +11,243 @@ fn next_turn_note(busy: bool) -> &'static str {
     }
 }
 
-/// The chat message that `/server on` and `/server <address>` leave behind.
-///
-/// `ws_url` is the one string in it that carries a credential: the server API
-/// token rides in its `?token=` query. This message is written to
-/// `conversation.jsonl` and uploaded by `/sync push`, so it is redacted the
-/// same way the `/server` status block is — shape and last four characters,
-/// never the token.
-fn server_activated_message(
+/// `next_turn_note`, translated: the same sentence the rest of the commands
+/// use, but Fluent-owned so the whole `/server` answer lives in one language.
+fn server_busy_note(lang: &unic_langid::LanguageIdentifier, busy: bool) -> String {
+    if busy {
+        crate::tui::i18n::t_simple(lang, "cmd-server-next-turn").to_string()
+    } else {
+        String::new()
+    }
+}
+
+/// The chat message that a successful `/server on` leaves behind: the address
+/// it landed on, and what the server says it is using.
+fn server_connected_message(
+    lang: &unic_langid::LanguageIdentifier,
     url: &str,
-    config_path: &str,
-    ws_url: &str,
-    backend_note: &str,
+    provider: Option<&str>,
+    model: Option<&str>,
     busy_note: &str,
 ) -> String {
+    let mut text = crate::tui::i18n::t(lang, "cmd-server-connected", &[("url", &url.trim())]).to_string();
+    if let Some(provider) = provider {
+        text.push('\n');
+        text.push_str(&crate::tui::i18n::t(lang, "cmd-server-provider", &[("provider", &provider)]));
+    }
+    if let Some(model) = model {
+        text.push('\n');
+        text.push_str(&crate::tui::i18n::t(lang, "cmd-server-model", &[("model", &model)]));
+    }
+    text.push_str(busy_note);
+    text
+}
+
+/// What `/server on` answers when the address does not answer.
+///
+/// `saved` says what happened to the address: `true` when it was kept for a
+/// later `/server on` (the mode is still direct), `false` when nothing was
+/// written because a working server mode was already in place.
+fn server_connect_failed_message(
+    lang: &unic_langid::LanguageIdentifier,
+    url: &str,
+    error: &str,
+    saved: bool,
+) -> String {
+    let advice = if saved {
+        crate::tui::i18n::t_simple(lang, "cmd-server-failed-saved")
+    } else {
+        crate::tui::i18n::t_simple(lang, "cmd-server-failed-kept")
+    };
     format!(
-        "Modo server activado\nserver_url: {}\nconfig: {}\nWS chat: {}{}{}",
-        url.trim(),
-        config_path,
-        crate::tui::utils::redact_url_token(ws_url),
-        backend_note,
-        busy_note
+        "{}\n{}",
+        crate::tui::i18n::t(
+            lang,
+            "cmd-server-connect-failed",
+            &[("url", &url.trim()), ("error", &error)]
+        ),
+        advice
     )
+}
+
+/// The body of `/server`: what the TUI is connected to, and the three orders
+/// that change it. The technical block (`ws:`, the config file) lives in
+/// `/status`, where somebody looking for it will be.
+fn server_status_message(
+    lang: &unic_langid::LanguageIdentifier,
+    mode: &str,
+    saved_url: Option<&str>,
+    backend: Option<(&str, Option<&str>)>,
+) -> String {
+    use crate::tui::i18n::{t, t_simple};
+
+    let mut lines = Vec::new();
+    if mode == "server" {
+        let url = saved_url.unwrap_or("—");
+        lines.push(
+            t(lang, "cmd-server-connection-server", &[("url", &url.trim())]).to_string(),
+        );
+        if let Some((provider, model)) = backend {
+            lines.push(t(lang, "cmd-server-provider", &[("provider", &provider)]).to_string());
+            if let Some(model) = model {
+                lines.push(t(lang, "cmd-server-model", &[("model", &model)]).to_string());
+            }
+        }
+    } else {
+        lines.push(t_simple(lang, "cmd-server-connection-direct").to_string());
+        match saved_url {
+            Some(url) => lines.push(t(lang, "cmd-server-saved-unused", &[("url", &url.trim())]).to_string()),
+            None => lines.push(t_simple(lang, "cmd-server-saved-none").to_string()),
+        }
+    }
+    lines.push(String::new());
+    if saved_url.is_some() {
+        lines.push(t_simple(lang, "cmd-server-hint-on").to_string());
+    } else {
+        lines.push(t_simple(lang, "cmd-server-hint-first").to_string());
+    }
+    lines.push(t_simple(lang, "cmd-server-hint-url").to_string());
+    lines.push(t_simple(lang, "cmd-server-hint-direct").to_string());
+    lines.join("\n")
+}
+
+impl App {
+    /// Connect to `url` — but only after the server answers.
+    ///
+    /// A mode saved as "server" that points at an address nobody answers fails
+    /// on the NEXT message, far from the command that caused it, and the error
+    /// then reads like a provider problem. So the address is probed first and
+    /// nothing is switched unless it answers.
+    ///
+    /// On failure nothing is lost: from server mode the previous configuration
+    /// is left exactly as it was (a typo must not cost a working connection);
+    /// from direct mode the address is remembered, with the mode still direct,
+    /// so `/server on` works once the server is up. Saving "server" pointing at
+    /// a dead address would be worse than not saving: it turns a clear "I
+    /// cannot reach this" into a silent failure at the next send.
+    fn connect_to_server(&mut self, url: &str) -> String {
+        let lang = self.lang.clone();
+        let url = url.trim().to_string();
+        match Self::probe_server_connection(&url) {
+            Ok(state) => {
+                let saved = self.update_client_connection(|connection| {
+                    connection.mode = Some("server".into());
+                    connection.server_url = Some(url.clone());
+                });
+                match saved {
+                    Ok(_) => {
+                        let provider = Self::server_provider_display_name(&state);
+                        let model = state.active_model.clone();
+                        self.update_server_backend_cache(state);
+                        // Picks up the saved preferred provider/model and keeps
+                        // the header's backend line current, as before.
+                        let _ = self.refresh_server_backend_state();
+                        server_connected_message(
+                            &lang,
+                            &url,
+                            Some(&provider),
+                            model.as_deref(),
+                            &server_busy_note(&lang, self.is_agent_busy()),
+                        )
+                    }
+                    Err(error) => crate::tui::i18n::t(
+                        &lang,
+                        "cmd-server-save-error",
+                        &[("error", &error)],
+                    )
+                    .to_string(),
+                }
+            }
+            Err(error) => {
+                let was_server = self.resolved_connection_mode_snapshot() == "server";
+                if !was_server {
+                    let _ = self.update_client_connection(|connection| {
+                        connection.mode = Some("direct".into());
+                        connection.server_url = Some(url.clone());
+                    });
+                }
+                server_connect_failed_message(&lang, &url, &error, !was_server)
+            }
+        }
+    }
+
+    /// One `/server` order, without printing it: the caller pushes the message
+    /// into the transcript.
+    fn server_command(&mut self, args: &[&str]) -> String {
+        let saved_url = self
+            .connection_snapshot
+            .server_url
+            .clone()
+            .filter(|url| !url.trim().is_empty());
+        match args.first().copied().map(str::trim) {
+            None => {
+                let backend = self.server_backend_state.as_ref().map(|state| {
+                    let provider = Self::server_provider_display_name(state);
+                    let model = state.active_model.clone();
+                    (provider, model)
+                });
+                server_status_message(
+                    &self.lang,
+                    &self.resolved_connection_mode_snapshot(),
+                    saved_url.as_deref(),
+                    backend
+                        .as_ref()
+                        .map(|(provider, model)| (provider.as_str(), model.as_deref())),
+                )
+            }
+            // `on` is the name shown; `connect` (and `enable`) are aliases, and
+            // `server` itself keeps working because it always did.
+            Some("on") | Some("enable") | Some("connect") | Some("server") => match saved_url {
+                Some(url) => self.connect_to_server(&url),
+                None => crate::tui::i18n::t_simple(&self.lang, "cmd-server-no-url").to_string(),
+            },
+            Some("direct") | Some("off") | Some("disable") => {
+                match self.update_client_connection(|connection| {
+                    connection.mode = Some("direct".into());
+                }) {
+                    Ok(_) => {
+                        self.clear_server_backend_cache();
+                        // The status of a running turn belongs to the turn:
+                        // writing Ready/Error over it made the UI think the
+                        // generation had ended — the reason this command used
+                        // to be queued. The switch lands on the next turn
+                        // instead (the agent is rebuilt per turn).
+                        if !self.is_agent_busy() {
+                            self.status = if self.llm_from_env_snapshot().is_ok() {
+                                AppStatus::Ready
+                            } else {
+                                AppStatus::Error(
+                                    "Crea blazer-client.toml, ~/.blazer/client.toml o blazer-server.toml"
+                                        .to_string(),
+                                )
+                            };
+                        }
+                        let mut text = crate::tui::i18n::t_simple(
+                            &self.lang,
+                            "cmd-server-direct-on",
+                        )
+                        .to_string();
+                        if let Some(url) = saved_url.as_deref() {
+                            text.push_str(&crate::tui::i18n::t(
+                                &self.lang,
+                                "cmd-server-direct-saved",
+                                &[("url", &url.trim())],
+                            ));
+                        }
+                        text.push_str(&server_busy_note(&self.lang, self.is_agent_busy()));
+                        text
+                    }
+                    Err(error) => crate::tui::i18n::t(
+                        &self.lang,
+                        "cmd-server-direct-error",
+                        &[("error", &error)],
+                    )
+                    .to_string(),
+                }
+            }
+            Some(url) => self.connect_to_server(url),
+        }
+    }
 }
 
 impl App {
@@ -902,132 +1117,10 @@ impl App {
                 self.push_system_message(msg);
             }
             "/server" | "/srv" => {
-                // `/server on` goes to server mode with the server_url already
-                // saved, instead of making the user type the address again.
-                let saved_url = self
-                    .connection_snapshot
-                    .server_url
-                    .clone()
-                    .filter(|url| !url.trim().is_empty());
-                let wants_saved = matches!(
-                    parts.get(1).copied(),
-                    Some("on") | Some("enable") | Some("connect") | Some("server")
-                );
-                let target = if wants_saved {
-                    saved_url.clone()
-                } else {
-                    parts.get(1).map(|s| s.to_string())
-                };
-                let msg = if wants_saved && saved_url.is_none() {
-                    "No hay ninguna dirección de server guardada. Usa /server <http://host:8080> la primera vez; después basta con /server on.".to_string()
-                } else {
-                    match target.as_deref() {
-                        Some("direct") | Some("off") | Some("disable") => {
-                            match self.update_client_connection(|connection| {
-                                connection.mode = Some("direct".into());
-                            }) {
-                                Ok(path) => {
-                                    self.clear_server_backend_cache();
-                                    // The status of a running turn belongs to the
-                                    // turn: writing Ready/Error over it made the UI
-                                    // think the generation had ended — the reason
-                                    // this command used to be queued. The switch
-                                    // lands on the next turn instead (the agent is
-                                    // rebuilt per turn).
-                                    if !self.is_agent_busy() {
-                                        self.status = if self.llm_from_env_snapshot().is_ok() {
-                                            AppStatus::Ready
-                                        } else {
-                                            AppStatus::Error(
-                                            "Crea blazer-client.toml, ~/.blazer/client.toml o blazer-server.toml"
-                                                .to_string(),
-                                        )
-                                        };
-                                    }
-                                    format!(
-                                        "Modo directo activado  —  guardado en {}{}",
-                                        path,
-                                        next_turn_note(self.is_agent_busy())
-                                    )
-                                }
-                                Err(error) => {
-                                    format!("No se pudo cambiar a modo directo: {}", error)
-                                }
-                            }
-                        }
-                        Some(url) if !url.trim().is_empty() => {
-                            match self.update_client_connection(|connection| {
-                                connection.mode = Some("server".into());
-                                connection.server_url = Some(url.trim().to_string());
-                            }) {
-                                Ok(path) => {
-                                    let refresh_note = match self.refresh_server_backend_state() {
-                                        Ok(state) => {
-                                            format!(
-                                                "\nBackend: {}\nModelo: {}",
-                                                Self::server_provider_display_name(&state),
-                                                state.active_model.unwrap_or_else(|| "—".into())
-                                            )
-                                        }
-                                        Err(error) => {
-                                            self.clear_server_backend_cache();
-                                            format!(
-                                                "\nNo se pudo leer el backend ahora mismo: {}",
-                                                error
-                                            )
-                                        }
-                                    };
-                                    server_activated_message(
-                                        url,
-                                        &path,
-                                        &Self::server_chat_ws_url(url.trim()),
-                                        &refresh_note,
-                                        next_turn_note(self.is_agent_busy()),
-                                    )
-                                }
-                                Err(error) => format!("No se pudo guardar server_url: {}", error),
-                            }
-                        }
-                        // Snapshot-backed status display: THIS process's own
-                        // server_url/mode, not whatever the file currently says.
-                        _ => match Self::client_config_path_for_write() {
-                            Ok(path) => {
-                                let connection = self.connection_snapshot.clone();
-                                let server_url = connection
-                                    .server_url
-                                    .unwrap_or_else(|| "http://localhost:8080".into());
-                                let mode = connection.mode.unwrap_or_else(|| "direct".into());
-                                // The ws URL carries `?token=<server API token>`.
-                                // Printing it put a live credential into the chat
-                                // — which is persisted to conversation.jsonl and
-                                // uploaded by `/sync push`, so the secret left the
-                                // machine. Only the shape is useful here; the last
-                                // four characters are enough to tell two tokens
-                                // apart.
-                                let ws = crate::tui::utils::redact_url_token(
-                                    &Self::server_chat_ws_url(&server_url),
-                                );
-                                // In direct mode the server fields are configured
-                                // but unused. Saying so beats listing them as if
-                                // they were what the TUI is talking to.
-                                let note = if mode == "direct" {
-                                    "\n(en modo directo estos datos del server estan guardados pero no se usan)"
-                                } else {
-                                    ""
-                                };
-                                format!(
-                                "Modo de conexion: {}\nserver_url: {}\nws: {}\nfile: {}{}\nUsa /server on para ir por server con esta dirección, /server <http://host:8080> para cambiarla, o /server direct para volver a directo.",
-                                mode,
-                                server_url,
-                                ws,
-                                path.display(),
-                                note
-                            )
-                            }
-                            Err(error) => format!("No se pudo leer server_url: {}", error),
-                        },
-                    }
-                };
+                // `/server on` switches to server mode with the address already
+                // saved, instead of making the user type it again. The full
+                // story is in `server_command`.
+                let msg = self.server_command(&parts[1..]);
                 if let Some(s) = self.active_session_mut() {
                     s.messages.push(ChatMessage {
                         id: uuid::Uuid::new_v4().to_string(),
@@ -1457,32 +1550,172 @@ pub(super) fn switch_connection_to_catalog_provider(
 }
 
 #[cfg(test)]
-mod server_activation_tests {
-    use super::server_activated_message;
+mod server_command_tests {
+    use super::*;
+    use crate::tui::i18n::{lang_en, lang_es};
 
-    /// `/server on` and `/server <address>` print a WS URL that carries the
-    /// server API token in its query string. That message is persisted to
-    /// `conversation.jsonl` and uploaded by `/sync push`, so the token leaves
-    /// the machine unless it is redacted here — the `/server` status block
-    /// already did it, and this path did not.
+    /// Direct mode with an address saved: what it is connected to, and the
+    /// three orders. The technical block (`ws:`, `file:`) is not here any more
+    /// — it lives in `/status`.
     #[test]
-    fn the_activation_message_never_carries_the_token() {
-        let token = "blazer_notARealTokenOnlyForTests_TAIL";
-        let ws = format!("ws://h:8181/ws/chat?token={token}");
-        let msg = server_activated_message("http://h:8181", "/tmp/client.toml", &ws, "", "");
+    fn the_status_in_direct_mode_says_what_is_saved_and_offers_the_three_orders() {
+        let text = server_status_message(
+            &lang_es(),
+            "direct",
+            Some("http://server:8181"),
+            None,
+        );
+        assert!(text.starts_with("Conexión: directo"), "{text}");
+        assert!(
+            text.contains("Servidor guardado: http://server:8181 (sin usar ahora)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("/server on            conectar a ese servidor"),
+            "{text}"
+        );
+        assert!(text.contains("/server <dirección>"), "{text}");
+        assert!(text.contains("/server direct"), "{text}");
+        assert!(!text.contains("ws:"), "the ws URL belongs to /status: {text}");
+        assert!(
+            !text.contains("file:"),
+            "the config path belongs to /status: {text}"
+        );
+    }
 
-        assert!(
-            !msg.contains(token),
-            "the whole token went into the chat: {msg}"
+    /// Nothing saved yet: offering `/server on` would be an order that cannot
+    /// work, so the first address is what the block asks for.
+    #[test]
+    fn with_no_saved_address_the_block_asks_for_one() {
+        let text = server_status_message(&lang_es(), "direct", None, None);
+        assert!(text.contains("Servidor guardado: —"), "{text}");
+        assert!(!text.contains("/server on"), "{text}");
+        assert!(text.contains("/server <dirección>   conectar con un servidor la primera vez"), "{text}");
+        assert!(text.contains("/server direct"), "{text}");
+    }
+
+    /// Server mode names the address, and says provider and model when the
+    /// server has told us.
+    #[test]
+    fn the_status_in_server_mode_names_the_server_and_what_it_runs() {
+        let text = server_status_message(
+            &lang_es(),
+            "server",
+            Some("http://server:8181"),
+            Some(("OpenAI", Some("gpt-5.2"))),
         );
         assert!(
-            msg.contains("…TAIL"),
-            "the last four characters are how two tokens are told apart: {msg}"
+            text.starts_with("Conexión: server · http://server:8181"),
+            "{text}"
+        );
+        assert!(text.contains("Proveedor: OpenAI"), "{text}");
+        assert!(text.contains("Modelo: gpt-5.2"), "{text}");
+        assert!(text.contains("/server on"), "{text}");
+    }
+
+    /// The complaint of 12-11: a server that does not answer used to print
+    /// "No se pudo leer el backend ahora mismo: Cargando estado del servidor",
+    /// the wording of a background refresh, not of a failure.
+    #[test]
+    fn a_dead_server_says_it_cannot_connect() {
+        let err = "tcp connect error: Connection refused";
+        let text = server_connect_failed_message(
+            &lang_es(),
+            "http://server:8181",
+            err,
+            true,
         );
         assert!(
-            msg.contains("ws://h:8181/ws/chat?token="),
-            "the shape of the URL is still useful: {msg}"
+            text.starts_with("No puedo conectar con http://server:8181: tcp connect error"),
+            "{text}"
         );
+        assert!(
+            text.contains("La dirección queda guardada, pero sigues en directo"),
+            "it says what happened to the address and where the mode stands: {text}"
+        );
+        assert!(!text.contains("Cargando estado del servidor"), "{text}");
+
+        // From server mode nothing is written, and it says so.
+        let kept = server_connect_failed_message(&lang_es(), "http://x:1", err, false);
+        assert!(kept.contains("No he cambiado nada"), "{kept}");
+    }
+
+    /// The whole point of the probe: `/server on` against an address nobody is
+    /// listening on must come back as a failure, quickly, instead of switching.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn probing_a_server_that_is_not_there_fails() {
+        let error = App::probe_server_connection("http://127.0.0.1:1")
+            .expect_err("nothing listens on port 1");
+        assert!(!error.is_empty());
+        let text = server_connect_failed_message(&lang_es(), "http://127.0.0.1:1", &error, true);
+        assert!(text.contains("No puedo conectar con http://127.0.0.1:1"), "{text}");
+    }
+
+    /// Every key the command prints resolves in both languages: a missing one
+    /// shows up as `{missing: …}` in the chat.
+    #[test]
+    fn every_server_text_exists_in_both_languages() {
+        for lang in [lang_es(), lang_en()] {
+            for key in [
+                "cmd-server-connection-direct",
+                "cmd-server-saved-none",
+                "cmd-server-hint-on",
+                "cmd-server-hint-url",
+                "cmd-server-hint-direct",
+                "cmd-server-hint-first",
+                "cmd-server-no-url",
+                "cmd-server-failed-saved",
+                "cmd-server-failed-kept",
+                "cmd-server-direct-on",
+                "cmd-server-direct-error",
+                "cmd-server-save-error",
+                "cmd-server-next-turn",
+            ] {
+                let text = crate::tui::i18n::t_simple(&lang, key);
+                assert!(
+                    !text.starts_with("{missing"),
+                    "{key} is missing for {lang:?}: {text}"
+                );
+            }
+            for (key, args) in [
+                ("cmd-server-connection-server", vec![("url", "http://h:1")]),
+                ("cmd-server-saved-unused", vec![("url", "http://h:1")]),
+                ("cmd-server-provider", vec![("provider", "OpenAI")]),
+                ("cmd-server-model", vec![("model", "m")]),
+                ("cmd-server-connected", vec![("url", "http://h:1")]),
+                (
+                    "cmd-server-connect-failed",
+                    vec![("url", "http://h:1"), ("error", "boom")],
+                ),
+                ("cmd-server-direct-saved", vec![("url", "http://h:1")]),
+            ] {
+                let borrowed: Vec<(&str, &dyn std::fmt::Display)> = args
+                    .iter()
+                    .map(|(name, value)| (*name, value as &dyn std::fmt::Display))
+                    .collect();
+                let text = crate::tui::i18n::t(&lang, key, &borrowed);
+                assert!(
+                    !text.starts_with("{missing"),
+                    "{key} is missing for {lang:?}: {text}"
+                );
+            }
+        }
+    }
+
+    /// The token rule from encargo 23 still holds on the success message: it
+    /// carries the address the person typed, never a WS URL with a credential.
+    #[test]
+    fn the_connected_message_carries_no_token() {
+        let text = server_connected_message(
+            &lang_es(),
+            "http://h:8181",
+            Some("OpenAI"),
+            Some("gpt-5.2"),
+            "",
+        );
+        assert!(text.starts_with("Conectado a http://h:8181"), "{text}");
+        assert!(text.contains("Proveedor: OpenAI"), "{text}");
+        assert!(!text.contains("token="), "{text}");
     }
 }
 
