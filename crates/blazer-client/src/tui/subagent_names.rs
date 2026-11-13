@@ -18,11 +18,56 @@ static NAMES: &[&str] = &[
     "woad2", "ylem", "zarf2", "alod", "burl", "czar", "deys", "esne", "fado", "gair",
 ];
 
-pub fn pick_name() -> &'static str {
-    let idx = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.subsec_nanos() as usize)
-        .unwrap_or(42)
-        % NAMES.len();
-    NAMES[idx]
+/// A short name for the panel of the member whose session is `member`, one that
+/// no other panel on screen is using (`in_use`).
+///
+/// The starting point comes from the member's own id, so it does not depend on
+/// the clock or on the platform; from there the first free name is taken. Only
+/// with every name in use is one repeated.
+pub fn pick_name(member: &str, in_use: impl Fn(&str) -> bool) -> &'static str {
+    // FNV-1a: tiny, and the same on every platform and compiler version.
+    let hash = member.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    });
+    let start = (hash % NAMES.len() as u64) as usize;
+    (0..NAMES.len())
+        .map(|step| NAMES[(start + step) % NAMES.len()])
+        .find(|name| !in_use(name))
+        .unwrap_or(NAMES[start])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    /// Seen live 2026-11-13 on Windows: six panels, three called «hilt» and two
+    /// «zepr». The name came from the clock's nanoseconds, the Windows clock
+    /// ticks every 100 ns and the list has 200 names, so only two could ever
+    /// come out. Members spawned together must be told apart.
+    #[test]
+    fn members_spawned_together_get_different_names() {
+        let mut taken: HashSet<String> = HashSet::new();
+        for member in 0..12 {
+            let name = pick_name(&format!("sesion-{member}"), |name| taken.contains(name));
+            assert!(taken.insert(name.to_string()), "«{name}» was handed out twice");
+        }
+    }
+
+    /// The name hangs from the member, not from the moment: asking again for
+    /// the same member gives the same one.
+    #[test]
+    fn a_member_keeps_its_name() {
+        assert_eq!(
+            pick_name("sesion-7", |_| false),
+            pick_name("sesion-7", |_| false)
+        );
+    }
+
+    /// With every name in use there is still a name to show.
+    #[test]
+    fn a_full_house_repeats_a_name_instead_of_failing() {
+        let name = pick_name("sesion-201", |_| true);
+        assert!(NAMES.contains(&name));
+    }
 }
