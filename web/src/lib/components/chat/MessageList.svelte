@@ -223,9 +223,32 @@
 </script>
 
 {#each messages as msg (msg.id)}
-  {#if msg.role === 'system'}
-    <!-- Instant slash-command answers and host notices: a dim note, not a
-         bubble — nobody said it and nobody answered it. -->
+  {#if msg.role === 'system' && msg.command}
+    <!-- The answer to a slash command. It sits in the conversation's own
+         column (same wrapper as a message, so it lines up in both answer
+         styles and on a phone) but is drawn as a small console block: the
+         command on top, what it did underneath. Neither side said it. -->
+    <div class="msg-wrap command" data-msg-id={msg.id}>
+      <div class="msg-ava cmd" aria-hidden="true">/</div>
+      <div class="msg-body">
+        <div class="msg-meta">{copy.commandLabel} · {msg.timestamp || ''}</div>
+        <div class="cmd-card">
+          <div class="cmd-line"><span class="cmd-prompt" aria-hidden="true">›</span><code>{msg.command}</code></div>
+          <div class="cmd-out" class:has-heading={isNoteHeading(msg.content)}>
+            {#each noteLines(msg.content) as line}
+              {#if line.cmd}
+                <code class="note-cmd">{line.cmd}</code><span class="note-desc">{line.desc}</span>
+              {:else}
+                <span class="note-text">{line.text}</span>
+              {/if}
+            {/each}
+          </div>
+        </div>
+      </div>
+    </div>
+  {:else if msg.role === 'system'}
+    <!-- Host notices: a dim note, not a bubble — nobody said it and nobody
+         answered it. -->
     <div class="system-note-wrap">
       <div class="system-note" class:has-heading={isNoteHeading(msg.content)} class:host-notice={msg.kind === 'skill_notice'}>
         {#each noteLines(msg.content) as line}
@@ -716,6 +739,46 @@
   border: 1px dashed var(--border); border-radius: 999px;
   background: color-mix(in srgb, var(--text-3) 6%, transparent);
 }
+/* Slash-command answer. Only as wide as what it says, so it never reads as a
+   message: a message fills the column, a command leaves a small receipt. */
+.msg-ava.cmd {
+  border-radius: 8px;
+  background: var(--surface-2); border: 1px solid var(--border);
+  color: var(--text-3); font-family: var(--font-mono); font-weight: 600;
+}
+.msg-wrap.command:hover .msg-ava { transform: none; }
+.cmd-card {
+  display: inline-flex; flex-direction: column;
+  max-width: 100%; min-width: min(260px, 100%);
+  border: 1px solid var(--border); border-radius: 10px;
+  background: color-mix(in srgb, var(--text-3) 5%, transparent);
+  overflow: hidden;
+  user-select: text;
+}
+.cmd-line {
+  display: flex; align-items: baseline; gap: 8px;
+  padding: 7px 12px;
+  border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--text-3) 7%, transparent);
+  font-family: var(--font-mono); font-size: 12.5px; color: var(--text);
+}
+/* Inline code inside a message gets a tinted pill; here the whole block is
+   already code, so the pill would be a bar across every row. */
+.msg-wrap.command .cmd-card code {
+  background: none; border: 0; padding: 0; border-radius: 0;
+  color: var(--text); font-family: var(--font-mono);
+}
+.cmd-line code { font-size: inherit; overflow-wrap: anywhere; }
+.cmd-prompt { color: var(--accent); }
+.cmd-out {
+  display: grid; grid-template-columns: max-content 1fr;
+  column-gap: 14px; row-gap: 4px; align-items: baseline;
+  padding: 9px 12px;
+  font-size: 13px; line-height: 1.5; color: var(--text-2);
+}
+/* With answers straight on the background there is no avatar column, so the
+   command drops its own and starts on the same edge as the answer text. */
+:global(:root[data-answer-style="plain"]) .msg-wrap.command .msg-ava { display: none; }
 .note-text { grid-column: 1 / -1; white-space: pre-wrap; }
 .has-heading .note-text:first-child { color: var(--text-3); margin-bottom: 2px; }
 .note-cmd {
@@ -726,6 +789,7 @@
 @media (max-width: 640px) {
   .system-note-wrap { padding: 4px 12px; }
   .system-note { grid-template-columns: 1fr; }
+  .cmd-out { grid-template-columns: 1fr; }
   .note-desc { margin-bottom: 4px; }
 }
 .compaction-rule {

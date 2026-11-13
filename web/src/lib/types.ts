@@ -186,6 +186,9 @@ export interface ChatMessage {
    *  compaction redesign 2026-09-28). Absent for a marker with nothing to
    *  expand. */
   compactionDetail?: string;
+  /** `role: 'system'` only: the slash command the user typed that this note
+   *  answers. Shown above the answer, so the note says what produced it. */
+  command?: string;
 }
 
 export interface ChatSession {
