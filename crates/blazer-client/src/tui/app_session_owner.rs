@@ -312,6 +312,49 @@ mod owner_tests {
         assert!(!held.contains("free"));
     }
 
+    /// 13-11, Javiju: leave a running session for another one and come back
+    /// through the picker, and the TUI said "En otra ventana" about its own
+    /// session. The panel's map key is not the on-disk id (routine for a
+    /// session started in this window), so the picker's id found no slot, a
+    /// second copy of the same session was loaded, and that copy met the lock
+    /// the first one holds.
+    #[test]
+    fn coming_back_to_a_session_this_window_runs_finds_it_and_keeps_it_writable() {
+        let sessions_dir = tempfile::tempdir().unwrap();
+        let disk_id = "disk-id-of-the-running-session";
+        let mut store = blazer_core::SessionStore::new_in_dir(sessions_dir.path(), disk_id).unwrap();
+        store.ensure_open().unwrap();
+        drop(store);
+
+        let mut app = App::default();
+        app.sessions.clear();
+        let mut running = session_state::TuiSessionState::new("panel-key".to_string());
+        running.session = Some(picker_entry(disk_id));
+        running.owner_lock = match claim_session_owner(&session_dir(sessions_dir.path(), disk_id))
+            .unwrap()
+        {
+            SessionOwnerClaim::Owned(lock) => Some(lock),
+            other => panic!("setup must own the session, got {other:?}"),
+        };
+        running.is_agent_running = true;
+        app.sessions.insert("panel-key".to_string(), running);
+        app.sessions.insert(
+            "other".to_string(),
+            session_state::TuiSessionState::new("other".to_string()),
+        );
+        app.active_session_id = Some("other".into());
+
+        app.load_session_from_picker_entry_in_dir(&picker_entry(disk_id), sessions_dir.path())
+            .unwrap();
+
+        assert_eq!(app.active_session_id.as_deref(), Some("panel-key"));
+        assert_eq!(app.sessions.len(), 2, "no second copy of the same session");
+        let session = app.active_session().unwrap();
+        assert!(!session.read_only, "its own session is not 'in another window'");
+        assert!(session.owner_lock.is_some());
+        assert!(matches!(app.status, AppStatus::Generating));
+    }
+
     #[test]
     fn a_running_session_keeps_its_lock_and_an_idle_one_gives_it_up() {
         let sessions_dir = tempfile::tempdir().unwrap();

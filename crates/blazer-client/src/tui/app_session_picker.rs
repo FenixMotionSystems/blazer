@@ -375,12 +375,20 @@ impl App {
 
         // If the target session is already loaded in self.sessions, just switch to
         // it — do NOT reload or reset it (it may be generating in background).
-        let freshly_loaded = !self.sessions.contains_key(&entry.id);
+        //
+        // Found by its on-disk id as well as by map key: a session started in
+        // this window is keyed by its panel id, which is not the id the picker
+        // lists. Looking it up by map key alone loaded a second copy of a
+        // session this window was running, and that copy met the first one's
+        // owner lock: "En otra ventana" about our own session (13-11).
+        let existing_key = self.session_key_for_runtime_id(&entry.id);
+        let freshly_loaded = existing_key.is_none();
+        let key = existing_key.unwrap_or_else(|| entry.id.clone());
         if !freshly_loaded {
-            self.active_session_id = Some(entry.id.clone());
+            self.active_session_id = Some(key.clone());
             // A read-only session is re-read on every open: the window that
             // owns it may have written since. Reopening is the refresh.
-            if let Some(state) = self.sessions.get_mut(&entry.id) {
+            if let Some(state) = self.sessions.get_mut(&key) {
                 if state.read_only {
                     state.messages = messages.clone();
                     state.scroll_offset = usize::MAX;
@@ -416,7 +424,7 @@ impl App {
         // skill proposal below both append to the transcript, and a read-only
         // session must not be written from here.
         self.release_idle_session_owners();
-        let _ = self.claim_session_owner(&entry.id, sessions_dir, false);
+        let _ = self.claim_session_owner(&key, sessions_dir, false);
 
         if freshly_loaded && !self.active_session_is_read_only() {
             // Resuming a session from disk means the TUI had been closed: the
