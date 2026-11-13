@@ -461,8 +461,19 @@ impl App {
     /// normal input box. While that answer is being written the question takes
     /// nothing: the character belongs to the composer (and to its undo,
     /// history and paste paths). Returns true when the question consumed it.
+    ///
+    /// A question with no options at all has nothing a character could choose,
+    /// so the first one typed opens the answer and is its first character.
     pub(super) fn type_into_pending_question(&mut self, c: char) -> bool {
-        let (select_freeform, answer_with) = {
+        enum Typed {
+            /// The number of a listed option: that is the answer.
+            Answers,
+            /// The number of the free-form row: open the box, the digit is spent.
+            OpensAnswer,
+            /// An open question: open the box and let the character into it.
+            StartsAnswer,
+        }
+        let typed = {
             let Some(question) = self
                 .active_session_mut()
                 .and_then(|s| s.pending_user_question.as_mut())
@@ -474,24 +485,40 @@ impl App {
             }
             let freeform_idx = question.options.len();
             let total = freeform_idx + usize::from(question.allow_freeform);
-            let Some(digit) = c.to_digit(10).map(|n| n as usize) else {
-                // The options own the keyboard in this view, but a stray letter
-                // is not text for an answer that is not open.
-                return true;
-            };
-            if digit < 1 || digit > total {
-                return true;
+            if question.options.is_empty() && question.allow_freeform {
+                question.selected_option = Some(freeform_idx);
+                Typed::StartsAnswer
+            } else {
+                let Some(digit) = c.to_digit(10).map(|n| n as usize) else {
+                    // The options own the keyboard in this view, but a stray
+                    // letter is not text for an answer that is not open.
+                    return true;
+                };
+                if digit < 1 || digit > total {
+                    return true;
+                }
+                question.selected_option = Some(digit - 1);
+                if question.allow_freeform && digit - 1 == freeform_idx {
+                    Typed::OpensAnswer
+                } else {
+                    Typed::Answers
+                }
             }
-            question.selected_option = Some(digit - 1);
-            let select_freeform = question.allow_freeform && digit - 1 == freeform_idx;
-            (select_freeform, !select_freeform)
         };
-        if select_freeform {
-            self.enter_pending_question_freeform();
-        } else if answer_with {
-            self.submit_pending_user_answer();
+        match typed {
+            Typed::Answers => {
+                self.submit_pending_user_answer();
+                true
+            }
+            Typed::OpensAnswer => {
+                self.enter_pending_question_freeform();
+                true
+            }
+            Typed::StartsAnswer => {
+                self.enter_pending_question_freeform();
+                false
+            }
         }
-        true
     }
 
     /// «Otra respuesta» takes over the normal input box: the draft that was
@@ -599,6 +626,16 @@ impl App {
 
         let is_freeform_selected =
             question.allow_freeform && question.selected_option == Some(question.options.len());
+        // Enter on «Otra respuesta» with nothing written yet is choosing the
+        // row, the same as its number or the pointer: it opens the box. Asking
+        // for an answer here left the person with no way to write one.
+        if is_freeform_selected
+            && !question.freeform_active
+            && question.freeform_answer.trim().is_empty()
+        {
+            self.enter_pending_question_freeform();
+            return;
+        }
         // While the answer is open the composer IS the answer. After Esc it is
         // empty and the text kept in the question is the answer.
         let answer = if question.freeform_active {
@@ -1042,6 +1079,79 @@ mod prompt_answer_tests {
             .expect("the row takes the focus and waits");
         assert_eq!(question.selected_option, Some(1));
         assert!(question.freeform_active);
+        assert_eq!(session.input, "");
+    }
+
+    /// Reported live 2026-11-13: arrows down to «Otra respuesta», Enter, and
+    /// the prompt complained that it needed an answer while the box stayed
+    /// locked — there was no way to write one. Enter on that row is the third
+    /// way of choosing it (after its number and the pointer): it opens the
+    /// box, and the next Enter sends what was written as the answer.
+    #[test]
+    fn enter_on_the_free_form_row_opens_the_box_instead_of_asking_for_an_answer() {
+        let mut app = app_with_question(&["uno", "dos", "tres"], true);
+        let mut rx = host_channel(&mut app);
+        let notices_before = app.active_session().unwrap().messages.len();
+        // The arrows only move the highlight.
+        app.active_session_mut()
+            .unwrap()
+            .pending_user_question
+            .as_mut()
+            .unwrap()
+            .selected_option = Some(3);
+
+        app.submit_pending_user_answer();
+
+        {
+            let session = app.active_session().unwrap();
+            let question = session
+                .pending_user_question
+                .as_ref()
+                .expect("nothing was answered yet");
+            assert!(question.freeform_active, "Enter opens the answer");
+            assert_eq!(
+                session.messages.len(),
+                notices_before,
+                "no complaint: there was nothing to send, only a row to open"
+            );
+        }
+        assert!(rx.try_recv().is_err(), "nothing reaches the agent yet");
+
+        app.insert_text_at_cursor("ninguna de las tres");
+        app.submit_pending_user_answer();
+
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(HostMessage::UserInputResponse(answer)) if answer == "ninguna de las tres"
+        ));
+        assert!(app.active_session().unwrap().pending_user_question.is_none());
+    }
+
+    /// An open question has no options to choose from, so there is nothing a
+    /// letter could be mistaken for: typing starts the answer.
+    #[test]
+    fn typing_starts_the_answer_of_a_question_without_options() {
+        let mut app = app_with_question(&[], true);
+
+        assert!(
+            !app.type_into_pending_question('h'),
+            "the letter belongs to the answer, the question must not swallow it"
+        );
+
+        let session = app.active_session().unwrap();
+        assert!(session.pending_user_question.as_ref().unwrap().freeform_active);
+    }
+
+    /// With options on screen a letter is still not an answer: it must not
+    /// open the row behind the person's back.
+    #[test]
+    fn a_letter_does_not_open_the_answer_while_there_are_options() {
+        let mut app = app_with_question(&["uno", "dos"], true);
+
+        assert!(app.type_into_pending_question('h'));
+
+        let session = app.active_session().unwrap();
+        assert!(!session.pending_user_question.as_ref().unwrap().freeform_active);
         assert_eq!(session.input, "");
     }
 }

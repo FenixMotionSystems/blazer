@@ -1712,7 +1712,9 @@ pub fn render_chat_area(f: &mut Frame, area: Rect, app: &mut App, theme: &Theme)
             }
         }
 
-        let has_options = !question.options.is_empty() || question.allow_freeform;
+        // The lone free-form row of an open question is not an option to pick:
+        // typing starts the answer, and the hint says so.
+        let has_options = !question.options.is_empty();
         let hint = if question.freeform_active {
             tr!(app, "user-question-hint-answering")
         } else if has_options {
@@ -3909,6 +3911,24 @@ mod prompt_option_geometry_tests {
         assert!(
             painted.contains("La respuesta se escribe en el cuadro del mensaje"),
             "the hint must say Enter answers the question:\n{painted}"
+        );
+    }
+
+    /// An open question has one row and nothing to choose: the hint says to
+    /// write, not to pick with arrows and numbers.
+    #[test]
+    fn a_question_without_options_says_to_write_the_answer() {
+        let mut app = question_app(&[], true);
+        let terminal = render(&mut app, 80, 22);
+        let painted = rows(&terminal).join("\n");
+
+        assert!(
+            painted.contains("Escribe tu respuesta"),
+            "an open question must invite to write:\n{painted}"
+        );
+        assert!(
+            !painted.contains("1..9"),
+            "there are no numbered options to pick:\n{painted}"
         );
     }
 
