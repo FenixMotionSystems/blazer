@@ -91,6 +91,7 @@ pub mod memory;
 pub mod parser;
 pub mod propose_plan;
 pub mod process_tree;
+pub mod result_cap;
 pub mod rewind;
 #[cfg(any(feature = "browser", feature = "computer-use"))]
 pub mod screenshot_util;

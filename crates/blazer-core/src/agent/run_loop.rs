@@ -150,6 +150,87 @@ async fn receive_background_completion(agent: &mut Agent) -> (String, String, bo
     }
 }
 
+/// The notice an HTTP 413 produces once the image budget is already at its
+/// floor or there is nothing to lighten.
+///
+/// Without images in the request this used to talk about
+/// `maxRequestImageBytes` and "read fewer screenshots", which was advice about
+/// nothing: the request that broke on 2026-11-13 carried no image at all, it
+/// carried 107 MB of one tool result. So the notice now names what weighs —
+/// which message, which tool, how much — and the image advice only appears when
+/// the request really carried images.
+fn request_too_large_notice(
+    body_bytes: u64,
+    heaviest: Option<&crate::tools::result_cap::Heaviest<'_>>,
+    history_bytes: usize,
+    images: &blazer_common::image_limits::TrimmedImages,
+    max_image_bytes: u64,
+    provider: &str,
+) -> String {
+    let human = blazer_common::image_limits::human_bytes;
+    let what_weighs = match heaviest {
+        Some(heaviest) => {
+            let which = match heaviest.tool {
+                Some(tool) => format!("un resultado de la herramienta '{tool}'"),
+                None => format!("un mensaje de rol '{}'", heaviest.role),
+            };
+            format!(
+                " El mensaje más pesado del historial es {which}: {} de los {} que lleva el historial.",
+                human(heaviest.bytes as u64),
+                human(history_bytes as u64),
+            )
+        }
+        None => String::new(),
+    };
+    if images.kept.is_empty() && images.dropped.is_empty() {
+        return format!(
+            "El proveedor rechazó la petición porque su cuerpo es demasiado grande (~{}); no es la \
+             ventana de contexto, son los bytes. La petición no llevaba ninguna imagen.{what_weighs}\n\
+             El historial NO se ha compactado ni recortado. Lo que pase del tope se manda cortado \
+             desde la siguiente petición; para bajar el peso de verdad, lee en trozos (read_after, \
+             offset/limit, grep) en vez de volcar la salida entera.",
+            human(body_bytes),
+        );
+    }
+    let mut lines: Vec<String> = images
+        .kept
+        .iter()
+        .map(|(path, bytes)| format!("- {path} ({})", human(*bytes)))
+        .collect();
+    let mut carried = if lines.is_empty() {
+        "La petición no llevaba imágenes adjuntas".to_string()
+    } else {
+        format!(
+            "La petición llevaba {} imagen(es) adjunta(s):",
+            images.kept_count
+        )
+    };
+    if !images.dropped.is_empty() {
+        lines.push(format!(
+            "Pasaron a nota {} imagen(es) que no cabían:",
+            images.dropped.len()
+        ));
+        lines.extend(
+            images
+                .dropped
+                .iter()
+                .map(|(path, bytes)| format!("- {path} ({})", human(*bytes))),
+        );
+    }
+    carried.push('\n');
+    carried.push_str(&lines.join("\n"));
+    format!(
+        "El proveedor rechazó la petición porque su cuerpo es demasiado grande (~{}). \
+         {carried}{what_weighs}\n\
+         El historial de texto NO se ha compactado ni recortado. Para fijar el límite, pon \
+         \"maxRequestImageBytes\": {} o menos en el proveedor '{}' de providers.json, o lee \
+         menos capturas a la vez.",
+        human(body_bytes),
+        max_image_bytes.max(blazer_common::image_limits::FLOOR_REQUEST_IMAGE_BYTES),
+        provider,
+    )
+}
+
 /// Image and video generation share one flow; this names which one a call is.
 fn generation_kind(tool: &ToolType) -> Option<blazer_common::generation::GenerationKind> {
     match tool {
@@ -511,10 +592,18 @@ impl Agent {
                     // results) for the in-flight turn.
                     // Past turns are kept in the form they were sent; a text-mode
                     // request writes any native ones back as text.
-                    messages: if native {
-                        repair_native_pairs(self.native_wire_messages())
-                    } else {
-                        text_protocol_view(self.windowed_history())
+                    messages: {
+                        let mut messages = if native {
+                            repair_native_pairs(self.native_wire_messages())
+                        } else {
+                            text_protocol_view(self.windowed_history())
+                        };
+                        // Whatever the history still carries — a session from
+                        // before the ceiling existed, one imported from
+                        // somewhere else — travels cut. Only the request is
+                        // touched; the history on disk stays as it is.
+                        crate::tools::result_cap::cut_messages(&mut messages);
+                        messages
                     },
                     temperature: self.generation.temperature,
                     top_p: self.generation.top_p,
@@ -1031,50 +1120,14 @@ impl Agent {
                                         continue 'turn;
                                     }
                                 }
-                                let provider = self.image_budget_key();
-                                let mut lines: Vec<String> = last_image_report
-                                    .kept
-                                    .iter()
-                                    .map(|(path, bytes)| {
-                                        format!(
-                                            "- {path} ({})",
-                                            blazer_common::image_limits::human_bytes(*bytes)
-                                        )
-                                    })
-                                    .collect();
-                                let mut carried = if lines.is_empty() {
-                                    "La petición no llevaba imágenes adjuntas".to_string()
-                                } else {
-                                    format!(
-                                        "La petición llevaba {} imagen(es) adjunta(s):",
-                                        last_image_report.kept_count
-                                    )
-                                };
-                                if !last_image_report.dropped.is_empty() {
-                                    lines.push(format!(
-                                        "Pasaron a nota {} imagen(es) que no cabían:",
-                                        last_image_report.dropped.len()
-                                    ));
-                                    lines.extend(last_image_report.dropped.iter().map(
-                                        |(path, bytes)| {
-                                            format!(
-                                                "- {path} ({})",
-                                                blazer_common::image_limits::human_bytes(*bytes)
-                                            )
-                                        },
-                                    ));
-                                }
-                                if !lines.is_empty() {
-                                    carried.push('\n');
-                                    carried.push_str(&lines.join("\n"));
-                                }
-                                let text = format!(
-                                    "El proveedor rechazó la petición porque su cuerpo es demasiado grande (~{}). {carried}\nEl historial de texto NO se ha compactado ni recortado. Para fijar el límite, pon \"maxRequestImageBytes\": {} o menos en el proveedor '{}' de providers.json, o lee menos capturas a la vez.",
-                                    blazer_common::image_limits::human_bytes(
-                                        last_request_body_bytes
-                                    ),
-                                    request_image_limits.max_bytes.max(floor),
-                                    provider,
+                                let text = request_too_large_notice(
+                                    last_request_body_bytes,
+                                    crate::tools::result_cap::heaviest_message(&self.history)
+                                        .as_ref(),
+                                    crate::tools::result_cap::history_bytes(&self.history),
+                                    &last_image_report,
+                                    request_image_limits.max_bytes,
+                                    &self.image_budget_key(),
                                 );
                                 let _ = self
                                     .event_tx
@@ -2031,7 +2084,7 @@ impl Agent {
                                 &call.name,
                                 reason,
                                 native_call_id.as_deref(),
-                            );
+                            ).await;
                         }
                         self.history.push(ChatMessage::text("user", block));
                         let notice = if let Some(repeated) = &repeated_result {
@@ -2090,7 +2143,7 @@ impl Agent {
                             &call.name,
                             reason,
                             native_call_id.as_deref(),
-                        );
+                        ).await;
                         continue;
                     }
 
@@ -2148,7 +2201,7 @@ impl Agent {
                                 &call.name,
                                 &detail,
                                 native_call_id.as_deref(),
-                            );
+                            ).await;
                             continue;
                         }
                     };
@@ -2178,7 +2231,7 @@ impl Agent {
                             &call.name,
                             &detail,
                             native_call_id.as_deref(),
-                        );
+                        ).await;
                         continue;
                     }
 
@@ -2279,7 +2332,7 @@ impl Agent {
                             &call.name,
                             &format!("Error: {reason}"),
                             native_call_id.as_deref(),
-                        );
+                        ).await;
                         continue;
                     }
 
@@ -2306,7 +2359,7 @@ impl Agent {
                                 &call.name,
                                 &format!("Error: {reason}"),
                                 native_call_id.as_deref(),
-                            );
+                            ).await;
                             continue;
                         }
                     }
@@ -2432,7 +2485,7 @@ impl Agent {
                             &call.name,
                             &format!("Error: {reason}"),
                             native_call_id.as_deref(),
-                        );
+                        ).await;
                         continue;
                     }
 
@@ -2535,7 +2588,7 @@ impl Agent {
                                     &call.name,
                                     &format!("Error: {reason}"),
                                     native_call_id.as_deref(),
-                                );
+                                ).await;
                                 self.set_state(AgentState::Processing).await?;
                                 continue;
                             }
@@ -2601,7 +2654,7 @@ impl Agent {
                                 &call.name,
                                 &format!("Blocked by hook: {reason}"),
                                 native_call_id.as_deref(),
-                            );
+                            ).await;
                             self.set_state(AgentState::Processing).await?;
                             continue;
                         }
@@ -2920,7 +2973,7 @@ impl Agent {
                                                 &call.name,
                                                 &format!("Error: {message}"),
                                                 native_call_id.as_deref(),
-                                            );
+                                            ).await;
                                             // Hand the host channel back first:
                                             // skipping it left the rest of the
                                             // turn deaf to reminders and steers.
@@ -3160,7 +3213,7 @@ impl Agent {
                             approval_origin, result_str
                         ),
                         native_call_id.as_deref(),
-                    );
+                    ).await;
                 }
 
                 if self.active_goal.is_some() && self.goal_store().load().is_none() {
@@ -8471,8 +8524,17 @@ pub(crate) mod native_loop_tests {
 
         // Create a file with massive content so read_file pushes context
         // well past the 80% compaction threshold.
+        //
+        // Many lines, not one enormous one: `read_file` cuts a line at 2 000
+        // characters (a minified file, a JSON blob), so an 80 000-character
+        // single line is now a small result. 250 lines of 800 characters is
+        // ~50 k tokens of a 16 k window — far past what a summary could fit,
+        // which is the rung this test is about.
         let target = dir.path().join("big.txt");
-        let big_content = "x ".repeat(40_000);
+        let big_content = (0..250)
+            .map(|_| "x".repeat(800))
+            .collect::<Vec<_>>()
+            .join("\n");
         std::fs::write(&target, &big_content).unwrap();
 
         // We need enough history (> keep_recent_messages=5) for compaction
@@ -13355,5 +13417,66 @@ mod tool_result_status_tests {
             false,
             "Edited ui/titlebar.slint (+1 -0)"
         ));
+    }
+}
+
+#[cfg(test)]
+mod too_large_notice_tests {
+    use super::request_too_large_notice;
+    use crate::tools::result_cap::Heaviest;
+    use blazer_common::image_limits::TrimmedImages;
+
+    #[test]
+    fn a_413_without_images_names_the_message_that_weighs() {
+        let heaviest = Heaviest {
+            role: "tool",
+            tool: Some("bash"),
+            bytes: 107 * 1024 * 1024,
+        };
+        let text = request_too_large_notice(
+            107 * 1024 * 1024,
+            Some(&heaviest),
+            108 * 1024 * 1024,
+            &TrimmedImages::default(),
+            4 * 1024 * 1024,
+            "deepseek",
+        );
+        assert!(
+            text.contains("'bash'") && text.contains("MB"),
+            "the notice says what weighs: {text}"
+        );
+        assert!(
+            !text.contains("maxRequestImageBytes"),
+            "no image in the request, so no image setting to change: {text}"
+        );
+        assert!(
+            !text.to_lowercase().contains("capturas"),
+            "and no advice about screenshots either: {text}"
+        );
+    }
+
+    #[test]
+    fn a_413_with_images_still_talks_about_the_image_budget() {
+        let images = TrimmedImages {
+            kept_bytes: 1024 * 1024,
+            kept_count: 1,
+            kept: vec![("shot.png".to_string(), 1024 * 1024)],
+            dropped: vec![],
+        };
+        let text = request_too_large_notice(
+            9 * 1024 * 1024,
+            None,
+            200 * 1024,
+            &images,
+            4 * 1024 * 1024,
+            "deepseek",
+        );
+        assert!(text.contains("shot.png"), "{text}");
+        assert!(text.contains("maxRequestImageBytes"), "{text}");
+        // The old text ran "adjuntas" into "El historial" with nothing between.
+        assert!(
+            text.contains("1 imagen(es) adjunta(s):\n"),
+            "the sentence and its list are separated: {text}"
+        );
     }
 }

@@ -26,11 +26,17 @@ pub(crate) const MAX_OUTPUT_BYTES: usize = 50 * 1024;
 /// where a command says how it finished. The note in the middle says how much
 /// is missing; the caller's footer says where the whole text is.
 pub(crate) fn cap_output_bytes(text: &str) -> std::borrow::Cow<'_, str> {
-    if text.len() <= MAX_OUTPUT_BYTES {
+    cap_output_bytes_with(text, MAX_OUTPUT_BYTES)
+}
+
+/// [`cap_output_bytes`] with the ceiling as a parameter: the history's hard
+/// limit (`tools::result_cap`) is the same cut at a much higher number.
+pub(crate) fn cap_output_bytes_with(text: &str, max_bytes: usize) -> std::borrow::Cow<'_, str> {
+    if text.len() <= max_bytes {
         return std::borrow::Cow::Borrowed(text);
     }
-    let head_end = text.floor_char_boundary(MAX_OUTPUT_BYTES / 5);
-    let tail_start = text.ceil_char_boundary(text.len() - MAX_OUTPUT_BYTES * 4 / 5);
+    let head_end = text.floor_char_boundary(max_bytes / 5);
+    let tail_start = text.ceil_char_boundary(text.len() - max_bytes * 4 / 5);
     let omitted = tail_start - head_end;
     std::borrow::Cow::Owned(format!(
         "{}\n\n...[{omitted} bytes omitted: the output was {} bytes]...\n\n{}",
@@ -53,9 +59,13 @@ const TRUNCATED_FOOTER_PREFIX: &str = "[Output truncated: ";
 /// the command itself.
 pub(crate) fn is_harness_footer(line: &str) -> bool {
     let trimmed = line.trim_start();
-    [LOG_FOOTER_PREFIX, FULL_LOG_FOOTER_PREFIX, TRUNCATED_FOOTER_PREFIX]
-        .iter()
-        .any(|prefix| trimmed.starts_with(prefix))
+    [
+        LOG_FOOTER_PREFIX,
+        FULL_LOG_FOOTER_PREFIX,
+        TRUNCATED_FOOTER_PREFIX,
+    ]
+    .iter()
+    .any(|prefix| trimmed.starts_with(prefix))
 }
 
 /// Arguments for the BashWithLog tool.
@@ -649,20 +659,64 @@ async fn run_foreground_with_log(
             log_path.display()
         ))
     } else {
-        let content = tokio::fs::read_to_string(&log_path)
-            .await
-            .unwrap_or_default();
+        // Only the end of the log is read: a command that prints two gigabytes
+        // (a runaway loop, a build with -v) used to be loaded whole into the
+        // TUI's heap just to keep its last twenty lines.
+        let (content, total) = log_tail(&log_path).await;
         let lines: Vec<&str> = content.lines().collect();
         let tail_start = lines.len().saturating_sub(20);
         let tail = lines[tail_start..].join("\n");
+        // How much the command wrote, when that is more than one result may
+        // carry: on 2026-11-13 nobody could tell which command had printed
+        // 107 MB, and the log is the only place that says so.
+        let log_bytes = tokio::fs::metadata(&log_path)
+            .await
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        let size = if log_bytes > MAX_OUTPUT_BYTES as u64 {
+            format!(", {}", blazer_common::image_limits::human_bytes(log_bytes))
+        } else {
+            String::new()
+        };
         // Twenty lines are not twenty short lines.
         Ok(format!(
-            "{}\n{} ({} total lines). Use Bash with read_after to filter.]",
+            "{}\n{} ({} total lines{}). Use Bash with read_after to filter.]",
             cap_output_bytes(&tail),
             LOG_FOOTER_PREFIX,
-            lines.len()
+            total,
+            size
         ))
     }
+}
+
+/// Bytes of a command's log kept in memory to show the model how it ended.
+const LOG_TAIL_BYTES: u64 = 64 * 1024;
+
+/// The last [`LOG_TAIL_BYTES`] of `path`, and how many lines the whole file
+/// holds — in one pass, and without ever loading the file whole.
+async fn log_tail(path: &std::path::Path) -> (String, usize) {
+    use tokio::io::AsyncReadExt;
+    let Ok(mut file) = tokio::fs::File::open(path).await else {
+        return (String::new(), 0);
+    };
+    let mut tail: std::collections::VecDeque<u8> = std::collections::VecDeque::new();
+    let mut lines = 0usize;
+    let mut chunk = vec![0u8; 64 * 1024];
+    loop {
+        let read = match file.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(read) => read,
+        };
+        lines += chunk[..read].iter().filter(|byte| **byte == b'\n').count();
+        for &byte in &chunk[..read] {
+            if tail.len() as u64 == LOG_TAIL_BYTES {
+                tail.pop_front();
+            }
+            tail.push_back(byte);
+        }
+    }
+    let kept = String::from_utf8_lossy(tail.make_contiguous()).to_string();
+    (kept, lines)
 }
 
 /// Spawns a shell child process for the given command string without waiting.
@@ -833,7 +887,11 @@ async fn execute_with_timeout(
     }
 
     let mut child = ChildTree::spawn(cmd)?;
-    let output = match timeout(Duration::from_secs(timeout_seconds), child.wait_with_output()).await
+    let output = match timeout(
+        Duration::from_secs(timeout_seconds),
+        child.wait_with_output(),
+    )
+    .await
     {
         Ok(output) => output?,
         Err(_) => {
@@ -1092,6 +1150,29 @@ mod tests {
     use super::*;
     use blazer_common::tools::{BashConfig, BashPermission};
 
+    /// A command whose output went to a log only shows its last lines, and it
+    /// used to load the whole file to find them: a runaway command that printed
+    /// two gigabytes was two gigabytes in the heap.
+    #[tokio::test]
+    async fn the_log_is_read_from_its_end_and_never_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cmd.log");
+        let body = format!("PRINCIPIO\n{}ULTIMA\n", "x".repeat(5 * 1024 * 1024));
+        std::fs::write(&path, body).unwrap();
+        let (content, total) = log_tail(&path).await;
+        assert!(
+            content.len() as u64 <= LOG_TAIL_BYTES,
+            "{} bytes of a 5 MB log were kept",
+            content.len()
+        );
+        assert!(content.ends_with("ULTIMA\n"), "the end is what is kept");
+        assert!(
+            !content.contains("PRINCIPIO"),
+            "the start of a huge log is not needed"
+        );
+        assert_eq!(total, 2, "every line is counted, kept or not");
+    }
+
     /// 09-11, item 10: on Windows the bash tool runs PowerShell, but models wrote
     /// Git-Bash paths (`cd /e/fenix/Deck`) because the prompt never said what the
     /// shell was or what a path looks like. The environment block must say so.
@@ -1099,7 +1180,10 @@ mod tests {
     fn the_windows_environment_says_powershell_and_drive_letter_paths() {
         let text = environment_info_for("windows", "x86_64", ShellKind::PowerShell);
         assert!(text.contains("Windows PowerShell 5"), "{text}");
-        assert!(text.contains(r"E:\fenix\Deck"), "shows the path form: {text}");
+        assert!(
+            text.contains(r"E:\fenix\Deck"),
+            "shows the path form: {text}"
+        );
         assert!(
             text.contains("/e/fenix/Deck") && text.contains("do not exist"),
             "says the Git-Bash form is not valid here: {text}"
@@ -1309,6 +1393,27 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn a_command_that_wrote_a_huge_log_says_how_big_it_is() {
+        let args = BashArgs {
+            command: "head -c 400000 /dev/zero | tr '\\0' 'x'; echo; echo fin".to_string(),
+            read_after: None,
+            background: false,
+            cwd: None,
+            description: None,
+            timeout_ms: None,
+        };
+
+        let result = execute_bash_with_log(&args).await.unwrap();
+
+        assert!(
+            result.contains(" KB") || result.contains(" MB"),
+            "the log size is named when the command wrote more than one result carries: {result}"
+        );
+        assert!(result.contains(LOG_FOOTER_PREFIX), "{result}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn what_read_after_prints_is_capped_in_bytes_too() {
         let args = BashArgs {
             command: "head -c 400000 /dev/zero | tr '\\0' 'x'; echo; echo fin".to_string(),
@@ -1479,9 +1584,10 @@ mod tests {
             description: None,
             timeout_ms: None,
         };
-        let result = run_foreground_with_log(&args, 1000, blazer_tmp_log_path().unwrap(), None, None)
-            .await
-            .expect("no configured timeout must fall to background, not error");
+        let result =
+            run_foreground_with_log(&args, 1000, blazer_tmp_log_path().unwrap(), None, None)
+                .await
+                .expect("no configured timeout must fall to background, not error");
         assert!(
             result.contains("moved to background"),
             "the command reports the move to background, got: {result}"
@@ -1619,15 +1725,9 @@ mod process_tree_tests {
     async fn an_expired_budget_takes_the_child_and_the_grandchild() {
         let dir = tempfile::tempdir().unwrap();
         let args = tree_args(dir.path(), Some(2000));
-        let err = run_foreground_with_log(
-            &args,
-            2000,
-            blazer_tmp_log_path().unwrap(),
-            None,
-            None,
-        )
-        .await
-        .expect_err("the tree must be cut at its configured budget");
+        let err = run_foreground_with_log(&args, 2000, blazer_tmp_log_path().unwrap(), None, None)
+            .await
+            .expect_err("the tree must be cut at its configured budget");
         assert!(
             err.to_string().to_lowercase().contains("timed out"),
             "expected a timeout error, got: {err}"
